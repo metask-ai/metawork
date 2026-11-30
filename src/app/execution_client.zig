@@ -518,7 +518,7 @@ const Generation = struct {
     watch: ?std.Thread = null,
     watch_stop: std.Io.Event = .unset,
     /// When the process last answered a ping, on the awake clock.
-    answered_ns: std.atomic.Value(i64) = .init(0),
+    answered_ms: std.atomic.Value(i64) = .init(0),
     /// When it started, on the same clock.
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
@@ -597,7 +597,7 @@ const Generation = struct {
             owner.allocator.destroy(self);
             return null;
         };
-        self.answered_ns.store(now(owner.io), .release);
+        self.answered_ms.store(now(owner.io), .release);
         // A process nobody can watch is one nobody can give up on.
         self.watch = std.Thread.spawn(
             .{ .stack_size = channel.io_thread_stack_bytes },
@@ -789,31 +789,48 @@ fn readerMain(self: *Generation) void {
 }
 
 fn now(io: std.Io) i64 {
-    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
+
+const Heartbeat = struct {
+    window: execution_host.ObservationWindow,
+    number: u64 = 0,
+
+    const Action = union(enum) { ping: u64, lost: i64 };
+
+    fn check(self: *Heartbeat, now_ms: i64, answered_ms: i64) Action {
+        const observed_ms = self.window.elapsed(now_ms);
+        const silent_ms = @min(observed_ms, now_ms - answered_ms);
+        if (silent_ms > self.window.bound_ms) return .{ .lost = silent_ms };
+        self.number += 1;
+        return .{ .ping = self.number };
+    }
+};
 
 /// Pings the process on a clock, and gives it up when it has not answered
 /// within the deadline.
 fn watchMain(self: *Generation) void {
     const io = self.owner.io;
     const options = self.owner.options;
-    var number: u64 = 0;
+    var heartbeat: Heartbeat = .{ .window = .init(self.answered_ms.load(.acquire), options.heartbeat_deadline_ms) };
     while (!self.lost.load(.acquire)) {
         self.watch_stop.waitTimeout(io, .{ .duration = .{
             .raw = .fromMilliseconds(@intCast(options.heartbeat_interval_ms)),
             .clock = .awake,
         } }) catch {};
         if (self.lost.load(.acquire)) return;
-        const silent_ms = now(io) - self.answered_ns.load(.acquire);
-        if (silent_ms > @as(i64, @intCast(options.heartbeat_deadline_ms))) {
-            std.log.warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
-            self.lose();
-            return;
+        switch (heartbeat.check(now(io), self.answered_ms.load(.acquire))) {
+            .lost => |silent_ms| {
+                std.log.warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
+                self.lose();
+                return;
+            },
+            .ping => |number| {
+                var bytes: [32]u8 = undefined;
+                const written = payload.encode(rpc.Control, .{ .ping = number }, &bytes);
+                _ = self.host.outbound.trySubmit(.control, 0, bytes[0..written]) catch {};
+            },
         }
-        number += 1;
-        var bytes: [32]u8 = undefined;
-        const written = payload.encode(rpc.Control, .{ .ping = number }, &bytes);
-        _ = self.host.outbound.trySubmit(.control, 0, bytes[0..written]) catch {};
     }
 }
 
@@ -855,7 +872,7 @@ fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, b
             var fixed = std.heap.FixedBufferAllocator.init(&storage);
             const value = payload.decodeExact(rpc.Control, fixed.allocator(), bytes) catch return .stop;
             switch (value) {
-                .pong => self.answered_ns.store(now(owner.io), .release),
+                .pong => self.answered_ms.store(now(owner.io), .release),
                 .cancel => |target| {
                     self.calls_mutex.lockUncancelable(owner.io);
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
@@ -2753,6 +2770,30 @@ pub const TestSupport = struct {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "the first heartbeat after suspension pings and a subsequent pong renews the deadline" {
+    var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(1_000, 0));
+    const resumed_ms = 1_000 + 2 * std.time.ms_per_hour;
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms, 0));
+    const pong_ms = resumed_ms + 2_000;
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 3 }, heartbeat.check(pong_ms, pong_ms));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 4 }, heartbeat.check(pong_ms + 5_000, pong_ms));
+}
+
+test "an unanswered heartbeat after suspension costs the process one fresh deadline" {
+    var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
+    const resumed_ms = 2 * std.time.ms_per_hour;
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(resumed_ms, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms + 5_000, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(resumed_ms + 5_001, 0));
+}
+
+test "continuous observation gives up an unanswered heartbeat just past the deadline" {
+    var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(5_000, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(5_001, 0));
+}
 
 test "the thread that takes events is the one a terminal method may not run on" {
     // Run on threads of their own: the mark is per thread, and the test
