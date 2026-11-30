@@ -1,10 +1,13 @@
 //! Agent-private Streamable HTTP connector over an opaque, preauthorized
 //! endpoint capability. This module owns MCP request/response headers,
-//! Streamable HTTP status rules, JSON body bounds, SSE framing, session state,
-//! and connector failure policy. The injected endpoint owns authorization,
-//! network resources, raw byte pumping, timeout, and cancellation.
+//! Streamable HTTP status rules, JSON body bounds, which SSE events count as
+//! messages, session state, and connector failure policy. SSE frames are
+//! decoded by the Foundation SSE contract. The injected endpoint owns
+//! authorization, network resources, raw byte pumping, timeout, and
+//! cancellation.
 
 const std = @import("std");
+const sse = @import("metawork_http_sse");
 const envelope = @import("agent_mcp_envelope");
 const connector = @import("agent_mcp_connector");
 const protocol = @import("agent_mcp_http_protocol");
@@ -403,7 +406,7 @@ const ResponseCollector = struct {
     content_type_count: usize = 0,
     session_token: ?[]u8 = null,
     session_token_count: usize = 0,
-    sse: ?SseDecoder = null,
+    sse: ?SseMessages = null,
     failure: ?PortFailure = null,
     complete: bool = false,
     status: u16 = 0,
@@ -510,7 +513,7 @@ const ResponseCollector = struct {
                 self.output.len,
                 max_sse_framing_bytes,
             ) catch return self.fail(.fatal);
-            self.sse = SseDecoder.init(self.output, max_wire_bytes);
+            self.sse = SseMessages.init(self.output, max_wire_bytes);
         }
         return .continue_reading;
     }
@@ -569,17 +572,17 @@ const ResponseCollector = struct {
                 return .{ .consumed = bytes.len, .flow = .continue_reading };
             },
             .event_stream => {
-                const decoder = &(self.sse orelse {
+                const messages = &(self.sse orelse {
                     _ = self.fail(.fatal);
                     return .{ .consumed = 0, .flow = .stop };
                 });
                 for (bytes, 0..) |byte, index| {
-                    const outcome = decoder.feedByte(byte) catch {
+                    const delivered = messages.feedByte(byte) catch {
                         _ = self.fail(.fatal);
                         return .{ .consumed = index + 1, .flow = .stop };
                     };
-                    if (outcome == .complete) {
-                        self.output_len = decoder.output_len;
+                    if (delivered) |data| {
+                        self.output_len = data.len;
                         if (self.expected_id) |expected| {
                             const message = envelope.classify(self.output[0..self.output_len], expected) catch {
                                 _ = self.fail(.fatal);
@@ -597,7 +600,6 @@ const ResponseCollector = struct {
                                         _ = self.fail(.fatal);
                                         return .{ .consumed = index + 1, .flow = .stop };
                                     }
-                                    decoder.resetMessage();
                                     self.output_len = 0;
                                     continue;
                                 },
@@ -722,7 +724,6 @@ const ResponseCollector = struct {
                 }
                 if (pong.session_token) |token| secureFree(pong.allocator, token);
                 pong.* = .{ .allocator = pong.allocator, .kind = .notification, .max_session_token_bytes = pong.max_session_token_bytes, .output = &.{} };
-                self.sse.?.resetMessage();
                 self.output_len = 0;
                 self.continuation = .idle;
                 return .continue_reading;
@@ -736,175 +737,36 @@ const ResponseCollector = struct {
     }
 };
 
-const SseDecoder = struct {
-    const FeedResult = enum { pending, complete };
-    const LineKind = enum { pending, data, event, other, comment };
-
-    output: []u8,
-    output_len: usize = 0,
+/// MCP's reading of one event-stream response. The Foundation codec frames
+/// events; MCP bounds the bytes of the whole response, treats an overflow or
+/// an invalid stream as fatal, and delivers only events of the default type:
+/// no `event` field, or `event: message`. Other events are dropped.
+const SseMessages = struct {
+    decoder: sse.Decoder,
     max_wire_bytes: usize,
     wire_bytes: usize = 0,
-    stream_start: bool = true,
-    bom_len: u2 = 0,
-    saw_data: bool = false,
-    saw_data_bytes: bool = false,
-    event_is_message: bool = true,
-    ignore_lf_after_cr: bool = false,
-    line_kind: LineKind = .pending,
-    line_has_bytes: bool = false,
-    in_value: bool = false,
-    skip_value_space: bool = false,
-    field_storage: [16]u8 = undefined,
-    field_len: usize = 0,
-    field_overflow: bool = false,
-    event_value_len: usize = 0,
-    event_value_matches: bool = true,
 
-    fn init(output: []u8, max_wire_bytes: usize) SseDecoder {
-        return .{ .output = output, .max_wire_bytes = max_wire_bytes };
+    fn init(output: []u8, max_wire_bytes: usize) SseMessages {
+        return .{ .decoder = sse.Decoder.init(output), .max_wire_bytes = max_wire_bytes };
     }
 
-    fn resetMessage(self: *SseDecoder) void {
-        self.output_len = 0;
-        self.saw_data = false;
-        self.saw_data_bytes = false;
-        self.event_is_message = true;
-    }
-
-    fn feedByte(self: *SseDecoder, byte: u8) error{InvalidResponse}!FeedResult {
+    /// The data of the message that ends at this byte, at the start of the
+    /// output and valid until the next byte.
+    fn feedByte(self: *SseMessages, byte: u8) error{InvalidResponse}!?[]const u8 {
         if (self.wire_bytes == self.max_wire_bytes) return error.InvalidResponse;
         self.wire_bytes += 1;
-        if (self.stream_start) {
-            const bom = "\xef\xbb\xbf";
-            if (self.bom_len != 0) {
-                if (byte != bom[self.bom_len]) return error.InvalidResponse;
-                self.bom_len += 1;
-                if (self.bom_len == bom.len) self.stream_start = false;
-                return .pending;
-            }
-            if (byte == bom[0]) {
-                self.bom_len = 1;
-                return .pending;
-            }
-            self.stream_start = false;
-        }
-        if (byte == '\n' and self.ignore_lf_after_cr) {
-            self.ignore_lf_after_cr = false;
-            return .pending;
-        }
-        self.ignore_lf_after_cr = false;
-        if (byte == '\r') {
-            self.ignore_lf_after_cr = true;
-            return self.finishLine();
-        }
-        if (byte == '\n') return self.finishLine();
-        self.line_has_bytes = true;
-        if (self.line_kind == .comment) return .pending;
-        if (!self.in_value) {
-            if (self.field_len == 0 and byte == ':') {
-                self.line_kind = .comment;
-                self.in_value = true;
-                return .pending;
-            }
-            if (byte == ':') {
-                self.in_value = true;
-                self.classifyField();
-                try self.beginValue();
-                self.skip_value_space = true;
-                return .pending;
-            }
-            if (self.field_len < self.field_storage.len) {
-                self.field_storage[self.field_len] = byte;
-                self.field_len += 1;
-            } else self.field_overflow = true;
-            return .pending;
-        }
-        if (self.skip_value_space) {
-            self.skip_value_space = false;
-            if (byte == ' ') return .pending;
-        }
-        switch (self.line_kind) {
-            .data => {
-                try self.appendDataByte(byte);
-                self.saw_data_bytes = true;
-            },
-            .event => {
-                const expected = "message";
-                if (self.event_value_len >= expected.len or
-                    byte != expected[self.event_value_len])
-                    self.event_value_matches = false;
-                self.event_value_len += 1;
-            },
-            else => {},
-        }
-        return .pending;
+        return switch (self.decoder.feed(byte)) {
+            .pending => null,
+            .event => |event| if (isMessage(event.name)) event.data else null,
+            .overflow, .invalid => error.InvalidResponse,
+            // MCP never calls skipEvent.
+            .skipped => unreachable,
+        };
     }
 
-    fn finishLine(self: *SseDecoder) error{InvalidResponse}!FeedResult {
-        if (!self.line_has_bytes) {
-            const complete = self.saw_data and self.saw_data_bytes and self.event_is_message;
-            if (!complete) {
-                self.output_len = 0;
-                self.saw_data = false;
-                self.saw_data_bytes = false;
-                self.event_is_message = true;
-            }
-            self.resetLine();
-            return if (complete) .complete else .pending;
-        }
-        if (!self.in_value) {
-            self.classifyField();
-            try self.beginValue();
-        }
-        if (self.line_kind == .event) {
-            self.event_is_message = self.event_value_len == 0 or
-                (self.event_value_matches and self.event_value_len == "message".len);
-        }
-        self.resetLine();
-        return .pending;
-    }
-
-    fn classifyField(self: *SseDecoder) void {
-        if (self.field_overflow) {
-            self.line_kind = .other;
-        } else if (std.mem.eql(u8, self.field_storage[0..self.field_len], "data")) {
-            self.line_kind = .data;
-        } else if (std.mem.eql(u8, self.field_storage[0..self.field_len], "event")) {
-            self.line_kind = .event;
-        } else {
-            self.line_kind = .other;
-        }
-    }
-
-    fn beginValue(self: *SseDecoder) error{InvalidResponse}!void {
-        switch (self.line_kind) {
-            .data => {
-                if (self.saw_data) try self.appendDataByte('\n');
-                self.saw_data = true;
-            },
-            .event => {
-                self.event_value_len = 0;
-                self.event_value_matches = true;
-            },
-            else => {},
-        }
-    }
-
-    fn appendDataByte(self: *SseDecoder, byte: u8) error{InvalidResponse}!void {
-        if (self.output_len == self.output.len) return error.InvalidResponse;
-        self.output[self.output_len] = byte;
-        self.output_len += 1;
-    }
-
-    fn resetLine(self: *SseDecoder) void {
-        self.line_kind = .pending;
-        self.line_has_bytes = false;
-        self.in_value = false;
-        self.skip_value_space = false;
-        self.field_len = 0;
-        self.field_overflow = false;
-        self.event_value_len = 0;
-        self.event_value_matches = true;
+    fn isMessage(name: ?[]const u8) bool {
+        const value = name orelse return false;
+        return value.len == 0 or std.mem.eql(u8, value, "message");
     }
 };
 
@@ -1135,6 +997,370 @@ test "HTTP bounds ignored SSE framing bytes" {
     const fed = sink.feed_fn(sink.context, input);
     try std.testing.expectEqual(SinkFlow.stop, fed.flow);
     try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+}
+
+test "HTTP rejects an SSE stream that starts with part of a byte order mark" {
+    var collector = try ResponseCollector.init(
+        std.testing.allocator,
+        .request,
+        128,
+        1024,
+    );
+    defer collector.deinit();
+    const sink = collector.sink();
+    _ = sink.begin_fn(sink.context, 200);
+    _ = sink.header_fn(sink.context, "Content-Type", "text/event-stream");
+    _ = sink.end_headers_fn(sink.context);
+    const fed = sink.feed_fn(sink.context, "\xef\xbbdata: {}\n\n");
+    try std.testing.expectEqual(SinkFlow.stop, fed.flow);
+    try std.testing.expectEqual(@as(usize, 3), fed.consumed);
+    try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+}
+
+test "HTTP ends SSE lines at a lone CR" {
+    try expectSseMessage(
+        "event: ping\rdata: ignored\r\r" ++
+            "data: {\"jsonrpc\":\"2.0\",\r" ++
+            "data: \"id\":1}\r\r",
+        "{\"jsonrpc\":\"2.0\",\n\"id\":1}",
+        false,
+    );
+}
+
+test "HTTP ignores SSE field names longer than 16 bytes" {
+    try expectSseMessage(
+        "dataXXXXXXXXXXXXX: lost\n" ++
+            "eventXXXXXXXXXXXX: lost\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        false,
+    );
+}
+
+test "HTTP reads an SSE data line without a colon as an empty data line" {
+    try expectSseMessage(
+        "data\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        false,
+    );
+}
+
+test "HTTP delivers only unnamed SSE events and events named message" {
+    // A 17-byte name that starts with message, a 16-byte name, and a long
+    // name after message are all other events; the last event line wins.
+    try expectSseMessage(
+        "event: messageXXXXXXXXXX\ndata: ignored\n\n" ++
+            "event: abcdefghijklmnop\ndata: ignored\n\n" ++
+            "event: message\nevent: abcdefghijklmnopq\ndata: ignored\n\n" ++
+            "event: other\nevent: message\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        false,
+    );
+}
+
+// Differential oracle: the decoder MCP used before the Foundation SSE codec,
+// moved here unchanged. Removed once the comparison below has run.
+const SseDecoder = struct {
+    const FeedResult = enum { pending, complete };
+    const LineKind = enum { pending, data, event, other, comment };
+
+    output: []u8,
+    output_len: usize = 0,
+    max_wire_bytes: usize,
+    wire_bytes: usize = 0,
+    stream_start: bool = true,
+    bom_len: u2 = 0,
+    saw_data: bool = false,
+    saw_data_bytes: bool = false,
+    event_is_message: bool = true,
+    ignore_lf_after_cr: bool = false,
+    line_kind: LineKind = .pending,
+    line_has_bytes: bool = false,
+    in_value: bool = false,
+    skip_value_space: bool = false,
+    field_storage: [16]u8 = undefined,
+    field_len: usize = 0,
+    field_overflow: bool = false,
+    event_value_len: usize = 0,
+    event_value_matches: bool = true,
+
+    fn init(output: []u8, max_wire_bytes: usize) SseDecoder {
+        return .{ .output = output, .max_wire_bytes = max_wire_bytes };
+    }
+
+    fn resetMessage(self: *SseDecoder) void {
+        self.output_len = 0;
+        self.saw_data = false;
+        self.saw_data_bytes = false;
+        self.event_is_message = true;
+    }
+
+    fn feedByte(self: *SseDecoder, byte: u8) error{InvalidResponse}!FeedResult {
+        if (self.wire_bytes == self.max_wire_bytes) return error.InvalidResponse;
+        self.wire_bytes += 1;
+        if (self.stream_start) {
+            const bom = "\xef\xbb\xbf";
+            if (self.bom_len != 0) {
+                if (byte != bom[self.bom_len]) return error.InvalidResponse;
+                self.bom_len += 1;
+                if (self.bom_len == bom.len) self.stream_start = false;
+                return .pending;
+            }
+            if (byte == bom[0]) {
+                self.bom_len = 1;
+                return .pending;
+            }
+            self.stream_start = false;
+        }
+        if (byte == '\n' and self.ignore_lf_after_cr) {
+            self.ignore_lf_after_cr = false;
+            return .pending;
+        }
+        self.ignore_lf_after_cr = false;
+        if (byte == '\r') {
+            self.ignore_lf_after_cr = true;
+            return self.finishLine();
+        }
+        if (byte == '\n') return self.finishLine();
+        self.line_has_bytes = true;
+        if (self.line_kind == .comment) return .pending;
+        if (!self.in_value) {
+            if (self.field_len == 0 and byte == ':') {
+                self.line_kind = .comment;
+                self.in_value = true;
+                return .pending;
+            }
+            if (byte == ':') {
+                self.in_value = true;
+                self.classifyField();
+                try self.beginValue();
+                self.skip_value_space = true;
+                return .pending;
+            }
+            if (self.field_len < self.field_storage.len) {
+                self.field_storage[self.field_len] = byte;
+                self.field_len += 1;
+            } else self.field_overflow = true;
+            return .pending;
+        }
+        if (self.skip_value_space) {
+            self.skip_value_space = false;
+            if (byte == ' ') return .pending;
+        }
+        switch (self.line_kind) {
+            .data => {
+                try self.appendDataByte(byte);
+                self.saw_data_bytes = true;
+            },
+            .event => {
+                const expected = "message";
+                if (self.event_value_len >= expected.len or
+                    byte != expected[self.event_value_len])
+                    self.event_value_matches = false;
+                self.event_value_len += 1;
+            },
+            else => {},
+        }
+        return .pending;
+    }
+
+    fn finishLine(self: *SseDecoder) error{InvalidResponse}!FeedResult {
+        if (!self.line_has_bytes) {
+            const complete = self.saw_data and self.saw_data_bytes and self.event_is_message;
+            if (!complete) {
+                self.output_len = 0;
+                self.saw_data = false;
+                self.saw_data_bytes = false;
+                self.event_is_message = true;
+            }
+            self.resetLine();
+            return if (complete) .complete else .pending;
+        }
+        if (!self.in_value) {
+            self.classifyField();
+            try self.beginValue();
+        }
+        if (self.line_kind == .event) {
+            self.event_is_message = self.event_value_len == 0 or
+                (self.event_value_matches and self.event_value_len == "message".len);
+        }
+        self.resetLine();
+        return .pending;
+    }
+
+    fn classifyField(self: *SseDecoder) void {
+        if (self.field_overflow) {
+            self.line_kind = .other;
+        } else if (std.mem.eql(u8, self.field_storage[0..self.field_len], "data")) {
+            self.line_kind = .data;
+        } else if (std.mem.eql(u8, self.field_storage[0..self.field_len], "event")) {
+            self.line_kind = .event;
+        } else {
+            self.line_kind = .other;
+        }
+    }
+
+    fn beginValue(self: *SseDecoder) error{InvalidResponse}!void {
+        switch (self.line_kind) {
+            .data => {
+                if (self.saw_data) try self.appendDataByte('\n');
+                self.saw_data = true;
+            },
+            .event => {
+                self.event_value_len = 0;
+                self.event_value_matches = true;
+            },
+            else => {},
+        }
+    }
+
+    fn appendDataByte(self: *SseDecoder, byte: u8) error{InvalidResponse}!void {
+        if (self.output_len == self.output.len) return error.InvalidResponse;
+        self.output[self.output_len] = byte;
+        self.output_len += 1;
+    }
+
+    fn resetLine(self: *SseDecoder) void {
+        self.line_kind = .pending;
+        self.line_has_bytes = false;
+        self.in_value = false;
+        self.skip_value_space = false;
+        self.field_len = 0;
+        self.field_overflow = false;
+        self.event_value_len = 0;
+        self.event_value_matches = true;
+    }
+};
+
+/// Feeds `input` to the oracle and to `SseMessages` with the same output size
+/// and byte budget, and requires the same result at every byte: the same
+/// message data, the same failing byte and the same bytes counted. After a
+/// message both go on reading, as MCP does after a notification.
+fn expectSseMatchesOracle(
+    input: []const u8,
+    output_len: usize,
+    max_wire_bytes: usize,
+) !void {
+    var oracle_output: [128]u8 = undefined;
+    var current_output: [128]u8 = undefined;
+    var oracle = SseDecoder.init(oracle_output[0..output_len], max_wire_bytes);
+    var current = SseMessages.init(current_output[0..output_len], max_wire_bytes);
+    errdefer std.debug.print(
+        "SSE oracle mismatch: output {d}, byte budget {d}, input {any}\n",
+        .{ output_len, max_wire_bytes, input },
+    );
+    for (input) |byte| {
+        const expected = oracle.feedByte(byte);
+        const actual = current.feedByte(byte);
+        const outcome = expected catch {
+            try std.testing.expectError(error.InvalidResponse, actual);
+            return;
+        };
+        const message = try actual;
+        switch (outcome) {
+            .pending => try std.testing.expect(message == null),
+            .complete => {
+                try std.testing.expect(message != null);
+                try std.testing.expectEqualStrings(
+                    oracle.output[0..oracle.output_len],
+                    message.?,
+                );
+                oracle.resetMessage();
+            },
+        }
+    }
+    try std.testing.expectEqual(oracle.wire_bytes, current.wire_bytes);
+}
+
+fn expectSseMatchesOracleEverywhere(input: []const u8) !void {
+    for ([_]usize{ 0, 1, 3, 8, 16, 128 }) |output_len| {
+        for ([_]usize{ 4, max_sse_framing_bytes }) |framing|
+            try expectSseMatchesOracle(input, output_len, output_len + framing);
+    }
+}
+
+fn nextSseOracleRandom(state: *u64) u64 {
+    state.* ^= state.* << 13;
+    state.* ^= state.* >> 7;
+    state.* ^= state.* << 17;
+    return state.*;
+}
+
+test "HTTP SSE messages match the pre-Foundation decoder byte for byte" {
+    // The inputs of the SSE tests above.
+    for ([_][]const u8{
+        "\xef\xbb\xbf: heartbeat\r\nevent: ping\r\ndata: ignored\r\n\r\n" ++
+            "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1}\r\n\r\n" ++
+            "data: trailing-must-not-be-read\r\n\r\n",
+        "id: empty-event\ndata:\n\nevent: message\nid: response-event\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "data:\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "data: 12345\n\n",
+        "\xef\xbbdata: {}\n\n",
+        "event: ping\rdata: ignored\r\rdata: {\"jsonrpc\":\"2.0\",\rdata: \"id\":1}\r\r",
+        "dataXXXXXXXXXXXXX: lost\neventXXXXXXXXXXXX: lost\ndata: {}\n\n",
+        "data\ndata: {}\n\n",
+        "event: messageXXXXXXXXXX\ndata: ignored\n\n" ++
+            "event: abcdefghijklmnop\ndata: ignored\n\n" ++
+            "event: message\nevent: abcdefghijklmnopq\ndata: ignored\n\n" ++
+            "event: other\nevent: message\ndata: {}\n\n",
+    }) |input| try expectSseMatchesOracleEverywhere(input);
+
+    // Fragments that reach every branch of both decoders: data with and
+    // without a colon or a value, event names of 16 and 17 bytes and one that
+    // starts with message, comments, ignored and over-long field names, every
+    // line ending and whole or partial byte order marks.
+    const fragments = [_][]const u8{
+        "data",                     "data:",                    "data: ",
+        "data:x",                   "{}",                       "0123456789",
+        "x",                        " ",                        "event",
+        "event:",                   "event: ",                  "event: message",
+        "event: messagex",          "event: ping",              "event: abcdefghijklmnop",
+        "event: abcdefghijklmnopq", "event: messageXXXXXXXXXX", ":",
+        ": c",                      "id: 1",                    "retry: 9",
+        "dataXXXXXXXXXXXXX:",       "abcdefghijklmnop:",        "\r",
+        "\n",                       "\r\n",                     "\xef\xbb\xbf",
+        "\xef\xbb",                 "\xef",
+    };
+    var buffer: [512]u8 = undefined;
+
+    // Every sequence of one to three fragments.
+    var indices: [3]usize = undefined;
+    for (1..indices.len + 1) |count| {
+        @memset(indices[0..count], 0);
+        odometer: while (true) {
+            var len: usize = 0;
+            for (indices[0..count]) |index| {
+                const fragment = fragments[index];
+                @memcpy(buffer[len..][0..fragment.len], fragment);
+                len += fragment.len;
+            }
+            try expectSseMatchesOracleEverywhere(buffer[0..len]);
+            var position = count;
+            while (position > 0) {
+                position -= 1;
+                indices[position] += 1;
+                if (indices[position] < fragments.len) continue :odometer;
+                indices[position] = 0;
+            }
+            break;
+        }
+    }
+
+    // Longer sequences from a fixed seed.
+    var state: u64 = 0x9e3779b97f4a7c15;
+    for (0..4000) |_| {
+        var len: usize = 0;
+        const count = 4 + nextSseOracleRandom(&state) % 13;
+        for (0..count) |_| {
+            const fragment = fragments[nextSseOracleRandom(&state) % fragments.len];
+            @memcpy(buffer[len..][0..fragment.len], fragment);
+            len += fragment.len;
+        }
+        try expectSseMatchesOracleEverywhere(buffer[0..len]);
+    }
 }
 
 const FakeEndpoint = struct {
