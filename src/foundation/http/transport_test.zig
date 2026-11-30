@@ -858,7 +858,7 @@ test "HTTP keeps at most two idle connections per origin and evicts the oldest" 
 }
 
 test "HTTP evicts the least recently used slot only when every slot holds a connection" {
-    const origins = 17;
+    const origins = http.Engine.slot_count + 1;
     var pools: [origins]*Pool = undefined;
     var created: usize = 0;
     defer for (pools[0..created]) |pool| pool.destroy();
@@ -871,7 +871,7 @@ test "HTTP evicts the least recently used slot only when every slot holds a conn
     defer engine.deinit();
     var urls: [origins][64]u8 = undefined;
     for (&pools, 0..) |pool, index| try std.testing.expect(!try runScoped(&engine, pool.url(&urls[index]), "a"));
-    // Sixteen slots: the seventeenth origin evicted the first.
+    // One origin more than there are slots: the last evicted the first.
     try pools[0].waitClosed(0);
     try std.testing.expect(try runScoped(&engine, pools[1].url(&urls[1]), "a"));
     try std.testing.expect(!try runScoped(&engine, pools[0].url(&urls[0]), "a"));
@@ -1389,4 +1389,305 @@ test "HTTP phased budget bounds the answer from its send, not from admission" {
     const result = phasedPost(&engine, pool.url(&url_buffer), .fromMilliseconds(200), .fromMilliseconds(300), &output);
     try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
     try std.testing.expectEqual(contract.Send.may_have_been_sent, result.send);
+}
+
+const HeldCall = struct {
+    engine: *http.Engine,
+    standing: bool,
+    entered: Io.Semaphore = .{ .permits = 0 },
+    release: Io.Event = .unset,
+
+    fn wait(op: *http.Operation, self: *@This()) u8 {
+        self.entered.post(op.io());
+        self.release.waitUncancelable(op.io());
+        return 1;
+    }
+    fn run(self: *@This()) http.Result(u8) {
+        return self.engine.run(laneControl(self.engine, self.standing), wait, .{self});
+    }
+    fn complete(_: *http.Operation) u8 {
+        return 42;
+    }
+};
+
+fn laneControl(engine: *http.Engine, standing: bool) http.Control {
+    return .{ .consumer = .inbox, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(30), .clock = .awake }) }, .standing = standing };
+}
+
+test "HTTP standing reads have a lane of their own beside ordinary capacity" {
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var ordinary: HeldCall = .{ .engine = &engine, .standing = false };
+    var standing: HeldCall = .{ .engine = &engine, .standing = true };
+    var ordinary_workers: [http.Engine.request_limit]Io.Future(http.Result(u8)) = undefined;
+    var standing_workers: [http.Engine.standing_limit]Io.Future(http.Result(u8)) = undefined;
+    var ordinary_started: usize = 0;
+    var standing_started: usize = 0;
+    defer {
+        ordinary.release.set(engine.io);
+        standing.release.set(engine.io);
+        for (ordinary_workers[0..ordinary_started]) |*worker| _ = worker.await(engine.io);
+        for (standing_workers[0..standing_started]) |*worker| _ = worker.await(engine.io);
+    }
+    // Ordinary capacity is full: a standing read is still admitted.
+    for (&ordinary_workers) |*worker| {
+        worker.* = try engine.io.concurrent(HeldCall.run, .{&ordinary});
+        ordinary_started += 1;
+    }
+    for (0..ordinary_workers.len) |_| try ordinary.entered.wait(engine.io);
+    try std.testing.expectEqual(error.ResourceLimit, engine.run(laneControl(&engine, false), HeldCall.complete, .{}).outcome.failed);
+    try std.testing.expectEqual(@as(u8, 42), engine.run(laneControl(&engine, true), HeldCall.complete, .{}).outcome.completed);
+    // Two standing reads at once; a third is refused before anything is sent.
+    for (&standing_workers) |*worker| {
+        worker.* = try engine.io.concurrent(HeldCall.run, .{&standing});
+        standing_started += 1;
+    }
+    for (0..standing_workers.len) |_| try standing.entered.wait(engine.io);
+    const refused = engine.run(laneControl(&engine, true), HeldCall.complete, .{});
+    try std.testing.expectEqual(error.ResourceLimit, refused.outcome.failed);
+    try std.testing.expectEqual(contract.Send.not_sent, refused.send);
+    try std.testing.expectEqual(contract.Phase.admission, refused.diagnostic.?.phase);
+    // Held standing reads take none of the ordinary capacity: once ordinary
+    // work ends, all of it is there again.
+    ordinary.release.set(engine.io);
+    for (ordinary_workers[0..ordinary_started]) |*worker| try std.testing.expectEqual(@as(u8, 1), worker.await(engine.io).outcome.completed);
+    ordinary_started = 0;
+    ordinary.release = .unset;
+    for (&ordinary_workers) |*worker| {
+        worker.* = try engine.io.concurrent(HeldCall.run, .{&ordinary});
+        ordinary_started += 1;
+    }
+    for (0..ordinary_workers.len) |_| try ordinary.entered.wait(engine.io);
+    try std.testing.expectEqual(error.ResourceLimit, engine.run(laneControl(&engine, false), HeldCall.complete, .{}).outcome.failed);
+    // A continuation answers a held stream and is never one itself.
+    var both = laneControl(&engine, true);
+    both.continuation = true;
+    try std.testing.expectEqual(error.InvalidRequest, engine.run(both, HeldCall.complete, .{}).outcome.failed);
+}
+
+/// Counts what reaches it through a small buffer, and refuses past `limit`.
+const CountingSink = struct {
+    writer: Io.Writer,
+    total: usize = 0,
+    drains: usize = 0,
+    limit: usize = std.math.maxInt(usize),
+
+    fn init(buffer: []u8, limit: usize) CountingSink {
+        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .limit = limit };
+    }
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *CountingSink = @alignCast(@fieldParentPtr("writer", w));
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| consumed += bytes.len;
+        consumed += data[data.len - 1].len * splat;
+        self.total += w.end + consumed;
+        self.drains += 1;
+        w.end = 0;
+        if (self.total > self.limit) return error.WriteFailed;
+        return consumed;
+    }
+};
+
+fn streamedGet(operation: *http.Operation, url: []const u8, sink: *CountingSink) http.Error!u16 {
+    var request = try operation.open(.GET, std.Uri.parse(url) catch return error.InvalidRequest, .{});
+    defer request.deinit();
+    try request.send(null);
+    var response = try request.receiveHead();
+    try request.stream(&response, &sink.writer);
+    return @intFromEnum(response.head.status);
+}
+
+fn runStreamed(engine: *http.Engine, url: []const u8, sink: *CountingSink, cancellation: ?http.Cancellation) http.Result(http.Error!u16) {
+    var control = laneControl(engine, true);
+    control.budget = .{ .connect = .fromSeconds(5) };
+    control.cancellation = cancellation;
+    return engine.run(control, streamedGet, .{ url, sink });
+}
+
+test "HTTP streams a body into its reader's sink, which may refuse the rest" {
+    const body = "0123456789abcdef" ** 512;
+    const pool = try Pool.create(.{ .connections = 1, .body = body });
+    defer pool.destroy();
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const url = pool.url(&url_buffer);
+    var buffer: [16]u8 = undefined;
+    var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
+    const result = runStreamed(&engine, url, &sink, null);
+    try std.testing.expectEqual(@as(u16, 200), try result.outcome.completed);
+    try std.testing.expectEqual(body.len, sink.total);
+    try std.testing.expect(sink.drains > 1);
+    // A fully read answer leaves a clean connection, reusable by anyone.
+    var refusing: CountingSink = .init(&buffer, 100);
+    const refused = runStreamed(&engine, url, &refusing, null);
+    try std.testing.expect(refused.reused);
+    try std.testing.expectError(error.ResponseTooLarge, refused.outcome.completed);
+    try std.testing.expectEqual(contract.Cause.response_too_large, refused.diagnostic.?.cause);
+}
+
+test "HTTP hands each piece of a streamed body to its sink when it arrives, however large the sink's buffer" {
+    const Pieces = struct {
+        listener: Io.net.Server,
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn serve(self: *@This()) !void {
+            var connection = try self.listener.accept(std.testing.io);
+            defer connection.close(std.testing.io);
+            var reads: [4096]u8 = undefined;
+            var writes: [4096]u8 = undefined;
+            var reader = connection.reader(std.testing.io, &reads);
+            var writer = connection.writer(std.testing.io, &writes);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            _ = try server.receiveHead();
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n");
+            try writer.interface.flush();
+            for ([_][]const u8{ "abc", "def", "ghi" }) |piece| {
+                try Io.sleep(std.testing.io, .fromMilliseconds(50), .awake);
+                try writer.interface.writeAll(piece);
+                try writer.interface.flush();
+            }
+        }
+    };
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var pieces: Pieces = .{ .listener = try address.listen(std.testing.io, .{}) };
+    defer pieces.listener.deinit(std.testing.io);
+    const thread = try std.Thread.spawn(.{}, Pieces.run, .{&pieces});
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/pieces", .{pieces.listener.socket.address.getPort()});
+    var buffer: [4096]u8 = undefined;
+    var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
+    const result = runStreamed(&engine, url, &sink, null);
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, null), pieces.failure);
+    try std.testing.expectEqual(@as(u16, 200), try result.outcome.completed);
+    try std.testing.expectEqual(@as(usize, 9), sink.total);
+    try std.testing.expect(sink.drains >= 3);
+}
+
+/// Answers one request with `head` and then `pieces`, each flushed after a
+/// pause, and closes the connection.
+const OneAnswer = struct {
+    listener: Io.net.Server,
+    head: []const u8,
+    pieces: []const []const u8,
+    failure: ?anyerror = null,
+    fn run(self: *@This()) void {
+        self.serve() catch |err| {
+            self.failure = err;
+        };
+    }
+    fn serve(self: *@This()) !void {
+        var connection = try self.listener.accept(std.testing.io);
+        defer connection.close(std.testing.io);
+        var reads: [4096]u8 = undefined;
+        var writes: [4096]u8 = undefined;
+        var reader = connection.reader(std.testing.io, &reads);
+        var writer = connection.writer(std.testing.io, &writes);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        _ = try server.receiveHead();
+        try writer.interface.writeAll(self.head);
+        try writer.interface.flush();
+        for (self.pieces) |piece| {
+            try Io.sleep(std.testing.io, .fromMilliseconds(30), .awake);
+            try writer.interface.writeAll(piece);
+            try writer.interface.flush();
+        }
+    }
+
+    const Answered = struct { failure: ?http.Error, cause: ?contract.Cause, length: usize };
+
+    /// Streams the answer, or reads it whole when `whole` is set.
+    fn ask(head: []const u8, pieces: []const []const u8, whole: bool) !Answered {
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var answer: OneAnswer = .{ .listener = try address.listen(std.testing.io, .{}), .head = head, .pieces = pieces };
+        defer answer.listener.deinit(std.testing.io);
+        const thread = try std.Thread.spawn(.{}, OneAnswer.run, .{&answer});
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, std.testing.io);
+        defer engine.deinit();
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{answer.listener.socket.address.getPort()});
+        var answered: Answered = undefined;
+        if (whole) {
+            var output: [256]u8 = undefined;
+            const read = engine.run(laneControl(&engine, false), fetch, .{ url, null, &output });
+            const reply: http.Error!Reply = switch (read.outcome) {
+                .completed => |value| value,
+                .failed => |err| err,
+            };
+            answered = if (reply) |value| .{ .failure = null, .cause = null, .length = value.length } else |err| .{ .failure = err, .cause = read.diagnostic.?.cause, .length = 0 };
+        } else {
+            var buffer: [64]u8 = undefined;
+            var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
+            const read = runStreamed(&engine, url, &sink, null);
+            const status: http.Error!u16 = switch (read.outcome) {
+                .completed => |value| value,
+                .failed => |err| err,
+            };
+            answered = if (status) |_| .{ .failure = null, .cause = null, .length = sink.total } else |err| .{ .failure = err, .cause = read.diagnostic.?.cause, .length = sink.total };
+        }
+        thread.join();
+        try std.testing.expectEqual(@as(?anyerror, null), answer.failure);
+        return answered;
+    }
+};
+
+test "HTTP a body its connection cuts short is a failed read; one without framing ends with its connection" {
+    for ([_]bool{ false, true }) |whole| {
+        const cut = try OneAnswer.ask("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", &.{"abc"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, error.ReadFailed), cut.failure);
+        try std.testing.expectEqual(@as(?contract.Cause, .read_failed), cut.cause);
+        const unframed = try OneAnswer.ask("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", &.{"abc"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, null), unframed.failure);
+        try std.testing.expectEqual(@as(usize, 3), unframed.length);
+    }
+    // A gzip body ends before its chunked framing does: the last chunk,
+    // sent later, is still read, and the answer is complete.
+    const text = "hello";
+    var gzip: [10 + 5 + text.len + 8]u8 = undefined;
+    @memcpy(gzip[0..10], &[_]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
+    @memcpy(gzip[10..15], &[_]u8{ 1, text.len, 0, ~@as(u8, text.len), 0xff });
+    @memcpy(gzip[15..][0..text.len], text);
+    std.mem.writeInt(u32, gzip[15 + text.len ..][0..4], std.hash.Crc32.hash(text), .little);
+    std.mem.writeInt(u32, gzip[19 + text.len ..][0..4], text.len, .little);
+    var chunk: [64]u8 = undefined;
+    const first = try std.fmt.bufPrint(&chunk, "{x}\r\n{s}\r\n", .{ gzip.len, &gzip });
+    const gzipped = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n";
+    const framed = try OneAnswer.ask(gzipped, &.{ first, "0\r\n\r\n" }, false);
+    try std.testing.expectEqual(@as(?http.Error, null), framed.failure);
+    try std.testing.expectEqual(text.len, framed.length);
+}
+
+fn stallAlways(_: usize, _: usize) Pool.Action {
+    return .stall;
+}
+
+test "HTTP a cancelled standing read wakes from its blocked read and keeps no connection" {
+    var state: std.atomic.Value(u32) = .init(0);
+    Pool.cancel_on_drop = &state;
+    defer Pool.cancel_on_drop = null;
+    const pool = try Pool.create(.{ .connections = 1, .action = stallAlways });
+    defer pool.destroy();
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var url_buffer: [64]u8 = undefined;
+    var buffer: [16]u8 = undefined;
+    var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
+    // The peer sends part of the body, then cancels the client and waits:
+    // only the cancel can end the read.
+    const result = runStreamed(&engine, pool.url(&url_buffer), &sink, .atomic(&state));
+    try std.testing.expectEqual(error.Cancelled, result.outcome.failed);
+    try pool.waitClosed(0);
+    for (&engine.slots) |*slot| try std.testing.expectEqual(@as(usize, 0), slot.client.connection_pool.free_len);
 }

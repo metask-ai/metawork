@@ -3138,12 +3138,14 @@ for (const path of ["fresh", "lost", "not-created"]) {
       const storeId = "c".repeat(32);
       const message = {
         id: "9",
+        kind: "message",
+        unavailableReason: null,
         direction: "in",
         fromPeerId: "ann",
         fromName: "Ann",
         fromAgent: "Writer",
         text: "First\r\n\nSecond",
-        isNew: false,
+        unread: false,
         recipients: [],
         truncated: false,
         sentAtMs: "1700000000000",
@@ -3181,12 +3183,14 @@ for (const path of ["fresh", "lost", "not-created"]) {
       for (const [name, fn] of Object.entries({
         listInboxPeople: async () => ({
           state: "ready",
-          people: [{ id: "ann", name: "Ann", username: "ann" }],
+          people: [{ peerId: "ann", name: "Ann", username: "ann" }],
         }),
-        refreshInbox: async () => ({ outcome: "accepted" }),
+        retryInbox: async () => ({ outcome: "accepted" }),
         readInboxConversation: async () => ({
           state: "ready",
           peerId: "ann",
+          revision: "1",
+          complete: true,
           messages: [
             message,
             {
@@ -3235,7 +3239,9 @@ for (const path of ["fresh", "lost", "not-created"]) {
               direction: "in",
               preview: "First",
               sentAtMs: message.sentAtMs,
+              unavailable: null,
             },
+            revision: "1",
           },
         ],
       });

@@ -78,6 +78,8 @@ function view(patch = {}) {
   return decodeInboxView({
     binding: "1",
     state: "ready",
+    storage: "persistent",
+    foreground: true,
     accountScope: null,
     unreadTotal: "3",
     syncedAtMs: at("2026-11-23T08:00:00Z"),
@@ -92,8 +94,10 @@ function view(patch = {}) {
           direction: "in",
           preview: "Can you review?",
           sentAtMs: at("2026-11-23T08:00:00Z"),
+          unavailable: null,
         },
         lastAtMs: at("2026-11-23T08:00:00Z"),
+        revision: "1",
       },
       {
         peerId: "bob",
@@ -105,8 +109,10 @@ function view(patch = {}) {
           direction: "out",
           preview: "Done",
           sentAtMs: at("2026-11-22T08:00:00Z"),
+          unavailable: null,
         },
         lastAtMs: null,
+        revision: "1",
       },
     ],
     conversationsLoaded: true,
@@ -120,11 +126,13 @@ function view(patch = {}) {
 function message(id, direction, text, taskIds = []) {
   return {
     id,
+    kind: "message",
+    unavailableReason: null,
     direction,
     fromPeerId: direction === "in" ? "ann" : "me",
     fromName: direction === "in" ? "Ann" : "Me",
     fromAgent: null,
-    isNew: false,
+    unread: false,
     recipients:
       direction === "in"
         ? []
@@ -155,6 +163,25 @@ function taskView(patch = {}) {
   };
 }
 
+/** A message this client cannot show: one fixed line, no content. */
+function unavailable(id, reason = "invalid") {
+  return {
+    id,
+    kind: "unavailable",
+    unavailableReason: reason,
+    direction: null,
+    fromPeerId: null,
+    fromName: null,
+    fromAgent: null,
+    unread: false,
+    recipients: [],
+    text: "",
+    truncated: false,
+    sentAtMs: at("2026-11-23T07:00:00Z"),
+    taskIds: [],
+  };
+}
+
 function fakeClient({
   pages = {},
   task,
@@ -164,27 +191,21 @@ function fakeClient({
   sendStates = [],
   sendGate = null,
   people = [],
-  conversation = null,
+  echo = null,
+  markOutcomes = [],
 } = {}) {
   const calls = [];
   return {
     calls,
-    async sendInboxMessage(binding, to, text, requestKey) {
-      calls.push([
-        "send",
-        binding,
-        to.peerId ?? `@${to.username}`,
-        text,
-        requestKey,
-      ]);
+    async sendInboxMessage(binding, peerId, text, requestKey) {
+      calls.push(["send", binding, peerId, text, requestKey]);
       if (sendGate) await sendGate;
       const state = sendStates.shift() ?? "sent";
       return {
         binding,
         requestId: String(calls.length),
         state,
-        sent: state === "sent" ? ["Ann"] : [],
-        conversation: state === "sent" ? conversation : null,
+        message: state === "sent" ? echo : null,
       };
     },
     async listInboxPeople(binding) {
@@ -200,27 +221,35 @@ function fakeClient({
       calls.push(["file", binding, fileId]);
       return { binding, requestId: String(calls.length), state: fileState };
     },
-    async refreshInbox(binding, explicit) {
-      calls.push(["refresh", binding, explicit]);
+    async retryInbox(binding) {
+      calls.push(["retry", binding]);
       return { outcome: "accepted" };
+    },
+    async markInboxRead(binding, peerId, upToId) {
+      calls.push(["mark", binding, peerId, upToId]);
+      return { outcome: markOutcomes.shift() ?? "accepted" };
     },
     async loadEarlierInbox(binding) {
       calls.push(["earlier", binding]);
       return { outcome: "accepted" };
     },
-    async readInboxConversation(binding, target, page, anchorId) {
-      const peerId =
-        typeof target === "string" ? target : "@" + target.username;
-      calls.push(["read", binding, peerId, page, anchorId]);
-      const answer = pages[`${peerId}:${page}:${anchorId}`] ??
-        (page === "refresh" ? pages[`${peerId}:latest:null`] : undefined) ?? {
-          messages: [],
-        };
+    async readInboxConversation(binding, peerId, page) {
+      const from =
+        page.kind === "before"
+          ? page.anchorId
+          : page.kind === "changes"
+            ? page.sinceRevision
+            : null;
+      calls.push(["read", binding, peerId, page.kind, from]);
+      const answer = pages[`${peerId}:${page.kind}:${from}`] ?? {
+        messages: [],
+      };
       return {
         binding,
         requestId: String(calls.length),
         state: "ready",
         peerId,
+        revision: "1",
         hasEarlier: false,
         complete: true,
         ...answer,
@@ -351,14 +380,14 @@ test("each connection state says what is wrong and what can be done", async () =
     ),
   );
   assert.ok(screen.getByText("Reconnect MetaTeam or confirm this device"));
-  const before = client.calls.filter(([kind]) => kind === "refresh").length;
+  const before = client.calls.filter(([kind]) => kind === "retry").length;
   await user.click(screen.getByRole("button", { name: "Retry" }));
-  // Retry is the user's own: it passes the background rules.
+  // Retry is the user's own: it passes every retry delay and refusal.
   assert.equal(
-    client.calls.filter(([kind]) => kind === "refresh").length,
+    client.calls.filter(([kind]) => kind === "retry").length,
     before + 1,
   );
-  assert.deepEqual(client.calls.at(-1), ["refresh", "1", true]);
+  assert.deepEqual(client.calls.at(-1), ["retry", "1"]);
 
   rerender(
     element(
@@ -388,7 +417,7 @@ test("each connection state says what is wrong and what can be done", async () =
   assert.ok(screen.getByRole("button", { name: "Ann, 2 unread" }));
 });
 
-test("the open inbox refreshes, and a conversation is read only when it is opened", async (t) => {
+test("a conversation is read from the mirror only when it is opened, and nothing polls", async (t) => {
   const timer = t.mock.method(window, "setInterval");
   const user = userEvent.setup({ document });
   const client = fakeClient({
@@ -406,22 +435,16 @@ test("the open inbox refreshes, and a conversation is read only when it is opene
   });
   const closed = render(element(client, view(), { open: false }));
   assert.equal(client.calls.length, 0);
-  assert.equal(timer.mock.callCount(), 0);
   closed.unmount();
 
   render(element(client, view()));
-  assert.equal(timer.mock.calls[0].arguments[1], 10_000);
-  // The page's own refresh is automatic, so the Host keeps its rules.
-  await waitFor(() =>
-    assert.deepEqual(
-      client.calls.find(([kind]) => kind === "refresh"),
-      ["refresh", "1", false],
-    ),
-  );
   assert.ok(screen.getByText("You: Done"));
   assert.ok(screen.getByText("Select a member"));
   assert.equal(client.calls.filter(([kind]) => kind === "read").length, 0);
+  assert.equal(timer.mock.callCount(), 0);
 
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Please look")));
   await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
   await waitFor(() => assert.ok(screen.getByText("Please look")));
   assert.deepEqual(
@@ -454,39 +477,7 @@ test("the open inbox refreshes, and a conversation is read only when it is opene
   );
 });
 
-test("the timer follows only the open conversation even with zero unread, and a new connection starts over", async (t) => {
-  const timer = t.mock.method(window, "setInterval");
-  const user = userEvent.setup({ document });
-  const client = fakeClient({
-    pages: {
-      "ann:latest:null": { messages: [message("12", "in", "Can you review?")] },
-      "ann:after:12": { messages: [message("15", "in", "Any update?")] },
-    },
-  });
-  const initial = view();
-  initial.conversations[0] = { ...initial.conversations[0], latest: null };
-  const { rerender } = render(element(client, initial));
-  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
-  await waitFor(() =>
-    assert.equal(document.querySelectorAll(".inbox-bubble").length, 1),
-  );
-
-  rerender(element(client, { ...initial, unreadTotal: "0" }));
-  await timer.mock.calls[0].arguments[0]();
-  await waitFor(() =>
-    assert.equal(document.querySelectorAll(".inbox-bubble").length, 2),
-  );
-  assert.ok(
-    client.calls.some(
-      (call) => call[0] === "read" && call[3] === "after" && call[4] === "12",
-    ),
-  );
-
-  rerender(element(client, view({ binding: "2" })));
-  await waitFor(() => assert.ok(screen.getByText("Select a member")));
-});
-
-test("reopening a saved conversation refreshes receipts even when there are no new message ids", async () => {
+test("the open conversation reads what changed whenever its row's revision grows, until caught up", async () => {
   const user = userEvent.setup({ document });
   const sent = message("12", "out", "Delivered yesterday");
   const confirmed = {
@@ -500,19 +491,30 @@ test("reopening a saved conversation refreshes receipts even when there are no n
       },
     ],
   };
+  const later = {
+    ...message("15", "in", "Any update?"),
+    sentAtMs: at("2026-11-23T09:00:00Z"),
+  };
   const client = fakeClient({
     pages: {
-      "ann:latest:null": { messages: [sent] },
-      "ann:refresh:null": { messages: [confirmed] },
+      "ann:latest:null": { revision: "5", messages: [sent] },
+      "ann:changes:5": { revision: "6", messages: [confirmed] },
+      "ann:changes:6": { revision: "7", messages: [later] },
     },
   });
-  render(element(client, view()));
+  const initial = view();
+  const { rerender } = render(element(client, initial));
   await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
-  await waitFor(() =>
-    assert.equal(
-      document.querySelector(".inbox-message-receipt")?.dataset.read,
-      "true",
-    ),
+  await waitFor(() => assert.ok(screen.getByText("Delivered yesterday")));
+  const moved = view();
+  moved.conversations[0] = { ...moved.conversations[0], revision: "7" };
+  rerender(element(client, moved));
+  await waitFor(() => assert.ok(screen.getByText("Any update?")));
+  // A message seen again replaces the one shown: its receipt now says read.
+  assert.equal(screen.getAllByText("Delivered yesterday").length, 1);
+  assert.equal(
+    document.querySelector(".inbox-message-receipt").dataset.read,
+    "true",
   );
   assert.deepEqual(
     client.calls
@@ -520,10 +522,107 @@ test("reopening a saved conversation refreshes receipts even when there are no n
       .map((call) => call.slice(2)),
     [
       ["ann", "latest", null],
-      ["ann", "refresh", null],
+      ["ann", "changes", "5"],
+      ["ann", "changes", "6"],
     ],
   );
-  assert.equal(screen.getAllByText("Delivered yesterday").length, 1);
+  // The mirror started over: the newest page is read again.
+  client.readInboxConversation = async (binding, peerId, page) => {
+    client.calls.push(["read", binding, peerId, page.kind, null]);
+    return page.kind === "changes"
+      ? {
+          binding,
+          requestId: "99",
+          state: "ready",
+          peerId,
+          revision: "1",
+          messages: [],
+          hasEarlier: false,
+          complete: false,
+        }
+      : {
+          binding,
+          requestId: "98",
+          state: "ready",
+          peerId,
+          revision: "9",
+          messages: [later],
+          hasEarlier: false,
+          complete: true,
+        };
+  };
+  const reset = view();
+  reset.conversations[0] = { ...reset.conversations[0], revision: "9" };
+  rerender(element(client, reset));
+  await waitFor(() =>
+    assert.deepEqual(client.calls.at(-1).slice(2, 4), ["ann", "latest"]),
+  );
+  await waitFor(() =>
+    assert.equal(screen.queryByText("Delivered yesterday"), null),
+  );
+
+  rerender(element(client, view({ binding: "2" })));
+  await waitFor(() => assert.ok(screen.getByText("Select a member")));
+});
+
+test("an unreadable message shows one fixed line, and New stays until the conversation is left", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [
+          { ...message("12", "in", "Can you review?"), unread: true },
+          { ...unavailable("13"), unread: true },
+          unavailable("14", "credential"),
+        ],
+      },
+    },
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("1 message can’t be shown")));
+  assert.ok(
+    screen.getByText("1 message contained a device credential and is hidden"),
+  );
+  assert.equal(document.querySelectorAll(".inbox-new-badge").length, 2);
+  await user.click(screen.getByRole("button", { name: "Bob" }));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  // Opened again: still unread, so New again; it is about this visit.
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-new-badge").length, 2),
+  );
+});
+
+test("a row whose newest message cannot be shown says so", async () => {
+  const inbox = view();
+  inbox.conversations[0] = {
+    ...inbox.conversations[0],
+    latest: {
+      ...inbox.conversations[0].latest,
+      direction: null,
+      preview: "",
+      unavailable: "invalid",
+    },
+  };
+  render(element(fakeClient(), inbox));
+  assert.ok(screen.getByText("1 message can’t be shown"));
+});
+
+test("a mirror kept only for this run, a full disk and a missing store each say so", async () => {
+  const { rerender } = render(
+    element(fakeClient(), view({ storage: "temporary" })),
+  );
+  assert.ok(
+    screen.getByText("Messages from this run won’t be kept on this device"),
+  );
+  rerender(element(fakeClient(), view({ storage: "full" })));
+  assert.ok(
+    screen.getByText("This device’s disk is full; messages stopped syncing"),
+  );
+  rerender(element(fakeClient(), view({ storage: "failed" })));
+  assert.ok(screen.getByText("The local message store isn’t available"));
+  rerender(element(fakeClient(), view()));
+  assert.equal(document.querySelector("[data-storage]"), null);
 });
 
 test("the conversation list asks for earlier conversations at its end", async () => {
@@ -569,8 +668,10 @@ test("what the user sent to themself is the Me conversation", async () => {
               direction: "self",
               preview: "Remember the demo",
               sentAtMs: at("2026-11-23T09:00:00Z"),
+              unavailable: null,
             },
             lastAtMs: null,
+            revision: "1",
           },
         ],
       }),
@@ -609,7 +710,7 @@ test("messages show new marks, sending agents and read receipts; unread rows sho
     pages: {
       "ann:latest:null": {
         messages: [
-          { ...message("31", "in", "From my agent"), isNew: true },
+          { ...message("31", "in", "From my agent"), unread: true },
           {
             ...message("32", "in", "Automated"),
             fromAgent: "claude-code@box",
@@ -634,6 +735,7 @@ test("messages show new marks, sending agents and read receipts; unread rows sho
             unread: "1",
             latest: null,
             lastAtMs: at("2026-11-20T10:00:00Z"),
+            revision: "0",
           },
         ],
       }),
@@ -852,16 +954,16 @@ for (const clicked of ["1", "2"]) {
   );
 }
 
-test("a reply is sent once, shown from the newer messages, and retried under the same request key", async () => {
+test("a reply is sent once, shown at once, and retried under the same request key", async () => {
   const user = userEvent.setup({ document });
   let release;
   const gate = new Promise((resolve) => (release = resolve));
   const client = fakeClient({
     sendGate: gate,
     sendStates: ["failed", "sent"],
+    echo: message("13", "out", "Looking now"),
     pages: {
       "ann:latest:null": { messages: [message("12", "in", "Can you review?")] },
-      "ann:after:12": { messages: [message("13", "out", "Looking now")] },
     },
   });
   const initial = view();
@@ -908,13 +1010,10 @@ test("a reply is sent once, shown from the newer messages, and retried under the
   const sends = client.calls.filter(([kind]) => kind === "send");
   assert.equal(sends.length, 2);
   assert.equal(sends[1][4], first[4]);
-  // Sent: the box empties and the newer messages are read.
+  // Sent: the box empties and the message shows before the sync brings
+  // it; nothing is read for it.
   assert.equal(box.value, "");
-  assert.ok(
-    client.calls.some(
-      (call) => call[0] === "read" && call[3] === "after" && call[4] === "12",
-    ),
-  );
+  assert.equal(client.calls.filter(([kind]) => kind === "read").length, 1);
   assert.equal(document.querySelector(".inbox-composer-failure"), null);
 });
 
@@ -955,17 +1054,12 @@ test("the searchable directory keeps recent conversations first and opens an emp
   const user = userEvent.setup({ document });
   const client = fakeClient({
     people: [
-      { username: "cy", name: "Cy", online: null },
-      { username: "ann_u", name: "Ann", online: true },
-      { username: "alex", name: "Alex", online: false },
+      { peerId: "cy-id", username: "cy", name: "Cy" },
+      { peerId: "ann", username: "ann_u", name: "Ann" },
+      { peerId: "alex-id", username: "alex", name: "Alex" },
     ],
     sendStates: ["failed", "sent"],
-    conversation: { peerId: "alex-id", name: "Alex" },
-    pages: {
-      "alex-id:refresh:null": {
-        messages: [message("40", "out", "Hello Alex")],
-      },
-    },
+    echo: message("40", "out", "Hello Alex"),
   });
   const { rerender } = render(element(client, view()));
   const names = () =>
@@ -986,7 +1080,7 @@ test("the searchable directory keeps recent conversations first and opens an emp
   await user.click(screen.getByRole("button", { name: "Alex" }));
   assert.deepEqual(
     client.calls.filter(([kind]) => kind === "read"),
-    [["read", "1", "@alex", "latest", null]],
+    [["read", "1", "alex-id", "latest", null]],
   );
   assert.deepEqual(names(), ["Ann", "Bob", "Alex", "Cy"]);
   assert.equal(document.querySelectorAll(".inbox-bubble").length, 0);
@@ -998,7 +1092,12 @@ test("the searchable directory keeps recent conversations first and opens an emp
   await screen.findByText("Hello Alex");
   const sends = client.calls.filter(([kind]) => kind === "send");
   assert.equal(sends.length, 2);
-  assert.deepEqual(sends[0].slice(0, 4), ["send", "1", "@alex", "Hello Alex"]);
+  assert.deepEqual(sends[0].slice(0, 4), [
+    "send",
+    "1",
+    "alex-id",
+    "Hello Alex",
+  ]);
   assert.equal(sends[1][4], sends[0][4]);
   const next = view();
   next.conversations.unshift({
@@ -1017,15 +1116,12 @@ test("the searchable directory keeps recent conversations first and opens an emp
   assert.equal(client.calls.filter(([kind]) => kind === "people").length, 1);
 });
 
-test("a directory member with remote history resolves to their own conversation before replying", async () => {
+test("a directory member opens by id, and a reply goes to that id", async () => {
   const user = userEvent.setup({ document });
   const client = fakeClient({
-    people: [{ username: "ann2", name: "Ann", online: false }],
+    people: [{ peerId: "42", username: "ann2", name: "Ann" }],
     pages: {
-      "@ann2:latest:null": {
-        peerId: "42",
-        messages: [message("41", "in", "Older exchange")],
-      },
+      "42:latest:null": { messages: [message("41", "in", "Older exchange")] },
     },
   });
   render(element(client, view()));
@@ -1040,13 +1136,6 @@ test("a directory member with remote history resolves to their own conversation 
     client.calls.filter(([kind]) => kind === "send")[0].slice(0, 4),
     ["send", "1", "42", "Reply"],
   );
-  assert.deepEqual(client.calls.filter(([kind]) => kind === "read").at(-1), [
-    "read",
-    "1",
-    "42",
-    "after",
-    "41",
-  ]);
 });
 
 test("leaving a conversation while it sends keeps its reply box, and the answer lands only in that attempt", async () => {
@@ -1110,8 +1199,7 @@ test("switching connections drops the selected member and ignores a late send an
   const gate = new Promise((resolve) => (release = resolve));
   const client = fakeClient({
     sendGate: gate,
-    people: [{ username: "bob", name: "Bob Li", online: null }],
-    conversation: { peerId: "bob-id", name: "Bob Li" },
+    people: [{ peerId: "bob-id", username: "bob", name: "Bob Li" }],
   });
   const { rerender } = render(element(client, view()));
   await user.click(await screen.findByRole("button", { name: /Bob Li/ }));
@@ -1130,14 +1218,14 @@ test("switching connections drops the selected member and ignores a late send an
   assert.ok(screen.getByText("Select a member"));
   assert.deepEqual(
     client.calls.filter(([kind]) => kind === "read"),
-    [["read", "1", "@bob", "latest", null]],
+    [["read", "1", "bob-id", "latest", null]],
   );
 });
 
 test("a namesake remains searchable and the existing Me history has its own recipient", async () => {
   const user = userEvent.setup({ document });
   const client = fakeClient({
-    people: [{ username: "colleague", name: "Zhu", online: true }],
+    people: [{ peerId: "colleague-id", username: "colleague", name: "Zhu" }],
   });
   const inbox = view();
   inbox.conversations = [
@@ -1390,4 +1478,188 @@ test("task controls keep draft choice separate from default session and verified
   await user.click(confirm);
   saveLink.resolve();
   await waitFor(() => assert.deepEqual(opened, [["1"], ["3"]]));
+});
+
+/** Lays the transcript out: each row's box, and the scroll area's. */
+function layout(rows, view = { top: 0, bottom: 400 }) {
+  const scroll = document.querySelector(".inbox-transcript-scroll");
+  scroll.getBoundingClientRect = () => ({
+    top: view.top,
+    bottom: view.bottom,
+    height: view.bottom - view.top,
+  });
+  for (const row of document.querySelectorAll("[data-seen-id]")) {
+    const box = rows[row.dataset.seenId] ?? { top: -1000, bottom: -900 };
+    row.getBoundingClientRect = () => ({
+      top: box.top,
+      bottom: box.bottom,
+      height: box.bottom - box.top,
+    });
+  }
+  scroll.dispatchEvent(new window.Event("scroll"));
+}
+
+function marks(client) {
+  return client.calls.filter(([kind]) => kind === "mark");
+}
+
+test("what is seen is marked read a moment later, through the latest row seen, and never further back", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [
+          { ...message("10", "in", "First"), unread: true },
+          { ...message("11", "in", "Second"), unread: true },
+          { ...message("12", "in", "Third"), unread: true },
+        ],
+      },
+    },
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Third")));
+  // Only the first two rows show.
+  layout({ 10: { top: 0, bottom: 100 }, 11: { top: 100, bottom: 200 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "11"]),
+  );
+  // Scrolling down shows the third: the mark moves on.
+  layout({ 11: { top: 0, bottom: 100 }, 12: { top: 100, bottom: 200 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "12"]),
+  );
+  const count = marks(client).length;
+  // Scrolling back up never moves it back.
+  layout({ 10: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, count);
+});
+
+test("nothing is marked unless the page shows in front and the row is in view", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [{ ...message("10", "in", "Hidden"), unread: true }],
+      },
+    },
+  });
+  const { rerender } = render(element(client, view({ foreground: false })));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Hidden")));
+  layout({ 10: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+  // Back in front, but the row is out of view.
+  layout({ 10: { top: 500, bottom: 600 } });
+  rerender(element(client, view()));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+  // A long message counts once half the view is it, or its bottom shows.
+  layout({ 10: { top: -1000, bottom: 250 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "10"]),
+  );
+});
+
+test("a conversation MetaTeam still counts unread is marked when seen even if nothing here is unread, placeholders included", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": { messages: [unavailable("20")] },
+    },
+    echo: message("21", "out", "Mine"),
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("1 message can’t be shown")));
+  layout({ 20: { top: 0, bottom: 50 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "20"]),
+  );
+  // A sent message shown early is never what is marked through.
+  await user.type(
+    screen.getByRole("textbox", { name: "Message Ann" }),
+    "Mine{Enter}",
+  );
+  await waitFor(() => assert.ok(screen.getByText("Mine")));
+  assert.equal(document.querySelector('[data-seen-id="21"]'), null);
+});
+
+test("a mark the Host did not take goes again when the page next shows; one that took is not repeated once the count clears", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [{ ...message("10", "in", "Once"), unread: true }],
+      },
+    },
+    markOutcomes: ["rejected"],
+  });
+  const { rerender } = render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Once")));
+  layout({ 10: { top: 0, bottom: 100 } });
+  await waitFor(() => assert.equal(marks(client).length, 1));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  rerender(element(client, view({ foreground: false })));
+  rerender(element(client, view()));
+  await waitFor(() => assert.equal(marks(client).length, 2));
+  // MetaTeam no longer counts it: nothing goes again.
+  rerender(
+    element(
+      client,
+      view({
+        unreadTotal: "0",
+        conversations: [
+          {
+            peerId: "ann",
+            username: "ann_u",
+            name: "Ann",
+            unread: "0",
+            latest: {
+              id: "10",
+              direction: "in",
+              preview: "Once",
+              sentAtMs: at("2026-11-23T08:00:00Z"),
+              unavailable: null,
+            },
+            lastAtMs: at("2026-11-23T08:00:00Z"),
+            revision: "1",
+          },
+        ],
+      }),
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 2);
+});
+
+test("with nothing unread here or on MetaTeam, seeing marks nothing", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: { "bob:latest:null": { messages: [message("9", "out", "Done")] } },
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Bob" }));
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-bubble").length, 1),
+  );
+  layout({ 9: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+});
+
+test("a row is seen when half of it shows, when it fills half the view, or when its bottom edge is in view", () => {
+  const { rowSeen } = inboxModule;
+  const view = { top: 0, bottom: 400, height: 400 };
+  const row = (top, bottom) => ({ top, bottom, height: bottom - top });
+  assert.equal(rowSeen(row(350, 450), view), true);
+  assert.equal(rowSeen(row(380, 480), view), false);
+  assert.equal(rowSeen(row(-1000, 250), view), true);
+  assert.equal(rowSeen(row(-1000, 100), view), true);
+  assert.equal(rowSeen(row(-1000, 2000), view), true);
+  assert.equal(rowSeen(row(-200, -100), view), false);
+  assert.equal(rowSeen(row(500, 600), view), false);
 });

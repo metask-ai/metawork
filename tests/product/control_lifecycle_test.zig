@@ -6549,7 +6549,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     control.inbox.start(true);
     _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
     const binding = control.inbox.binding;
-    _ = try control.inbox.setOwner(binding, try .init("member"));
+    _ = try control.inbox.confirmMember(binding, try .init("member"));
     var source: product_control.HandoffSource = .{ .binding = binding, .account = &control.inbox.account_scope.?, .referenced = "101", .canonical = "104" };
     try std.testing.expect(control.inbox.recordDetail(binding, try .init(source.referenced), try .init(source.canonical)));
     try control.changeHandoff(source, .link, prior);
@@ -6608,7 +6608,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try control.changeHandoff(source, .prefer, id);
 
     const previous_account = control.inbox.account_scope.?;
-    _ = try control.inbox.setOwner(binding, try .init("another-member"));
+    _ = try control.inbox.confirmMember(binding, try .init("another-member"));
     try std.testing.expectError(error.HandoffConflict, control.listHandoff(a, binding, &previous_account, "109"));
     const other = try control.listHandoff(a, binding, &control.inbox.account_scope.?, "109");
     defer a.free(other);

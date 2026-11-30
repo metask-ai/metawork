@@ -205,7 +205,8 @@ const App = struct {
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
     inbox_transport: ?inbox_http.Adapter = null,
-    inbox_database: ?@import("metawork_storage_sql").Database = null,
+    /// Where the inbox keeps its mirror of MetaTeam messages.
+    inbox_directory: ?[]const u8 = null,
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     history_restore_owner: ?*app_stores.Stores = null,
@@ -459,15 +460,15 @@ const App = struct {
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .management = control_storage.inboxManagement(),
-                .database = self.inbox_database,
+                .mirror_place = if (self.inbox_directory) |directory| .{ .directory = directory } else .memory,
                 .transport = self.inbox_transport.?.transport(),
                 .retire_fn = inbox_http.Adapter.retire,
                 .retire_context = &self.inbox_transport.?,
                 .source = self.inbox_source.?.source(),
-                .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
             self.inbox.?.start(native_runtime.app_active);
-            self.dispatcher.?.setInboxHost(.{ .context = self, .refresh_fn = refreshInbox, .load_earlier_fn = loadEarlierInbox, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
+            self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
     }
@@ -484,13 +485,17 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.openWebsite() else false;
     }
-    fn refreshInbox(context: *anyopaque, binding: u64, explicit: bool) product_inbox.CommandOutcome {
+    fn retryInbox(context: *anyopaque, binding: u64) product_inbox.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
-        return if (self.inbox) |*coordinator| coordinator.refresh(binding, explicit) else .unavailable;
+        return if (self.inbox) |*coordinator| coordinator.retry(binding) else .unavailable;
     }
     fn cancelInboxReads(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
         if (self.inbox) |*coordinator| coordinator.cancelReads();
+    }
+    fn markInboxRead(context: *anyopaque, binding: u64, peer: []const u8, up_to: []const u8) product_inbox.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.inbox) |*coordinator| coordinator.markRead(binding, peer, up_to) else .unavailable;
     }
     fn loadEarlierInbox(context: *anyopaque, binding: u64) product_inbox.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1084,7 +1089,7 @@ pub fn run(init: std.process.Init) !void {
     var stores_state: app_stores.Stores = undefined;
     stores_state.init(init.io, std.heap.c_allocator, &paths_state);
     defer stores_state.deinit();
-    app.inbox_database = if (stores_state.inbox) |db| db.capability() else null;
+    app.inbox_directory = paths_state.dataDir();
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -1670,6 +1675,7 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
 
 test {
     _ = @import("app/history_store.zig");
+    _ = @import("app/message_cache.zig");
 }
 
 test "main-loop wake consumes catalog completion and fairly schedules MCP recovery and candidates" {

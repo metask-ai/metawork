@@ -238,6 +238,8 @@ export type InboxViewWire = {
   accountScope: string | null;
   binding: string;
   state: "unavailable" | "checking" | "ready" | "reauthorize" | "unreachable";
+  storage: "persistent" | "temporary" | "full" | "failed";
+  foreground: boolean;
   unreadTotal: string | null;
   syncedAtMs: string | null;
   conversations: readonly {
@@ -247,11 +249,13 @@ export type InboxViewWire = {
     unread: string;
     latest: {
       id: string;
-      direction: "in" | "out" | "self";
+      direction: "in" | "out" | "self" | null;
       preview: string;
       sentAtMs: string;
+      unavailable: "invalid" | "credential" | null;
     } | null;
     lastAtMs: string | null;
+    revision: string;
   }[];
   conversationsLoaded: boolean;
   loadingConversations: boolean;
@@ -289,6 +293,8 @@ export function decodeInboxViewWire(
     "accountScope",
     "binding",
     "state",
+    "storage",
+    "foreground",
     "unreadTotal",
     "syncedAtMs",
     "conversations",
@@ -310,6 +316,13 @@ export function decodeInboxViewWire(
       "reauthorize",
       "unreachable",
     ] as const),
+    storage: enumValue(item.storage, path + ".storage", [
+      "persistent",
+      "temporary",
+      "full",
+      "failed",
+    ] as const),
+    foreground: booleanValue(item.foreground, path + ".foreground"),
     unreadTotal:
       item.unreadTotal === null
         ? null
@@ -330,6 +343,7 @@ export function decodeInboxViewWire(
             "unread",
             "latest",
             "lastAtMs",
+            "revision",
           ]);
           return {
             peerId: stringValue(item.peerId, path + ".peerId"),
@@ -348,25 +362,37 @@ export function decodeInboxViewWire(
                       "direction",
                       "preview",
                       "sentAtMs",
+                      "unavailable",
                     ]);
                     return {
                       id: stringValue(item.id, path + ".id"),
-                      direction: enumValue(
-                        item.direction,
-                        path + ".direction",
-                        ["in", "out", "self"] as const,
-                      ),
+                      direction:
+                        item.direction === null
+                          ? null
+                          : enumValue(item.direction, path + ".direction", [
+                              "in",
+                              "out",
+                              "self",
+                            ] as const),
                       preview: stringValue(item.preview, path + ".preview"),
                       sentAtMs: u64WireInteger(
                         item.sentAtMs,
                         path + ".sentAtMs",
                       ),
+                      unavailable:
+                        item.unavailable === null
+                          ? null
+                          : enumValue(item.unavailable, path + ".unavailable", [
+                              "invalid",
+                              "credential",
+                            ] as const),
                     };
                   })(item.latest, path + ".latest"),
             lastAtMs:
               item.lastAtMs === null
                 ? null
                 : u64WireInteger(item.lastAtMs, path + ".lastAtMs"),
+            revision: u64WireInteger(item.revision, path + ".revision"),
           };
         })(entry, entryPath),
     ),
@@ -431,13 +457,16 @@ export type InboxConversationPageWire = {
     | "not_found"
     | "failed";
   peerId: string;
+  revision: string;
   messages: readonly {
     id: string;
-    direction: "in" | "out" | "self";
-    fromPeerId: string;
-    fromName: string;
+    kind: "message" | "unavailable";
+    unavailableReason: "invalid" | "credential" | null;
+    direction: "in" | "out" | "self" | null;
+    fromPeerId: string | null;
+    fromName: string | null;
     fromAgent: string | null;
-    isNew: boolean;
+    unread: boolean;
     recipients: readonly {
       peerId: string;
       name: string;
@@ -461,6 +490,7 @@ export function decodeInboxConversationPageWire(
     "requestId",
     "state",
     "peerId",
+    "revision",
     "messages",
     "hasEarlier",
     "complete",
@@ -479,6 +509,7 @@ export function decodeInboxConversationPageWire(
       "failed",
     ] as const),
     peerId: stringValue(item.peerId, path + ".peerId"),
+    revision: u64WireInteger(item.revision, path + ".revision"),
     messages: arrayValue(
       item.messages,
       path + ".messages",
@@ -486,11 +517,13 @@ export function decodeInboxConversationPageWire(
         ((value: unknown, path: string) => {
           const item = object(value, path, [
             "id",
+            "kind",
+            "unavailableReason",
             "direction",
             "fromPeerId",
             "fromName",
             "fromAgent",
-            "isNew",
+            "unread",
             "recipients",
             "text",
             "truncated",
@@ -499,18 +532,39 @@ export function decodeInboxConversationPageWire(
           ]);
           return {
             id: stringValue(item.id, path + ".id"),
-            direction: enumValue(item.direction, path + ".direction", [
-              "in",
-              "out",
-              "self",
+            kind: enumValue(item.kind, path + ".kind", [
+              "message",
+              "unavailable",
             ] as const),
-            fromPeerId: stringValue(item.fromPeerId, path + ".fromPeerId"),
-            fromName: stringValue(item.fromName, path + ".fromName"),
+            unavailableReason:
+              item.unavailableReason === null
+                ? null
+                : enumValue(
+                    item.unavailableReason,
+                    path + ".unavailableReason",
+                    ["invalid", "credential"] as const,
+                  ),
+            direction:
+              item.direction === null
+                ? null
+                : enumValue(item.direction, path + ".direction", [
+                    "in",
+                    "out",
+                    "self",
+                  ] as const),
+            fromPeerId:
+              item.fromPeerId === null
+                ? null
+                : stringValue(item.fromPeerId, path + ".fromPeerId"),
+            fromName:
+              item.fromName === null
+                ? null
+                : stringValue(item.fromName, path + ".fromName"),
             fromAgent:
               item.fromAgent === null
                 ? null
                 : stringValue(item.fromAgent, path + ".fromAgent"),
-            isNew: booleanValue(item.isNew, path + ".isNew"),
+            unread: booleanValue(item.unread, path + ".unread"),
             recipients: arrayValue(
               item.recipients,
               path + ".recipients",
@@ -955,10 +1009,25 @@ export type InboxSendResultWire = {
     | "not_found"
     | "rejected"
     | "failed";
-  sent: readonly string[];
-  conversation: {
-    peerId: string;
-    name: string;
+  message: {
+    id: string;
+    kind: "message" | "unavailable";
+    unavailableReason: "invalid" | "credential" | null;
+    direction: "in" | "out" | "self" | null;
+    fromPeerId: string | null;
+    fromName: string | null;
+    fromAgent: string | null;
+    unread: boolean;
+    recipients: readonly {
+      peerId: string;
+      name: string;
+      read: boolean;
+      readAtMs: string | null;
+    }[];
+    text: string;
+    truncated: boolean;
+    sentAtMs: string;
+    taskIds: readonly string[];
   } | null;
 };
 export function decodeInboxSendResultWire(
@@ -969,8 +1038,7 @@ export function decodeInboxSendResultWire(
     "binding",
     "requestId",
     "state",
-    "sent",
-    "conversation",
+    "message",
   ]);
   return {
     binding: u64WireInteger(item.binding, path + ".binding"),
@@ -987,21 +1055,93 @@ export function decodeInboxSendResultWire(
       "rejected",
       "failed",
     ] as const),
-    sent: arrayValue(
-      item.sent,
-      path + ".sent",
-      (entry: unknown, entryPath: string) => stringValue(entry, entryPath),
-    ),
-    conversation:
-      item.conversation === null
+    message:
+      item.message === null
         ? null
         : ((value: unknown, path: string) => {
-            const item = object(value, path, ["peerId", "name"]);
+            const item = object(value, path, [
+              "id",
+              "kind",
+              "unavailableReason",
+              "direction",
+              "fromPeerId",
+              "fromName",
+              "fromAgent",
+              "unread",
+              "recipients",
+              "text",
+              "truncated",
+              "sentAtMs",
+              "taskIds",
+            ]);
             return {
-              peerId: stringValue(item.peerId, path + ".peerId"),
-              name: stringValue(item.name, path + ".name"),
+              id: stringValue(item.id, path + ".id"),
+              kind: enumValue(item.kind, path + ".kind", [
+                "message",
+                "unavailable",
+              ] as const),
+              unavailableReason:
+                item.unavailableReason === null
+                  ? null
+                  : enumValue(
+                      item.unavailableReason,
+                      path + ".unavailableReason",
+                      ["invalid", "credential"] as const,
+                    ),
+              direction:
+                item.direction === null
+                  ? null
+                  : enumValue(item.direction, path + ".direction", [
+                      "in",
+                      "out",
+                      "self",
+                    ] as const),
+              fromPeerId:
+                item.fromPeerId === null
+                  ? null
+                  : stringValue(item.fromPeerId, path + ".fromPeerId"),
+              fromName:
+                item.fromName === null
+                  ? null
+                  : stringValue(item.fromName, path + ".fromName"),
+              fromAgent:
+                item.fromAgent === null
+                  ? null
+                  : stringValue(item.fromAgent, path + ".fromAgent"),
+              unread: booleanValue(item.unread, path + ".unread"),
+              recipients: arrayValue(
+                item.recipients,
+                path + ".recipients",
+                (entry: unknown, entryPath: string) =>
+                  ((value: unknown, path: string) => {
+                    const item = object(value, path, [
+                      "peerId",
+                      "name",
+                      "read",
+                      "readAtMs",
+                    ]);
+                    return {
+                      peerId: stringValue(item.peerId, path + ".peerId"),
+                      name: stringValue(item.name, path + ".name"),
+                      read: booleanValue(item.read, path + ".read"),
+                      readAtMs:
+                        item.readAtMs === null
+                          ? null
+                          : u64WireInteger(item.readAtMs, path + ".readAtMs"),
+                    };
+                  })(entry, entryPath),
+              ),
+              text: stringValue(item.text, path + ".text"),
+              truncated: booleanValue(item.truncated, path + ".truncated"),
+              sentAtMs: u64WireInteger(item.sentAtMs, path + ".sentAtMs"),
+              taskIds: arrayValue(
+                item.taskIds,
+                path + ".taskIds",
+                (entry: unknown, entryPath: string) =>
+                  stringValue(entry, entryPath),
+              ),
             };
-          })(item.conversation, path + ".conversation"),
+          })(item.message, path + ".message"),
   };
 }
 export type InboxPeopleWire = {
@@ -1016,9 +1156,9 @@ export type InboxPeopleWire = {
     | "not_found"
     | "failed";
   people: readonly {
-    username: string;
+    peerId: string;
+    username: string | null;
     name: string;
-    online: boolean | null;
   }[];
 };
 export function decodeInboxPeopleWire(
@@ -1043,14 +1183,14 @@ export function decodeInboxPeopleWire(
       path + ".people",
       (entry: unknown, entryPath: string) =>
         ((value: unknown, path: string) => {
-          const item = object(value, path, ["username", "name", "online"]);
+          const item = object(value, path, ["peerId", "username", "name"]);
           return {
-            username: stringValue(item.username, path + ".username"),
-            name: stringValue(item.name, path + ".name"),
-            online:
-              item.online === null
+            peerId: stringValue(item.peerId, path + ".peerId"),
+            username:
+              item.username === null
                 ? null
-                : booleanValue(item.online, path + ".online"),
+                : stringValue(item.username, path + ".username"),
+            name: stringValue(item.name, path + ".name"),
           };
         })(entry, entryPath),
     ),

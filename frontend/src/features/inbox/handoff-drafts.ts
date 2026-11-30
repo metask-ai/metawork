@@ -104,7 +104,7 @@ export function matchingDrafts(
 export function quoteMessage(message: InboxMessage, taskId: string) {
   const clean = (s: string) =>
     s.replace(/[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]+/g, " ");
-  const sender = clean(message.fromName || message.fromPeerId);
+  const sender = clean(message.fromName || message.fromPeerId || "");
   const date = new Date(Number(message.sentAtMs));
   const header = [
     sender,

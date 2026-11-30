@@ -259,6 +259,13 @@ export const enUS = {
   "inbox.list_separator": ", ",
   "inbox.message_truncated":
     "This message is too long; only its beginning is shown.",
+  "inbox.message_unavailable_invalid": "1 message can’t be shown",
+  "inbox.message_unavailable_credential":
+    "1 message contained a device credential and is hidden",
+  "inbox.storage_temporary":
+    "Messages from this run won’t be kept on this device",
+  "inbox.storage_full": "This device’s disk is full; messages stopped syncing",
+  "inbox.storage_failed": "The local message store isn’t available",
   "inbox.attachment_unknown": "Linked item #{id}",
   "inbox.attachment_task": "Task #{id}",
   "inbox.attachment_file": "File #{id}",

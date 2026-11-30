@@ -24,7 +24,6 @@ export type InboxSendResult = InboxSendResultWire;
 export type InboxPeople = InboxPeopleWire;
 export type InboxMember = InboxPeople["people"][number];
 /** A message goes to an open conversation or to a member picked by username. */
-export type InboxSendTarget = { peerId: string } | { username: string };
 export type InboxCommandOutcome = "accepted" | "rejected" | "unavailable";
 /**
  * The system-notification strings the Host holds on our behalf. It raises the

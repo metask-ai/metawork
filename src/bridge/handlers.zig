@@ -261,20 +261,23 @@ pub const InboxBinding = struct {
     binding: []const u8,
 };
 
-pub const InboxRefresh = struct {
+/// The user saw the conversation `peerId` through the message `upToId`.
+pub const InboxMarkRead = struct {
     binding: []const u8,
-    /// The user's own retry; an automatic refresh keeps the background rules.
-    explicit: bool,
+    peerId: []const u8,
+    upToId: []const u8,
 };
 
+/// `page` is `latest`, `before` with `anchorId`, or `changes` with
+/// `sinceRevision`; the other one of the two is null.
 pub const InboxConversationRead = struct {
     generation: []const u8,
     binding: []const u8,
     requestId: []const u8,
-    peerId: ?[]const u8 = null,
-    username: ?[]const u8 = null,
+    peerId: []const u8,
     page: []const u8,
     anchorId: ?[]const u8,
+    sinceRevision: ?[]const u8,
 };
 
 pub const InboxTaskRead = struct {
@@ -284,16 +287,15 @@ pub const InboxTaskRead = struct {
     taskId: []const u8,
 };
 
-/// One message: to a conversation the Renderer has open (`peerId`, the Host
-/// decides the address), or to a member picked by `username` for a new
-/// conversation. Exactly one is present. `requestKey` is the request
-/// identity MetaTeam deduplicates by, sent again only by the user's retry.
+/// One message to a conversation the Renderer can name: one in the list, a
+/// member of the directory, or `me`; the Host decides the address.
+/// `requestKey` is the request identity MetaTeam deduplicates by, sent again
+/// only by the user's retry.
 pub const InboxSend = struct {
     generation: []const u8,
     binding: []const u8,
     requestId: []const u8,
-    peerId: ?[]const u8,
-    username: ?[]const u8,
+    peerId: []const u8,
     text: []const u8,
     requestKey: []const u8,
 };

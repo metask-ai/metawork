@@ -49,7 +49,6 @@ import type {
   HandoffCreate,
   InboxFileOpen,
   InboxSendResult,
-  InboxSendTarget,
   InboxPeople,
 } from "./contracts.ts";
 import {
@@ -334,10 +333,19 @@ export class BridgeClient {
       await this.invoke(commands.updatesOpenWebsite, {}),
     );
   }
-  /** Asks the Host for the unread facts and newer conversations now. */
-  async refreshInbox(binding: string, explicit: boolean) {
+  /** The user's retry: every delay goes and MetaTeam is asked at once. */
+  async retryInbox(binding: string) {
     return decodeInboxCommandResult(
-      await this.invoke(commands.inboxRefresh, { binding, explicit }),
+      await this.invoke(commands.inboxRetry, { binding }),
+    );
+  }
+  /**
+   * The user saw this conversation through `upToId`. The Host decides
+   * whether and when MetaTeam marks it read.
+   */
+  async markInboxRead(binding: string, peerId: string, upToId: string) {
+    return decodeInboxCommandResult(
+      await this.invoke(commands.inboxMarkRead, { binding, peerId, upToId }),
     );
   }
   /** Extends the conversation list with earlier conversations. */
@@ -357,14 +365,16 @@ export class BridgeClient {
     };
   }
   /**
-   * One page of a conversation the user opened: the latest messages, the
-   * ones before `anchorId`, or the ones after it.
+   * One page of a conversation from the Host's mirror: the newest messages,
+   * the ones before `anchorId`, or what changed since `sinceRevision`.
    */
   async readInboxConversation(
     binding: string,
-    target: string | { username: string },
-    page: "latest" | "refresh" | "before" | "after",
-    anchorId: string | null,
+    peerId: string,
+    page:
+      | { kind: "latest" }
+      | { kind: "before"; anchorId: string }
+      | { kind: "changes"; sinceRevision: string },
   ): Promise<InboxConversationPage> {
     const { generation, requestId } = this.inboxRequest();
     const result = decodeInboxConversationPage(
@@ -372,19 +382,16 @@ export class BridgeClient {
         generation,
         binding,
         requestId,
-        ...(typeof target === "string" ? { peerId: target } : target),
-        page,
-        anchorId,
+        peerId,
+        page: page.kind,
+        anchorId: page.kind === "before" ? page.anchorId : null,
+        sinceRevision: page.kind === "changes" ? page.sinceRevision : null,
       }),
     );
     if (
       result.binding !== binding ||
       result.requestId !== requestId ||
-      ((typeof target === "string" ||
-        result.state !== "ready" ||
-        !result.messages.length) &&
-        result.peerId !==
-          (typeof target === "string" ? target : target.username))
+      result.peerId !== peerId
     )
       throw new RendererBridgeContractError(
         "invalid_response",
@@ -414,13 +421,14 @@ export class BridgeClient {
     return result;
   }
   /**
-   * Sends one message in an open conversation. `requestKey` identifies the
-   * message to MetaTeam: a retry of the same message passes the same key,
-   * so MetaTeam takes it at most once.
+   * Sends one message to a conversation: one in the list, a member of the
+   * directory, or `me`. `requestKey` identifies the message to MetaTeam: a
+   * retry of the same message passes the same key, so MetaTeam takes it at
+   * most once.
    */
   async sendInboxMessage(
     binding: string,
-    to: InboxSendTarget,
+    peerId: string,
     text: string,
     requestKey: string,
   ): Promise<InboxSendResult> {
@@ -430,8 +438,7 @@ export class BridgeClient {
         generation,
         binding,
         requestId,
-        peerId: "peerId" in to ? to.peerId : null,
-        username: "username" in to ? to.username : null,
+        peerId,
         text,
         requestKey,
       }),

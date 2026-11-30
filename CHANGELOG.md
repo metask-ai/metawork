@@ -9,6 +9,7 @@
 ### Changed
 
 - 重新开放消息入口（MetaTeam 收件箱）。
+- 收件箱改用 MetaTeam `/open/v1` 接口：读取不再把消息标为已读，消息在前台看到后才标为已读；消息同步进本机镜像 `message.sqlite`；首次同步与不带 limit 的向后同步走 HTTP 引擎新增的常驻通道，按空闲而不按总时长约束。
 - Product 历史库 schema 升到 17，记录上传附件的原件身份；旧版本打开新库会判为不兼容。
 - Renderer 新增直接依赖 `unified` 与 `remark-parse`，用于在对话文件选择器中找出回复提到的文件。
 

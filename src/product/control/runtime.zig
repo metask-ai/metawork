@@ -4351,7 +4351,7 @@ pub const Runtime = struct {
     }
 
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
-        if (!self.inbox.accepts(binding) or self.inbox.state == .reauthorize or self.inbox.account_scope == null or
+        if (!self.inbox.accepts(binding) or self.inbox.state() == .reauthorize or self.inbox.account_scope == null or
             !std.mem.eql(u8, &self.inbox.account_scope.?, account)) return error.HandoffConflict;
     }
 
@@ -10763,102 +10763,23 @@ pub const Runtime = struct {
     }
 
     pub fn inboxManagement(self: *Runtime) inbox.Management {
-        return .{
-            .context = self,
-            .start_fn = inboxStart,
-            .bind_fn = inboxBind,
-            .binding_failed_fn = inboxBindingFailed,
-            .current_binding_fn = inboxCurrentBinding,
-            .set_active_fn = inboxSetActive,
-            .next_poll_fn = inboxNextPoll,
-            .begin_poll_fn = inboxBeginPoll,
-            .messages_marked_read_fn = inboxMessagesMarkedRead,
-            .complete_poll_fn = inboxCompletePoll,
-            .request_refresh_fn = inboxRequestRefresh,
-            .request_earlier_fn = inboxRequestEarlier,
-            .begin_list_fn = inboxBeginList,
-            .complete_list_fn = inboxCompleteList,
-            .knows_peer_fn = inboxKnowsPeer,
-            .set_owner_fn = inboxSetOwner,
-            .record_detail_fn = inboxRecordDetail,
-            .accepts_fn = inboxAccepts,
-            .peer_address_fn = inboxPeerAddress,
-            .complete_conversation_fn = inboxCompleteConversation,
-            .stop_fn = inboxStop,
-        };
+        return .{ .context = self, .call_fn = inboxCall, .record_detail_fn = inboxRecordDetail };
     }
 
     fn inboxOwner(context: *anyopaque) *Runtime {
         return @ptrCast(@alignCast(context));
     }
-    fn inboxStart(context: *anyopaque, active: bool) void {
+    /// One inbox call. Nothing runs while shutting down: every answer stays
+    /// as the caller set it. A projection that cannot be rebuilt for lack of
+    /// memory is cleared rather than left describing an older binding.
+    fn inboxCall(context: *anyopaque, call: inbox.Call) void {
         const self = inboxOwner(context);
-        if (self.shutting_down) return;
-        self.inbox.start(active);
-    }
-    /// A projection that cannot be rebuilt for lack of memory is cleared
-    /// rather than left describing an older binding.
-    fn inboxSettle(self: *Runtime, changed: std.mem.Allocator.Error!bool) void {
-        const value = changed catch blk: {
+        if (self.shutting_down and call != .stop) return;
+        const changed = self.inbox.dispatch(call) catch blk: {
             self.inbox.stop();
             break :blk true;
         };
-        if (value) self.updateChanged();
-    }
-    fn inboxBind(context: *anyopaque, now_ms: u64, key: ?inbox.BindingKey) void {
-        const self = inboxOwner(context);
-        if (self.shutting_down) return;
-        self.inboxSettle(self.inbox.bind(now_ms, key));
-    }
-    fn inboxBindingFailed(context: *anyopaque, now_ms: u64) void {
-        const self = inboxOwner(context);
-        if (self.shutting_down) return;
-        if (self.inbox.bindingFailed(now_ms)) self.updateChanged();
-    }
-    fn inboxCurrentBinding(context: *anyopaque) ?u64 {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) null else self.inbox.currentBinding();
-    }
-    fn inboxSetActive(context: *anyopaque, now_ms: u64, active: bool) void {
-        inboxOwner(context).inbox.setActive(now_ms, active);
-    }
-    fn inboxNextPoll(context: *anyopaque) ?u64 {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) null else self.inbox.nextPoll();
-    }
-    fn inboxBeginPoll(context: *anyopaque) ?u64 {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) null else self.inbox.beginPoll();
-    }
-    fn inboxCompletePoll(context: *anyopaque, now_ms: u64, wall_ms: u64, id: u64, completion: inbox.PollCompletion) void {
-        const self = inboxOwner(context);
-        self.inboxSettle(self.inbox.completePoll(now_ms, wall_ms, id, completion));
-    }
-    fn inboxMessagesMarkedRead(context: *anyopaque, binding: u64) void {
-        inboxOwner(context).inbox.messagesMarkedRead(binding);
-    }
-    fn inboxRequestRefresh(context: *anyopaque, now_ms: u64, binding: u64, explicit: bool) inbox.CommandOutcome {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) .unavailable else self.inbox.requestRefresh(now_ms, binding, explicit);
-    }
-    fn inboxRequestEarlier(context: *anyopaque, binding: u64) inbox.CommandOutcome {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) .unavailable else self.inbox.requestEarlier(binding);
-    }
-    fn inboxBeginList(context: *anyopaque) ?inbox.ListPreparation {
-        const self = inboxOwner(context);
-        if (self.shutting_down) return null;
-        const preparation = self.inbox.beginList() orelse return null;
-        self.updateChanged();
-        return preparation;
-    }
-    fn inboxCompleteList(context: *anyopaque, now_ms: u64, id: u64, completion: inbox.ListCompletion) void {
-        const self = inboxOwner(context);
-        self.inboxSettle(self.inbox.completeList(now_ms, id, completion));
-    }
-    fn inboxKnowsPeer(context: *anyopaque, binding: u64, peer: []const u8) bool {
-        const self = inboxOwner(context);
-        return !self.shutting_down and self.inbox.knowsPeer(binding, peer);
+        if (changed) self.updateChanged();
     }
     fn inboxRecordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
         const self = inboxOwner(context);
@@ -10870,27 +10791,6 @@ pub const Runtime = struct {
             return false;
         };
         return true;
-    }
-    fn inboxSetOwner(context: *anyopaque, binding: u64, id: inbox.Id) void {
-        const self = inboxOwner(context);
-        self.inboxSettle(self.inbox.setOwner(binding, id));
-    }
-    fn inboxAccepts(context: *anyopaque, binding: u64) bool {
-        const self = inboxOwner(context);
-        return !self.shutting_down and self.inbox.accepts(binding);
-    }
-    fn inboxPeerAddress(context: *anyopaque, binding: u64, peer: []const u8) ?inbox.Address {
-        const self = inboxOwner(context);
-        return if (self.shutting_down) null else self.inbox.peerAddress(binding, peer);
-    }
-    fn inboxCompleteConversation(context: *anyopaque, binding: u64, peer: []const u8, kind: inbox.ConversationPageKind, messages: []const inbox.Message, username: ?inbox.Name) void {
-        const self = inboxOwner(context);
-        self.inboxSettle(self.inbox.completeConversation(binding, peer, kind, messages, username));
-    }
-    fn inboxStop(context: *anyopaque) void {
-        const self = inboxOwner(context);
-        self.inbox.stop();
-        self.updateChanged();
     }
 
     fn updateChanged(self: *Runtime) void {
