@@ -1596,13 +1596,19 @@ test "model declarations reach canonical Core create restore and set_model witho
     defer h.deinit();
     var declarations = [_]agent.ModelDeclaration{
         .{ .model = "glm-5.3-flash", .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 },
+        // An output limit is declared only with a known window, and AgentCore
+        // refuses an empty statement, so these two are omitted. They sit
+        // between kept entries: a table built by entry index rather than by
+        // kept position leaves a hole AgentCore refuses.
+        .{ .model = "metawork-beyond-model", .max_output_tokens = std.math.maxInt(u64) },
+        .{ .model = "metawork-output-only-model", .max_output_tokens = 131_072 },
         .{ .model = "gpt-4o", .image_input = false },
         // Limits alone leave the image input to AgentCore.
         .{ .model = "metawork-limits-only-model", .max_input_tokens = 300_000 },
-        // AgentCore refuses a limit beyond u32 and an empty statement, so
-        // the first is left undeclared and the second entry is omitted.
-        .{ .model = "metawork-wide-model", .image_input = true, .max_input_tokens = @as(u64, std.math.maxInt(u32)) + 1 },
-        .{ .model = "metawork-beyond-model", .max_output_tokens = std.math.maxInt(u64) },
+        // Without a known window only the image input is declared; a window
+        // beyond u32 is left undeclared.
+        .{ .model = "metawork-output-with-image-model", .image_input = true, .max_output_tokens = 131_072 },
+        .{ .model = "metawork-wide-model", .image_input = true, .max_input_tokens = @as(u64, std.math.maxInt(u32)) + 1, .max_output_tokens = 8_192 },
     };
     var options_value = openOptions(h.root, &h.fixture, .full_access);
     options_value.model_binding.target.model = "glm-5.3-flash";
@@ -1618,6 +1624,8 @@ test "model declarations reach canonical Core create restore and set_model witho
     try session.setModel("metawork-limits-only-model");
     try expectImageDeclaration(h.runtime, session, false, .unknown);
     try expectTokenLimits(h.runtime, session, 300_000, null);
+    try session.setModel("metawork-output-with-image-model");
+    try expectImageDeclaration(h.runtime, session, true, .host);
     try session.setModel("metawork-wide-model");
     try expectImageDeclaration(h.runtime, session, true, .host);
     try session.setModel("glm-5.3-flash");
@@ -1634,7 +1642,7 @@ test "model declarations reach canonical Core create restore and set_model witho
     };
     try session.close(.session_close);
     try h.runtime.releaseClosedSession(session);
-    declarations[1].image_input = true;
+    declarations[3].image_input = true;
     const restored = try h.runtime.restoreSessionRoute(.{
         .session = options_value,
         .checkpoint_limits = limits,
