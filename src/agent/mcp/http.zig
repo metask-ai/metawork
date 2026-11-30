@@ -764,7 +764,9 @@ const SseMessages = struct {
         if (self.wire_bytes == self.max_wire_bytes) return error.InvalidResponse;
         self.wire_bytes += 1;
         return switch (self.decoder.feed(byte)) {
-            .pending => null,
+            // MCP does not resume streams, so it ignores the last event ID
+            // and the reconnection time.
+            .pending, .last_event_id, .retry => null,
             .event => |event| if (isMessage(event.event_type) and hasValue(event.data))
                 event.data
             else

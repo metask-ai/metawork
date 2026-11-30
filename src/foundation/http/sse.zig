@@ -12,12 +12,19 @@
 //! - any other line is a field. Its name runs to the first colon and its value
 //!   follows it, less one leading space; a line without a colon is a name with
 //!   an empty value. Names are compared literally;
-//! - `event` sets the event type and `data` appends its value and an LF to the
-//!   data. Other fields are ignored;
-//! - a blank line reports an event when the data is not empty, without its
-//!   last LF and typed `message` when no type was set. Either way it empties
-//!   the data and the type;
+//! - `event` sets the event type; `data` appends its value and an LF to the
+//!   data; `id` sets the last event ID unless its value holds a NUL; `retry`
+//!   with only ASCII digits sets the reconnection time. Other fields are
+//!   ignored;
+//! - a blank line makes the last event ID the stream's and reports an event
+//!   when the data is not empty: without its last LF, typed `message` when no
+//!   type was set, and with the last event ID. Either way it empties the data
+//!   and the type; the last event ID stays for later events;
 //! - an event the stream ends before is discarded: the caller stops feeding.
+//!
+//! The standard leaves an empty `retry` value open; it has no digits to read
+//! as a number, so it is ignored. A value past `u64` reads as the largest
+//! `u64`, a reconnection time no stream will wait out.
 //!
 //! The standard decodes the stream as UTF-8 first. Here bytes go in and bytes
 //! come out, and decoding the values it uses is the caller's job. Working on
@@ -32,8 +39,8 @@
 //!   appends after each value is stored before the next one instead, so the
 //!   last is never stored. `data:\ndata:\n\n` reports "\n", and without data
 //!   storage it overflows at its second colon;
-//! - an event type that does not fit reads as `null`: not known, never cut
-//!   short.
+//! - an event type or a last event ID that does not fit reads as `null`: not
+//!   known, never cut short.
 //!
 //! What a result means for the stream is the caller's decision: `overflow` may
 //! end the stream or skip one event.
@@ -46,6 +53,11 @@ pub const Storage = struct {
     /// The current event's type. At least as long as `message`, so the type
     /// the standard gives by default also fits when an event names it.
     event_type: []u8,
+    /// The last event ID, twice over: an `id` line is read into one half while
+    /// the other keeps the current ID, since a line that holds a NUL must
+    /// leave it in place. An ID longer than half reads as `null`. Empty by
+    /// default, which keeps only the empty ID.
+    last_event_id: []u8 = &.{},
 };
 
 pub const Event = struct {
@@ -55,12 +67,16 @@ pub const Event = struct {
     event_type: ?[]const u8,
     /// The `data` values joined by LF, at the start of the data storage.
     data: []const u8,
+    /// The latest `id` value of this event or an earlier one, `""` before
+    /// any; `null` when it did not fit.
+    last_event_id: ?[]const u8,
 };
 
 pub const Skipped = struct {
-    /// The skipped event's type, read the same way as `Event.event_type`,
-    /// including `event` lines that came after the overflow.
+    /// The skipped event's type and last event ID, read the same way as an
+    /// `Event`'s, including lines that came after the overflow.
     event_type: ?[]const u8,
+    last_event_id: ?[]const u8,
 };
 
 /// Slices in a result stay valid until the next call on the decoder.
@@ -71,6 +87,12 @@ pub const Result = union(enum) {
     event: Event,
     /// A blank line ended the event that `skipEvent` dropped.
     skipped: Skipped,
+    /// A blank line dispatched nothing, but an `id` line since the previous
+    /// blank line set the last event ID, which is now the stream's: a stream
+    /// that resumes starts after it. `null` when it did not fit.
+    last_event_id: ?[]const u8,
+    /// A `retry` line set the reconnection time, in milliseconds.
+    retry: u64,
     /// This byte would have taken the event's data past its storage. The byte
     /// is consumed and is not fed again. Before the next `feed` the caller
     /// either calls `skipEvent` or stops using the decoder: a byte fed while
@@ -82,7 +104,7 @@ pub const Result = union(enum) {
 
 pub const Decoder = struct {
     const Mode = enum { decoding, overflowed, skipping };
-    const LineKind = enum { pending, data, event, other, comment };
+    const LineKind = enum { pending, data, event, id, retry, other, comment };
     const byte_order_mark = "\xef\xbb\xbf";
     /// Room for the longest field names the format defines, `event` and
     /// `retry`; a longer name is never a field the decoder acts on.
@@ -106,6 +128,19 @@ pub const Decoder = struct {
     saw_data: bool = false,
     event_type_len: usize = 0,
     event_type_too_long: bool = false,
+
+    /// Which half of the ID storage holds the last event ID.
+    id_half: u1 = 0,
+    id_len: usize = 0,
+    id_too_long: bool = false,
+    id_set_since_blank_line: bool = false,
+    id_line_len: usize = 0,
+    id_line_too_long: bool = false,
+    id_line_has_nul: bool = false,
+
+    retry_value: u64 = 0,
+    retry_has_digit: bool = false,
+    retry_only_digits: bool = true,
 
     pub fn init(storage: Storage) Decoder {
         std.debug.assert(storage.event_type.len >= "message".len);
@@ -180,9 +215,31 @@ pub const Decoder = struct {
             } else {
                 self.event_type_too_long = true;
             },
+            .id => if (byte == 0) {
+                self.id_line_has_nul = true;
+            } else {
+                const line = self.idStorage(~self.id_half);
+                if (self.id_line_len < line.len) {
+                    line[self.id_line_len] = byte;
+                    self.id_line_len += 1;
+                } else self.id_line_too_long = true;
+            },
+            .retry => if (std.ascii.isDigit(byte)) {
+                const tens = std.math.mul(u64, self.retry_value, 10) catch std.math.maxInt(u64);
+                self.retry_value = std.math.add(u64, tens, byte - '0') catch std.math.maxInt(u64);
+                self.retry_has_digit = true;
+            } else {
+                self.retry_only_digits = false;
+            },
             .pending, .other, .comment => {},
         }
         return .pending;
+    }
+
+    /// One half of the ID storage.
+    fn idStorage(self: *Decoder, half: u1) []u8 {
+        const len = self.storage.last_event_id.len / 2;
+        return self.storage.last_event_id[@as(usize, half) * len ..][0..len];
     }
 
     fn endLine(self: *Decoder) Result {
@@ -192,8 +249,24 @@ pub const Decoder = struct {
             self.classifyField();
             stored = self.beginValue();
         }
+        const result: Result = switch (self.line_kind) {
+            .id => id: {
+                if (!self.id_line_has_nul) {
+                    self.id_half = ~self.id_half;
+                    self.id_len = self.id_line_len;
+                    self.id_too_long = self.id_line_too_long;
+                    self.id_set_since_blank_line = true;
+                }
+                break :id .pending;
+            },
+            .retry => if (self.retry_only_digits and self.retry_has_digit)
+                .{ .retry = self.retry_value }
+            else
+                .pending,
+            .pending, .data, .event, .other, .comment => .pending,
+        };
         self.resetLine();
-        return if (stored) .pending else self.overflow();
+        return if (stored) result else self.overflow();
     }
 
     fn endEvent(self: *Decoder) Result {
@@ -204,12 +277,23 @@ pub const Decoder = struct {
             "message"
         else
             self.storage.event_type[0..self.event_type_len];
+        const last_event_id: ?[]const u8 = if (self.id_too_long)
+            null
+        else
+            self.idStorage(self.id_half)[0..self.id_len];
         const result: Result = switch (self.mode) {
-            .skipping => .{ .skipped = .{ .event_type = event_type } },
+            .skipping => .{ .skipped = .{
+                .event_type = event_type,
+                .last_event_id = last_event_id,
+            } },
             .decoding => if (self.saw_data) .{ .event = .{
                 .event_type = event_type,
                 .data = self.storage.data[0..self.data_len],
-            } } else .pending,
+                .last_event_id = last_event_id,
+            } } else if (self.id_set_since_blank_line)
+                .{ .last_event_id = last_event_id }
+            else
+                .pending,
             .overflowed => unreachable,
         };
         self.mode = .decoding;
@@ -217,6 +301,7 @@ pub const Decoder = struct {
         self.saw_data = false;
         self.event_type_len = 0;
         self.event_type_too_long = false;
+        self.id_set_since_blank_line = false;
         return result;
     }
 
@@ -228,6 +313,10 @@ pub const Decoder = struct {
             .data
         else if (std.mem.eql(u8, field, "event"))
             .event
+        else if (std.mem.eql(u8, field, "id"))
+            .id
+        else if (std.mem.eql(u8, field, "retry"))
+            .retry
         else
             .other;
     }
@@ -244,6 +333,16 @@ pub const Decoder = struct {
             .event => {
                 self.event_type_len = 0;
                 self.event_type_too_long = false;
+            },
+            .id => {
+                self.id_line_len = 0;
+                self.id_line_too_long = false;
+                self.id_line_has_nul = false;
+            },
+            .retry => {
+                self.retry_value = 0;
+                self.retry_has_digit = false;
+                self.retry_only_digits = true;
             },
             .pending, .other, .comment => {},
         }
@@ -275,19 +374,21 @@ pub const Decoder = struct {
 
 const testing = std.testing;
 
-/// The type storage most tests give: 16-byte types fit, 17-byte ones do not.
-const test_type_capacity = 16;
+/// The type and ID storage most tests give: 16 bytes fit, 17 do not.
+const test_name_capacity = 16;
 
 /// What feeding a whole input reports, in order, with the index of the byte
 /// that produced each non-pending result.
 const Observed = struct {
-    const Kind = enum { event, skipped, overflow };
-    /// What a test expects.
+    const Kind = enum { event, skipped, last_event_id, retry, overflow };
+    /// What a test expects. The last event ID is `""` until an `id` sets it.
     const Entry = struct {
         index: usize,
         kind: Kind,
         event_type: ?[]const u8 = null,
         data: []const u8 = "",
+        last_event_id: ?[]const u8 = "",
+        retry: u64 = 0,
     };
     /// What was seen. Only lengths are kept, so an `Observed` can be returned
     /// by value: its bytes are read back from whichever copy is compared.
@@ -296,30 +397,56 @@ const Observed = struct {
         kind: Kind,
         type_len: ?usize,
         data_len: usize,
+        id_len: ?usize,
+        retry: u64,
     };
 
     records: [16]Record = undefined,
-    types: [16][test_type_capacity]u8 = undefined,
+    types: [16][test_name_capacity]u8 = undefined,
     data: [16][256]u8 = undefined,
+    ids: [16][test_name_capacity]u8 = undefined,
     len: usize = 0,
 
     fn record(self: *Observed, index: usize, result: Result) void {
-        const kind: Kind, const event_type: ?[]const u8, const data: []const u8 =
-            switch (result) {
-                .pending => return,
-                .event => |event| .{ .event, event.event_type, event.data },
-                .skipped => |skipped| .{ .skipped, skipped.event_type, "" },
-                .overflow => .{ .overflow, null, "" },
-            };
+        var event_type: ?[]const u8 = null;
+        var data: []const u8 = "";
+        var last_event_id: ?[]const u8 = "";
+        var retry: u64 = 0;
+        const kind: Kind = switch (result) {
+            .pending => return,
+            .event => |event| kind: {
+                event_type = event.event_type;
+                data = event.data;
+                last_event_id = event.last_event_id;
+                break :kind .event;
+            },
+            .skipped => |skipped| kind: {
+                event_type = skipped.event_type;
+                last_event_id = skipped.last_event_id;
+                break :kind .skipped;
+            },
+            .last_event_id => |value| kind: {
+                last_event_id = value;
+                break :kind .last_event_id;
+            },
+            .retry => |value| kind: {
+                retry = value;
+                break :kind .retry;
+            },
+            .overflow => .overflow,
+        };
         const slot = self.len;
         self.len += 1;
         if (event_type) |value| @memcpy(self.types[slot][0..value.len], value);
         @memcpy(self.data[slot][0..data.len], data);
+        if (last_event_id) |value| @memcpy(self.ids[slot][0..value.len], value);
         self.records[slot] = .{
             .index = index,
             .kind = kind,
             .type_len = if (event_type) |value| value.len else null,
             .data_len = data.len,
+            .id_len = if (last_event_id) |value| value.len else null,
+            .retry = retry,
         };
     }
 };
@@ -328,8 +455,13 @@ const Observed = struct {
 /// set and stops otherwise.
 fn decode(data_len: usize, input: []const u8, skip: bool) Observed {
     var data: [256]u8 = undefined;
-    var event_type: [test_type_capacity]u8 = undefined;
-    var decoder = Decoder.init(.{ .data = data[0..data_len], .event_type = &event_type });
+    var event_type: [test_name_capacity]u8 = undefined;
+    var last_event_id: [2 * test_name_capacity]u8 = undefined;
+    var decoder = Decoder.init(.{
+        .data = data[0..data_len],
+        .event_type = &event_type,
+        .last_event_id = &last_event_id,
+    });
     var observed: Observed = .{};
     for (input, 0..) |byte, index| {
         const result = decoder.feed(byte);
@@ -351,6 +483,10 @@ fn expectEntries(expected: []const Observed.Entry, observed: Observed) !void {
         if (want.event_type) |event_type|
             try testing.expectEqualStrings(event_type, observed.types[slot][0..got.type_len.?]);
         try testing.expectEqualStrings(want.data, observed.data[slot][0..got.data_len]);
+        try testing.expectEqual(want.last_event_id == null, got.id_len == null);
+        if (want.last_event_id) |id|
+            try testing.expectEqualStrings(id, observed.ids[slot][0..got.id_len.?]);
+        try testing.expectEqual(want.retry, got.retry);
     }
 }
 
@@ -514,6 +650,122 @@ test "SSE types fill the smallest storage, message included, and null one byte p
     }
 }
 
+test "SSE keeps the last event ID across events and gives it to each one" {
+    try expectEvents(
+        "data: a\n\n" ++
+            "id: 1\ndata: b\n\n" ++
+            "data: c\n\n" ++
+            "id: 2\ndata: d\n\n",
+        &.{
+            .{ .index = 8, .kind = .event, .event_type = "message", .data = "a" },
+            .{ .index = 23, .kind = .event, .event_type = "message", .data = "b", .last_event_id = "1" },
+            .{ .index = 32, .kind = .event, .event_type = "message", .data = "c", .last_event_id = "1" },
+            .{ .index = 47, .kind = .event, .event_type = "message", .data = "d", .last_event_id = "2" },
+        },
+    );
+}
+
+test "SSE ignores an id line that holds a NUL and keeps the ID before it" {
+    try expectEvents(
+        "id: 1\ndata: a\n\n" ++
+            "id: 2\x003\ndata: b\n\n",
+        &.{
+            .{ .index = 14, .kind = .event, .event_type = "message", .data = "a", .last_event_id = "1" },
+            .{ .index = 31, .kind = .event, .event_type = "message", .data = "b", .last_event_id = "1" },
+        },
+    );
+}
+
+test "SSE reports the last event ID a blank line commits without dispatching" {
+    // An id without data still becomes the stream's; a blank line with no id
+    // line since, or only one with a NUL, reports nothing.
+    try expectEvents(
+        "id: 7\n\n" ++
+            "\n" ++
+            "id\n\n" ++
+            "data: a\n\n" ++
+            "id: \x00\n\n",
+        &.{
+            .{ .index = 6, .kind = .last_event_id, .last_event_id = "7" },
+            .{ .index = 11, .kind = .last_event_id, .last_event_id = "" },
+            .{ .index = 20, .kind = .event, .event_type = "message", .data = "a" },
+        },
+    );
+}
+
+test "SSE last event IDs fill half the ID storage and read as null past it" {
+    var data: [8]u8 = undefined;
+    var event_type: ["message".len]u8 = undefined;
+    var last_event_id: [8]u8 = undefined;
+    var decoder = Decoder.init(.{
+        .data = &data,
+        .event_type = &event_type,
+        .last_event_id = &last_event_id,
+    });
+    for ([_]struct { input: []const u8, last_event_id: ?[]const u8 }{
+        .{ .input = "id: abcd\ndata: a\n\n", .last_event_id = "abcd" },
+        .{ .input = "id: abcde\ndata: b\n\n", .last_event_id = null },
+        // An ID that did not fit stays unknown until one that fits, and a
+        // line with a NUL changes nothing.
+        .{ .input = "id: x\x00\ndata: c\n\n", .last_event_id = null },
+        .{ .input = "data: d\n\n", .last_event_id = null },
+        .{ .input = "id: x\ndata: e\n\n", .last_event_id = "x" },
+    }) |case| {
+        for (case.input[0 .. case.input.len - 1]) |byte|
+            try testing.expectEqual(Result.pending, decoder.feed(byte));
+        const event = try expectEvent(decoder.feed(case.input[case.input.len - 1]));
+        if (case.last_event_id) |expected|
+            try testing.expectEqualStrings(expected, event.last_event_id.?)
+        else
+            try testing.expect(event.last_event_id == null);
+    }
+}
+
+test "SSE without ID storage keeps only the empty ID" {
+    var data: [8]u8 = undefined;
+    var event_type: ["message".len]u8 = undefined;
+    var decoder = Decoder.init(.{ .data = &data, .event_type = &event_type });
+    for ("id: 1\ndata: a\n") |byte| try testing.expectEqual(Result.pending, decoder.feed(byte));
+    try testing.expect((try expectEvent(decoder.feed('\n'))).last_event_id == null);
+    for ("id:\ndata: b\n") |byte| try testing.expectEqual(Result.pending, decoder.feed(byte));
+    try testing.expectEqualStrings("", (try expectEvent(decoder.feed('\n'))).last_event_id.?);
+}
+
+test "SSE reports retry values of only ASCII digits and ignores the rest" {
+    try expectEvents(
+        "retry: 1000\n" ++
+            "retry: 10a\n" ++
+            "retry: -1\n" ++
+            "retry:  5\n" ++
+            "retry:\n" ++
+            "retry\n" ++
+            "retry: 0\n" ++
+            "data: a\n\n" ++
+            "data: b\nretry: 5\ndata: c\n\n",
+        &.{
+            .{ .index = 11, .kind = .retry, .retry = 1000 },
+            .{ .index = 64, .kind = .retry, .retry = 0 },
+            .{ .index = 73, .kind = .event, .event_type = "message", .data = "a" },
+            .{ .index = 90, .kind = .retry, .retry = 5 },
+            .{ .index = 99, .kind = .event, .event_type = "message", .data = "b\nc" },
+        },
+    );
+}
+
+test "SSE reads a retry value past u64 as the largest u64" {
+    const largest = std.math.maxInt(u64);
+    try expectEvents(
+        "retry: 18446744073709551615\n" ++
+            "retry: 18446744073709551616\n" ++
+            "retry: 99999999999999999999999\n",
+        &.{
+            .{ .index = 27, .kind = .retry, .retry = largest },
+            .{ .index = 55, .kind = .retry, .retry = largest },
+            .{ .index = 86, .kind = .retry, .retry = largest },
+        },
+    );
+}
+
 test "SSE discards an event the stream ends before" {
     try expectEvents("event: x\ndata: a\ndata: b\n", &.{});
     try expectEvents("data: a\n\ndata: b", &.{.{ .index = 8, .kind = .event, .event_type = "message", .data = "a" }});
@@ -587,6 +839,21 @@ test "SSE skips an overflowed event, reports its final type and decodes the next
                 "data: next\n\n",
             true,
         ),
+    );
+    // The skipped event commits its last event ID, before or after the overflow.
+    try expectEntries(
+        &.{
+            .{ .index = 16, .kind = .overflow },
+            .{ .index = 18, .kind = .skipped, .event_type = "message", .last_event_id = "9" },
+        },
+        decode(4, "id: 9\ndata: 12345\n\n", true),
+    );
+    try expectEntries(
+        &.{
+            .{ .index = 10, .kind = .overflow },
+            .{ .index = 18, .kind = .skipped, .event_type = "message", .last_event_id = "3" },
+        },
+        decode(4, "data: 12345\nid: 3\n\n", true),
     );
     // A type that came only before the overflow is kept.
     try expectEntries(
