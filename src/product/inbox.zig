@@ -8,6 +8,7 @@
 //! it runs, and the conversation list. It never holds the device key.
 const std = @import("std");
 const http = @import("metawork_http_contract");
+const sse = @import("metawork_http_sse");
 const update = @import("metawork_product_update");
 
 /// The device-local mirror of the open API.
@@ -67,6 +68,22 @@ pub const Limits = struct {
     pub const retry_ms = [_]u64{ 30_000, 60_000, 120_000, 300_000 };
     /// A server's Retry-After counts up to this.
     pub const retry_after_max_ms: u64 = 300_000;
+    /// One event of the long connection, its data. A hello carries the whole
+    /// count and a read every message it marked; one past this is skipped
+    /// and acted on by its type alone.
+    pub const event_bytes = 256 * 1024;
+    /// Room for the longest event type this client acts on.
+    pub const event_type_bytes = 16;
+    /// Read events waiting for the mirror. Past this the mirror is brought in
+    /// line by syncing and reading the count instead.
+    pub const read_queue = 32;
+    /// Delays before the long connection is opened again after it ended;
+    /// the last repeats.
+    pub const stream_retry_ms = [_]u64{ 1_000, 2_000, 5_000, 10_000, 30_000 };
+    /// A connection that stayed live this long starts the delays over when
+    /// it ends. A shorter one goes on to the next delay, so a client pushed
+    /// out by the account's connection limit does not push back every second.
+    pub const stream_reset_after_ms: u64 = 60_000;
 };
 
 fn Text(comptime capacity: usize) type {
@@ -244,6 +261,9 @@ pub const Request = union(enum) {
     send: Post,
     /// `POST /open/v1/read`: the only request that marks anything read.
     read: Post,
+    /// `GET /open/v1/events`: the long connection. Its events are hints;
+    /// what they tell is synced, never taken as it is.
+    events,
 };
 
 /// `{"to":["<member id>"|"me"],"text":"..."}`.
@@ -293,6 +313,7 @@ pub fn writeUrl(writer: *std.Io.Writer, base: []const u8, request: Request) std.
         .people => try writer.writeAll("/open/v1/people"),
         .send => try writer.writeAll("/open/v1/messages"),
         .read => try writer.writeAll("/open/v1/read"),
+        .events => try writer.writeAll("/open/v1/events"),
         .task => |id| {
             try writer.writeAll("/open/v1/tasks/");
             try writeComponent(writer, id);
@@ -719,7 +740,11 @@ fn timeOf(value: std.json.Value) error{InvalidResponse}!u64 {
 pub fn parseUnread(allocator: std.mem.Allocator, bytes: []const u8) ParseError!Unread {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const data = try parseData(arena.allocator(), bytes, Limits.unread_bytes);
+    return unreadValue(allocator, try parseData(arena.allocator(), bytes, Limits.unread_bytes));
+}
+
+/// `/unread`'s data, or a hello's `unread`: the same shape.
+fn unreadValue(allocator: std.mem.Allocator, data: std.json.Value) ParseError!Unread {
     if (data != .object) return error.InvalidResponse;
     const total = try countValue(data.object.get("unread") orelse return error.InvalidResponse);
     const list = field(data.object, "byPeer");
@@ -1461,6 +1486,170 @@ pub const MessageStream = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// The long connection: `GET /open/v1/events`. Every event is a hint: what it
+// tells is synced, and only `hello` and `read` say anything taken as given.
+
+/// The event types this client acts on. MetaTeam sends each with an
+/// `event:` line and one `data:` line holding JSON.
+pub const EventKind = enum { hello, message, read, org };
+
+/// One event as the stream framed it.
+pub const Framed = struct {
+    kind: EventKind,
+    /// Null when it did not fit `Limits.event_bytes`: only its kind counts.
+    data: ?[]const u8,
+};
+
+/// Frames the long connection by the HTML Standard's event stream rules,
+/// from bytes as they arrive. An event whose data does not fit is skipped to
+/// its end and reported by its kind alone; an event of any other type, or of
+/// a type longer than any here, is not reported. `id` and `retry` are not
+/// used: MetaTeam replays nothing, and the delays before opening it again
+/// are the ones it publishes.
+pub const EventStream = struct {
+    decoder: sse.Decoder,
+    data: []u8,
+    event_type: []u8,
+
+    pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!EventStream {
+        const data = try allocator.alloc(u8, Limits.event_bytes);
+        errdefer allocator.free(data);
+        const event_type = try allocator.alloc(u8, Limits.event_type_bytes);
+        return .{ .decoder = .init(.{ .data = data, .event_type = event_type }), .data = data, .event_type = event_type };
+    }
+
+    pub fn deinit(self: *EventStream, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
+        allocator.free(self.event_type);
+        self.* = undefined;
+    }
+
+    /// The next byte; an event when it completed one. Its data stays valid
+    /// until the next call.
+    pub fn feed(self: *EventStream, byte: u8) ?Framed {
+        return switch (self.decoder.feed(byte)) {
+            .pending, .last_event_id, .retry => null,
+            .overflow => {
+                self.decoder.skipEvent();
+                return null;
+            },
+            .event => |event| framed(event.event_type, event.data),
+            .skipped => |skipped| framed(skipped.event_type, null),
+        };
+    }
+
+    fn framed(event_type: ?[]const u8, data: ?[]const u8) ?Framed {
+        const kind = std.meta.stringToEnum(EventKind, event_type orelse return null) orelse return null;
+        return .{ .kind = kind, .data = data };
+    }
+};
+
+/// The connection is up: who the user is in the current organization and
+/// what MetaTeam counts unread.
+pub const Hello = struct {
+    me: Member,
+    unread: Unread,
+};
+
+/// Who read: the user, anywhere, or the conversation's member.
+pub const Reader = enum { me, peer };
+
+/// A `read` event: these messages were read.
+pub const ReadFact = struct {
+    who: Reader,
+    /// For `me`, the conversation the user read; for `peer`, who read what
+    /// the user sent.
+    peer: Id,
+    at_ms: ?u64,
+    ids: []const []const u8,
+};
+
+/// What one event says, owned by its arena.
+pub const Event = struct {
+    arena: std.heap.ArenaAllocator,
+    value: union(enum) {
+        /// Null when it could not be read, as when it did not fit or held
+        /// the key: the identity and the count are asked for instead.
+        hello: ?Hello,
+        /// Something to sync, whatever it held.
+        message,
+        /// Null when it could not be read: what changed is synced instead.
+        read: ?ReadFact,
+        /// The current organization changed or was disabled: the identity
+        /// is gone, and MetaTeam ends the connection.
+        org,
+    },
+
+    pub fn deinit(self: *Event) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Reads one framed event. Application passes null data for an event that
+/// held the device key, so only its kind counts.
+pub fn readEvent(allocator: std.mem.Allocator, framed: Framed) error{OutOfMemory}!Event {
+    var event: Event = .{ .arena = .init(allocator), .value = .message };
+    errdefer event.arena.deinit();
+    const a = event.arena.allocator();
+    event.value = switch (framed.kind) {
+        .message => .message,
+        .org => .org,
+        .hello => .{ .hello = helloOf(a, framed.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => null,
+        } },
+        .read => .{ .read = readOf(a, framed.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => null,
+        } },
+    };
+    return event;
+}
+
+/// An event's data is the JSON object itself, not wrapped in `data`.
+fn eventRoot(a: std.mem.Allocator, data: ?[]const u8) ParseError!std.json.ObjectMap {
+    const bytes = data orelse return error.InvalidResponse;
+    if (!boundedJson(bytes, Limits.event_bytes)) return error.InvalidResponse;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{
+        .parse_numbers = false,
+        .max_value_len = Limits.event_bytes,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidResponse,
+    };
+    if (root != .object) return error.InvalidResponse;
+    return root.object;
+}
+
+/// `{"me":{...},"unread":{...},"serverTime":...}`: `me` as `/me` answers
+/// it, `unread` as `/unread` does.
+fn helloOf(a: std.mem.Allocator, data: ?[]const u8) ParseError!Hello {
+    const root = try eventRoot(a, data);
+    const me = try peerValue(root.get("me") orelse return error.InvalidResponse);
+    const unread = try unreadValue(a, root.get("unread") orelse return error.InvalidResponse);
+    return .{ .me = .{ .id = me.id, .username = me.username, .name = me.name }, .unread = unread };
+}
+
+/// `{"who":"me"|"peer","peer":{...},"ids":[...],"at":...}`.
+fn readOf(a: std.mem.Allocator, data: ?[]const u8) ParseError!ReadFact {
+    const root = try eventRoot(a, data);
+    const who_value = root.get("who") orelse return error.InvalidResponse;
+    if (who_value != .string) return error.InvalidResponse;
+    const who = std.meta.stringToEnum(Reader, who_value.string) orelse return error.InvalidResponse;
+    const peer = try peerValue(root.get("peer") orelse return error.InvalidResponse);
+    const list = root.get("ids") orelse return error.InvalidResponse;
+    if (list != .array) return error.InvalidResponse;
+    const ids = try a.alloc([]const u8, list.array.items.len);
+    for (list.array.items, ids) |item, *id| {
+        const value = try idValue(item);
+        id.* = try a.dupe(u8, value.slice());
+    }
+    return .{ .who = who, .peer = peer.id, .at_ms = optionalTime(root, &.{"at"}), .ids = ids };
+}
+
 /// The name, which every kind needs, is the only required field. Optional
 /// fields and list entries that are missing or mistyped are left out: they
 /// never make the rest unusable.
@@ -1827,6 +2016,10 @@ pub const Work = enum {
     me_check,
     /// The scope starts over: its afterId cursor is gone on MetaTeam.
     rebuild,
+    /// The long connection's `read` events, into the mirror: what the user
+    /// read anywhere becomes read here, what a member read becomes their
+    /// receipt. Local only.
+    apply_reads,
     /// `POST /read` for what the user saw.
     read,
     /// `GET /unread`.
@@ -1849,6 +2042,8 @@ pub const MeCause = enum {
     /// The user's messages came under another sender id: keep those as
     /// invalid rows and sync again at once.
     sender_mismatch,
+    /// The long connection's hello could not be read: nothing more to do.
+    hello_oversized,
 };
 
 /// Why a request failed.
@@ -1912,6 +2107,8 @@ pub const SyncStart = struct {
     work: union(enum) {
         me_check,
         rebuild,
+        /// Borrowed until the next call: a job copies them.
+        apply_reads: []const ReadFact,
         read: ReadStart,
         unread_refresh,
         list_backfill: struct {
@@ -1946,6 +2143,8 @@ pub const SyncResult = union(enum) {
     me: Member,
     read: ReadOutcome,
     rebuilt: u64,
+    /// The read events are in the mirror.
+    applied,
     unread: *const Unread,
     backfill: struct {
         /// Elements in the page, readable or not.
@@ -2014,6 +2213,21 @@ pub const Admission = enum {
 
 pub const CommandOutcome = enum { accepted, rejected, unavailable };
 
+/// The long connection may open: one at a time per binding, the previous one
+/// ended and joined first.
+pub const StreamStart = struct { id: u64 };
+
+/// How the long connection ended.
+pub const StreamEnd = union(enum) {
+    /// 401 or 403: nothing opens again until the binding changes or the user
+    /// retries.
+    refused,
+    /// Anything else: the end of the answer, a break, an answer that is no
+    /// event stream, no hello or no byte in time, `org`, or a cancel. The
+    /// server's Retry-After, in whole seconds, when it gave one.
+    ended: ?u32,
+};
+
 /// A Product inbox call from Application, with its answer, if any, written
 /// through the pointer it carries. A call that cannot run leaves the answer
 /// as the caller set it.
@@ -2059,6 +2273,19 @@ pub const Call = union(enum) {
     /// The user saw this conversation through `up_to`.
     mark_read: struct { binding: u64, peer: []const u8, up_to: []const u8, out: *CommandOutcome },
     knows_peer: struct { binding: u64, peer: []const u8, out: *bool },
+    /// The long connection may open now.
+    begin_stream: struct { now_ms: u64, out: *?StreamStart },
+    /// Whether the running long connection is still wanted. Application
+    /// ends one that is not.
+    stream_wanted: struct { id: u64, out: *bool },
+    /// The connection's first event: it is live. Null when it could not be
+    /// read.
+    stream_hello: struct { now_ms: u64, wall_ms: u64, id: u64, hello: ?*const Hello },
+    stream_message: u64,
+    /// Null when it could not be read, or did not fit Application's queue.
+    stream_read: struct { id: u64, read: ?*const ReadFact },
+    stream_org: u64,
+    complete_stream: struct { now_ms: u64, id: u64, end: StreamEnd },
 };
 
 /// Application receives only this capability, never the Control owner or a
@@ -2119,6 +2346,15 @@ pub const Runtime = struct {
 
     unread_total: ?u64 = null,
     by_peer: std.ArrayList(PeerUnread) = .empty,
+    /// The sequence of the unread fact shown: a hello's when Application
+    /// handed it to Product on the main thread, a `/unread`'s when it was
+    /// asked for. Only a newer one replaces it.
+    unread_seq: u64 = 0,
+
+    stream: Stream = .{},
+    /// Read events waiting for the mirror, then the ones being written.
+    reads_in: ReadBatch,
+    reads_applying: ReadBatch,
 
     list_id: ?u64 = null,
     list_dirty: bool = false,
@@ -2153,6 +2389,41 @@ pub const Runtime = struct {
     };
     const ReadDone = struct { peer: Id, up_to: Id, server_unread: u64 };
 
+    /// The long connection. It is wanted while the binding is usable, in the
+    /// foreground and in the background alike.
+    const Stream = struct {
+        phase: enum { off, connecting, live, waiting } = .off,
+        /// The job of the connection that opened last, until it ends.
+        id: ?u64 = null,
+        /// Index of the next delay; see `Limits.stream_retry_ms`.
+        attempt: usize = 0,
+        live_since_ms: ?u64 = null,
+        /// While waiting: when it opens again.
+        until_ms: u64 = 0,
+    };
+
+    /// Read events copied out of the call that brought them.
+    const ReadBatch = struct {
+        arena: std.heap.ArenaAllocator,
+        facts: std.ArrayList(ReadFact) = .empty,
+
+        fn init(allocator: std.mem.Allocator) ReadBatch {
+            return .{ .arena = .init(allocator) };
+        }
+
+        fn add(self: *ReadBatch, fact: ReadFact) std.mem.Allocator.Error!void {
+            const a = self.arena.allocator();
+            const ids = try a.alloc([]const u8, fact.ids.len);
+            for (fact.ids, ids) |id, *copy| copy.* = try a.dupe(u8, id);
+            try self.facts.append(a, .{ .who = fact.who, .peer = fact.peer, .at_ms = fact.at_ms, .ids = ids });
+        }
+
+        fn clear(self: *ReadBatch) void {
+            _ = self.arena.reset(.free_all);
+            self.facts = .empty;
+        }
+    };
+
     const Health = enum { me, unread, pull };
     const Result = enum { unknown, ok, failed };
 
@@ -2168,10 +2439,12 @@ pub const Runtime = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .reads_in = .init(allocator), .reads_applying = .init(allocator) };
     }
 
     pub fn deinit(self: *Runtime) void {
+        self.reads_in.arena.deinit();
+        self.reads_applying.arena.deinit();
         self.suspect.deinit(self.allocator);
         self.confirmed.deinit(self.allocator);
         self.by_peer.deinit(self.allocator);
@@ -2236,6 +2509,13 @@ pub const Runtime = struct {
             .record_people => |call| return self.recordPeople(call.binding, call.members),
             .knows_peer => |call| call.out.* = self.knowsPeer(call.binding, call.peer),
             .mark_read => |call| call.out.* = self.markRead(call.binding, call.peer, call.up_to),
+            .begin_stream => |call| call.out.* = self.beginStream(call.now_ms),
+            .stream_wanted => |call| call.out.* = self.stream.id == call.id and self.streamWanted(),
+            .stream_hello => |call| return self.streamHello(call.now_ms, call.wall_ms, call.id, call.hello),
+            .stream_message => |id| if (self.ofStream(id)) self.want(.head_pull, true),
+            .stream_read => |call| try self.streamRead(call.id, call.read),
+            .stream_org => |id| return self.streamOrg(id),
+            .complete_stream => |call| return self.completeStream(call.now_ms, call.id, call.end),
         }
         return false;
     }
@@ -2289,10 +2569,14 @@ pub const Runtime = struct {
         self.reads.clearRetainingCapacity();
         self.read_done.clearRetainingCapacity();
         self.read_waiting = false;
+        self.reads_in.clear();
+        self.reads_applying.clear();
     }
 
     fn clearBinding(self: *Runtime) void {
         self.clearIdentity();
+        // A replaced connection starts its long connection over, delays and all.
+        self.stream = .{};
         self.refused = false;
         self.service = null;
         self.next_poll_ms = null;
@@ -2381,8 +2665,10 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// The fallback poll runs while no long connection is live, connecting
+    /// included, and only in the foreground.
     fn polling(self: *const Runtime) bool {
-        return self.available and self.bound and self.active and !self.refused and self.storage != .failed;
+        return self.available and self.bound and self.active and !self.refused and self.storage != .failed and self.stream.phase != .live;
     }
 
     /// The fallback poll: while no long connection is live, every ten
@@ -2434,6 +2720,10 @@ pub const Runtime = struct {
         if (self.storage == .full) if (self.storage_retry_ms) |at| {
             next = if (next) |value| @min(value, at) else at;
         };
+        if (self.streamWanted() and self.stream.id == null and self.stream.phase == .waiting) {
+            const at = self.stream.until_ms;
+            next = if (next) |value| @min(value, at) else at;
+        }
         if (next) |at| return @max(at, now_ms);
         return null;
     }
@@ -2451,11 +2741,15 @@ pub const Runtime = struct {
     /// The next sync-lane request, one at a time, in this order.
     fn beginSync(self: *Runtime, now_ms: u64) ?SyncStart {
         if (!self.syncAllowed()) return null;
-        for ([_]Work{ .me_check, .rebuild, .read, .unread_refresh, .list_backfill }) |work| {
+        for ([_]Work{ .me_check, .rebuild, .apply_reads, .read, .unread_refresh, .list_backfill }) |work| {
             if (!self.due(work, now_ms)) continue;
             const identity = self.jobIdentity();
             if (work != .me_check and identity == null) continue;
             if (work != .me_check and work != .unread_refresh and !self.writable(now_ms)) continue;
+            if (work == .apply_reads and self.reads_in.facts.items.len == 0) {
+                self.items.getPtr(work).pending = false;
+                continue;
+            }
             // Marks are the user's, and only for what they saw in front.
             if (work == .read and (!self.active or self.read_waiting or self.reads.items.len == 0)) {
                 if (self.reads.items.len == 0) self.items.getPtr(work).pending = false;
@@ -2469,9 +2763,11 @@ pub const Runtime = struct {
             const item = self.items.getPtr(work);
             item.pending = false;
             item.running = id;
+            if (work == .apply_reads) std.mem.swap(ReadBatch, &self.reads_in, &self.reads_applying);
             return .{ .id = id, .identity = identity, .work = switch (work) {
                 .me_check => .me_check,
                 .rebuild => .rebuild,
+                .apply_reads => .{ .apply_reads = self.reads_applying.facts.items },
                 .read => .{ .read = self.readStart() },
                 .unread_refresh => .unread_refresh,
                 .list_backfill => .{ .list_backfill = .{ .limit = self.backfill_limit, .by_time = self.backfill_by_time } },
@@ -2488,14 +2784,7 @@ pub const Runtime = struct {
 
     fn succeed(self: *Runtime, work: Work) void {
         self.items.getPtr(work).* = .{ .pending = self.items.get(work).pending };
-        // Connectivity is back: every transport delay goes, a content one stays.
-        for (std.enums.values(Work)) |other| {
-            const item = self.items.getPtr(other);
-            if (!item.content) {
-                item.failures = 0;
-                item.retry_at = null;
-            }
-        }
+        self.connected();
         switch (work) {
             .me_check => self.health.set(.me, .ok),
             .unread_refresh => self.health.set(.unread, .ok),
@@ -2503,6 +2792,17 @@ pub const Runtime = struct {
             else => {},
         }
         if (self.healthy()) self.diagnostic = null;
+    }
+
+    /// Connectivity is back: every transport delay goes, a content one stays.
+    fn connected(self: *Runtime) void {
+        for (std.enums.values(Work)) |other| {
+            const item = self.items.getPtr(other);
+            if (!item.content) {
+                item.failures = 0;
+                item.retry_at = null;
+            }
+        }
     }
 
     fn healthy(self: *const Runtime) bool {
@@ -2563,7 +2863,21 @@ pub const Runtime = struct {
     fn completeSync(self: *Runtime, now_ms: u64, wall_ms: u64, id: u64, result: SyncResult) std.mem.Allocator.Error!bool {
         const work = self.runningWork(id) orelse return false;
         self.items.getPtr(work).running = null;
+        if (work == .apply_reads) {
+            // Written or not, the events are done with. What the user read
+            // is reflected in MetaTeam's count, which is read again; one
+            // that could not be written is brought in line by that count.
+            for (self.reads_applying.facts.items) |fact| {
+                if (fact.who == .me or result == .failed) self.want(.unread_refresh, true);
+            }
+            self.reads_applying.clear();
+            self.items.getPtr(work).* = .{ .pending = self.items.get(work).pending };
+            if (result == .applied) self.list_dirty = true;
+            try self.rebuildRows();
+            return true;
+        }
         switch (result) {
+            .applied => {},
             .failed => |failure| {
                 // A mark MetaTeam refuses or cannot place is dropped: the
                 // next one the user sees is sent fresh.
@@ -2616,12 +2930,7 @@ pub const Runtime = struct {
             },
             .unread => |unread| {
                 self.succeed(work);
-                self.synced_at_ms = wall_ms;
-                try self.by_peer.resize(self.allocator, unread.by_peer.len);
-                @memcpy(self.by_peer.items, unread.by_peer);
-                self.normalizeSelfUnread();
-                self.unread_total = unread.total;
-                self.list_dirty = true;
+                try self.takeUnread(id, wall_ms, unread);
             },
             .backfill => |page| {
                 self.succeed(work);
@@ -2634,6 +2943,22 @@ pub const Runtime = struct {
         }
         try self.rebuildRows();
         return true;
+    }
+
+    /// MetaTeam's count, unless the one shown is newer: a hello counts from
+    /// when Application handed it over, a `/unread` from when it was asked
+    /// for. A `/unread` asked for between a hello's arrival and its handing
+    /// over counts as older; the one the hello asks for right after makes
+    /// up for it.
+    fn takeUnread(self: *Runtime, sequence: u64, wall_ms: u64, unread: *const Unread) std.mem.Allocator.Error!void {
+        if (sequence <= self.unread_seq) return;
+        self.unread_seq = sequence;
+        self.synced_at_ms = wall_ms;
+        try self.by_peer.resize(self.allocator, unread.by_peer.len);
+        @memcpy(self.by_peer.items, unread.by_peer);
+        self.normalizeSelfUnread();
+        self.unread_total = unread.total;
+        self.list_dirty = true;
     }
 
     /// The member `/me` answered with: the same one settles the causes it
@@ -2931,7 +3256,114 @@ pub const Runtime = struct {
         self.want(.unread_refresh, true);
         self.next_poll_ms = now_ms +| Limits.poll_interval_ms;
         if (self.storage == .full) self.storage_retry_ms = now_ms;
+        // The long connection opens again at once, its delays from the start.
+        self.stream.attempt = 0;
+        if (self.stream.phase == .waiting) self.stream.until_ms = now_ms;
         return .accepted;
+    }
+
+    /// The long connection is wanted while the binding is usable, in the
+    /// foreground and in the background alike: there it keeps the count and
+    /// the list current, and marks nothing read.
+    fn streamWanted(self: *const Runtime) bool {
+        return self.available and self.bound and !self.refused and self.storage != .failed;
+    }
+
+    fn ofStream(self: *const Runtime, id: u64) bool {
+        return self.stream.id == id and self.streamWanted();
+    }
+
+    fn beginStream(self: *Runtime, now_ms: u64) ?StreamStart {
+        if (!self.streamWanted() or self.stream.id != null) return null;
+        if (self.stream.phase == .waiting and now_ms < self.stream.until_ms) return null;
+        const id = self.nextId() orelse return null;
+        self.stream = .{ .phase = .connecting, .id = id, .attempt = self.stream.attempt };
+        return .{ .id = id };
+    }
+
+    /// The connection is live. A hello is `/me` and `/unread` answering at
+    /// once; one that could not be read asks `/me` instead. Either way the
+    /// connection works: transport delays go, and the forward sync from
+    /// `head` and the count run at once.
+    fn streamHello(self: *Runtime, now_ms: u64, wall_ms: u64, id: u64, hello: ?*const Hello) std.mem.Allocator.Error!bool {
+        if (!self.ofStream(id)) return false;
+        if (self.stream.phase != .live) self.stream.live_since_ms = now_ms;
+        self.stream.phase = .live;
+        self.connected();
+        if (hello) |value| {
+            try self.confirm(value.me.id);
+            // `/me` answered: nothing asked for it is left.
+            const me = self.items.getPtr(.me_check);
+            if (me.running == null) me.* = .{};
+            self.health.set(.me, .ok);
+            try self.takeUnread(self.nextId() orelse self.unread_seq, wall_ms, &value.unread);
+            self.health.set(.unread, .ok);
+            if (self.healthy()) self.diagnostic = null;
+        } else {
+            self.causes.insert(.hello_oversized);
+            self.want(.me_check, true);
+        }
+        self.want(.head_pull, true);
+        self.want(.unread_refresh, true);
+        try self.rebuildRows();
+        return true;
+    }
+
+    /// A read event waits for the mirror. One that could not be read, or
+    /// more than wait, is brought in line by syncing and reading the count:
+    /// the forward sync brings what is new with its read state, the count
+    /// clears what MetaTeam no longer counts, and opening a conversation
+    /// reads its newest page again.
+    fn streamRead(self: *Runtime, id: u64, read: ?*const ReadFact) std.mem.Allocator.Error!void {
+        if (!self.ofStream(id)) return;
+        if (read) |fact| if (self.owner_id != null and self.reads_in.facts.items.len < Limits.read_queue) {
+            try self.reads_in.add(fact.*);
+            self.want(.apply_reads, true);
+            return;
+        };
+        self.want(.head_pull, true);
+        self.want(.unread_refresh, true);
+    }
+
+    /// The current organization changed or was disabled: the identity is
+    /// gone, and MetaTeam ends the connection. It is not opened again at
+    /// once: a disabled organization would make that a tight loop. Taken
+    /// even from a connection no longer wanted, as after a refusal: its
+    /// worker fenced the identity's commits off already, and only a new
+    /// identity lets work go on.
+    fn streamOrg(self: *Runtime, id: u64) std.mem.Allocator.Error!bool {
+        if (!self.available or !self.bound or self.stream.id != id) return false;
+        self.clearIdentity();
+        try self.rebuildRows();
+        return true;
+    }
+
+    fn completeStream(self: *Runtime, now_ms: u64, id: u64, end: StreamEnd) bool {
+        if (self.stream.id != id) return false;
+        const lived = if (self.stream.live_since_ms) |since| now_ms -| since >= Limits.stream_reset_after_ms else false;
+        self.stream.id = null;
+        self.stream.live_since_ms = null;
+        switch (end) {
+            .refused => {
+                self.refused = true;
+                self.next_poll_ms = null;
+                self.stream.phase = .off;
+                return true;
+            },
+            .ended => |retry_after_s| {
+                if (!self.streamWanted()) {
+                    self.stream.phase = .off;
+                    return false;
+                }
+                if (lived) self.stream.attempt = 0;
+                var delay = Limits.stream_retry_ms[@min(self.stream.attempt, Limits.stream_retry_ms.len - 1)];
+                self.stream.attempt +|= 1;
+                if (retry_after_s) |seconds| delay = @max(delay, @min(@as(u64, seconds) * 1000, Limits.retry_after_max_ms));
+                self.stream.phase = .waiting;
+                self.stream.until_ms = now_ms +| delay;
+                return false;
+            },
+        }
     }
 
     /// More conversations: the next rows kept locally, else one page of the
@@ -3923,6 +4355,88 @@ test "a send answers with one message; the shape around a list is required" {
     try testing.expectEqual(@as(usize, 2), empty.stream.unidentified);
 }
 
+/// Every event a stream framed: its kind and whether its data was kept.
+fn framedEvents(bytes: []const u8, out: []struct { EventKind, bool }) !usize {
+    var events = try EventStream.init(testing.allocator);
+    defer events.deinit(testing.allocator);
+    var count: usize = 0;
+    for (bytes) |byte| if (events.feed(byte)) |framed| {
+        out[count] = .{ framed.kind, framed.data != null };
+        count += 1;
+    };
+    return count;
+}
+
+test "the long connection is framed by event type; pings and other types report nothing, and an event too large counts by its type alone" {
+    var large: std.ArrayList(u8) = .empty;
+    defer large.deinit(testing.allocator);
+    try large.appendSlice(testing.allocator, ": ping\n\nevent: hello\r\ndata: {\"me\":{\"id\":\"u-1\"}}\r\n\r\n");
+    try large.appendSlice(testing.allocator, "event: somethingelse\ndata: {}\n\nevent: a-type-far-past-sixteen-bytes\ndata: {}\n\n");
+    try large.appendSlice(testing.allocator, "event: read\ndata: \"");
+    try large.appendNTimes(testing.allocator, 'x', Limits.event_bytes);
+    try large.appendSlice(testing.allocator, "\"\n\n: ping\n\nevent: message\ndata: {\"message\":{}}\n\nevent: org\ndata: {\"org\":{\"id\":\"o2\"}}\n\n");
+    var out: [8]struct { EventKind, bool } = undefined;
+    const count = try framedEvents(large.items, &out);
+    try testing.expectEqual(@as(usize, 4), count);
+    try testing.expectEqual(EventKind.hello, out[0][0]);
+    try testing.expect(out[0][1]);
+    // Past its bound: skipped to its end, and the next events decode as usual.
+    try testing.expectEqual(EventKind.read, out[1][0]);
+    try testing.expect(!out[1][1]);
+    try testing.expectEqual(EventKind.message, out[2][0]);
+    try testing.expectEqual(EventKind.org, out[3][0]);
+    try testing.expect(out[3][1]);
+}
+
+test "a hello, a read and the rest are read from their JSON; one that cannot be read counts by its kind" {
+    {
+        var event = try readEvent(testing.allocator, .{ .kind = .hello, .data =
+            \\{"me":{"id":"u-1","username":"me_u","name":"Me"},"unread":{"unread":2,"byPeer":[{"peer":{"id":"ann","name":"Ann"},"unread":2}]},"serverTime":1795771360171}
+        });
+        defer event.deinit();
+        const hello = event.value.hello.?;
+        try testing.expectEqualStrings("u-1", hello.me.id.slice());
+        try testing.expectEqual(@as(u64, 2), hello.unread.total);
+        try testing.expectEqualStrings("ann", hello.unread.by_peer[0].peer.id.slice());
+    }
+    {
+        var event = try readEvent(testing.allocator, .{ .kind = .read, .data =
+            \\{"who":"me","peer":{"id":"ann","name":"Ann"},"ids":["m1",7],"at":1795771360171}
+        });
+        defer event.deinit();
+        const read = event.value.read.?;
+        try testing.expectEqual(Reader.me, read.who);
+        try testing.expectEqualStrings("ann", read.peer.slice());
+        try testing.expectEqual(@as(usize, 2), read.ids.len);
+        try testing.expectEqualStrings("7", read.ids[1]);
+        try testing.expectEqual(@as(?u64, 1795771360171), read.at_ms);
+    }
+    // Too large, holding the key, or not the shape: the kind alone.
+    for ([_]Framed{
+        .{ .kind = .hello, .data = null },
+        .{ .kind = .hello, .data = "{\"me\":{\"id\":\"u-1\"}}" },
+        .{ .kind = .read, .data = null },
+        .{ .kind = .read, .data = "{\"who\":\"someone\",\"peer\":{\"id\":\"ann\"},\"ids\":[]}" },
+        .{ .kind = .read, .data = "{\"who\":\"peer\",\"peer\":{\"id\":\"ann\"},\"ids\":[1.5]}" },
+        .{ .kind = .read, .data = "not json" },
+    }) |framed| {
+        var event = try readEvent(testing.allocator, framed);
+        defer event.deinit();
+        switch (event.value) {
+            .hello => |hello| try testing.expect(hello == null),
+            .read => |read| try testing.expect(read == null),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // A message and an org say only that something happened.
+    var message = try readEvent(testing.allocator, .{ .kind = .message, .data = null });
+    defer message.deinit();
+    try testing.expect(message.value == .message);
+    var org = try readEvent(testing.allocator, .{ .kind = .org, .data = "not json" });
+    defer org.deinit();
+    try testing.expect(org.value == .org);
+}
+
 const fingerprint_a: [64]u8 = @splat('a');
 const fingerprint_b: [64]u8 = @splat('b');
 const test_service: [32]u8 = @splat(7);
@@ -3978,6 +4492,38 @@ const Driver = struct {
     }
     fn state(self: *const Driver) State {
         return self.runtime.state();
+    }
+    fn beginStream(self: *Driver) ?StreamStart {
+        var out: ?StreamStart = null;
+        _ = self.call(.{ .begin_stream = .{ .now_ms = self.now, .out = &out } });
+        return out;
+    }
+    fn wanted(self: *Driver, start: StreamStart) bool {
+        var out = false;
+        _ = self.call(.{ .stream_wanted = .{ .id = start.id, .out = &out } });
+        return out;
+    }
+    /// A hello from `member` counting `unread` from Ann; none when it could
+    /// not be read.
+    fn hello(self: *Driver, start: StreamStart, member: ?[]const u8, unread: u64) void {
+        const id = member orelse {
+            _ = self.call(.{ .stream_hello = .{ .now_ms = self.now, .wall_ms = 5, .id = start.id, .hello = null } });
+            return;
+        };
+        var fact = unreadFact(unread, "ann", unread);
+        defer fact.deinit(testing.allocator);
+        const value: Hello = .{ .me = .{ .id = Id.init(id) catch unreachable, .username = null, .name = .truncated(id) }, .unread = fact };
+        _ = self.call(.{ .stream_hello = .{ .now_ms = self.now, .wall_ms = 5, .id = start.id, .hello = &value } });
+    }
+    fn endStream(self: *Driver, start: StreamStart, end: StreamEnd) void {
+        _ = self.call(.{ .complete_stream = .{ .now_ms = self.now, .id = start.id, .end = end } });
+    }
+    fn readFact(self: *Driver, start: StreamStart, who: Reader, ids: []const []const u8) void {
+        const fact: ReadFact = .{ .who = who, .peer = Id.init("ann") catch unreachable, .at_ms = 9, .ids = ids };
+        _ = self.call(.{ .stream_read = .{ .id = start.id, .read = &fact } });
+    }
+    fn pending(self: *const Driver, work: Work) bool {
+        return self.runtime.items.get(work).pending;
     }
 };
 
@@ -4459,4 +5005,285 @@ test "workbench task identity requires a returned id and positive task evidence"
         defer detail.deinit();
         try testing.expectEqual(case[1], detail.verifiedTaskId() != null);
     }
+}
+
+test "the long connection opens while the binding is usable, in front and behind, one at a time; it waits 1, 2, 5, 10, 30 s after each end" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    // In the background too.
+    const first = d.beginStream().?;
+    // The previous one ends first.
+    try testing.expect(d.beginStream() == null);
+    try testing.expect(d.wanted(first));
+    var start = first;
+    for ([_]u64{ 1_000, 2_000, 5_000, 10_000, 30_000, 30_000 }) |delay| {
+        d.endStream(start, .{ .ended = null });
+        var next: ?u64 = null;
+        _ = d.call(.{ .deadline = .{ .now_ms = d.now, .out = &next } });
+        try testing.expectEqual(@as(?u64, d.now + delay), next);
+        d.now += delay - 1;
+        try testing.expect(d.beginStream() == null);
+        d.now += 1;
+        start = d.beginStream().?;
+    }
+    // The server's wait is a lower bound, up to 300 s.
+    d.endStream(start, .{ .ended = 90 });
+    d.now += 89_999;
+    try testing.expect(d.beginStream() == null);
+    d.now += 1;
+    start = d.beginStream().?;
+    d.endStream(start, .{ .ended = 3600 });
+    d.now += Limits.retry_after_max_ms;
+    try testing.expect(d.beginStream() != null);
+}
+
+test "only a connection that stayed live a minute starts the delays over, so one pushed out at once keeps waiting longer" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    var start = d.beginStream().?;
+    for ([_]u64{ 1_000, 2_000, 5_000 }) |delay| {
+        // Live, and pushed out after a moment.
+        d.hello(start, "u-1", 0);
+        d.now += 50;
+        d.endStream(start, .{ .ended = null });
+        d.now += delay - 1;
+        try testing.expect(d.beginStream() == null);
+        d.now += 1;
+        start = d.beginStream().?;
+    }
+    d.hello(start, "u-1", 0);
+    d.now += Limits.stream_reset_after_ms;
+    d.endStream(start, .{ .ended = null });
+    d.now += Limits.stream_retry_ms[0];
+    try testing.expect(d.beginStream() != null);
+}
+
+test "several org events in a row clear the identity each time and wait longer each time" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    var start = d.beginStream().?;
+    for ([_][]const u8{ "u-1", "u-2", "u-3" }, [_]u64{ 1_000, 2_000, 5_000 }) |member, delay| {
+        d.hello(start, member, 0);
+        try testing.expectEqualStrings(member, d.runtime.owner_id.?.slice());
+        const epoch = d.runtime.identity_epoch;
+        try testing.expect(d.call(.{ .stream_org = start.id }));
+        try testing.expect(d.runtime.identity_epoch != epoch);
+        try testing.expect(d.runtime.account_scope == null);
+        try testing.expectEqual(State.checking, d.state());
+        // Not again at once: a disabled organization would loop.
+        d.endStream(start, .{ .ended = null });
+        try testing.expect(d.beginStream() == null);
+        d.now += delay;
+        start = d.beginStream().?;
+    }
+}
+
+test "a refusal on the long connection stops it and the poll until the user retries; the retry opens it at once" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.endStream(start, .refused);
+    try testing.expectEqual(State.reauthorize, d.state());
+    d.now += 60_000;
+    try testing.expect(d.beginStream() == null);
+    d.tick();
+    try testing.expect(d.sync() == null);
+    var next: ?u64 = null;
+    _ = d.call(.{ .deadline = .{ .now_ms = d.now, .out = &next } });
+    try testing.expect(next == null);
+    var outcome: CommandOutcome = .rejected;
+    _ = d.call(.{ .retry = .{ .now_ms = d.now, .binding = d.runtime.binding, .out = &outcome } });
+    try testing.expect(d.beginStream() != null);
+
+    // A refusal of any other request ends a live connection too.
+    var e: Driver = .init();
+    defer e.deinit();
+    _ = e.bind(fingerprint_a);
+    const live = e.beginStream().?;
+    e.hello(live, "u-1", 0);
+    e.runtime.items.getPtr(.unread_refresh).pending = true;
+    e.completeSync(e.sync().?, .{ .failed = .refused });
+    try testing.expect(!e.wanted(live));
+    e.endStream(live, .{ .ended = null });
+    try testing.expect(e.beginStream() == null);
+}
+
+test "a hello answers /me and /unread: it clears what the poll left failed, every transport delay, and syncs from head at once" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    // Connecting is not live: the poll runs, and fails, until 300 s apart.
+    d.tick();
+    for (0..Limits.retry_ms.len) |_| {
+        const me = d.sync().?;
+        try testing.expect(me.work == .me_check);
+        d.completeSync(me, .{ .failed = .{ .transport = .{} } });
+        d.now = d.runtime.items.get(.me_check).retry_at.?;
+    }
+    try testing.expectEqual(State.@"unreachable", d.state());
+    d.completeSync(d.sync().?, .{ .failed = .{ .transport = .{} } });
+    try testing.expectEqual(@as(?u64, d.now + Limits.retry_ms[Limits.retry_ms.len - 1]), d.runtime.items.get(.me_check).retry_at);
+    d.hello(start, "u-1", 3);
+    try testing.expect(!d.pending(.me_check));
+    try testing.expectEqual(@as(u64, 3), d.runtime.view().unreadTotal.?.value);
+    // The forward sync from head starts now, not in 300 s.
+    const pull = d.forward().?;
+    try testing.expectEqual(State.checking, d.state());
+    d.completeForward(pull, .{ .complete = true });
+    try testing.expectEqual(State.ready, d.state());
+    try testing.expect(d.pending(.unread_refresh));
+    // Live: no poll.
+    d.runtime.items = .initFill(.{});
+    d.now += 10 * Limits.poll_interval_ms;
+    d.tick();
+    try testing.expect(d.sync() == null);
+    // The connection ends: the poll is back at once.
+    d.endStream(start, .{ .ended = null });
+    d.tick();
+    try testing.expect(d.sync().?.work == .me_check);
+}
+
+test "a hello too large to read is still live and asks /me, the count and a forward sync, /me first" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.hello(start, null, 0);
+    try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
+    try testing.expect(d.forward() == null);
+    d.me("u-1");
+    try testing.expect(d.forward() != null);
+    // Live: the poll stays off.
+    d.now += Limits.poll_interval_ms;
+    d.tick();
+    try testing.expect(d.sync().?.work == .unread_refresh);
+}
+
+test "a count asked before the hello arrived does not replace the hello's; one asked after it does" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    const start = d.beginStream().?;
+    const before = d.sync().?;
+    try testing.expect(before.work == .unread_refresh);
+    d.hello(start, "u-1", 5);
+    var old = unreadFact(2, "ann", 2);
+    defer old.deinit(testing.allocator);
+    d.completeSync(before, .{ .unread = &old });
+    try testing.expectEqual(@as(u64, 5), d.runtime.view().unreadTotal.?.value);
+    const after = d.sync().?;
+    try testing.expect(after.work == .unread_refresh);
+    d.completeSync(after, .{ .unread = &old });
+    try testing.expectEqual(@as(u64, 2), d.runtime.view().unreadTotal.?.value);
+}
+
+test "read events wait for the mirror in order; what the user read reads the count again; one unreadable or past the queue syncs instead" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.hello(start, "u-1", 0);
+    d.runtime.items = .initFill(.{});
+    d.readFact(start, .me, &.{ "m1", "m2" });
+    d.readFact(start, .peer, &.{"s1"});
+    const apply = d.sync().?;
+    try testing.expectEqual(@as(usize, 2), apply.work.apply_reads.len);
+    try testing.expectEqualStrings("m2", apply.work.apply_reads[0].ids[1]);
+    try testing.expectEqual(Reader.peer, apply.work.apply_reads[1].who);
+    // Another arrives while those are written: it waits for its own turn.
+    d.readFact(start, .peer, &.{"s2"});
+    d.completeSync(apply, .applied);
+    try testing.expect(d.pending(.unread_refresh));
+    d.runtime.items.getPtr(.unread_refresh).pending = false;
+    const next = d.sync().?;
+    try testing.expectEqual(@as(usize, 1), next.work.apply_reads.len);
+    d.completeSync(next, .applied);
+    // A member's read is a receipt: MetaTeam's count is not theirs.
+    try testing.expect(!d.pending(.unread_refresh));
+    // Unreadable: the forward sync and the count instead.
+    _ = d.call(.{ .stream_read = .{ .id = start.id, .read = null } });
+    try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
+    d.runtime.items = .initFill(.{});
+    for (0..Limits.read_queue) |_| d.readFact(start, .me, &.{"m3"});
+    try testing.expect(!d.pending(.head_pull));
+    d.readFact(start, .me, &.{"m4"});
+    try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
+    try testing.expectEqual(@as(usize, Limits.read_queue), d.sync().?.work.apply_reads.len);
+}
+
+test "a mirror that could not take the read events reads the count instead" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.hello(start, "u-1", 0);
+    d.runtime.items = .initFill(.{});
+    d.readFact(start, .peer, &.{"s1"});
+    d.completeSync(d.sync().?, .{ .failed = .storage });
+    try testing.expect(d.pending(.unread_refresh));
+    try testing.expectEqual(@as(usize, 0), d.runtime.reads_applying.facts.items.len);
+}
+
+test "a message event syncs from head at once, past a transport delay" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.hello(start, "u-1", 0);
+    d.completeForward(d.forward().?, .{ .failure = .{ .transport = .{} } });
+    try testing.expect(d.forward() == null);
+    _ = d.call(.{ .stream_message = start.id });
+    try testing.expect(d.forward() != null);
+}
+
+test "a replaced connection starts its long connection over; what the old one says changes nothing" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    var old = d.beginStream().?;
+    for (0..3) |_| {
+        d.endStream(old, .{ .ended = null });
+        d.now += 60_000;
+        old = d.beginStream().?;
+    }
+    _ = d.bind(fingerprint_b);
+    try testing.expect(!d.wanted(old));
+    d.hello(old, "u-1", 4);
+    try testing.expect(d.runtime.owner_id == null);
+    try testing.expect(!d.call(.{ .stream_org = old.id }));
+    d.endStream(old, .{ .ended = null });
+    // Its delays start over.
+    const fresh = d.beginStream().?;
+    d.endStream(fresh, .{ .ended = null });
+    d.now += Limits.stream_retry_ms[0];
+    try testing.expect(d.beginStream() != null);
+}
+
+test "in the background the connection stays and still brings work; returning to the foreground while live syncs once the last sync is old enough" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    const start = d.beginStream().?;
+    d.hello(start, "u-1", 0);
+    d.completeForward(d.forward().?, .{ .complete = true });
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    d.runtime.items = .initFill(.{});
+    try testing.expect(d.wanted(start));
+    _ = d.call(.{ .stream_message = start.id });
+    const pull = d.forward().?;
+    d.completeForward(pull, .{ .complete = true });
+    // Nothing is marked behind.
+    var outcome: CommandOutcome = .accepted;
+    _ = d.call(.{ .mark_read = .{ .binding = d.runtime.binding, .peer = self_peer_id, .up_to = "m1", .out = &outcome } });
+    try testing.expectEqual(CommandOutcome.rejected, outcome);
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now + Limits.resume_after_ms, .active = true } });
+    try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
 }

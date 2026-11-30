@@ -947,6 +947,7 @@ fn addRendererWireGenerator(b: *std.Build) void {
     module.addImport("product_update", update);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
     inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
     inbox.addImport("metawork_product_update", update);
     module.addImport("product_inbox", inbox);
     const generator = b.addExecutable(.{ .name = "metawork-renderer-wire-generator", .root_module = module });
@@ -2029,6 +2030,8 @@ fn wireAgentCore(
     // stays Application-only.
     product_update.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
+    // The inbox frames MetaTeam's long connection with the shared SSE codec.
+    product_inbox.addImport("metawork_http_sse", metawork_http_sse);
     product_inbox.addImport("metawork_product_update", product_update);
     metawork_oauth_loopback_transport.addImport("metawork_select_start", metawork_select_start);
     metawork_oauth_loopback_transport.addImport("metawork_oauth_loopback", metawork_oauth_loopback);

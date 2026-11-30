@@ -6,10 +6,14 @@
 //! credential store or a Native Runtime.
 //!
 //! Lanes, each with its own rule:
+//! - stream: the long connection, `GET /open/v1/events`, on the HTTP
+//!   engine's standing lane. Its worker only frames and reads events into a
+//!   small mailbox and wakes the main thread; it never touches the mirror.
+//!   It is no request in flight for the busy timer;
 //! - forward: the first and every forward sync, one at a time, on the HTTP
 //!   engine's standing lane;
-//! - sync: `/me`, a rebuild, `/unread` and one page of the list going back,
-//!   one at a time, in Product's order;
+//! - sync: `/me`, a rebuild, the long connection's read events, `/unread`
+//!   and one page of the list going back, one at a time, in Product's order;
 //! - page: local reads only, one conversation page and one list read, each
 //!   replacing only its own kind;
 //! - conversation: one member's remote pages, one in flight and one queued;
@@ -35,6 +39,10 @@ const busy_timer_ms = 100;
 const find_retry_ms: u64 = 60_000;
 /// Writes refused for space try again this much later.
 const full_retry_ms: u64 = 60_000;
+/// While the long connection runs, the timer reads its mailbox at least this
+/// often: a wake that was lost is made up by the next byte, a ping at most
+/// 25 s away, and the end of the connection by this.
+const stream_look_ms: u64 = 60_000;
 /// A mirror that cannot be trusted is opened again; the third time in one
 /// run this one runs in memory.
 const reopen_limit = 3;
@@ -274,6 +282,7 @@ const PeopleWork = struct {
 };
 
 const Work = union(enum) {
+    stream: inbox.StreamStart,
     sync: inbox.SyncStart,
     forward: inbox.ForwardStart,
     list: inbox.ListStart,
@@ -355,6 +364,25 @@ fn statusFailure(status: u16, retry_after_s: ?u32) ?inbox.Failure {
     };
 }
 
+/// What the long connection said since the main thread last looked, for it
+/// to hand to Product in order: the hello, the reads, a message, `org`.
+const Mail = struct {
+    /// The latest hello: one per connection.
+    hello: ?inbox.Event = null,
+    reads: std.ArrayList(inbox.Event) = .empty,
+    /// Reads past `inbox.Limits.read_queue` were dropped.
+    overflow: bool = false,
+    message: bool = false,
+    org: bool = false,
+
+    fn deinit(self: *Mail, allocator: std.mem.Allocator) void {
+        if (self.hello) |*event| event.deinit();
+        for (self.reads.items) |*event| event.deinit();
+        self.reads.deinit(allocator);
+        self.* = .{};
+    }
+};
+
 /// Why a streamed read stopped before its end, as its consumer saw it.
 const Stop = enum {
     /// One message larger than its wire bound.
@@ -381,8 +409,11 @@ const Job = struct {
     connection: [32]u8,
     store: ?cache.Store,
     page_mutex: *std.Io.Mutex,
-    /// The coordinator's identity epoch, read before each commit.
-    current_epoch: *const std.atomic.Value(u64),
+    /// The coordinator's identity fence, read before each commit. The long
+    /// connection moves it on `org`, so no commit of the old identity lands
+    /// after that.
+    current_epoch: *std.atomic.Value(u64),
+    /// The fence this job started under.
     epoch: u64,
     work: Work,
     cancellation: http.Cancellation,
@@ -420,6 +451,15 @@ const Job = struct {
     /// Message ids confirmed as from someone else when the job started:
     /// every commit, whatever its source, keeps them as invalid rows.
     confirmed: []const inbox.Id = &.{},
+    /// The read events were written to the mirror.
+    applied: bool = false,
+
+    /// The long connection's events, under `mail_mutex`.
+    mail: Mail = .{},
+    mail_mutex: std.Io.Mutex = .init,
+    /// A wake of the main thread failed: the next byte tries again.
+    wake_pending: std.atomic.Value(bool) = .init(false),
+    stream_end: inbox.StreamEnd = .{ .ended = null },
 
     fn run(self: *Job) void {
         defer {
@@ -438,9 +478,11 @@ const Job = struct {
 
     fn execute(self: *Job) !void {
         switch (self.work) {
+            .stream => try self.runStream(),
             .sync => |start| switch (start.work) {
                 .me_check => try self.runMe(),
                 .rebuild => try self.runRebuild(start.identity.?),
+                .apply_reads => |facts| try self.runApplyReads(start.identity.?, facts),
                 .read => |read| try self.runRead(start.identity.?, read),
                 .unread_refresh => try self.runUnread(start.identity.?),
                 .list_backfill => |page| try self.runBackfill(start.identity.?, page.limit, page.by_time),
@@ -566,6 +608,98 @@ const Job = struct {
                 self.noteWrite(store.markRead(&identity.scope, peer, value.order));
         }
         self.read = .{ .marked = up_to };
+    }
+
+    /// The long connection, read until it ends or is cancelled. Every event
+    /// goes to the mailbox and wakes the main thread; `org` also moves the
+    /// fence at once and ends the read, since MetaTeam ends it anyway.
+    fn runStream(self: *Job) !void {
+        var events = try inbox.EventStream.init(self.allocator);
+        defer events.deinit(self.allocator);
+        var feed: EventFeed = .{ .job = self, .events = &events };
+        var buffer: [1024]u8 = undefined;
+        feed.writer = .{ .vtable = &.{ .drain = EventFeed.drain }, .buffer = &buffer };
+        var diagnostic: ?inbox.Diagnostic = null;
+        // An end, a break, an answer that is no event stream, no hello or
+        // no byte in time, `org` or a cancel: it ended, and Product decides
+        // when it opens again. Typed facts only, and none for an end this
+        // side chose.
+        const response = self.transport.perform_fn(self.transport.context, self.target(), .events, .{ .stream = .{ .sink = &feed.writer } }, &self.cancellation, &diagnostic) catch |err| {
+            if (!feed.org and err != error.Cancelled) std.log.warn("inbox request consumer=inbox request=events result={s}", .{@errorName(err)});
+            return;
+        };
+        if (statusFailure(response.status, response.retry_after_s)) |failure| {
+            std.log.warn("inbox request consumer=inbox request=events status={d}", .{response.status});
+            self.stream_end = switch (failure) {
+                .refused => .refused,
+                .transport => |value| .{ .ended = value.retry_after_s },
+                else => .{ .ended = null },
+            };
+        }
+    }
+
+    /// Wakes the main thread; a wake that failed is tried again with the
+    /// next byte.
+    fn wake(self: *Job) void {
+        self.wake_fn(self.wake_context) catch {
+            self.wake_pending.store(true, .release);
+            return;
+        };
+        self.wake_pending.store(false, .release);
+    }
+
+    /// The main thread stops the long connection: after this it cannot move
+    /// the fence, so an `org` from a connection no longer wanted fences off
+    /// nobody.
+    fn cancelStream(self: *Job, main_io: std.Io) void {
+        self.mail_mutex.lockUncancelable(main_io);
+        defer self.mail_mutex.unlock(main_io);
+        self.cancellation.cancel();
+    }
+
+    /// One event into the mailbox, in its order.
+    fn post(self: *Job, event: inbox.Event) void {
+        var owned = event;
+        self.mail_mutex.lockUncancelable(self.io());
+        defer self.mail_mutex.unlock(self.io());
+        switch (owned.value) {
+            .hello => {
+                if (self.mail.hello) |*old| old.deinit();
+                self.mail.hello = owned;
+                return;
+            },
+            .read => if (self.mail.reads.items.len < inbox.Limits.read_queue) {
+                self.mail.reads.append(self.allocator, owned) catch {
+                    self.mail.overflow = true;
+                    owned.deinit();
+                };
+                return;
+            } else {
+                self.mail.overflow = true;
+            },
+            .message => self.mail.message = true,
+            .org => if (!self.cancellation.cancelled()) {
+                self.mail.org = true;
+                // Commits of the identity this ends land no more.
+                _ = self.current_epoch.fetchAdd(1, .acq_rel);
+            },
+        }
+        owned.deinit();
+    }
+
+    /// What the user read anywhere is read here; what a member read is
+    /// their receipt.
+    fn runApplyReads(self: *Job, identity: inbox.JobIdentity, facts: []const inbox.ReadFact) !void {
+        const store = self.store orelse return self.storageFailed(error.Unavailable);
+        self.page_mutex.lockUncancelable(self.io());
+        defer self.page_mutex.unlock(self.io());
+        if (self.current_epoch.load(.acquire) != self.epoch) return;
+        const a = self.arena.allocator();
+        for (facts) |fact| switch (fact.who) {
+            .me => store.readByUser(a, &identity.scope, fact.ids) catch |err| return self.storageFailed(err),
+            .peer => store.readByMember(a, &identity.scope, fact.peer.slice(), fact.at_ms, fact.ids) catch |err| return self.storageFailed(err),
+        };
+        self.applied = true;
     }
 
     fn runRebuild(self: *Job, identity: inbox.JobIdentity) !void {
@@ -737,6 +871,10 @@ const Job = struct {
     fn runForward(self: *Job, start: inbox.ForwardStart) !void {
         const store = self.store orelse return self.storageFailed(error.Unavailable);
         const identity = start.identity;
+        // The member this sync works for is the one the connection is
+        // remembered by, however it was confirmed: by `/me` or by a hello,
+        // after which `/me` may never run.
+        self.rememberOwner(store, identity.owner);
         const state = store.state(&identity.scope, identity.floor) catch |err| return self.storageFailed(err);
         const first = state.head == null;
         const query: inbox.MessagesQuery = if (state.head) |*head| .{ .after_id = head.id.slice() } else .{ .limit = inbox.Limits.first_sync_page };
@@ -761,6 +899,15 @@ const Job = struct {
             try self.commitPage(identity, .forward, batch.entries, state.revision, finished and first and stream.raw < inbox.Limits.first_sync_page);
             self.complete = finished;
         }
+    }
+
+    /// Records the member for the connection, unless the identity moved on.
+    /// A failure is the mirror's to report; the work goes on.
+    fn rememberOwner(self: *Job, store: cache.Store, owner: inbox.Id) void {
+        self.page_mutex.lockUncancelable(self.io());
+        defer self.page_mutex.unlock(self.io());
+        if (self.current_epoch.load(.acquire) != self.epoch) return;
+        self.noteWrite(store.rememberOwner(&self.connection, owner));
     }
 
     fn runList(self: *Job, start: inbox.ListStart) !void {
@@ -902,6 +1049,7 @@ const Job = struct {
         if (self.detail) |*value| value.deinit();
         if (self.people) |members| self.allocator.free(members);
         if (self.work == .send) self.allocator.free(self.work.send.body);
+        self.mail.deinit(self.allocator);
         self.arena.deinit();
         std.crypto.secureZero(u8, self.key);
         self.allocator.free(self.key);
@@ -909,6 +1057,16 @@ const Job = struct {
         self.allocator.destroy(self);
     }
 };
+
+fn copyFacts(a: std.mem.Allocator, facts: []const inbox.ReadFact) ![]const inbox.ReadFact {
+    const copies = try a.alloc(inbox.ReadFact, facts.len);
+    for (facts, copies) |fact, *copy| {
+        const ids = try a.alloc([]const u8, fact.ids.len);
+        for (fact.ids, ids) |id, *owned| owned.* = try a.dupe(u8, id);
+        copy.* = .{ .who = fact.who, .peer = fact.peer, .at_ms = fact.at_ms, .ids = ids };
+    }
+    return copies;
+}
 
 fn copyMessage(a: std.mem.Allocator, message: inbox.Message) !inbox.Message {
     var copy = message;
@@ -974,6 +1132,56 @@ const Feed = struct {
     }
 };
 
+/// Frames the long connection as it arrives and posts every event.
+const EventFeed = struct {
+    job: *Job,
+    events: *inbox.EventStream,
+    /// The read ended on `org`.
+    org: bool = false,
+    writer: std.Io.Writer = undefined,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *EventFeed = @alignCast(@fieldParentPtr("writer", w));
+        try self.give(w.buffer[0..w.end]);
+        w.end = 0;
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.give(bytes);
+            consumed += bytes.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| try self.give(last);
+        return consumed + last.len * splat;
+    }
+
+    fn give(self: *EventFeed, bytes: []const u8) std.Io.Writer.Error!void {
+        const job = self.job;
+        if (bytes.len == 0) return;
+        if (job.wake_pending.load(.acquire)) job.wake();
+        for (bytes) |byte| {
+            const framed = self.events.feed(byte) orelse continue;
+            const kind = framed.kind;
+            // The hello came: the connection's own bound is met.
+            if (kind == .hello) job.cancellation.reached();
+            // An event holding the device key is dropped whole; only its
+            // kind still counts.
+            var data = framed.data;
+            if (data) |text| if (responseContainsKey(job.allocator, text, job.key)) {
+                data = null;
+                std.log.warn("inbox event consumer=inbox event={s} result=credential", .{@tagName(kind)});
+            };
+            const event = inbox.readEvent(job.allocator, .{ .kind = kind, .data = data }) catch return error.WriteFailed;
+            job.post(event);
+            job.wake();
+            // MetaTeam ends the connection after `org`; so does this end.
+            if (kind == .org) {
+                self.org = true;
+                return error.WriteFailed;
+            }
+        }
+    }
+};
+
 pub const Coordinator = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -992,9 +1200,19 @@ pub const Coordinator = struct {
     observed_generation: ?u64 = null,
     find_retry_at: ?u64 = null,
     bound: ?Bound = null,
-    /// Shared with jobs: a commit of an older identity is dropped.
+    /// Shared with jobs: the identity fence. A commit made under an older
+    /// value is dropped. The main thread moves it when Product's identity
+    /// epoch changes; the long connection's worker moves it on `org`.
     epoch: std.atomic.Value(u64) = .init(0),
+    /// The fence value jobs start under. Behind `epoch` only after the long
+    /// connection moved it, until the main thread follows.
+    fence: u64 = 0,
+    /// Product's identity epoch when the fence last followed it.
+    product_epoch: u64 = 0,
 
+    /// The long connection. Not a request in flight for the busy timer;
+    /// never cancelled by an identity change, only when no longer wanted.
+    stream: ?*Job = null,
     forward: ?*Job = null,
     forward_batches: u32 = 0,
     sync: ?*Job = null,
@@ -1181,6 +1399,7 @@ pub const Coordinator = struct {
         self.bound = null;
         self.retire_fn(self.retire_context, current.isolation);
         current.release(self.allocator);
+        if (self.stream) |job| job.cancelStream(self.io);
         inline for (read_slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
         self.answerReads(.stale_binding);
     }
@@ -1231,9 +1450,20 @@ pub const Coordinator = struct {
         }
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        errdefer arena.deinit();
+        // Product lends the read events until its next call: they are
+        // copied before any.
+        var owned = work;
+        if (owned == .sync) if (owned.sync.work == .apply_reads) {
+            owned.sync.work.apply_reads = try copyFacts(arena.allocator(), work.sync.work.apply_reads);
+        };
         var identity: ?inbox.JobIdentity = null;
-        errdefer job.arena.deinit();
         self.call(.{ .identity = &identity });
+        // Likewise the confirmed ids, lent until the next call.
+        var confirmed: []const inbox.Id = &.{};
+        self.call(.{ .confirmed = &confirmed });
+        const kept = try arena.allocator().dupe(inbox.Id, confirmed);
         job.* = .{
             .allocator = self.allocator,
             .transport = self.transport,
@@ -1244,17 +1474,15 @@ pub const Coordinator = struct {
             .store = self.store(),
             .page_mutex = &self.page_mutex,
             .current_epoch = &self.epoch,
-            .epoch = self.epoch.load(.acquire),
-            .work = work,
+            .epoch = self.fence,
+            .work = owned,
             .cancellation = .{ .io = self.io },
             .wake_context = self.host.context,
             .wake_fn = self.host.wake_fn,
-            .arena = .init(self.allocator),
+            .arena = arena,
             .identity = identity,
+            .confirmed = kept,
         };
-        var confirmed: []const inbox.Id = &.{};
-        self.call(.{ .confirmed = &confirmed });
-        job.confirmed = try job.arena.allocator().dupe(inbox.Id, confirmed);
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         return job;
     }
@@ -1580,6 +1808,7 @@ pub const Coordinator = struct {
                     .me_check => if (job.me) |me| .{ .me = me } else .{ .failed = .{ .content = null } },
                     .read => if (job.read) |outcome| .{ .read = outcome } else .{ .failed = .{ .content = null } },
                     .rebuild => .{ .rebuilt = job.rebuilt orelse 0 },
+                    .apply_reads => if (job.applied) .applied else .{ .failed = .{ .content = null } },
                     .unread_refresh => if (job.unread) |*unread| .{ .unread = unread } else .{ .failed = .{ .content = null } },
                     .list_backfill => if (job.backfill) |page| .{ .backfill = .{ .raw = page.raw, .limit = page.limit, .commit = job.commit } } else .{ .failed = .{ .content = null } },
                 };
@@ -1684,7 +1913,7 @@ pub const Coordinator = struct {
 
     fn settleRemote(self: *Coordinator, job: *Job) void {
         const work = job.work.remote;
-        if (self.ofCurrentIdentity(job)) self.call(.{ .observed = .{ .epoch = job.epoch, .commit = job.commit } });
+        if (self.ofCurrentIdentity(job)) if (job.identity) |identity| self.call(.{ .observed = .{ .epoch = identity.epoch, .commit = job.commit } });
         if (work.kind != .before or job.replied) return;
         const page_work = work.kind.before;
         if (job.superseded) return respondPageState(page_work.reply, work.peer.slice(), .superseded);
@@ -1729,11 +1958,15 @@ pub const Coordinator = struct {
     fn reconcile(self: *Coordinator) void {
         if (self.stopped) return;
         self.observe(false);
+        // What the long connection said comes first: an `org` among it
+        // changes the identity every other job starts under.
+        self.settleStream();
         self.followIdentity();
         self.reopenMirror();
         if (self.bound != null) {
             const now_ms = self.now();
             self.call(.{ .tick = now_ms });
+            self.reconcileStream(now_ms);
             self.releaseHeld();
             if (self.store() != null) {
                 if (self.forward == null) {
@@ -1800,15 +2033,93 @@ pub const Coordinator = struct {
         self.reconcileTimer();
     }
 
-    /// An identity change drops everything of the old one: running mirror
-    /// jobs are cancelled and their Renderer reads answered.
+    /// An identity change drops everything of the old one: the fence moves
+    /// on, running mirror jobs are cancelled and their Renderer reads
+    /// answered. On `org` the long connection moves the shared epoch first,
+    /// so commits of the identity it ended stop at once; the fence follows
+    /// only once Product has that `org`. A fence that followed past an `org`
+    /// still in the mailbox would let jobs started under the identity it
+    /// ended commit again. So the check and the move happen under the
+    /// mailbox's lock, where the worker posts `org` and moves the epoch.
     fn followIdentity(self: *Coordinator) void {
-        var epoch: u64 = self.epoch.load(.acquire);
-        self.call(.{ .epoch = &epoch });
-        if (epoch == self.epoch.load(.acquire)) return;
-        self.epoch.store(epoch, .release);
+        while (true) {
+            var epoch: u64 = self.product_epoch;
+            self.call(.{ .epoch = &epoch });
+            const stream = self.stream;
+            if (stream) |job| {
+                job.mail_mutex.lockUncancelable(self.io);
+                if (job.mail.org) {
+                    job.mail_mutex.unlock(self.io);
+                    self.takeMail(job);
+                    continue;
+                }
+            }
+            const moved = epoch != self.product_epoch or self.epoch.load(.acquire) != self.fence;
+            if (moved) {
+                self.product_epoch = epoch;
+                self.fence = self.epoch.fetchAdd(1, .acq_rel) + 1;
+            }
+            if (stream) |job| job.mail_mutex.unlock(self.io);
+            if (!moved) return;
+            break;
+        }
         inline for (mirror_slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
         self.answerReads(.unavailable);
+    }
+
+    /// Hands what the long connection said, then its end once its worker is
+    /// done.
+    fn settleStream(self: *Coordinator) void {
+        const job = self.stream orelse return;
+        // Everything posted before the end is taken with it.
+        const finished = job.finished.load(.acquire);
+        self.takeMail(job);
+        if (!finished) return;
+        job.join();
+        self.stream = null;
+        self.call(.{ .complete_stream = .{ .now_ms = self.now(), .id = job.work.stream.id, .end = job.stream_end } });
+        job.destroy();
+    }
+
+    /// Hands what the long connection said to Product, in order.
+    fn takeMail(self: *Coordinator, job: *Job) void {
+        var mail: Mail = blk: {
+            job.mail_mutex.lockUncancelable(self.io);
+            defer job.mail_mutex.unlock(self.io);
+            const taken = job.mail;
+            job.mail = .{};
+            break :blk taken;
+        };
+        defer mail.deinit(self.allocator);
+        const id = job.work.stream.id;
+        if (mail.hello) |*event| self.call(.{ .stream_hello = .{
+            .now_ms = self.now(),
+            .wall_ms = self.wallMilliseconds(),
+            .id = id,
+            .hello = if (event.value.hello) |*hello| hello else null,
+        } });
+        for (mail.reads.items) |*event| self.call(.{ .stream_read = .{ .id = id, .read = if (event.value.read) |*read| read else null } });
+        if (mail.overflow) self.call(.{ .stream_read = .{ .id = id, .read = null } });
+        if (mail.message) self.call(.{ .stream_message = id });
+        if (mail.org) self.call(.{ .stream_org = id });
+    }
+
+    /// Opens the long connection when Product wants it, the previous one
+    /// joined first; ends one it no longer wants.
+    fn reconcileStream(self: *Coordinator, now_ms: u64) void {
+        if (self.stream) |job| {
+            var wanted = false;
+            self.call(.{ .stream_wanted = .{ .id = job.work.stream.id, .out = &wanted } });
+            if (!wanted and !job.cancellation.cancelled()) job.cancelStream(self.io);
+            return;
+        }
+        var opening: ?inbox.StreamStart = null;
+        self.call(.{ .begin_stream = .{ .now_ms = now_ms, .out = &opening } });
+        const value = opening orelse return;
+        self.stream = self.startJob(.{ .stream = value }) catch failed: {
+            self.call(.{ .complete_stream = .{ .now_ms = now_ms, .id = value.id, .end = .{ .ended = null } } });
+            break :failed null;
+        };
     }
 
     /// A conversation opened before the mirror had anything runs once the
@@ -1837,8 +2148,11 @@ pub const Coordinator = struct {
         respondPageState(work.reply, work.peer.slice(), state);
     }
 
+    /// A request in flight keeps the busy timer going. The long connection
+    /// counts only once it was told to end.
     fn running(self: *const Coordinator) bool {
         inline for (slots) |name| if (@field(self, name) != null) return true;
+        if (self.stream) |job| if (job.cancellation.cancelled()) return true;
         return false;
     }
 
@@ -1849,6 +2163,10 @@ pub const Coordinator = struct {
         var next: ?u64 = null;
         self.call(.{ .deadline = .{ .now_ms = now_ms, .out = &next } });
         if (self.find_retry_at) |at| next = if (next) |value| @min(value, at) else at;
+        if (self.stream != null) {
+            const at = now_ms +| stream_look_ms;
+            next = if (next) |value| @min(value, at) else at;
+        }
         const ms: u64 = if (busy) busy_timer_ms else if (next) |at| @max(1, at -| now_ms) else {
             self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
             return;
@@ -1867,7 +2185,14 @@ pub const Coordinator = struct {
         if (self.stopped) return;
         self.stopped = true;
         self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
+        if (self.stream) |job| job.cancelStream(self.io);
         inline for (slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
+        // A connection the server never ends ends with the cancel.
+        if (self.stream) |job| {
+            job.join();
+            job.destroy();
+            self.stream = null;
+        }
         inline for (slots) |name| if (@field(self, name)) |job| {
             job.join();
             if (!job.replied) switch (job.work) {
@@ -2308,12 +2633,19 @@ const sentinel_key = "mtk-SENTINEL-7f3a";
 
 const TestManagement = struct {
     runtime: inbox.Runtime,
+    /// Runs once, at the next `.epoch` call, where the main thread follows
+    /// the identity: what a worker may do just then.
+    on_epoch: ?struct { context: *anyopaque, run_fn: *const fn (*anyopaque) void } = null,
 
     fn management(self: *TestManagement) inbox.Management {
         return .{ .context = self, .call_fn = callFn, .record_detail_fn = recordDetail };
     }
     fn callFn(context: *anyopaque, value: inbox.Call) void {
         const self: *TestManagement = @ptrCast(@alignCast(context));
+        if (value == .epoch) if (self.on_epoch) |hook| {
+            self.on_epoch = null;
+            hook.run_fn(hook.context);
+        };
         _ = self.runtime.dispatch(value) catch unreachable;
     }
     fn recordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
@@ -2327,6 +2659,11 @@ const TestHost = struct {
     now_ms: u64 = 1000,
     timer_ms: ?u64 = null,
     opens: usize = 0,
+    /// Wakes that reached the main thread, and every attempt.
+    wakes: std.atomic.Value(u32) = .init(0),
+    wake_attempts: std.atomic.Value(u32) = .init(0),
+    /// The next this many wakes fail.
+    failing_wakes: std.atomic.Value(u32) = .init(0),
 
     fn host(self: *TestHost) Host {
         return .{ .context = self, .wake_fn = wake, .start_timer_fn = startTimer, .cancel_timer_fn = cancelTimer, .open_fn = open, .on_main_thread_fn = onMain };
@@ -2343,7 +2680,32 @@ const TestHost = struct {
     fn open(context: ?*anyopaque, _: []const u8) anyerror!void {
         of(context).opens += 1;
     }
-    fn wake(_: ?*anyopaque) anyerror!void {}
+    fn wake(context: ?*anyopaque) anyerror!void {
+        const self = of(context);
+        _ = self.wake_attempts.fetchAdd(1, .acq_rel);
+        var failing = self.failing_wakes.load(.acquire);
+        while (failing != 0) failing = self.failing_wakes.cmpxchgWeak(failing, failing - 1, .acq_rel, .acquire) orelse return error.WakeFailed;
+        _ = self.wakes.fetchAdd(1, .acq_rel);
+        testing.io.futexWake(u32, &self.wakes.raw, std.math.maxInt(u32));
+    }
+    /// Waits, at most five seconds, for `count` wakes after `seen` to reach
+    /// the main thread: the only way these tests learn a worker has news.
+    fn awaitWakes(self: *TestHost, seen: u32, count: u32) !void {
+        var rounds: usize = 0;
+        while (true) : (rounds += 1) {
+            const delivered = self.wakes.load(.acquire);
+            if (delivered -% seen >= count) return;
+            if (rounds == 500) return error.NoWake;
+            testing.io.futexWaitTimeout(u32, &self.wakes.raw, delivered, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+        }
+    }
+    fn awaitAttempt(self: *TestHost, seen: u32) !void {
+        var rounds: usize = 0;
+        while (self.wake_attempts.load(.acquire) == seen) : (rounds += 1) {
+            if (rounds == 500) return error.NoWake;
+            std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+        }
+    }
     fn startTimer(context: ?*anyopaque, _: u64, ns: u64, _: bool) anyerror!void {
         of(context).timer_ms = ns / std.time.ns_per_ms;
     }
@@ -2386,7 +2748,67 @@ const empty_list = "{\"data\":{\"messages\":[]}}";
 
 const stream_piece_bytes = 1024;
 
+/// The long connection a test scripts. Until it is opened, a connection
+/// answers nothing and waits to be cancelled, as one whose head never comes.
+const TestEvents = struct {
+    mutex: std.Io.Mutex = .init,
+    open: bool = false,
+    /// How each connection answers.
+    status: u16 = 200,
+    /// Bytes for the connection, delivered as they are pushed.
+    pending: std.ArrayList(u8) = .empty,
+    /// End the connection once what is pending is delivered.
+    close: bool = false,
+    connections: std.atomic.Value(u32) = .init(0),
+    /// The bound for the hello, as the HTTP adapter sets it; the job's own
+    /// when null.
+    hello_ms: ?u64 = null,
+
+    fn push(self: *TestEvents, bytes: []const u8) void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.pending.appendSlice(testing.allocator, bytes) catch unreachable;
+    }
+    fn end(self: *TestEvents) void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.close = true;
+    }
+    fn deinit(self: *TestEvents) void {
+        self.pending.deinit(testing.allocator);
+    }
+
+    fn serve(self: *TestEvents, sink: *std.Io.Writer, cancellation: *http.Cancellation) http.Error!http.Response {
+        _ = self.connections.fetchAdd(1, .acq_rel);
+        // The hello must come within its bound, as the adapter has it.
+        cancellation.until_ms.store(http.Cancellation.now(testing.io) +| (self.hello_ms orelse cancellation.event_ms), .release);
+        while (!cancellation.cancelled()) {
+            const until = cancellation.until_ms.load(.acquire);
+            if (until != 0 and http.Cancellation.now(testing.io) >= until) return error.Timeout;
+            self.mutex.lockUncancelable(testing.io);
+            const open = self.open;
+            const status = self.status;
+            const bytes = self.pending.toOwnedSlice(testing.allocator) catch unreachable;
+            const close = self.close;
+            if (close and open) self.close = false;
+            self.mutex.unlock(testing.io);
+            defer testing.allocator.free(bytes);
+            if (open) {
+                if (status != 200) return .{ .status = status };
+                if (bytes.len != 0) {
+                    sink.writeAll(bytes) catch return error.ResponseTooLarge;
+                    sink.flush() catch return error.ResponseTooLarge;
+                }
+                if (close) return .{ .status = 200 };
+            }
+            testing.io.futexWaitTimeout(u32, &cancellation.state.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } }) catch {};
+        }
+        return error.Cancelled;
+    }
+};
+
 const TestTransport = struct {
+    events: TestEvents = .{},
     mutex: std.Io.Mutex = .init,
     urls: [64][320]u8 = undefined,
     url_lens: [64]usize = @splat(0),
@@ -2424,6 +2846,10 @@ const TestTransport = struct {
     }
     fn perform(context: *anyopaque, target: http.Target, request: inbox.Request, body: http.Body, cancellation: *http.Cancellation, _: *?inbox.Diagnostic) http.Error!http.Response {
         const self: *TestTransport = @ptrCast(@alignCast(context));
+        if (request == .events) {
+            if (!std.mem.eql(u8, target.key, sentinel_key)) self.keys_ok = false;
+            return self.events.serve(body.stream.sink, cancellation);
+        }
         const member = request == .messages and request.messages.peer != null;
         const first = request == .messages and !member and request.messages.limit == inbox.Limits.first_sync_page;
         while (self.block.load(.acquire) or (member and self.hold_member.load(.acquire)) or (first and self.hold_first.load(.acquire))) {
@@ -2444,6 +2870,7 @@ const TestTransport = struct {
             .unread => self.unread,
             .people => self.people,
             .task => self.task,
+            .events => unreachable,
             .read => |post| read: {
                 self.read_body_len = @min(post.body.len, self.read_body.len);
                 @memcpy(self.read_body[0..self.read_body_len], post.body[0..self.read_body_len]);
@@ -2574,15 +3001,34 @@ const Fixture = struct {
         self.coordinator.shutdown();
         self.management.runtime.deinit();
         self.capture.deinit();
+        self.transport.events.deinit();
     }
-    /// Lets every running request finish, then delivers the results.
+    /// Lets every running request finish, then delivers the results. The
+    /// long connection runs on, unless it was told to end.
     fn settle(self: *Fixture) void {
         var rounds: usize = 0;
         while (rounds < 24) : (rounds += 1) {
             inline for (Coordinator.slots) |name| if (@field(self.coordinator, name)) |job| job.join();
+            if (self.coordinator.stream) |job| if (job.cancellation.cancelled()) job.join();
             self.coordinator.drain();
             if (!self.coordinator.running()) return;
         }
+    }
+    /// Pushes `count` events down the long connection, waits for its worker
+    /// to wake the main thread once for each, and drains once, as the Host
+    /// would. Nothing else may be running, so only the worker can wake it.
+    fn events(self: *Fixture, bytes: []const u8, count: u32) !void {
+        std.debug.assert(!self.coordinator.running());
+        const seen = self.host.wakes.load(.acquire);
+        self.transport.events.push(bytes);
+        try self.host.awaitWakes(seen, count);
+        self.coordinator.drain();
+    }
+    fn event(self: *Fixture, bytes: []const u8) !void {
+        try self.events(bytes, 1);
+    }
+    fn live(self: *Fixture) bool {
+        return self.management.runtime.stream.phase == .live;
     }
     fn view(self: *Fixture) inbox.View {
         return self.management.runtime.view();
@@ -2983,4 +3429,559 @@ test "inbox coordinator: closing answers every read once" {
     fixture.transport.block.store(false, .release);
     try testing.expectEqual(@as(usize, 2), fixture.capture.responses.items.len);
     for (fixture.capture.responses.items) |response| try testing.expect(std.mem.indexOf(u8, response, "\"state\":\"unavailable\"") != null);
+}
+
+const hello_event = "event: hello\ndata: {\"me\":{\"id\":\"u-me\",\"username\":\"me_u\",\"name\":\"Me\"},\"unread\":{\"unread\":1,\"byPeer\":[{\"peer\":{\"id\":\"ann\",\"name\":\"Ann\"},\"unread\":1}]},\"serverTime\":1}\n\n";
+const message_event = "event: message\ndata: {\"message\":{\"id\":\"9\",\"direction\":\"in\"}}\n\n";
+const org_event = "event: org\ndata: {\"org\":{\"id\":\"o2\",\"name\":\"Other\"}}\n\n";
+const later_message = "{\"data\":{\"messages\":[{\"id\":\"9\",\"at\":1795428969000,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"later\",\"readAt\":null}]}}";
+
+/// Started, polled once and settled, with the long connection open.
+fn liveFixture(fixture: *Fixture) !void {
+    fixture.init();
+    fixture.transport.events.open = true;
+    fixture.coordinator.start(true);
+    fixture.settle();
+    try testing.expect(!fixture.live());
+    try fixture.event(hello_event);
+    try testing.expect(fixture.live());
+    fixture.settle();
+}
+
+test "inbox coordinator hands the long connection to Product on its worker's wake: a hello makes it live, a message syncs, a read marks the mirror" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    // The hello counted one; the count it asked for, newer, counts two.
+    try testing.expectEqual(@as(u64, 2), fixture.view().unreadTotal.?.value);
+    try testing.expectEqual(inbox.State.ready, fixture.view().state);
+    try testing.expect(fixture.transport.keys_ok);
+    try testing.expectEqual(@as(u32, 1), fixture.transport.events.connections.load(.acquire));
+    // Live and idle: no poll and no busy timer, only a look at the mailbox
+    // within a minute.
+    try testing.expectEqual(@as(?u64, stream_look_ms), fixture.host.timer_ms);
+    const polls = fixture.transport.times("/open/v1/me");
+    fixture.host.now_ms += 10 * inbox.Limits.poll_interval_ms;
+    fixture.coordinator.onTimer();
+    fixture.settle();
+    try testing.expectEqual(polls, fixture.transport.times("/open/v1/me"));
+    // A message: the forward sync brings it.
+    fixture.transport.forward = later_message;
+    const forwards = fixture.transport.times("afterId=7");
+    try fixture.event(message_event);
+    fixture.settle();
+    try testing.expect(fixture.transport.times("afterId=7") > forwards);
+    const scope = fixture.scope();
+    try testing.expect((try fixture.store().locate(&scope, "ann", "9")) != null);
+    // Read elsewhere: read here too, and the count is asked again.
+    const order = (try fixture.store().locate(&scope, "ann", "7")).?;
+    try testing.expect(try fixture.store().unreadThrough(&scope, "ann", order));
+    const counts = fixture.transport.times("/open/v1/unread");
+    try fixture.event("event: read\ndata: {\"who\":\"me\",\"peer\":{\"id\":\"ann\",\"name\":\"Ann\"},\"ids\":[\"7\"],\"at\":5}\n\n");
+    fixture.settle();
+    try testing.expect(!try fixture.store().unreadThrough(&scope, "ann", order));
+    try testing.expect(fixture.transport.times("/open/v1/unread") > counts);
+    try testing.expectEqual(@as(usize, 0), fixture.transport.times("/open/v1/read"));
+}
+
+test "inbox coordinator: a wake the worker could not deliver is made up by the next byte" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    fixture.coordinator.start(true);
+    fixture.settle();
+    fixture.host.failing_wakes.store(1, .release);
+    const attempts = fixture.host.wake_attempts.load(.acquire);
+    const wakes = fixture.host.wakes.load(.acquire);
+    fixture.transport.events.push(hello_event);
+    try fixture.host.awaitAttempt(attempts);
+    try testing.expectEqual(wakes, fixture.host.wakes.load(.acquire));
+    // A ping is enough.
+    try fixture.event(": ping\n\n");
+    try testing.expect(fixture.live());
+}
+
+test "inbox coordinator: read events past the mailbox, an event too large and one holding the key sync instead" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    // Forty read events before the main thread looks: the mailbox keeps
+    // its queue, and the rest asks for a forward sync and the count.
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    for (0..40) |_| try bytes.appendSlice(testing.allocator, "event: read\ndata: {\"who\":\"peer\",\"peer\":{\"id\":\"ann\",\"name\":\"Ann\"},\"ids\":[\"7\"]}\n\n");
+    var forwards = fixture.transport.times("afterId=7");
+    try fixture.events(bytes.items, 40);
+    fixture.settle();
+    try testing.expect(fixture.transport.times("afterId=7") > forwards);
+    // A message holding the key is still a hint.
+    forwards = fixture.transport.times("afterId=7");
+    try fixture.event("event: message\ndata: {\"message\":{\"text\":\"" ++ sentinel_key ++ "\"}}\n\n");
+    fixture.settle();
+    try testing.expect(fixture.transport.times("afterId=7") > forwards);
+    // A hello too large to read, or holding the key: still live, and /me
+    // says who the user is.
+    var large: std.ArrayList(u8) = .empty;
+    defer large.deinit(testing.allocator);
+    try large.appendSlice(testing.allocator, "event: hello\ndata: \"");
+    try large.appendNTimes(testing.allocator, 'x', inbox.Limits.event_bytes);
+    try large.appendSlice(testing.allocator, "\"\n\n");
+    for ([_][]const u8{ large.items, "event: hello\ndata: {\"me\":{\"id\":\"u-me\",\"name\":\"" ++ sentinel_key ++ "\"},\"unread\":{\"unread\":0}}\n\n" }) |hello| {
+        const asked = fixture.transport.times("/open/v1/me");
+        try fixture.event(hello);
+        try testing.expect(fixture.live());
+        fixture.settle();
+        try testing.expect(fixture.transport.times("/open/v1/me") > asked);
+    }
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(fixture.view(), .{}, &writer);
+    try testing.expect(std.mem.indexOf(u8, writer.buffered(), sentinel_key) == null);
+}
+
+test "inbox coordinator: org fences off the identity's work at once; what was in flight lands nowhere" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    const scope = fixture.scope();
+    // A forward sync in flight when the organization changes.
+    fixture.transport.forward = later_message;
+    fixture.transport.block.store(true, .release);
+    try fixture.event(message_event);
+    const forward = fixture.coordinator.forward.?;
+    // The worker moves the fence before the main thread hears of it.
+    const fence = fixture.coordinator.epoch.load(.acquire);
+    const seen = fixture.host.wakes.load(.acquire);
+    fixture.transport.events.push(org_event);
+    try fixture.host.awaitWakes(seen, 1);
+    try testing.expect(fixture.coordinator.epoch.load(.acquire) != fence);
+    fixture.transport.block.store(false, .release);
+    forward.join();
+    try testing.expect((try fixture.store().locate(&scope, "ann", "9")) == null);
+    fixture.coordinator.drain();
+    try testing.expect(fixture.view().accountScope == null);
+    try testing.expectEqual(inbox.State.checking, fixture.view().state);
+    // The connection ended with it; it opens again after its delay.
+    fixture.settle();
+    try testing.expect(fixture.coordinator.stream == null or !fixture.live());
+}
+
+test "inbox coordinator: an org that lands while the main thread follows the identity reaches Product before the fence follows it" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    // The worker posts `org` after the mailbox was taken in this pass,
+    // just as the main thread asks Product's identity epoch.
+    fixture.management.on_epoch = .{ .context = &fixture, .run_fn = struct {
+        fn run(context: *anyopaque) void {
+            const self: *Fixture = @ptrCast(@alignCast(context));
+            const job = self.coordinator.stream.?;
+            job.post(inbox.readEvent(testing.allocator, .{ .kind = .org, .data = null }) catch unreachable);
+        }
+    }.run };
+    // A message asks for a forward sync in the same pass.
+    try fixture.event(message_event);
+    try testing.expect(fixture.management.on_epoch == null);
+    // Product cleared the identity before anything started under the new
+    // fence, so nothing runs for the identity the org ended.
+    try testing.expect(fixture.view().accountScope == null);
+    try testing.expectEqual(fixture.coordinator.fence, fixture.coordinator.epoch.load(.acquire));
+    try testing.expect(fixture.coordinator.forward == null);
+}
+
+test "inbox coordinator: an ended connection opens again after its delay while the poll stands in; a refused one waits for the user" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    const polls = fixture.transport.times("/open/v1/me");
+    const seen = fixture.host.wakes.load(.acquire);
+    fixture.transport.events.end();
+    try fixture.host.awaitWakes(seen, 1);
+    fixture.settle();
+    try testing.expect(!fixture.live());
+    try testing.expect(fixture.coordinator.stream == null);
+    try testing.expectEqual(@as(?u64, inbox.Limits.stream_retry_ms[0]), fixture.host.timer_ms);
+    // Past its delay it opens again, and the poll stands in on its own
+    // schedule meanwhile. This time MetaTeam refuses the key.
+    fixture.transport.events.status = 401;
+    fixture.host.now_ms += inbox.Limits.poll_interval_ms;
+    fixture.coordinator.onTimer();
+    const reopened = fixture.coordinator.stream.?;
+    reopened.join();
+    fixture.settle();
+    try testing.expect(fixture.transport.times("/open/v1/me") > polls);
+    try testing.expectEqual(@as(u32, 2), fixture.transport.events.connections.load(.acquire));
+    try testing.expectEqual(inbox.State.reauthorize, fixture.view().state);
+    try testing.expect(fixture.host.timer_ms == null);
+    fixture.host.now_ms += 10 * 60_000;
+    fixture.coordinator.onTimer();
+    fixture.settle();
+    try testing.expectEqual(@as(u32, 2), fixture.transport.events.connections.load(.acquire));
+    // The user's retry opens it at once.
+    fixture.transport.events.status = 200;
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.retry(fixture.binding()));
+    try testing.expect(fixture.coordinator.stream != null);
+}
+
+test "inbox coordinator: a hello after delays of 300 s syncs at once" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    fixture.transport.status = 503;
+    fixture.coordinator.start(true);
+    fixture.settle();
+    for (0..inbox.Limits.retry_ms.len) |_| {
+        fixture.host.now_ms = fixture.management.runtime.items.get(.me_check).retry_at.?;
+        fixture.coordinator.onTimer();
+        fixture.settle();
+    }
+    try testing.expectEqual(@as(?u64, fixture.host.now_ms + inbox.Limits.retry_ms[inbox.Limits.retry_ms.len - 1]), fixture.management.runtime.items.get(.me_check).retry_at);
+    try testing.expectEqual(inbox.State.@"unreachable", fixture.view().state);
+    fixture.transport.status = 200;
+    try testing.expect(!fixture.transport.asked("/open/v1/messages?limit=500"));
+    try fixture.event(hello_event);
+    fixture.settle();
+    try testing.expect(fixture.transport.asked("/open/v1/messages?limit=500"));
+    try testing.expectEqual(inbox.State.ready, fixture.view().state);
+}
+
+test "inbox coordinator: back in front while live, a sync 15 s old runs again" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    const forwards = fixture.transport.times("afterId=7");
+    fixture.coordinator.setActive(false);
+    fixture.host.now_ms += inbox.Limits.resume_after_ms;
+    fixture.coordinator.setActive(true);
+    fixture.settle();
+    try testing.expect(fixture.transport.times("afterId=7") > forwards);
+    try testing.expect(fixture.live());
+}
+
+test "inbox coordinator: a connection without a hello ends at its bound; the hello lifts the bound, and the connection stays past it" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    fixture.transport.events.hello_ms = 300;
+    // In the background, so no poll runs beside it.
+    fixture.coordinator.start(false);
+    if (fixture.coordinator.stream) |job| job.join();
+    fixture.settle();
+    try testing.expect(fixture.coordinator.stream == null);
+    try testing.expect(!fixture.live());
+    try testing.expectEqual(@as(u32, 1), fixture.transport.events.connections.load(.acquire));
+    fixture.host.now_ms += inbox.Limits.stream_retry_ms[0];
+    fixture.coordinator.onTimer();
+    try fixture.event(hello_event);
+    try testing.expect(fixture.live());
+    const job = fixture.coordinator.stream.?;
+    try testing.expectEqual(@as(u64, 0), job.cancellation.until_ms.load(.acquire));
+    std.Io.sleep(testing.io, .fromMilliseconds(600), .awake) catch {};
+    try testing.expect(!job.finished.load(.acquire));
+    fixture.settle();
+    try testing.expect(fixture.live());
+    try testing.expectEqual(@as(u32, 2), fixture.transport.events.connections.load(.acquire));
+}
+
+test "inbox coordinator: the member a hello confirms is the one the connection is remembered by, though /me never runs" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    // In the background nothing polls: only the hello says who the user is.
+    fixture.coordinator.start(false);
+    fixture.settle();
+    try fixture.event(hello_event);
+    fixture.settle();
+    const connection = fixture.coordinator.bound.?.isolation.digest;
+    try testing.expectEqualStrings("u-me", ((try fixture.store().knownOwner(&connection)) orelse return error.TestExpectedOwner).slice());
+    // The user moves to another organization meanwhile: org, then the
+    // hello of the connection opened after it.
+    const seen = fixture.host.wakes.load(.acquire);
+    fixture.transport.events.push(org_event);
+    try fixture.host.awaitWakes(seen, 1);
+    if (fixture.coordinator.stream) |job| job.join();
+    fixture.settle();
+    try testing.expect(fixture.view().accountScope == null);
+    fixture.host.now_ms += inbox.Limits.stream_retry_ms[0];
+    fixture.coordinator.onTimer();
+    try fixture.event("event: hello\ndata: {\"me\":{\"id\":\"u-other\",\"name\":\"Me elsewhere\"},\"unread\":{\"unread\":0}}\n\n");
+    fixture.settle();
+    try testing.expectEqualStrings("u-other", ((try fixture.store().knownOwner(&connection)) orelse return error.TestExpectedOwner).slice());
+    try testing.expectEqual(@as(usize, 0), fixture.transport.times("/open/v1/me"));
+}
+
+// ---------------------------------------------------------------------------
+// End to end: the real HTTP engine and adapter against a loopback MetaTeam
+// whose long connection stays open while other requests come and go.
+
+/// A loopback MetaTeam, one thread per connection. Every answer closes its
+/// connection; the long connection sends its hello, then what is pushed.
+const FakeMetaTeam = struct {
+    listener: std.Io.net.Server = undefined,
+    acceptor: ?std.Thread = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    handlers: std.ArrayList(std.Thread) = .empty,
+    pending: std.ArrayList(u8) = .empty,
+    /// What `afterId` answers; owned by the test.
+    forward: []const u8 = empty_list,
+    connections: std.atomic.Value(u32) = .init(0),
+    forwards: std.atomic.Value(u32) = .init(0),
+    /// Ends the open long connection.
+    drop: std.atomic.Value(bool) = .init(false),
+    events_status: std.atomic.Value(u16) = .init(200),
+    keys_ok: std.atomic.Value(bool) = .init(true),
+
+    const first =
+        \\{"data":{"messages":[{"id":"m1","at":1795428968292,"direction":"in","from":{"id":"ann","name":"Ann"},"text":"hello","readAt":null}]}}
+    ;
+
+    fn start(self: *FakeMetaTeam) !void {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        self.listener = try address.listen(testing.io, .{ .kernel_backlog = 16 });
+        self.acceptor = try std.Thread.spawn(.{}, accept, .{self});
+    }
+    fn stop(self: *FakeMetaTeam) void {
+        self.stopping.store(true, .release);
+        // Wake the acceptor with one last connection.
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.listener.socket.address.getPort()) };
+        if (address.connect(testing.io, .{ .mode = .stream, .protocol = .tcp })) |stream| stream.close(testing.io) else |_| {}
+        if (self.acceptor) |thread| thread.join();
+        for (self.handlers.items) |thread| thread.join();
+        self.handlers.deinit(testing.allocator);
+        self.pending.deinit(testing.allocator);
+        self.listener.deinit(testing.io);
+    }
+    fn base(self: *FakeMetaTeam, buffer: []u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/team", .{self.listener.socket.address.getPort()}) catch unreachable;
+    }
+    fn push(self: *FakeMetaTeam, bytes: []const u8) void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.pending.appendSlice(testing.allocator, bytes) catch unreachable;
+    }
+    fn setForward(self: *FakeMetaTeam, bytes: []const u8) void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.forward = bytes;
+    }
+
+    fn accept(self: *FakeMetaTeam) void {
+        while (!self.stopping.load(.acquire)) {
+            const connection = self.listener.accept(testing.io) catch return;
+            if (self.stopping.load(.acquire)) {
+                connection.close(testing.io);
+                return;
+            }
+            const thread = std.Thread.spawn(.{}, handle, .{ self, connection }) catch {
+                connection.close(testing.io);
+                continue;
+            };
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.handlers.append(testing.allocator, thread) catch unreachable;
+        }
+    }
+    fn handle(self: *FakeMetaTeam, connection: std.Io.net.Stream) void {
+        defer connection.close(testing.io);
+        self.serve(connection) catch {};
+    }
+    fn serve(self: *FakeMetaTeam, connection: std.Io.net.Stream) !void {
+        var reads: [4096]u8 = undefined;
+        var writes: [4096]u8 = undefined;
+        var reader = connection.reader(testing.io, &reads);
+        var writer = connection.writer(testing.io, &writes);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = try server.receiveHead();
+        var headers = request.iterateHeaders();
+        while (headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "Authorization") and !std.mem.eql(u8, header.value, "Bearer " ++ sentinel_key)) {
+            self.keys_ok.store(false, .release);
+        };
+        const target = request.head.target;
+        if (std.mem.eql(u8, target, "/team/open/v1/events")) return self.events(&request, &writer.interface);
+        if (std.mem.eql(u8, target, "/team/open/v1/me")) return request.respond("{\"data\":{\"id\":\"u-me\",\"name\":\"Me\"}}", .{ .keep_alive = false });
+        if (std.mem.eql(u8, target, "/team/open/v1/unread")) return request.respond("{\"data\":{\"unread\":1,\"byPeer\":[{\"peer\":{\"id\":\"ann\",\"name\":\"Ann\"},\"unread\":1}]}}", .{ .keep_alive = false });
+        if (std.mem.eql(u8, target, "/team/open/v1/messages?limit=500")) return request.respond(first, .{ .keep_alive = false });
+        if (std.mem.startsWith(u8, target, "/team/open/v1/messages?afterId=")) {
+            _ = self.forwards.fetchAdd(1, .acq_rel);
+            self.mutex.lockUncancelable(testing.io);
+            const answer = self.forward;
+            self.mutex.unlock(testing.io);
+            return request.respond(answer, .{ .keep_alive = false });
+        }
+        if (std.mem.startsWith(u8, target, "/team/open/v1/messages?peer=")) return request.respond(empty_list, .{ .keep_alive = false });
+        return request.respond("{\"error\":{\"code\":\"404\"}}", .{ .status = .not_found, .keep_alive = false });
+    }
+    /// The long connection: its hello, then what is pushed, until it is
+    /// dropped or the test ends. It never ends on its own.
+    fn events(self: *FakeMetaTeam, request: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+        _ = self.connections.fetchAdd(1, .acq_rel);
+        const status = self.events_status.load(.acquire);
+        if (status != 200) return request.respond("{\"error\":{\"code\":\"401\"}}", .{ .status = @enumFromInt(status), .keep_alive = false });
+        try writer.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+        try writer.writeAll(hello_event);
+        try writer.flush();
+        while (!self.stopping.load(.acquire)) {
+            if (self.drop.swap(false, .acq_rel)) return;
+            self.mutex.lockUncancelable(testing.io);
+            const bytes = self.pending.toOwnedSlice(testing.allocator) catch unreachable;
+            self.mutex.unlock(testing.io);
+            defer testing.allocator.free(bytes);
+            if (bytes.len != 0) {
+                try writer.writeAll(bytes);
+                try writer.flush();
+            }
+            std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+        }
+    }
+};
+
+/// A coordinator over the real engine and adapter, its clock the one that
+/// counts sleep, driven as the Host drives it: a drain on every wake, and
+/// one at least every 20 ms in place of its timer.
+const EndToEnd = struct {
+    fake: FakeMetaTeam = .{},
+    threaded: std.Io.Threaded = undefined,
+    engine: @import("metawork_http_transport").Engine = undefined,
+    adapter: http.Adapter = undefined,
+    management: TestManagement = .{ .runtime = .init(testing.allocator) },
+    host: TestHost,
+    source: TestSource = .{},
+    coordinator: Coordinator = undefined,
+    base_buffer: [64]u8 = undefined,
+
+    fn init(self: *EndToEnd) !void {
+        try self.fake.start();
+        self.threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+        self.engine.init(testing.allocator, self.threaded.io());
+        self.adapter = .{ .http = &self.engine };
+        self.source.base = self.fake.base(&self.base_buffer);
+        self.coordinator = .{
+            .allocator = testing.allocator,
+            .io = self.threaded.io(),
+            .management = self.management.management(),
+            .mirror_place = .memory,
+            .transport = self.adapter.transport(),
+            .retire_fn = http.Adapter.retire,
+            .retire_context = &self.adapter,
+            .source = self.source.source(),
+            .host = self.host.host(),
+        };
+        self.coordinator.start(true);
+    }
+    fn deinit(self: *EndToEnd) void {
+        self.coordinator.shutdown();
+        self.engine.deinit();
+        self.threaded.deinit();
+        self.fake.stop();
+        self.management.runtime.deinit();
+    }
+    /// Drives the coordinator until `done` holds, at most `ms`.
+    fn until(self: *EndToEnd, comptime done: fn (*EndToEnd) bool, ms: u64) !void {
+        const deadline = http.Cancellation.now(testing.io) + ms;
+        while (!done(self)) {
+            if (http.Cancellation.now(testing.io) >= deadline) return error.Timeout;
+            const seen = self.host.wakes.load(.acquire);
+            testing.io.futexWaitTimeout(u32, &self.host.wakes.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }) catch {};
+            self.coordinator.drain();
+        }
+    }
+    fn live(self: *EndToEnd) bool {
+        return self.management.runtime.stream.phase == .live;
+    }
+    fn synced(self: *EndToEnd) bool {
+        return self.live() and self.management.runtime.view().state == .ready;
+    }
+    fn kept(self: *EndToEnd, id: []const u8) bool {
+        const scope = self.management.runtime.account_scope orelse return false;
+        const store = self.coordinator.store() orelse return false;
+        return (store.locate(&scope, "ann", id) catch return false) != null;
+    }
+};
+
+test "inbox end to end: a hello syncs from head, a pushed message syncs it in and moves its conversation; an event with the key is dropped whole; closing does not wait for MetaTeam to end the stream" {
+    var e2e: EndToEnd = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    try e2e.init();
+    defer e2e.deinit();
+    try e2e.until(struct {
+        fn done(self: *EndToEnd) bool {
+            return self.synced() and self.kept("m1");
+        }
+    }.done, 10_000);
+    const scope = e2e.management.runtime.account_scope.?;
+    const before = (try e2e.coordinator.store().?.conversationRevision(&scope, "ann")).?;
+    e2e.fake.setForward("{\"data\":{\"messages\":[{\"id\":\"m2\",\"at\":1795428969000,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"pushed\",\"readAt\":null}]}}");
+    e2e.fake.push("event: message\ndata: {\"message\":{\"id\":\"m2\"}}\n\n");
+    try e2e.until(struct {
+        fn done(self: *EndToEnd) bool {
+            return self.kept("m2");
+        }
+    }.done, 10_000);
+    try testing.expect((try e2e.coordinator.store().?.conversationRevision(&scope, "ann")).? > before);
+    // The list a Renderer watches shows it too.
+    const Moved = struct {
+        var from: u64 = 0;
+        fn done(self: *EndToEnd) bool {
+            for (self.management.runtime.view().conversations) |row| if (std.mem.eql(u8, row.peerId, "ann")) return row.revision.value > from;
+            return false;
+        }
+    };
+    Moved.from = before;
+    try e2e.until(Moved.done, 10_000);
+    // A read naming the key is dropped whole, and only says to sync.
+    const forwards = e2e.fake.forwards.load(.acquire);
+    e2e.fake.push("event: read\ndata: {\"who\":\"me\",\"peer\":{\"id\":\"ann\",\"name\":\"" ++ sentinel_key ++ "\"},\"ids\":[\"m2\"]}\n\n");
+    const Forwards = struct {
+        var seen: u32 = 0;
+        fn done(self: *EndToEnd) bool {
+            return self.fake.forwards.load(.acquire) > seen;
+        }
+    };
+    Forwards.seen = forwards;
+    try e2e.until(Forwards.done, 10_000);
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(e2e.management.runtime.view(), .{}, &writer);
+    try testing.expect(std.mem.indexOf(u8, writer.buffered(), sentinel_key) == null);
+    try testing.expect(e2e.fake.keys_ok.load(.acquire));
+    // MetaTeam never ends the stream; closing ends it.
+    const started = http.Cancellation.now(testing.io);
+    e2e.coordinator.shutdown();
+    try testing.expect(http.Cancellation.now(testing.io) - started < 3_000);
+}
+
+test "inbox end to end: a long connection MetaTeam ends opens again after its delay; a refused one stays closed" {
+    var e2e: EndToEnd = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    try e2e.init();
+    defer e2e.deinit();
+    try e2e.until(EndToEnd.live, 10_000);
+    e2e.fake.drop.store(true, .release);
+    try e2e.until(struct {
+        fn done(self: *EndToEnd) bool {
+            return self.fake.connections.load(.acquire) == 2 and self.live();
+        }
+    }.done, 10_000);
+    e2e.fake.events_status.store(401, .release);
+    e2e.fake.drop.store(true, .release);
+    try e2e.until(struct {
+        fn done(self: *EndToEnd) bool {
+            return self.management.runtime.view().state == .reauthorize;
+        }
+    }.done, 15_000);
+    const connections = e2e.fake.connections.load(.acquire);
+    try testing.expectEqual(@as(u32, 3), connections);
+    // Longer than every delay it had: nothing opens again.
+    const Quiet = struct {
+        var until_ms: u64 = 0;
+        fn done(_: *EndToEnd) bool {
+            return http.Cancellation.now(testing.io) >= until_ms;
+        }
+    };
+    Quiet.until_ms = http.Cancellation.now(testing.io) + 2_500;
+    try e2e.until(Quiet.done, 5_000);
+    try testing.expectEqual(connections, e2e.fake.connections.load(.acquire));
 }
