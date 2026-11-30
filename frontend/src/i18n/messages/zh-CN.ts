@@ -1088,7 +1088,7 @@ export const zhCN: Record<MessageId, string> = {
   "attachment.reload_required":
     "未发送的附件不会在重新载入后保留，请重新添加后再发送。",
   "attachment.model_warning.image":
-    "此模型声明不支持图片输入；仍可发送，并以实际返回结果为准。",
+    "当前模型不能直接查看图片，需要时会通过视觉模型看图",
   "attachment.error.unsupported_type": "所选文件为空、无效或无法解码为图片。",
   "attachment.error.file_too_large":
     "所选文件超过单文件大小上限（{limit} MB）。",

@@ -166,9 +166,13 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 ### Host tools
 
+`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处，最多输出 1024 token。成功返回描述和模型名。无模型、格式、超限、路径、服务失败和取消分别返回有界分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
+
+新建和恢复 Session 均显式传入同一 Host 固定规则，仅放行 `ViewImage`。首次恢复旧策略的 checkpoint 时，Core 可能报告 `degraded / policy_changed`。Product 通过 `restorePermission` 保留 Core 报告的恢复和失效计数。
+
 `InstallMcpServer` 接收有界的结构化单服务请求：sourceUrl、typed connection、可选的公开凭据获取/输入计划和可选 serverId；endpoint 可以原样带 key，此外不接收单独的秘密值、credential locator、allowlist 或模型声称的来源身份。Agent 工具合同拥有严格 schema 与编码上限。callback 验证当前 RunContext、Session generation 和终止状态，通过冻结 capability 非阻塞交接 owned 请求并立即返回 `in_progress` 与 requestId；竞争、关闭或拒绝分别返回有界分类，不等待主线程、安装 worker 或 UI，不提供查询轮询工具。请求 id 不是成功证明或 server identity，最终结果直接消费 Product 状态卡；同一 Task 的显式修复由 Host 绑定唯一失败目标。Run 正常结束不取消已接纳安装；主动 Stop 在可信终止路径取消未完成操作，shutdown 先关闭入口再释放 owner。工具说明让模型按安装说明取得连接地址并原样作为 endpoint 提交，地址自带 key 时使用 `authMode = none` 且不带凭据计划；凭据计划是可选路径。工具说明不让模型猜写客户端私有配置。安装授权就是这次工具调用的权限判断：`accept_edits` 下每次调用都发同步 permission request，由用户或自动评审回答；`full_access` 不发请求，即用户已授权直接执行。Host 不再从用户消息另判来源意图，网页不授予安装权限。Product 和 Application 的安装、凭据、来源及恢复语义分别由对应领域合同拥有。
 
-普通 Runtime 固定注册 `GenerateImage`、`DeliverFile`、`InstallMcpServer`、`GenerateVideo`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt`，一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
+普通 Runtime 固定注册 `GenerateImage`、`DeliverFile`、`InstallMcpServer`、`GenerateVideo`、`ViewImage`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt`，一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
 
 `GenerateVideo` 只接收 `prompt`，每 Run 至多提交一次。Agent 通过冻结的 Metask target 提交 `model`、`input.prompt` 和 `parameters`，校验有界任务 ID，用同一 target 查询终态并从 `/content` 下载。查询遇到瞬时传输错误、HTTP 429 或 5xx 时在同一调用期限内退避重试，收到有效状态后恢复常规轮询间隔。永久错误、无效响应或任务 ID 不一致结束本地等待。每次请求读取当时有效的 Run 凭据副本。只接纳有界的 MP4 响应，使用 Application 的 Workspace 输出 effect 流式写入，提交后返回相对路径、MIME 与大小。Agent 按生图规则精确匹配当次保存回执与成功工具结果，以独立 sideband 将可信路径交给 Product。提交后 Stop 或超时只结束本地等待和下载，远端结果未知时报告 `outcome_unknown`，禁止重发创建请求。已知生成后的下载失败报告 `download_failed`，本地写入或发布失败报告 `output_failed`，无法确认的清理单独报告。响应附带的媒体 URL 不参与请求目标选择。
 
@@ -259,6 +263,8 @@ checkpoint restore 不进入既有 Session 状态机：它先占用 Runtime 的�
 Compact 的 `Queued / Compacting / Stopping` 不是由 Worker 直接覆盖同一个 phase atomic。Product Control record 分开保存 executor handoff、first-writer pending interruption 与三态 terminal publication；main thread 以 terminal 优先派生产品 phase。`published` 是 terminal linearization point，payload 与 diagnostic bytes 在 release-store 后不可修改；pending interruption 是 advisory control fact，在 terminal race 后即使被设置也不得改变真实 outcome。
 
 ### Agent Session 多模态输入
+
+主模型明确声明图片输入为 false 时，Product 将各图片部分替换为原件引用和按需调用 `ViewImage` 的提示。支持或未声明时仍提交图片部分。纯图片首轮同样进入 Conversation。
 
 Agent 的 `RunInput.multimodal` 接受有序 `InputPart`：非空 UTF-8 文本、带来源名称的非空 UTF-8 文本附件，或带 `ImageFormat` 的非空图片文件字节。图片格式为 PNG、JPEG、GIF、WebP；调用方负责图片文件字节与声明格式相符。允许纯图片及图文交错；既有 Text/Skill 语义保持不变。该入口不接受 document part、URL、路径、file ID、调用方 Base64 或音视频。Product 附件能力只消费其中 PNG、JPEG、WebP 及按[产品输入限制](requirements.md#53-task)接纳的其他文件的有界 UTF-8 原件引用，普通附件原件大小不作为模型输入大小。Product 按[附件准入规则](product-architecture.md#26-文件-attachment-staging)提供通过完整容器检查的静态原图或转换后的 PNG，按实际模型输入字节声明格式，并附 Task 本地原件引用文本，固定为可空用户文字 part 后接 attachment chip 顺序；含非图片文件时 Product 必须要求非空用户指令。GIF 与正文内图文交错仍只属于 Agent 公共能力，不据此宣称 Renderer 已开放。
 

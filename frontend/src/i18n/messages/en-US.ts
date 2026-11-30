@@ -1254,7 +1254,7 @@ export const enUS = {
   "attachment.reload_required":
     "Unsent attachments are not kept after reload. Add them again before sending.",
   "attachment.model_warning.image":
-    "This model declares that image input is unsupported. You can still send and receive the exact result.",
+    "This model cannot view images directly. It can ask a vision model to inspect them when needed.",
   "attachment.error.unsupported_type":
     "A selected file is empty, invalid, or an image that cannot be decoded.",
   "attachment.error.file_too_large":
