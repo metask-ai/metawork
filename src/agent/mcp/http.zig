@@ -407,9 +407,9 @@ const ResponseCollector = struct {
     session_token: ?[]u8 = null,
     session_token_count: usize = 0,
     sse: ?SseMessages = null,
-    /// Event names MCP can tell apart: no name, or message. A longer name
-    /// does not fit and reads as null, so it cannot be message.
-    sse_event_name: ["message".len]u8 = undefined,
+    /// Room for the one event type MCP accepts. A longer type does not fit and
+    /// reads as null, so it cannot be message.
+    sse_event_type: ["message".len]u8 = undefined,
     failure: ?PortFailure = null,
     complete: bool = false,
     status: u16 = 0,
@@ -516,7 +516,7 @@ const ResponseCollector = struct {
                 self.output.len,
                 max_sse_framing_bytes,
             ) catch return self.fail(.fatal);
-            self.sse = SseMessages.init(self.output, &self.sse_event_name, max_wire_bytes);
+            self.sse = SseMessages.init(self.output, &self.sse_event_type, max_wire_bytes);
         }
         return .continue_reading;
     }
@@ -741,18 +741,19 @@ const ResponseCollector = struct {
 };
 
 /// MCP's reading of one event-stream response. The Foundation codec frames
-/// events; MCP bounds the bytes of the whole response, treats an overflow or
-/// an invalid stream as fatal, and delivers only events of the default type
-/// (no `event` field, or `event: message`) with a data line that carried a
-/// value. Other events, such as a server's empty priming event, are dropped.
+/// events by the standard; MCP bounds the bytes of the whole response, treats
+/// an overflow as fatal, and delivers only `message` events with a data line
+/// that carried a value. Other events, such as a server's empty priming
+/// event, are dropped. A response that ends before its message is rejected by
+/// `ResponseCollector.finish`.
 const SseMessages = struct {
     decoder: sse.Decoder,
     max_wire_bytes: usize,
     wire_bytes: usize = 0,
 
-    fn init(output: []u8, event_name: []u8, max_wire_bytes: usize) SseMessages {
+    fn init(output: []u8, event_type: []u8, max_wire_bytes: usize) SseMessages {
         return .{
-            .decoder = sse.Decoder.init(output, event_name),
+            .decoder = sse.Decoder.init(.{ .data = output, .event_type = event_type }),
             .max_wire_bytes = max_wire_bytes,
         };
     }
@@ -764,19 +765,22 @@ const SseMessages = struct {
         self.wire_bytes += 1;
         return switch (self.decoder.feed(byte)) {
             .pending => null,
-            .event => |event| if (isMessage(event.name) and hasValue(event.data))
+            .event => |event| if (isMessage(event.event_type) and hasValue(event.data))
                 event.data
             else
                 null,
-            .overflow, .invalid => error.InvalidResponse,
+            .overflow => error.InvalidResponse,
             // MCP never calls skipEvent.
             .skipped => unreachable,
         };
     }
 
-    fn isMessage(name: ?[]const u8) bool {
-        const value = name orelse return false;
-        return value.len == 0 or std.mem.eql(u8, value, "message");
+    /// The standard types an event `message` when it sets no type or an empty
+    /// one, so this is the set MCP accepted before the Foundation codec: no
+    /// `event` field, an empty one, or exactly `message`.
+    fn isMessage(event_type: ?[]const u8) bool {
+        const value = event_type orelse return false;
+        return std.mem.eql(u8, value, "message");
     }
 
     /// SSE lines end at CR or LF, so no value holds an LF, and the data is the
@@ -1021,7 +1025,12 @@ test "HTTP bounds ignored SSE framing bytes" {
     try std.testing.expectEqual(input.len, fed.consumed);
 }
 
-test "HTTP rejects an SSE stream that starts with part of a byte order mark" {
+test "HTTP reads part of an SSE byte order mark as ordinary bytes" {
+    // The standard drops only a whole mark, so part of one is content; MCP's
+    // decoder before the Foundation codec rejected it at once. Here the bytes
+    // open the first line's field name, `data` becomes an unknown field and
+    // the event has no data: the stream reads on, and a response that ends
+    // without a message fails when it finishes.
     var collector = try ResponseCollector.init(
         std.testing.allocator,
         .request,
@@ -1033,10 +1042,22 @@ test "HTTP rejects an SSE stream that starts with part of a byte order mark" {
     _ = sink.begin_fn(sink.context, 200);
     _ = sink.header_fn(sink.context, "Content-Type", "text/event-stream");
     _ = sink.end_headers_fn(sink.context);
-    const fed = sink.feed_fn(sink.context, "\xef\xbbdata: {}\n\n");
-    try std.testing.expectEqual(SinkFlow.stop, fed.flow);
-    try std.testing.expectEqual(@as(usize, 3), fed.consumed);
+    const input = "\xef\xbbdata: {}\n\n";
+    const fed = sink.feed_fn(sink.context, input);
+    try std.testing.expectEqual(SinkFlow.continue_reading, fed.flow);
+    try std.testing.expectEqual(input.len, fed.consumed);
+    try std.testing.expectEqual(@as(?PortFailure, null), collector.failure);
+    try std.testing.expect(!collector.complete);
+    try std.testing.expectEqual(SinkFlow.stop, sink.finish_fn(sink.context));
     try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+
+    // After a line of its own, the next message is delivered.
+    try expectSseMessage(
+        "\xef\xbb\n" ++
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        false,
+    );
 }
 
 test "HTTP ends SSE lines at a lone CR" {
