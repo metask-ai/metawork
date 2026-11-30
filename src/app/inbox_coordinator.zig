@@ -622,8 +622,12 @@ const Job = struct {
         var diagnostic: ?inbox.Diagnostic = null;
         // An end, a break, an answer that is no event stream, no hello or
         // no byte in time, `org` or a cancel: it ended, and Product decides
-        // when it opens again.
-        const response = self.transport.perform_fn(self.transport.context, self.target(), .events, .{ .stream = .{ .sink = &feed.writer } }, &self.cancellation, &diagnostic) catch return;
+        // when it opens again. Typed facts only, and none for an end this
+        // side chose.
+        const response = self.transport.perform_fn(self.transport.context, self.target(), .events, .{ .stream = .{ .sink = &feed.writer } }, &self.cancellation, &diagnostic) catch |err| {
+            if (!feed.org and err != error.Cancelled) std.log.warn("inbox request consumer=inbox request=events result={s}", .{@errorName(err)});
+            return;
+        };
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
             std.log.warn("inbox request consumer=inbox request=events status={d}", .{response.status});
             self.stream_end = switch (failure) {
@@ -1132,6 +1136,8 @@ const Feed = struct {
 const EventFeed = struct {
     job: *Job,
     events: *inbox.EventStream,
+    /// The read ended on `org`.
+    org: bool = false,
     writer: std.Io.Writer = undefined,
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -1168,7 +1174,10 @@ const EventFeed = struct {
             job.post(event);
             job.wake();
             // MetaTeam ends the connection after `org`; so does this end.
-            if (kind == .org) return error.WriteFailed;
+            if (kind == .org) {
+                self.org = true;
+                return error.WriteFailed;
+            }
         }
     }
 };

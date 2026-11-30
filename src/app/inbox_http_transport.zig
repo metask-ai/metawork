@@ -29,6 +29,9 @@ pub const Watch = struct {
     /// The watch looks at least this often, so a clock that jumped over a
     /// sleep is noticed soon after waking.
     pub const look_ms: u64 = 1_000;
+    /// The long connection stays open for hours and its bounds are a
+    /// minute: it is looked at less often.
+    pub const event_look_ms: u64 = 5_000;
 };
 
 pub const Cancellation = struct {
@@ -43,7 +46,12 @@ pub const Cancellation = struct {
     /// While held, the consumer waits for the inbox lock or commits a batch:
     /// that time is not the network's.
     held: std.atomic.Value(u32) = .init(0),
-    head_ms: u64 = Watch.head_ms,
+    /// The bounds of the request running now. `perform` sets all three for
+    /// every streamed request, from the kind of request and the two below.
+    head_bound_ms: u64 = Watch.head_ms,
+    idle_bound_ms: u64 = Watch.idle_ms,
+    look_bound_ms: u64 = Watch.look_ms,
+    /// Between two bytes of a message answer.
     idle_ms: u64 = Watch.idle_ms,
     /// The long connection's bound, for its head, its hello and its idle time.
     event_ms: u64 = Watch.event_ms,
@@ -99,7 +107,7 @@ pub const Cancellation = struct {
         const self: *Cancellation = @ptrCast(@alignCast(@constCast(context)));
         while (!self.cancelled()) {
             const at = now(io);
-            var look = Watch.look_ms;
+            var look = self.look_bound_ms;
             const until = self.until_ms.load(.acquire);
             if (until != 0) {
                 if (at >= until) {
@@ -110,7 +118,7 @@ pub const Cancellation = struct {
             }
             if (self.held.load(.acquire) == 0) {
                 const since = self.activity_ms.load(.acquire);
-                const bound = if (self.answering.load(.acquire)) self.idle_ms else self.head_ms;
+                const bound = if (self.answering.load(.acquire)) self.idle_bound_ms else self.head_bound_ms;
                 const elapsed = at -| since;
                 if (elapsed >= bound) {
                     self.idle.store(true, .release);
@@ -212,8 +220,9 @@ pub const Adapter = struct {
         // The long connection is read as it arrives, or not at all.
         if (events and !streamed) return error.InvalidResponse;
         if (streamed) {
-            cancellation.head_ms = if (events) cancellation.event_ms else if (forward) Watch.open_head_ms else Watch.head_ms;
-            if (events) cancellation.idle_ms = cancellation.event_ms;
+            cancellation.head_bound_ms = if (events) cancellation.event_ms else if (forward) Watch.open_head_ms else Watch.head_ms;
+            cancellation.idle_bound_ms = if (events) cancellation.event_ms else cancellation.idle_ms;
+            cancellation.look_bound_ms = if (events) Watch.event_look_ms else Watch.look_ms;
             cancellation.answering.store(false, .release);
             cancellation.idle.store(false, .release);
             cancellation.touch();
