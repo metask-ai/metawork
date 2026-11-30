@@ -22103,7 +22103,6 @@ test "a cancelled conversation attachment reference frees its slot" {
 test "retryTaskInput reuses the model bytes of every image attachment" {
     const Probe = struct {
         var reads = std.atomic.Value(usize).init(0);
-        decodes: usize = 0,
         renders: usize = 0,
         worker: product_attachment.RenderPort,
 
@@ -22112,8 +22111,8 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             return std.testing.io.vtable.fileReadPositional(context, file, buffers, offset);
         }
         fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!product_attachment.ImageSize {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.decodes += 1;
+            const count: *usize = @ptrCast(@alignCast(context.?));
+            count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);
         }
         fn render(context: *anyopaque, work: *product_attachment.image.Work) product_attachment.Error!void {
@@ -22132,11 +22131,14 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     defer store.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
-    try testAttachmentMediaRuntime(control, &store);
+    var decodes: usize = 0;
+    try initTestRuntimeWithLimits(control, testLimits(), .{
+        .attachment_store = &store,
+        .attachment_images = .{ .context = &decodes, .decode_fn = Probe.decode },
+    });
     defer control.deinit();
     var probe: Probe = .{ .worker = control.attachments.render_port.? };
     control.attachments.render_port = .{ .context = &probe, .render_fn = Probe.render };
-    control.attachments.images = .{ .context = &probe, .decode_fn = Probe.decode };
     Probe.reads.store(0, .monotonic);
     var descriptors: [2]product_attachment.Descriptor = undefined;
     const ready = try control.stageAttachments(&.{
@@ -22144,7 +22146,7 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
         .{ .display_name = "converted.jpg", .bytes = staged_jpeg ++ "trailing bytes" },
     }, &descriptors);
     try std.testing.expect(Probe.reads.load(.monotonic) > 0);
-    try std.testing.expectEqual(2, probe.decodes);
+    try std.testing.expectEqual(2, decodes);
     try std.testing.expectEqual(2, probe.renders);
     const sent = try control.sendInput("first", 3, .{ .multimodal = .{ .text = "Compare", .attachment_ids = &.{ ready[0].id, ready[1].id } } });
     try std.testing.expectEqual(.accepted, sent.outcome);
@@ -22159,13 +22161,13 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     control.task_runtime.failWaitingInput(3, 0, .admission_failed, null);
 
     Probe.reads.store(0, .monotonic);
-    probe.decodes = 0;
+    decodes = 0;
     probe.renders = 0;
     const retried = try control.retryTaskInput(3, "first", "retry");
     try std.testing.expectEqual(.accepted, retried.outcome);
     const reads = Probe.reads.load(.monotonic);
-    if (reads != 0 or probe.decodes != 0 or probe.renders != 0) {
-        std.debug.print("retry expected zero image preparation calls: store reads={d}, Native decodes={d}, worker renders={d}\n", .{ reads, probe.decodes, probe.renders });
+    if (reads != 0 or decodes != 0 or probe.renders != 0) {
+        std.debug.print("retry expected zero image preparation calls: store reads={d}, Native decodes={d}, worker renders={d}\n", .{ reads, decodes, probe.renders });
         return error.TestUnexpectedResult;
     }
     const resent = task.input_submissions.items[1].payload.?.attachments;
