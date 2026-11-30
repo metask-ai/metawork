@@ -9,12 +9,18 @@
 //! blank line ends the event. Fields other than `data` and `event` (`id`,
 //! `retry`, unknown names and names longer than `max_name_bytes`) are ignored.
 //!
-//! Two rules are the codec's own:
+//! Three rules are the codec's own:
 //! - An event whose `data` lines carried no byte at all is not reported, so
 //!   `data:` alone and `data:\ndata:` are dropped, where the standard would
 //!   dispatch `""` and `"\n"`. No consumer gives empty data a meaning, and
 //!   keeping the rule here spares each one from tracking whether a value byte
-//!   was ever seen.
+//!   was ever seen. The LF that joins data lines still takes output space
+//!   before the codec knows whether a value byte follows: `data:\ndata:\n\n`
+//!   overflows at its second colon when the output is empty, and with any
+//!   output reports nothing.
+//! - An event name longer than `max_name_bytes` is reported as `null`, where
+//!   the standard delivers any type. Consumers name their events in fewer
+//!   bytes, so `null` only says that the name is none of theirs.
 //! - A stream that starts with part of a byte order mark is `invalid`.
 //!
 //! What a result means for the stream is the caller's decision: `overflow`
@@ -49,9 +55,12 @@ pub const Result = union(enum) {
     event: Event,
     /// A blank line ended the event that `skipEvent` dropped.
     skipped: Skipped,
-    /// This byte would have taken the event's data past the output. The
-    /// decoder stops here: every further `feed` reports `overflow` again
-    /// until the caller calls `skipEvent`.
+    /// This byte would have taken the event's data past the output. The byte
+    /// is consumed and is not fed again. Before the next `feed` the caller
+    /// either calls `skipEvent` or stops using the decoder: a byte fed while
+    /// the overflow is undecided could be neither framed nor dropped without
+    /// losing the stream's place, so feeding first is a contract violation,
+    /// checked in safe builds.
     overflow,
     /// The stream started with part of a byte order mark. Every further
     /// `feed` reports `invalid` again.
@@ -93,7 +102,8 @@ pub const Decoder = struct {
     pub fn feed(self: *Decoder, byte: u8) Result {
         switch (self.mode) {
             .decoding, .skipping => {},
-            .overflowed => return .overflow,
+            // The caller must decide about the overflow first (`Result.overflow`).
+            .overflowed => unreachable,
             .invalid => return .invalid,
         }
         if (self.stream_start) {
@@ -158,9 +168,10 @@ pub const Decoder = struct {
         return .pending;
     }
 
-    /// Drops the event that overflowed. Its remaining bytes are still framed,
-    /// and the blank line that ends it reports `skipped`; later events decode
-    /// as usual. Only valid right after `overflow`.
+    /// Drops the event that overflowed. Its remaining bytes, from the byte
+    /// after the one that overflowed, are still framed, and the blank line
+    /// that ends it reports `skipped`; later events decode as usual. Only
+    /// valid right after `overflow`, before any other `feed`.
     pub fn skipEvent(self: *Decoder) void {
         std.debug.assert(self.mode == .overflowed);
         self.mode = .skipping;
@@ -472,12 +483,26 @@ test "SSE reports overflow at the byte that does not fit" {
         decode(0, "data: 1\n\n", false),
     );
 
-    var storage: [1]u8 = undefined;
-    var decoder = Decoder.init(&storage);
-    for ("data: 1") |byte| try testing.expectEqual(Result.pending, decoder.feed(byte));
-    try testing.expectEqual(Result.overflow, decoder.feed('2'));
-    try testing.expectEqual(Result.overflow, decoder.feed('\n'));
-    try testing.expectEqual(Result.overflow, decoder.feed('\n'));
+    // The LF that joins two empty data lines takes room too: without output
+    // it overflows at the second colon; with room the event is not reported.
+    try expectEntries(
+        &.{.{ .index = 10, .kind = .overflow }},
+        decode(0, "data:\ndata:\n\n", false),
+    );
+    try expectEntries(&.{}, decode(1, "data:\ndata:\n\n", false));
+}
+
+test "SSE consumes the byte that overflows and frames the next one after skipEvent" {
+    // `skipEvent` comes before any other byte; the blank line right after the
+    // overflowing byte ends the skipped event, and the next event decodes.
+    try expectEntries(
+        &.{
+            .{ .index = 10, .kind = .overflow },
+            .{ .index = 12, .kind = .skipped, .name = "" },
+            .{ .index = 21, .kind = .event, .name = "", .data = "a" },
+        },
+        decode(4, "data: 12345\n\ndata: a\n\n", true),
+    );
 }
 
 test "SSE skips an overflowed event, reports its final name and decodes the next" {
