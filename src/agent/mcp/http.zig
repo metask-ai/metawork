@@ -973,6 +973,8 @@ test "HTTP rejects an SSE payload beyond the response bound" {
     const fed = sink.feed_fn(sink.context, "data: 12345\n\n");
     try std.testing.expectEqual(SinkFlow.stop, fed.flow);
     try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+    // It stops at the fifth data byte, the first that does not fit.
+    try std.testing.expectEqual(@as(usize, 11), fed.consumed);
 }
 
 test "HTTP bounds ignored SSE framing bytes" {
@@ -997,6 +999,8 @@ test "HTTP bounds ignored SSE framing bytes" {
     const fed = sink.feed_fn(sink.context, input);
     try std.testing.expectEqual(SinkFlow.stop, fed.flow);
     try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+    // The last byte is the first past the budget.
+    try std.testing.expectEqual(input.len, fed.consumed);
 }
 
 test "HTTP rejects an SSE stream that starts with part of a byte order mark" {
@@ -1047,10 +1051,13 @@ test "HTTP reads an SSE data line without a colon as an empty data line" {
 }
 
 test "HTTP delivers only unnamed SSE events and events named message" {
-    // A 17-byte name that starts with message, a 16-byte name, and a long
-    // name after message are all other events; the last event line wins.
+    // Names that extend or shorten message, a 17-byte name that starts with
+    // it, a 16-byte name, and a long name after message are all other
+    // events; the last event line wins.
     try expectSseMessage(
-        "event: messageXXXXXXXXXX\ndata: ignored\n\n" ++
+        "event: messagex\ndata: ignored\n\n" ++
+            "event: messag\ndata: ignored\n\n" ++
+            "event: messageXXXXXXXXXX\ndata: ignored\n\n" ++
             "event: abcdefghijklmnop\ndata: ignored\n\n" ++
             "event: message\nevent: abcdefghijklmnopq\ndata: ignored\n\n" ++
             "event: other\nevent: message\n" ++
