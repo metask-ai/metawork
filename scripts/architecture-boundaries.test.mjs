@@ -213,6 +213,7 @@ function foundationImportViolations(file, source) {
  */
 const foundationContracts = [
   "metawork_http_contract",
+  "metawork_http_sse",
   "metawork_oauth_loopback",
   "metawork_oauth_mechanics",
   "metawork_storage_sql",

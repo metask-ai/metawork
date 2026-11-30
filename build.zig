@@ -308,6 +308,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-select-start", .root_module = existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start") },
         .{ .name = "metawork-http-memory", .root_module = existingImport(test_modules.app, "metawork_http_memory") },
         .{ .name = "metawork-http-transport", .root_module = existingImport(test_modules.app, "metawork_http_transport") },
+        .{ .name = "metawork-http-sse", .root_module = existingImport(test_modules.agent_mcp_http, "metawork_http_sse") },
         .{ .name = "metawork-account-login-attempt", .root_module = test_modules.account_login_attempt },
         .{ .name = "metawork-product-models-metask", .root_module = test_modules.models_metask },
         .{ .name = "metawork-account-credentials-runtime", .root_module = test_modules.account_credentials_runtime },
@@ -2017,6 +2018,13 @@ fn wireAgentCore(
     });
     metawork_http_transport.addImport("metawork_http_memory", metawork_http_memory);
     metawork_http_transport.addImport("metawork_http_contract", metawork_http_contract);
+    const metawork_http_sse = b.createModule(.{
+        .root_source_file = b.path("src/foundation/http/sse.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // MCP frames its event-stream responses with the shared SSE codec.
+    agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
     // Update publishes the engine's typed failure facts; the engine itself
     // stays Application-only.
     product_update.addImport("metawork_http_contract", metawork_http_contract);
