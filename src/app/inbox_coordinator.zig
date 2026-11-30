@@ -2021,24 +2021,54 @@ pub const Coordinator = struct {
 
     /// An identity change drops everything of the old one: the fence moves
     /// on, running mirror jobs are cancelled and their Renderer reads
-    /// answered. The long connection may have moved the fence first on
-    /// `org`; the main thread then follows past it.
+    /// answered. On `org` the long connection moves the shared epoch first,
+    /// so commits of the identity it ended stop at once; the fence follows
+    /// only once Product has that `org`. A fence that followed past an `org`
+    /// still in the mailbox would let jobs started under the identity it
+    /// ended commit again. So the check and the move happen under the
+    /// mailbox's lock, where the worker posts `org` and moves the epoch.
     fn followIdentity(self: *Coordinator) void {
-        var epoch: u64 = self.product_epoch;
-        self.call(.{ .epoch = &epoch });
-        if (epoch == self.product_epoch and self.epoch.load(.acquire) == self.fence) return;
-        self.product_epoch = epoch;
-        self.fence = self.epoch.fetchAdd(1, .acq_rel) + 1;
+        while (true) {
+            var epoch: u64 = self.product_epoch;
+            self.call(.{ .epoch = &epoch });
+            const stream = self.stream;
+            if (stream) |job| {
+                job.mail_mutex.lockUncancelable(self.io);
+                if (job.mail.org) {
+                    job.mail_mutex.unlock(self.io);
+                    self.takeMail(job);
+                    continue;
+                }
+            }
+            const moved = epoch != self.product_epoch or self.epoch.load(.acquire) != self.fence;
+            if (moved) {
+                self.product_epoch = epoch;
+                self.fence = self.epoch.fetchAdd(1, .acq_rel) + 1;
+            }
+            if (stream) |job| job.mail_mutex.unlock(self.io);
+            if (!moved) return;
+            break;
+        }
         inline for (mirror_slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
         self.answerReads(.unavailable);
     }
 
-    /// Hands what the long connection said to Product, in order, and its end
-    /// once its worker is done.
+    /// Hands what the long connection said, then its end once its worker is
+    /// done.
     fn settleStream(self: *Coordinator) void {
         const job = self.stream orelse return;
         // Everything posted before the end is taken with it.
         const finished = job.finished.load(.acquire);
+        self.takeMail(job);
+        if (!finished) return;
+        job.join();
+        self.stream = null;
+        self.call(.{ .complete_stream = .{ .now_ms = self.now(), .id = job.work.stream.id, .end = job.stream_end } });
+        job.destroy();
+    }
+
+    /// Hands what the long connection said to Product, in order.
+    fn takeMail(self: *Coordinator, job: *Job) void {
         var mail: Mail = blk: {
             job.mail_mutex.lockUncancelable(self.io);
             defer job.mail_mutex.unlock(self.io);
@@ -2058,11 +2088,6 @@ pub const Coordinator = struct {
         if (mail.overflow) self.call(.{ .stream_read = .{ .id = id, .read = null } });
         if (mail.message) self.call(.{ .stream_message = id });
         if (mail.org) self.call(.{ .stream_org = id });
-        if (!finished) return;
-        job.join();
-        self.stream = null;
-        self.call(.{ .complete_stream = .{ .now_ms = self.now(), .id = id, .end = job.stream_end } });
-        job.destroy();
     }
 
     /// Opens the long connection when Product wants it, the previous one
@@ -2594,12 +2619,19 @@ const sentinel_key = "mtk-SENTINEL-7f3a";
 
 const TestManagement = struct {
     runtime: inbox.Runtime,
+    /// Runs once, at the next `.epoch` call, where the main thread follows
+    /// the identity: what a worker may do just then.
+    on_epoch: ?struct { context: *anyopaque, run_fn: *const fn (*anyopaque) void } = null,
 
     fn management(self: *TestManagement) inbox.Management {
         return .{ .context = self, .call_fn = callFn, .record_detail_fn = recordDetail };
     }
     fn callFn(context: *anyopaque, value: inbox.Call) void {
         const self: *TestManagement = @ptrCast(@alignCast(context));
+        if (value == .epoch) if (self.on_epoch) |hook| {
+            self.on_epoch = null;
+            hook.run_fn(hook.context);
+        };
         _ = self.runtime.dispatch(value) catch unreachable;
     }
     fn recordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
@@ -3512,6 +3544,29 @@ test "inbox coordinator: org fences off the identity's work at once; what was in
     // The connection ended with it; it opens again after its delay.
     fixture.settle();
     try testing.expect(fixture.coordinator.stream == null or !fixture.live());
+}
+
+test "inbox coordinator: an org that lands while the main thread follows the identity reaches Product before the fence follows it" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    try liveFixture(&fixture);
+    // The worker posts `org` after the mailbox was taken in this pass,
+    // just as the main thread asks Product's identity epoch.
+    fixture.management.on_epoch = .{ .context = &fixture, .run_fn = struct {
+        fn run(context: *anyopaque) void {
+            const self: *Fixture = @ptrCast(@alignCast(context));
+            const job = self.coordinator.stream.?;
+            job.post(inbox.readEvent(testing.allocator, .{ .kind = .org, .data = null }) catch unreachable);
+        }
+    }.run };
+    // A message asks for a forward sync in the same pass.
+    try fixture.event(message_event);
+    try testing.expect(fixture.management.on_epoch == null);
+    // Product cleared the identity before anything started under the new
+    // fence, so nothing runs for the identity the org ended.
+    try testing.expect(fixture.view().accountScope == null);
+    try testing.expectEqual(fixture.coordinator.fence, fixture.coordinator.epoch.load(.acquire));
+    try testing.expect(fixture.coordinator.forward == null);
 }
 
 test "inbox coordinator: an ended connection opens again after its delay while the poll stands in; a refused one waits for the user" {
