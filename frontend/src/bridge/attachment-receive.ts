@@ -168,7 +168,12 @@ export class AttachmentAddOperation {
             return this.failure({ status: "rejected", reason: "read_failed" });
           let binary = "";
           for (let i = 0; i < bytes.length; i += 8192)
-            binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+            // Pass the typed array directly; spreading it enumerates each byte.
+            binary += Reflect.apply(
+              String.fromCharCode,
+              null,
+              bytes.subarray(i, i + 8192),
+            );
           const appended = await this.pending(
             this.port.append(fileIndex, String(offset), btoa(binary)),
           );

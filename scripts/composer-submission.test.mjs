@@ -453,6 +453,16 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   pasteItems(fixture.textarea, [imageItem(file)]);
   await screen.findByText("first.png");
   pasteItems(fixture.textarea, [imageItem(file)]);
+  const pendingCard = screen
+    .getByText("capture.png")
+    .closest("[role=listitem]");
+  assert.equal(pendingCard.getAttribute("aria-busy"), "true");
+  assert.match(pendingCard.textContent, /Processing.*11 B/);
+  assert.ok(pendingCard.querySelector(".attachment-thumbnail"));
+  assert.equal(
+    screen.getByRole("button", { name: "Send", exact: true }).disabled,
+    true,
+  );
   await waitFor(() => assert.equal(sources.length, 2));
   fireEvent.change(fixture.textarea, {
     target: { value: "new instruction while adding" },
@@ -467,6 +477,7 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
     }),
   );
   await screen.findByText("second.png");
+  assert.equal(screen.queryByText("capture.png"), null);
   assert.equal(screen.queryByRole("alert"), null);
   assert.equal(fixture.textarea.value, "new instruction while adding");
   assert.ok(screen.getByText("first.png"));
@@ -535,10 +546,8 @@ async function renderPendingPasteApp(ctx, options) {
       pasteItems(fixture.textarea, [imageItem(file)]);
       await waitFor(() => assert.ok(finishing));
     },
-    finish: async () =>
-      act(async () =>
-        resolveFinish({ status: "ready", attachments: [attachment] }),
-      ),
+    finish: async (result = { status: "ready", attachments: [attachment] }) =>
+      act(async () => resolveFinish(result)),
     cancellations: () => cancellations,
     additions: () => additions,
     attachment,
@@ -652,6 +661,15 @@ test("App image paste reports unavailable attachments without starting a writer"
   assert.match(screen.getByRole("alert").textContent, /cannot be added/);
   assert.equal(BridgeClient.prototype.createAttachmentAdd.mock.callCount(), 0);
   assert.equal(fixture.inputs.length, 0);
+});
+
+test("a rejected paste removes its processing card", async (ctx) => {
+  const f = await renderPendingPasteApp(ctx);
+  await f.begin();
+  assert.ok(screen.getByText("pending.png"));
+  await f.finish({ status: "rejected", reason: "read_failed" });
+  assert.equal(screen.queryByText("pending.png"), null);
+  assert.ok(screen.getByRole("alert"));
 });
 
 test("App cancelled image paste preserves edits and ignores a late ready result", async (ctx) => {

@@ -127,6 +127,7 @@ export function ComposerFooter({
   attachmentsEnabled,
   attachmentMaxFileBytes,
   attachmentBusy,
+  pendingFiles = [],
   attachmentActionsDisabled = false,
   attachmentCancelling = false,
   attachmentRemoving = false,
@@ -193,6 +194,7 @@ export function ComposerFooter({
   attachmentsEnabled: boolean;
   attachmentMaxFileBytes: string;
   attachmentBusy: boolean;
+  pendingFiles?: readonly { name: string; size?: number }[];
   attachmentActionsDisabled?: boolean;
   attachmentCancelling?: boolean;
   attachmentRemoving?: boolean;
@@ -636,6 +638,8 @@ export function ComposerFooter({
     });
   }
 
+  const readyAttachments = draft.kind === "multimodal" ? draft.attachments : [];
+
   function pasteImages(event: ClipboardEvent<HTMLTextAreaElement>) {
     if (composeDisabled || !onPasteImages) return;
     const files: File[] = [];
@@ -745,13 +749,13 @@ export function ComposerFooter({
                 textareaRef={textareaRef}
               />
             )}
-          {draft.kind === "multimodal" && (
+          {(readyAttachments.length > 0 || pendingFiles.length > 0) && (
             <div
               className="composer-attachments"
               role="list"
               aria-label={t("attachment.selected")}
             >
-              {draft.attachments.map((attachment, index) => (
+              {readyAttachments.map((attachment, index) => (
                 <div
                   className="composer-attachment"
                   role="listitem"
@@ -826,6 +830,26 @@ export function ComposerFooter({
                   >
                     <Icon name="close" />
                   </Button>
+                </div>
+              ))}
+              {pendingFiles.map((file, index) => (
+                <div
+                  className="composer-attachment"
+                  role="listitem"
+                  aria-busy="true"
+                  key={`pending-${index}`}
+                >
+                  <span className="attachment-thumbnail" aria-hidden="true" />
+                  <div className="composer-attachment-copy">
+                    <strong dir="auto" title={file.name}>
+                      {file.name}
+                    </strong>
+                    <small>
+                      {t("attachment.processing")}
+                      {file.size !== undefined &&
+                        ` · ${formatAttachmentSize(String(file.size))}`}
+                    </small>
+                  </div>
                 </div>
               ))}
             </div>
