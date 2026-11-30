@@ -3,10 +3,10 @@
 //! Bearer header to the bound service base: never in the URL, never across a
 //! redirect (the engine follows none) and never in a log line.
 //!
-//! Small answers are read whole. Message lists and a send's message are
-//! handed on as they arrive, and are bounded by an idle watch instead of a
-//! deadline for the whole call: a long sync that keeps receiving keeps
-//! going; one that stops receiving ends.
+//! Small answers are read whole. Message lists, a send's message and the
+//! long connection's events are handed on as they arrive, and are bounded by
+//! an idle watch instead of a deadline for the whole call: a long sync that
+//! keeps receiving keeps going; one that stops receiving ends.
 const std = @import("std");
 const http = @import("metawork_http_transport");
 const inbox = @import("metawork_product_inbox");
@@ -22,6 +22,10 @@ pub const Watch = struct {
     pub const head_ms: u64 = 15_000;
     /// Between two bytes of an answer.
     pub const idle_ms: u64 = 15_000;
+    /// The long connection: from its start to its hello, answer included,
+    /// and between two bytes after. MetaTeam pings every 25 s, and counts a
+    /// connection silent this long as gone.
+    pub const event_ms: u64 = 60_000;
     /// The watch looks at least this often, so a clock that jumped over a
     /// sleep is noticed soon after waking.
     pub const look_ms: u64 = 1_000;
@@ -41,6 +45,12 @@ pub const Cancellation = struct {
     held: std.atomic.Value(u32) = .init(0),
     head_ms: u64 = Watch.head_ms,
     idle_ms: u64 = Watch.idle_ms,
+    /// The long connection's bound, for its head, its hello and its idle time.
+    event_ms: u64 = Watch.event_ms,
+    /// A boot-clock instant the request must reach a point by, whatever
+    /// arrives before; 0 for none. The long connection sets it at its start,
+    /// and its consumer clears it at the hello.
+    until_ms: std.atomic.Value(u64) = .init(0),
 
     pub fn cancel(self: *Cancellation) void {
         self.state.store(1, .release);
@@ -69,6 +79,11 @@ pub const Cancellation = struct {
         _ = self.held.fetchSub(1, .acq_rel);
     }
 
+    /// The point `until_ms` waited for was reached.
+    pub fn reached(self: *Cancellation) void {
+        self.until_ms.store(0, .release);
+    }
+
     fn engine(self: *const Cancellation) http.Cancellation {
         return .{ .context = self, .requested_fn = requested, .wait_fn = wait };
     }
@@ -78,13 +93,21 @@ pub const Cancellation = struct {
         return self.cancelled() or self.idle.load(.acquire);
     }
 
-    /// Ends the request when cancelled, or when no byte came within its
-    /// bound while the consumer was not holding the request.
+    /// Ends the request when cancelled, when no byte came within its bound
+    /// while the consumer was not holding the request, or at `until_ms`.
     fn wait(io: std.Io, context: *const anyopaque) std.Io.Cancelable!void {
         const self: *Cancellation = @ptrCast(@alignCast(@constCast(context)));
         while (!self.cancelled()) {
             const at = now(io);
             var look = Watch.look_ms;
+            const until = self.until_ms.load(.acquire);
+            if (until != 0) {
+                if (at >= until) {
+                    self.idle.store(true, .release);
+                    return;
+                }
+                look = @min(look, until - at);
+            }
             if (self.held.load(.acquire) == 0) {
                 const since = self.activity_ms.load(.acquire);
                 const bound = if (self.answering.load(.acquire)) self.idle_ms else self.head_ms;
@@ -185,11 +208,18 @@ pub const Adapter = struct {
         const header = authorization[0 .. "Bearer ".len + target.key.len];
         const streamed = body == .stream;
         const forward = streamed and body.stream.forward;
+        const events = request == .events;
+        // The long connection is read as it arrives, or not at all.
+        if (events and !streamed) return error.InvalidResponse;
         if (streamed) {
-            cancellation.head_ms = if (forward) Watch.open_head_ms else Watch.head_ms;
+            cancellation.head_ms = if (events) cancellation.event_ms else if (forward) Watch.open_head_ms else Watch.head_ms;
+            if (events) cancellation.idle_ms = cancellation.event_ms;
             cancellation.answering.store(false, .release);
             cancellation.idle.store(false, .release);
             cancellation.touch();
+            // The hello must come within the bound of the start, whatever
+            // arrives before it.
+            cancellation.until_ms.store(if (events) Cancellation.now(self.http.io) +| cancellation.event_ms else 0, .release);
         }
         const seconds: i64 = if (request == .read) 15 else 10;
         const result = self.http.run(.{
@@ -197,8 +227,9 @@ pub const Adapter = struct {
             .isolation = target.isolation,
             .budget = if (streamed) .{ .connect = .fromSeconds(10) } else .{ .deadline = .fromNow(self.http.io, .{ .raw = .fromSeconds(seconds), .clock = .boot }) },
             .cancellation = if (streamed) cancellation.engine() else .atomic(&cancellation.state),
-            // A read to the end runs as long as its answer comes.
-            .standing = forward,
+            // A read to the end, and the long connection, run as long as
+            // their answer comes.
+            .standing = forward or events,
         }, fetch, .{ url.buffered(), header, request, post, body, cancellation });
         // Typed facts only: the engine reports no endpoint, address or header.
         diagnostic.* = if (result.diagnostic) |evidence| .{
@@ -232,7 +263,7 @@ pub const Adapter = struct {
                 .{ .name = "Authorization", .value = authorization },
             },
         }) else try operation.open(.GET, uri, .{ .headers = &.{
-            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Accept", .value = if (request_kind == .events) "text/event-stream" else "application/json" },
             .{ .name = "Accept-Encoding", .value = "identity" },
             .{ .name = "Cache-Control", .value = "no-cache" },
             .{ .name = "Authorization", .value = authorization },
@@ -250,6 +281,8 @@ pub const Adapter = struct {
             if (request_kind == .send) return .{ .status = status };
             return operation.fail(error.InvalidResponse);
         }
+        // Anything but an event stream is no long connection.
+        if (request_kind == .events and !eventStream(response.head.content_type)) return operation.fail(error.InvalidResponse);
         switch (body) {
             .buffer => |output| {
                 const bytes = try request.readAll(&response, output);
@@ -305,6 +338,13 @@ const WatchedSink = struct {
     }
 };
 
+/// `text/event-stream`, with any parameters.
+fn eventStream(content_type: ?[]const u8) bool {
+    const value = content_type orelse return false;
+    const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value[0..end], " \t"), "text/event-stream");
+}
+
 /// `Retry-After` in whole seconds only; a date is not counted.
 fn retryAfter(head: *const std.http.Client.Response.Head) ?u32 {
     var headers = head.iterateHeaders();
@@ -351,6 +391,8 @@ const Exchange = struct {
     target_len: usize = 0,
     authorization: [256]u8 = undefined,
     authorization_len: usize = 0,
+    accept: [64]u8 = undefined,
+    accept_len: usize = 0,
     request_id: [80]u8 = undefined,
     request_id_len: usize = 0,
     body: [256]u8 = undefined,
@@ -367,6 +409,7 @@ const Exchange = struct {
         var headers = request.iterateHeaders();
         while (headers.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) self.authorization_len = copy(&self.authorization, header.value);
+            if (std.ascii.eqlIgnoreCase(header.name, "Accept")) self.accept_len = copy(&self.accept, header.value);
             if (std.ascii.eqlIgnoreCase(header.name, "X-Request-Id")) self.request_id_len = copy(&self.request_id, header.value);
         }
         const length: usize = @intCast(request.head.content_length orelse 0);
@@ -593,6 +636,183 @@ test "inbox HTTP bounds a streamed answer by its idle time, never by its total l
     try testing.expectError(error.Timeout, rig.perform(server.base(&base_buffer), .{ .messages = .{ .after_id = "7" } }, .{ .stream = .{ .sink = &collector.writer, .forward = true } }, &diagnostic));
     server.stop();
     try testing.expect(diagnostic.?.cause == .deadline_exceeded);
+}
+
+/// Released by a test to let a held long connection end.
+var event_release: std.atomic.Value(bool) = .init(false);
+
+fn eventHead(writer: *std.Io.Writer, content_type: []const u8) !void {
+    try writer.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", .{content_type});
+    try writer.flush();
+}
+
+/// A hello, then nothing until the test releases it.
+fn respondHeldEvents(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+    try eventHead(writer, "text/event-stream; charset=utf-8");
+    try writer.writeAll("event: hello\ndata: {}\n\n");
+    try writer.flush();
+    var waited: usize = 0;
+    while (!event_release.load(.acquire) and waited < 500) : (waited += 1) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+}
+
+fn respondJsonEvents(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+    try eventHead(writer, "application/json");
+    try writer.writeAll("{}");
+    try writer.flush();
+}
+
+/// Pings every 100 ms for up to 3 s, never a hello.
+fn respondPingsOnly(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+    try eventHead(writer, "text/event-stream");
+    for (0..30) |_| {
+        writer.writeAll(": ping\n\n") catch return;
+        writer.flush() catch return;
+        std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+    }
+}
+
+/// A hello, a ping every 100 ms for 600 ms, then silence.
+fn respondHelloThenSilence(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+    try eventHead(writer, "text/event-stream");
+    try writer.writeAll("event: hello\ndata: {}\n\n");
+    try writer.flush();
+    for (0..6) |_| {
+        std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+        writer.writeAll(": ping\n\n") catch return;
+        writer.flush() catch return;
+    }
+    std.Io.sleep(testing.io, .fromMilliseconds(2000), .awake) catch {};
+}
+
+/// Collects the long connection and, like its consumer, marks the hello.
+const EventCollector = struct {
+    collector: Collector = .init(),
+    cancellation: *Cancellation,
+    hello_seen: bool = false,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *EventCollector = @alignCast(@fieldParentPtr("collector", @as(*Collector, @alignCast(@fieldParentPtr("writer", w)))));
+        const consumed = try Collector.drain(w, data, splat);
+        if (!@atomicLoad(bool, &self.hello_seen, .acquire) and std.mem.indexOf(u8, self.collector.bytes.items, "event: hello\n") != null) {
+            self.cancellation.reached();
+            @atomicStore(bool, &self.hello_seen, true, .release);
+        }
+        return consumed;
+    }
+    fn init(cancellation: *Cancellation) EventCollector {
+        var value: EventCollector = .{ .cancellation = cancellation };
+        value.collector.writer.vtable = &.{ .drain = drain };
+        return value;
+    }
+};
+
+/// Holds a standing slot until released.
+const StandingHold = struct {
+    entered: std.Io.Semaphore = .{ .permits = 0 },
+    release: std.Io.Event = .unset,
+
+    fn wait(operation: *http.Operation, self: *StandingHold) u8 {
+        self.entered.post(operation.io());
+        self.release.waitUncancelable(operation.io());
+        return 1;
+    }
+    fn complete(_: *http.Operation) u8 {
+        return 2;
+    }
+};
+
+fn standingControl(engine: *http.Engine) http.Control {
+    return .{ .consumer = .inbox, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(10), .clock = .awake }) }, .standing = true };
+}
+
+fn performEvents(rig: *Rig, base: []const u8, sink: *std.Io.Writer, result: *Error!Response) void {
+    var diagnostic: ?inbox.Diagnostic = null;
+    result.* = rig.perform(base, .events, .{ .stream = .{ .sink = sink } }, &diagnostic);
+}
+
+test "inbox HTTP opens the long connection as an event stream on the standing lane; any other answer is no long connection" {
+    event_release.store(false, .release);
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var server: Server = .{ .listener = undefined, .respond_fn = respondHeldEvents };
+    try server.start();
+    var base_buffer: [64]u8 = undefined;
+    const base = server.base(&base_buffer);
+    var events = EventCollector.init(&rig.cancellation);
+    defer events.collector.deinit();
+    var result: Error!Response = error.Network;
+    const thread = try std.Thread.spawn(.{}, performEvents, .{ &rig, base, &events.collector.writer, &result });
+    var waited: usize = 0;
+    while (!@atomicLoad(bool, &events.hello_seen, .acquire) and waited < 300) : (waited += 1) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    try testing.expect(@atomicLoad(bool, &events.hello_seen, .acquire));
+    // The long connection holds one of the two standing slots: one more
+    // standing read fits beside it, a third does not.
+    var hold: StandingHold = .{};
+    const holder = try std.Thread.spawn(.{}, struct {
+        fn run(engine: *http.Engine, value: *StandingHold) void {
+            _ = engine.run(standingControl(engine), StandingHold.wait, .{value});
+        }
+    }.run, .{ &rig.engine, &hold });
+    try hold.entered.wait(rig.threaded.io());
+    try testing.expectEqual(error.ResourceLimit, rig.engine.run(standingControl(&rig.engine), StandingHold.complete, .{}).outcome.failed);
+    hold.release.set(rig.threaded.io());
+    holder.join();
+    event_release.store(true, .release);
+    thread.join();
+    server.stop();
+    try testing.expectEqual(@as(u16, 200), (try result).status);
+    try testing.expectEqualStrings("/team/open/v1/events", server.exchange.target[0..server.exchange.target_len]);
+    try testing.expectEqualStrings("text/event-stream", server.exchange.accept[0..server.exchange.accept_len]);
+    try testing.expectEqualStrings("Bearer " ++ test_key, server.exchange.authorization[0..server.exchange.authorization_len]);
+
+    var other: Rig = undefined;
+    other.init();
+    defer other.deinit();
+    var json: Server = .{ .listener = undefined, .respond_fn = respondJsonEvents };
+    try json.start();
+    var collector: Collector = .init();
+    defer collector.deinit();
+    var diagnostic: ?inbox.Diagnostic = null;
+    try testing.expectError(error.InvalidResponse, other.perform(json.base(&base_buffer), .events, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic));
+    json.stop();
+    // Read whole, it is refused before anything is sent.
+    var buffer: [16]u8 = undefined;
+    try testing.expectError(error.InvalidResponse, other.perform("http://127.0.0.1:9", .events, .{ .buffer = &buffer }, &diagnostic));
+}
+
+test "inbox HTTP ends the long connection without a hello in its bound, whatever arrives before, and once silent for its bound after" {
+    {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        rig.cancellation.event_ms = 500;
+        var server: Server = .{ .listener = undefined, .respond_fn = respondPingsOnly };
+        try server.start();
+        var base_buffer: [64]u8 = undefined;
+        var collector: Collector = .init();
+        defer collector.deinit();
+        var diagnostic: ?inbox.Diagnostic = null;
+        // Pings every 100 ms keep it from idling; only the hello would do.
+        try testing.expectError(error.Timeout, rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic));
+        server.stop();
+        try testing.expect(diagnostic.?.cause == .deadline_exceeded);
+        try testing.expect(std.mem.count(u8, collector.bytes.items, ": ping") >= 3);
+    }
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.cancellation.event_ms = 400;
+    var server: Server = .{ .listener = undefined, .respond_fn = respondHelloThenSilence };
+    try server.start();
+    var base_buffer: [64]u8 = undefined;
+    var events = EventCollector.init(&rig.cancellation);
+    defer events.collector.deinit();
+    var diagnostic: ?inbox.Diagnostic = null;
+    // Past the hello the pings keep it open beyond the bound; silence ends it.
+    try testing.expectError(error.Timeout, rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &events.collector.writer } }, &diagnostic));
+    server.stop();
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, events.collector.bytes.items, ": ping"));
 }
 
 test "inbox HTTP reports where an unreachable service stopped" {

@@ -8,6 +8,7 @@
 //! it runs, and the conversation list. It never holds the device key.
 const std = @import("std");
 const http = @import("metawork_http_contract");
+const sse = @import("metawork_http_sse");
 const update = @import("metawork_product_update");
 
 /// The device-local mirror of the open API.
@@ -67,6 +68,12 @@ pub const Limits = struct {
     pub const retry_ms = [_]u64{ 30_000, 60_000, 120_000, 300_000 };
     /// A server's Retry-After counts up to this.
     pub const retry_after_max_ms: u64 = 300_000;
+    /// One event of the long connection, its data. A hello carries the whole
+    /// count and a read every message it marked; one past this is skipped
+    /// and acted on by its type alone.
+    pub const event_bytes = 256 * 1024;
+    /// Room for the longest event type this client acts on.
+    pub const event_type_bytes = 16;
 };
 
 fn Text(comptime capacity: usize) type {
@@ -244,6 +251,9 @@ pub const Request = union(enum) {
     send: Post,
     /// `POST /open/v1/read`: the only request that marks anything read.
     read: Post,
+    /// `GET /open/v1/events`: the long connection. Its events are hints;
+    /// what they tell is synced, never taken as it is.
+    events,
 };
 
 /// `{"to":["<member id>"|"me"],"text":"..."}`.
@@ -293,6 +303,7 @@ pub fn writeUrl(writer: *std.Io.Writer, base: []const u8, request: Request) std.
         .people => try writer.writeAll("/open/v1/people"),
         .send => try writer.writeAll("/open/v1/messages"),
         .read => try writer.writeAll("/open/v1/read"),
+        .events => try writer.writeAll("/open/v1/events"),
         .task => |id| {
             try writer.writeAll("/open/v1/tasks/");
             try writeComponent(writer, id);
@@ -719,7 +730,11 @@ fn timeOf(value: std.json.Value) error{InvalidResponse}!u64 {
 pub fn parseUnread(allocator: std.mem.Allocator, bytes: []const u8) ParseError!Unread {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const data = try parseData(arena.allocator(), bytes, Limits.unread_bytes);
+    return unreadValue(allocator, try parseData(arena.allocator(), bytes, Limits.unread_bytes));
+}
+
+/// `/unread`'s data, or a hello's `unread`: the same shape.
+fn unreadValue(allocator: std.mem.Allocator, data: std.json.Value) ParseError!Unread {
     if (data != .object) return error.InvalidResponse;
     const total = try countValue(data.object.get("unread") orelse return error.InvalidResponse);
     const list = field(data.object, "byPeer");
@@ -1460,6 +1475,170 @@ pub const MessageStream = struct {
         return peers.items;
     }
 };
+
+// ---------------------------------------------------------------------------
+// The long connection: `GET /open/v1/events`. Every event is a hint: what it
+// tells is synced, and only `hello` and `read` say anything taken as given.
+
+/// The event types this client acts on. MetaTeam sends each with an
+/// `event:` line and one `data:` line holding JSON.
+pub const EventKind = enum { hello, message, read, org };
+
+/// One event as the stream framed it.
+pub const Framed = struct {
+    kind: EventKind,
+    /// Null when it did not fit `Limits.event_bytes`: only its kind counts.
+    data: ?[]const u8,
+};
+
+/// Frames the long connection by the HTML Standard's event stream rules,
+/// from bytes as they arrive. An event whose data does not fit is skipped to
+/// its end and reported by its kind alone; an event of any other type, or of
+/// a type longer than any here, is not reported. `id` and `retry` are not
+/// used: MetaTeam replays nothing, and the delays before opening it again
+/// are the ones it publishes.
+pub const EventStream = struct {
+    decoder: sse.Decoder,
+    data: []u8,
+    event_type: []u8,
+
+    pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!EventStream {
+        const data = try allocator.alloc(u8, Limits.event_bytes);
+        errdefer allocator.free(data);
+        const event_type = try allocator.alloc(u8, Limits.event_type_bytes);
+        return .{ .decoder = .init(.{ .data = data, .event_type = event_type }), .data = data, .event_type = event_type };
+    }
+
+    pub fn deinit(self: *EventStream, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
+        allocator.free(self.event_type);
+        self.* = undefined;
+    }
+
+    /// The next byte; an event when it completed one. Its data stays valid
+    /// until the next call.
+    pub fn feed(self: *EventStream, byte: u8) ?Framed {
+        return switch (self.decoder.feed(byte)) {
+            .pending, .last_event_id, .retry => null,
+            .overflow => {
+                self.decoder.skipEvent();
+                return null;
+            },
+            .event => |event| framed(event.event_type, event.data),
+            .skipped => |skipped| framed(skipped.event_type, null),
+        };
+    }
+
+    fn framed(event_type: ?[]const u8, data: ?[]const u8) ?Framed {
+        const kind = std.meta.stringToEnum(EventKind, event_type orelse return null) orelse return null;
+        return .{ .kind = kind, .data = data };
+    }
+};
+
+/// The connection is up: who the user is in the current organization and
+/// what MetaTeam counts unread.
+pub const Hello = struct {
+    me: Member,
+    unread: Unread,
+};
+
+/// Who read: the user, anywhere, or the conversation's member.
+pub const Reader = enum { me, peer };
+
+/// A `read` event: these messages were read.
+pub const ReadFact = struct {
+    who: Reader,
+    /// For `me`, the conversation the user read; for `peer`, who read what
+    /// the user sent.
+    peer: Id,
+    at_ms: ?u64,
+    ids: []const []const u8,
+};
+
+/// What one event says, owned by its arena.
+pub const Event = struct {
+    arena: std.heap.ArenaAllocator,
+    value: union(enum) {
+        /// Null when it could not be read, as when it did not fit or held
+        /// the key: the identity and the count are asked for instead.
+        hello: ?Hello,
+        /// Something to sync, whatever it held.
+        message,
+        /// Null when it could not be read: what changed is synced instead.
+        read: ?ReadFact,
+        /// The current organization changed or was disabled: the identity
+        /// is gone, and MetaTeam ends the connection.
+        org,
+    },
+
+    pub fn deinit(self: *Event) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Reads one framed event. Application passes null data for an event that
+/// held the device key, so only its kind counts.
+pub fn readEvent(allocator: std.mem.Allocator, framed: Framed) error{OutOfMemory}!Event {
+    var event: Event = .{ .arena = .init(allocator), .value = .message };
+    errdefer event.arena.deinit();
+    const a = event.arena.allocator();
+    event.value = switch (framed.kind) {
+        .message => .message,
+        .org => .org,
+        .hello => .{ .hello = helloOf(a, framed.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => null,
+        } },
+        .read => .{ .read = readOf(a, framed.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => null,
+        } },
+    };
+    return event;
+}
+
+/// An event's data is the JSON object itself, not wrapped in `data`.
+fn eventRoot(a: std.mem.Allocator, data: ?[]const u8) ParseError!std.json.ObjectMap {
+    const bytes = data orelse return error.InvalidResponse;
+    if (!boundedJson(bytes, Limits.event_bytes)) return error.InvalidResponse;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{
+        .parse_numbers = false,
+        .max_value_len = Limits.event_bytes,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidResponse,
+    };
+    if (root != .object) return error.InvalidResponse;
+    return root.object;
+}
+
+/// `{"me":{...},"unread":{...},"serverTime":...}`: `me` as `/me` answers
+/// it, `unread` as `/unread` does.
+fn helloOf(a: std.mem.Allocator, data: ?[]const u8) ParseError!Hello {
+    const root = try eventRoot(a, data);
+    const me = try peerValue(root.get("me") orelse return error.InvalidResponse);
+    const unread = try unreadValue(a, root.get("unread") orelse return error.InvalidResponse);
+    return .{ .me = .{ .id = me.id, .username = me.username, .name = me.name }, .unread = unread };
+}
+
+/// `{"who":"me"|"peer","peer":{...},"ids":[...],"at":...}`.
+fn readOf(a: std.mem.Allocator, data: ?[]const u8) ParseError!ReadFact {
+    const root = try eventRoot(a, data);
+    const who_value = root.get("who") orelse return error.InvalidResponse;
+    if (who_value != .string) return error.InvalidResponse;
+    const who = std.meta.stringToEnum(Reader, who_value.string) orelse return error.InvalidResponse;
+    const peer = try peerValue(root.get("peer") orelse return error.InvalidResponse);
+    const list = root.get("ids") orelse return error.InvalidResponse;
+    if (list != .array) return error.InvalidResponse;
+    const ids = try a.alloc([]const u8, list.array.items.len);
+    for (list.array.items, ids) |item, *id| {
+        const value = try idValue(item);
+        id.* = try a.dupe(u8, value.slice());
+    }
+    return .{ .who = who, .peer = peer.id, .at_ms = optionalTime(root, &.{"at"}), .ids = ids };
+}
 
 /// The name, which every kind needs, is the only required field. Optional
 /// fields and list entries that are missing or mistyped are left out: they
@@ -3921,6 +4100,88 @@ test "a send answers with one message; the shape around a list is required" {
     defer empty.batch.deinit();
     try testing.expectEqual(@as(usize, 0), empty.batch.entries.len);
     try testing.expectEqual(@as(usize, 2), empty.stream.unidentified);
+}
+
+/// Every event a stream framed: its kind and whether its data was kept.
+fn framedEvents(bytes: []const u8, out: []struct { EventKind, bool }) !usize {
+    var events = try EventStream.init(testing.allocator);
+    defer events.deinit(testing.allocator);
+    var count: usize = 0;
+    for (bytes) |byte| if (events.feed(byte)) |framed| {
+        out[count] = .{ framed.kind, framed.data != null };
+        count += 1;
+    };
+    return count;
+}
+
+test "the long connection is framed by event type; pings and other types report nothing, and an event too large counts by its type alone" {
+    var large: std.ArrayList(u8) = .empty;
+    defer large.deinit(testing.allocator);
+    try large.appendSlice(testing.allocator, ": ping\n\nevent: hello\r\ndata: {\"me\":{\"id\":\"u-1\"}}\r\n\r\n");
+    try large.appendSlice(testing.allocator, "event: somethingelse\ndata: {}\n\nevent: a-type-far-past-sixteen-bytes\ndata: {}\n\n");
+    try large.appendSlice(testing.allocator, "event: read\ndata: \"");
+    try large.appendNTimes(testing.allocator, 'x', Limits.event_bytes);
+    try large.appendSlice(testing.allocator, "\"\n\n: ping\n\nevent: message\ndata: {\"message\":{}}\n\nevent: org\ndata: {\"org\":{\"id\":\"o2\"}}\n\n");
+    var out: [8]struct { EventKind, bool } = undefined;
+    const count = try framedEvents(large.items, &out);
+    try testing.expectEqual(@as(usize, 4), count);
+    try testing.expectEqual(EventKind.hello, out[0][0]);
+    try testing.expect(out[0][1]);
+    // Past its bound: skipped to its end, and the next events decode as usual.
+    try testing.expectEqual(EventKind.read, out[1][0]);
+    try testing.expect(!out[1][1]);
+    try testing.expectEqual(EventKind.message, out[2][0]);
+    try testing.expectEqual(EventKind.org, out[3][0]);
+    try testing.expect(out[3][1]);
+}
+
+test "a hello, a read and the rest are read from their JSON; one that cannot be read counts by its kind" {
+    {
+        var event = try readEvent(testing.allocator, .{ .kind = .hello, .data =
+            \\{"me":{"id":"u-1","username":"me_u","name":"Me"},"unread":{"unread":2,"byPeer":[{"peer":{"id":"ann","name":"Ann"},"unread":2}]},"serverTime":1795771360171}
+        });
+        defer event.deinit();
+        const hello = event.value.hello.?;
+        try testing.expectEqualStrings("u-1", hello.me.id.slice());
+        try testing.expectEqual(@as(u64, 2), hello.unread.total);
+        try testing.expectEqualStrings("ann", hello.unread.by_peer[0].peer.id.slice());
+    }
+    {
+        var event = try readEvent(testing.allocator, .{ .kind = .read, .data =
+            \\{"who":"me","peer":{"id":"ann","name":"Ann"},"ids":["m1",7],"at":1795771360171}
+        });
+        defer event.deinit();
+        const read = event.value.read.?;
+        try testing.expectEqual(Reader.me, read.who);
+        try testing.expectEqualStrings("ann", read.peer.slice());
+        try testing.expectEqual(@as(usize, 2), read.ids.len);
+        try testing.expectEqualStrings("7", read.ids[1]);
+        try testing.expectEqual(@as(?u64, 1795771360171), read.at_ms);
+    }
+    // Too large, holding the key, or not the shape: the kind alone.
+    for ([_]Framed{
+        .{ .kind = .hello, .data = null },
+        .{ .kind = .hello, .data = "{\"me\":{\"id\":\"u-1\"}}" },
+        .{ .kind = .read, .data = null },
+        .{ .kind = .read, .data = "{\"who\":\"someone\",\"peer\":{\"id\":\"ann\"},\"ids\":[]}" },
+        .{ .kind = .read, .data = "{\"who\":\"peer\",\"peer\":{\"id\":\"ann\"},\"ids\":[1.5]}" },
+        .{ .kind = .read, .data = "not json" },
+    }) |framed| {
+        var event = try readEvent(testing.allocator, framed);
+        defer event.deinit();
+        switch (event.value) {
+            .hello => |hello| try testing.expect(hello == null),
+            .read => |read| try testing.expect(read == null),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // A message and an org say only that something happened.
+    var message = try readEvent(testing.allocator, .{ .kind = .message, .data = null });
+    defer message.deinit();
+    try testing.expect(message.value == .message);
+    var org = try readEvent(testing.allocator, .{ .kind = .org, .data = "not json" });
+    defer org.deinit();
+    try testing.expect(org.value == .org);
 }
 
 const fingerprint_a: [64]u8 = @splat('a');

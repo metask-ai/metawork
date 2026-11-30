@@ -2444,6 +2444,7 @@ const TestTransport = struct {
             .unread => self.unread,
             .people => self.people,
             .task => self.task,
+            .events => "",
             .read => |post| read: {
                 self.read_body_len = @min(post.body.len, self.read_body.len);
                 @memcpy(self.read_body[0..self.read_body_len], post.body[0..self.read_body_len]);
