@@ -1482,6 +1482,12 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const tests = b.addTest(.{ .name = "metawork-generate-image", .root_module = cases });
     const run = b.addRunArtifact(tests);
     b.step("test-generate-image", "Run canonical Core image tool and real HTTP lifecycle tests").dependOn(&run.step);
+    const vision_tests = b.step("test-view-image", "Exercise the vision tool with the canonical Core and loopback providers");
+    vision_tests.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "metawork-view-image",
+        .root_module = cases,
+        .filters = &.{"ViewImage"},
+    })).step);
     b.step("test-generate-video", "Run the canonical Core video tool fixture tests").dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-generate-video",
         .root_module = cases,

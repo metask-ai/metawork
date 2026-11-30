@@ -294,6 +294,17 @@ pub const CatalogSession = struct {
         return self.models.items[index].image_generation;
     }
 
+    pub fn selectVisionModel(self: *const CatalogSession) ?[]const u8 {
+        var first: ?[]const u8 = null;
+        for (self.models.items) |*entry| {
+            if (entry.protocol == null or contract.ModelFacts.fromMetadata(entry.metadata).image_input != true) continue;
+            const id = entry.id.view();
+            if (std.mem.eql(u8, id, contract.metask_default_vision_model)) return id;
+            if (first == null) first = id;
+        }
+        return first;
+    }
+
     pub fn selectVideoModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
         var first: ?[]const u8 = null;
         for (self.models.items) |*entry| {

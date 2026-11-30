@@ -231,6 +231,113 @@ const server = createServer(async (request, response) => {
       return image(response);
     }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
+    if (mode === "view-image") {
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const text = blocks
+        .filter((p) => p.type === "text")
+        .map((p) => p.text)
+        .join("\n");
+      const image = blocks.find((p) => p.type === "image");
+      if (payload.stream !== true && payload.model === "fixture-vision") {
+        if (text === "Hold the request") {
+          trace({ kind: "vision_hold" });
+          response.on("close", () => trace({ kind: "vision_cancelled" }));
+          return;
+        }
+        if (
+          request.headers["x-api-key"] !== "synthetic-dialogue-key" ||
+          image?.source?.media_type !== "image/png" ||
+          Buffer.from(image.source.data, "base64").readUInt32BE(0) !==
+            0x89504e47 ||
+          !text.includes("Read the heading") ||
+          payload.max_tokens !== 1024
+        )
+          throw Error("vision request");
+        trace({ kind: "vision_request" });
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Heading reads Orchid." }],
+            stop_reason: "end_turn",
+            usage: {
+              input_tokens: 81,
+              output_tokens: 6,
+              cache_read_input_tokens: 7,
+              cache_creation_input_tokens: 3,
+            },
+          }),
+        );
+      }
+      if (request.headers.authorization !== "Bearer synthetic-dialogue-key")
+        throw Error("primary credential");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (payload.model === "fixture-vision") {
+        if (text.includes("Inspect and wait")) {
+          const path = blocks.find(
+            (p) => p.type === "tool_use" && p.name === "ViewImage",
+          ).input.path;
+          return response.end(
+            protocolToolSse("anthropic", payload.messages.length, "ViewImage", {
+              path,
+              question: "Hold the request",
+            }),
+          );
+        }
+        if (!text.includes("The heading is Orchid."))
+          throw Error("missing first turn");
+        if (image) {
+          trace({ kind: "direct_image" });
+        } else {
+          if (!text.includes("继续")) throw Error("continuation");
+          trace({ kind: "continued_history" });
+        }
+        return response.end(protocolTextSse("anthropic", "History preserved."));
+      }
+      if (
+        image ||
+        !text.includes("这是一张图片，你无法直接查看") ||
+        !payload.tools.some((t) => t.name === "ViewImage")
+      )
+        throw Error("unsupported primary received wrong input");
+      const results = blocks.filter((p) => p.type === "tool_result");
+      const result = results.at(-1);
+      if (result) {
+        if (
+          !JSON.stringify(result.content).includes("Heading reads Orchid.") ||
+          !JSON.stringify(result.content).includes("fixture-vision")
+        )
+          throw Error("vision tool result " + JSON.stringify(result));
+        if (results.length === 1) {
+          const args = blocks.find(
+            (p) => p.type === "tool_use" && p.name === "ViewImage",
+          ).input;
+          return response.end(
+            protocolToolSse("anthropic", payload.messages.length, "ViewImage", {
+              path: args.path,
+              question: "Read the heading again.",
+            }),
+          );
+        }
+        trace({ kind: "fixture_vision_answer" });
+        return response.end(
+          protocolTextSse("anthropic", "The heading is Orchid."),
+        );
+      }
+      const match = /file_path=("(?:[^"\\]|\\.)*")/.exec(text);
+      if (!match) throw Error("original reference");
+      return response.end(
+        protocolToolSse("anthropic", payload.messages.length, "ViewImage", {
+          path: JSON.parse(match[1]),
+          question: "Read the heading.",
+        }),
+      );
+    }
     const expectedDialogueKey =
       mode === "main-rotated" && dialogueCalls > 0
         ? "synthetic-dialogue-key-b"
@@ -420,7 +527,24 @@ const server = createServer(async (request, response) => {
         }),
       );
     }
+    if (
+      restoreProbe &&
+      !results.length &&
+      JSON.stringify(last).includes("Inspect the checkpoint image.")
+    ) {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        protocolToolSse("anthropic", payload.messages.length, "ViewImage", {
+          path: "page.png",
+        }),
+      );
+    }
     if (restoreProbe && results.length > 0) {
+      if (
+        JSON.stringify(messages.at(-2)).includes('"ViewImage"') &&
+        !JSON.stringify(results).includes("vision_unavailable")
+      )
+        throw Error("unconfigured vision binding");
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(protocolTextSse("anthropic", "fixture completed"));
     }

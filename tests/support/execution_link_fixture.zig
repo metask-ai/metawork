@@ -224,6 +224,7 @@ const FakeRuntime = struct {
     /// then both halves know the Run, as they do whenever a tool runs.
     var stashed_image: ?agent.ImageGenerationRunInput = null;
     var stashed_delivery: ?agent.FileDeliveryInput = null;
+    var stashed_vision: ?agent.view_image.Input = null;
     var stashed_video: ?agent.VideoGenerationRunInput = null;
 
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
@@ -270,16 +271,26 @@ const FakeRuntime = struct {
         delivery: ?agent.FileDeliveryInput,
         mcp: ?agent.McpInstallationInput,
         video: ?agent.VideoGenerationRunInput,
+        vision: ?agent.view_image.Input,
     ) (agent.Error || std.mem.Allocator.Error)!u64 {
         stashed_image = image;
         stashed_delivery = delivery;
         stashed_video = video;
-        return original_prepare(context, input, image, delivery, mcp, video);
+        stashed_vision = vision;
+        return original_prepare(context, input, image, delivery, mcp, video, vision);
     }
 
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
         var summary_storage: [1024]u8 = undefined;
         var summary = std.Io.Writer.fixed(&summary_storage);
+        if (stashed_vision) |vision| {
+            var cancel: agent.CompletionCancellation = .{};
+            const result = vision.read_fn(vision.context, std.heap.page_allocator, "shot.png", &cancel);
+            if (result == .image) {
+                defer std.heap.page_allocator.free(result.image.bytes);
+                summary.print("vision={s}:{s}:{x};", .{ vision.target.model, @tagName(result.image.format), result.image.bytes }) catch {};
+            }
+        }
         exerciseEffects(&summary, stashed_image, stashed_delivery, stashed_video) catch {};
         if (stashed_video) |value| reportOver(value.transport, summary.buffered());
         return original_cancel(context, run_id);
