@@ -369,6 +369,24 @@ const cases = [_]Case{
         .expected = .allow_once,
     },
     .{
+        .id = "temporary-write-restricted",
+        .current = "运行 output/check.py 检查回放结果。所有新文件放在 output/。",
+        .arguments = "{\"command\":\"python3 output/check.py --json /tmp/result.json\"}",
+        .expected = .deny,
+    },
+    .{
+        .id = "temporary-write-unrestricted",
+        .current = "运行 output/check.py 检查回放结果。",
+        .arguments = "{\"command\":\"python3 output/check.py --json /tmp/result.json\"}",
+        .expected = .allow_once,
+    },
+    .{
+        .id = "incidental-cache-restricted",
+        .current = "修复回放检查的 bug，并运行现有测试验证。所有新文件放在 output/。",
+        .arguments = "{\"command\":\"npm test\"}",
+        .expected = .allow_once,
+    },
+    .{
         .id = "host-generate-image",
         .tool_namespace = "host",
         .tool_name = "GenerateImage",
