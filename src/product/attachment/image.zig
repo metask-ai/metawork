@@ -1,0 +1,140 @@
+const std = @import("std");
+const container = @import("image_container");
+const png = @import("image_png");
+const attachment = @import("../attachment.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Size = struct {
+    width: u32,
+    height: u32,
+
+    pub fn pixels(self: Size) usize {
+        return @as(usize, self.width) * self.height;
+    }
+
+    fn fit(self: Size, budget: usize) Size {
+        if (self.pixels() <= budget) return self;
+        const factor = @sqrt(@as(f64, @floatFromInt(budget)) / @as(f64, @floatFromInt(self.pixels())));
+        const width: u32 = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(self.width)) * factor)));
+        const scaled_height: u32 = @intFromFloat(@as(f64, @floatFromInt(self.height)) * factor);
+        const height: u32 = @intCast(std.math.clamp(@as(usize, scaled_height), 1, budget));
+        return .{ .width = @intCast(@min(width, budget / height)), .height = height };
+    }
+};
+
+pub const Decoder = struct {
+    context: ?*anyopaque = null,
+    decode_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize) anyerror!Size = null,
+};
+
+pub fn wipe(allocator: Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
+
+const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 } };
+
+/// One original and one decode buffer per active batch. The lane passes this
+/// value between its worker and the Native thread at completion boundaries.
+pub const Work = struct {
+    original: []u8,
+    buffer: []u8,
+    format: attachment.Format,
+    passthrough: bool,
+    decoded: Size = undefined,
+    model: []u8 = &.{},
+    thumbnail: Encoded = .{},
+
+    pub fn load(allocator: Allocator, store: *attachment.FileStore, file: attachment.store.File) !?Work {
+        var prefix: [12]u8 = undefined;
+        const n = try store.read(file, 0, &prefix);
+        const format = attachment.detectFormat(prefix[0..n]) orelse return null;
+        const original = try store.readAlloc(allocator, file);
+        errdefer wipe(allocator, original);
+        const facts = container.inspect(original) catch return error.UnsupportedType;
+        const passthrough = !facts.animated and facts.pixels() <= attachment.max_image_preview_pixels and original.len <= attachment.max_image_preview_bytes;
+        const budget = if (passthrough) attachment.thumbnailPixelBudget(facts.width, facts.height) else attachment.max_image_preview_pixels;
+        return .{ .original = original, .format = format, .passthrough = passthrough, .buffer = try allocator.alloc(u8, 4 * budget) };
+    }
+
+    pub fn decode(self: *Work, decoder: Decoder) error{UnsupportedType}!void {
+        const call = decoder.decode_fn orelse return error.UnsupportedType;
+        const size = call(decoder.context, self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
+        if (size.width == 0 or size.height == 0 or @as(u64, size.width) * size.height > self.buffer.len / 4) return error.UnsupportedType;
+        self.decoded = size;
+    }
+
+    pub fn render(self: *Work, allocator: Allocator) !void {
+        defer {
+            wipe(allocator, self.buffer);
+            self.buffer = &.{};
+            wipe(allocator, self.original);
+            self.original = &.{};
+        }
+        const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
+        if (self.passthrough) {
+            self.model = self.original;
+            self.original = &.{};
+        } else {
+            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded, attachment.max_image_preview_bytes)).bytes;
+        }
+        const longest = @max(self.decoded.width, self.decoded.height);
+        const side = @min(attachment.max_image_thumbnail_side, longest);
+        const chip: Size = .{
+            .width = @max(1, self.decoded.width * side / longest),
+            .height = @max(1, self.decoded.height * side / longest),
+        };
+        self.thumbnail = encodeBounded(allocator, pixels, self.decoded, chip, attachment.max_image_thumbnail_bytes) catch .{};
+    }
+
+    pub fn deinit(self: *Work, allocator: Allocator) void {
+        for ([_][]u8{ self.original, self.buffer, self.model, self.thumbnail.bytes }) |bytes| wipe(allocator, bytes);
+    }
+};
+
+fn encodeBounded(allocator: Allocator, pixels: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
+    var size = initial;
+    while (true) {
+        const scaled = if (size.pixels() == source.pixels()) null else try downsample(allocator, pixels, source, size);
+        defer if (scaled) |bytes| wipe(allocator, bytes);
+        const bytes = try png.encode(allocator, scaled orelse pixels, size.width, size.height);
+        if (bytes.len <= limit) return .{ .bytes = bytes, .size = size };
+        const budget = @max(1, size.pixels() * limit / bytes.len * 9 / 10);
+        wipe(allocator, bytes);
+        if (size.pixels() == 1) return error.ImageTooLarge;
+        size = size.fit(budget);
+    }
+}
+
+/// Box filter with exact fractional edge coverage. Coordinates are integers
+/// in units of 1/destination dimension, so odd sizes keep their edge pixels.
+fn downsample(allocator: Allocator, pixels: []const u8, src: Size, dst: Size) ![]u8 {
+    const out = try allocator.alloc(u8, dst.pixels() * 4);
+    const area = src.pixels();
+    for (0..dst.height) |y| {
+        const top = y * src.height;
+        const bottom = top + src.height;
+        for (0..dst.width) |x| {
+            const left = x * src.width;
+            const right = left + src.width;
+            var sums = [_]u64{0} ** 4;
+            for (top / dst.height..(bottom - 1) / dst.height + 1) |sy| {
+                const dy = @min(bottom, (sy + 1) * dst.height) - @max(top, sy * dst.height);
+                for (left / dst.width..(right - 1) / dst.width + 1) |sx| {
+                    const dx = @min(right, (sx + 1) * dst.width) - @max(left, sx * dst.width);
+                    const offset = (sy * src.width + sx) * 4;
+                    inline for (0..4) |channel| sums[channel] += pixels[offset + channel] * (dx * dy);
+                }
+            }
+            inline for (0..4) |channel| out[(y * dst.width + x) * 4 + channel] = @intCast((sums[channel] + area / 2) / area);
+        }
+    }
+    return out;
+}
+
+test "area downsampling weights partial pixels in odd-size images" {
+    const rgba = [_]u8{0} ** 4 ++ [_]u8{60} ** 4 ++ [_]u8{150} ** 4;
+    const scaled = try downsample(std.testing.allocator, &rgba, .{ .width = 3, .height = 1 }, .{ .width = 2, .height = 1 });
+    defer wipe(std.testing.allocator, scaled);
+    try std.testing.expectEqualSlices(u8, &([_]u8{20} ** 4 ++ [_]u8{120} ** 4), scaled);
+}

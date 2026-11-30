@@ -464,7 +464,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
     defer if (attachments) |*store| store.deinit();
     if (attachments) |*store| {
         configuration.attachment_store = store;
-        configuration.attachment_images = .{ .prepare_fn = copyTestImage };
+        configuration.attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode };
     }
     configuration.directories.canonical_user_home = home;
     if (corrupt_schedule) configuration.schedule_persistence = .{ .enabled = true, .restored_bytes = "not-json" };
@@ -1202,7 +1202,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             try std.testing.expectEqual(.loading, control.modelsView().providers[0].catalog_state);
             const retries = catalog_host.retries;
             var descriptors: [1]control_api.AttachmentDescriptor = undefined;
-            const staged = try control.stageAttachments(&.{.{ .display_name = "test.png", .bytes = "\x89PNG\r\n\x1a\nimage" }}, &descriptors);
+            const staged = try control.stageAttachments(&.{.{ .display_name = "test.png", .bytes = control_api.TestSupport.attachment_images.png }}, &descriptors);
             const id = staged[0].id;
             const image = try control.sendInput("image-before-retry", old_id, .{ .multimodal = .{ .text = "Check this image", .attachment_ids = &.{id} } });
             try std.testing.expectEqual(.accepted, image.outcome);
@@ -1758,10 +1758,6 @@ fn expectOldTaskAdoptsLogin(wake_loop: *fixture.LifecycleWakeLoop, control: *con
     try std.testing.expectEqualStrings(access_b, task.runtime.executionConst().?.secret);
     try std.testing.expectEqual(sessions, fake_core.session_created);
     try std.testing.expectEqualDeep(fixture.credentialDigest(access_b), fake_core.sessions[sessions - 1].credential_digest);
-}
-
-fn copyTestImage(_: ?*anyopaque, allocator: std.mem.Allocator, bytes: []const u8, _: usize, _: usize) anyerror!control_api.AttachmentPreparedImage {
-    return .{ .bytes = try allocator.dupe(u8, bytes), .width = 8, .height = 4 };
 }
 
 /// A new OAuth login. Its every commit goes through the Account coordinator,

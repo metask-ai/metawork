@@ -18,11 +18,13 @@ pub const Candidate = struct {
     display_name: []const u8,
     bytes: []const u8 = &.{},
 };
-/// One bounded encode plus the dimensions the encoder actually produced.
-pub const PreparedImage = struct { bytes: []u8, width: u32, height: u32 };
-pub const ImagePreparation = struct {
-    context: ?*anyopaque = null,
-    prepare_fn: ?*const fn (?*anyopaque, std.mem.Allocator, []const u8, usize, usize) anyerror!PreparedImage = null,
+pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
+pub const image = @import("attachment/image.zig");
+pub const ImagePreparation = image.Decoder;
+pub const ImageSize = image.Size;
+pub const RenderPort = struct {
+    context: *anyopaque,
+    render_fn: *const fn (*anyopaque, *image.Work) Error!void,
 };
 /// Application-validated development resources. An ordinary Bash invocation,
 /// not a filesystem or shell authority grant.
@@ -72,6 +74,7 @@ pub const ReceiveFile = struct { display_name: []const u8, size_bytes: usize };
 const Receive = struct {
     id: u64,
     indices: []usize,
+    classification_error: ?Error = null,
     file_index: usize = 0,
     offset: usize = 0,
     /// Open for as long as the current original is being written. It lives
@@ -133,6 +136,7 @@ const Entry = struct {
     format: ?Format = null,
     display_name: []u8,
     file: store.File,
+    model_format: Format = .png,
     preview: []u8 = &.{},
     thumbnail: []u8 = &.{},
     thumbnail_width: u32 = 0,
@@ -157,6 +161,7 @@ pub const Runtime = struct {
     limits: Limits,
     file_store: ?*FileStore,
     images: ImagePreparation,
+    render_port: ?RenderPort = null,
     archive_description: ?[]u8,
     slots: []?Entry,
     used_bytes: usize = 0,
@@ -166,7 +171,7 @@ pub const Runtime = struct {
     preparing: ?u64 = null,
 
     pub fn available(self: *const Runtime) bool {
-        return self.file_store != null and self.images.prepare_fn != null;
+        return self.file_store != null and self.images.decode_fn != null;
     }
 
     pub fn cancelActiveReceive(self: *Runtime) void {
@@ -327,6 +332,14 @@ pub const Runtime = struct {
         const writer = try self.writeHandle(id, file_index, offset, bytes.len);
         try writer.append(self.file_store.?.io, offset, bytes);
         try self.acknowledgeWrite(id, file_index, offset, bytes.len);
+        // Legacy synchronous commands acknowledge one file chunk per loop
+        // turn. Classify on its last chunk, preserving batch rejection at finish.
+        const batch = &self.receiving.?;
+        if (batch.file_index != file_index and batch.classification_error == null) {
+            self.classify(&self.slots[batch.indices[file_index]].?) catch |err| {
+                batch.classification_error = err;
+            };
+        }
     }
     fn writeTarget(self: *const Runtime, id: u64, index: usize, offset: usize, count: usize) Error!store.File {
         const batch = self.receiving orelse return error.StaleTransfer;
@@ -385,17 +398,17 @@ pub const Runtime = struct {
         if (receive.file_index != receive.indices.len) return error.InvalidTransfer;
         if (output.len < receive.indices.len) return error.TooManyFiles;
         if (self.next_id == 0 or receive.indices.len - 1 > std.math.maxInt(u64) - self.next_id) return error.IdentityExhausted;
-        for (receive.indices) |slot| {
+        if (!validated) for (receive.indices) |slot| {
             const entry = &self.slots[slot].?;
-            if (!validated) self.file_store.?.finish(entry.file) catch |err| {
+            self.file_store.?.finish(entry.file) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
-            self.classify(entry) catch |err| {
+            if (receive.classification_error) |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
-            };
-        }
+            }
+        };
         for (receive.indices, 0..) |slot, index| {
             const entry = &self.slots[slot].?;
             entry.id = self.next_id;
@@ -549,7 +562,7 @@ pub const Runtime = struct {
                 self.allocator.free(entry.reference);
                 entry.reference = reference;
             };
-            parts[index] = if (entry.format != null) .{ .image = .{ .id = entry.id, .format = .png, .bytes = entry.preview, .reference = entry.reference } } else .{ .text = .{ .id = entry.id, .bytes = entry.reference } };
+            parts[index] = if (entry.format != null) .{ .image = .{ .id = entry.id, .format = entry.model_format, .bytes = entry.preview, .reference = entry.reference } } else .{ .text = .{ .id = entry.id, .bytes = entry.reference } };
         }
         return .{ .runtime = self, .indices = indices[0..ids.len] };
     }
@@ -653,58 +666,33 @@ pub const Runtime = struct {
         return true;
     }
     fn classify(self: *Runtime, entry: *Entry) Error!void {
-        var prefix: [12]u8 = undefined;
-        const count = try self.file_store.?.read(entry.file, 0, &prefix);
-        if (detectFormat(prefix[0..count])) |format| {
-            try self.file_store.?.setExtension(&entry.file, originalExtension(format));
-            const prepare = self.images.prepare_fn orelse return error.UnsupportedType;
-            const raw = try self.file_store.?.readAlloc(self.allocator, entry.file);
-            defer {
-                std.crypto.secureZero(u8, raw);
-                self.allocator.free(raw);
-            }
-            const preview = prepare(self.images.context, self.allocator, raw, max_image_preview_bytes, max_image_preview_pixels) catch return error.UnsupportedType;
-            if (preview.bytes.len == 0 or preview.bytes.len > max_image_preview_bytes or
-                preview.width == 0 or preview.height == 0)
-            {
-                self.allocator.free(preview.bytes);
-                return error.UnsupportedType;
-            }
-            entry.preview = preview.bytes;
-            self.deriveThumbnail(entry, prepare, preview);
-            entry.format = format;
-            return;
-        }
+        var work = (try image.Work.load(self.allocator, self.file_store.?, entry.file)) orelse return;
+        defer work.deinit(self.allocator);
+        try work.decode(self.images);
+        if (self.render_port) |port| {
+            try port.render_fn(port.context, &work);
+        } else if (@import("builtin").is_test) {
+            work.render(self.allocator) catch return error.UnsupportedType;
+        } else return error.StagingCapacity;
+        try self.installImage(entry, &work);
     }
 
-    /// Derived from the bounded preview rather than the original: the preview is
-    /// already inside the pixel budget, so this replaces a second decode of an
-    /// original that can be two orders of magnitude larger. A failure here only
-    /// costs the chip its thumbnail; it must never reject an accepted image.
-    fn deriveThumbnail(
-        self: *Runtime,
-        entry: *Entry,
-        prepare: *const fn (?*anyopaque, std.mem.Allocator, []const u8, usize, usize) anyerror!PreparedImage,
-        preview: PreparedImage,
-    ) void {
-        const budget = thumbnailPixelBudget(preview.width, preview.height);
-        const thumbnail = prepare(
-            self.images.context,
-            self.allocator,
-            preview.bytes,
-            max_image_thumbnail_bytes,
-            budget,
-        ) catch return;
-        if (thumbnail.bytes.len == 0 or thumbnail.bytes.len > max_image_thumbnail_bytes or
-            thumbnail.width == 0 or thumbnail.height == 0)
-        {
-            std.crypto.secureZero(u8, thumbnail.bytes);
-            self.allocator.free(thumbnail.bytes);
-            return;
-        }
-        entry.thumbnail = thumbnail.bytes;
-        entry.thumbnail_width = thumbnail.width;
-        entry.thumbnail_height = thumbnail.height;
+    pub fn installReceivedImage(self: *Runtime, id: u64, index: usize, work: *image.Work) Error!void {
+        const batch = self.receiving orelse return error.StaleTransfer;
+        if (batch.id != id or index >= batch.indices.len) return error.StaleTransfer;
+        try self.installImage(&self.slots[batch.indices[index]].?, work);
+    }
+
+    fn installImage(self: *Runtime, entry: *Entry, work: *image.Work) Error!void {
+        try self.file_store.?.setExtension(&entry.file, originalExtension(work.format));
+        entry.format = work.format;
+        entry.model_format = if (work.passthrough) work.format else .png;
+        entry.preview = work.model;
+        entry.thumbnail = work.thumbnail.bytes;
+        entry.thumbnail_width = work.thumbnail.size.width;
+        entry.thumbnail_height = work.thumbnail.size.height;
+        work.model = &.{};
+        work.thumbnail.bytes = &.{};
     }
 
     /// The chip derivative follows the original into Task ownership: the copy in
@@ -995,7 +983,7 @@ fn testLimits() Limits {
         .max_files = 4,
         .max_records = 4,
         .max_display_name_bytes = 64,
-        .max_file_bytes = 64,
+        .max_file_bytes = 80,
         .max_staged_bytes = 160,
     };
 }
@@ -1003,14 +991,14 @@ fn testLimits() Limits {
 test "receive reserves shared capacity and retains the staged file identity" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     const id = try runtime.beginReceive(&.{
         .{ .display_name = "a.txt", .size_bytes = 3 },
-        .{ .display_name = "b.png", .size_bytes = 8 },
+        .{ .display_name = "b.png", .size_bytes = testing.png.len },
     });
     const original = runtime.slots[runtime.receiving.?.indices[0]].?.file.name;
-    try std.testing.expectEqual(@as(usize, 11), runtime.used_bytes);
+    try std.testing.expectEqual(@as(usize, 3 + testing.png.len), runtime.used_bytes);
     var output: [4]Descriptor = undefined;
     try std.testing.expectError(error.InputBusy, runtime.stageBatch(&.{
         .{ .display_name = "1", .bytes = "x" },
@@ -1022,12 +1010,12 @@ test "receive reserves shared capacity and retains the staged file identity" {
     try std.testing.expectError(error.InvalidTransfer, runtime.appendReceive(id, 0, 0, "a"));
     try std.testing.expectError(error.InvalidTransfer, runtime.finishReceive(id, &output));
     try runtime.appendReceive(id, 0, 1, "bc");
-    try runtime.appendReceive(id, 1, 0, "\x89PNG\r\n\x1a\n");
+    try runtime.appendReceive(id, 1, 0, testing.png);
     const ready = try runtime.finishReceive(id, &output);
     try std.testing.expectEqual(Kind.file, ready[0].kind);
     try std.testing.expectEqual(Kind.image, ready[1].kind);
     try std.testing.expectEqualStrings(&original, &runtime.slots[runtime.findIndex(ready[0].id).?].?.file.name);
-    try std.testing.expectEqual(@as(usize, 11), runtime.used_bytes);
+    try std.testing.expectEqual(@as(usize, 3 + testing.png.len), runtime.used_bytes);
     try std.testing.expectError(error.StaleTransfer, runtime.finishReceive(id, &output));
     for (ready) |descriptor| try std.testing.expect(runtime.release(descriptor.id));
     try std.testing.expectEqual(@as(usize, 0), runtime.used_bytes);
@@ -1038,7 +1026,7 @@ test "receive cancellation and allocation failures return all reservations" {
         fn run(allocator: std.mem.Allocator) !void {
             var fixture = try TestStore.init();
             defer fixture.deinit();
-            var runtime = try Runtime.init(allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+            var runtime = try Runtime.init(allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
             defer runtime.deinit();
             const id = try runtime.beginReceive(&.{
                 .{ .display_name = "a", .size_bytes = 60 },
@@ -1059,10 +1047,10 @@ test "receive cancellation and allocation failures return all reservations" {
 test "staging validates signatures and rolls back a failed batch atomically" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     const candidates = [_]Candidate{
-        .{ .display_name = "ok.png", .bytes = "\x89PNG\r\n\x1a\npayload" },
+        .{ .display_name = "ok.png", .bytes = testing.png },
         .{ .display_name = "bad.jpg", .bytes = "\xff\xd8\xffinvalid" },
     };
     var output: [2]Descriptor = undefined;
@@ -1074,32 +1062,32 @@ test "staging validates signatures and rolls back a failed batch atomically" {
 test "a staged image owns a chip thumbnail and a readable original until it is borrowed" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     var output: [1]Descriptor = undefined;
     const staged = try runtime.stageBatch(
-        &.{.{ .display_name = "shot.png", .bytes = "\x89PNG\r\n\x1a\npayload" }},
+        &.{.{ .display_name = "shot.png", .bytes = testing.png }},
         &output,
     );
     const id = staged[0].id;
     const thumbnail = runtime.thumbnailFor(id).?;
-    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\npayload", thumbnail.bytes);
+    try std.testing.expectEqual(.png, (try @import("image_container").inspect(thumbnail.bytes)).format);
     try std.testing.expectEqual(@as(u32, 8), thumbnail.width);
     try std.testing.expectEqual(@as(u32, 4), thumbnail.height);
     // The derivative is its own allocation, never an alias of the model input.
     try std.testing.expect(thumbnail.bytes.ptr != runtime.slots[runtime.findIndex(id).?].?.preview.ptr);
     var relative: [max_original_relative_bytes]u8 = undefined;
     const original = runtime.originalFor(id, &relative).?;
-    try std.testing.expectEqual(@as(usize, 15), original.size_bytes);
+    try std.testing.expectEqual(testing.png.len, original.size_bytes);
     try std.testing.expect(std.mem.startsWith(u8, original.relative, "0/"));
     try std.testing.expect(std.mem.endsWith(u8, original.relative, ".png"));
-    var contents: [15]u8 = undefined;
+    var contents: [testing.png.len]u8 = undefined;
     var root = try std.Io.Dir.openDirAbsolute(std.testing.io, original.directory, .{});
     defer root.close(std.testing.io);
     const file = try root.openFile(std.testing.io, original.relative, .{});
     defer file.close(std.testing.io);
-    try std.testing.expectEqual(@as(usize, 15), try file.readPositionalAll(std.testing.io, &contents, 0));
-    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\npayload", &contents);
+    try std.testing.expectEqual(testing.png.len, try file.readPositionalAll(std.testing.io, &contents, 0));
+    try std.testing.expectEqualStrings(testing.png, &contents);
 
     var parts: [1]BorrowedPart = undefined;
     var indices: [1]usize = undefined;
@@ -1114,36 +1102,78 @@ test "a staged image owns a chip thumbnail and a readable original until it is b
 }
 
 test "a failed thumbnail derivation still accepts the image" {
-    const Images = struct {
-        calls: usize = 0,
-        fn prepare(context: ?*anyopaque, allocator: std.mem.Allocator, bytes: []const u8, _: usize, _: usize) anyerror!PreparedImage {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.calls += 1;
-            if (self.calls > 1) return error.ImageTooLarge;
-            return .{ .bytes = try allocator.dupe(u8, bytes), .width = 1200, .height = 900 };
-        }
-    };
-    var images: Images = .{};
+    const allocator = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var work: image.Work = .{ .original = try allocator.dupe(u8, testing.png), .buffer = try allocator.alloc(u8, 128), .decoded = .{ .width = 8, .height = 4 }, .format = .png, .passthrough = true };
+    defer work.deinit(allocator);
+    try work.render(failing.allocator());
+    try std.testing.expectEqualStrings(testing.png, work.model);
+    try std.testing.expectEqual(@as(usize, 0), work.thumbnail.bytes.len);
+}
+
+test "static originals are borrowed byte for byte with their model format; animated inputs use PNG" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(
-        std.testing.allocator,
-        testLimits(),
-        &fixture.store,
-        .{ .context = &images, .prepare_fn = Images.prepare },
-        null,
-    );
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
-    var output: [1]Descriptor = undefined;
-    const staged = try runtime.stageBatch(
-        &.{.{ .display_name = "shot.png", .bytes = "\x89PNG\r\n\x1a\npayload" }},
-        &output,
-    );
-    try std.testing.expectEqual(@as(usize, 2), images.calls);
-    try std.testing.expectEqual(Kind.image, staged[0].kind);
-    try std.testing.expect(runtime.thumbnailFor(staged[0].id) == null);
-    try std.testing.expect(runtime.slots[runtime.findIndex(staged[0].id).?].?.preview.len != 0);
-    try std.testing.expect(runtime.release(staged[0].id));
+    // Animated WebP with a 3x2 VP8X canvas. Native decoding is injected here.
+    const animated = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x00\x00";
+    const samples = [_][]const u8{ testing.png, testing.jpeg ++ "metadata", testing.webp, animated };
+    for (samples, 0..) |bytes, i| {
+        var ds: [1]Descriptor = undefined;
+        const ready = try runtime.stageBatch(&.{.{ .display_name = "input", .bytes = bytes }}, &ds);
+        var parts: [1]BorrowedPart = undefined;
+        var indices: [1]usize = undefined;
+        var borrow = try runtime.borrow(&.{ready[0].id}, &parts, &indices, 1);
+        defer borrow.consume();
+        const model = parts[0].image;
+        if (i < 3) {
+            try std.testing.expectEqual(ready[0].format.?, model.format);
+            try std.testing.expectEqualSlices(u8, bytes, model.bytes);
+        } else {
+            const info = try @import("image_container").inspect(model.bytes);
+            try std.testing.expectEqual(Format.png, model.format);
+            try std.testing.expectEqual(.png, info.format);
+            try std.testing.expect(!info.animated and info.pixels() <= max_image_preview_pixels);
+            try std.testing.expect(model.bytes.len <= max_image_preview_bytes);
+        }
+    }
+}
+
+test "oversize static bytes transcode and a decoder refusal rejects the whole batch" {
+    var fixture = try TestStore.init();
+    defer fixture.deinit();
+    var limits = testLimits();
+    limits.max_file_bytes = max_image_preview_bytes + 1;
+    limits.max_staged_bytes = limits.max_file_bytes * 2;
+    const allocator = std.testing.allocator;
+    var rt = try Runtime.init(allocator, limits, &fixture.store, .{ .decode_fn = testing.decode }, null);
+    defer rt.deinit();
+    const large = try allocator.alloc(u8, limits.max_file_bytes);
+    defer allocator.free(large);
+    @memset(large, 0);
+    @memcpy(large[0..testing.jpeg.len], testing.jpeg);
+    var ds: [2]Descriptor = undefined;
+    const staged = try rt.stageBatch(&.{.{ .display_name = "padded", .bytes = large }}, &ds);
+    var parts: [1]BorrowedPart = undefined;
+    var indices: [1]usize = undefined;
+    var borrowed = try rt.borrow(&.{staged[0].id}, &parts, &indices, 1);
+    try std.testing.expectEqual(Format.jpeg, staged[0].format.?);
+    try std.testing.expectEqual(Format.png, parts[0].image.format);
+    try std.testing.expect(parts[0].image.bytes.len <= max_image_preview_bytes);
+    borrowed.consume();
+
+    const Refusal = struct {
+        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!ImageSize {
+            return error.ImageDecodeFailed;
+        }
+    };
+    rt.images.decode_fn = Refusal.decode;
+    try std.testing.expectError(error.UnsupportedType, rt.stageBatch(&.{
+        .{ .display_name = "first", .bytes = "text" },
+        .{ .display_name = "broken", .bytes = testing.jpeg },
+    }, &ds));
+    try std.testing.expectEqual(@as(usize, 0), rt.used_bytes);
 }
 
 test "thumbnail budgets keep the longest side inside the chip ceiling" {
@@ -1160,11 +1190,11 @@ test "thumbnail budgets keep the longest side inside the chip ceiling" {
 test "borrow rollback preserves ready entries and consume releases the batch" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     const candidates = [_]Candidate{
-        .{ .display_name = "a.webp", .bytes = "RIFFxxxxWEBPdata" },
-        .{ .display_name = "b.png", .bytes = "\x89PNG\r\n\x1a\ndata" },
+        .{ .display_name = "a.webp", .bytes = testing.webp },
+        .{ .display_name = "b.png", .bytes = testing.png },
     };
     var output: [2]Descriptor = undefined;
     const staged = try runtime.stageBatch(&candidates, &output);
@@ -1184,11 +1214,11 @@ test "borrow rollback preserves ready entries and consume releases the batch" {
 test "duplicate and stale identities fail before changing any state" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     const candidate = [_]Candidate{.{
         .display_name = "photo.jpg",
-        .bytes = "\xff\xd8\xffpayload",
+        .bytes = testing.jpeg,
     }};
     var output: [1]Descriptor = undefined;
     const staged = try runtime.stageBatch(&candidate, &output);
@@ -1209,7 +1239,7 @@ test "duplicate and stale identities fail before changing any state" {
 test "validated text files stage and borrow as text input" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     const candidates = [_]Candidate{.{
         .display_name = "notes.txt",
@@ -1231,7 +1261,7 @@ test "validated text files stage and borrow as text input" {
 test "binary documents stage with original suffix and bounded references" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
-    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .prepare_fn = TestStore.image }, null);
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
     defer runtime.deinit();
     var output: [1]Descriptor = undefined;
     for ([_][]const u8{ "report.DOCX", "sheet.xlsx", "slides.pptx", "archive.zip", "no-extension" }) |name| {
@@ -1254,7 +1284,7 @@ test "binary documents stage with original suffix and bounded references" {
         borrowed.rollback();
         try std.testing.expect(runtime.release(ready[0].id));
     }
-    try std.testing.expectError(error.FileTooLarge, runtime.stageBatch(&.{.{ .display_name = "large.zip", .bytes = "x" ** 65 }}, &output));
+    try std.testing.expectError(error.FileTooLarge, runtime.stageBatch(&.{.{ .display_name = "large.zip", .bytes = "x" ** 81 }}, &output));
     const id = try runtime.beginReceive(&.{.{ .display_name = "received.zip", .size_bytes = 3 }});
     try runtime.appendReceive(id, 0, 0, "\xff\x00b");
     const ready = try runtime.finishReceive(id, &output);
@@ -1329,10 +1359,6 @@ const TestStore = struct {
     fn deinit(self: *TestStore) void {
         self.store.deinit();
         self.tmp.cleanup();
-    }
-    fn image(_: ?*anyopaque, allocator: std.mem.Allocator, bytes: []const u8, _: usize, _: usize) anyerror!PreparedImage {
-        if (std.mem.endsWith(u8, bytes, "invalid")) return error.UnsupportedType;
-        return .{ .bytes = try allocator.dupe(u8, bytes), .width = 8, .height = 4 };
     }
 };
 
@@ -1490,7 +1516,7 @@ test "metadata preflight rejects an entire batch before original creation" {
     defer runtime.deinit();
     try std.testing.expectError(error.FileTooLarge, runtime.beginReceive(&.{
         .{ .display_name = "first", .size_bytes = 4 },
-        .{ .display_name = "second", .size_bytes = 65 },
+        .{ .display_name = "second", .size_bytes = 81 },
     }));
     try std.testing.expectEqual(@as(usize, 0), runtime.used_bytes);
     try std.testing.expectEqual(@as(usize, 4), runtime.freeSlotCount());

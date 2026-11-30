@@ -40,7 +40,7 @@ pub const Input = struct {
     limits: attachment.Limits,
     file_store: *attachment.FileStore,
 };
-pub const Phase = enum { probed, copied, initialized, written, validated };
+pub const Phase = enum { probed, copied, initialized, written, validated, inspected, rendered };
 pub const Completion = struct { completion_id: u64, phase: Phase, rejection: ?Rejection, cancelled: bool, files: []const attachment.ReceiveFile, kept_in_place: bool = false };
 pub const Taken = struct { job: *anyopaque, completion: Completion };
 pub const Notifier = struct { context: ?*anyopaque = null, wake_fn: *const fn (?*anyopaque) bool };
@@ -72,6 +72,8 @@ const Job = struct {
     sources: []attachment.store.Source = &.{},
     source_count: usize = 0,
     targets: []attachment.store.File = &.{},
+    image_index: usize = 0,
+    image: ?attachment.image.Work = null,
     /// A copy of the batch's open destination handle, for `.written` only.
     /// The batch owns closing it; a job never does.
     writer: ?attachment.store.Writer = null,
@@ -144,10 +146,18 @@ const Job = struct {
                 const writer = self.writer orelse return error.InvalidInput;
                 try writer.append(self.file_store.io, self.offset, self.chunk);
             },
-            .validated => for (self.targets) |file| {
-                try self.check();
-                try self.file_store.finish(file);
+            .validated, .inspected => {
+                if (self.phase == .validated) for (self.targets) |file| {
+                    try self.check();
+                    try self.file_store.finish(file);
+                };
+                while (self.image_index < self.targets.len) : (self.image_index += 1) {
+                    try self.check();
+                    self.image = try attachment.image.Work.load(self.lane.allocator, self.file_store, self.targets[self.image_index]);
+                    if (self.image != null) break;
+                }
             },
+            .rendered => try self.image.?.render(self.lane.allocator),
         }
         try self.check();
     }
@@ -157,6 +167,7 @@ const Job = struct {
     }
     fn deinit(self: *Job) void {
         self.closeSources();
+        if (self.image) |*work| work.deinit(self.lane.allocator);
         for ([_][]u8{ self.paths, self.chunk, self.reference_root, self.reference_name }) |bytes| {
             std.crypto.secureZero(u8, bytes);
             self.lane.allocator.free(bytes);
@@ -330,8 +341,21 @@ pub const Lane = struct {
                 transferred = true;
                 continue;
             }
+            const job: *Job = @ptrCast(@alignCast(taken.job));
+            if (job.image != null) {
+                self.advanceImage(runtime, op.product_id, job) catch |err| {
+                    const cleaned = runtime.cancelReceiveChecked(op.product_id) catch false;
+                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = if (cleaned) reject(err) else .cleanup_failed });
+                    continue;
+                };
+                self.operation = op;
+                transferred = true;
+                // A fast worker may already have published the next completion.
+                // Its wake owns the next decode, even with a synchronous executor.
+                return;
+            }
             var descriptors: [attachment.max_files_per_message]attachment.Descriptor = undefined;
-            const ready = (if (raw.phase == .validated) runtime.finishValidated(op.product_id, &descriptors) else runtime.finishReceive(op.product_id, &descriptors)) catch |err| {
+            const ready = runtime.finishValidated(op.product_id, &descriptors) catch |err| {
                 _ = runtime.cancelReceiveChecked(op.product_id) catch {
                     self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                     continue;
@@ -341,6 +365,50 @@ pub const Lane = struct {
             };
             self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .ready = ready });
         }
+    }
+
+    fn advanceImage(self: *Lane, runtime: *attachment.Runtime, id: u64, job: *Job) Error!void {
+        const work = &job.image.?;
+        if (job.phase == .rendered) {
+            try runtime.installReceivedImage(id, job.image_index, work);
+            work.deinit(self.allocator);
+            job.image = null;
+            job.image_index += 1;
+            job.phase = .inspected;
+        } else {
+            try work.decode(runtime.images);
+            job.phase = .rendered;
+        }
+        try self.enqueue(job);
+    }
+
+    /// Existing synchronous receive and retry callers share the same worker pool.
+    pub fn renderPort(self: *Lane) attachment.RenderPort {
+        return .{ .context = self, .render_fn = renderSync };
+    }
+
+    fn renderSync(context: *anyopaque, work: *attachment.image.Work) attachment.Error!void {
+        const lane: *Lane = @ptrCast(@alignCast(context));
+        const Render = struct {
+            lane: *Lane,
+            work: *attachment.image.Work,
+            done: std.Io.Event = .unset,
+            result: attachment.Error!void = error.StagingCapacity,
+
+            fn execute(raw: *anyopaque) void {
+                const job: *@This() = @ptrCast(@alignCast(raw));
+                job.result = job.work.render(job.lane.allocator) catch error.UnsupportedType;
+                job.done.set(job.lane.io);
+            }
+            fn cancelQueued(raw: *anyopaque) void {
+                const job: *@This() = @ptrCast(@alignCast(raw));
+                job.done.set(job.lane.io);
+            }
+        };
+        var job: Render = .{ .lane = lane, .work = work };
+        lane.executor.enqueue(.{ .identity = &job, .context = &job, .execute_fn = Render.execute, .cancel_fn = Render.cancelQueued }) catch return error.StagingCapacity;
+        job.done.waitUncancelable(lane.io);
+        return job.result;
     }
 
     fn completeAttachmentJob(self: *Lane, taken: Taken, released: *bool, sink: Sink, completion_id: u64, result: Result) void {
@@ -562,4 +630,89 @@ test "path probe reserves before copy and cancellation joins the writer" {
     defer std.testing.allocator.free(original);
     try std.testing.expectEqualStrings("PK\x03\x04\x00\xffbinary", original);
     try std.testing.expect(runtime.release(ready[0].id));
+}
+
+test "one main-loop decode per image and turn; workers finish bounded model and chip pixels" {
+    const Harness = struct {
+        main: std.Thread.Id,
+        turn: usize = 0,
+        decode_turns: std.ArrayList(usize) = .empty,
+        rendered: usize = 0,
+        ready: usize = 0,
+        fn enqueue(context: *anyopaque, item: ExecutorJob) error{ ExecutorShuttingDown, QueueFull }!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            // Finish the worker before returning to the loop: exercise the
+            // worst case for a drain that would take a second ready decode.
+            const thread = std.Thread.spawn(.{}, execute, .{ self, item }) catch return error.QueueFull;
+            thread.join();
+        }
+        fn execute(self: *@This(), item: ExecutorJob) void {
+            std.debug.assert(std.Thread.getCurrentId() != self.main);
+            const job: *Job = @ptrCast(@alignCast(item.context));
+            item.execute_fn(item.context);
+            if (job.phase == .rendered) {
+                const work = job.image.?;
+                std.debug.assert(work.buffer.len == 0 and work.thumbnail.bytes.len != 0);
+                std.debug.assert(work.model.len > 0 and work.model.len <= attachment.max_image_preview_bytes);
+                if (!work.passthrough) {
+                    const facts = @import("image_container").inspect(work.model) catch unreachable;
+                    std.debug.assert(facts.format == .png and facts.pixels() < work.decoded.pixels());
+                }
+                self.rendered += 1;
+            }
+        }
+        fn decode(context: ?*anyopaque, _: []const u8, buffer: []u8, budget: usize) anyerror!attachment.ImageSize {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            try std.testing.expectEqual(self.main, std.Thread.getCurrentId());
+            try self.decode_turns.append(std.testing.allocator, self.turn);
+            try std.testing.expectEqual(attachment.max_image_preview_pixels, budget);
+            const size: attachment.ImageSize = .{ .width = 1000, .height = 500 };
+            var random = std.Random.DefaultPrng.init(42);
+            random.random().bytes(buffer[0 .. size.width * size.height * 4]);
+            return size;
+        }
+        fn wake(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn complete(context: *anyopaque, _: u64, result: Result) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (result == .ready) self.ready = result.ready.len;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    var store = try attachment.FileStore.init(std.testing.io, allocator, root);
+    defer store.deinit();
+    var h: Harness = .{ .main = std.Thread.getCurrentId() };
+    defer h.decode_turns.deinit(allocator);
+    var rt = try attachment.Runtime.init(allocator, .{ .max_files = 3, .max_display_name_bytes = 32, .max_file_bytes = 1000, .max_staged_bytes = 3000 }, &store, .{ .context = &h, .decode_fn = Harness.decode }, null);
+    defer rt.deinit();
+    const lane = try Lane.create(std.testing.io, allocator, .{ .wake_fn = Harness.wake }, .{ .context = &h, .enqueue_fn = Harness.enqueue });
+    defer {
+        lane.stopAdmission();
+        lane.finishShutdown(&rt);
+        lane.deinit();
+    }
+    var jpeg = attachment.testing.jpeg.*;
+    std.mem.writeInt(u16, jpeg[7..9], 3000, .big);
+    std.mem.writeInt(u16, jpeg[9..11], 4000, .big);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.jpg", .data = &jpeg });
+    const path = try std.fs.path.join(allocator, &.{ root, "large.jpg" });
+    defer allocator.free(path);
+    const paths = try std.mem.join(allocator, "\n", &.{ path, path, path });
+    defer allocator.free(paths);
+    const id = try lane.prepareAdd(&rt);
+    try lane.beginPreparedPaths(&rt, 1, id, 3, paths);
+    while (lane.isActive() and h.turn < 20) {
+        h.turn += 1;
+        lane.drainCompletions(&rt, .{ .context = &h, .complete_fn = Harness.complete });
+    }
+    try std.testing.expectEqual(@as(usize, 3), h.ready);
+    try std.testing.expectEqual(@as(usize, 3), h.rendered);
+    try std.testing.expectEqual(@as(usize, 3), h.decode_turns.items.len);
+    try std.testing.expect(h.decode_turns.items[0] < h.decode_turns.items[1]);
+    try std.testing.expect(h.decode_turns.items[1] < h.decode_turns.items[2]);
 }

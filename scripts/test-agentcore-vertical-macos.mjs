@@ -2918,26 +2918,25 @@ async function assertMultimodalProviderRequest(payload, text) {
     /Today's date is \d{4}-\d{2}-\d{2} \([A-Za-z]+\)\. (?:Time zone:|The date is in UTC;)/,
   );
   assert.deepEqual(instruction, { type: "text", text });
-  for (const [index, image] of [png, jpeg].entries()) {
-    assert.equal(image.type, "image");
-    assert.equal(image.source.media_type, "image/png");
-    const bytes = Buffer.from(image.source.data, "base64");
-    assert.ok(
-      bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")),
-    );
-    assert.ok(bytes.length <= 1_400_000);
-    if (index === 0) {
-      assert.ok(bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(16) < 1200);
-      assert.ok(bytes.readUInt32BE(20) > 0 && bytes.readUInt32BE(20) < 900);
-      assert.ok(
-        image.source.data.length > 1024 * 1024,
-        "fixture did not exercise the larger checkpoint string budget",
-      );
-    } else {
-      assert.equal(bytes.readUInt32BE(16), 1);
-      assert.equal(bytes.readUInt32BE(20), 1);
-    }
-  }
+  assert.equal(jpeg.type, "image");
+  assert.equal(jpeg.source.media_type, "image/jpeg");
+  assert.deepEqual(
+    Buffer.from(jpeg.source.data, "base64"),
+    attachmentJpegBytes,
+  );
+  assert.equal(png.type, "image");
+  assert.equal(png.source.media_type, "image/png");
+  const bytes = Buffer.from(png.source.data, "base64");
+  assert.ok(
+    bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")),
+  );
+  assert.ok(bytes.length <= 1_400_000);
+  assert.ok(bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(16) < 1200);
+  assert.ok(bytes.readUInt32BE(20) > 0 && bytes.readUInt32BE(20) < 900);
+  assert.ok(
+    png.source.data.length > 1024 * 1024,
+    "fixture did not exercise the larger checkpoint string budget",
+  );
   const references = [pngReference, jpegReference, logReference];
   const originalPaths = references.map((reference, index) => {
     assert.equal(reference.type, "text");

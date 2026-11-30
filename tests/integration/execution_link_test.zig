@@ -658,7 +658,7 @@ test "a Skill selected with attachments crosses into the execution process as th
             .directories = .{ .canonical_user_home = root },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
-            .attachment_images = .{ .prepare_fn = lifecycle.prepareTestAttachmentImage },
+            .attachment_images = .{ .decode_fn = lifecycle.decodeTestAttachmentImage },
         });
         defer control.deinit();
         try lifecycle.installProductControlExecution(&control);
