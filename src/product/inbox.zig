@@ -11,6 +11,9 @@ const update = @import("metawork_product_update");
 pub const database_name = "message.sqlite";
 pub const database_schema = @embedFile("message/schema.sql");
 pub const binding_owner_schema = @embedFile("message/binding_owner.sql");
+/// The device-local mirror of the open API.
+pub const cache_database_name = "message.sqlite";
+pub const cache_schema = @embedFile("message/cache.sql");
 
 pub const Limits = struct {
     /// Response bodies are parsed whole. These bound what is read from the
@@ -112,7 +115,7 @@ pub fn utf8Prefix(value: []const u8, bytes: usize) []const u8 {
 
 /// `bytes` without an incomplete last UTF-8 sequence: what is left of a
 /// valid string cut at a byte count.
-fn utf8Whole(bytes: []const u8) []const u8 {
+pub fn utf8Whole(bytes: []const u8) []const u8 {
     var start = bytes.len;
     var back: usize = 0;
     while (start > 0 and back < 4) : (back += 1) {
@@ -903,6 +906,10 @@ pub fn parseMessages(allocator: std.mem.Allocator, bytes: []const u8) ParseError
 
 pub const ReadState = enum { unread, read, unknown };
 
+/// The version of these reading rules. Every row records the version that
+/// read it, so a later version can find the invalid rows an older one left.
+pub const parser_version: u32 = 1;
+
 /// Why a message with an id cannot be shown: its fields are missing,
 /// mistyped or new to this client, or it carries the device key.
 pub const UnusableReason = enum { invalid, credential };
@@ -913,6 +920,8 @@ pub const Unusable = struct {
     id: Id,
     sent_at_ms: u64,
     reason: UnusableReason,
+    /// As for a message: whether the user read it, when that could be read.
+    read_state: ReadState = .unknown,
     /// Where it shows. Empty when neither its sender nor any recipient could
     /// be read: then it shows nowhere.
     conversations: []const Peer,
@@ -1560,6 +1569,7 @@ pub const MessageStream = struct {
             .id = id,
             .sent_at_ms = time orelse self.last_time orelse 0,
             .reason = reason,
+            .read_state = b.read_state,
             .conversations = try self.unusablePeers(a),
         } });
         self.batch_retained += @sizeOf(Entry);

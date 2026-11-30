@@ -1670,6 +1670,7 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
 
 test {
     _ = @import("app/history_store.zig");
+    _ = @import("app/message_cache.zig");
 }
 
 test "main-loop wake consumes catalog completion and fairly schedules MCP recovery and candidates" {
