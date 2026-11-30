@@ -135,9 +135,10 @@ candidate probe、真实桌面验收、签名、公证和发布验证不属于 `
 
 收件箱的[产品事务](product-architecture.md#210-消息收件箱)与[Bridge 合同](renderer-bridge-contract.md#inbox-commands)分别定义行为与回执。
 
-- `zig build test-inbox test-inbox-host` 验证 Product 对会话、消息、成员与关联项的解释，并经过 Application、实际 HTTP 引擎与本地假 MetaTeam 检查账号绑定、翻页、冷启动和连接替换。发送只响应用户操作，丢答复后的显式重试复用同一请求键。用隔离的 SDK 凭据库检查 key 仅用于授权头，快照、命令响应和日志须符合凭据边界。
+- `zig build test-inbox` 验证 Product 对消息、成员与关联项的解释：消息按任意切分流式逐条解析、按条隔离（不读的值嵌套多深都只在本条内跳过且仍查 key、缺字段与新 `direction` 记为 `invalid` 占位、key 跨块与跨截断点记为 `credential` 占位、无 id 只计数、单条 1 MiB 截断、单条 64 MiB 与页上限的 typed 失败、占位的时间与会话归属）；同步工作的排期（轮询先查 `/me`、有未完成的 `me_check` 时不启动向后同步、各 `me_check` 起因的后续、传输类退避在任何成功后清零而内容类只由重试清零、镜像失败按该项退避且不改连接状态、只由自身成功或用户重试清零、为空间暂停的写入在暂停结束后第一次写入成功时恢复原存储状态而期间再次写满的保持暂停、新触发越过传输类退避、`Retry-After` 下限、授权拒绝停住一切、404 后的重建先于向后同步且重建前读出的列表不让旧 `head` 复活）、健康项决定连接状态、首批前挂起会话请求与首次同步失败的回答、身份变化清空旧身份。
+- `zig build test-inbox-host` 经过 Application 验证本机镜像与 coordinator：镜像的提交规则（重建或换库前的观察丢弃、发件人不符整批丢弃且确认后记为占位、按人读的页不写晚于 `head` 的消息、读不出的观察不覆盖可读行而含 key 的会、回执只增不减、已读无条件生效而未读只对未改过的行、revision 单调并盖到会话、列表不建分区状态而首次写入仍从下限之上开始）、页的条数与正文预算、`changes` 按 revision 分组续读与重建后的 `complete = false`、本地已读与带水位的清零、打开时损坏文件连同 `-wal`、`-shm` 隔离而新版本写过的文件不动；coordinator 首次同步 `limit=500` 且与向后同步都走常驻通道而按人读的页不走、按人读的页里发件人不符的消息在 `/me` 确认后照常写入、SQLite 真实写满时暂停期间不再向后同步而暂停后写入成功即恢复存储状态、向后同步不带 limit 并在答复分片到达时分批提交（每批一个 revision）、首批前打开的会话挂起后从镜像回答、打开会话读该成员最新一页、镜像翻到头时向 MetaTeam 往前取一页、发送发往成员 id 且只提前显示不入库并触发向后同步、成员按 id、身份变化回答挂起的读取、关闭时每个请求回答一次；HTTP adapter 在实际引擎上只以授权头发 key、小答复读整份并带出 `Retry-After`、POST 发送一次且状态码决定结果、流式答复按空闲而不按总长约束（慢而持续的答复不超时，停住的答复按空闲结束）。发送只响应用户操作，丢答复后的显式重试复用同一请求键。快照、命令响应和日志须符合凭据边界。
 - `zig build test-http-transport` 验证常驻通道：普通容量占满时仍接纳，不占普通容量，同时最多 2 条，continuation 不能是常驻读取；流式 body 每次读取都交给 sink，sink 拒收时以 `ResponseTooLarge` 结束，取消能唤醒阻塞中的读且不留连接；连接在 `Content-Length` 读够前关闭时，整份读取与流式读取都以 `ReadFailed` 结束，没有分帧的 body 以连接关闭为结尾，gzip 先于 chunked 分帧结束时仍读完最后一块再算读完。
-- Bridge 检查各命令的输入、连接代和回执。`node --test scripts/inbox.test.mjs` 检查未读、会话切换、详情、发起会话、发送与重试。architecture guard 检查依赖方向、Bearer 凭据路径和日志字段。
+- Bridge 检查各命令的输入、连接代和回执，包括 `page` 与 `anchorId`、`sinceRevision` 的配对。`node --test scripts/inbox.test.mjs` 检查未读、会话切换、会话行 revision 增大后按 `changes` 续读到追上、重建后改读 `latest`、占位行与无法显示的最新一条、「新」保留到离开会话、发送的提前显示与重试、按成员 id 打开目录成员、本机消息库的提示。architecture guard 检查依赖方向、Bearer 凭据路径和日志字段。
 - 真实 MetaTeam 账号上的未读数、会话、详情、回复、发起新会话、下载及授权拒绝由用户验收。
 
 ### 版本提醒、工作区与 Task 历史

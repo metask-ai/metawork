@@ -187,7 +187,8 @@ pub const UpdatesHost = struct {
 /// asynchronous reads itself, on the main thread, once its request finishes.
 pub const InboxHost = struct {
     context: *anyopaque,
-    refresh_fn: *const fn (*anyopaque, u64, bool) inbox.CommandOutcome,
+    /// The user's retry: every delay goes and MetaTeam is asked at once.
+    retry_fn: *const fn (*anyopaque, u64) inbox.CommandOutcome,
     load_earlier_fn: *const fn (*anyopaque, u64) inbox.CommandOutcome,
     /// The Renderer connection ended: answer every pending read now.
     cancel_fn: *const fn (*anyopaque) void,
@@ -464,7 +465,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.updates_check, .function = checkUpdates },
             .{ .name = commands.updates_open_download, .function = openUpdateDownload },
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
-            .{ .name = commands.inbox_refresh, .function = refreshInbox },
+            .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
@@ -1000,9 +1001,9 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
     }
 
-    fn refreshInbox(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+    fn retryInbox(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.inboxCommand(invocation, output, .refresh);
+        return self.inboxCommand(invocation, output, .retry);
     }
 
     fn loadEarlierInbox(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -1010,17 +1011,17 @@ pub const Dispatcher = struct {
         return self.inboxCommand(invocation, output, .earlier);
     }
 
-    fn inboxCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, comptime kind: enum { refresh, earlier }) anyerror![]const u8 {
+    fn inboxCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, comptime kind: enum { retry, earlier }) anyerror![]const u8 {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
         const result: inbox.CommandOutcome = switch (kind) {
-            .refresh => refresh: {
-                var parsed = try handlers.parsePayload(handlers.InboxRefresh, invocation.request.payload);
+            .retry => retry: {
+                var parsed = try handlers.parsePayload(handlers.InboxBinding, invocation.request.payload);
                 defer parsed.deinit();
                 const binding = try handlers.parseWireId(parsed.value.binding);
-                const host = self.inbox_host orelse break :refresh .unavailable;
-                break :refresh host.refresh_fn(host.context, binding, parsed.value.explicit);
+                const host = self.inbox_host orelse break :retry .unavailable;
+                break :retry host.retry_fn(host.context, binding);
             },
             .earlier => earlier: {
                 var parsed = try handlers.parsePayload(handlers.InboxBinding, invocation.request.payload);
@@ -1053,14 +1054,16 @@ pub const Dispatcher = struct {
         const request_id = try handlers.parseWireId(parsed.value.requestId);
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.inbox_host orelse return error.InvalidBridgePayload;
-        if ((parsed.value.peerId == null) == (parsed.value.username == null)) return error.InvalidBridgePayload;
+        const kind = std.meta.stringToEnum(inbox.PageKind, parsed.value.page) orelse return error.InvalidBridgePayload;
+        if ((kind == .before) != (parsed.value.anchorId != null)) return error.InvalidBridgePayload;
+        if ((kind == .changes) != (parsed.value.sinceRevision != null)) return error.InvalidBridgePayload;
         const request: inbox.ConversationRequest = .{
             .binding = try handlers.parseWireId(parsed.value.binding),
             .request_id = request_id,
-            .peer = parsed.value.peerId orelse parsed.value.username.?,
-            .by_username = parsed.value.username != null,
-            .kind = std.meta.stringToEnum(inbox.ConversationPageKind, parsed.value.page) orelse return error.InvalidBridgePayload,
+            .peer = parsed.value.peerId,
+            .kind = kind,
             .anchor = parsed.value.anchorId,
+            .since = if (parsed.value.sinceRevision) |since| try handlers.parseWireId(since) else null,
         };
         if (!host.read_conversation_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
     }
@@ -1111,14 +1114,10 @@ pub const Dispatcher = struct {
         const request_id = try handlers.parseWireId(parsed.value.requestId);
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.inbox_host orelse return error.InvalidBridgePayload;
-        const to: inbox.SendTarget = if (parsed.value.peerId) |peer| blk: {
-            if (parsed.value.username != null) return error.InvalidBridgePayload;
-            break :blk .{ .peer = peer };
-        } else .{ .username = parsed.value.username orelse return error.InvalidBridgePayload };
         const request: inbox.SendRequest = .{
             .binding = try handlers.parseWireId(parsed.value.binding),
             .request_id = request_id,
-            .to = to,
+            .peer = parsed.value.peerId,
             .text = parsed.value.text,
             .request_key = parsed.value.requestKey,
         };
@@ -8588,8 +8587,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
         update_cancels: usize = 0,
         inbox_calls: usize = 0,
         inbox_cancels: usize = 0,
-        inbox_explicit: bool = false,
-        inbox_kind: ?inbox.ConversationPageKind = null,
+        inbox_retries: usize = 0,
+        inbox_kind: ?inbox.PageKind = null,
         inbox_anchor_present: bool = false,
         wake_calls: usize = 0,
         account_calls: usize = 0,
@@ -8615,14 +8614,16 @@ test "Dispatcher validates authority before domain calls and preserves committed
             self.update_calls += 1;
             return .accepted;
         }
-        fn refreshInbox(context: *anyopaque, binding: u64, explicit: bool) inbox.CommandOutcome {
+        fn retryInbox(context: *anyopaque, binding: u64) inbox.CommandOutcome {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
-            self.inbox_explicit = explicit;
+            self.inbox_retries += 1;
             return if (binding == 4) .accepted else .rejected;
         }
         fn loadEarlierInbox(context: *anyopaque, binding: u64) inbox.CommandOutcome {
-            return refreshInbox(context, binding, false);
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.inbox_calls += 1;
+            return if (binding == 4) .accepted else .rejected;
         }
         fn cancelInbox(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -8654,10 +8655,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
-            const addressed = switch (send.to) {
-                .peer => |peer| std.mem.eql(u8, peer, "ann"),
-                .username => |username| std.mem.eql(u8, username, "bob"),
-            };
+            const addressed = std.mem.eql(u8, send.peer, "ann");
             if (send.binding != 4 or !addressed or !std.mem.eql(u8, send.request_key, "11111111-2222-4333-8444-555555555555")) return false;
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
@@ -8885,7 +8883,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate });
-    dispatcher.setInboxHost(.{ .context = &harness, .refresh_fn = Harness.refreshInbox, .load_earlier_fn = Harness.loadEarlierInbox, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
+    dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
     );
@@ -9124,18 +9122,18 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // Inbox commands carry identities only: a binding, a request, a member
     // or a task. Anything else in the payload is refused before the Host.
     for ([_][]const u8{
-        "{\"id\":\"inbox-extra\",\"command\":\"metawork.inbox.refresh\",\"payload\":{\"binding\":\"4\",\"explicit\":false,\"url\":\"http://evil.test\"}}",
-        "{\"id\":\"inbox-number\",\"command\":\"metawork.inbox.refresh\",\"payload\":{\"binding\":4,\"explicit\":false}}",
-        "{\"id\":\"inbox-no-intent\",\"command\":\"metawork.inbox.refresh\",\"payload\":{\"binding\":\"4\"}}",
+        "{\"id\":\"inbox-extra\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":\"4\",\"url\":\"http://evil.test\"}}",
+        "{\"id\":\"inbox-number\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":4}}",
+        "{\"id\":\"inbox-old-intent\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":\"4\",\"explicit\":true}}",
         "{\"id\":\"inbox-earlier-empty\",\"command\":\"metawork.inbox.loadEarlier\",\"payload\":{}}",
     }) |request| {
         const denied = native_dispatcher.dispatch(request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, denied, "\"handler_failed\"") != null);
     }
     try std.testing.expectEqual(@as(usize, 0), harness.inbox_calls);
-    const inbox_refresh = native_dispatcher.dispatch("{\"id\":\"inbox-refresh\",\"command\":\"metawork.inbox.refresh\",\"payload\":{\"binding\":\"4\",\"explicit\":true}}", source, &response);
-    try std.testing.expect(std.mem.indexOf(u8, inbox_refresh, "\"outcome\":\"accepted\"") != null);
-    try std.testing.expect(harness.inbox_explicit);
+    const inbox_retry = native_dispatcher.dispatch("{\"id\":\"inbox-retry\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":\"4\"}}", source, &response);
+    try std.testing.expect(std.mem.indexOf(u8, inbox_retry, "\"outcome\":\"accepted\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), harness.inbox_retries);
     const inbox_stale = native_dispatcher.dispatch("{\"id\":\"inbox-earlier\",\"command\":\"metawork.inbox.loadEarlier\",\"payload\":{\"binding\":\"5\"}}", source, &response);
     try std.testing.expect(std.mem.indexOf(u8, inbox_stale, "\"outcome\":\"rejected\"") != null);
     {
@@ -9164,16 +9162,19 @@ test "Dispatcher validates authority before domain calls and preserves committed
         const task = native_dispatcher.async_registry.find(commands.inbox_read_task).?;
         const responder: native_sdk.bridge.AsyncResponder = .{ .context = &capture, .source = source, .respond_fn = InboxCapture.receive };
         for ([_]struct { []const u8, bool }{
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"before\",\"anchorId\":\"12\"}", true },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"refresh\",\"anchorId\":null}", true },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"username\":\"ann\",\"page\":\"latest\",\"anchorId\":null}", true },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":\"ann\",\"page\":\"refresh\",\"anchorId\":null}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"page\":\"refresh\",\"anchorId\":null}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"0\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"sideways\",\"anchorId\":null}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\"}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"bob\",\"page\":\"latest\",\"anchorId\":null}", false },
-            .{ "{\"generation\":\"999\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"before\",\"anchorId\":\"12\",\"sinceRevision\":null}", true },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"changes\",\"anchorId\":null,\"sinceRevision\":\"3\"}", true },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", true },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":\"12\",\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"before\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"changes\",\"anchorId\":null,\"sinceRevision\":\"x\"}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"username\":\"ann\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":\"ann\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"0\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"refresh\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"bob\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", false },
+            .{ "{\"generation\":\"999\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"page\":\"latest\",\"anchorId\":null,\"sinceRevision\":null}", false },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);
@@ -9182,7 +9183,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try std.testing.expectEqual(case[1], answered);
             if (!case[1]) try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"handler_failed\"") != null);
         }
-        try std.testing.expectEqual(inbox.ConversationPageKind.latest, harness.inbox_kind.?);
+        try std.testing.expectEqual(inbox.PageKind.latest, harness.inbox_kind.?);
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"taskId\":\"13066\"}", true },
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"taskId\":\"13066\",\"url\":\"x\"}", false },
@@ -9212,18 +9213,17 @@ test "Dispatcher validates authority before domain calls and preserves committed
         const long_text = try std.testing.allocator.alloc(u8, 64 * 1024);
         defer std.testing.allocator.free(long_text);
         @memset(long_text, 'x');
-        const long_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":null,\"text\":\"{s}\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}}", .{long_text});
+        const long_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"text\":\"{s}\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}}", .{long_text});
         defer std.testing.allocator.free(long_payload);
         for ([_]struct { []const u8, bool }{
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":null,\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", true },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":null,\"username\":\"bob\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", true },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", true },
             .{ long_payload, true },
-            // Exactly one of a conversation and a member.
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"bob\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":null,\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":\"bob\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":null,\"username\":null,\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":null,\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\",\"to\":[\"x\"]}", false },
-            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":null,\"text\":\"hi\"}", false },
-            .{ "{\"generation\":\"999\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"username\":null,\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\",\"to\":[\"x\"]}", false },
+            .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"text\":\"hi\"}", false },
+            .{ "{\"generation\":\"999\",\"binding\":\"4\",\"requestId\":\"9\",\"peerId\":\"ann\",\"text\":\"hi\",\"requestKey\":\"11111111-2222-4333-8444-555555555555\"}", false },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);

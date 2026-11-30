@@ -39,12 +39,9 @@ import {
 } from "./InboxHandoff.tsx";
 import { inboxDiagnosticText } from "./inbox-diagnostics.ts";
 
-/** While the inbox page is open and visible the Host is asked this often. */
-export const inboxRefreshMs = 10_000;
-
 export type InboxClient = Pick<
   BridgeClient,
-  | "refreshInbox"
+  | "retryInbox"
   | "loadEarlierInbox"
   | "readInboxConversation"
   | "readInboxTask"
@@ -120,14 +117,24 @@ type ConversationFailure = "forbidden" | "not_found" | "failed" | "unavailable";
 type Contact = {
   key: string;
   name: string;
-  target: string | { username: string };
+  peerId: string;
 };
 
 export type OpenedConversation = Contact & {
+  /** From the Host's mirror, oldest first. */
   messages: readonly InboxMessage[];
   hasEarlier: boolean;
   loading: boolean;
   failure: ConversationFailure | null;
+  /** The mirror revision these messages reflect; `changes` reads from it. */
+  revision: string | null;
+  /**
+   * What arrived unread while this conversation was open: marked New until
+   * the user leaves it.
+   */
+  fresh: ReadonlySet<string>;
+  /** Sent messages shown before the sync brings them. */
+  echoes: readonly InboxMessage[];
 };
 
 /** Opening a shared file's download, as the Host answered. */
@@ -153,12 +160,53 @@ export type OpenedTask = {
   message?: InboxMessage;
 };
 
+/** In time order; a message seen again replaces the one shown. */
 function mergeMessages(
-  older: readonly InboxMessage[],
-  newer: readonly InboxMessage[],
+  shown: readonly InboxMessage[],
+  arrived: readonly InboxMessage[],
 ) {
-  const seen = new Set(newer.map((message) => message.id));
-  return [...older.filter((message) => !seen.has(message.id)), ...newer];
+  const byId = new Map(shown.map((message) => [message.id, message]));
+  for (const message of arrived) byId.set(message.id, message);
+  return [...byId.values()].sort(
+    (a, b) => Number(a.sentAtMs) - Number(b.sentAtMs),
+  );
+}
+
+/** Changes are taken only within what is loaded, or after it. */
+function mergeChanges(
+  shown: readonly InboxMessage[],
+  changed: readonly InboxMessage[],
+) {
+  const first = shown[0];
+  const kept = first
+    ? changed.filter(
+        (message) =>
+          Number(message.sentAtMs) >= Number(first.sentAtMs) ||
+          shown.some((item) => item.id === message.id),
+      )
+    : changed;
+  return mergeMessages(shown, kept);
+}
+
+/** What arrived unread and is not one of the user's own. */
+function newlyUnread(
+  fresh: ReadonlySet<string>,
+  shown: readonly InboxMessage[],
+  arrived: readonly InboxMessage[],
+) {
+  const seen = new Set(shown.map((message) => message.id));
+  let next: Set<string> | null = null;
+  for (const message of arrived) {
+    if (!message.unread || message.direction === "out") continue;
+    if (seen.has(message.id) || fresh.has(message.id)) continue;
+    next ??= new Set(fresh);
+    next.add(message.id);
+  }
+  return next ?? fresh;
+}
+
+function revisionAfter(next: string, current: string | null) {
+  return current === null || BigInt(next) > BigInt(current);
 }
 
 /** MetaTeam's conversation of what the user sent to themself. */
@@ -172,15 +220,35 @@ function conversationName(
   return peerId === selfPeerId ? t("inbox.self_conversation") : name;
 }
 
+function unavailableText(reason: "invalid" | "credential" | null) {
+  return reason === "credential"
+    ? "inbox.message_unavailable_credential"
+    : "inbox.message_unavailable_invalid";
+}
+
+function storageText(storage: "temporary" | "full" | "failed") {
+  switch (storage) {
+    case "temporary":
+      return "inbox.storage_temporary";
+    case "full":
+      return "inbox.storage_full";
+    case "failed":
+      return "inbox.storage_failed";
+  }
+}
+
 function countLabel(value: string) {
   const count = Number(value);
   return count > 99 ? "99+" : String(count);
 }
 
+type PageRequest = Parameters<InboxClient["readInboxConversation"]>[2];
+
 /**
  * The inbox page state shared by the conversation list and the reading area.
- * The Host owns the conversation list; this keeps only what is on screen:
- * the selected member, that conversation's loaded messages and an open task.
+ * The Host owns the conversation list and the mirror of every message; this
+ * keeps only what is on screen: the selected member, that conversation's
+ * loaded messages and an open task.
  */
 export function useInbox(
   client: InboxClient,
@@ -230,8 +298,6 @@ export function useInbox(
   const sending = useRef(false);
   const conversationRef = useRef(conversation);
   conversationRef.current = conversation;
-  const shown = useRef(open && !disabled);
-  shown.current = open && !disabled;
   const bindingRef = useRef(binding);
   bindingRef.current = binding;
   const updateComposer = (
@@ -285,17 +351,9 @@ export function useInbox(
     };
   }, [client, binding, usable, directoryAttempt]);
 
-  const readRef = useRef<
-    (
-      contact: Contact,
-      page: Parameters<InboxClient["readInboxConversation"]>[2],
-      anchor: string | null,
-      catchUp?: boolean,
-    ) => Promise<void>
-  >(async () => {});
   const readEpoch = useRef(0);
 
-  // A different MetaTeam connection is a different inbox.
+  // A different MetaTeam connection or member is a different inbox.
   useEffect(() => {
     conversationRef.current = null;
     setConversation(null);
@@ -307,77 +365,28 @@ export function useInbox(
     readEpoch.current++;
   }, [binding, inbox.accountScope]);
 
-  useEffect(() => {
-    if (!open || disabled) return;
-    // An automatic refresh: the Host skips it in the background, while
-    // refused and before a failure's retry delay.
-    let active = true;
-    const tick = async () => {
-      if (document.visibilityState !== "visible") return;
-      const result = await client
-        .refreshInbox(binding, false)
-        .catch(() => null);
-      const current = conversationRef.current;
-      if (
-        !active ||
-        document.visibilityState !== "visible" ||
-        result?.outcome !== "accepted" ||
-        !current ||
-        current.loading ||
-        (current.failure && current.failure !== "failed")
-      )
-        return;
-      setFailedTitles((failed) => (failed.size ? new Set() : failed));
-      const last = current.messages.at(-1);
-      await readRef.current(
-        current,
-        last ? "after" : "latest",
-        last?.id ?? null,
-      );
-    };
-    tick();
-    const timer = window.setInterval(tick, inboxRefreshMs);
-    document.addEventListener("visibilitychange", tick);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", tick);
-    };
-  }, [client, binding, open, disabled]);
-
   const read = useCallback(
-    async (
-      contact: Contact,
-      page: Parameters<InboxClient["readInboxConversation"]>[2],
-      anchor: string | null,
-      catchUp = false,
-    ) => {
+    async (contact: Contact, page: PageRequest) => {
       const epoch = ++readEpoch.current;
       setConversation((current) =>
-        current?.key === contact.key
-          ? {
-              ...current,
-              target: contact.target,
-              name: contact.name,
-              loading: true,
-            }
-          : current,
+        current?.key === contact.key ? { ...current, loading: true } : current,
       );
-      let result: Awaited<
+      let answer: Awaited<
         ReturnType<InboxClient["readInboxConversation"]>
       > | null = null;
       try {
-        result = await client.readInboxConversation(
+        answer = await client.readInboxConversation(
           binding,
-          contact.target,
+          contact.peerId,
           page,
-          anchor,
         );
       } catch {
-        result = null;
+        answer = null;
       }
-      if (epoch !== readEpoch.current || binding !== bindingRef.current) return;
-      const answer = result;
+      if (epoch !== readEpoch.current || binding !== bindingRef.current)
+        return "dropped" as const;
+      // The mirror started over since what is shown: read it anew.
+      const restart = answer?.state === "ready" && !answer.complete;
       setConversation((current) => {
         if (current?.key !== contact.key) return current;
         if (answer === null)
@@ -387,65 +396,86 @@ export function useInbox(
           case "stale_binding":
             return { ...current, loading: false };
           case "ready":
-            if (page === "latest" || page === "refresh")
-              return {
-                ...current,
-                target: answer.messages.length ? answer.peerId : contact.target,
-                messages: answer.messages,
-                hasEarlier: answer.hasEarlier,
-                loading: false,
-                failure: null,
-              };
-            if (page === "before")
-              return {
-                ...current,
-                messages: mergeMessages(answer.messages, current.messages),
-                hasEarlier: answer.hasEarlier,
-                loading: false,
-                failure: null,
-              };
-            return {
-              ...current,
-              messages: mergeMessages(current.messages, answer.messages),
-              loading: false,
-              failure: null,
-            };
+            break;
           case "unknown_peer":
             return { ...current, loading: false, failure: "unavailable" };
           default:
             return { ...current, loading: false, failure: answer.state };
         }
+        if (!answer.complete) return { ...current, loading: false };
+        const fresh = newlyUnread(
+          current.fresh,
+          current.messages,
+          answer.messages,
+        );
+        const messages =
+          page.kind === "latest"
+            ? answer.messages
+            : page.kind === "before"
+              ? mergeMessages(answer.messages, current.messages)
+              : mergeChanges(current.messages, answer.messages);
+        const kept = new Set(messages.map((message) => message.id));
+        return {
+          ...current,
+          messages,
+          hasEarlier:
+            page.kind === "changes" ? current.hasEarlier : answer.hasEarlier,
+          revision:
+            page.kind === "before"
+              ? current.revision
+              : revisionAfter(answer.revision, current.revision)
+                ? answer.revision
+                : current.revision,
+          fresh,
+          // An echo goes once the mirror has the message.
+          echoes: current.echoes.filter((echo) => !kept.has(echo.id)),
+          loading: false,
+          failure: null,
+        };
       });
-      // Newer messages that did not all fit: read the latest page instead of
-      // guessing what lies in between.
-      if (!shown.current || document.visibilityState !== "visible") return;
-      if (answer?.state === "ready" && page === "after" && !answer.complete)
-        await readRef.current(contact, "latest", null);
-      else if (catchUp && answer?.state === "ready" && answer.messages.length) {
-        // A receipt may have changed on a message already on this screen.
-        await readRef.current(contact, "refresh", null);
-      }
+      return restart ? ("restart" as const) : ("done" as const);
     },
     [client, binding],
   );
-  readRef.current = read;
+
+  // The open conversation follows its row: whenever the mirror changed
+  // anything shown there, the changes are read until caught up.
+  const openKey = conversation?.key;
+  const openPeer = conversation?.peerId;
+  const rowRevision = inbox.conversations.find(
+    (row) => row.peerId === openPeer,
+  )?.revision;
+  const heldRevision = conversation?.revision ?? null;
+  const settled = !!conversation && !conversation.loading;
+  const failed = !!conversation?.failure;
+  useEffect(() => {
+    const current = conversationRef.current;
+    if (!current || !settled || failed || rowRevision === undefined) return;
+    if (current.key !== openKey || heldRevision === null) return;
+    if (!revisionAfter(rowRevision, heldRevision)) return;
+    void read(current, { kind: "changes", sinceRevision: heldRevision }).then(
+      (outcome) => {
+        if (outcome === "restart") void read(current, { kind: "latest" });
+      },
+    );
+  }, [openKey, rowRevision, heldRevision, settled, failed, read]);
 
   function select(contact: Contact) {
     setTask(null);
     setFailedTitles(new Set());
-    const cached = inbox.conversations.some(
-      (c) => c.peerId === contact.target && c.latest !== null,
-    );
-    const opened = {
+    const opened: OpenedConversation = {
       ...contact,
       messages: [],
       hasEarlier: false,
       loading: true,
       failure: null,
+      revision: null,
+      fresh: new Set(),
+      echoes: [],
     };
     conversationRef.current = opened;
     setConversation(opened);
-    void read(contact, "latest", null, cached);
+    void read(contact, { kind: "latest" });
   }
 
   const rememberTitle = useCallback(
@@ -595,10 +625,9 @@ export function useInbox(
       }));
       let result;
       try {
-        const target = conversation.target;
         result = await client.sendInboxMessage(
           binding,
-          typeof target === "string" ? { peerId: target } : target,
+          conversation.peerId,
           text,
           requestKey,
         );
@@ -616,23 +645,16 @@ export function useInbox(
         updateComposer(key, (current) =>
           mine(current) ? emptyComposer(key) : current,
         );
-        // Show it: what came after the newest message on screen.
-        const open = conversationRef.current;
-        if (open?.key === key && shown.current) {
-          const last = open.messages.at(-1);
-          const contact = result.conversation
-            ? {
-                ...open,
-                name: result.conversation.name,
-                target: result.conversation.peerId,
-              }
-            : open;
-          await read(
-            contact,
-            last ? "after" : result.conversation ? "refresh" : "latest",
-            last?.id ?? null,
+        // Show it at once; the sync brings the kept one, which replaces it.
+        const echo = result.message;
+        if (echo)
+          setConversation((current) =>
+            current?.key !== key ||
+            current.messages.some((message) => message.id === echo.id) ||
+            current.echoes.some((message) => message.id === echo.id)
+              ? current
+              : { ...current, echoes: [...current.echoes, echo] },
           );
-        }
         return;
       }
       const failure = sendFailure(result?.state ?? "failed");
@@ -651,7 +673,12 @@ export function useInbox(
     loadEarlierMessages() {
       const first = conversation?.messages[0];
       if (!conversation || !first || conversation.loading) return;
-      void read(conversation, "before", first.id);
+      void read(conversation, { kind: "before", anchorId: first.id }).then(
+        (outcome) => {
+          if (outcome === "restart")
+            void read(conversation, { kind: "latest" });
+        },
+      );
     },
     loadEarlierConversations() {
       void client.loadEarlierInbox(binding).catch(() => undefined);
@@ -659,11 +686,8 @@ export function useInbox(
     /** The user's own retry: past any retry delay or refusal. */
     retry() {
       setFailedTitles(new Set());
-      void client.refreshInbox(binding, true).catch(() => undefined);
-      if (conversation?.failure) {
-        const last = conversation.messages.at(-1);
-        void read(conversation, last ? "after" : "latest", last?.id ?? null);
-      }
+      void client.retryInbox(binding).catch(() => undefined);
+      if (conversation?.failure) void read(conversation, { kind: "latest" });
     },
     openTask,
     /** A sub-task or a project's file, opened from the item on screen. */
@@ -817,9 +841,11 @@ function ConversationRow({
   const sentAt = shownAt === null ? null : new Date(Number(shownAt));
   const today = new Date().toDateString();
   const preview = latest
-    ? latest.direction !== "in"
-      ? t("inbox.preview_self", { text: latest.preview })
-      : latest.preview
+    ? latest.unavailable
+      ? t(unavailableText(latest.unavailable))
+      : latest.direction !== "in"
+        ? t("inbox.preview_self", { text: latest.preview })
+        : latest.preview
     : "";
   return (
     <li>
@@ -941,17 +967,13 @@ export function InboxSidebar({
     conversation?: InboxConversation;
   };
   const { history, others, nameCounts } = useMemo(() => {
+    // One row per member id: a member with a conversation is that row.
     const members = new Map(
-      (directory?.members ?? []).map((member) => [
-        member.username.toLowerCase(),
-        member,
-      ]),
+      (directory?.members ?? []).map((member) => [member.peerId, member]),
     );
     const history: ListRow[] = inbox.conversations.map((conversation) => {
-      const username = conversation.username;
-      const userKey = username?.toLowerCase();
-      const member = userKey ? members.get(userKey) : undefined;
-      if (userKey) members.delete(userKey);
+      const member = members.get(conversation.peerId);
+      members.delete(conversation.peerId);
       const name = conversationName(
         conversation.peerId,
         member?.name ?? conversation.name,
@@ -959,11 +981,11 @@ export function InboxSidebar({
       );
       return {
         contact: {
-          key: userKey ? "user:" + userKey : "peer:" + conversation.peerId,
-          target: conversation.peerId,
+          key: conversation.peerId,
+          peerId: conversation.peerId,
           name,
         },
-        username,
+        username: conversation.username ?? member?.username ?? null,
         conversation,
       };
     });
@@ -972,14 +994,10 @@ export function InboxSidebar({
       .sort(
         (a, b) =>
           collator.compare(a.name, b.name) ||
-          collator.compare(a.username, b.username),
+          collator.compare(a.username ?? "", b.username ?? ""),
       )
-      .map(({ name, username }) => ({
-        contact: {
-          key: "user:" + username.toLowerCase(),
-          name,
-          target: { username },
-        },
+      .map(({ name, username, peerId }) => ({
+        contact: { key: peerId, name, peerId },
         username,
       }));
     const nameCounts = new Map<string, number>();
@@ -1001,11 +1019,12 @@ export function InboxSidebar({
   const [automatic, setAutomatic] = useState(true);
   const countAtRequest = useRef<number | null>(null);
   const count = inbox.conversations.length;
+  // Another connection or another member is another list.
   useEffect(() => {
     setAutomatic(true);
     countAtRequest.current = null;
     setQuery("");
-  }, [inbox.binding]);
+  }, [inbox.binding, inbox.accountScope]);
   useEffect(() => {
     if (inbox.loadingConversations) return;
     if (countAtRequest.current !== null && count <= countAtRequest.current)
@@ -1801,7 +1820,12 @@ function InboxConversationView({
   const { t } = useI18n();
   const formats = useTimeFormats();
   const transcript = useRef<HTMLDivElement>(null);
-  const lastId = conversation.messages.at(-1)?.id;
+  // A sent message shows at once, until the sync brings the kept one.
+  const shownMessages = useMemo(
+    () => [...conversation.messages, ...conversation.echoes],
+    [conversation.messages, conversation.echoes],
+  );
+  const lastId = shownMessages.at(-1)?.id;
   // Keep the newest message in view as the conversation opens or grows.
   useLayoutEffect(() => {
     const scroll = transcript.current;
@@ -1846,13 +1870,47 @@ function InboxConversationView({
             </Button>
           </div>
         )}
-        {conversation.loading && conversation.messages.length === 0 && (
+        {conversation.loading && shownMessages.length === 0 && (
           <p className="inbox-list-note">{t("inbox.loading_messages")}</p>
         )}
         <ol className="inbox-transcript">
-          {conversation.messages.map((message, index) => {
+          {shownMessages.map((message, index) => {
             const sentAt = new Date(Number(message.sentAtMs));
-            const previous = conversation.messages[index - 1];
+            const previous = shownMessages[index - 1];
+            const fresh = conversation.fresh.has(message.id);
+            if (message.kind === "unavailable")
+              return (
+                <li className="inbox-transcript-entry" key={message.id}>
+                  {(!previous ||
+                    sentAt.toDateString() !==
+                      new Date(Number(previous.sentAtMs)).toDateString()) && (
+                    <div className="inbox-transcript-date">
+                      <time dateTime={sentAt.toISOString()}>
+                        {formats.date.format(sentAt)}
+                      </time>
+                    </div>
+                  )}
+                  <div
+                    className="inbox-message"
+                    data-direction="incoming"
+                    data-unavailable={message.unavailableReason ?? undefined}
+                  >
+                    <div className="inbox-message-meta">
+                      <time dateTime={sentAt.toISOString()}>
+                        {formats.time.format(sentAt)}
+                      </time>
+                      {fresh && (
+                        <Badge className="inbox-new-badge">
+                          {t("inbox.new_message")}
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="inbox-message-note">
+                      {t(unavailableText(message.unavailableReason))}
+                    </p>
+                  </div>
+                </li>
+              );
             const startsDay =
               !previous ||
               sentAt.toDateString() !==
@@ -1892,7 +1950,7 @@ function InboxConversationView({
                     <time dateTime={sentAt.toISOString()}>
                       {formats.time.format(sentAt)}
                     </time>
-                    {message.isNew && (
+                    {fresh && (
                       <Badge className="inbox-new-badge">
                         {t("inbox.new_message")}
                       </Badge>
@@ -1994,6 +2052,11 @@ export function InboxMain({
       </InboxNotice>
     );
   const stale = inbox.state === "unreachable";
+  const storage = inbox.storage !== "persistent" && (
+    <div className="inbox-banner" role="status" data-storage={inbox.storage}>
+      <span>{t(storageText(inbox.storage))}</span>
+    </div>
+  );
   if (
     stale &&
     inbox.unreadTotal === null &&
@@ -2008,6 +2071,7 @@ export function InboxMain({
     );
   return (
     <>
+      {storage}
       {stale && (
         <div className="inbox-banner" role="status">
           <span>
@@ -2033,9 +2097,7 @@ export function InboxMain({
       {controller.conversation ? (
         <InboxConversationView
           name={conversationName(
-            typeof controller.conversation.target === "string"
-              ? controller.conversation.target
-              : "",
+            controller.conversation.peerId,
             controller.conversation.name,
             t,
           )}

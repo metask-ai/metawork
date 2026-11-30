@@ -5944,7 +5944,10 @@ export function decodeViewVersions(value: unknown): ViewVersions {
 export function decodeInboxView(value: unknown) {
   const path = "$.inbox";
   const result = decodeInboxViewWire(value, path);
-  const counted = result.state === "ready" || result.state === "unreachable";
+  const counted =
+    result.state === "ready" ||
+    result.state === "unreachable" ||
+    result.state === "checking";
   if (result.unreadTotal !== null && !counted)
     fail(path, "unread count without a usable connection");
   if (result.diagnostic !== null && result.state !== "unreachable")
@@ -5955,11 +5958,49 @@ export function decodeInboxView(value: unknown) {
   for (const conversation of result.conversations) {
     if (peers.has(conversation.peerId)) fail(path, "duplicate conversation");
     peers.add(conversation.peerId);
+    const latest = conversation.latest;
+    if (latest && (latest.unavailable === null) === (latest.direction === null))
+      fail(path, "inconsistent latest message");
   }
   return result;
 }
+type InboxMessageWire = ReturnType<
+  typeof decodeInboxConversationPageWire
+>["messages"][number];
+/** A message has its content; an unavailable one has a reason and none. */
+function checkInboxMessage(path: string, message: InboxMessageWire) {
+  const unavailable = message.kind === "unavailable";
+  if (unavailable !== (message.unavailableReason !== null))
+    fail(path, "inconsistent unavailable message");
+  if (
+    unavailable &&
+    (message.direction !== null ||
+      message.fromPeerId !== null ||
+      message.text !== "" ||
+      message.recipients.length !== 0 ||
+      message.taskIds.length !== 0)
+  )
+    fail(path, "content in an unavailable message");
+  if (
+    !unavailable &&
+    (message.direction === null ||
+      message.fromPeerId === null ||
+      message.fromName === null)
+  )
+    fail(path, "message without its sender");
+}
 export function decodeInboxConversationPage(value: unknown) {
-  return decodeInboxConversationPageWire(value, "$.result");
+  const path = "$.result";
+  const result = decodeInboxConversationPageWire(value, path);
+  if (result.state !== "ready" && result.messages.length !== 0)
+    fail(path, "messages without a ready answer");
+  uniqueKeys(
+    path,
+    result.messages.map((message) => message.id),
+    "message",
+  );
+  for (const message of result.messages) checkInboxMessage(path, message);
+  return result;
 }
 function uniqueKeys(path: string, keys: readonly string[], what: string) {
   if (new Set(keys).size !== keys.length) fail(path, `duplicate ${what}`);
@@ -5999,11 +6040,9 @@ export function decodeInboxFileOpen(value: unknown) {
 }
 export function decodeInboxSendResult(value: unknown) {
   const result = decodeInboxSendResultWire(value, "$.result");
-  if (
-    result.state !== "sent" &&
-    (result.sent.length !== 0 || result.conversation !== null)
-  )
-    fail("$.result", "recipients without a sent message");
+  if (result.state !== "sent" && result.message !== null)
+    fail("$.result", "a message that was not sent");
+  if (result.message) checkInboxMessage("$.result", result.message);
   return result;
 }
 export function decodeInboxPeople(value: unknown) {
@@ -6013,7 +6052,7 @@ export function decodeInboxPeople(value: unknown) {
     fail(path, "members without a ready answer");
   uniqueKeys(
     path,
-    result.people.map((member) => member.username),
+    result.people.map((member) => member.peerId),
     "member",
   );
   return result;
@@ -6043,7 +6082,7 @@ export function decodeUpdateView(value: unknown) {
     fail(path, "inconsistent release availability");
   return result;
 }
-/** `metawork.inbox.refresh` and `metawork.inbox.loadEarlier` answer alike. */
+/** `metawork.inbox.retry` and `metawork.inbox.loadEarlier` answer alike. */
 export function decodeInboxCommandResult(value: unknown) {
   return decodeUpdateCommandResult(value);
 }

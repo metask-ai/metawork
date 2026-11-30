@@ -551,9 +551,11 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
     read("src/app/inbox_http_transport.zig"),
     /\.name = "Authorization", \.value = authorization/,
   );
-  // Inbox log lines format closed facts only: a request kind, a status
-  // code, a byte count. A key, an address, a request key or message text
-  // cannot reach a log even by mistake.
+  // Inbox log lines format closed facts only: a request kind, an error
+  // name, a status code, a byte count. An error name, like a tag name, is
+  // an identifier fixed at compile time and carries no runtime data. A key,
+  // an address, a request key or message text cannot reach a log even by
+  // mistake.
   let logs = 0;
   for (const file of [
     "src/product/inbox.zig",
@@ -568,7 +570,7 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
         if (argument !== "")
           assert.match(
             argument,
-            /^(@tagName\(\w+\)|\w+\.status|body_len)$/,
+            /^(@tagName\(\w+\)|@errorName\(\w+\)|\w+\.status|body_len)$/,
             `${file}: ${call[0]}`,
           );
     }

@@ -1,16 +1,15 @@
-//! Product-owned MetaTeam inbox facts and policy. The inbox reads MetaTeam
-//! messages with the device authorization of the installed MetaTeam MCP
-//! connection. Application resolves that authorization and runs the timer,
-//! workers and HTTP; this aggregate owns which connection is MetaTeam, the
-//! connection state, the unread facts, the conversation summaries and when to
-//! ask again. It never holds the device key. Opened conversations are cached per binding.
+//! Product-owned MetaTeam inbox facts and policy. The inbox reads MetaTeam's
+//! open API with the device authorization of the installed MetaTeam MCP
+//! connection, into a device-local mirror kept per account scope. Reading
+//! marks nothing read: only `POST /read` for what the user saw does.
+//! Application resolves the authorization and runs the timer, the workers,
+//! the mirror and HTTP; this aggregate owns which connection is MetaTeam, the
+//! connection state, the identity, the unread facts, the sync work and when
+//! it runs, and the conversation list. It never holds the device key.
 const std = @import("std");
 const http = @import("metawork_http_contract");
 const update = @import("metawork_product_update");
 
-pub const database_name = "message.sqlite";
-pub const database_schema = @embedFile("message/schema.sql");
-pub const binding_owner_schema = @embedFile("message/binding_owner.sql");
 /// The device-local mirror of the open API.
 pub const cache_database_name = "message.sqlite";
 pub const cache_schema = @embedFile("message/cache.sql");
@@ -23,8 +22,6 @@ pub const Limits = struct {
     pub const messages_bytes = 4 * 1024 * 1024;
     /// A shared text file brings up to 200 KB of content, escaped.
     pub const detail_bytes = 1024 * 1024;
-    /// A send answers with the names it reached.
-    pub const send_bytes = 64 * 1024;
     /// Every member with their projects and current work.
     pub const people_bytes = 1024 * 1024;
     pub const json_depth = 16;
@@ -53,12 +50,20 @@ pub const Limits = struct {
     /// More recipients or linked ids than this make a message unreadable.
     pub const message_recipients = 1024;
     pub const message_links = 256;
+    /// The first sync takes the newest this many; earlier ones come when
+    /// the list or a conversation goes back.
+    pub const first_sync_page: u32 = 500;
+    /// The global list goes back this many at a time, halved while a page
+    /// does not fit.
+    pub const backfill_page: u32 = 500;
     pub const poll_interval_ms: u64 = 10_000;
     /// Returning to the foreground asks again only when the last answer is at
     /// least this old, so focus flapping cannot become a request loop.
     pub const resume_after_ms: u64 = 15_000;
     /// Background retry delays after consecutive failures; the last repeats.
     pub const retry_ms = [_]u64{ 30_000, 60_000, 120_000, 300_000 };
+    /// A server's Retry-After counts up to this.
+    pub const retry_after_max_ms: u64 = 300_000;
 };
 
 fn Text(comptime capacity: usize) type {
@@ -203,67 +208,62 @@ fn percentDecode(value: []const u8, output: []u8) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Requests.
+// Requests: MetaTeam's open API, `<base>/open/v1/...`.
 
+/// `GET /open/v1/messages`. Without `peer`, every conversation; without
+/// `limit`, everything in range, oldest first. With `limit`, the newest
+/// that many in range, still oldest first. Bounds are strict.
 pub const MessagesQuery = struct {
-    peer: []const u8,
-    after: ?[]const u8 = null,
-    before: ?[]const u8 = null,
+    peer: ?[]const u8 = null,
+    after_id: ?[]const u8 = null,
+    before_id: ?[]const u8 = null,
+    after_ms: ?u64 = null,
+    before_ms: ?u64 = null,
     limit: ?u32 = null,
 };
 
-/// A message to send: the JSON body and the request identity MetaTeam
-/// deduplicates by. Borrowed for the call.
-pub const Send = struct {
+/// A JSON body and, for a send, the request identity MetaTeam deduplicates
+/// by. Borrowed for the call.
+pub const Post = struct {
     body: []const u8,
-    request_key: []const u8,
+    request_key: ?[]const u8 = null,
 };
 
 pub const Request = union(enum) {
     unread,
+    me,
+    /// The organization's current members, the user included.
+    people,
     messages: MessagesQuery,
     task: []const u8,
-    /// `POST /agent/v1/notify`. Never resent by this client on its own:
+    /// `POST /open/v1/messages`. Never resent by this client on its own:
     /// only the user's retry sends it again, under the same request key.
-    send: Send,
-    /// `GET /agent/v1/people`: the organization's current members.
-    people,
-    /// Authenticated, read-only REST brief. Only data.me is consumed.
-    identity,
-
-    pub fn maxBytes(self: Request) usize {
-        return switch (self) {
-            .unread => Limits.unread_bytes,
-            .messages => Limits.messages_bytes,
-            .task => Limits.detail_bytes,
-            .send => Limits.send_bytes,
-            .people, .identity => Limits.people_bytes,
-        };
-    }
+    send: Post,
+    /// `POST /open/v1/read`: the only request that marks anything read.
+    read: Post,
 };
 
-/// Who a message goes to. MetaTeam addresses members by username only; a
-/// member id is not accepted.
-pub const Address = union(enum) {
-    self,
-    member: Name,
-};
-
-/// `{"to":["<username>"]|"me","text":"..."}`.
-pub fn writeSendBody(writer: *std.Io.Writer, address: Address, text: []const u8) std.Io.Writer.Error!void {
+/// `{"to":["<member id>"|"me"],"text":"..."}`.
+pub fn writeSendBody(writer: *std.Io.Writer, to: []const u8, text: []const u8) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("to");
-    switch (address) {
-        .self => try json.write(self_peer_id),
-        .member => |username| {
-            try json.beginArray();
-            try json.write(username.slice());
-            try json.endArray();
-        },
-    }
+    try json.beginArray();
+    try json.write(to);
+    try json.endArray();
     try json.objectField("text");
     try json.write(text);
+    try json.endObject();
+}
+
+/// `{"peer":"<member id>"|"me","upTo":"<message id>"}`.
+pub fn writeReadBody(writer: *std.Io.Writer, peer: []const u8, up_to: []const u8) std.Io.Writer.Error!void {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("peer");
+    try json.write(peer);
+    try json.objectField("upTo");
+    try json.write(up_to);
     try json.endObject();
 }
 
@@ -286,23 +286,31 @@ pub fn writeUrl(writer: *std.Io.Writer, base: []const u8, request: Request) std.
     try writer.writeAll(base);
     switch (request) {
         .unread => try writer.writeAll("/open/v1/unread"),
-        .send => try writer.writeAll("/agent/v1/notify"),
-        .people => try writer.writeAll("/agent/v1/people"),
-        .identity => try writer.writeAll("/agent/v1/brief"),
+        .me => try writer.writeAll("/open/v1/me"),
+        .people => try writer.writeAll("/open/v1/people"),
+        .send => try writer.writeAll("/open/v1/messages"),
+        .read => try writer.writeAll("/open/v1/read"),
         .task => |id| {
             try writer.writeAll("/open/v1/tasks/");
             try writeComponent(writer, id);
         },
         .messages => |query| {
-            try writer.writeAll("/open/v1/messages?peer=");
-            try writeComponent(writer, query.peer);
-            inline for (.{ .{ "afterId", "after" }, .{ "beforeId", "before" } }) |param| {
+            try writer.writeAll("/open/v1/messages");
+            var separator: u8 = '?';
+            inline for (.{ .{ "peer", "peer" }, .{ "afterId", "after_id" }, .{ "beforeId", "before_id" } }) |param| {
                 if (@field(query, param[1])) |value| {
-                    try writer.print("&{s}=", .{param[0]});
+                    try writer.print("{c}{s}=", .{ separator, param[0] });
                     try writeComponent(writer, value);
+                    separator = '&';
                 }
             }
-            if (query.limit) |limit| try writer.print("&limit={d}", .{limit});
+            inline for (.{ .{ "after", "after_ms" }, .{ "before", "before_ms" } }) |param| {
+                if (@field(query, param[1])) |value| {
+                    try writer.print("{c}{s}={d}", .{ separator, param[0], value });
+                    separator = '&';
+                }
+            }
+            if (query.limit) |limit| try writer.print("{c}limit={d}", .{ separator, limit });
         },
     }
 }
@@ -316,8 +324,9 @@ fn writeComponent(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error
     }
 }
 
-/// What one task or conversation read answered. It is that request's outcome
-/// only: a task the key may not see says nothing about the connection.
+/// What one task, member or conversation read answered. It is that
+/// request's outcome only: a task the key may not see says nothing about the
+/// connection.
 pub const RequestFailure = enum { forbidden, not_found, failed };
 
 pub fn requestFailure(status: ?u16) RequestFailure {
@@ -345,58 +354,26 @@ pub fn sendState(status: ?u16) SendState {
     };
 }
 
-/// The names a send reached, when MetaTeam reports them; an answer without
-/// them is still a sent message.
-pub fn parseSent(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]Name {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const data = parseData(arena.allocator(), bytes, Limits.send_bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidResponse => return allocator.alloc(Name, 0),
-    };
-    const list = if (data == .object) field(data.object, "sent") else null;
-    const items: []const std.json.Value = if (list) |value| if (value == .array) value.array.items else &.{} else &.{};
-    var names: std.ArrayList(Name) = .empty;
-    errdefer names.deinit(allocator);
-    for (items) |item| if (item == .string and item.string.len != 0) try names.append(allocator, .truncated(item.string));
-    return names.toOwnedSlice(allocator);
-}
-
+/// One member of the organization.
 pub const Member = struct {
-    username: Name,
+    id: Id,
+    username: ?Name,
     name: Name,
-    online: ?bool,
 };
 
-pub const People = struct {
-    owner_id: Id,
-    items: []Member,
-
-    pub fn deinit(self: *People, allocator: std.mem.Allocator) void {
-        allocator.free(self.items);
-        self.* = undefined;
-    }
-};
-
-pub const MemberIdentity = struct { id: Id, username: Name };
-
-pub fn parseIdentity(allocator: std.mem.Allocator, bytes: []const u8) ParseError!MemberIdentity {
+/// `GET /open/v1/me`: the user in the current organization. A different
+/// organization gives the same person another id.
+pub fn parseMe(allocator: std.mem.Allocator, bytes: []const u8) ParseError!Member {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const data = try parseData(arena.allocator(), bytes, Limits.people_bytes);
+    const data = try parseData(arena.allocator(), bytes, Limits.unread_bytes);
     if (data != .object) return error.InvalidResponse;
-    const me = data.object.get("me") orelse return error.InvalidResponse;
-    if (me != .object) return error.InvalidResponse;
-    return .{
-        .id = try idValue(me.object.get("id") orelse return error.InvalidResponse),
-        .username = try Name.init(nonEmptyString(field(me.object, "username")) orelse return error.InvalidResponse),
-    };
+    const peer = try peerValue(data);
+    return .{ .id = peer.id, .username = peer.username, .name = peer.name };
 }
 
-/// The members a message can be addressed to. A member without a usable
-/// username cannot be: they are left out. A username listed twice is one
-/// member.
-pub fn parsePeople(allocator: std.mem.Allocator, bytes: []const u8, owner: MemberIdentity) ParseError!People {
+/// `GET /open/v1/people`: everyone but the user, once each by id.
+pub fn parsePeople(allocator: std.mem.Allocator, bytes: []const u8, me: ?[]const u8) ParseError![]Member {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const data = try parseData(arena.allocator(), bytes, Limits.people_bytes);
@@ -406,54 +383,19 @@ pub fn parsePeople(allocator: std.mem.Allocator, bytes: []const u8, owner: Membe
     var members: std.ArrayList(Member) = .empty;
     errdefer members.deinit(allocator);
     for (list.array.items) |entry| {
-        if (entry != .object) continue;
-        const username = Name.init(nonEmptyString(field(entry.object, "username")) orelse continue) catch continue;
-        if (username.eql(owner.username.slice())) continue;
-        const name = nonEmptyString(field(entry.object, "name")) orelse username.slice();
-        const online: ?bool = if (field(entry.object, "online")) |value| if (value == .bool) value.bool else null else null;
+        const peer = peerValue(entry) catch continue;
+        if (me) |id| if (peer.id.eql(id)) continue;
         for (members.items) |*seen| {
-            if (seen.username.eql(username.slice())) break;
-        } else try members.append(allocator, .{ .username = username, .name = .truncated(name), .online = online });
+            if (seen.id.eql(peer.id.slice())) break;
+        } else try members.append(allocator, .{ .id = peer.id, .username = peer.username, .name = peer.name });
     }
-    return .{ .owner_id = owner.id, .items = try members.toOwnedSlice(allocator) };
-}
-
-/// Resolve a page fetched for this username to its canonical conversation.
-/// Without a username on the message, infer only an unambiguous participant.
-pub fn conversationOf(messages: []const Message, username: []const u8) ?Peer {
-    var index = messages.len;
-    while (index > 0) {
-        index -= 1;
-        const message = &messages[index];
-        for (message.conversations) |peer| if (peer.username) |name| {
-            if (std.ascii.eqlIgnoreCase(name.slice(), username)) return peer;
-        };
-        switch (message.direction) {
-            .self => if (message.conversations.len == 1 and message.from.username == null) return message.conversations[0],
-            // Only a recipient MetaTeam named no username for can be the
-            // one picked; a different username is someone else.
-            .out => if (message.conversations.len == 1 and message.conversations[0].username == null) return message.conversations[0],
-            .in => if (message.from.username == null) return message.from,
-        }
-    }
-    return null;
+    return members.toOwnedSlice(allocator);
 }
 
 /// A task id becomes one path segment. Every byte is percent-encoded except
 /// the unreserved ones, so only the dot segments could still move the path.
 pub fn validTaskId(id: []const u8) bool {
     return id.len != 0 and !std.mem.eql(u8, id, ".") and !std.mem.eql(u8, id, "..");
-}
-
-/// What an answered unread or list request means for the connection. Device
-/// authorization is refused with 401; an unconfirmed device cannot yet be
-/// told apart, so 403 shares the state.
-pub fn statusFailure(status: u16) ?Failure {
-    return switch (status) {
-        200...299 => null,
-        401, 403 => .reauthorize,
-        else => .{ .@"unreachable" = null },
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -511,8 +453,6 @@ pub const Message = struct {
     recipients: []const Recipient,
     text: []const u8,
     task_ids: []const Id,
-    /// A received message the user had not read before this answer.
-    is_new: bool = false,
     /// The text was longer than `Limits.message_text_bytes` and was cut.
     truncated: bool = false,
     /// Whether the user read a message they received, as MetaTeam said in
@@ -547,16 +487,6 @@ pub fn conversationPeers(a: std.mem.Allocator, kind: Direction, from: Peer, reci
     }
     return peers.items;
 }
-
-pub const Messages = struct {
-    arena: std.heap.ArenaAllocator,
-    items: []const Message,
-
-    pub fn deinit(self: *Messages) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
-};
 
 pub const Note = struct {
     text: []const u8,
@@ -813,92 +743,6 @@ pub fn parseUnread(allocator: std.mem.Allocator, bytes: []const u8) ParseError!U
         } else by_peer.appendAssumeCapacity(.{ .peer = peer, .unread = unread, .last_at_ms = last_at });
     }
     return .{ .total = total, .by_peer = try by_peer.toOwnedSlice(allocator) };
-}
-
-pub fn parseMessages(allocator: std.mem.Allocator, bytes: []const u8) ParseError!Messages {
-    var result: Messages = .{ .arena = .init(allocator), .items = &.{} };
-    errdefer result.arena.deinit();
-    const arena = result.arena.allocator();
-    const data = try parseData(arena, bytes, Limits.messages_bytes);
-    if (data != .object) return error.InvalidResponse;
-    const list = data.object.get("messages") orelse return error.InvalidResponse;
-    if (list != .array) return error.InvalidResponse;
-    const items = try arena.alloc(Message, list.array.items.len);
-    var count: usize = 0;
-    for (list.array.items) |item| {
-        const message = &items[count];
-        if (item != .object) return error.InvalidResponse;
-        const object = item.object;
-        const direction = nonEmptyString(field(object, "direction")) orelse return error.InvalidResponse;
-        const text = object.get("text") orelse return error.InvalidResponse;
-        if (text != .string) return error.InvalidResponse;
-        const recipients: []const std.json.Value = if (field(object, "recipients")) |value| switch (value) {
-            .array => |array| array.items,
-            else => return error.InvalidResponse,
-        } else &.{};
-        const tasks: []const std.json.Value = if (field(object, "taskIds")) |value| switch (value) {
-            .array => |array| array.items,
-            else => return error.InvalidResponse,
-        } else &.{};
-        // Repeated recipients, task ids or messages are kept once: each is a
-        // key on the Renderer side.
-        const recipient_list = try arena.alloc(Recipient, recipients.len);
-        var peers: usize = 0;
-        for (recipients) |entry| {
-            const peer = try peerValue(entry);
-            // `readAt` null is unread; any other value says it was read.
-            const read_at = entry.object.get("readAt");
-            const read = read_at != null and read_at.? != .null;
-            const at = if (read) timeValue(read_at.?) catch null else null;
-            for (recipient_list[0..peers]) |*seen| {
-                if (seen.peer.id.eql(peer.id.slice())) {
-                    // The same member twice: read if either says so.
-                    if (read and !seen.read) seen.* = .{ .peer = seen.peer, .read = true, .read_at_ms = at };
-                    break;
-                }
-            } else {
-                recipient_list[peers] = .{ .peer = peer, .read = read, .read_at_ms = at };
-                peers += 1;
-            }
-        }
-        const task_list = try arena.alloc(Id, tasks.len);
-        var task_count: usize = 0;
-        for (tasks) |entry| {
-            const id = try idValue(entry);
-            for (task_list[0..task_count]) |*seen| {
-                if (seen.eql(id.slice())) break;
-            } else {
-                task_list[task_count] = id;
-                task_count += 1;
-            }
-        }
-        const from = try peerValue(object.get("from") orelse return error.InvalidResponse);
-        const kind = std.meta.stringToEnum(Direction, direction) orelse return error.InvalidResponse;
-        message.* = .{
-            .id = try idValue(object.get("id") orelse return error.InvalidResponse),
-            .sent_at_ms = try timeValue(object.get("time") orelse return error.InvalidResponse),
-            .direction = kind,
-            .from = from,
-            .recipients = recipient_list[0..peers],
-            .text = text.string,
-            .task_ids = task_list[0..task_count],
-            // Only a literal `true` is new; anything else was seen before.
-            .is_new = if (field(object, "new")) |value| value == .bool and value.bool else false,
-            // Present means an agent sent it; its value only names which.
-            .from_agent = if (field(object, "fromAgent")) |value| switch (value) {
-                .string => |agent| Name.truncated(if (agent.len == 0) "agent" else agent),
-                else => Name.truncated("agent"),
-            } else null,
-            .conversations = try conversationPeers(arena, kind, from, recipient_list[0..peers]),
-        };
-        // An outgoing message without recipients belongs to no conversation.
-        if (message.direction == .out and peers == 0) return error.InvalidResponse;
-        for (items[0..count]) |*seen| {
-            if (seen.id.eql(message.id.slice())) break;
-        } else count += 1;
-    }
-    result.items = items[0..count];
-    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,7 +1735,22 @@ pub fn preview(text: []const u8) Preview {
 // ---------------------------------------------------------------------------
 // State.
 
+/// The connection's health, from the sync work below and nothing else: the
+/// forward sync, the unread count and the identity. A conversation, task,
+/// member or send that fails shows only in its own answer.
 pub const State = enum { unavailable, checking, ready, reauthorize, @"unreachable" };
+
+/// The local mirror, apart from the connection: a full disk is not an
+/// unreachable MetaTeam.
+pub const Storage = enum {
+    persistent,
+    /// In memory for this run; the next start syncs again.
+    temporary,
+    /// Writes were refused for space and rolled back; they pause and retry.
+    full,
+    /// Not even memory works: nothing syncs.
+    failed,
+};
 
 /// How long the failed attempt took: the update check's buckets.
 pub const Elapsed = update.Elapsed;
@@ -1912,13 +1771,6 @@ comptime {
         else => @compileError("an inbox diagnostic must stay typed facts, never text"),
     };
 }
-
-pub const Failure = union(enum) {
-    /// The device key was refused: reconnect MetaTeam or confirm the device.
-    reauthorize,
-    /// Network, server error, an unusable response or an unreadable credential.
-    @"unreachable": ?Diagnostic,
-};
 
 /// The connection Application found to be MetaTeam: the MCP server and the
 /// exact connection it had when found. A different fingerprint is a different
@@ -1954,88 +1806,241 @@ pub fn serviceIdentity(base: []const u8) ?[32]u8 {
 
 pub const VerifiedTask = struct { requested: Id, canonical: Id };
 
-pub const ListPreparation = struct {
-    id: u64,
-    binding: u64,
-    /// Continue the local list after this (time, peer) pair.
-    anchor: ?ListCursor,
-};
+/// The local mirror's partition: the service and the member, as hex.
+pub const Scope = [64]u8;
 
-pub const ListCursor = struct { time: u64, peer: Id };
-pub const ListPage = struct { summaries: []const Summary, has_earlier: bool };
-pub const ListCompletion = union(enum) { page: ListPage, failed: Failure };
-pub const PollCompletion = union(enum) { unread: *const Unread, failed: Failure };
-pub const CommandOutcome = enum { accepted, rejected, unavailable };
-pub const ConversationPageKind = enum { latest, refresh, before, after };
-
-/// A Renderer read of one conversation page. Borrowed for the call.
-pub const ConversationRequest = struct {
-    binding: u64,
-    request_id: u64,
-    peer: []const u8,
-    by_username: bool = false,
-    kind: ConversationPageKind,
-    anchor: ?[]const u8,
-};
-
-/// A Renderer read of one linked task. Borrowed for the call.
-pub const TaskRequest = struct {
-    binding: u64,
-    request_id: u64,
-    task: []const u8,
-};
-
-pub const Latest = struct {
-    id: Id,
-    direction: Direction,
-    preview: Preview,
-    sent_at_ms: u64,
-};
-
-pub const Summary = struct {
-    peer: Peer,
-    latest: Latest,
-};
-
-pub fn openedSummary(peer_id: []const u8, message: *const Message, known_username: ?Name) ?Summary {
-    for (message.peers()) |peer| {
-        if (!peer.id.eql(peer_id)) continue;
-        var member = peer;
-        if (member.username == null) member.username = known_username;
-        return .{ .peer = member, .latest = .{ .id = message.id, .direction = message.direction, .preview = preview(message.text), .sent_at_ms = message.sent_at_ms } };
-    }
-    return null;
+pub fn accountScope(service: [32]u8, member: []const u8) Scope {
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update(&service);
+    digest.update(member);
+    return std.fmt.bytesToHex(digest.finalResult(), .lower);
 }
 
-pub const LatestView = struct {
-    id: []const u8,
-    direction: Direction,
-    preview: []const u8,
-    sentAtMs: U64,
+/// The work that keeps the mirror and the counts current. Each has a
+/// pending flag its triggers set and its start clears, so a trigger during a
+/// run runs it once more; after a failure it stays pending until a success.
+pub const Work = enum {
+    /// `GET /me`, for the causes below. Runs before anything else.
+    me_check,
+    /// The scope starts over: its afterId cursor is gone on MetaTeam.
+    rebuild,
+    /// `POST /read` for what the user saw.
+    read,
+    /// `GET /unread`.
+    unread_refresh,
+    /// The global list one page back, on the user's request.
+    list_backfill,
+    /// The first or a forward sync, on its own lane.
+    head_pull,
 };
 
-pub const ConversationView = struct {
-    peerId: []const u8,
-    username: ?[]const u8,
-    name: []const u8,
-    unread: U64,
-    latest: ?LatestView,
-    /// When their latest unread message arrived, from the unread facts.
-    lastAtMs: ?U64,
+/// Why the identity is checked; what to do when `/me` answers with the same
+/// member. A different member is an identity change, whatever the cause.
+pub const MeCause = enum {
+    /// Every polling round checks first.
+    poll_tick,
+    /// The forward cursor is unknown: rebuild.
+    head_404,
+    /// The backward cursor is unknown: go back by time instead.
+    tail_404,
+    /// The user's messages came under another sender id: keep those as
+    /// invalid rows and sync again at once.
+    sender_mismatch,
 };
 
-/// Borrowed, key-free and URL-free projection; serialize from the main thread.
-pub const View = struct {
-    accountScope: ?[]const u8 = null,
-    binding: U64,
-    state: State,
-    unreadTotal: ?U64,
-    syncedAtMs: ?U64,
-    conversations: []const ConversationView,
-    conversationsLoaded: bool,
-    loadingConversations: bool,
-    hasEarlier: bool,
-    diagnostic: ?Diagnostic,
+/// Why a request failed.
+pub const Failure = union(enum) {
+    /// 401 or 403: the device key was refused.
+    refused,
+    /// 404 for this request's subject.
+    not_found,
+    /// No answer, a server error or 429, or no byte for too long. Retried
+    /// after the next delay, at least `retry_after_s`; any success on the
+    /// binding clears the delay.
+    transport: struct { diagnostic: ?Diagnostic = null, retry_after_s: ?u32 = null },
+    /// 400, an answer this client cannot use, or one message past its
+    /// bound: a success elsewhere does not clear it.
+    content: ?Diagnostic,
+    /// The local mirror failed; Application reports what it did about the
+    /// mirror itself. The work waits its next delay, so a failed write never
+    /// sends its request again at once, and only its own success or the
+    /// user's retry clears that delay: connectivity says nothing about the
+    /// mirror.
+    storage,
+};
+
+/// The identity a job works for. Its result is dropped if the identity
+/// changed before it arrived.
+pub const JobIdentity = struct {
+    epoch: u64,
+    scope: Scope,
+    owner: Id,
+    /// The highest revision this run has seen for the scope.
+    floor: u64,
+};
+
+pub const SyncStart = struct {
+    id: u64,
+    /// Null only for `/me` before any identity is known.
+    identity: ?JobIdentity,
+    work: union(enum) {
+        me_check,
+        rebuild,
+        unread_refresh,
+        list_backfill: struct {
+            limit: u32,
+            /// The backward cursor was unknown: use `before=<tail time + 1>`.
+            by_time: bool,
+        },
+    },
+};
+
+pub const ForwardStart = struct {
+    id: u64,
+    identity: JobIdentity,
+};
+
+/// What a commit did, as the store reported it.
+pub const CommitFacts = struct {
+    revision: u64 = 0,
+    /// Something was committed.
+    stored: bool = false,
+    /// Dropped: made before a rebuild or a new store.
+    stale: bool = false,
+    /// Dropped: these messages of the user came under another sender id.
+    mismatch: []const Id = &.{},
+    /// A member page held messages only a forward sync may bring.
+    ahead: bool = false,
+    /// A forward sync brought something addressed to the user.
+    received: bool = false,
+};
+
+pub const SyncResult = union(enum) {
+    me: Member,
+    rebuilt: u64,
+    unread: *const Unread,
+    backfill: struct {
+        /// Elements in the page, readable or not.
+        raw: usize,
+        /// The limit the page was read with, after halving.
+        limit: u32,
+        commit: CommitFacts,
+    },
+    failed: Failure,
+};
+
+pub const ForwardResult = struct {
+    /// Everything its batches committed.
+    commit: CommitFacts = .{},
+    /// The read reached the end of the answer.
+    complete: bool = false,
+    failure: ?Failure = null,
+};
+
+pub const ListStart = struct {
+    id: u64,
+    epoch: u64,
+    /// Null before an identity: only the connection's last known member is read.
+    scope: ?Scope,
+    k: u32,
+    viewing: ?Id,
+};
+
+pub const ListRow = struct {
+    peer: Peer,
+    latest_id: Id,
+    latest_at_ms: u64,
+    direction: ?Direction,
+    unusable: ?UnusableReason,
+    preview: Preview,
+    revision: u64,
+};
+
+pub const ListResult = union(enum) {
+    /// The member this connection had when last confirmed.
+    owner: ?Id,
+    list: struct {
+        rows: []const ListRow,
+        total: usize,
+        head_known: bool,
+        history_complete: bool,
+        revision: u64,
+        reset_revision: u64,
+        /// The open conversation's own revision, when it is kept.
+        viewing_revision: ?u64,
+    },
+    failed,
+};
+
+/// Whether a Renderer read of a conversation may run now.
+pub const Admission = enum {
+    run,
+    /// The mirror has nothing yet: the first sync answers it.
+    hold,
+    stale_binding,
+    unknown_peer,
+    unavailable,
+    forbidden,
+    failed,
+};
+
+pub const CommandOutcome = enum { accepted, rejected, unavailable };
+
+/// A Product inbox call from Application, with its answer, if any, written
+/// through the pointer it carries. A call that cannot run leaves the answer
+/// as the caller set it.
+pub const Call = union(enum) {
+    start: bool,
+    stop,
+    bind: struct { now_ms: u64, key: ?BindingKey },
+    binding_failed,
+    current_binding: *?u64,
+    accepts: struct { binding: u64, out: *bool },
+    set_active: struct { now_ms: u64, active: bool },
+    /// When something becomes due without a new event.
+    deadline: struct { now_ms: u64, out: *?u64 },
+    tick: u64,
+    begin_sync: struct { now_ms: u64, out: *?SyncStart },
+    complete_sync: struct { now_ms: u64, wall_ms: u64, id: u64, result: SyncResult },
+    begin_forward: struct { now_ms: u64, out: *?ForwardStart },
+    /// A batch of the running forward sync committed.
+    forward_committed: struct { id: u64, revision: u64 },
+    complete_forward: struct { now_ms: u64, wall_ms: u64, id: u64, result: ForwardResult },
+    begin_list: *?ListStart,
+    complete_list: struct { id: u64, result: ListResult },
+    set_storage: Storage,
+    /// Writes were refused for space: they pause until this time.
+    storage_full: u64,
+    /// The identity epoch: a change means every job of the old one goes.
+    epoch: *u64,
+    retry: struct { now_ms: u64, binding: u64, out: *CommandOutcome },
+    load_earlier: struct { binding: u64, out: *CommandOutcome },
+    admit_conversation: struct { binding: u64, peer: []const u8, out: *Admission },
+    /// The Renderer opened this conversation.
+    view_conversation: struct { binding: u64, peer: []const u8 },
+    identity: *?JobIdentity,
+    /// Message ids already confirmed as from someone else, for every
+    /// commit: borrowed until the next call, so a job copies them.
+    confirmed: *[]const Id,
+    /// A local read or a member page committed: the scope reached this revision.
+    observed: struct { epoch: u64, commit: CommitFacts },
+    send_target: struct { binding: u64, peer: []const u8, out: *?Id },
+    /// A send was taken, or may have been: only a forward sync brings it.
+    sent: u64,
+    record_people: struct { binding: u64, members: []const Member },
+    knows_peer: struct { binding: u64, peer: []const u8, out: *bool },
+};
+
+/// Application receives only this capability, never the Control owner or a
+/// mutable aggregate pointer. Main thread only.
+pub const Management = struct {
+    context: *anyopaque,
+    call_fn: *const fn (*anyopaque, Call) void,
+    record_detail_fn: *const fn (*anyopaque, u64, Id, ?Id) bool,
+
+    pub fn call(self: Management, value: Call) void {
+        self.call_fn(self.context, value);
+    }
 };
 
 pub const Runtime = struct {
@@ -2047,41 +2052,141 @@ pub const Runtime = struct {
     server_id: Id = .{},
     fingerprint: [64]u8 = @splat(0),
     bound: bool = false,
-    state: State = .unavailable,
-    active: bool = false,
-    unread_total: ?u64 = null,
-    owner_id: ?Id = null,
     service: ?[32]u8 = null,
-    account_scope: ?[64]u8 = null,
+    /// A refusal holds until the binding changes or the user retries.
+    refused: bool = false,
+    active: bool = false,
+    storage: Storage = .persistent,
+    /// When a paused write may try again.
+    storage_retry_ms: ?u64 = null,
+    /// What the mirror was before writes paused for space: what it is again
+    /// once a write takes after the pause.
+    storage_resume: Storage = .persistent,
+
+    owner_id: ?Id = null,
+    account_scope: ?Scope = null,
+    /// Bumped on every identity change; results of an older one are dropped.
+    identity_epoch: u64 = 0,
     verified_task: ?VerifiedTask = null,
-    by_peer: std.ArrayList(PeerUnread) = .empty,
-    summaries: std.ArrayList(Summary) = .empty,
-    rows: std.ArrayList(ConversationView) = .empty,
-    list_loaded: bool = false,
-    has_earlier: bool = false,
-    list_cursor: ?ListCursor = null,
-    synced_at_ms: ?u64 = null,
+
+    items: std.EnumArray(Work, Item) = .initFill(.{}),
+    causes: std.EnumSet(MeCause) = .initEmpty(),
+    /// Message ids awaiting `/me`, then confirmed as from someone else.
+    suspect: std.ArrayList(Id) = .empty,
+    confirmed: std.ArrayList(Id) = .empty,
+    health: std.EnumArray(Health, Result) = .initFill(.unknown),
     diagnostic: ?Diagnostic = null,
     next_poll_ms: ?u64 = null,
-    last_result_ms: ?u64 = null,
-    failures: u8 = 0,
+    last_pull_ms: ?u64 = null,
+    synced_at_ms: ?u64 = null,
     sequence: u64 = 0,
-    poll_id: ?u64 = null,
-    poll_after_read: bool = false,
+    forward_id: ?u64 = null,
+    /// The first sync failed while the mirror had nothing.
+    initial_failed: bool = false,
+    backfill_by_time: bool = false,
+    backfill_limit: u32 = Limits.backfill_page,
+    revision_floor: u64 = 0,
+
+    unread_total: ?u64 = null,
+    by_peer: std.ArrayList(PeerUnread) = .empty,
+
     list_id: ?u64 = null,
-    list_requested: bool = false,
-    /// Keep an opened peer addressable even when their unread count clears.
+    list_dirty: bool = false,
+    list_loaded: bool = false,
+    owner_probed: bool = false,
+    k: u32 = Limits.list_page,
+    summaries: std.ArrayList(ListRow) = .empty,
+    total: usize = 0,
+    head_known: bool = false,
+    history_complete: bool = false,
+    reset_revision: u64 = 0,
     viewing: ?Id = null,
+    viewing_revision: ?u64 = null,
+    directory: std.ArrayList(Member) = .empty,
+    rows: std.ArrayList(ConversationView) = .empty,
+
+    const Health = enum { me, unread, pull };
+    const Result = enum { unknown, ok, failed };
+
+    const Item = struct {
+        pending: bool = false,
+        running: ?u64 = null,
+        failures: u8 = 0,
+        /// The last failure was not the connection's (the request's content,
+        /// or the mirror): neither a success elsewhere nor a fresh trigger
+        /// clears its delay.
+        content: bool = false,
+        retry_at: ?u64 = null,
+    };
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *Runtime) void {
+        self.suspect.deinit(self.allocator);
+        self.confirmed.deinit(self.allocator);
         self.by_peer.deinit(self.allocator);
         self.summaries.deinit(self.allocator);
+        self.directory.deinit(self.allocator);
         self.rows.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// One call from Application; whether the projection changed.
+    pub fn dispatch(self: *Runtime, value: Call) std.mem.Allocator.Error!bool {
+        switch (value) {
+            .start => |active| self.start(active),
+            .stop => {
+                self.stop();
+                return true;
+            },
+            .bind => |call| return self.bind(call.now_ms, call.key),
+            .binding_failed => return self.bindingFailed(),
+            .current_binding => |out| out.* = self.currentBinding(),
+            .accepts => |call| call.out.* = self.accepts(call.binding),
+            .set_active => |call| return self.setActive(call.now_ms, call.active),
+            .deadline => |call| call.out.* = self.deadline(call.now_ms),
+            .tick => |now_ms| return self.tick(now_ms),
+            .begin_sync => |call| {
+                call.out.* = self.beginSync(call.now_ms);
+                return call.out.* != null;
+            },
+            .complete_sync => |call| return self.completeSync(call.now_ms, call.wall_ms, call.id, call.result),
+            .begin_forward => |call| {
+                call.out.* = self.beginForward(call.now_ms);
+                return call.out.* != null;
+            },
+            .forward_committed => |call| return self.forwardCommitted(call.id, call.revision),
+            .complete_forward => |call| return self.completeForward(call.now_ms, call.wall_ms, call.id, call.result),
+            .begin_list => |out| out.* = self.beginList(),
+            .complete_list => |call| return self.completeList(call.id, call.result),
+            .set_storage => |storage| return self.setStorage(storage),
+            .storage_full => |until_ms| {
+                const changed = self.storage != .full;
+                self.pauseWrites(until_ms);
+                return changed;
+            },
+            .epoch => |out| out.* = self.identity_epoch,
+            .retry => |call| {
+                call.out.* = self.retry(call.now_ms, call.binding);
+                return call.out.* == .accepted;
+            },
+            .load_earlier => |call| {
+                call.out.* = self.loadEarlier(call.binding);
+                return call.out.* == .accepted;
+            },
+            .admit_conversation => |call| call.out.* = self.admitConversation(call.binding, call.peer),
+            .view_conversation => |call| return self.viewConversation(call.binding, call.peer),
+            .identity => |out| out.* = self.jobIdentity(),
+            .confirmed => |out| out.* = self.confirmed.items,
+            .observed => |call| return self.observed(call.epoch, call.commit),
+            .send_target => |call| call.out.* = self.sendTarget(call.binding, call.peer),
+            .sent => |binding| if (self.accepts(binding)) self.want(.head_pull, true),
+            .record_people => |call| return self.recordPeople(call.binding, call.members),
+            .knows_peer => |call| call.out.* = self.knowsPeer(call.binding, call.peer),
+        }
+        return false;
     }
 
     pub fn start(self: *Runtime, active: bool) void {
@@ -2100,76 +2205,89 @@ pub const Runtime = struct {
         return self.sequence;
     }
 
-    fn clearData(self: *Runtime) void {
-        self.unread_total = null;
+    /// Everything that belongs to one identity in one binding.
+    fn clearIdentity(self: *Runtime) void {
+        self.identity_epoch +%= 1;
         self.owner_id = null;
-        self.service = null;
         self.account_scope = null;
         self.verified_task = null;
-        self.by_peer.clearRetainingCapacity();
-        self.summaries.clearRetainingCapacity();
-        self.list_loaded = false;
-        self.has_earlier = false;
-        self.list_cursor = null;
-        self.synced_at_ms = null;
+        self.items = .initFill(.{});
+        self.causes = .initEmpty();
+        self.suspect.clearRetainingCapacity();
+        self.confirmed.clearRetainingCapacity();
+        self.health = .initFill(.unknown);
         self.diagnostic = null;
-        self.next_poll_ms = null;
-        self.last_result_ms = null;
-        self.failures = 0;
-        self.poll_id = null;
-        self.poll_after_read = false;
+        self.forward_id = null;
+        self.initial_failed = false;
+        self.backfill_by_time = false;
+        self.backfill_limit = Limits.backfill_page;
+        self.revision_floor = 0;
+        self.unread_total = null;
+        self.by_peer.clearRetainingCapacity();
         self.list_id = null;
-        self.list_requested = false;
+        self.list_dirty = false;
+        self.list_loaded = false;
+        self.k = Limits.list_page;
+        self.summaries.clearRetainingCapacity();
+        self.total = 0;
+        self.head_known = false;
+        self.history_complete = false;
+        self.reset_revision = 0;
+        self.viewing_revision = null;
+        self.directory.clearRetainingCapacity();
+    }
+
+    fn clearBinding(self: *Runtime) void {
+        self.clearIdentity();
+        self.refused = false;
+        self.service = null;
+        self.next_poll_ms = null;
+        self.last_pull_ms = null;
+        self.synced_at_ms = null;
+        self.owner_probed = false;
         self.viewing = null;
+        self.storage_retry_ms = null;
     }
 
     /// Installs the connection Application identified, or clears it. The same
-    /// key keeps everything; a different one starts over. Returns whether the
-    /// projection changed.
+    /// key keeps everything; a different one starts over.
     pub fn bind(self: *Runtime, now_ms: u64, key: ?BindingKey) std.mem.Allocator.Error!bool {
         if (!self.available) return false;
-        if (key) |value| {
-            if (self.bound and self.server_id.eql(value.server_id) and
-                std.mem.eql(u8, &self.fingerprint, &value.fingerprint)) return false;
-            const server_id = Id.init(value.server_id) catch return self.unbindChanged();
-            self.clearData();
-            self.bound = true;
-            self.server_id = server_id;
-            self.fingerprint = value.fingerprint;
-            self.service = value.service;
-            self.binding +%= 1;
-            self.state = .checking;
-            self.next_poll_ms = now_ms;
-            try self.rebuild();
-            return true;
-        }
-        return self.unbindChanged();
+        const value = key orelse return self.unbindChanged();
+        if (self.bound and self.server_id.eql(value.server_id) and std.mem.eql(u8, &self.fingerprint, &value.fingerprint)) return false;
+        const server_id = Id.init(value.server_id) catch return self.unbindChanged();
+        self.clearBinding();
+        self.bound = true;
+        self.server_id = server_id;
+        self.fingerprint = value.fingerprint;
+        self.service = value.service;
+        self.binding +%= 1;
+        self.next_poll_ms = now_ms;
+        // The member this connection had shows its mirror until /me answers.
+        self.list_dirty = true;
+        try self.rebuildRows();
+        return true;
     }
 
     fn unbindChanged(self: *Runtime) bool {
-        if (!self.bound and self.state == .unavailable) return false;
+        if (!self.bound) return false;
         self.unbind();
         return true;
     }
 
     fn unbind(self: *Runtime) void {
-        const was = self.bound or self.state != .unavailable;
-        self.clearData();
+        const was = self.bound;
+        self.clearBinding();
         self.bound = false;
-        self.state = .unavailable;
         self.rows.clearRetainingCapacity();
         if (was) self.binding +%= 1;
     }
 
     /// A binding attempt that could not read the connection's credential.
-    pub fn bindingFailed(self: *Runtime, now_ms: u64) bool {
+    fn bindingFailed(self: *Runtime) bool {
         if (!self.available) return false;
-        self.clearData();
-        self.rows.clearRetainingCapacity();
-        if (self.bound) self.binding +%= 1;
-        self.bound = false;
-        self.state = .@"unreachable";
-        _ = now_ms;
+        self.unbind();
+        self.health.set(.me, .failed);
         return true;
     }
 
@@ -2177,208 +2295,565 @@ pub const Runtime = struct {
         return if (self.available and self.bound) self.binding else null;
     }
 
-    pub fn setActive(self: *Runtime, now_ms: u64, active: bool) void {
-        if (active and !self.active and self.bound) {
-            const stale = if (self.last_result_ms) |at| now_ms -| at >= Limits.resume_after_ms else true;
-            if (stale) self.next_poll_ms = if (self.next_poll_ms) |at| @min(at, now_ms) else now_ms;
-        }
-        self.active = active;
-    }
-
-    /// When the background poll is due, if it may run at all: bound, in the
-    /// foreground, not refused and not already running.
-    pub fn nextPoll(self: *const Runtime) ?u64 {
-        if (!self.available or !self.bound or !self.active or self.state == .reauthorize or self.poll_id != null) return null;
-        if (self.poll_after_read and self.state == .ready) return 0;
-        return self.next_poll_ms;
-    }
-
-    /// A remote messages response consumed unread items. Coalesce reads until
-    /// a poll starts after them; an older in-flight poll cannot cover them.
-    pub fn messagesMarkedRead(self: *Runtime, binding: u64) void {
-        if (self.accepts(binding)) self.poll_after_read = true;
-    }
-
-    pub fn beginPoll(self: *Runtime) ?u64 {
-        if (!self.available or !self.bound or self.poll_id != null) return null;
-        const id = self.nextId() orelse return null;
-        self.poll_id = id;
-        self.poll_after_read = false;
-        return id;
-    }
-
-    /// The next background poll is scheduled from the result: success takes
-    /// the ordinary interval, a failure the next retry delay. A refusal stops
-    /// background polling until the binding changes or the user asks.
-    pub fn completePoll(self: *Runtime, now_ms: u64, wall_ms: u64, id: u64, completion: PollCompletion) std.mem.Allocator.Error!bool {
-        if (!self.available or self.poll_id != id) return false;
-        self.poll_id = null;
-        self.last_result_ms = now_ms;
-        switch (completion) {
-            .unread => |unread| {
-                try self.by_peer.resize(self.allocator, unread.by_peer.len);
-                @memcpy(self.by_peer.items, unread.by_peer);
-                _ = self.normalizeSelfUnread();
-                self.unread_total = unread.total;
-                self.state = .ready;
-                self.diagnostic = null;
-                self.failures = 0;
-                self.synced_at_ms = wall_ms;
-                self.next_poll_ms = now_ms +| Limits.poll_interval_ms;
-            },
-            .failed => |failure| self.fail(now_ms, failure),
-        }
-        try self.rebuild();
-        return true;
-    }
-
-    fn fail(self: *Runtime, now_ms: u64, failure: Failure) void {
-        switch (failure) {
-            .reauthorize => {
-                self.state = .reauthorize;
-                self.verified_task = null;
-                self.account_scope = null;
-                self.owner_id = null;
-                self.diagnostic = null;
-                self.next_poll_ms = null;
-                self.list_requested = false;
-            },
-            .@"unreachable" => |diagnostic| {
-                self.state = .@"unreachable";
-                self.diagnostic = diagnostic;
-                self.failures +|= 1;
-                const index = @min(self.failures, Limits.retry_ms.len) - 1;
-                self.next_poll_ms = now_ms +| Limits.retry_ms[index];
-            },
-        }
-    }
-
-    /// The Renderer refreshes while the inbox page is open. An automatic
-    /// refresh keeps every background rule: nothing in the background, nothing
-    /// while refused, nothing before a failure's retry delay; it loads the
-    /// first local page once. Only the user's own retry passes those rules,
-    /// and the caller then also reads the unread facts at once.
-    pub fn requestRefresh(self: *Runtime, now_ms: u64, binding: u64, explicit: bool) CommandOutcome {
-        if (!self.available) return .unavailable;
-        if (!self.bound or binding != self.binding) return .rejected;
-        if (!explicit) {
-            if (!self.active or self.state == .reauthorize) return .rejected;
-            if (self.state == .@"unreachable") if (self.next_poll_ms) |at| if (now_ms < at) return .rejected;
-        }
-        if (!self.list_loaded and self.list_id == null) self.list_requested = true;
-        return .accepted;
-    }
-
-    pub fn requestEarlier(self: *Runtime, binding: u64) CommandOutcome {
-        if (!self.available) return .unavailable;
-        if (!self.bound or binding != self.binding) return .rejected;
-        if (self.list_loaded and !self.has_earlier) return .rejected;
-        self.list_requested = true;
-        return .accepted;
-    }
-
-    pub fn listPending(self: *const Runtime) bool {
-        return self.bound and self.list_id == null and self.state != .reauthorize and self.list_requested and (!self.list_loaded or self.has_earlier);
-    }
-
-    /// Page only through summaries of locally opened conversations.
-    pub fn beginList(self: *Runtime) ?ListPreparation {
-        if (!self.available or !self.listPending()) return null;
-        const id = self.nextId() orelse return null;
-        self.list_requested = false;
-        self.list_id = id;
-        return .{ .id = id, .binding = self.binding, .anchor = self.list_cursor };
-    }
-
-    pub fn completeList(self: *Runtime, now_ms: u64, id: u64, completion: ListCompletion) std.mem.Allocator.Error!bool {
-        if (!self.available or self.list_id != id) return false;
-        self.list_id = null;
-        switch (completion) {
-            .failed => |failure| self.fail(now_ms, failure),
-            .page => |page| {
-                for (page.summaries) |summary| try self.keepSummary(summary, false);
-                self.list_loaded = true;
-                self.has_earlier = page.has_earlier;
-                if (page.summaries.len != 0) {
-                    const last = page.summaries[page.summaries.len - 1];
-                    self.list_cursor = .{ .time = last.latest.sent_at_ms, .peer = last.peer.id };
-                }
-            },
-        }
-        try self.rebuild();
-        return true;
-    }
-
-    fn keepSummary(self: *Runtime, received: Summary, from_read: bool) !void {
-        var summary = received;
-        if (summary.peer.username == null) {
-            if (self.unreadOf(summary.peer.id.slice())) |entry| summary.peer.username = entry.peer.username;
-        }
-        if (self.summaryIndex(summary.peer.id.slice())) |idx| {
-            const old = &self.summaries.items[idx];
-            if (summary.latest.sent_at_ms < old.latest.sent_at_ms or (!from_read and summary.latest.sent_at_ms == old.latest.sent_at_ms)) return;
-            const username = summary.peer.username orelse old.peer.username;
-            old.* = summary;
-            old.peer.username = username;
-        } else try self.summaries.append(self.allocator, summary);
-    }
-
-    fn summaryIndex(self: *const Runtime, peer: []const u8) ?usize {
-        for (self.summaries.items, 0..) |*summary, index|
-            if (summary.peer.id.eql(peer)) return index;
-        return null;
-    }
-
-    fn unreadOf(self: *const Runtime, peer: []const u8) ?*const PeerUnread {
-        for (self.by_peer.items) |*entry|
-            if (entry.peer.id.eql(peer)) return entry;
-        return null;
-    }
-
-    /// Whether a Renderer request about this conversation may run now.
-    pub fn knowsPeer(self: *const Runtime, binding: u64, peer: []const u8) bool {
-        if (!self.available or !self.bound or binding != self.binding) return false;
-        if (self.summaryIndex(peer) != null) return true;
-        if (self.viewing) |*viewing| if (viewing.eql(peer)) return true;
-        for (self.by_peer.items) |*entry| if (entry.peer.id.eql(peer)) return true;
-        return false;
-    }
-
     pub fn accepts(self: *const Runtime, binding: u64) bool {
         return self.available and self.bound and binding == self.binding;
     }
 
-    /// Unread facts can arrive before the directory identifies this device.
-    pub fn setOwner(self: *Runtime, binding: u64, id: Id) !bool {
-        if (!self.accepts(binding) or self.state == .reauthorize) return false;
-        const changed = self.owner_id == null or !self.owner_id.?.eql(id.slice());
-        if (changed) {
-            self.verified_task = null;
-            self.owner_id = id;
-            if (self.service) |service| {
-                var digest = std.crypto.hash.sha2.Sha256.init(.{});
-                digest.update(&service);
-                digest.update(id.slice());
-                self.account_scope = std.fmt.bytesToHex(digest.finalResult(), .lower);
+    pub fn state(self: *const Runtime) State {
+        if (!self.available) return .unavailable;
+        if (!self.bound) return if (self.health.get(.me) == .failed) .@"unreachable" else .unavailable;
+        if (self.refused) return .reauthorize;
+        var known: usize = 0;
+        for (std.enums.values(Health)) |item| switch (self.health.get(item)) {
+            .failed => return .@"unreachable",
+            .ok => known += 1,
+            .unknown => {},
+        };
+        return if (known == std.enums.values(Health).len) .ready else .checking;
+    }
+
+    /// Returning to the foreground syncs again when the last forward sync
+    /// is old enough, so focus flapping cannot become a request loop.
+    fn setActive(self: *Runtime, now_ms: u64, active: bool) bool {
+        if (self.active == active) return false;
+        self.active = active;
+        if (active and self.bound and !self.refused) {
+            const stale = if (self.last_pull_ms) |at| now_ms -| at >= Limits.resume_after_ms else true;
+            if (stale) {
+                self.want(.head_pull, true);
+                self.want(.unread_refresh, true);
             }
         }
-        if (!self.normalizeSelfUnread()) return changed;
-        try self.rebuild();
         return true;
+    }
+
+    fn polling(self: *const Runtime) bool {
+        return self.available and self.bound and self.active and !self.refused and self.storage != .failed;
+    }
+
+    /// The fallback poll: while no long connection is live, every ten
+    /// seconds in the foreground, `/me` first, then a forward sync and the
+    /// count. Automatic: it waits out every retry delay.
+    fn tick(self: *Runtime, now_ms: u64) bool {
+        if (!self.polling()) return false;
+        const at = self.next_poll_ms orelse now_ms;
+        if (now_ms < at) return false;
+        self.next_poll_ms = now_ms +| Limits.poll_interval_ms;
+        self.causes.insert(.poll_tick);
+        self.want(.me_check, false);
+        self.want(.head_pull, false);
+        self.want(.unread_refresh, false);
+        return false;
+    }
+
+    /// A trigger. A fresh one, an event rather than the poll's own schedule,
+    /// runs at once unless the last failure was the request's content.
+    fn want(self: *Runtime, work: Work, fresh: bool) void {
+        const item = self.items.getPtr(work);
+        item.pending = true;
+        if (fresh and !item.content) item.retry_at = null;
+    }
+
+    fn due(self: *const Runtime, work: Work, now_ms: u64) bool {
+        const item = self.items.get(work);
+        if (!item.pending or item.running != null) return false;
+        if (item.retry_at) |at| if (now_ms < at) return false;
+        return true;
+    }
+
+    fn writable(self: *const Runtime, now_ms: u64) bool {
+        return switch (self.storage) {
+            .persistent, .temporary => true,
+            .full => if (self.storage_retry_ms) |at| now_ms >= at else true,
+            .failed => false,
+        };
+    }
+
+    fn deadline(self: *const Runtime, now_ms: u64) ?u64 {
+        if (!self.available or !self.bound or self.refused) return null;
+        var next: ?u64 = if (self.polling()) self.next_poll_ms else null;
+        for (std.enums.values(Work)) |work| {
+            const item = self.items.get(work);
+            if (!item.pending or item.running != null) continue;
+            if (item.retry_at) |at| next = if (next) |value| @min(value, at) else at;
+        }
+        if (self.storage == .full) if (self.storage_retry_ms) |at| {
+            next = if (next) |value| @min(value, at) else at;
+        };
+        if (next) |at| return @max(at, now_ms);
+        return null;
+    }
+
+    pub fn jobIdentity(self: *const Runtime) ?JobIdentity {
+        const owner = self.owner_id orelse return null;
+        const scope = self.account_scope orelse return null;
+        return .{ .epoch = self.identity_epoch, .scope = scope, .owner = owner, .floor = self.revision_floor };
+    }
+
+    fn syncAllowed(self: *const Runtime) bool {
+        return self.available and self.bound and !self.refused and self.storage != .failed;
+    }
+
+    /// The next sync-lane request, one at a time, in this order.
+    fn beginSync(self: *Runtime, now_ms: u64) ?SyncStart {
+        if (!self.syncAllowed()) return null;
+        for ([_]Work{ .me_check, .rebuild, .unread_refresh, .list_backfill }) |work| {
+            if (!self.due(work, now_ms)) continue;
+            const identity = self.jobIdentity();
+            if (work != .me_check and identity == null) continue;
+            if (work != .me_check and work != .unread_refresh and !self.writable(now_ms)) continue;
+            if (work == .list_backfill and !self.head_known) {
+                self.items.getPtr(work).pending = false;
+                continue;
+            }
+            const id = self.nextId() orelse return null;
+            const item = self.items.getPtr(work);
+            item.pending = false;
+            item.running = id;
+            return .{ .id = id, .identity = identity, .work = switch (work) {
+                .me_check => .me_check,
+                .rebuild => .rebuild,
+                .unread_refresh => .unread_refresh,
+                .list_backfill => .{ .list_backfill = .{ .limit = self.backfill_limit, .by_time = self.backfill_by_time } },
+                else => unreachable,
+            } };
+        }
+        return null;
+    }
+
+    fn runningWork(self: *const Runtime, id: u64) ?Work {
+        for (std.enums.values(Work)) |work| if (self.items.get(work).running == id) return work;
+        return null;
+    }
+
+    fn succeed(self: *Runtime, work: Work) void {
+        self.items.getPtr(work).* = .{ .pending = self.items.get(work).pending };
+        // Connectivity is back: every transport delay goes, a content one stays.
+        for (std.enums.values(Work)) |other| {
+            const item = self.items.getPtr(other);
+            if (!item.content) {
+                item.failures = 0;
+                item.retry_at = null;
+            }
+        }
+        switch (work) {
+            .me_check => self.health.set(.me, .ok),
+            .unread_refresh => self.health.set(.unread, .ok),
+            .head_pull => self.health.set(.pull, .ok),
+            else => {},
+        }
+        if (self.healthy()) self.diagnostic = null;
+    }
+
+    fn healthy(self: *const Runtime) bool {
+        for (std.enums.values(Health)) |item| if (self.health.get(item) == .failed) return false;
+        return true;
+    }
+
+    fn fail(self: *Runtime, now_ms: u64, work: Work, failure: Failure) void {
+        const item = self.items.getPtr(work);
+        switch (failure) {
+            .refused => {
+                self.refused = true;
+                self.next_poll_ms = null;
+                return;
+            },
+            .storage => {
+                // The mirror's own trouble: the work backs off, at least
+                // until writes resume, and the connection state is untouched.
+                item.pending = true;
+                item.failures +|= 1;
+                item.content = true;
+                var at = now_ms +| Limits.retry_ms[@min(item.failures, Limits.retry_ms.len) - 1];
+                if (self.storage == .full) if (self.storage_retry_ms) |until| {
+                    at = @max(at, until);
+                };
+                item.retry_at = at;
+                return;
+            },
+            else => {},
+        }
+        // The user asked for one page back; asking again is theirs.
+        if (work == .list_backfill) {
+            item.pending = false;
+            return;
+        }
+        item.pending = true;
+        item.failures +|= 1;
+        item.content = failure == .content;
+        var delay = Limits.retry_ms[@min(item.failures, Limits.retry_ms.len) - 1];
+        if (failure == .transport) if (failure.transport.retry_after_s) |seconds| {
+            delay = @max(delay, @min(@as(u64, seconds) * 1000, Limits.retry_after_max_ms));
+        };
+        item.retry_at = now_ms +| delay;
+        const diagnostic: ?Diagnostic = switch (failure) {
+            .transport => |value| value.diagnostic,
+            .content => |value| value,
+            else => null,
+        };
+        switch (work) {
+            .me_check => self.health.set(.me, .failed),
+            .unread_refresh => self.health.set(.unread, .failed),
+            .head_pull => self.health.set(.pull, .failed),
+            else => return,
+        }
+        self.diagnostic = diagnostic;
+    }
+
+    fn completeSync(self: *Runtime, now_ms: u64, wall_ms: u64, id: u64, result: SyncResult) std.mem.Allocator.Error!bool {
+        const work = self.runningWork(id) orelse return false;
+        self.items.getPtr(work).running = null;
+        switch (result) {
+            .failed => |failure| {
+                self.fail(now_ms, work, failure);
+                // An unknown cursor: is this still the same member?
+                if (failure == .not_found and work == .list_backfill) {
+                    self.causes.insert(.tail_404);
+                    self.want(.me_check, true);
+                }
+            },
+            .me => |me| {
+                self.succeed(work);
+                try self.confirm(me.id);
+            },
+            .rebuilt => |revision| {
+                self.succeed(work);
+                self.writeTook(now_ms);
+                self.revision_floor = @max(self.revision_floor, revision);
+                self.head_known = false;
+                self.history_complete = false;
+                // A list read before the rebuild shows what it emptied,
+                // and would make the old head known again.
+                self.list_id = null;
+                self.want(.head_pull, true);
+                self.list_dirty = true;
+            },
+            .unread => |unread| {
+                self.succeed(work);
+                self.synced_at_ms = wall_ms;
+                try self.by_peer.resize(self.allocator, unread.by_peer.len);
+                @memcpy(self.by_peer.items, unread.by_peer);
+                self.normalizeSelfUnread();
+                self.unread_total = unread.total;
+                self.list_dirty = true;
+            },
+            .backfill => |page| {
+                self.succeed(work);
+                if (page.commit.stored) self.writeTook(now_ms);
+                _ = try self.noteCommit(page.commit);
+                self.backfill_limit = page.limit;
+                self.k +|= Limits.list_page;
+                self.list_dirty = true;
+            },
+        }
+        try self.rebuildRows();
+        return true;
+    }
+
+    /// The member `/me` answered with: the same one settles the causes it
+    /// was asked for, another one is an identity change.
+    pub fn confirmMember(self: *Runtime, binding: u64, member: Id) std.mem.Allocator.Error!bool {
+        if (!self.accepts(binding) or self.refused) return false;
+        try self.confirm(member);
+        try self.rebuildRows();
+        return true;
+    }
+
+    fn confirm(self: *Runtime, member: Id) std.mem.Allocator.Error!void {
+        const same = if (self.owner_id) |*owner| owner.eql(member.slice()) else false;
+        if (same) self.settleCauses() else try self.establish(member);
+        self.causes = .initEmpty();
+    }
+
+    /// `/me` answered with the member already known.
+    fn settleCauses(self: *Runtime) void {
+        if (self.causes.contains(.head_404)) self.want(.rebuild, true);
+        if (self.causes.contains(.tail_404)) self.backfill_by_time = true;
+        if (self.causes.contains(.sender_mismatch)) {
+            for (self.suspect.items) |id| {
+                for (self.confirmed.items) |*seen| {
+                    if (seen.eql(id.slice())) break;
+                } else self.confirmed.append(self.allocator, id) catch {};
+            }
+            self.suspect.clearRetainingCapacity();
+            self.want(.head_pull, true);
+        }
+    }
+
+    /// The member is new to this binding, or another one: everything of the
+    /// previous identity goes, and the new one syncs at once.
+    fn establish(self: *Runtime, owner: Id) std.mem.Allocator.Error!void {
+        const pull_ok = self.health.get(.me);
+        self.clearIdentity();
+        self.health.set(.me, pull_ok);
+        self.owner_id = owner;
+        if (self.service) |service| self.account_scope = accountScope(service, owner.slice());
+        self.list_dirty = true;
+        self.want(.head_pull, true);
+        self.want(.unread_refresh, true);
+        self.normalizeSelfUnread();
+    }
+
+    fn beginForward(self: *Runtime, now_ms: u64) ?ForwardStart {
+        if (!self.syncAllowed() or !self.writable(now_ms)) return null;
+        if (!self.due(.head_pull, now_ms)) return null;
+        // `/me` first: after a poll tick, a 404 or a sender mismatch.
+        const me = self.items.get(.me_check);
+        if (me.pending or me.running != null) return null;
+        // Then a rebuild the 404 asked for: the head it replaces would only
+        // be refused again.
+        const rebuild = self.items.get(.rebuild);
+        if (rebuild.pending or rebuild.running != null) return null;
+        const identity = self.jobIdentity() orelse return null;
+        const id = self.nextId() orelse return null;
+        const item = self.items.getPtr(.head_pull);
+        item.pending = false;
+        item.running = id;
+        self.forward_id = id;
+        return .{ .id = id, .identity = identity };
+    }
+
+    fn forwardCommitted(self: *Runtime, id: u64, revision: u64) std.mem.Allocator.Error!bool {
+        if (self.forward_id != id) return false;
+        self.revision_floor = @max(self.revision_floor, revision);
+        const first = !self.head_known;
+        self.head_known = true;
+        self.initial_failed = false;
+        self.list_dirty = true;
+        return first;
+    }
+
+    fn completeForward(self: *Runtime, now_ms: u64, wall_ms: u64, id: u64, result: ForwardResult) std.mem.Allocator.Error!bool {
+        if (self.forward_id != id) return false;
+        self.forward_id = null;
+        self.items.getPtr(.head_pull).running = null;
+        const advanced = try self.noteCommit(result.commit);
+        if (advanced or (result.failure == null and result.commit.mismatch.len == 0)) self.writeTook(now_ms);
+        if (result.commit.received) self.want(.unread_refresh, true);
+        if (result.commit.mismatch.len != 0) {
+            // No progress, and no delay: `/me` decides, then this runs again.
+            self.items.getPtr(.head_pull).pending = true;
+        } else if (result.failure) |failure| {
+            if (failure == .not_found) {
+                self.causes.insert(.head_404);
+                self.want(.me_check, true);
+                self.items.getPtr(.head_pull).pending = true;
+            } else if (advanced and (failure == .transport)) {
+                // Progress before the break: go on at once.
+                self.items.getPtr(.head_pull).pending = true;
+            } else {
+                self.fail(now_ms, .head_pull, failure);
+                if (!self.head_known) self.initial_failed = true;
+            }
+        } else {
+            self.succeed(.head_pull);
+            self.last_pull_ms = now_ms;
+            self.synced_at_ms = wall_ms;
+            if (result.complete) {
+                // An empty answer on an empty mirror: there is no history.
+                self.head_known = true;
+                self.initial_failed = false;
+            }
+        }
+        if (result.commit.stored or result.commit.mismatch.len != 0) self.list_dirty = true;
+        try self.rebuildRows();
+        return true;
+    }
+
+    /// What a commit says about the scope. Returns whether it stored anything.
+    fn noteCommit(self: *Runtime, commit: CommitFacts) std.mem.Allocator.Error!bool {
+        self.revision_floor = @max(self.revision_floor, commit.revision);
+        if (commit.ahead) self.want(.head_pull, true);
+        if (commit.mismatch.len != 0) {
+            for (commit.mismatch) |id| {
+                for (self.suspect.items) |*seen| {
+                    if (seen.eql(id.slice())) break;
+                } else try self.suspect.append(self.allocator, id);
+            }
+            self.causes.insert(.sender_mismatch);
+            self.want(.me_check, true);
+        }
+        if (commit.stored) self.list_dirty = true;
+        return commit.stored;
+    }
+
+    fn observed(self: *Runtime, epoch: u64, commit: CommitFacts) std.mem.Allocator.Error!bool {
+        if (epoch != self.identity_epoch) return false;
+        _ = try self.noteCommit(commit);
+        return false;
+    }
+
+    fn beginList(self: *Runtime) ?ListStart {
+        if (!self.available or !self.bound or self.list_id != null or !self.list_dirty) return null;
+        if (self.account_scope == null and self.owner_probed) {
+            self.list_dirty = false;
+            return null;
+        }
+        const id = self.nextId() orelse return null;
+        self.list_id = id;
+        self.list_dirty = false;
+        if (self.account_scope == null) self.owner_probed = true;
+        return .{ .id = id, .epoch = self.identity_epoch, .scope = self.account_scope, .k = self.k, .viewing = self.viewing };
+    }
+
+    fn completeList(self: *Runtime, id: u64, result: ListResult) std.mem.Allocator.Error!bool {
+        if (self.list_id != id) return false;
+        self.list_id = null;
+        switch (result) {
+            .failed => {},
+            .owner => |owner| {
+                // The member this connection had: its mirror shows, and
+                // nothing syncs until /me confirms or replaces it.
+                if (owner) |member| if (self.owner_id == null) {
+                    try self.establish(member);
+                    self.causes.insert(.poll_tick);
+                    self.want(.me_check, true);
+                };
+            },
+            .list => |list| {
+                try self.summaries.resize(self.allocator, list.rows.len);
+                @memcpy(self.summaries.items, list.rows);
+                self.total = list.total;
+                self.head_known = list.head_known or self.head_known;
+                self.history_complete = list.history_complete;
+                self.reset_revision = list.reset_revision;
+                self.revision_floor = @max(self.revision_floor, list.revision);
+                self.viewing_revision = list.viewing_revision;
+                self.list_loaded = true;
+            },
+        }
+        try self.rebuildRows();
+        return true;
+    }
+
+    fn setStorage(self: *Runtime, storage: Storage) bool {
+        if (self.storage == storage) return false;
+        self.storage = storage;
+        self.storage_retry_ms = null;
+        return true;
+    }
+
+    /// Application paused writes for space until this time.
+    pub fn pauseWrites(self: *Runtime, until_ms: u64) void {
+        if (self.storage != .full) self.storage_resume = self.storage;
+        self.storage = .full;
+        self.storage_retry_ms = until_ms;
+    }
+
+    /// A write that waited for the pause took: there is space again. One
+    /// that failed for space renewed the pause before its result came, so it
+    /// is still ahead.
+    fn writeTook(self: *Runtime, now_ms: u64) void {
+        if (self.storage != .full) return;
+        if (self.storage_retry_ms) |at| if (now_ms < at) return;
+        self.storage = self.storage_resume;
+        self.storage_retry_ms = null;
+    }
+
+    /// The user's retry: every delay goes, content ones too, and the
+    /// identity, the forward sync and the count run at once.
+    fn retry(self: *Runtime, now_ms: u64, binding: u64) CommandOutcome {
+        if (!self.available) return .unavailable;
+        if (!self.accepts(binding)) return .rejected;
+        self.refused = false;
+        for (std.enums.values(Work)) |work| {
+            const item = self.items.getPtr(work);
+            item.failures = 0;
+            item.content = false;
+            item.retry_at = null;
+        }
+        self.causes.insert(.poll_tick);
+        self.want(.me_check, true);
+        self.want(.head_pull, true);
+        self.want(.unread_refresh, true);
+        self.next_poll_ms = now_ms +| Limits.poll_interval_ms;
+        if (self.storage == .full) self.storage_retry_ms = now_ms;
+        return .accepted;
+    }
+
+    /// More conversations: the next rows kept locally, else one page of the
+    /// global list going back.
+    fn loadEarlier(self: *Runtime, binding: u64) CommandOutcome {
+        if (!self.available) return .unavailable;
+        if (!self.accepts(binding) or self.refused or !self.head_known) return .rejected;
+        if (self.total > self.k) {
+            self.k +|= Limits.list_page;
+            self.list_dirty = true;
+            return .accepted;
+        }
+        if (self.history_complete) return .rejected;
+        self.want(.list_backfill, true);
+        return .accepted;
+    }
+
+    fn hasEarlier(self: *const Runtime) bool {
+        return self.head_known and (self.total > self.k or !self.history_complete);
+    }
+
+    fn admitConversation(self: *const Runtime, binding: u64, peer: []const u8) Admission {
+        if (!self.available or !self.bound) return .unavailable;
+        if (binding != self.binding) return .stale_binding;
+        if (self.refused) return .forbidden;
+        if (self.storage == .failed) return .failed;
+        if (!self.knowsPeer(binding, peer)) return .unknown_peer;
+        if (self.head_known) return .run;
+        return if (self.initial_failed) .failed else .hold;
+    }
+
+    fn viewConversation(self: *Runtime, binding: u64, peer: []const u8) std.mem.Allocator.Error!bool {
+        if (!self.accepts(binding)) return false;
+        const id = Id.init(peer) catch return false;
+        if (self.viewing) |*current| if (current.eql(peer)) return false;
+        self.viewing = id;
+        self.viewing_revision = null;
+        self.list_dirty = true;
+        try self.rebuildRows();
+        return true;
+    }
+
+    /// Whether a Renderer request about this conversation may name it: one
+    /// the list shows, an unread sender, a member of the directory, or `me`.
+    pub fn knowsPeer(self: *const Runtime, binding: u64, peer: []const u8) bool {
+        if (!self.accepts(binding)) return false;
+        if (std.mem.eql(u8, peer, self_peer_id)) return true;
+        for (self.summaries.items) |*row| if (row.peer.id.eql(peer)) return true;
+        for (self.by_peer.items) |*entry| if (entry.peer.id.eql(peer)) return true;
+        for (self.directory.items) |*member| if (member.id.eql(peer)) return true;
+        if (self.viewing) |*viewing| if (viewing.eql(peer)) return true;
+        return false;
+    }
+
+    /// Where a message to this conversation goes: `me` or the member's id.
+    fn sendTarget(self: *const Runtime, binding: u64, peer: []const u8) ?Id {
+        if (!self.knowsPeer(binding, peer) or self.refused) return null;
+        if (self.owner_id) |*owner| if (owner.eql(peer)) return Id.init(self_peer_id) catch unreachable;
+        return Id.init(peer) catch null;
+    }
+
+    fn recordPeople(self: *Runtime, binding: u64, members: []const Member) std.mem.Allocator.Error!bool {
+        if (!self.accepts(binding)) return false;
+        try self.directory.resize(self.allocator, 0);
+        for (members) |member| {
+            if (self.owner_id) |*owner| if (owner.eql(member.id.slice())) continue;
+            try self.directory.append(self.allocator, member);
+        }
+        return false;
     }
 
     pub fn recordDetail(self: *Runtime, binding: u64, requested: Id, canonical: ?Id) bool {
         if (!self.accepts(binding)) return false;
-        self.verified_task = if (self.account_scope != null and self.state != .reauthorize and canonical != null)
+        self.verified_task = if (self.account_scope != null and !self.refused and canonical != null)
             .{ .requested = requested, .canonical = canonical.? }
         else
             null;
         return self.verified_task != null;
     }
 
-    fn normalizeSelfUnread(self: *Runtime) bool {
-        const owner = self.owner_id orelse return false;
-        if (owner.eql(self_peer_id)) return false;
+    /// MetaTeam counts what the user sent themself under their own id;
+    /// here it is the `me` conversation.
+    fn normalizeSelfUnread(self: *Runtime) void {
+        const owner = self.owner_id orelse return;
+        if (owner.eql(self_peer_id)) return;
         for (self.by_peer.items, 0..) |*entry, i| {
             if (!entry.peer.id.eql(owner.slice())) continue;
             for (self.by_peer.items) |*other| {
@@ -2386,45 +2861,44 @@ pub const Runtime = struct {
                 other.unread +|= entry.unread;
                 if (entry.last_at_ms) |at| other.last_at_ms = @max(other.last_at_ms orelse 0, at);
                 _ = self.by_peer.swapRemove(i);
-                return true;
+                return;
             }
             entry.peer = selfPeer(entry.peer);
-            return true;
+            return;
         }
-        return false;
     }
 
-    /// Where a reply in this conversation goes: `me`, or the member's exact
-    /// username as MetaTeam reported it. Null when the list does not know
-    /// the conversation or MetaTeam gave no username.
-    pub fn peerAddress(self: *const Runtime, binding: u64, peer: []const u8) ?Address {
-        if (!self.accepts(binding)) return null;
-        if (std.mem.eql(u8, peer, self_peer_id)) return .self;
-        if (self.summaryIndex(peer)) |index| if (self.summaries.items[index].peer.username) |username| return .{ .member = username };
-        if (self.unreadOf(peer)) |entry| if (entry.peer.username) |username| return .{ .member = username };
+    fn unreadOf(self: *const Runtime, peer: []const u8) ?*const PeerUnread {
+        for (self.by_peer.items) |*entry| if (entry.peer.id.eql(peer)) return entry;
         return null;
     }
 
-    /// A conversation page the user read keeps the list's summary current
-    /// and marks whose page is open. A failed read changes nothing here: its
-    /// outcome belongs to that request alone.
-    pub fn completeConversation(self: *Runtime, binding: u64, peer: []const u8, kind: ConversationPageKind, messages: []const Message, known_username: ?Name) std.mem.Allocator.Error!bool {
-        if (!self.accepts(binding)) return false;
-        self.viewing = Id.init(peer) catch null;
-        if (kind != .before and messages.len != 0) {
-            if (openedSummary(peer, &messages[messages.len - 1], known_username)) |summary| try self.keepSummary(summary, true);
-        }
-        try self.rebuild();
-        return true;
-    }
-
-    /// The most recent activity may come from an unread notification or
-    /// from a locally saved message.
-    fn rebuild(self: *Runtime) std.mem.Allocator.Error!void {
+    /// The local rows, the unread senders without one, and the open
+    /// conversation, by latest activity.
+    fn rebuildRows(self: *Runtime) std.mem.Allocator.Error!void {
         self.rows.clearRetainingCapacity();
         if (!self.bound) return;
+        for (self.summaries.items) |*row| {
+            const unread = self.unreadOf(row.peer.id.slice());
+            const viewing = if (self.viewing) |*id| id.eql(row.peer.id.slice()) else false;
+            try self.rows.append(self.allocator, .{
+                .peerId = row.peer.id.slice(),
+                .name = row.peer.name.slice(),
+                .username = if (row.peer.username) |*name| name.slice() else if (unread) |entry| if (entry.peer.username) |*name| name.slice() else null else null,
+                .unread = .{ .value = if (unread) |entry| entry.unread else 0 },
+                .latest = .{
+                    .id = row.latest_id.slice(),
+                    .direction = row.direction,
+                    .preview = row.preview.slice(),
+                    .sentAtMs = .{ .value = row.latest_at_ms },
+                    .unavailable = row.unusable,
+                },
+                .lastAtMs = if (unread) |entry| if (entry.last_at_ms) |at| U64{ .value = at } else null else null,
+                .revision = .{ .value = @max(if (viewing) self.viewing_revision orelse row.revision else row.revision, self.reset_revision) },
+            });
+        }
         for (self.by_peer.items) |*entry| {
-            if (entry.unread == 0 or self.summaryIndex(entry.peer.id.slice()) != null) continue;
+            if (entry.unread == 0 or self.rowIndex(entry.peer.id.slice()) != null) continue;
             try self.rows.append(self.allocator, .{
                 .peerId = entry.peer.id.slice(),
                 .name = entry.peer.name.slice(),
@@ -2432,19 +2906,22 @@ pub const Runtime = struct {
                 .unread = .{ .value = entry.unread },
                 .latest = null,
                 .lastAtMs = if (entry.last_at_ms) |at| .{ .value = at } else null,
+                .revision = .{ .value = self.viewedRevision(entry.peer.id.slice()) },
             });
         }
-        for (self.summaries.items) |*summary| {
-            const unread = self.unreadOf(summary.peer.id.slice());
+        // The open conversation is always there, kept locally or not.
+        if (self.viewing) |*viewing| if (self.rowIndex(viewing.slice()) == null) {
+            const member = self.memberOf(viewing.slice());
             try self.rows.append(self.allocator, .{
-                .peerId = summary.peer.id.slice(),
-                .name = summary.peer.name.slice(),
-                .username = if (summary.peer.username) |*name| name.slice() else if (unread) |entry| if (entry.peer.username) |*name| name.slice() else null else null,
-                .unread = .{ .value = if (unread) |entry| entry.unread else 0 },
-                .latest = .{ .id = summary.latest.id.slice(), .direction = summary.latest.direction, .preview = summary.latest.preview.slice(), .sentAtMs = .{ .value = summary.latest.sent_at_ms } },
-                .lastAtMs = if (unread) |entry| if (entry.last_at_ms) |at| U64{ .value = at } else null else null,
+                .peerId = viewing.slice(),
+                .name = if (member) |m| m.name.slice() else viewing.slice(),
+                .username = if (member) |m| if (m.username) |*name| name.slice() else null else null,
+                .unread = .{ .value = 0 },
+                .latest = null,
+                .lastAtMs = null,
+                .revision = .{ .value = self.viewedRevision(viewing.slice()) },
             });
-        }
+        };
         std.mem.sort(ConversationView, self.rows.items, {}, struct {
             fn time(row: ConversationView) u64 {
                 return @max(if (row.lastAtMs) |v| v.value else 0, if (row.latest) |v| v.sentAtMs.value else 0);
@@ -2458,25 +2935,104 @@ pub const Runtime = struct {
         }.less);
     }
 
+    fn viewedRevision(self: *const Runtime, peer: []const u8) u64 {
+        const viewing = if (self.viewing) |*id| id.eql(peer) else false;
+        return @max(if (viewing) self.viewing_revision orelse 0 else 0, self.reset_revision);
+    }
+
+    fn memberOf(self: *const Runtime, peer: []const u8) ?*const Member {
+        for (self.directory.items) |*member| if (member.id.eql(peer)) return member;
+        return null;
+    }
+
+    fn rowIndex(self: *const Runtime, peer: []const u8) ?usize {
+        for (self.rows.items, 0..) |*row, index| if (std.mem.eql(u8, row.peerId, peer)) return index;
+        return null;
+    }
+
     pub fn view(self: *const Runtime) View {
-        const counted = self.bound and (self.state == .ready or self.state == .@"unreachable");
+        const current = self.state();
+        const counted = self.bound and (current == .ready or current == .@"unreachable" or current == .checking);
         return .{
             .binding = .{ .value = self.binding },
-            .state = self.state,
+            .state = current,
+            .storage = self.storage,
+            .foreground = self.active,
             .accountScope = if (self.account_scope) |*scope| scope else null,
             .unreadTotal = if (counted) if (self.unread_total) |total| U64{ .value = total } else null else null,
             .syncedAtMs = if (self.synced_at_ms) |at| U64{ .value = at } else null,
             .conversations = self.rows.items,
             .conversationsLoaded = self.list_loaded,
-            .loadingConversations = self.list_id != null,
-            .hasEarlier = self.has_earlier,
-            .diagnostic = if (self.state == .@"unreachable") self.diagnostic else null,
+            .loadingConversations = self.items.get(.list_backfill).running != null or self.items.get(.list_backfill).pending,
+            .hasEarlier = self.hasEarlier(),
+            .diagnostic = if (current == .@"unreachable") self.diagnostic else null,
         };
     }
 };
 
 // ---------------------------------------------------------------------------
-// Renderer command results.
+// The Renderer projection and command results.
+
+pub const LatestView = struct {
+    id: []const u8,
+    /// Null for a message this client cannot show.
+    direction: ?Direction,
+    preview: []const u8,
+    sentAtMs: U64,
+    unavailable: ?UnusableReason,
+};
+
+pub const ConversationView = struct {
+    peerId: []const u8,
+    username: ?[]const u8,
+    name: []const u8,
+    /// MetaTeam's own count, never a local one.
+    unread: U64,
+    latest: ?LatestView,
+    /// When their latest unread message arrived, from the unread facts.
+    lastAtMs: ?U64,
+    /// Grows whenever anything shown in this conversation changes; the
+    /// open conversation reads `changes` from the revision it holds.
+    revision: U64,
+};
+
+/// Borrowed, key-free and URL-free projection; serialize from the main thread.
+pub const View = struct {
+    accountScope: ?[]const u8 = null,
+    binding: U64,
+    state: State,
+    storage: Storage,
+    /// The application is in the foreground: only then is anything marked read.
+    foreground: bool,
+    unreadTotal: ?U64,
+    syncedAtMs: ?U64,
+    conversations: []const ConversationView,
+    conversationsLoaded: bool,
+    loadingConversations: bool,
+    hasEarlier: bool,
+    diagnostic: ?Diagnostic,
+};
+
+pub const PageKind = enum { latest, before, changes };
+
+/// A Renderer read of one conversation page. Borrowed for the call.
+pub const ConversationRequest = struct {
+    binding: u64,
+    request_id: u64,
+    peer: []const u8,
+    kind: PageKind,
+    /// For `before`: the oldest message the Renderer holds.
+    anchor: ?[]const u8 = null,
+    /// For `changes`: the revision the Renderer holds.
+    since: ?u64 = null,
+};
+
+/// A Renderer read of one linked task. Borrowed for the call.
+pub const TaskRequest = struct {
+    binding: u64,
+    request_id: u64,
+    task: []const u8,
+};
 
 pub const RecipientView = struct {
     peerId: []const u8,
@@ -2485,19 +3041,24 @@ pub const RecipientView = struct {
     readAtMs: ?U64,
 };
 
+pub const MessageKind = enum { message, unavailable };
+
 pub const MessageView = struct {
     id: []const u8,
-    direction: Direction,
-    fromPeerId: []const u8,
-    fromName: []const u8,
+    kind: MessageKind,
+    /// For `unavailable`: why it cannot be shown. It has no content.
+    unavailableReason: ?UnusableReason,
+    direction: ?Direction,
+    fromPeerId: ?[]const u8,
+    fromName: ?[]const u8,
     /// The agent that sent it ("client@host"), when an agent did.
     fromAgent: ?[]const u8,
-    /// Received and not read before this answer.
-    isNew: bool,
+    /// Received and not read, as last known here.
+    unread: bool,
     recipients: []const RecipientView,
     text: []const u8,
-    /// The text was cut to fit one Bridge result; only for a single message
-    /// larger than the whole result budget.
+    /// The text was cut: longer than one message's display bound, or than
+    /// one Bridge result.
     truncated: bool,
     sentAtMs: U64,
     taskIds: []const []const u8,
@@ -2510,11 +3071,15 @@ pub const ConversationPage = struct {
     requestId: U64,
     state: ConversationState,
     peerId: []const u8,
+    /// For `changes`, everything up to this revision is in; for the other
+    /// pages, the conversation's revision to read `changes` from.
+    revision: U64,
+    /// Oldest first.
     messages: []const MessageView,
-    /// More messages exist before the first one returned.
+    /// More messages exist before the first one returned, here or on MetaTeam.
     hasEarlier: bool,
-    /// For `after`: every newer message was returned. When false the
-    /// Renderer reloads the latest page instead of guessing the gap.
+    /// False when the Renderer must read `latest` again instead: the mirror
+    /// started over since its revision.
     complete: bool,
 };
 
@@ -2621,19 +3186,12 @@ pub const FileOpen = struct {
     state: FileOpenState,
 };
 
-/// Where a message goes: a conversation the list knows, or a member picked
-/// by username for a new one.
-pub const SendTarget = union(enum) {
-    /// A member's id or `me`.
-    peer: []const u8,
-    username: []const u8,
-};
-
-/// A Renderer request to send one message. Borrowed for the call.
+/// A Renderer request to send one message to a conversation it can name:
+/// one in the list, a member of the directory, or `me`. Borrowed for the call.
 pub const SendRequest = struct {
     binding: u64,
     request_id: u64,
-    to: SendTarget,
+    peer: []const u8,
     text: []const u8,
     /// The `X-Request-Id`; the Renderer sends it again only for a retry.
     request_key: []const u8,
@@ -2649,26 +3207,19 @@ pub const SendRequest = struct {
 /// - `superseded`: the Bridge connection ended before the answer.
 pub const SendState = enum { sent, stale_binding, unknown_peer, busy, superseded, unavailable, forbidden, not_found, rejected, failed };
 
-pub const ConversationRef = struct {
-    peerId: []const u8,
-    name: []const u8,
-};
-
 pub const SendResult = struct {
     binding: U64,
     requestId: U64,
     state: SendState,
-    /// The names MetaTeam reports it reached.
-    sent: []const []const u8,
-    /// For a message to a member picked by username: the conversation it
-    /// landed in, now in the list, when it could be told.
-    conversation: ?ConversationRef,
+    /// The message as MetaTeam took it, to show at once. It is not kept:
+    /// only the forward sync brings it into the mirror.
+    message: ?MessageView,
 };
 
 pub const MemberView = struct {
-    username: []const u8,
+    peerId: []const u8,
+    username: ?[]const u8,
     name: []const u8,
-    online: ?bool,
 };
 
 pub const PeopleState = enum { ready, stale_binding, superseded, unavailable, forbidden, not_found, failed };
@@ -2683,32 +3234,6 @@ pub const PeopleList = struct {
     requestId: U64,
     state: PeopleState,
     people: []const MemberView,
-};
-
-/// Application receives only these lifecycle capabilities, never the Control
-/// owner or a mutable aggregate pointer. All callbacks run on its thread.
-pub const Management = struct {
-    context: *anyopaque,
-    start_fn: *const fn (*anyopaque, bool) void,
-    bind_fn: *const fn (*anyopaque, u64, ?BindingKey) void,
-    binding_failed_fn: *const fn (*anyopaque, u64) void,
-    current_binding_fn: *const fn (*anyopaque) ?u64,
-    set_active_fn: *const fn (*anyopaque, u64, bool) void,
-    next_poll_fn: *const fn (*anyopaque) ?u64,
-    begin_poll_fn: *const fn (*anyopaque) ?u64,
-    messages_marked_read_fn: *const fn (*anyopaque, u64) void,
-    complete_poll_fn: *const fn (*anyopaque, u64, u64, u64, PollCompletion) void,
-    request_refresh_fn: *const fn (*anyopaque, u64, u64, bool) CommandOutcome,
-    request_earlier_fn: *const fn (*anyopaque, u64) CommandOutcome,
-    begin_list_fn: *const fn (*anyopaque) ?ListPreparation,
-    complete_list_fn: *const fn (*anyopaque, u64, u64, ListCompletion) void,
-    knows_peer_fn: *const fn (*anyopaque, u64, []const u8) bool,
-    record_detail_fn: *const fn (*anyopaque, u64, Id, ?Id) bool,
-    set_owner_fn: *const fn (*anyopaque, u64, Id) void,
-    accepts_fn: *const fn (*anyopaque, u64) bool,
-    peer_address_fn: *const fn (*anyopaque, u64, []const u8) ?Address,
-    complete_conversation_fn: *const fn (*anyopaque, u64, []const u8, ConversationPageKind, []const Message, ?Name) void,
-    stop_fn: *const fn (*anyopaque) void,
 };
 
 // ---------------------------------------------------------------------------
@@ -2754,15 +3279,61 @@ test "request URLs keep the key out and encode every value" {
     var writer = std.Io.Writer.fixed(&buffer);
     try writeUrl(&writer, "http://h.test/base", .unread);
     try testing.expectEqualStrings("http://h.test/base/open/v1/unread", writer.buffered());
+    const cases = [_]struct { Request, []const u8 }{
+        .{ .{ .messages = .{} }, "/open/v1/messages" },
+        .{ .{ .messages = .{ .after_id = "a b&c" } }, "/open/v1/messages?afterId=a%20b%26c" },
+        .{ .{ .messages = .{ .limit = 500 } }, "/open/v1/messages?limit=500" },
+        .{ .{ .messages = .{ .before_id = "9", .limit = 250 } }, "/open/v1/messages?beforeId=9&limit=250" },
+        .{ .{ .messages = .{ .before_ms = 1001, .limit = 500 } }, "/open/v1/messages?before=1001&limit=500" },
+        .{ .{ .messages = .{ .peer = "me", .limit = 50 } }, "/open/v1/messages?peer=me&limit=50" },
+        .{ .{ .messages = .{ .peer = "u 1", .after_ms = 9, .before_ms = 21, .limit = 50 } }, "/open/v1/messages?peer=u%201&after=9&before=21&limit=50" },
+        .{ .me, "/open/v1/me" },
+        .{ .people, "/open/v1/people" },
+        .{ .{ .send = .{ .body = "{}", .request_key = "k" } }, "/open/v1/messages" },
+        .{ .{ .read = .{ .body = "{}" } }, "/open/v1/read" },
+        .{ .{ .task = "13066" }, "/open/v1/tasks/13066" },
+    };
+    for (cases) |case| {
+        writer = .fixed(&buffer);
+        try writeUrl(&writer, "http://h.test", case[0]);
+        try testing.expectEqualStrings(case[1], writer.buffered()["http://h.test".len..]);
+    }
+}
+
+test "a message goes to one member id or to me, and is marked read up to one message" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeSendBody(&writer, "u-1", "hi");
+    try testing.expectEqualStrings(
+        \\{"to":["u-1"],"text":"hi"}
+    , writer.buffered());
     writer = .fixed(&buffer);
-    try writeUrl(&writer, "http://h.test", .{ .messages = .{ .peer = "a b&c", .before = "9", .limit = 50 } });
-    try testing.expectEqualStrings("http://h.test/open/v1/messages?peer=a%20b%26c&beforeId=9&limit=50", writer.buffered());
-    writer = .fixed(&buffer);
-    try writeUrl(&writer, "http://h.test", .{ .messages = .{ .peer = "me", .after = "10", .limit = 50 } });
-    try testing.expectEqualStrings("http://h.test/open/v1/messages?peer=me&afterId=10&limit=50", writer.buffered());
-    writer = .fixed(&buffer);
-    try writeUrl(&writer, "http://h.test", .{ .task = "13066" });
-    try testing.expectEqualStrings("http://h.test/open/v1/tasks/13066", writer.buffered());
+    try writeReadBody(&writer, self_peer_id, "m-9");
+    try testing.expectEqualStrings(
+        \\{"peer":"me","upTo":"m-9"}
+    , writer.buffered());
+    try testing.expectEqual(SendState.sent, sendState(201));
+    try testing.expectEqual(SendState.failed, sendState(null));
+    try testing.expectEqual(SendState.rejected, sendState(400));
+}
+
+test "the user and the members are read by id; the user is not a member to write to" {
+    const me = try parseMe(testing.allocator,
+        \\{"data":{"id":"b970","username":"wenlin","name":"Lin","org":{"id":"o1","name":"Team"}}}
+    );
+    try testing.expectEqualStrings("b970", me.id.slice());
+    try testing.expectEqualStrings("wenlin", me.username.?.slice());
+    try testing.expectError(error.InvalidResponse, parseMe(testing.allocator,
+        \\{"data":{"name":"no id"}}
+    ));
+    const people = try parsePeople(testing.allocator,
+        \\{"data":{"people":[{"id":"b970","username":"wenlin","name":"Lin"},{"id":"3c1f","username":"zhujian","name":"Zhu"},{"id":"3c1f","name":"again"},{"name":"no id"},{"id":7}]}}
+    , "b970");
+    defer testing.allocator.free(people);
+    try testing.expectEqual(@as(usize, 2), people.len);
+    try testing.expectEqualStrings("3c1f", people[0].id.slice());
+    try testing.expectEqualStrings("Zhu", people[0].name.slice());
+    try testing.expectEqualStrings("7", people[1].id.slice());
 }
 
 test "responses keep numeric and string ids as exact text" {
@@ -2775,22 +3346,6 @@ test "responses keep numeric and string ids as exact text" {
     try testing.expectEqualStrings("Ann", unread.by_peer[0].peer.name.slice());
     try testing.expectEqualStrings("18446744073709551615", unread.by_peer[1].peer.id.slice());
     try testing.expectEqualStrings("bob", unread.by_peer[1].peer.name.slice());
-
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":12,"time":1795428968292,"direction":"in","from":{"id":"u-1","name":"Ann"},"recipients":[{"id":"me","read":true}],"text":"hi","taskIds":[13066,"t-2"]},
-        \\ {"id":"m-13","time":"2026-11-23T10:00:00.5+08:00","direction":"out","from":{"id":"me"},"recipients":[{"id":"u-1"},{"id":"u-2","name":"Cy"}],"text":"group","unknown":{}}
-        \\]}}
-    );
-    defer messages.deinit();
-    try testing.expectEqual(@as(usize, 2), messages.items.len);
-    try testing.expectEqualStrings("12", messages.items[0].id.slice());
-    try testing.expectEqual(@as(u64, 1795428968292), messages.items[0].sent_at_ms);
-    try testing.expectEqualStrings("13066", messages.items[0].task_ids[0].slice());
-    try testing.expectEqualStrings("t-2", messages.items[0].task_ids[1].slice());
-    try testing.expectEqual(@as(usize, 1), messages.items[0].peers().len);
-    try testing.expectEqual(@as(usize, 2), messages.items[1].peers().len);
-    try testing.expectEqual(@as(u64, 1795399200500), messages.items[1].sent_at_ms);
 }
 
 test "unusable responses are rejected as a whole" {
@@ -2805,15 +3360,6 @@ test "unusable responses are rejected as a whole" {
         "{\"data\":{\"unread\":1,\"byPeer\":{}}}",
     };
     for (bad) |body| try testing.expectError(error.InvalidResponse, parseUnread(testing.allocator, body));
-    const bad_messages = [_][]const u8{
-        "{\"data\":{}}",
-        "{\"data\":{\"messages\":[{\"id\":1,\"time\":1,\"direction\":\"sideways\",\"from\":{\"id\":1},\"text\":\"\"}]}}",
-        "{\"data\":{\"messages\":[{\"id\":1,\"time\":\"yesterday\",\"direction\":\"in\",\"from\":{\"id\":1},\"text\":\"\"}]}}",
-        "{\"data\":{\"messages\":[{\"id\":1,\"time\":1,\"direction\":\"in\",\"from\":{\"id\":1}}]}}",
-        "{\"data\":{\"messages\":[{\"id\":1,\"time\":1,\"direction\":\"out\",\"from\":{\"id\":1},\"text\":\"x\"}]}}",
-        "{\"data\":{\"messages\":[{\"id\":\"a b\",\"time\":1,\"direction\":\"in\",\"from\":{\"id\":1},\"text\":\"\"}]}}",
-    };
-    for (bad_messages) |body| try testing.expectError(error.InvalidResponse, parseMessages(testing.allocator, body));
 }
 
 test "task details read only the fields shown" {
@@ -2886,134 +3432,21 @@ test "a linked id is a task, a shared file or a project, told apart by its field
     try testing.expectEqual(@as(u64, 3), listed.kind.project.file_tags[0].count);
 }
 
-test "a message goes to a username or to me, and its answer is typed" {
-    var buffer: [256]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try writeSendBody(&writer, .{ .member = try .init("ann") }, "hi \"there\"\n");
-    try testing.expectEqualStrings("{\"to\":[\"ann\"],\"text\":\"hi \\\"there\\\"\\n\"}", writer.buffered());
-    writer = .fixed(&buffer);
-    try writeSendBody(&writer, .self, "note");
-    try testing.expectEqualStrings("{\"to\":\"me\",\"text\":\"note\"}", writer.buffered());
-
-    try testing.expect(validRequestKey("0b6f7c2e-7d1a-4c55-9f0e-2a4b6c8d0e1f"));
-    for ([_][]const u8{ "", "short", "has space-1234", "a\r\nX-Evil:-1", "x" ** 65 }) |key| try testing.expect(!validRequestKey(key));
-    try testing.expect(sendableText(" ok "));
-    try testing.expect(!sendableText(" \r\n\t"));
-
-    try testing.expectEqual(SendState.sent, sendState(200));
-    try testing.expectEqual(SendState.forbidden, sendState(401));
-    try testing.expectEqual(SendState.forbidden, sendState(403));
-    try testing.expectEqual(SendState.not_found, sendState(404));
-    try testing.expectEqual(SendState.rejected, sendState(400));
-    try testing.expectEqual(SendState.rejected, sendState(422));
-    try testing.expectEqual(SendState.failed, sendState(500));
-    try testing.expectEqual(SendState.failed, sendState(null));
-
-    const names = try parseSent(testing.allocator, "{\"data\":{\"sent\":[\"Ann\",\"\",3,\"Bob\"]}}");
-    defer testing.allocator.free(names);
-    try testing.expectEqual(@as(usize, 2), names.len);
-    try testing.expectEqualStrings("Bob", names[1].slice());
-    const none = try parseSent(testing.allocator, "not json");
-    defer testing.allocator.free(none);
-    try testing.expectEqual(@as(usize, 0), none.len);
-
-    // A reply's address comes from what the list knows about the member.
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    var unread = try parseUnread(testing.allocator,
-        \\{"data":{"unread":2,"byPeer":[{"peer":{"id":"u-1","username":"ann","name":"Ann"},"unread":1},{"peer":{"id":"u-2","name":"Bob"},"unread":1}]}}
-    );
-    defer unread.deinit(testing.allocator);
-    _ = try runtime.completePoll(0, 1, runtime.beginPoll().?, .{ .unread = &unread });
-    const binding = runtime.binding;
-    try testing.expectEqualStrings("ann", runtime.peerAddress(binding, "u-1").?.member.slice());
-    try testing.expect(runtime.peerAddress(binding, "u-2") == null);
-    try testing.expect(runtime.peerAddress(binding, self_peer_id).? == .self);
-    try testing.expect(runtime.peerAddress(binding, "nobody") == null);
-    try testing.expect(runtime.peerAddress(binding + 1, "u-1") == null);
-}
-
-test "members are addressable by username, once each; a sent message's conversation is told from MetaTeam's newest message" {
-    const owner = try parseIdentity(testing.allocator, "{\"data\":{\"me\":{\"id\":42,\"name\":\"Ann\",\"username\":\"my_account\"}}}");
-    try testing.expectEqualStrings("42", owner.id.slice());
-    try testing.expectError(error.InvalidResponse, parseIdentity(testing.allocator, "{\"data\":{\"me\":{\"name\":\"Ann\"}}}"));
-    var people = try parsePeople(testing.allocator,
-        \\{"data":{"people":[{"name":"Ann","username":"my_account"},{"name":"Ann","username":"ann","role":"dev","online":true,"projects":["a"]},
-        \\ {"username":"bob"},{"name":"Ann twice","username":"ann"},{"name":"No username"},"bad",{"name":"Cy","username":"cy","online":"yes"}]}}
-    , owner);
-    defer people.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 3), people.items.len);
-    try testing.expectEqualStrings("Ann", people.items[0].name.slice());
-    try testing.expectEqual(@as(?bool, true), people.items[0].online);
-    try testing.expectEqualStrings("bob", people.items[1].name.slice());
-    try testing.expect(people.items[2].online == null);
-    try testing.expectEqualStrings("ann", people.items[0].username.slice());
-    try testing.expectError(error.InvalidResponse, parsePeople(testing.allocator, "{\"data\":{\"count\":0}}", owner));
-
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":1,"time":1,"direction":"out","from":{"id":"me"},"recipients":[{"id":"u-b","username":"Bob","name":"Bob"}],"text":"hi"},
-        \\ {"id":2,"time":2,"direction":"self","from":{"id":"u-me","username":"zj"},"text":"note"}
-        \\]}}
-    );
-    defer messages.deinit();
-    try testing.expectEqualStrings("u-b", conversationOf(messages.items[0..1], "bob").?.id.slice());
-    try testing.expectEqualStrings(self_peer_id, conversationOf(messages.items, "zj").?.id.slice());
-    try testing.expect(conversationOf(messages.items[1..], "somebody_else") == null);
-    try testing.expect(conversationOf(&.{}, "bob") == null);
-
-    // A sole recipient is the picked member only when MetaTeam named no
-    // username for them; a different username is someone else.
-    var others = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":3,"time":3,"direction":"out","from":{"id":"me"},"recipients":[{"id":"u-c","username":"cy"}],"text":"hi"},
-        \\ {"id":4,"time":4,"direction":"out","from":{"id":"me"},"recipients":[{"id":"u-d","name":"Dee"}],"text":"hi"}
-        \\]}}
-    );
-    defer others.deinit();
-    try testing.expect(conversationOf(others.items[0..1], "bob") == null);
-    try testing.expectEqualStrings("u-d", conversationOf(others.items[1..2], "bob").?.id.slice());
-}
-
-test "a newer message without a username keeps the one known for replies" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const binding = runtime.binding;
-    var first = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[{"id":1,"time":1,"direction":"in","from":{"id":"u-a","username":"ann","name":"Ann"},"text":"hi"}]}}
-    );
-    defer first.deinit();
-    _ = try runtime.completeConversation(binding, "u-a", .latest, first.items, null);
-    var second = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[{"id":2,"time":2,"direction":"in","from":{"id":"u-a","name":"Ann"},"text":"again"}]}}
-    );
-    defer second.deinit();
-    _ = try runtime.completeConversation(binding, "u-a", .after, second.items, null);
-    try testing.expectEqualStrings("again", runtime.view().conversations[0].latest.?.preview);
-    try testing.expectEqualStrings("ann", runtime.peerAddress(binding, "u-a").?.member.slice());
-    _ = try runtime.completeConversation(binding, "u-a", .after, second.items, null);
-    try testing.expectEqualStrings("ann", runtime.peerAddress(binding, "u-a").?.member.slice());
-}
-
 test "an instant JavaScript cannot represent drops an optional time and refuses a message time" {
     var unread = try parseUnread(testing.allocator,
         \\{"data":{"unread":1,"byPeer":[{"peer":{"id":"a"},"unread":1,"lastAt":8640000000000001}]}}
     );
     defer unread.deinit(testing.allocator);
     try testing.expect(unread.by_peer[0].last_at_ms == null);
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[{"id":1,"time":8640000000000000,"direction":"out","from":{"id":"me"},"recipients":[{"id":"a","readAt":99999999999999999}],"text":"x"}]}}
-    );
-    defer messages.deinit();
-    try testing.expect(messages.items[0].recipients[0].read);
-    try testing.expect(messages.items[0].recipients[0].read_at_ms == null);
-    try testing.expectError(error.InvalidResponse, parseMessages(testing.allocator,
-        \\{"data":{"messages":[{"id":1,"time":8640000000000001,"direction":"in","from":{"id":"a"},"text":"x"}]}}
-    ));
+    var result = try streamBody(.{},
+        \\{"data":{"messages":[{"id":1,"at":8640000000000000,"direction":"out","from":{"id":"me"},"recipients":[{"id":"a","readAt":99999999999999999}],"text":"x"},
+        \\{"id":2,"at":8640000000000001,"direction":"in","from":{"id":"a"},"text":"x"}]}}
+    , 4096);
+    defer result.stream.deinit();
+    defer result.batch.deinit();
+    try testing.expect(result.batch.entries[0].message.recipients[0].read);
+    try testing.expect(result.batch.entries[0].message.recipients[0].read_at_ms == null);
+    try testing.expectEqual(UnusableReason.invalid, result.batch.entries[1].unusable.reason);
     var detail = try parseDetail(testing.allocator, "{\"data\":{\"name\":\"t\",\"progress\":\"doing\",\"updatedAt\":18446744073709551615,\"lastNote\":{\"text\":\"n\",\"at\":9000000000000000}}}");
     defer detail.deinit();
     try testing.expect(detail.kind.task.updated_at_ms == null);
@@ -3327,337 +3760,395 @@ test "a send answers with one message; the shape around a list is required" {
     try testing.expectEqual(@as(usize, 2), empty.stream.unidentified);
 }
 
-fn testPeers(comptime id: []const u8) []const Peer {
-    return &struct {
-        const value = [1]Peer{.{ .id = Id.init(id) catch unreachable, .name = .truncated(id) }};
-    }.value;
-}
-
-fn testRecipients(comptime id: []const u8) []const Recipient {
-    return &struct {
-        const value = [1]Recipient{.{ .peer = testPeers(id)[0], .read = false, .read_at_ms = null }};
-    }.value;
-}
-
-fn testMessage(id: []const u8, at: u64, direction: Direction, comptime peer: []const u8, text: []const u8) Message {
-    const person = testPeers(peer);
-    const user: Peer = .{ .id = Id.init("u-self") catch unreachable, .name = .truncated("Me") };
-    return .{
-        .id = Id.init(id) catch unreachable,
-        .sent_at_ms = at,
-        .direction = direction,
-        .from = if (direction == .in) person[0] else user,
-        .recipients = if (direction == .in) &.{} else testRecipients(peer),
-        .text = text,
-        .task_ids = &.{},
-        .conversations = person,
-    };
-}
-
 const fingerprint_a: [64]u8 = @splat('a');
 const fingerprint_b: [64]u8 = @splat('b');
+const test_service: [32]u8 = @splat(7);
 
-test "binding, polling and backoff follow the results" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    try testing.expect(runtime.nextPoll() == null);
-    try testing.expect(try runtime.bind(1000, .{ .server_id = "s1", .fingerprint = fingerprint_a }));
-    const first = runtime.binding;
-    try testing.expectEqual(State.checking, runtime.state);
-    try testing.expectEqual(@as(?u64, 1000), runtime.nextPoll());
-    try testing.expect(!try runtime.bind(2000, .{ .server_id = "s1", .fingerprint = fingerprint_a }));
+/// A Product inbox driven only through its Application calls.
+const Driver = struct {
+    runtime: Runtime,
+    now: u64 = 1000,
 
-    var id = runtime.beginPoll().?;
-    try testing.expect(runtime.nextPoll() == null);
-    var by_peer = [_]PeerUnread{.{ .peer = .{ .id = try .init("u1"), .name = .truncated("Ann") }, .unread = 2 }};
-    const unread: Unread = .{ .total = 2, .by_peer = &by_peer };
-    try testing.expect(try runtime.completePoll(1000, 5, id, .{ .unread = &unread }));
-    try testing.expectEqual(State.ready, runtime.state);
-    try testing.expectEqual(@as(?u64, 11_000), runtime.nextPoll());
-    try testing.expectEqual(@as(u64, 2), runtime.view().unreadTotal.?.value);
-    try testing.expectEqual(@as(usize, 1), runtime.view().conversations.len);
-
-    for (Limits.retry_ms ++ [_]u64{300_000}) |delay| {
-        id = runtime.beginPoll().?;
-        try testing.expect(try runtime.completePoll(100_000, 6, id, .{ .failed = .{ .@"unreachable" = .{ .phase = .connect, .cause = .connect_failed, .elapsed = .under_1s } } }));
-        try testing.expectEqual(@as(?u64, 100_000 + delay), runtime.nextPoll());
+    fn init() Driver {
+        var driver: Driver = .{ .runtime = .init(testing.allocator) };
+        _ = driver.call(.{ .start = true });
+        return driver;
     }
-    // The last good count stays visible while the service is away.
-    try testing.expectEqual(State.@"unreachable", runtime.view().state);
-    try testing.expectEqual(@as(u64, 2), runtime.view().unreadTotal.?.value);
-    try testing.expect(runtime.view().diagnostic != null);
+    fn deinit(self: *Driver) void {
+        self.runtime.deinit();
+    }
+    fn call(self: *Driver, value: Call) bool {
+        return self.runtime.dispatch(value) catch unreachable;
+    }
+    fn bind(self: *Driver, fingerprint: [64]u8) u64 {
+        _ = self.call(.{ .bind = .{ .now_ms = self.now, .key = .{ .server_id = "s", .fingerprint = fingerprint, .service = test_service } } });
+        return self.runtime.binding;
+    }
+    fn tick(self: *Driver) void {
+        _ = self.call(.{ .tick = self.now });
+    }
+    fn sync(self: *Driver) ?SyncStart {
+        var out: ?SyncStart = null;
+        _ = self.call(.{ .begin_sync = .{ .now_ms = self.now, .out = &out } });
+        return out;
+    }
+    fn forward(self: *Driver) ?ForwardStart {
+        var out: ?ForwardStart = null;
+        _ = self.call(.{ .begin_forward = .{ .now_ms = self.now, .out = &out } });
+        return out;
+    }
+    fn completeSync(self: *Driver, start: SyncStart, result: SyncResult) void {
+        _ = self.call(.{ .complete_sync = .{ .now_ms = self.now, .wall_ms = 5, .id = start.id, .result = result } });
+    }
+    fn completeForward(self: *Driver, start: ForwardStart, result: ForwardResult) void {
+        _ = self.call(.{ .complete_forward = .{ .now_ms = self.now, .wall_ms = 5, .id = start.id, .result = result } });
+    }
+    fn me(self: *Driver, id: []const u8) void {
+        const start = self.sync().?;
+        std.debug.assert(start.work == .me_check);
+        self.completeSync(start, .{ .me = .{ .id = Id.init(id) catch unreachable, .username = null, .name = .truncated(id) } });
+    }
+    fn admit(self: *Driver, peer: []const u8) Admission {
+        var out: Admission = .unavailable;
+        _ = self.call(.{ .admit_conversation = .{ .binding = self.runtime.binding, .peer = peer, .out = &out } });
+        return out;
+    }
+    fn state(self: *const Driver) State {
+        return self.runtime.state();
+    }
+};
 
-    id = runtime.beginPoll().?;
-    try testing.expect(try runtime.completePoll(200_000, 7, id, .{ .failed = .reauthorize }));
-    try testing.expect(runtime.nextPoll() == null);
-    try testing.expect(runtime.view().unreadTotal == null);
-    try testing.expectEqual(CommandOutcome.accepted, runtime.requestRefresh(200_000, first, true));
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestRefresh(200_000, first + 1, true));
-
-    runtime.setActive(300_000, false);
-    try testing.expect(runtime.nextPoll() == null);
-
-    // A replaced connection starts over under a new binding.
-    try testing.expect(try runtime.bind(400_000, .{ .server_id = "s1", .fingerprint = fingerprint_b }));
-    try testing.expect(runtime.binding != first);
-    try testing.expectEqual(State.checking, runtime.state);
-    try testing.expect(runtime.view().unreadTotal == null);
-    try testing.expectEqual(@as(usize, 0), runtime.view().conversations.len);
-    try testing.expect(runtime.nextPoll() == null); // still in the background
-    runtime.setActive(400_100, true);
-    try testing.expectEqual(@as(?u64, 400_000), runtime.nextPoll());
-
-    try testing.expect(try runtime.bind(500_000, null));
-    try testing.expectEqual(State.unavailable, runtime.state);
-    try testing.expect(!try runtime.bind(500_000, null));
+fn unreadFact(total: u64, peer: []const u8, count: u64) Unread {
+    const entries = testing.allocator.alloc(PeerUnread, 1) catch unreachable;
+    entries[0] = .{ .peer = .{ .id = Id.init(peer) catch unreachable, .name = .truncated(peer) }, .unread = count };
+    return .{ .total = total, .by_peer = entries };
 }
 
-test "returning to the foreground keeps the next unread poll deadline" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const id = runtime.beginPoll().?;
-    const unread: Unread = .{ .total = 0, .by_peer = &.{} };
-    _ = try runtime.completePoll(1000, 1, id, .{ .unread = &unread });
-    runtime.setActive(2000, false);
-    runtime.setActive(10_998, true);
-    try testing.expectEqual(@as(?u64, 11_000), runtime.nextPoll());
-    runtime.setActive(10_999, false);
-    runtime.setActive(16_000, true);
-    try testing.expectEqual(@as(?u64, 11_000), runtime.nextPoll());
+test "a poll checks the identity first, then syncs forward and reads the count; ready once all three answered" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    try testing.expectEqual(State.checking, d.state());
+    d.tick();
+    // Nothing forward before /me.
+    try testing.expect(d.forward() == null);
+    d.me("u-1");
+    try testing.expect(d.runtime.account_scope != null);
+    const pull = d.forward().?;
+    try testing.expectEqualStrings("u-1", pull.identity.owner.slice());
+    var fact = unreadFact(2, "ann", 2);
+    defer fact.deinit(testing.allocator);
+    const unread = d.sync().?;
+    try testing.expect(unread.work == .unread_refresh);
+    d.completeSync(unread, .{ .unread = &fact });
+    try testing.expectEqual(State.checking, d.state());
+    d.completeForward(pull, .{ .complete = true });
+    try testing.expectEqual(State.ready, d.state());
+    try testing.expectEqual(@as(u64, 2), d.runtime.view().unreadTotal.?.value);
+    // The next round waits for the interval.
+    d.tick();
+    try testing.expect(d.sync() == null);
+    d.now += Limits.poll_interval_ms;
+    d.tick();
+    try testing.expect(d.sync().?.work == .me_check);
 }
 
-test "unread senders and cached conversations share one list without reading messages" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    var peers = [_]PeerUnread{.{ .peer = .{ .id = try .init("bob"), .name = .truncated("Bob") }, .unread = 1 }};
-    const unread: Unread = .{ .total = 1, .by_peer = &peers };
-    _ = try runtime.completePoll(0, 0, runtime.beginPoll().?, .{ .unread = &unread });
-    _ = runtime.requestRefresh(0, runtime.binding, false);
-    const first = runtime.beginList().?;
-    const ann = Summary{ .peer = .{ .id = try .init("ann"), .name = .truncated("Ann") }, .latest = .{ .id = try .init("4"), .direction = .in, .preview = .truncated("hello"), .sent_at_ms = 2 } };
-    _ = try runtime.completeList(0, first.id, .{ .page = .{ .summaries = &.{ann}, .has_earlier = true } });
-    try testing.expectEqual(@as(usize, 2), runtime.view().conversations.len);
-    _ = runtime.requestRefresh(0, runtime.binding, false);
-    try testing.expect(runtime.beginList() == null);
-    _ = runtime.requestEarlier(runtime.binding);
-    const earlier = runtime.beginList().?;
-    try testing.expect(earlier.anchor.?.peer.eql("ann"));
-    _ = try runtime.completeList(0, earlier.id, .{ .page = .{ .summaries = &.{}, .has_earlier = false } });
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestEarlier(runtime.binding));
+test "a failed health item makes the state unreachable, waits its delay and stays pending; any success clears transport delays only" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    const pull = d.forward().?;
+    const diagnostic: Diagnostic = .{ .phase = .connect, .cause = .connect_failed, .elapsed = .fromMilliseconds(5) };
+    d.completeForward(pull, .{ .failure = .{ .transport = .{ .diagnostic = diagnostic, .retry_after_s = 90 } } });
+    try testing.expectEqual(State.@"unreachable", d.state());
+    try testing.expectEqual(http.Cause.connect_failed, d.runtime.view().diagnostic.?.cause);
+    // Retry-After lifts the first delay from 30 s to 90 s.
+    d.now += 60_000;
+    try testing.expect(d.forward() == null);
+    d.now += 30_000;
+    try testing.expect(d.forward() != null);
 }
 
-test "an automatic refresh keeps the background rules; only an explicit retry passes them" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(false);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const binding = runtime.binding;
-    // In the background nothing is asked automatically.
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestRefresh(0, binding, false));
-    try testing.expect(!runtime.listPending());
-    runtime.setActive(0, true);
-    try testing.expectEqual(CommandOutcome.accepted, runtime.requestRefresh(0, binding, false));
-    runtime.list_requested = false;
-    // Inside a failure's retry delay, and while refused, it waits.
-    var id = runtime.beginPoll().?;
-    _ = try runtime.completePoll(1000, 1, id, .{ .failed = .{ .@"unreachable" = null } });
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestRefresh(1000 + Limits.retry_ms[0] - 1, binding, false));
-    try testing.expectEqual(CommandOutcome.accepted, runtime.requestRefresh(1000 + Limits.retry_ms[0], binding, false));
-    runtime.list_requested = false;
-    id = runtime.beginPoll().?;
-    _ = try runtime.completePoll(2000, 2, id, .{ .failed = .reauthorize });
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestRefresh(10_000_000, binding, false));
-    try testing.expectEqual(CommandOutcome.accepted, runtime.requestRefresh(2000, binding, true));
-    try testing.expectEqual(CommandOutcome.rejected, runtime.requestRefresh(2000, binding + 1, true));
+test "connectivity clears transport delays but not content ones; a fresh trigger skips a transport delay" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    const pull = d.forward().?;
+    d.completeForward(pull, .{ .failure = .{ .transport = .{} } });
+    // A send's trigger runs at once despite the delay.
+    _ = d.call(.{ .sent = d.runtime.binding });
+    const again = d.forward().?;
+    d.completeForward(again, .{ .failure = .{ .content = null } });
+    // A content failure stays: neither a fresh trigger nor a success elsewhere lifts it.
+    _ = d.call(.{ .sent = d.runtime.binding });
+    try testing.expect(d.forward() == null);
+    var fact = unreadFact(0, "ann", 0);
+    defer fact.deinit(testing.allocator);
+    const unread = d.sync().?;
+    d.completeSync(unread, .{ .unread = &fact });
+    try testing.expect(d.forward() == null);
+    // Only the user's retry does.
+    var outcome: CommandOutcome = .rejected;
+    _ = d.call(.{ .retry = .{ .now_ms = d.now, .binding = d.runtime.binding, .out = &outcome } });
+    try testing.expectEqual(CommandOutcome.accepted, outcome);
+    d.me("u-1");
+    try testing.expect(d.forward() != null);
 }
 
-test "reads during an unread poll schedule one follow-up within the foreground and retry rules" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const binding = runtime.binding;
-    const unread: Unread = .{ .total = 0, .by_peer = &.{} };
-
-    const old_poll = runtime.beginPoll().?;
-    runtime.messagesMarkedRead(binding);
-    runtime.messagesMarkedRead(binding);
-    try testing.expect(runtime.nextPoll() == null);
-    _ = try runtime.completePoll(100, 1, old_poll, .{ .unread = &unread });
-    runtime.setActive(100, false);
-    try testing.expect(runtime.nextPoll() == null);
-    runtime.setActive(101, true);
-    try testing.expect(runtime.nextPoll().? <= 101);
-    _ = try runtime.completePoll(102, 2, runtime.beginPoll().?, .{ .unread = &unread });
-    runtime.messagesMarkedRead(binding + 1);
-    try testing.expectEqual(@as(?u64, 102 + Limits.poll_interval_ms), runtime.nextPoll());
-
-    const failed_poll = runtime.beginPoll().?;
-    runtime.messagesMarkedRead(binding);
-    _ = try runtime.completePoll(103, 3, failed_poll, .{ .failed = .{ .@"unreachable" = null } });
-    try testing.expectEqual(@as(?u64, 103 + Limits.retry_ms[0]), runtime.nextPoll());
-    _ = try runtime.completePoll(104, 4, runtime.beginPoll().?, .{ .failed = .reauthorize });
-    runtime.messagesMarkedRead(binding);
-    try testing.expect(runtime.nextPoll() == null);
+test "a mirror failure backs the work off without touching the connection; only its delay or the user's retry ends it" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    var fact = unreadFact(0, "ann", 0);
+    defer fact.deinit(testing.allocator);
+    d.completeSync(d.sync().?, .{ .unread = &fact });
+    d.completeForward(d.forward().?, .{ .complete = true });
+    try testing.expectEqual(State.ready, d.state());
+    // A busy or refusing mirror: not again at once, and the state stays.
+    _ = d.call(.{ .sent = d.runtime.binding });
+    d.completeForward(d.forward().?, .{ .failure = .storage });
+    try testing.expectEqual(State.ready, d.state());
+    try testing.expect(d.forward() == null);
+    // Connectivity says nothing about the mirror: neither a success
+    // elsewhere nor a fresh trigger lifts the delay.
+    d.runtime.items.getPtr(.unread_refresh).pending = true;
+    d.completeSync(d.sync().?, .{ .unread = &fact });
+    _ = d.call(.{ .sent = d.runtime.binding });
+    try testing.expect(d.forward() == null);
+    d.now += Limits.retry_ms[0];
+    d.completeForward(d.forward().?, .{ .failure = .storage });
+    d.now += Limits.retry_ms[1] - 1;
+    try testing.expect(d.forward() == null);
+    var outcome: CommandOutcome = .rejected;
+    _ = d.call(.{ .retry = .{ .now_ms = d.now, .binding = d.runtime.binding, .out = &outcome } });
+    d.me("u-1");
+    try testing.expect(d.forward() != null);
 }
 
-test "one task or conversation read never changes the connection state" {
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const binding = runtime.binding;
-    const unread: Unread = .{ .total = 0, .by_peer = &.{} };
-    _ = try runtime.completePoll(0, 1, runtime.beginPoll().?, .{ .unread = &unread });
-    try testing.expect(!runtime.knowsPeer(binding, "ann"));
-    const page = [_]Message{testMessage("5", 50, .in, "ann", "newest")};
-    try testing.expect(try runtime.completeConversation(binding, "ann", .latest, &page, null));
-    try testing.expect(runtime.knowsPeer(binding, "ann"));
-    try testing.expect(!runtime.knowsPeer(binding + 1, "ann"));
-    try testing.expect(!try runtime.completeConversation(binding + 1, "ann", .latest, &page, null));
-    // A refused or missing task is that request's outcome alone.
-    try testing.expectEqual(RequestFailure.forbidden, requestFailure(403));
-    try testing.expectEqual(RequestFailure.forbidden, requestFailure(401));
-    try testing.expectEqual(RequestFailure.not_found, requestFailure(404));
-    try testing.expectEqual(RequestFailure.failed, requestFailure(500));
-    try testing.expectEqual(RequestFailure.failed, requestFailure(null));
-    try testing.expectEqual(State.ready, runtime.state);
-    try testing.expect(runtime.nextPoll() != null);
-    try testing.expect(!validTaskId(".."));
-    try testing.expect(!validTaskId("."));
-    try testing.expect(validTaskId("13066"));
+test "writes paused for space resume at the first write after the pause; one that failed again keeps the pause" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    _ = d.call(.{ .set_storage = .persistent });
+    d.tick();
+    d.me("u-1");
+    _ = d.call(.{ .storage_full = d.now + 60_000 });
+    try testing.expect(d.forward() == null);
+    d.now += 60_000;
+    // Failed for space again: the pause was renewed before the result came.
+    _ = d.call(.{ .sent = d.runtime.binding });
+    const failed = d.forward().?;
+    _ = d.call(.{ .storage_full = d.now + 60_000 });
+    d.completeForward(failed, .{ .failure = .storage });
+    try testing.expectEqual(Storage.full, d.runtime.view().storage);
+    d.now += 60_000;
+    d.completeForward(d.forward().?, .{ .complete = true });
+    try testing.expectEqual(Storage.persistent, d.runtime.view().storage);
 }
 
-test "unread messages from the bound account belong to Me, including when identity arrives after a poll" {
-    var runtime = Runtime.init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    const first_binding = runtime.binding;
-    const owner = try Id.init("owner-id");
-    var unread = try parseUnread(testing.allocator,
-        \\{"data":{"unread":4,"byPeer":[{"peer":{"id":"owner-id","name":"Ann"},"unread":1,"lastAt":20},{"peer":{"id":"me","name":"Ann"},"unread":2,"lastAt":10},{"peer":{"id":"other","name":"Ann"},"unread":1}]}}
-    );
-    defer unread.deinit(testing.allocator);
-    _ = try runtime.completePoll(0, 1, runtime.beginPoll().?, .{ .unread = &unread });
-    try testing.expect(try runtime.setOwner(first_binding, owner));
-    try testing.expectEqual(@as(usize, 2), runtime.view().conversations.len);
-    try testing.expectEqual(@as(u64, 3), runtime.unreadOf("me").?.unread);
-    try testing.expectEqual(@as(?u64, 20), runtime.unreadOf("me").?.last_at_ms);
-    try testing.expectEqual(@as(u64, 1), runtime.unreadOf("other").?.unread);
-    try testing.expect(runtime.unreadOf("owner-id") == null);
-
-    _ = try runtime.completePoll(Limits.poll_interval_ms, 2, runtime.beginPoll().?, .{ .unread = &unread });
-    try testing.expectEqual(@as(u64, 3), runtime.unreadOf("me").?.unread);
-    _ = try runtime.bind(50_000, .{ .server_id = "s2", .fingerprint = fingerprint_b });
-    try testing.expect(!try runtime.setOwner(first_binding, owner));
-    _ = try runtime.completePoll(50_000, 3, runtime.beginPoll().?, .{ .unread = &unread });
-    try testing.expect(runtime.unreadOf("owner-id") != null);
+test "a refusal stops everything until the user retries" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    const me = d.sync().?;
+    d.completeSync(me, .{ .failed = .refused });
+    try testing.expectEqual(State.reauthorize, d.state());
+    d.now += Limits.poll_interval_ms;
+    d.tick();
+    try testing.expect(d.sync() == null);
+    var outcome: CommandOutcome = .rejected;
+    _ = d.call(.{ .retry = .{ .now_ms = d.now, .binding = d.runtime.binding, .out = &outcome } });
+    try testing.expect(d.sync().?.work == .me_check);
 }
 
-test "a member listed twice is one row" {
-    var unread = try parseUnread(testing.allocator,
-        \\{"data":{"unread":3,"byPeer":[{"peer":{"id":7,"name":"Ann"},"unread":1},{"peer":{"id":"7","name":"Ann"},"unread":2}]}}
-    );
-    defer unread.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 1), unread.by_peer.len);
-    try testing.expectEqual(@as(u64, 3), unread.by_peer[0].unread);
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":1,"time":1,"direction":"out","from":{"id":"me"},"recipients":[{"id":"a"},{"id":"a"}],"text":"x","taskIds":[5,"5"]},
-        \\ {"id":"1","time":1,"direction":"in","from":{"id":"a"},"text":"again"}
-        \\]}}
-    );
-    defer messages.deinit();
-    try testing.expectEqual(@as(usize, 1), messages.items.len);
-    try testing.expectEqual(@as(usize, 1), messages.items[0].recipients.len);
-    try testing.expectEqual(@as(usize, 1), messages.items[0].task_ids.len);
+test "a 404 on the forward cursor checks the identity, then rebuilds; a different member is a new identity" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    _ = d.call(.{ .forward_committed = .{ .id = d.forward().?.id, .revision = 3 } });
+    const pull = d.runtime.forward_id.?;
+    d.completeForward(.{ .id = pull, .identity = d.runtime.jobIdentity().? }, .{ .failure = .not_found });
+    try testing.expect(d.forward() == null);
+    d.me("u-1");
+    // The rebuild goes first: the old head would only be refused again.
+    try testing.expect(d.forward() == null);
+    var list: ?ListStart = null;
+    _ = d.call(.{ .begin_list = &list });
+    const rebuild = d.sync().?;
+    try testing.expect(rebuild.work == .rebuild);
+    d.completeSync(rebuild, .{ .rebuilt = 4 });
+    // A list read before the rebuild does not make the old head known again.
+    _ = d.call(.{ .complete_list = .{ .id = list.?.id, .result = .{ .list = .{ .rows = &.{}, .total = 0, .head_known = true, .history_complete = false, .revision = 3, .reset_revision = 0, .viewing_revision = null } } } });
+    try testing.expect(!d.runtime.head_known);
+    try testing.expect(d.forward() != null);
+
+    // Another member: everything of the first goes, the epoch moves on.
+    const epoch = d.runtime.identity_epoch;
+    const scope = d.runtime.account_scope.?;
+    d.runtime.items.getPtr(.me_check).pending = true;
+    d.runtime.items.getPtr(.head_pull).running = null;
+    d.runtime.forward_id = null;
+    d.me("u-2");
+    try testing.expect(d.runtime.identity_epoch != epoch);
+    try testing.expect(!std.mem.eql(u8, &scope, &d.runtime.account_scope.?));
+    try testing.expect(d.runtime.items.get(.head_pull).pending and d.runtime.items.get(.unread_refresh).pending);
 }
 
-test "new marks, sending agents, read receipts and unread times are read when present" {
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":1,"time":"2026-11-21T03:06:40.000Z","at":1795240000000,"direction":"out","from":{"id":"me-1","username":"wenlin","name":"Lin"},"text":"group","taskIds":[],
-        \\  "recipients":[{"id":"a","username":"ann","name":"Ann","readAt":1795240100000},{"id":"b","name":"Bob","readAt":null},{"id":"c","name":"Cy","readAt":"yesterday"},{"id":"a","readAt":null}]},
-        \\ {"id":2,"time":2,"direction":"in","from":{"id":"a","username":"ann","name":"Ann"},"text":"by agent","new":true,"readAt":5,"fromAgent":"claude-code@box"},
-        \\ {"id":3,"time":3,"direction":"in","from":{"id":"a","name":"Ann"},"text":"seen","new":"yes","fromAgent":null}
-        \\]}}
-    );
-    defer messages.deinit();
-    const group = messages.items[0];
-    try testing.expectEqual(@as(usize, 3), group.recipients.len);
-    try testing.expect(group.recipients[0].read);
-    try testing.expectEqual(@as(?u64, 1795240100000), group.recipients[0].read_at_ms);
-    try testing.expect(!group.recipients[1].read);
-    // Read at a time this client cannot parse is still read.
-    try testing.expect(group.recipients[2].read and group.recipients[2].read_at_ms == null);
-    try testing.expectEqualStrings("wenlin", group.from.username.?.slice());
-    try testing.expect(group.recipients[1].peer.username == null);
-    try testing.expect(!group.is_new);
-    try testing.expect(messages.items[1].is_new);
-    try testing.expectEqualStrings("claude-code@box", messages.items[1].from_agent.?.slice());
-    try testing.expect(!messages.items[2].is_new);
-    try testing.expect(messages.items[2].from_agent == null);
-
-    var unread = try parseUnread(testing.allocator,
-        \\{"data":{"unread":3,"byPeer":[{"peer":{"id":"a","username":"ann","name":"Ann"},"unread":2,"lastAt":1795241730816,"lastTime":"2026-11-21T03:35:30.816Z"},
-        \\ {"peer":{"id":"b"},"unread":1,"lastTime":"2026-11-21T01:10:48.681Z"},{"peer":{"id":"c"},"unread":1,"lastAt":"soon"},{"peer":{"id":"a"},"unread":1,"lastAt":1}]}}
-    );
-    defer unread.deinit(testing.allocator);
-    try testing.expectEqual(@as(?u64, 1795241730816), unread.by_peer[0].last_at_ms);
-    try testing.expectEqual(@as(u64, 3), unread.by_peer[0].unread);
-    try testing.expectEqual(parseIsoMilliseconds("2026-11-21T01:10:48.681Z"), unread.by_peer[1].last_at_ms);
-    try testing.expect(unread.by_peer[2].last_at_ms == null);
-
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    _ = try runtime.completePoll(0, 1, runtime.beginPoll().?, .{ .unread = &unread });
-    const rows = runtime.view().conversations;
-    try testing.expectEqual(@as(usize, 3), rows.len);
-    for (rows) |row| if (std.mem.eql(u8, row.peerId, "a")) {
-        try testing.expect(row.latest == null);
-        try testing.expectEqual(@as(u64, 1795241730816), row.lastAtMs.?.value);
-    };
+test "a forward sync that found the user's messages under another sender waits for the identity, then runs at once with them confirmed" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    const pull = d.forward().?;
+    const suspect = [_]Id{try .init("m-9")};
+    d.completeForward(pull, .{ .commit = .{ .mismatch = &suspect } });
+    try testing.expect(d.forward() == null);
+    try testing.expectEqual(State.checking, d.state());
+    d.me("u-1");
+    try testing.expect(d.forward() != null);
+    var confirmed: []const Id = &.{};
+    _ = d.call(.{ .confirmed = &confirmed });
+    try testing.expectEqual(@as(usize, 1), confirmed.len);
+    try testing.expectEqualStrings("m-9", confirmed[0].slice());
 }
 
-test "messages to oneself belong to the me conversation and never break the page" {
-    var messages = try parseMessages(testing.allocator,
-        \\{"data":{"messages":[
-        \\ {"id":1,"time":1,"direction":"self","from":{"id":"u-me","username":"zj","name":"Zhu"},"text":"note to self","taskIds":[]},
-        \\ {"id":2,"time":2,"direction":"self","from":{"id":"u-me","name":"Zhu"},"recipients":[{"id":"u-me","name":"Zhu","readAt":null},{"id":"ann","name":"Ann","readAt":null}],"text":"group with me"},
-        \\ {"id":3,"time":3,"direction":"in","from":{"id":"ann","name":"Ann"},"text":"hi"}
-        \\]}}
-    );
-    defer messages.deinit();
-    try testing.expectEqual(@as(usize, 3), messages.items.len);
-    try testing.expectEqual(Direction.self, messages.items[0].direction);
-    try testing.expectEqual(@as(usize, 1), messages.items[0].peers().len);
-    try testing.expectEqualStrings(self_peer_id, messages.items[0].peers()[0].id.slice());
-    // A group message that also went to the user: `me` and every other
-    // recipient, never the user's own member id.
-    try testing.expectEqual(@as(usize, 2), messages.items[1].peers().len);
-    try testing.expectEqualStrings(self_peer_id, messages.items[1].peers()[0].id.slice());
-    try testing.expectEqualStrings("ann", messages.items[1].peers()[1].id.slice());
+test "a forward read broken after progress goes on at once; a page later than head asks for one" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    const pull = d.forward().?;
+    d.completeForward(pull, .{ .commit = .{ .stored = true, .revision = 2 }, .failure = .{ .transport = .{} } });
+    try testing.expect(d.forward() != null);
+    try testing.expectEqual(@as(u64, 2), d.runtime.revision_floor);
+    d.runtime.items.getPtr(.head_pull).running = null;
+    d.runtime.forward_id = null;
+    _ = d.call(.{ .observed = .{ .epoch = d.runtime.identity_epoch, .commit = .{ .ahead = true, .revision = 5 } } });
+    try testing.expect(d.runtime.items.get(.head_pull).pending);
+    // A result of an earlier identity changes nothing.
+    _ = d.call(.{ .observed = .{ .epoch = d.runtime.identity_epoch + 1, .commit = .{ .revision = 50 } } });
+    try testing.expectEqual(@as(u64, 5), d.runtime.revision_floor);
+}
 
-    var runtime: Runtime = .init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
-    _ = try runtime.bind(0, .{ .server_id = "s1", .fingerprint = fingerprint_a });
-    _ = try runtime.completeConversation(runtime.binding, self_peer_id, .latest, messages.items[0..2], null);
-    _ = try runtime.completeConversation(runtime.binding, "ann", .latest, messages.items, null);
-    const view = runtime.view();
-    try testing.expectEqual(@as(usize, 2), view.conversations.len);
-    try testing.expectEqualStrings("ann", view.conversations[0].peerId);
-    try testing.expectEqualStrings(self_peer_id, view.conversations[1].peerId);
-    try testing.expectEqual(Direction.self, view.conversations[1].latest.?.direction);
-    try testing.expect(runtime.knowsPeer(runtime.binding, self_peer_id));
+test "a conversation read waits for the first batch; a failed first sync answers it" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    try testing.expectEqual(Admission.hold, d.admit(self_peer_id));
+    try testing.expectEqual(Admission.unknown_peer, d.admit("nobody"));
+    const pull = d.forward().?;
+    d.completeForward(pull, .{ .failure = .{ .transport = .{} } });
+    try testing.expectEqual(Admission.failed, d.admit(self_peer_id));
+    d.now += Limits.retry_ms[0];
+    const again = d.forward().?;
+    try testing.expect(d.call(.{ .forward_committed = .{ .id = again.id, .revision = 1 } }));
+    try testing.expectEqual(Admission.run, d.admit(self_peer_id));
+}
+
+test "the member a connection had shows its mirror at once; nothing syncs until /me confirms it" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    var start: ?ListStart = null;
+    _ = d.call(.{ .begin_list = &start });
+    try testing.expect(start.?.scope == null);
+    _ = d.call(.{ .complete_list = .{ .id = start.?.id, .result = .{ .owner = try .init("u-1") } } });
+    try testing.expect(d.runtime.account_scope != null);
+    try testing.expect(d.runtime.list_dirty);
+    try testing.expect(d.forward() == null);
+    d.me("u-1");
+    try testing.expect(d.forward() != null);
+}
+
+test "returning to the foreground syncs only when the last sync is old enough" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    d.completeForward(d.forward().?, .{ .complete = true });
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    try testing.expect(!d.runtime.view().foreground);
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now + 1000, .active = true } });
+    try testing.expect(!d.runtime.items.get(.head_pull).pending);
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now + Limits.resume_after_ms, .active = true } });
+    try testing.expect(d.runtime.items.get(.head_pull).pending);
+    // In the background nothing polls.
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    d.runtime.items = .initFill(.{});
+    d.now += 10 * Limits.poll_interval_ms;
+    d.tick();
+    try testing.expect(d.sync() == null);
+}
+
+test "the list shows local rows, unread senders without one and the open conversation; more comes locally, then from MetaTeam" {
+    var d: Driver = .init();
+    defer d.deinit();
+    const binding = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    var fact = unreadFact(3, "bob", 3);
+    defer fact.deinit(testing.allocator);
+    d.completeSync(d.sync().?, .{ .unread = &fact });
+    var start: ?ListStart = null;
+    _ = d.call(.{ .begin_list = &start });
+    const rows = [_]ListRow{.{ .peer = .{ .id = try .init("ann"), .name = .truncated("Ann") }, .latest_id = try .init("7"), .latest_at_ms = 70, .direction = .in, .unusable = null, .preview = .truncated("hello"), .revision = 9 }};
+    _ = d.call(.{ .complete_list = .{ .id = start.?.id, .result = .{ .list = .{ .rows = &rows, .total = 250, .head_known = true, .history_complete = false, .revision = 9, .reset_revision = 2, .viewing_revision = null } } } });
+    _ = d.call(.{ .view_conversation = .{ .binding = binding, .peer = "carol" } });
+    const view = d.runtime.view();
+    try testing.expectEqual(@as(usize, 3), view.conversations.len);
+    try testing.expect(view.hasEarlier);
+    var seen_carol = false;
+    for (view.conversations) |row| {
+        if (std.mem.eql(u8, row.peerId, "bob")) try testing.expectEqual(@as(u64, 3), row.unread.value);
+        if (std.mem.eql(u8, row.peerId, "ann")) try testing.expectEqual(@as(u64, 9), row.revision.value);
+        if (std.mem.eql(u8, row.peerId, "carol")) {
+            seen_carol = true;
+            try testing.expectEqual(@as(u64, 2), row.revision.value);
+        }
+    }
+    try testing.expect(seen_carol);
+    var outcome: CommandOutcome = .rejected;
+    _ = d.call(.{ .load_earlier = .{ .binding = binding, .out = &outcome } });
+    try testing.expectEqual(CommandOutcome.accepted, outcome);
+    try testing.expectEqual(@as(u32, 2 * Limits.list_page), d.runtime.k);
+    try testing.expect(!d.runtime.items.get(.list_backfill).pending);
+    _ = d.call(.{ .load_earlier = .{ .binding = binding, .out = &outcome } });
+    try testing.expect(d.runtime.items.get(.list_backfill).pending);
+    const backfill = d.sync().?;
+    try testing.expectEqual(@as(u32, Limits.backfill_page), backfill.work.list_backfill.limit);
+    d.completeSync(backfill, .{ .backfill = .{ .raw = 125, .limit = 125, .commit = .{ .stored = true, .revision = 12 } } });
+    try testing.expectEqual(@as(u32, 125), d.runtime.backfill_limit);
+    try testing.expectEqual(@as(u32, 3 * Limits.list_page), d.runtime.k);
+}
+
+test "unread from the user's own id belongs to Me" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    var fact = unreadFact(1, "u-1", 1);
+    defer fact.deinit(testing.allocator);
+    d.completeSync(d.sync().?, .{ .unread = &fact });
+    try testing.expectEqualStrings(self_peer_id, d.runtime.view().conversations[0].peerId);
+    var target: ?Id = null;
+    _ = d.call(.{ .send_target = .{ .binding = d.runtime.binding, .peer = self_peer_id, .out = &target } });
+    try testing.expectEqualStrings(self_peer_id, target.?.slice());
 }
 
 test "workbench account proof survives device rotation and is cleared on a binding or owner change" {
@@ -3665,26 +4156,26 @@ test "workbench account proof survives device rotation and is cleared on a bindi
     try testing.expectEqual(service, serviceIdentity("HTTPS://example.org/team").?);
     try testing.expect(!std.mem.eql(u8, &service, &serviceIdentity("https://example.org/Team").?));
     try testing.expect(!std.mem.eql(u8, &service, &serviceIdentity("http://example.org/team").?));
-    var runtime = Runtime.init(testing.allocator);
-    defer runtime.deinit();
-    runtime.start(true);
+    var d: Driver = .init();
+    defer d.deinit();
     const from = try Id.init("old");
     const to = try Id.init("current");
-    const owner = try Id.init("one");
-    _ = try runtime.bind(0, .{ .server_id = "s", .fingerprint = @splat('a'), .service = service });
-    const first = runtime.binding;
-    try testing.expect(!runtime.recordDetail(first, from, to));
-    _ = try runtime.setOwner(first, owner);
-    const scope = runtime.account_scope.?;
-    try testing.expect(runtime.recordDetail(first, from, to));
-    _ = try runtime.bind(1, .{ .server_id = "s", .fingerprint = @splat('b'), .service = service });
-    try testing.expect(runtime.account_scope == null and runtime.verified_task == null);
-    try testing.expect(!try runtime.setOwner(first, owner));
-    _ = try runtime.setOwner(runtime.binding, owner);
-    try testing.expectEqual(scope, runtime.account_scope.?);
-    try testing.expect(runtime.recordDetail(runtime.binding, from, to));
-    _ = try runtime.setOwner(runtime.binding, try Id.init("two"));
-    try testing.expect(!std.mem.eql(u8, &scope, &runtime.account_scope.?) and runtime.verified_task == null);
+    _ = d.call(.{ .bind = .{ .now_ms = 0, .key = .{ .server_id = "s", .fingerprint = fingerprint_a, .service = service } } });
+    const first = d.runtime.binding;
+    try testing.expect(!d.runtime.recordDetail(first, from, to));
+    d.tick();
+    d.me("one");
+    const scope = d.runtime.account_scope.?;
+    try testing.expect(d.runtime.recordDetail(first, from, to));
+    _ = d.call(.{ .bind = .{ .now_ms = 1, .key = .{ .server_id = "s", .fingerprint = fingerprint_b, .service = service } } });
+    try testing.expect(d.runtime.account_scope == null and d.runtime.verified_task == null);
+    d.tick();
+    d.me("one");
+    try testing.expectEqual(scope, d.runtime.account_scope.?);
+    try testing.expect(d.runtime.recordDetail(d.runtime.binding, from, to));
+    d.runtime.items.getPtr(.me_check).pending = true;
+    d.me("two");
+    try testing.expect(!std.mem.eql(u8, &scope, &d.runtime.account_scope.?) and d.runtime.verified_task == null);
 }
 
 test "workbench task identity requires a returned id and positive task evidence" {

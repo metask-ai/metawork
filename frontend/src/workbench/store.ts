@@ -56,6 +56,8 @@ export const initialWorkbenchState: WorkbenchState = {
       accountScope: null,
       binding: "0",
       state: "unavailable",
+      storage: "persistent",
+      foreground: false,
       unreadTotal: null,
       syncedAtMs: null,
       conversations: [],
