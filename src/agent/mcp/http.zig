@@ -739,8 +739,9 @@ const ResponseCollector = struct {
 
 /// MCP's reading of one event-stream response. The Foundation codec frames
 /// events; MCP bounds the bytes of the whole response, treats an overflow or
-/// an invalid stream as fatal, and delivers only events of the default type:
-/// no `event` field, or `event: message`. Other events are dropped.
+/// an invalid stream as fatal, and delivers only events of the default type
+/// (no `event` field, or `event: message`) with a data line that carried a
+/// value. Other events, such as a server's empty priming event, are dropped.
 const SseMessages = struct {
     decoder: sse.Decoder,
     max_wire_bytes: usize,
@@ -757,7 +758,10 @@ const SseMessages = struct {
         self.wire_bytes += 1;
         return switch (self.decoder.feed(byte)) {
             .pending => null,
-            .event => |event| if (isMessage(event.name)) event.data else null,
+            .event => |event| if (isMessage(event.name) and hasValue(event.data))
+                event.data
+            else
+                null,
             .overflow, .invalid => error.InvalidResponse,
             // MCP never calls skipEvent.
             .skipped => unreachable,
@@ -767,6 +771,14 @@ const SseMessages = struct {
     fn isMessage(name: ?[]const u8) bool {
         const value = name orelse return false;
         return value.len == 0 or std.mem.eql(u8, value, "message");
+    }
+
+    /// SSE lines end at CR or LF, so no value holds an LF, and the data is the
+    /// values of the data lines joined by LF. A byte other than LF in the data
+    /// is therefore exactly a data line with a value, the condition MCP's
+    /// decoder before the Foundation codec required (`saw_data_bytes`).
+    fn hasValue(data: []const u8) bool {
+        return std.mem.indexOfNone(u8, data, "\n") != null;
     }
 };
 

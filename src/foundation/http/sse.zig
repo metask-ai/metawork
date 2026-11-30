@@ -6,18 +6,16 @@
 //! at CR, LF or CRLF; one leading UTF-8 byte order mark is dropped; lines that
 //! start with `:` are comments; a field without a colon has an empty value;
 //! one space after the colon is dropped; `data` lines are joined by LF and a
-//! blank line ends the event. Fields other than `data` and `event` (`id`,
+//! blank line ends the event, which is reported when it had at least one
+//! `data` field, empty or not. Fields other than `data` and `event` (`id`,
 //! `retry`, unknown names and names longer than `max_name_bytes`) are ignored.
 //!
-//! Three rules are the codec's own:
-//! - An event whose `data` lines carried no byte at all is not reported, so
-//!   `data:` alone and `data:\ndata:` are dropped, where the standard would
-//!   dispatch `""` and `"\n"`. No consumer gives empty data a meaning, and
-//!   keeping the rule here spares each one from tracking whether a value byte
-//!   was ever seen. The LF that joins data lines still takes output space
-//!   before the codec knows whether a value byte follows: `data:\ndata:\n\n`
-//!   overflows at its second colon when the output is empty, and with any
-//!   output reports nothing.
+//! The output holds the data as reported: the LF before every `data` line
+//! after the first takes a byte when that line starts, and no trailing LF is
+//! kept. So `data:\ndata:\n\n` reports `"\n"`, and without output it
+//! overflows at its second colon.
+//!
+//! Two rules are the codec's own:
 //! - An event name longer than `max_name_bytes` is reported as `null`, where
 //!   the standard delivers any type. Consumers name their events in fewer
 //!   bytes, so `null` only says that the name is none of theirs.
@@ -51,7 +49,7 @@ pub const Skipped = struct {
 pub const Result = union(enum) {
     /// The byte was consumed; no event ended.
     pending,
-    /// A blank line ended an event with data.
+    /// A blank line ended an event with at least one `data` field.
     event: Event,
     /// A blank line ended the event that `skipEvent` dropped.
     skipped: Skipped,
@@ -88,7 +86,6 @@ pub const Decoder = struct {
 
     data_len: usize = 0,
     saw_data: bool = false,
-    saw_data_bytes: bool = false,
     name_storage: [max_name_bytes]u8 = undefined,
     name_len: usize = 0,
     name_too_long: bool = false,
@@ -153,10 +150,7 @@ pub const Decoder = struct {
             if (byte == ' ') return .pending;
         }
         switch (self.line_kind) {
-            .data => {
-                if (!self.appendData(byte)) return self.overflow();
-                self.saw_data_bytes = true;
-            },
+            .data => if (!self.appendData(byte)) return self.overflow(),
             .event => if (self.name_len < self.name_storage.len) {
                 self.name_storage[self.name_len] = byte;
                 self.name_len += 1;
@@ -196,7 +190,7 @@ pub const Decoder = struct {
             self.name_storage[0..self.name_len];
         const result: Result = switch (self.mode) {
             .skipping => .{ .skipped = .{ .name = name } },
-            .decoding => if (self.saw_data_bytes)
+            .decoding => if (self.saw_data)
                 .{ .event = .{ .name = name, .data = self.output[0..self.data_len] } }
             else
                 .pending,
@@ -205,7 +199,6 @@ pub const Decoder = struct {
         self.mode = .decoding;
         self.data_len = 0;
         self.saw_data = false;
-        self.saw_data_bytes = false;
         self.name_len = 0;
         self.name_too_long = false;
         return result;
@@ -424,14 +417,21 @@ test "SSE fields without a colon have an empty value" {
     );
 }
 
-test "SSE reports no event for data without bytes" {
+test "SSE reports every event with a data field, empty data included, and none without" {
     try expectEvents(
         "data:\n\n" ++
             "data\n\n" ++
             "data:\ndata:\n\n" ++
             "event: message\ndata:\n\n" ++
-            "data: a\n\n",
-        &.{.{ .index = 56, .kind = .event, .name = "", .data = "a" }},
+            "data: a\n\n" ++
+            "event: x\n\n",
+        &.{
+            .{ .index = 6, .kind = .event, .name = "", .data = "" },
+            .{ .index = 12, .kind = .event, .name = "", .data = "" },
+            .{ .index = 25, .kind = .event, .name = "", .data = "\n" },
+            .{ .index = 47, .kind = .event, .name = "message", .data = "" },
+            .{ .index = 56, .kind = .event, .name = "", .data = "a" },
+        },
     );
 }
 
@@ -484,12 +484,15 @@ test "SSE reports overflow at the byte that does not fit" {
     );
 
     // The LF that joins two empty data lines takes room too: without output
-    // it overflows at the second colon; with room the event is not reported.
+    // it overflows at the second colon; one byte holds the whole event.
     try expectEntries(
         &.{.{ .index = 10, .kind = .overflow }},
         decode(0, "data:\ndata:\n\n", false),
     );
-    try expectEntries(&.{}, decode(1, "data:\ndata:\n\n", false));
+    try expectEntries(
+        &.{.{ .index = 12, .kind = .event, .name = "", .data = "\n" }},
+        decode(1, "data:\ndata:\n\n", false),
+    );
 }
 
 test "SSE consumes the byte that overflows and frames the next one after skipEvent" {
