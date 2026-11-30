@@ -1,0 +1,523 @@
+//! Server-sent event stream decoding, byte by byte, into storage the caller
+//! owns. A protocol codec: it holds no handle, opens no connection and starts
+//! no effect. Any owner may import it.
+//!
+//! The decoder frames events the way an event stream is interpreted: lines end
+//! at CR, LF or CRLF; one leading UTF-8 byte order mark is dropped; lines that
+//! start with `:` are comments; a field without a colon has an empty value;
+//! one space after the colon is dropped; `data` lines are joined by LF and a
+//! blank line ends the event. Fields other than `data` and `event` (`id`,
+//! `retry`, unknown names and names longer than `max_name_bytes`) are ignored.
+//!
+//! Two rules are the codec's own:
+//! - An event whose `data` lines carried no byte at all is not reported, so
+//!   `data:` alone and `data:\ndata:` are dropped, where the standard would
+//!   dispatch `""` and `"\n"`. No consumer gives empty data a meaning, and
+//!   keeping the rule here spares each one from tracking whether a value byte
+//!   was ever seen.
+//! - A stream that starts with part of a byte order mark is `invalid`.
+//!
+//! What a result means for the stream is the caller's decision: `overflow`
+//! may end the stream or skip one event, `invalid` may end it or reconnect.
+
+const std = @import("std");
+
+/// The longest field name and event name the decoder keeps.
+pub const max_name_bytes = 16;
+
+pub const Event = struct {
+    /// `""` when the event had no `event` field, which the standard reads as
+    /// the default type; `null` when the name is longer than
+    /// `max_name_bytes`; otherwise the name as received. When several `event`
+    /// lines precede the blank line, the last one wins.
+    name: ?[]const u8,
+    /// The `data` lines joined by LF, at the start of the caller's output.
+    data: []const u8,
+};
+
+pub const Skipped = struct {
+    /// The skipped event's name, read the same way as `Event.name`, including
+    /// `event` lines that came after the overflow.
+    name: ?[]const u8,
+};
+
+/// Slices in a result stay valid until the next call on the decoder.
+pub const Result = union(enum) {
+    /// The byte was consumed; no event ended.
+    pending,
+    /// A blank line ended an event with data.
+    event: Event,
+    /// A blank line ended the event that `skipEvent` dropped.
+    skipped: Skipped,
+    /// This byte would have taken the event's data past the output. The
+    /// decoder stops here: every further `feed` reports `overflow` again
+    /// until the caller calls `skipEvent`.
+    overflow,
+    /// The stream started with part of a byte order mark. Every further
+    /// `feed` reports `invalid` again.
+    invalid,
+};
+
+pub const Decoder = struct {
+    const Mode = enum { decoding, overflowed, skipping, invalid };
+    const LineKind = enum { pending, data, event, other, comment };
+    const byte_order_mark = "\xef\xbb\xbf";
+
+    output: []u8,
+    mode: Mode = .decoding,
+    stream_start: bool = true,
+    mark_len: u2 = 0,
+    ignore_lf_after_cr: bool = false,
+
+    line_kind: LineKind = .pending,
+    line_has_bytes: bool = false,
+    in_value: bool = false,
+    skip_value_space: bool = false,
+    field_storage: [max_name_bytes]u8 = undefined,
+    field_len: usize = 0,
+    field_too_long: bool = false,
+
+    data_len: usize = 0,
+    saw_data: bool = false,
+    saw_data_bytes: bool = false,
+    name_storage: [max_name_bytes]u8 = undefined,
+    name_len: usize = 0,
+    name_too_long: bool = false,
+
+    /// Event data is written to the start of `output`; a longer event is an
+    /// `overflow`.
+    pub fn init(output: []u8) Decoder {
+        return .{ .output = output };
+    }
+
+    pub fn feed(self: *Decoder, byte: u8) Result {
+        switch (self.mode) {
+            .decoding, .skipping => {},
+            .overflowed => return .overflow,
+            .invalid => return .invalid,
+        }
+        if (self.stream_start) {
+            if (self.mark_len != 0) {
+                if (byte != byte_order_mark[self.mark_len]) {
+                    self.mode = .invalid;
+                    return .invalid;
+                }
+                self.mark_len += 1;
+                if (self.mark_len == byte_order_mark.len) self.stream_start = false;
+                return .pending;
+            }
+            if (byte == byte_order_mark[0]) {
+                self.mark_len = 1;
+                return .pending;
+            }
+            self.stream_start = false;
+        }
+        if (byte == '\n' and self.ignore_lf_after_cr) {
+            self.ignore_lf_after_cr = false;
+            return .pending;
+        }
+        self.ignore_lf_after_cr = byte == '\r';
+        if (byte == '\r' or byte == '\n') return self.endLine();
+        self.line_has_bytes = true;
+        if (self.line_kind == .comment) return .pending;
+        if (!self.in_value) {
+            if (byte != ':') {
+                if (self.field_len < self.field_storage.len) {
+                    self.field_storage[self.field_len] = byte;
+                    self.field_len += 1;
+                } else self.field_too_long = true;
+                return .pending;
+            }
+            self.in_value = true;
+            if (self.field_len == 0) {
+                self.line_kind = .comment;
+                return .pending;
+            }
+            self.classifyField();
+            const stored = self.beginValue();
+            self.skip_value_space = true;
+            return if (stored) .pending else self.overflow();
+        }
+        if (self.skip_value_space) {
+            self.skip_value_space = false;
+            if (byte == ' ') return .pending;
+        }
+        switch (self.line_kind) {
+            .data => {
+                if (!self.appendData(byte)) return self.overflow();
+                self.saw_data_bytes = true;
+            },
+            .event => if (self.name_len < self.name_storage.len) {
+                self.name_storage[self.name_len] = byte;
+                self.name_len += 1;
+            } else {
+                self.name_too_long = true;
+            },
+            .pending, .other, .comment => {},
+        }
+        return .pending;
+    }
+
+    /// Drops the event that overflowed. Its remaining bytes are still framed,
+    /// and the blank line that ends it reports `skipped`; later events decode
+    /// as usual. Only valid right after `overflow`.
+    pub fn skipEvent(self: *Decoder) void {
+        std.debug.assert(self.mode == .overflowed);
+        self.mode = .skipping;
+    }
+
+    fn endLine(self: *Decoder) Result {
+        if (!self.line_has_bytes) return self.endEvent();
+        var stored = true;
+        if (!self.in_value) {
+            self.classifyField();
+            stored = self.beginValue();
+        }
+        self.resetLine();
+        return if (stored) .pending else self.overflow();
+    }
+
+    fn endEvent(self: *Decoder) Result {
+        self.resetLine();
+        const name: ?[]const u8 = if (self.name_too_long)
+            null
+        else
+            self.name_storage[0..self.name_len];
+        const result: Result = switch (self.mode) {
+            .skipping => .{ .skipped = .{ .name = name } },
+            .decoding => if (self.saw_data_bytes)
+                .{ .event = .{ .name = name, .data = self.output[0..self.data_len] } }
+            else
+                .pending,
+            .overflowed, .invalid => unreachable,
+        };
+        self.mode = .decoding;
+        self.data_len = 0;
+        self.saw_data = false;
+        self.saw_data_bytes = false;
+        self.name_len = 0;
+        self.name_too_long = false;
+        return result;
+    }
+
+    fn classifyField(self: *Decoder) void {
+        const field = self.field_storage[0..self.field_len];
+        self.line_kind = if (self.field_too_long)
+            .other
+        else if (std.mem.eql(u8, field, "data"))
+            .data
+        else if (std.mem.eql(u8, field, "event"))
+            .event
+        else
+            .other;
+    }
+
+    /// Starts a field's value. Returns false when the LF that joins a second
+    /// `data` line does not fit.
+    fn beginValue(self: *Decoder) bool {
+        switch (self.line_kind) {
+            .data => {
+                const stored = !self.saw_data or self.appendData('\n');
+                self.saw_data = true;
+                return stored;
+            },
+            .event => {
+                self.name_len = 0;
+                self.name_too_long = false;
+            },
+            .pending, .other, .comment => {},
+        }
+        return true;
+    }
+
+    fn appendData(self: *Decoder, byte: u8) bool {
+        if (self.mode == .skipping) return true;
+        if (self.data_len == self.output.len) return false;
+        self.output[self.data_len] = byte;
+        self.data_len += 1;
+        return true;
+    }
+
+    fn overflow(self: *Decoder) Result {
+        self.mode = .overflowed;
+        return .overflow;
+    }
+
+    fn resetLine(self: *Decoder) void {
+        self.line_kind = .pending;
+        self.line_has_bytes = false;
+        self.in_value = false;
+        self.skip_value_space = false;
+        self.field_len = 0;
+        self.field_too_long = false;
+    }
+};
+
+const testing = std.testing;
+
+/// What feeding a whole input reports, in order, with the index of the byte
+/// that produced each non-pending result.
+const Observed = struct {
+    const Kind = enum { event, skipped, overflow, invalid };
+    const Entry = struct {
+        index: usize,
+        kind: Kind,
+        name: ?[]const u8 = null,
+        data: []const u8 = "",
+    };
+
+    entries: [16]Entry = undefined,
+    names: [16][max_name_bytes]u8 = undefined,
+    data: [16][256]u8 = undefined,
+    len: usize = 0,
+
+    fn record(self: *Observed, index: usize, result: Result) void {
+        const kind: Kind = switch (result) {
+            .pending => return,
+            .event => .event,
+            .skipped => .skipped,
+            .overflow => .overflow,
+            .invalid => .invalid,
+        };
+        const slot = self.len;
+        self.len += 1;
+        var entry: Entry = .{ .index = index, .kind = kind };
+        const name: ?[]const u8, const data: []const u8 = switch (result) {
+            .event => |event| .{ event.name, event.data },
+            .skipped => |skipped| .{ skipped.name, "" },
+            else => .{ null, "" },
+        };
+        if (name) |value| {
+            @memcpy(self.names[slot][0..value.len], value);
+            entry.name = self.names[slot][0..value.len];
+        }
+        @memcpy(self.data[slot][0..data.len], data);
+        entry.data = self.data[slot][0..data.len];
+        self.entries[slot] = entry;
+    }
+
+    fn slice(self: *const Observed) []const Entry {
+        return self.entries[0..self.len];
+    }
+};
+
+/// Feeds every byte. After an overflow it calls `skipEvent` when `skip` is
+/// set and stops otherwise; it stops at `invalid`.
+fn decode(output_len: usize, input: []const u8, skip: bool) Observed {
+    var storage: [256]u8 = undefined;
+    var decoder = Decoder.init(storage[0..output_len]);
+    var observed: Observed = .{};
+    for (input, 0..) |byte, index| {
+        const result = decoder.feed(byte);
+        observed.record(index, result);
+        switch (result) {
+            .overflow => if (skip) decoder.skipEvent() else break,
+            .invalid => break,
+            else => {},
+        }
+    }
+    return observed;
+}
+
+fn expectEntries(expected: []const Observed.Entry, observed: Observed) !void {
+    const actual = observed.slice();
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| {
+        try testing.expectEqual(want.index, got.index);
+        try testing.expectEqual(want.kind, got.kind);
+        try testing.expectEqual(want.name == null, got.name == null);
+        if (want.name) |name| try testing.expectEqualStrings(name, got.name.?);
+        try testing.expectEqualStrings(want.data, got.data);
+    }
+}
+
+fn expectEvents(input: []const u8, expected: []const Observed.Entry) !void {
+    try expectEntries(expected, decode(256, input, false));
+}
+
+test "SSE events end at a blank line after CR, LF or CRLF line endings" {
+    try expectEvents("data: a\n\n", &.{.{ .index = 8, .kind = .event, .name = "", .data = "a" }});
+    try expectEvents("data: a\r\r", &.{.{ .index = 8, .kind = .event, .name = "", .data = "a" }});
+    try expectEvents("data: a\r\n\r\n", &.{.{ .index = 9, .kind = .event, .name = "", .data = "a" }});
+    // Mixed endings in one stream; the LF after a CR never ends a second line.
+    try expectEvents(
+        "data: a\r\ndata: b\rdata: c\n\r\ndata: d\n\r",
+        &.{
+            .{ .index = 25, .kind = .event, .name = "", .data = "a\nb\nc" },
+            .{ .index = 35, .kind = .event, .name = "", .data = "d" },
+        },
+    );
+}
+
+test "SSE drops a whole byte order mark and rejects a partial one" {
+    try expectEvents("\xef\xbb\xbfdata: a\n\n", &.{.{ .index = 11, .kind = .event, .name = "", .data = "a" }});
+    try expectEvents("\xef\xbbdata: a\n\n", &.{.{ .index = 2, .kind = .invalid }});
+    try expectEvents("\xefdata: a\n\n", &.{.{ .index = 1, .kind = .invalid }});
+    // Only the first bytes of the stream can be a mark; later the same bytes
+    // are ordinary data.
+    try expectEvents("data: \xef\xbb\n\n", &.{.{ .index = 9, .kind = .event, .name = "", .data = "\xef\xbb" }});
+
+    var storage: [8]u8 = undefined;
+    var decoder = Decoder.init(&storage);
+    try testing.expectEqual(Result.pending, decoder.feed(0xef));
+    try testing.expectEqual(Result.invalid, decoder.feed('d'));
+    try testing.expectEqual(Result.invalid, decoder.feed('\n'));
+}
+
+test "SSE ignores comments, id, retry and unknown fields" {
+    try expectEvents(
+        ": heartbeat\n" ++
+            ":\n" ++
+            "id: 7\n" ++
+            "retry: 1000\n" ++
+            "unknown: x\n" ++
+            "data: a\n" ++
+            ": between data lines\n" ++
+            "data: b\n\n",
+        &.{.{ .index = 80, .kind = .event, .name = "", .data = "a\nb" }},
+    );
+    // A comment alone is not an event.
+    try expectEvents(": ping\n\n", &.{});
+}
+
+test "SSE joins data lines with LF and drops one space after the colon" {
+    try expectEvents(
+        "data:a\ndata: b\ndata:  c\ndata:\ndata: d\n\n",
+        &.{.{ .index = 38, .kind = .event, .name = "", .data = "a\nb\n c\n\nd" }},
+    );
+}
+
+test "SSE field names longer than 16 bytes name no field" {
+    // 17 bytes that start with "data" and "event": neither is a data or event line.
+    try expectEvents(
+        "dataXXXXXXXXXXXXX: lost\n" ++
+            "eventXXXXXXXXXXXX: lost\n" ++
+            "data: kept\n\n",
+        &.{.{ .index = 59, .kind = .event, .name = "", .data = "kept" }},
+    );
+}
+
+test "SSE fields without a colon have an empty value" {
+    // `data` without a colon is an empty data line; `event` resets the name.
+    try expectEvents(
+        "event: other\n" ++
+            "event\n" ++
+            "data\n" ++
+            "data: a\n\n",
+        &.{.{ .index = 32, .kind = .event, .name = "", .data = "\na" }},
+    );
+}
+
+test "SSE reports no event for data without bytes" {
+    try expectEvents(
+        "data:\n\n" ++
+            "data\n\n" ++
+            "data:\ndata:\n\n" ++
+            "event: message\ndata:\n\n" ++
+            "data: a\n\n",
+        &.{.{ .index = 56, .kind = .event, .name = "", .data = "a" }},
+    );
+}
+
+test "SSE event names: default, exact 16 bytes, longer, and the last line wins" {
+    try expectEvents(
+        "event: message\ndata: a\n\n" ++
+            "event: abcdefghijklmnop\ndata: b\n\n" ++
+            "event: abcdefghijklmnopq\ndata: c\n\n" ++
+            "event: messageXXXXXXXXXX\ndata: d\n\n" ++
+            "event: short\nevent: abcdefghijklmnopq\ndata: e\n\n" ++
+            "event: abcdefghijklmnopq\nevent: short\ndata: f\n\n" ++
+            "event:\ndata: g\n\n",
+        &.{
+            .{ .index = 23, .kind = .event, .name = "message", .data = "a" },
+            .{ .index = 56, .kind = .event, .name = "abcdefghijklmnop", .data = "b" },
+            .{ .index = 90, .kind = .event, .data = "c" },
+            .{ .index = 124, .kind = .event, .data = "d" },
+            .{ .index = 171, .kind = .event, .data = "e" },
+            .{ .index = 218, .kind = .event, .name = "short", .data = "f" },
+            .{ .index = 234, .kind = .event, .name = "", .data = "g" },
+        },
+    );
+}
+
+test "SSE reports overflow at the byte that does not fit" {
+    // The fifth data byte.
+    try expectEntries(
+        &.{.{ .index = 10, .kind = .overflow }},
+        decode(4, "data: 12345\n\n", false),
+    );
+    // The LF that would join a second data line: at its colon...
+    try expectEntries(
+        &.{.{ .index = 15, .kind = .overflow }},
+        decode(4, "data: 1234\ndata: 5\n\n", false),
+    );
+    // ...or at the end of a `data` line without one.
+    try expectEntries(
+        &.{.{ .index = 15, .kind = .overflow }},
+        decode(4, "data: 1234\ndata\n\n", false),
+    );
+    // Exactly full is not an overflow.
+    try expectEntries(
+        &.{.{ .index = 11, .kind = .event, .name = "", .data = "1234" }},
+        decode(4, "data: 1234\n\n", false),
+    );
+    // Without output, any data byte overflows.
+    try expectEntries(
+        &.{.{ .index = 6, .kind = .overflow }},
+        decode(0, "data: 1\n\n", false),
+    );
+
+    var storage: [1]u8 = undefined;
+    var decoder = Decoder.init(&storage);
+    for ("data: 1") |byte| try testing.expectEqual(Result.pending, decoder.feed(byte));
+    try testing.expectEqual(Result.overflow, decoder.feed('2'));
+    try testing.expectEqual(Result.overflow, decoder.feed('\n'));
+    try testing.expectEqual(Result.overflow, decoder.feed('\n'));
+}
+
+test "SSE skips an overflowed event, reports its final name and decodes the next" {
+    try expectEntries(
+        &.{
+            .{ .index = 25, .kind = .overflow },
+            .{ .index = 50, .kind = .skipped, .name = "read" },
+            .{ .index = 62, .kind = .event, .name = "", .data = "next" },
+        },
+        decode(
+            4,
+            "event: message\ndata: 12345678\nevent: read\ndata: 9\n\n" ++
+                "data: next\n\n",
+            true,
+        ),
+    );
+    // A name that came only before the overflow is kept.
+    try expectEntries(
+        &.{
+            .{ .index = 25, .kind = .overflow },
+            .{ .index = 30, .kind = .skipped, .name = "message" },
+        },
+        decode(4, "event: message\ndata: 12345678\n\n", true),
+    );
+    // Overflow on a line that ends without a colon still frames the next line.
+    try expectEntries(
+        &.{
+            .{ .index = 15, .kind = .overflow },
+            .{ .index = 41, .kind = .skipped },
+            .{ .index = 53, .kind = .event, .name = "", .data = "next" },
+        },
+        decode(
+            4,
+            "data: 1234\ndata\nevent: abcdefghijklmnopq\n\n" ++
+                "data: next\n\n",
+            true,
+        ),
+    );
+    // A CR that overflows still swallows the LF after it.
+    try expectEntries(
+        &.{
+            .{ .index = 15, .kind = .overflow },
+            .{ .index = 17, .kind = .skipped, .name = "" },
+            .{ .index = 31, .kind = .event, .name = "", .data = "next" },
+        },
+        decode(4, "data: 1234\ndata\r\n\r\ndata: next\r\n\r\n", true),
+    );
+}
