@@ -867,6 +867,10 @@ const Job = struct {
     fn runForward(self: *Job, start: inbox.ForwardStart) !void {
         const store = self.store orelse return self.storageFailed(error.Unavailable);
         const identity = start.identity;
+        // The member this sync works for is the one the connection is
+        // remembered by, however it was confirmed: by `/me` or by a hello,
+        // after which `/me` may never run.
+        self.rememberOwner(store, identity.owner);
         const state = store.state(&identity.scope, identity.floor) catch |err| return self.storageFailed(err);
         const first = state.head == null;
         const query: inbox.MessagesQuery = if (state.head) |*head| .{ .after_id = head.id.slice() } else .{ .limit = inbox.Limits.first_sync_page };
@@ -891,6 +895,15 @@ const Job = struct {
             try self.commitPage(identity, .forward, batch.entries, state.revision, finished and first and stream.raw < inbox.Limits.first_sync_page);
             self.complete = finished;
         }
+    }
+
+    /// Records the member for the connection, unless the identity moved on.
+    /// A failure is the mirror's to report; the work goes on.
+    fn rememberOwner(self: *Job, store: cache.Store, owner: inbox.Id) void {
+        self.page_mutex.lockUncancelable(self.io());
+        defer self.page_mutex.unlock(self.io());
+        if (self.current_epoch.load(.acquire) != self.epoch) return;
+        self.noteWrite(store.rememberOwner(&self.connection, owner));
     }
 
     fn runList(self: *Job, start: inbox.ListStart) !void {
@@ -3569,6 +3582,34 @@ test "inbox coordinator: back in front while live, a sync 15 s old runs again" {
     fixture.settle();
     try testing.expect(fixture.transport.times("afterId=7") > forwards);
     try testing.expect(fixture.live());
+}
+
+test "inbox coordinator: the member a hello confirms is the one the connection is remembered by, though /me never runs" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    // In the background nothing polls: only the hello says who the user is.
+    fixture.coordinator.start(false);
+    fixture.settle();
+    try fixture.event(hello_event);
+    fixture.settle();
+    const connection = fixture.coordinator.bound.?.isolation.digest;
+    try testing.expectEqualStrings("u-me", ((try fixture.store().knownOwner(&connection)) orelse return error.TestExpectedOwner).slice());
+    // The user moves to another organization meanwhile: org, then the
+    // hello of the connection opened after it.
+    const seen = fixture.host.wakes.load(.acquire);
+    fixture.transport.events.push(org_event);
+    try fixture.host.awaitWakes(seen, 1);
+    if (fixture.coordinator.stream) |job| job.join();
+    fixture.settle();
+    try testing.expect(fixture.view().accountScope == null);
+    fixture.host.now_ms += inbox.Limits.stream_retry_ms[0];
+    fixture.coordinator.onTimer();
+    try fixture.event("event: hello\ndata: {\"me\":{\"id\":\"u-other\",\"name\":\"Me elsewhere\"},\"unread\":{\"unread\":0}}\n\n");
+    fixture.settle();
+    try testing.expectEqualStrings("u-other", ((try fixture.store().knownOwner(&connection)) orelse return error.TestExpectedOwner).slice());
+    try testing.expectEqual(@as(usize, 0), fixture.transport.times("/open/v1/me"));
 }
 
 // ---------------------------------------------------------------------------
