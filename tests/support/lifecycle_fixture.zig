@@ -1132,6 +1132,7 @@ pub fn runtimeCreate(
         return wire.STATUS_INVALID_ARGUMENT;
     }
     std.debug.assert(config.?.enable_teams == 0);
+    std.debug.assert(config.?.preview == 0);
     fake_core.lock();
     defer fake_core.unlock();
     fake_core.runtime_created += 1;

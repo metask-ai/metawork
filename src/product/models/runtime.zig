@@ -676,7 +676,7 @@ pub const Runtime = struct {
                 .model_id = target.model_id,
                 .protocol = provider.protocol,
                 .base_url = provider.normalized_base_url,
-                .image_input = model.metadata.capabilities.image_input,
+                .declared = .fromMetadata(model.metadata),
                 .source_generation = provider.source_generation,
             },
             .catalog_generation = provider.catalog_generation,
@@ -700,7 +700,7 @@ pub const Runtime = struct {
                 .model_id = model_id,
                 .protocol = protocol,
                 .base_url = base_url,
-                .image_input = catalog.imageInput(model_id),
+                .declared = catalog.modelFacts(model_id),
                 .source_generation = source.generation,
             },
             .catalog_generation = self.metask.generation,
@@ -1582,9 +1582,9 @@ pub const Runtime = struct {
         defer std.crypto.secureZero(u8, &secret_storage);
         const secret = (try vault.get(binding.provider_id, &secret_storage)) orelse
             return error.CredentialNotFound;
-        var declarations: [contract.max_model_image_capabilities]contract.ModelImageCapability = undefined;
-        var owned_capabilities = try contract.OwnedImageCapabilities.copy(self.allocator, self.registry.imageCapabilities(binding.provider_id, &declarations));
-        errdefer owned_capabilities.deinit();
+        var declarations: [contract.max_model_declarations]contract.ModelDeclaration = undefined;
+        var owned_declarations = try contract.OwnedModelDeclarations.copy(self.allocator, self.registry.modelDeclarations(binding.provider_id, &declarations));
+        errdefer owned_declarations.deinit();
         var model_id: ?[]u8 = try self.allocator.dupe(u8, binding.model_id);
         errdefer if (model_id) |bytes| self.allocator.free(bytes);
         var normalized_base_url: ?[]u8 = try self.allocator.dupe(u8, binding.normalized_base_url);
@@ -1604,7 +1604,7 @@ pub const Runtime = struct {
             credential,
             binding.provider_id,
         );
-        result.image_capabilities = owned_capabilities.take();
+        result.model_declarations = owned_declarations.take();
         return result;
     }
 

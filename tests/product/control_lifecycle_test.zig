@@ -2498,7 +2498,7 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     }, null, null, .{ .interactive = .manual });
     const task = workbench.testTask(task_id).?;
     // Nothing declared: the installed table leaves the model to AgentCore.
-    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.image_capabilities.entries.len);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.model_declarations.entries.len);
     const old_revision = task.durable.model_intent.?.revision;
     const old_epoch = task.durable.binding_epoch;
     const first_run = try runPreparedTask(&workbench, task_id, .{ .text = "before the declaration" });
@@ -2534,10 +2534,10 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     try std.testing.expect(task.runtime.last_restore_failure == null);
     const execution = task.runtime.executionConst().?;
     // The table Product installs for the new Session as this model's capability.
-    const declared = execution.image_capabilities.entries;
+    const declared = execution.model_declarations.entries;
     try std.testing.expectEqual(@as(usize, 1), declared.len);
     try std.testing.expectEqualStrings("other-model", declared[0].model);
-    try std.testing.expect(declared[0].supported);
+    try std.testing.expectEqual(@as(?bool, true), declared[0].facts.image_input);
     // The connection, its key and the user's choice are as they were.
     try std.testing.expectEqualStrings("other-secret", execution.secret);
     try std.testing.expectEqualStrings("https://other.example.com/v1/responses", execution.base_url);

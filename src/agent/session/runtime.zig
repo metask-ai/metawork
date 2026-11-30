@@ -1012,8 +1012,8 @@ pub const Runtime = struct {
         callbacks.release_response = Session.releaseUiResponse;
         var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
         host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
-        var model_capabilities: [wire.MAX_MODEL_CAPABILITIES_V1]wire.ModelCapabilityV1 = undefined;
-        configureImageCapabilities(&host_config, binding.image_capabilities, &model_capabilities);
+        var model_declarations: ModelDeclarationStorage = .{};
+        configureModelDeclarations(&host_config, binding.model_declarations, &model_declarations);
         host_config.protocol_kind_code = session_wire.protocolKindCode(binding.target.protocol);
         host_config.provider_kind_code = providerKindCode(binding.target.protocol);
         host_config.permission_mode_code = permissionModeCode(options.permission_mode);
@@ -1264,8 +1264,8 @@ pub const Runtime = struct {
         callbacks.release_response = Session.releaseUiResponse;
         var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
         host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
-        var model_capabilities: [wire.MAX_MODEL_CAPABILITIES_V1]wire.ModelCapabilityV1 = undefined;
-        configureImageCapabilities(&host_config, binding.image_capabilities, &model_capabilities);
+        var model_declarations: ModelDeclarationStorage = .{};
+        configureModelDeclarations(&host_config, binding.model_declarations, &model_declarations);
         host_config.protocol_kind_code = session_wire.protocolKindCode(binding.target.protocol);
         host_config.provider_kind_code = providerKindCode(binding.target.protocol);
         host_config.permission_mode_code = permissionModeCode(session_options.permission_mode);
@@ -1726,17 +1726,52 @@ fn emptyOwnedBytes() wire.OwnedBytesV1 {
     return .{ .ptr = null, .len = 0 };
 }
 
-/// Both ABI entry points borrow this table only until their synchronous return.
-fn configureImageCapabilities(host: *wire.SessionHostConfigV1, entries: []const model_binding.ModelImageCapability, storage: *[wire.MAX_MODEL_CAPABILITIES_V1]wire.ModelCapabilityV1) void {
-    for (entries, 0..) |entry, index| {
-        storage[index] = std.mem.zeroes(wire.ModelCapabilityV1);
-        storage[index].struct_size = @sizeOf(wire.ModelCapabilityV1);
-        storage[index].model = sdk.bytesView(entry.model);
-        storage[index].image_input_code = if (entry.supported) wire.CAPABILITY_SUPPORTED else wire.CAPABILITY_UNSUPPORTED;
+/// The Host's model declarations as AgentCore's capability table. Both ABI
+/// entry points borrow the table and its profiles only until their
+/// synchronous return. A declaration without token limits carries no profile,
+/// and a limit it does not state is zero, which AgentCore reads as undeclared.
+/// AgentCore states a limit as a 32-bit count: a larger one is left undeclared
+/// rather than clamped, and a model left with nothing declared is omitted.
+///
+/// The output limit is declared only with its window. AgentCore reserves the
+/// whole declared output inside the window, so an output limit set against
+/// its default window (128,000 on an OpenAI-compatible route) can reserve all
+/// of it and stop every request locally; without a known window the output
+/// limit stays AgentCore's default too.
+fn configureModelDeclarations(host: *wire.SessionHostConfigV1, entries: []const model_binding.ModelDeclaration, storage: *ModelDeclarationStorage) void {
+    var count: usize = 0;
+    for (entries) |entry| {
+        const max_input_tokens = abiTokenLimit(entry.max_input_tokens);
+        const max_tokens = if (max_input_tokens == 0) 0 else abiTokenLimit(entry.max_output_tokens);
+        if (entry.image_input == null and max_input_tokens == 0 and max_tokens == 0) continue;
+        const capability = &storage.capabilities[count];
+        capability.* = std.mem.zeroes(wire.ModelCapabilityV1);
+        capability.struct_size = @sizeOf(wire.ModelCapabilityV1);
+        capability.model = sdk.bytesView(entry.model);
+        // Zero leaves image input undeclared.
+        capability.image_input_code = if (entry.image_input) |supported|
+            if (supported) wire.CAPABILITY_SUPPORTED else wire.CAPABILITY_UNSUPPORTED
+        else
+            0;
+        if (max_input_tokens != 0 or max_tokens != 0) {
+            storage.profiles[count] = .{ .max_input_tokens = max_input_tokens, .max_tokens = max_tokens };
+            capability.profile = &storage.profiles[count];
+        }
+        count += 1;
     }
-    host.model_capabilities = if (entries.len == 0) null else storage;
-    host.model_capability_count = entries.len;
+    host.model_capabilities = if (count == 0) null else &storage.capabilities;
+    host.model_capability_count = count;
 }
+
+fn abiTokenLimit(value: ?u64) u64 {
+    const limit = value orelse return 0;
+    return if (limit <= std.math.maxInt(u32)) limit else 0;
+}
+
+const ModelDeclarationStorage = struct {
+    capabilities: [wire.MAX_MODEL_CAPABILITIES_V1]wire.ModelCapabilityV1 = undefined,
+    profiles: [wire.MAX_MODEL_CAPABILITIES_V1]wire.ModelProfileV1 = undefined,
+};
 
 fn releaseOwned(api: sdk.Api, buffer: *wire.OwnedBytesV1) void {
     if (buffer.ptr != null or buffer.len != 0) api.bufferRelease()(buffer);
@@ -1799,4 +1834,50 @@ test "a recorded Core diagnostic stays one bounded printable line" {
 test "image capability consumer limit matches the canonical ABI" {
     try std.testing.expectEqual(@as(u64, 256), wire.MAX_MODEL_CAPABILITIES_V1);
     try std.testing.expectEqual(@as(u64, model_binding.max_model_bytes), wire.MAX_MODEL_CAPABILITY_MODEL_BYTES_V1);
+}
+
+test "model declarations fill the canonical capability table in AgentCore's token range" {
+    const max = std.math.maxInt(u32);
+    // Omitted entries sit between kept ones, so a table written by entry
+    // index rather than by kept position cannot pass.
+    const entries = [_]model_binding.ModelDeclaration{
+        .{ .model = "window", .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 },
+        .{ .model = "beyond", .max_input_tokens = std.math.maxInt(u64) },
+        .{ .model = "image-only", .image_input = false },
+        .{ .model = "output-only", .max_output_tokens = 131_072 },
+        .{ .model = "output-with-image", .image_input = true, .max_output_tokens = 131_072 },
+        .{ .model = "edge", .max_input_tokens = max },
+        .{ .model = "wide", .image_input = true, .max_input_tokens = @as(u64, max) + 1, .max_output_tokens = 8_192 },
+    };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    var storage: ModelDeclarationStorage = .{};
+    configureModelDeclarations(&host, &entries, &storage);
+    try std.testing.expectEqual(@as(u64, 5), host.model_capability_count);
+    const table = host.model_capabilities.?[0..5];
+    const Expected = struct { model: []const u8, image: u32, profile: ?[2]u64 };
+    for (table, [_]Expected{
+        .{ .model = "window", .image = wire.CAPABILITY_SUPPORTED, .profile = .{ 1_048_576, 64_000 } },
+        .{ .model = "image-only", .image = wire.CAPABILITY_UNSUPPORTED, .profile = null },
+        // An output limit without a known window is not declared.
+        .{ .model = "output-with-image", .image = wire.CAPABILITY_SUPPORTED, .profile = null },
+        .{ .model = "edge", .image = 0, .profile = .{ max, 0 } },
+        .{ .model = "wide", .image = wire.CAPABILITY_SUPPORTED, .profile = null },
+    }) |capability, expected| {
+        try std.testing.expectEqual(@as(u32, @sizeOf(wire.ModelCapabilityV1)), capability.struct_size);
+        try std.testing.expectEqualStrings(expected.model, try sdk.borrowedBytes(capability.model));
+        try std.testing.expectEqual(expected.image, capability.image_input_code);
+        try std.testing.expectEqual(@as(u64, 0), capability.reserved1);
+        if (expected.profile) |limits| {
+            const profile = capability.profile.?;
+            try std.testing.expectEqual(@as(u32, @sizeOf(wire.ModelProfileV1)), profile.struct_size);
+            try std.testing.expectEqual(limits[0], profile.max_input_tokens);
+            try std.testing.expectEqual(limits[1], profile.max_tokens);
+            try std.testing.expect(profile.reserved0 == 0 and std.mem.allEqual(u64, &profile.reserved, 0));
+        } else try std.testing.expect(capability.profile == null);
+    }
+    var empty_host = std.mem.zeroes(wire.SessionHostConfigV1);
+    const nothing = [_]model_binding.ModelDeclaration{.{ .model = "beyond", .max_output_tokens = std.math.maxInt(u64) }};
+    configureModelDeclarations(&empty_host, &nothing, &storage);
+    try std.testing.expect(empty_host.model_capabilities == null);
+    try std.testing.expectEqual(@as(u64, 0), empty_host.model_capability_count);
 }

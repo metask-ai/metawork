@@ -9,7 +9,15 @@ const maxManifestBytes = 1024 * 1024;
 const maxPayloadBytes = 128 * 1024 * 1024;
 const maxPayloadFiles = 256;
 const supportedAbiVersion = 1;
-const supportedAbiRevision = 28;
+const supportedAbiRevision = 29;
+// What a platform package carries outside its bundle: npm's package.json and
+// LICENSE, and the Node binding MetaWork does not use.
+const npmPackageEntries = [
+  "LICENSE",
+  "package.json",
+  "node/",
+  "node/metacodes.node",
+];
 
 const targetPolicies = [
   {
@@ -528,13 +536,14 @@ export async function validateAgentCoreBundle(bundleRoot, options = {}) {
     },
   );
 
-  // An npm platform package is the bundle with npm's own two files beside it.
-  // Only those two names are let through, and only for a caller that says the
-  // directory is such a package; the staged preflight never says so.
+  // An npm platform package is the bundle with npm's own two files and the
+  // package's Node binding beside it. Only those names are let through, and
+  // only for a caller that says the directory is such a package; the staged
+  // preflight never says so. None of them is in the manifest, so none is
+  // checksum-pinned or staged.
   const actualEntries = (await listBundleEntries(root))
     .filter(
-      (entry) =>
-        !options.npmPackage || !["LICENSE", "package.json"].includes(entry),
+      (entry) => !options.npmPackage || !npmPackageEntries.includes(entry),
     )
     .sort();
   requireValue(

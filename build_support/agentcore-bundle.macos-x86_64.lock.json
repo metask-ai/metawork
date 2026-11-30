@@ -2,9 +2,9 @@
   "schema_version": 1,
   "vendor": "metask",
   "name": "agentcore",
-  "version": "0.15.0-fork.1",
+  "version": "0.16.0-fork.3",
   "source": {
-    "commit": "0300c892c26ffe24fe1ceb88494bae9bbf212d55",
+    "commit": "e68d8c073c9df6d51ab5f5578758784623fc1c84",
     "dirty": false
   },
   "toolchain": {
@@ -30,7 +30,7 @@
   "contract": {
     "binary_abi_status": "experimental",
     "binary_abi_version": 1,
-    "binary_abi_revision": 28,
+    "binary_abi_revision": 29,
     "binary_abi_table_size": 80
   },
   "shared_library": {
@@ -55,11 +55,11 @@
   "files": [
     {
       "path": "lib/libmetask_agentcore.a",
-      "sha256": "60470bf01406f3b263cbded4343eb99947c83f7fd97705ec81dba7c5c0587a17"
+      "sha256": "56424665683a192e4bcbfe31afbfa85e9004be2e3888a8432b3b459e1ad2fff9"
     },
     {
       "path": "lib/libmetask_agentcore.dylib",
-      "sha256": "145abf435f6594f2f28da27c171ef409621059fbc62b3fb847b77c634244545a"
+      "sha256": "fc77022e67e59017658933e2a0e5ecf32225fc8d89676a31404a804c53ef5ebf"
     },
     {
       "path": "bin/rg",
@@ -67,15 +67,19 @@
     },
     {
       "path": "bin/metacodes-fs-helper",
-      "sha256": "8202b2c0d87775e2c9ab8ba2be59bf06f7af2d283ca85cb77cc97ecde3366d3e"
+      "sha256": "9d277736764dd382f7e41a897d6ee3308fbb2b32b58e3988fb1a1c17f90e4197"
     },
     {
       "path": "bin/ripgrep-LICENSE-MIT",
       "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
     },
     {
+      "path": "licenses/quickjs-LICENSE",
+      "sha256": "598fd7fc928e4350abce36e337ba5a1346923c5c692f5be92c3d8e29ddd7c18d"
+    },
+    {
       "path": "include/metask/agentcore.h",
-      "sha256": "cce8e5a37112a5e705dad84cc252274b13e3873facc131962a5a4423dfb6ba11"
+      "sha256": "7b4ae0aff8f9fc2993d5fb3d9c4c3e5fb1ba80da932239a93a18bd36d766dca4"
     },
     {
       "path": "bindings/zig/build.zig",
@@ -83,27 +87,27 @@
     },
     {
       "path": "bindings/zig/build.zig.zon",
-      "sha256": "128b8518137d93943613184f6abeeca8d69914683e7ec33cf209a64486079592"
+      "sha256": "9eb29f3028f6e8021eb419d03509e3393aeb9fcffed86f43e37ce804d4836dad"
     },
     {
       "path": "bindings/zig/src/root.zig",
-      "sha256": "0755c6d5675ccb0db39090fa47affe15c1f576018e19b52b36f53cc96e9673e4"
+      "sha256": "7f849471bcef580c9d1874bb2722680ff5bab7049f8335bd78ab2220d0fa8bbd"
     },
     {
       "path": "bindings/zig/src/protocol.zig",
-      "sha256": "8929c7229324d1faf7aefcaa7321160a4784ab6d726fc9deabb18e9bed44aae7"
+      "sha256": "ec0fcbfa9f68d5c2bbc0a448ba0dd1b097aad544330b374139245775036f42b2"
     },
     {
       "path": "bindings/zig/src/types.zig",
-      "sha256": "7c1457ebea66f774bd6beb2523e96d2661750416d0bcc4e523e5320ca396c998"
+      "sha256": "db39a90d186b9df1d1e54d70df5016e54940aeb347ffa976cffe17ea5c07b630"
     },
     {
       "path": "bindings/rust/Cargo.toml",
-      "sha256": "dc10083d9628148636ef97696a30e3ae8261bf5785007d8025d0f9013e5d8748"
+      "sha256": "97bce6d7ecde07221b15a4763f8524e8188c00448dd5d41a336e523569d77eaf"
     },
     {
       "path": "bindings/rust/Cargo.lock",
-      "sha256": "bf9a6da325a29fd6a122da8658e11c3386ff897ba75be31ae9726aa47b5e339d"
+      "sha256": "b5c3b9591bc55fab5c74f315f2bf8cf18381370ff285f6815141b3f50ae15780"
     },
     {
       "path": "bindings/rust/link.cfg",
@@ -115,11 +119,11 @@
     },
     {
       "path": "bindings/rust/src/lib.rs",
-      "sha256": "8b2eafa1bc1731e923ea24151acfead295446914c84f77b7c267efb161dd9e07"
+      "sha256": "22e09c5a2e7abfec8bb3d0c24e453d3079474403d90cab85951bf9999486f2bf"
     },
     {
       "path": "bindings/rust/src/raw.rs",
-      "sha256": "734b863acb026d9536c515ad15d253b070621dcbbea072cd602e165e83925ce6"
+      "sha256": "28cd0d0634e73e4016e5290bcf7309a2ae93e0385a3dca184f60f7e7cf06fbee"
     },
     {
       "path": "bindings/rust/examples/link_probe.rs",
@@ -127,7 +131,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "430ca9a225b57aacab8bda0d89dbe5cda92e4710acce5a852bce223ae60b81d0"
+      "sha256": "b78b2ab94165e965a3631fbd9f780446e4f9ddb246a3bd1ec61b7d168a05a2e1"
     }
   ]
 }

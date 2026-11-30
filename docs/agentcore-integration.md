@@ -18,7 +18,7 @@ Goal/Team 不属于当前产品能力：Runtime 禁用 teams，Session 不传 te
 
 ## 2. 依赖与产品消费
 
-官方发布源、版本锁定、安装及升级验收统一见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。Agent 只消费官方 SDK；候选 probe 用于验证依赖，不进入正式 Host target，也不承担产品状态映射。SDK 能力的存在不自动开放 MetaWork 产品入口。
+官方发布源、版本锁定、安装及升级验收统一见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。Agent 只消费官方 SDK；候选 probe 用于验证依赖，不进入正式 Host target，也不承担产品状态映射。SDK 能力的存在不自动开放 MetaWork 产品入口。`RuntimeConfigV1.preview` 固定为 0：MetaWork 不开放 preview 能力（`ExecuteCode`、新增代码注释检查），`enable_teams` 同样为 0。
 
 公开 observation 的消费边界如下；“持久化”均指 Product Task 派生事实，不保存 raw CoreEvent：
 
@@ -222,7 +222,7 @@ profile 的 owned copy、子代理与 isolated Skill 继承、checkpoint 编码�
 
 编译期 Host 指引在新建和恢复 Session 中说明全局指令的路径与设置入口，文件缺失时同样提供。用户要求安装、而安装说明要求把规则加进全局规则文件时，Agent 直接写进 `~/.metawork/AGENTS.md`（安装说明点名其他客户端的文件时也写这里）：文件不存在就新建，已有同一来源的规则段就整段替换而不重复追加，其余内容保持原样。读写 `~/.claude`、`~/.codex` 等其他客户端配置须用户明确要求。该指引约束模型行为，实际工具授权由当前权限与执行边界控制。
 
-- 两个 `PROMPT_OP_ADD` 段：`host:user-instructions-global`（order 10000）与 `host:user-instructions-project`（order 10100）。0.15.0-fork.1 实测内核段最大 order 是 `metacodes:env` 的 9000，两段排在所有内核段与 host 行为指引之后，项目段在全局段之后。验收以探针断言“渲染位置在所有 kernel 段之后”为准，不依赖这个数；内核出现更大的 order 时调高这两个值；
+- 两个 `PROMPT_OP_ADD` 段：`host:user-instructions-global`（order 10000）与 `host:user-instructions-project`（order 10100）。0.16.0-fork.3 实测内核段最大 order 仍是 `metacodes:env` 的 9000，两段排在所有内核段与 host 行为指引之后，项目段在全局段之后。验收以探针断言“渲染位置在所有 kernel 段之后”为准，不依赖这个数；内核出现更大的 order 时调高这两个值；
 - 段首依次是标题、`Source: <路径>`、优先级说明（冲突时项目指令优先于全局指令）与“不改变安全、权限和审批规则，也不授予这些规则未给的能力”，随后是原样正文；截断时段尾注明只包含了前多少字节。正文与路径分别以 32 KiB 和 4096 字节为上限，路径不含控制字符，正文不含 NUL；路径规则以 `validInstructionPath` 公开，调用方读文件前逐份检查，一份路径不合格只影响它自己；最坏情况在编译期断言不超过 ABI 的单段、整份与段数上限；
 - `interpolate` 恒为 0：用户文本里的 `{{...}}` 原样到达模型。置 1 会让未知占位符原子拒绝整份 profile，连身份段一起失效；
 - fresh create 与 restore 只用基础 profile。用户指令只通过 idle-only 的 `Session.setInstructions` 安装，Product 在每轮 `prepareRun` 之前调用；已经开始的 Run 保持开始时的 profile；
@@ -268,7 +268,7 @@ Core 的 Skill 输入不带 parts，用户为一条带附件的消息选择的 S
 
 单次输入的 parts 数、单图 Base64 上限和总 prompt 上限使用 canonical SDK 常量。Host 的总 prompt 核算包括用户文字、文本附件封装与正文、Base64 和 media type 字节；全部 text part 合计还受既有 `max_prompt_bytes` 限制。Runtime 的 `max_multimodal_input_bytes` 约束 owned parts 数组与文本/Base64 storage 的总分配请求字节，包括尚未完成 admission 的并发准备；它不表示调用方 raw bytes、Core Conversation、allocator overhead 或进程整体内存上限。Runtime 预算耗尽返回 `RunInputBudgetExceeded`，单次输入超限返回 `RunInputTooLarge`；均在 owned allocation 前失败。已开始执行的输入须在 Core 调用、相关 callback 和 abort 调用静止后释放。
 
-Models 声明的图片输入能力必须随执行配置冻结，并在 Session create 与 restore 时由 Host 填入 canonical `SessionHostConfigV1.model_capabilities`；不得仅保留在模型目录或 Renderer metadata。声明只覆盖同一 source、protocol 和 endpoint 路由中已经可执行的模型，包含明确支持与不支持的模型；未知声明不伪造为支持。能力表按 canonical ABI 的数量、模型名与唯一性限制验证，不能静默截断。每个默认 execution 与 Task attachment 持有独立副本；默认能力表变化分配新的 execution generation，既有 Task 保持原副本；同一路由的 `set_model` 使用已安装的表，换凭据本身不比较能力表；已安装的表对当前模型（Custom 要求连接即 source generation 不变）或改选目标的声明与当前声明不同时，通过既有 Session rebind/restore 安装当前表；其他模型的声明变化到下次建会话时生效，不热改在飞 Run。恢复使用当次已解析的路由声明，不根据历史 checkpoint 或模型名重建能力。此表是执行期事实，不新增持久化格式，也不授予工具权限。
+Models 声明的模型事实（图片输入，以及 metadata 的 `max_input_tokens` / `max_output_tokens`）必须随执行配置冻结，并在 Session create 与 restore 时由 Host 填入 canonical `SessionHostConfigV1.model_capabilities`；不得仅保留在模型目录或 Renderer metadata。声明只覆盖同一 source、protocol 和 endpoint 路由中已经可执行的模型，任一事实已知即列入，图片输入包含明确支持与不支持；未知声明不伪造为支持，`image_input_code` 为 0 表示未声明。token 上限经 `ModelCapabilityV1.profile` 交给 AgentCore：`max_input_tokens` 是 provider 公布的完整上下文窗口，`max_output_tokens` 填入 profile 的 `max_tokens`，AgentCore 据此在窗口内预留输出、计算压缩与本地阻断阈值，Anthropic Messages 请求的 `max_tokens` 也取此值。输出上限只随已知窗口声明：AgentCore 在窗口内预留整份声明的输出，窗口未知时它落在内核默认窗口里（OpenAI 兼容路由为 128,000），输出声明得大就可能把窗口整个预留掉、每个请求都在本地停下，所以窗口未知时输出也交给内核默认。两项都不声明时 profile 为 null，只声明窗口时 `max_tokens` 填 0；超出 AgentCore 的 u32 范围时该项不声明，不夹紧，窗口因此未声明时输出同样不声明；没有任何事实可声明的模型不列入。能力表按 canonical ABI 的数量、模型名与唯一性限制验证，不能静默截断。每个默认 execution 与 Task attachment 持有独立副本；默认能力表变化分配新的 execution generation，既有 Task 保持原副本；同一路由的 `set_model` 使用已安装的表，换凭据本身不比较能力表；已安装的表对当前模型（Custom 要求连接即 source generation 不变）或改选目标的声明与当前声明不同时，通过既有 Session rebind/restore 安装当前表；其他模型的声明变化到下次建会话时生效，不热改在飞 Run。恢复使用当次已解析的路由声明，不根据历史 checkpoint 或模型名重建能力。此表是执行期事实，不新增持久化格式，也不授予工具权限。
 
 `image_input_unsupported` 与 `image_input_capability_unknown` 只在本次 Run 含图片时作为 typed admission 拒绝，均映射为既有 Product cause `image_input_unsupported`；Session 保持 reusable。文本附件最终是普通 text part，不借用该 status。文本-only、Text、Skill 或其他 operation 不因认识该 status 而放行。当前 [ABI 消费合同](agentcore-abi-v1.md)不定义 document part 或文档能力拒绝 status；具体接受的修订由 canonical bundle identity 验证。非 OK result 的可读边界由 ABI 合同规定。附件历史保持由 Core 所有；MetaWork 不解析或重写 opaque checkpoint，不静默扩大 checkpoint 预算，也不删除输入以换取保存成功。Product 必须显式配置能够容纳满额模型图片预览、附件引用以及 Core Read 完整图片 JSON 的 checkpoint 单字符串限额；其余 checkpoint 总量、section 和数量预算继续有界，不能在运行时自动扩容。其他超限仍沿既有 typed failure 返回。
 

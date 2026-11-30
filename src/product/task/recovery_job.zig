@@ -515,9 +515,9 @@ pub const Job = struct {
 
         const execution = self.attempt.execution.input();
         const capabilities = if (self.rebind) |rebind| rebind.capabilities else null;
-        var image_capabilities: [models_contract.max_model_image_capabilities]agent.ModelImageCapability = undefined;
-        std.debug.assert(execution.target.image_capabilities.len <= image_capabilities.len);
-        for (execution.target.image_capabilities, 0..) |entry, index| image_capabilities[index] = .{ .model = entry.model, .supported = entry.supported };
+        var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
+        std.debug.assert(execution.target.model_declarations.len <= model_declarations.len);
+        for (execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
         // Borrowed once, before the options are built, so that a borrow that
         // cannot be made refuses the recovery instead of opening a Session
         // with no skills.
@@ -548,7 +548,7 @@ pub const Job = struct {
             .task_id = self.attempt.task_id,
             .binding_epoch = installed_epoch,
             .model_binding = .{
-                .image_capabilities = image_capabilities[0..execution.target.image_capabilities.len],
+                .model_declarations = model_declarations[0..execution.target.model_declarations.len],
                 .target = .{
                     .provider_id = execution.target.provider_id,
                     .protocol = agent_protocol.toAgent(execution.target.protocol),

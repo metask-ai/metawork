@@ -246,47 +246,69 @@ pub const CatalogFailure = struct {
 /// Whether the Metask source can resolve now, for the account it follows.
 pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };
 
-/// Route-scoped declarations frozen with an execution binding. Unknown models
-/// are omitted; an explicit false remains an authoritative declaration.
-pub const ModelImageCapability = struct {
-    model: []const u8,
-    supported: bool,
+/// What a route states about one model's execution: its image input and its
+/// token limits. Null is no statement; an explicit false image input remains
+/// an authoritative declaration.
+pub const ModelFacts = struct {
+    image_input: ?bool = null,
+    /// The model's full context window, as Anthropic's `/v1/models` reports it.
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
+
+    pub fn fromMetadata(metadata: ModelMetadata) ModelFacts {
+        return .{
+            .image_input = metadata.capabilities.image_input,
+            .max_input_tokens = metadata.max_input_tokens,
+            .max_output_tokens = metadata.max_output_tokens,
+        };
+    }
+
+    pub fn known(self: ModelFacts) bool {
+        return self.image_input != null or self.max_input_tokens != null or self.max_output_tokens != null;
+    }
 };
 
-pub const max_model_image_capabilities: usize = 256;
+/// Route-scoped declarations frozen with an execution binding. A model is
+/// listed when any of its facts is known; unknown models are omitted.
+pub const ModelDeclaration = struct {
+    model: []const u8,
+    facts: ModelFacts,
+};
 
-/// What a route says about one model's image input; null when it says nothing.
-pub fn declaredImageInput(entries: []const ModelImageCapability, model: []const u8) ?bool {
-    for (entries) |entry| if (std.mem.eql(u8, entry.model, model)) return entry.supported;
-    return null;
+pub const max_model_declarations: usize = 256;
+
+/// What a route states about one model; no facts when it says nothing.
+pub fn declaredFacts(entries: []const ModelDeclaration, model: []const u8) ModelFacts {
+    for (entries) |entry| if (std.mem.eql(u8, entry.model, model)) return entry.facts;
+    return .{};
 }
 
-pub const OwnedImageCapabilities = struct {
+pub const OwnedModelDeclarations = struct {
     allocator: ?std.mem.Allocator = null,
-    entries: []const ModelImageCapability = &.{},
+    entries: []const ModelDeclaration = &.{},
 
-    pub fn copy(allocator: std.mem.Allocator, entries: []const ModelImageCapability) std.mem.Allocator.Error!OwnedImageCapabilities {
+    pub fn copy(allocator: std.mem.Allocator, entries: []const ModelDeclaration) std.mem.Allocator.Error!OwnedModelDeclarations {
         if (entries.len == 0) return .{};
-        const owned = try allocator.alloc(ModelImageCapability, entries.len);
+        const owned = try allocator.alloc(ModelDeclaration, entries.len);
         var copied: usize = 0;
         errdefer {
             for (owned[0..copied]) |entry| allocator.free(entry.model);
             allocator.free(owned);
         }
         for (entries, 0..) |entry, index| {
-            owned[index] = .{ .model = try allocator.dupe(u8, entry.model), .supported = entry.supported };
+            owned[index] = .{ .model = try allocator.dupe(u8, entry.model), .facts = entry.facts };
             copied += 1;
         }
         return .{ .allocator = allocator, .entries = owned };
     }
 
-    pub fn take(self: *OwnedImageCapabilities) OwnedImageCapabilities {
+    pub fn take(self: *OwnedModelDeclarations) OwnedModelDeclarations {
         const result = self.*;
         self.* = .{};
         return result;
     }
 
-    pub fn deinit(self: *OwnedImageCapabilities) void {
+    pub fn deinit(self: *OwnedModelDeclarations) void {
         if (self.allocator) |allocator| {
             for (self.entries) |entry| allocator.free(entry.model);
             allocator.free(self.entries);
@@ -296,7 +318,7 @@ pub const OwnedImageCapabilities = struct {
 };
 
 pub const Target = struct {
-    image_capabilities: []const ModelImageCapability = &.{},
+    model_declarations: []const ModelDeclaration = &.{},
     /// Source-qualified service instance reference; never a wire adapter name.
     provider_id: []const u8,
     protocol: Protocol,
@@ -338,7 +360,7 @@ pub const SourceCandidateInput = struct {
             .model_id = self.target.model,
             .protocol = self.target.protocol,
             .base_url = self.target.base_url,
-            .image_input = declaredImageInput(self.target.image_capabilities, self.target.model),
+            .declared = declaredFacts(self.target.model_declarations, self.target.model),
             .source_generation = self.source_generation,
         };
     }
@@ -351,7 +373,8 @@ pub const TargetFacts = struct {
     model_id: []const u8,
     protocol: Protocol,
     base_url: []const u8,
-    image_input: ?bool,
+    /// What the route states about this model's own execution.
+    declared: ModelFacts,
     source_generation: u64,
 };
 
@@ -702,7 +725,7 @@ pub const OwnedMediaCandidate = struct {
 /// Linear candidate transferred from an execution source into Product
 /// Control. It deliberately has no Product execution generation.
 pub const OwnedSourceCandidate = struct {
-    image_capabilities: OwnedImageCapabilities = .{},
+    model_declarations: OwnedModelDeclarations = .{},
     provider_id: OwnedBuffer,
     protocol: Protocol,
     model: OwnedBuffer,
@@ -766,7 +789,7 @@ pub const OwnedSourceCandidate = struct {
 
     pub fn take(self: *OwnedSourceCandidate) OwnedSourceCandidate {
         return .{
-            .image_capabilities = self.image_capabilities.take(),
+            .model_declarations = self.model_declarations.take(),
             .provider_id = self.provider_id.take(),
             .protocol = self.protocol,
             .model = self.model.take(),
@@ -781,7 +804,7 @@ pub const OwnedSourceCandidate = struct {
     pub fn input(self: *const OwnedSourceCandidate) SourceCandidateInput {
         return .{
             .target = .{
-                .image_capabilities = self.image_capabilities.entries,
+                .model_declarations = self.model_declarations.entries,
                 .provider_id = self.provider_id.view(),
                 .protocol = self.protocol,
                 .model = self.model.view(),
@@ -800,7 +823,7 @@ pub const OwnedSourceCandidate = struct {
     ) error{InvalidExecutionConfig}!OwnedConfig {
         if (execution_generation == 0) return error.InvalidExecutionConfig;
         var result: OwnedConfig = .{
-            .image_capabilities = self.image_capabilities.take(),
+            .model_declarations = self.model_declarations.take(),
             .provider_id = self.provider_id.take(),
             .protocol = self.protocol,
             .model = self.model.take(),
@@ -819,7 +842,7 @@ pub const OwnedSourceCandidate = struct {
     }
 
     pub fn deinit(self: *OwnedSourceCandidate) void {
-        self.image_capabilities.deinit();
+        self.model_declarations.deinit();
         self.provider_id.deinit();
         self.model.deinit();
         self.base_url.deinit();
@@ -834,7 +857,7 @@ pub const OwnedSourceCandidate = struct {
 /// Linear resolved configuration carrying a generation assigned by its
 /// receiving owner. The provider does not choose that consumer identity.
 pub const OwnedConfig = struct {
-    image_capabilities: OwnedImageCapabilities = .{},
+    model_declarations: OwnedModelDeclarations = .{},
     provider_id: OwnedBuffer,
     protocol: Protocol,
     model: OwnedBuffer,
@@ -899,7 +922,7 @@ pub const OwnedConfig = struct {
 
     pub fn take(self: *OwnedConfig) OwnedConfig {
         return .{
-            .image_capabilities = self.image_capabilities.take(),
+            .model_declarations = self.model_declarations.take(),
             .provider_id = self.provider_id.take(),
             .protocol = self.protocol,
             .model = self.model.take(),
@@ -913,7 +936,7 @@ pub const OwnedConfig = struct {
     pub fn input(self: *const OwnedConfig) ConfigInput {
         return .{
             .target = .{
-                .image_capabilities = self.image_capabilities.entries,
+                .model_declarations = self.model_declarations.entries,
                 .provider_id = self.provider_id.view(),
                 .protocol = self.protocol,
                 .model = self.model.view(),
@@ -925,7 +948,7 @@ pub const OwnedConfig = struct {
     }
 
     pub fn deinit(self: *OwnedConfig) void {
-        self.image_capabilities.deinit();
+        self.model_declarations.deinit();
         self.provider_id.deinit();
         self.model.deinit();
         self.base_url.deinit();
@@ -1149,10 +1172,14 @@ pub fn validateCustomProviderView(view: CustomProviderView) ValidationError!void
         return error.InconsistentState;
 }
 
-fn validateImageCapabilities(entries: []const ModelImageCapability) ValidationError!void {
-    if (entries.len > max_model_image_capabilities) return error.CollectionTooLarge;
+fn validateModelDeclarations(entries: []const ModelDeclaration) ValidationError!void {
+    if (entries.len > max_model_declarations) return error.CollectionTooLarge;
     for (entries, 0..) |entry, index| {
         try validateRequired(entry.model, Limits.model_id_bytes);
+        if (!entry.facts.known() or
+            (entry.facts.max_input_tokens orelse 1) == 0 or
+            (entry.facts.max_output_tokens orelse 1) == 0)
+            return error.InvalidMetadata;
         for (entries[0..index]) |prior| {
             if (std.ascii.eqlIgnoreCase(prior.model, entry.model)) return error.InvalidMetadata;
         }
@@ -1160,7 +1187,7 @@ fn validateImageCapabilities(entries: []const ModelImageCapability) ValidationEr
 }
 
 pub fn validateConfigStructure(input: ConfigInput) ValidationError!void {
-    try validateImageCapabilities(input.target.image_capabilities);
+    try validateModelDeclarations(input.target.model_declarations);
     try validateRequired(input.target.provider_id, Limits.provider_id_bytes);
     try validateRequired(input.target.model, Limits.model_id_bytes);
     try validateRequired(input.target.base_url, Limits.base_url_bytes);
@@ -1169,7 +1196,7 @@ pub fn validateConfigStructure(input: ConfigInput) ValidationError!void {
 }
 
 pub fn validateSourceCandidateStructure(input: SourceCandidateInput) ValidationError!void {
-    try validateImageCapabilities(input.target.image_capabilities);
+    try validateModelDeclarations(input.target.model_declarations);
     try validateRequired(input.target.provider_id, Limits.provider_id_bytes);
     try validateRequired(input.target.model, Limits.model_id_bytes);
     try validateRequired(input.target.base_url, Limits.base_url_bytes);
@@ -1563,26 +1590,38 @@ test "ready custom provider view requires a ready credential and exact model pro
     });
 }
 
-fn copyImageCapabilitiesUnderAllocationFailure(allocator: std.mem.Allocator) !void {
+fn copyModelDeclarationsUnderAllocationFailure(allocator: std.mem.Allocator) !void {
     var model = "vision-model".*;
-    const entries = [_]ModelImageCapability{ .{ .model = &model, .supported = true }, .{ .model = "text-model", .supported = false } };
-    var owned = try OwnedImageCapabilities.copy(allocator, &entries);
+    const entries = [_]ModelDeclaration{
+        .{ .model = &model, .facts = .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 } },
+        .{ .model = "text-model", .facts = .{ .image_input = false } },
+    };
+    var owned = try OwnedModelDeclarations.copy(allocator, &entries);
     defer owned.deinit();
     var moved = owned.take();
     defer moved.deinit();
     @memset(&model, 'x');
     try std.testing.expectEqualStrings("vision-model", moved.entries[0].model);
-    try std.testing.expect(moved.entries[0].supported);
-    try std.testing.expect(!moved.entries[1].supported);
+    try std.testing.expectEqualDeep(entries[0].facts, moved.entries[0].facts);
+    try std.testing.expectEqualDeep(ModelFacts{ .image_input = false }, moved.entries[1].facts);
     try std.testing.expectEqual(@as(usize, 0), owned.entries.len);
 }
 
-test "image capability ownership survives transfer and allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, copyImageCapabilitiesUnderAllocationFailure, .{});
-    const duplicate = [_]ModelImageCapability{ .{ .model = "GLM", .supported = true }, .{ .model = "glm", .supported = false } };
-    try std.testing.expectError(error.InvalidMetadata, validateImageCapabilities(&duplicate));
-    const excessive = [_]ModelImageCapability{.{ .model = "m", .supported = true }} ** (max_model_image_capabilities + 1);
-    try std.testing.expectError(error.CollectionTooLarge, validateImageCapabilities(&excessive));
+test "model declaration ownership survives transfer and allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, copyModelDeclarationsUnderAllocationFailure, .{});
+    const duplicate = [_]ModelDeclaration{ .{ .model = "GLM", .facts = .{ .image_input = true } }, .{ .model = "glm", .facts = .{ .image_input = false } } };
+    try std.testing.expectError(error.InvalidMetadata, validateModelDeclarations(&duplicate));
+    const excessive = [_]ModelDeclaration{.{ .model = "m", .facts = .{ .image_input = true } }} ** (max_model_declarations + 1);
+    try std.testing.expectError(error.CollectionTooLarge, validateModelDeclarations(&excessive));
+    // A listed model states something, and a stated limit is a real one.
+    for ([_]ModelFacts{ .{}, .{ .max_input_tokens = 0 }, .{ .image_input = true, .max_output_tokens = 0 } }) |facts| {
+        const entry = [_]ModelDeclaration{.{ .model = "m", .facts = facts }};
+        try std.testing.expectError(error.InvalidMetadata, validateModelDeclarations(&entry));
+    }
+    const limits_only = [_]ModelDeclaration{.{ .model = "m", .facts = .{ .max_input_tokens = 200_000 } }};
+    try validateModelDeclarations(&limits_only);
+    try std.testing.expectEqualDeep(ModelFacts{ .max_input_tokens = 200_000 }, declaredFacts(&limits_only, "m"));
+    try std.testing.expectEqualDeep(ModelFacts{}, declaredFacts(&limits_only, "other"));
 }
 
 test "a Custom Provider placeholder key is not projected as a secret" {

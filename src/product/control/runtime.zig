@@ -24756,9 +24756,9 @@ test "catalog capability refresh leaves Task execution frozen until explicit pre
     const task_id = control.testTaskSlots()[0].?.durable.id;
     const old_execution = try control.task_runtime.testExecutionInput(task_id);
     const generation = old_execution.execution_generation;
-    const old_capabilities = (try control.task_runtime.testExecutionInput(task_id)).target.image_capabilities;
-    try std.testing.expectEqual(@as(usize, 1), old_capabilities.len);
-    try std.testing.expect(!old_capabilities[0].supported);
+    const old_declarations = (try control.task_runtime.testExecutionInput(task_id)).target.model_declarations;
+    try std.testing.expectEqual(@as(usize, 1), old_declarations.len);
+    try std.testing.expectEqualDeep(models_contract.ModelFacts{ .image_input = false, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }, old_declarations[0].facts);
     const current = control.modelsView();
     const models = [_]models_contract.ModelView{.{ .id = "fixture-model", .display_name = "Fixture model", .metadata = .{ .capabilities = .{ .image_input = true } } }};
     try models_aggregate.TestSupport.installMetaskDefault(
@@ -24775,10 +24775,10 @@ test "catalog capability refresh leaves Task execution frozen until explicit pre
     var refreshed = (try control.custom_providers.resolveModel(.{ .source_id = "metask", .model_id = "fixture-model" }, current.providers[0].source_generation, current.providers[0].catalog_generation + 1)).?;
     defer refreshed.deinit();
     try std.testing.expectEqual(generation, control.executionGeneration());
-    try std.testing.expect(refreshed.input().target.image_capabilities[0].supported);
+    try std.testing.expectEqualDeep(models_contract.ModelFacts{ .image_input = true }, refreshed.input().target.model_declarations[0].facts);
     const pinned = try control.task_runtime.testExecutionInput(task_id);
     try std.testing.expectEqual(generation, pinned.execution_generation);
-    try std.testing.expect(!pinned.target.image_capabilities[0].supported);
+    try std.testing.expectEqualDeep(old_declarations[0].facts, pinned.target.model_declarations[0].facts);
 }
 
 test "Product view cold assembly uses the frozen writer through nested catalogs and management scopes" {
