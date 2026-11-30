@@ -259,14 +259,23 @@ const testing = std.testing;
 /// that produced each non-pending result.
 const Observed = struct {
     const Kind = enum { event, skipped, overflow, invalid };
+    /// What a test expects.
     const Entry = struct {
         index: usize,
         kind: Kind,
         name: ?[]const u8 = null,
         data: []const u8 = "",
     };
+    /// What was seen. Only lengths are kept, so an `Observed` can be returned
+    /// by value: its bytes are read back from whichever copy is compared.
+    const Record = struct {
+        index: usize,
+        kind: Kind,
+        name_len: ?usize,
+        data_len: usize,
+    };
 
-    entries: [16]Entry = undefined,
+    records: [16]Record = undefined,
     names: [16][max_name_bytes]u8 = undefined,
     data: [16][256]u8 = undefined,
     len: usize = 0,
@@ -281,23 +290,19 @@ const Observed = struct {
         };
         const slot = self.len;
         self.len += 1;
-        var entry: Entry = .{ .index = index, .kind = kind };
         const name: ?[]const u8, const data: []const u8 = switch (result) {
             .event => |event| .{ event.name, event.data },
             .skipped => |skipped| .{ skipped.name, "" },
             else => .{ null, "" },
         };
-        if (name) |value| {
-            @memcpy(self.names[slot][0..value.len], value);
-            entry.name = self.names[slot][0..value.len];
-        }
+        if (name) |value| @memcpy(self.names[slot][0..value.len], value);
         @memcpy(self.data[slot][0..data.len], data);
-        entry.data = self.data[slot][0..data.len];
-        self.entries[slot] = entry;
-    }
-
-    fn slice(self: *const Observed) []const Entry {
-        return self.entries[0..self.len];
+        self.records[slot] = .{
+            .index = index,
+            .kind = kind,
+            .name_len = if (name) |value| value.len else null,
+            .data_len = data.len,
+        };
     }
 };
 
@@ -320,14 +325,14 @@ fn decode(output_len: usize, input: []const u8, skip: bool) Observed {
 }
 
 fn expectEntries(expected: []const Observed.Entry, observed: Observed) !void {
-    const actual = observed.slice();
-    try testing.expectEqual(expected.len, actual.len);
-    for (expected, actual) |want, got| {
+    try testing.expectEqual(expected.len, observed.len);
+    for (expected, observed.records[0..observed.len], 0..) |want, got, slot| {
         try testing.expectEqual(want.index, got.index);
         try testing.expectEqual(want.kind, got.kind);
-        try testing.expectEqual(want.name == null, got.name == null);
-        if (want.name) |name| try testing.expectEqualStrings(name, got.name.?);
-        try testing.expectEqualStrings(want.data, got.data);
+        try testing.expectEqual(want.name == null, got.name_len == null);
+        if (want.name) |name|
+            try testing.expectEqualStrings(name, observed.names[slot][0..got.name_len.?]);
+        try testing.expectEqualStrings(want.data, observed.data[slot][0..got.data_len]);
     }
 }
 
