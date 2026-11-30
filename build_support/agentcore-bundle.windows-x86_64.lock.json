@@ -2,9 +2,9 @@
   "schema_version": 1,
   "vendor": "metask",
   "name": "agentcore",
-  "version": "0.15.0-fork.1",
+  "version": "0.16.0-fork.3",
   "source": {
-    "commit": "0300c892c26ffe24fe1ceb88494bae9bbf212d55",
+    "commit": "e68d8c073c9df6d51ab5f5578758784623fc1c84",
     "dirty": false
   },
   "toolchain": {
@@ -33,7 +33,7 @@
   "contract": {
     "binary_abi_status": "experimental",
     "binary_abi_version": 1,
-    "binary_abi_revision": 28,
+    "binary_abi_revision": 29,
     "binary_abi_table_size": 80
   },
   "shared_library": {
@@ -43,12 +43,14 @@
     "needed": [
       "ADVAPI32.dll",
       "VCRUNTIME140.dll",
-      "api-ms-win-crt-filesystem-l1-1-0.dll",
       "api-ms-win-crt-stdio-l1-1-0.dll",
-      "api-ms-win-crt-runtime-l1-1-0.dll",
-      "api-ms-win-crt-heap-l1-1-0.dll",
+      "api-ms-win-crt-filesystem-l1-1-0.dll",
       "api-ms-win-crt-math-l1-1-0.dll",
+      "api-ms-win-crt-runtime-l1-1-0.dll",
+      "api-ms-win-crt-time-l1-1-0.dll",
+      "api-ms-win-crt-heap-l1-1-0.dll",
       "api-ms-win-crt-environment-l1-1-0.dll",
+      "api-ms-win-crt-string-l1-1-0.dll",
       "KERNEL32.dll",
       "ntdll.dll",
       "CRYPT32.dll"
@@ -68,11 +70,11 @@
   "files": [
     {
       "path": "lib/metask_agentcore.lib",
-      "sha256": "1b9f60b28c781243fc05cf173e3153ba4b55a7151e378ad46c64b2f2bf2c707f"
+      "sha256": "d9244d64ac5fdf098f53226bd0506cc1575233a9144b629bc332359d1430cce3"
     },
     {
       "path": "lib/metask_agentcore.dll",
-      "sha256": "275d5d0bddd16e44f649247edf28a02422daa3d4333dd330c051311b13ffbca1"
+      "sha256": "4b74f5e4e9462598404142a10e59af3c8af2f0d568c3295486cc4677ad355cd4"
     },
     {
       "path": "bin/rg.exe",
@@ -80,15 +82,19 @@
     },
     {
       "path": "bin/metacodes-fs-helper.exe",
-      "sha256": "9a2c1b28d429e139154c9d298bb0877e1e065ccefe4b5583c8bf2286e04c9376"
+      "sha256": "08e4cdb1ff95990846cd92308fcb8481871f47213815565f8aff6365ef3c0b51"
     },
     {
       "path": "bin/ripgrep-LICENSE-MIT",
       "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
     },
     {
+      "path": "licenses/quickjs-LICENSE",
+      "sha256": "598fd7fc928e4350abce36e337ba5a1346923c5c692f5be92c3d8e29ddd7c18d"
+    },
+    {
       "path": "include/metask/agentcore.h",
-      "sha256": "cce8e5a37112a5e705dad84cc252274b13e3873facc131962a5a4423dfb6ba11"
+      "sha256": "7b4ae0aff8f9fc2993d5fb3d9c4c3e5fb1ba80da932239a93a18bd36d766dca4"
     },
     {
       "path": "bindings/zig/build.zig",
@@ -96,27 +102,27 @@
     },
     {
       "path": "bindings/zig/build.zig.zon",
-      "sha256": "128b8518137d93943613184f6abeeca8d69914683e7ec33cf209a64486079592"
+      "sha256": "9eb29f3028f6e8021eb419d03509e3393aeb9fcffed86f43e37ce804d4836dad"
     },
     {
       "path": "bindings/zig/src/root.zig",
-      "sha256": "0755c6d5675ccb0db39090fa47affe15c1f576018e19b52b36f53cc96e9673e4"
+      "sha256": "7f849471bcef580c9d1874bb2722680ff5bab7049f8335bd78ab2220d0fa8bbd"
     },
     {
       "path": "bindings/zig/src/protocol.zig",
-      "sha256": "8929c7229324d1faf7aefcaa7321160a4784ab6d726fc9deabb18e9bed44aae7"
+      "sha256": "ec0fcbfa9f68d5c2bbc0a448ba0dd1b097aad544330b374139245775036f42b2"
     },
     {
       "path": "bindings/zig/src/types.zig",
-      "sha256": "7c1457ebea66f774bd6beb2523e96d2661750416d0bcc4e523e5320ca396c998"
+      "sha256": "db39a90d186b9df1d1e54d70df5016e54940aeb347ffa976cffe17ea5c07b630"
     },
     {
       "path": "bindings/rust/Cargo.toml",
-      "sha256": "dc10083d9628148636ef97696a30e3ae8261bf5785007d8025d0f9013e5d8748"
+      "sha256": "97bce6d7ecde07221b15a4763f8524e8188c00448dd5d41a336e523569d77eaf"
     },
     {
       "path": "bindings/rust/Cargo.lock",
-      "sha256": "bf9a6da325a29fd6a122da8658e11c3386ff897ba75be31ae9726aa47b5e339d"
+      "sha256": "b5c3b9591bc55fab5c74f315f2bf8cf18381370ff285f6815141b3f50ae15780"
     },
     {
       "path": "bindings/rust/link.cfg",
@@ -128,11 +134,11 @@
     },
     {
       "path": "bindings/rust/src/lib.rs",
-      "sha256": "8b2eafa1bc1731e923ea24151acfead295446914c84f77b7c267efb161dd9e07"
+      "sha256": "22e09c5a2e7abfec8bb3d0c24e453d3079474403d90cab85951bf9999486f2bf"
     },
     {
       "path": "bindings/rust/src/raw.rs",
-      "sha256": "734b863acb026d9536c515ad15d253b070621dcbbea072cd602e165e83925ce6"
+      "sha256": "28cd0d0634e73e4016e5290bcf7309a2ae93e0385a3dca184f60f7e7cf06fbee"
     },
     {
       "path": "bindings/rust/examples/link_probe.rs",
@@ -140,7 +146,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "6f7027682db9256818c347bdc2d1eca0dddc99c1d24b0c159575c319821c5499"
+      "sha256": "bf588c654e1a4c1a46e8e479b2de38e454ab2814958d4996399e2f00e49de69d"
     }
   ]
 }

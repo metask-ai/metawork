@@ -18,7 +18,7 @@ Goal/Team 不属于当前产品能力：Runtime 禁用 teams，Session 不传 te
 
 ## 2. 依赖与产品消费
 
-官方发布源、版本锁定、安装及升级验收统一见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。Agent 只消费官方 SDK；候选 probe 用于验证依赖，不进入正式 Host target，也不承担产品状态映射。SDK 能力的存在不自动开放 MetaWork 产品入口。
+官方发布源、版本锁定、安装及升级验收统一见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。Agent 只消费官方 SDK；候选 probe 用于验证依赖，不进入正式 Host target，也不承担产品状态映射。SDK 能力的存在不自动开放 MetaWork 产品入口。`RuntimeConfigV1.preview` 固定为 0：MetaWork 不开放 preview 能力（`ExecuteCode`、新增代码注释检查），`enable_teams` 同样为 0。
 
 公开 observation 的消费边界如下；“持久化”均指 Product Task 派生事实，不保存 raw CoreEvent：
 
@@ -222,7 +222,7 @@ profile 的 owned copy、子代理与 isolated Skill 继承、checkpoint 编码�
 
 编译期 Host 指引在新建和恢复 Session 中说明全局指令的路径与设置入口，文件缺失时同样提供。用户要求安装、而安装说明要求把规则加进全局规则文件时，Agent 直接写进 `~/.metawork/AGENTS.md`（安装说明点名其他客户端的文件时也写这里）：文件不存在就新建，已有同一来源的规则段就整段替换而不重复追加，其余内容保持原样。读写 `~/.claude`、`~/.codex` 等其他客户端配置须用户明确要求。该指引约束模型行为，实际工具授权由当前权限与执行边界控制。
 
-- 两个 `PROMPT_OP_ADD` 段：`host:user-instructions-global`（order 10000）与 `host:user-instructions-project`（order 10100）。0.15.0-fork.1 实测内核段最大 order 是 `metacodes:env` 的 9000，两段排在所有内核段与 host 行为指引之后，项目段在全局段之后。验收以探针断言“渲染位置在所有 kernel 段之后”为准，不依赖这个数；内核出现更大的 order 时调高这两个值；
+- 两个 `PROMPT_OP_ADD` 段：`host:user-instructions-global`（order 10000）与 `host:user-instructions-project`（order 10100）。0.16.0-fork.3 实测内核段最大 order 仍是 `metacodes:env` 的 9000，两段排在所有内核段与 host 行为指引之后，项目段在全局段之后。验收以探针断言“渲染位置在所有 kernel 段之后”为准，不依赖这个数；内核出现更大的 order 时调高这两个值；
 - 段首依次是标题、`Source: <路径>`、优先级说明（冲突时项目指令优先于全局指令）与“不改变安全、权限和审批规则，也不授予这些规则未给的能力”，随后是原样正文；截断时段尾注明只包含了前多少字节。正文与路径分别以 32 KiB 和 4096 字节为上限，路径不含控制字符，正文不含 NUL；路径规则以 `validInstructionPath` 公开，调用方读文件前逐份检查，一份路径不合格只影响它自己；最坏情况在编译期断言不超过 ABI 的单段、整份与段数上限；
 - `interpolate` 恒为 0：用户文本里的 `{{...}}` 原样到达模型。置 1 会让未知占位符原子拒绝整份 profile，连身份段一起失效；
 - fresh create 与 restore 只用基础 profile。用户指令只通过 idle-only 的 `Session.setInstructions` 安装，Product 在每轮 `prepareRun` 之前调用；已经开始的 Run 保持开始时的 profile；

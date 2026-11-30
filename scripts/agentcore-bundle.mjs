@@ -9,7 +9,7 @@ const maxManifestBytes = 1024 * 1024;
 const maxPayloadBytes = 128 * 1024 * 1024;
 const maxPayloadFiles = 256;
 const supportedAbiVersion = 1;
-const supportedAbiRevision = 28;
+const supportedAbiRevision = 29;
 // What a platform package carries outside its bundle: npm's package.json and
 // LICENSE, and the Node binding MetaWork does not use.
 const npmPackageEntries = [
