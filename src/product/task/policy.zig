@@ -488,8 +488,19 @@ pub fn runFeedback(
 
 fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
     return switch (detail.detail.category) {
-        .authentication, .payment_required => if (detail.source == .metask) .account_settings else .model_settings,
-        .permission, .not_found, .invalid_request => .model_settings,
+        // A settings entry is offered only where that page alone can fix the
+        // failure: the Metask login lives in Account settings, and a Custom
+        // Provider's key in Models settings. An unknown source names no page.
+        .authentication => if (detail.source) |source| switch (source) {
+            .metask => .account_settings,
+            .custom_provider => .model_settings,
+        } else .none,
+        // A Custom Provider's quota is topped up with that provider, which
+        // no MetaWork page can do.
+        .payment_required => if (detail.source == .metask) .account_settings else .none,
+        // No MetaWork settings page can repair a refused permission, a
+        // missing model or a rejected request.
+        .permission, .not_found, .invalid_request => .none,
         .context_window => .review_context,
         .output_limit => .revise_instruction,
         .rate_limited, .overloaded => .wait,
@@ -544,12 +555,13 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
         try std.testing.expect(feedback.guidance != .recharge);
     }
 
-    // Other sources keep the generic source-matched advice.
+    // Other sources keep the generic advice, which names no MetaWork page
+    // for a payment failure.
     for ([_]?task_state.RunModelError.Source{ .custom_provider, null }) |source| {
         detail.source = source;
         const feedback = runFeedback(.failed, .provider_failure, &detail);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
-        try std.testing.expectEqual(.model_settings, feedback.guidance);
+        try std.testing.expectEqual(.none, feedback.guidance);
     }
     detail.source = .metask;
 
@@ -568,7 +580,7 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         try std.testing.expectEqual(.account_settings, feedback.guidance);
         other.source = .custom_provider;
-        try std.testing.expectEqual(.model_settings, runFeedback(.failed, .provider_failure, &other).guidance);
+        try std.testing.expectEqual(.none, runFeedback(.failed, .provider_failure, &other).guidance);
     }
 
     // No structured detail keeps the generic retry advice.
@@ -596,7 +608,7 @@ test "a suspended Metask account is told apart from a refused login" {
     try std.testing.expectEqual(@as(?RunProviderReason, null), runFeedback(.failed, .provider_failure, &detail).reason);
 }
 
-test "model recovery advice respects exact source and primary cause without granting replay authority" {
+test "settings advice names a page only when that page alone can fix the provider failure" {
     var detail: task_state.RunModelError = .{ .detail = try agent.ModelError.init(.{
         .run_id = 1,
         .category = .authentication,
@@ -604,24 +616,48 @@ test "model recovery advice respects exact source and primary cause without gran
         .retry = .retryable,
         .attempts = 1,
     }) };
-    inline for (.{ agent.ModelError.Category.authentication, .payment_required }) |category| {
-        detail.detail.category = category;
-        detail.source = .metask;
-        try std.testing.expectEqual(.account_settings, runFeedback(.failed, .provider_failure, &detail).guidance);
-        detail.source = .custom_provider;
-        try std.testing.expectEqual(.model_settings, runFeedback(.failed, .provider_failure, &detail).guidance);
-        detail.source = null;
-        try std.testing.expectEqual(.model_settings, runFeedback(.failed, .provider_failure, &detail).guidance);
+    const Case = struct {
+        category: agent.ModelError.Category,
+        metask: RunGuidance,
+        custom_provider: RunGuidance,
+    };
+    for ([_]Case{
+        .{ .category = .authentication, .metask = .account_settings, .custom_provider = .model_settings },
+        // Without the recognized balance code, which turns it into recharge.
+        .{ .category = .payment_required, .metask = .account_settings, .custom_provider = .none },
+        .{ .category = .permission, .metask = .none, .custom_provider = .none },
+        .{ .category = .not_found, .metask = .none, .custom_provider = .none },
+        .{ .category = .invalid_request, .metask = .none, .custom_provider = .none },
+    }) |case| {
+        detail.detail.category = case.category;
+        for ([_]struct { source: ?task_state.RunModelError.Source, guidance: RunGuidance }{
+            .{ .source = .metask, .guidance = case.metask },
+            .{ .source = .custom_provider, .guidance = case.custom_provider },
+            // A history that never recorded its source names no page.
+            .{ .source = null, .guidance = .none },
+        }) |cell| {
+            detail.source = cell.source;
+            const feedback = runFeedback(.failed, .provider_failure, &detail);
+            try std.testing.expectEqual(cell.guidance, feedback.guidance);
+            try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
+            try std.testing.expect(feedback.offer_input_preparation);
+        }
     }
-    detail.source = .metask;
+}
+
+test "model recovery advice respects the primary cause without granting replay authority" {
+    var detail: task_state.RunModelError = .{ .source = .metask, .detail = try agent.ModelError.init(.{
+        .run_id = 1,
+        .category = .authentication,
+        .message = "provider failure",
+        .retry = .retryable,
+        .attempts = 1,
+    }) };
     try std.testing.expectEqual(.none, runFeedback(.dependency_contract_failure, .dependency_contract_failure, &detail).guidance);
     try std.testing.expectEqual(.none, runFeedback(.failed, .event_pipeline_failure, &detail).guidance);
     detail.detail.category = .context_window;
     try std.testing.expectEqual(.review_context, runFeedback(.failed, .provider_failure, &detail).guidance);
     for ([_]struct { category: agent.ModelError.Category, guidance: RunGuidance }{
-        .{ .category = .permission, .guidance = .model_settings },
-        .{ .category = .not_found, .guidance = .model_settings },
-        .{ .category = .invalid_request, .guidance = .model_settings },
         .{ .category = .output_limit, .guidance = .revise_instruction },
         .{ .category = .rate_limited, .guidance = .wait },
         .{ .category = .overloaded, .guidance = .wait },
