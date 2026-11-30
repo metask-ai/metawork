@@ -2389,16 +2389,16 @@ pub const Runtime = struct {
         // else can take an id in between, and that is now checked rather
         // than assumed.
         const task_id = try self.peekTaskId();
-        var image_capabilities: [models_contract.max_model_image_capabilities]agent.ModelImageCapability = undefined;
-        std.debug.assert(input.execution.target.image_capabilities.len <= image_capabilities.len);
-        for (input.execution.target.image_capabilities, 0..) |entry, index| image_capabilities[index] = .{ .model = entry.model, .supported = entry.supported };
+        var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
+        std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
+        for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
         var binding = try task_agent_session.Binding.open(input.agent_runtime, .{
             .task_id = task_id,
             // A fresh Task starts at the durable default, and this is the one
             // place that has to agree with it.
             .binding_epoch = task_state.DurableTaskRecord.initial_binding_epoch,
             .model_binding = .{
-                .image_capabilities = image_capabilities[0..input.execution.target.image_capabilities.len],
+                .model_declarations = model_declarations[0..input.execution.target.model_declarations.len],
                 .target = .{
                     .provider_id = input.execution.target.provider_id,
                     .protocol = agent_protocol.toAgent(input.execution.target.protocol),
@@ -12216,9 +12216,9 @@ test "Task model intent transaction uses its own revision and rolls back without
 
 test "Task model binding plan answers projection and admission from one table" {
     const Facts = Runtime.BindingFacts;
-    const Declared = []const models_contract.ModelImageCapability;
-    const metask: models_contract.TargetFacts = .{ .source_id = "metask", .model_id = "m", .protocol = .anthropic_messages, .base_url = models_contract.metask_anthropic_messages_url, .image_input = true, .source_generation = 7 };
-    const custom: models_contract.TargetFacts = .{ .source_id = "slot", .model_id = "m", .protocol = .openai_responses, .base_url = "https://c.example/v1/responses", .image_input = true, .source_generation = 7 };
+    const Declared = []const models_contract.ModelDeclaration;
+    const metask: models_contract.TargetFacts = .{ .source_id = "metask", .model_id = "m", .protocol = .anthropic_messages, .base_url = models_contract.metask_anthropic_messages_url, .declared = .{ .image_input = true }, .source_generation = 7 };
+    const custom: models_contract.TargetFacts = .{ .source_id = "slot", .model_id = "m", .protocol = .openai_responses, .base_url = "https://c.example/v1/responses", .declared = .{ .image_input = true }, .source_generation = 7 };
     const change = struct {
         fn with(base: models_contract.TargetFacts, comptime field: []const u8, value: @FieldType(models_contract.TargetFacts, field)) models_contract.TargetFacts {
             var changed = base;
@@ -12230,7 +12230,7 @@ test "Task model binding plan answers projection and admission from one table" {
         installed: enum { none, metask, custom } = .metask,
         revision: u64 = 4,
         failed: bool = false,
-        declared: Declared = &.{ .{ .model = "m", .supported = true }, .{ .model = "other", .supported = false } },
+        declared: Declared = &.{ .{ .model = "m", .facts = .{ .image_input = true } }, .{ .model = "other", .facts = .{ .image_input = false } } },
         facts: Facts,
         expected: Runtime.BindingPlan,
     };
@@ -12243,24 +12243,29 @@ test "Task model binding plan answers projection and admission from one table" {
         .{ .facts = .{ .credential_generation = 9, .target = change(metask, "source_generation", 8) }, .expected = .keep },
         .{ .facts = .{ .credential_generation = 10, .target = change(metask, "protocol", .openai_responses) }, .expected = .rebind },
         .{ .facts = .{ .credential_generation = 9, .target = change(metask, "base_url", "https://moved.example/v1/messages") }, .expected = .rebind },
-        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "image_input", false) }, .expected = .rebind },
-        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "image_input", null) }, .expected = .rebind },
-        .{ .declared = &.{}, .facts = .{ .credential_generation = 9, .target = change(metask, "image_input", null) }, .expected = .keep },
-        .{ .declared = &.{ .{ .model = "m", .supported = true }, .{ .model = "other", .supported = true } }, .facts = .{ .credential_generation = 9, .target = metask }, .expected = .keep },
+        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = false }) }, .expected = .rebind },
+        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{}) }, .expected = .rebind },
+        .{ .declared = &.{}, .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{}) }, .expected = .keep },
+        .{ .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true } }, .{ .model = "other", .facts = .{ .image_input = true } } }, .facts = .{ .credential_generation = 9, .target = metask }, .expected = .keep },
+        // Token limits are part of the model's own declaration.
+        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .max_input_tokens = 1_048_576 }) }, .expected = .rebind },
+        .{ .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 } }, .{ .model = "other", .facts = .{ .image_input = false } } }, .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 32_000 }) }, .expected = .rebind },
+        .{ .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 } }, .{ .model = "other", .facts = .{ .max_input_tokens = 200_000 } } }, .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }) }, .expected = .keep },
         // A Custom Provider keeps its connection until it is chosen again;
-        // only the model's own image declaration rebuilds on that connection.
+        // only the model's own declaration rebuilds on that connection.
         .{ .installed = .custom, .facts = .{ .target = change(change(custom, "protocol", .gemini_native), "source_generation", 8) }, .expected = .keep },
         .{ .installed = .custom, .facts = .{ .target = custom }, .expected = .keep },
-        .{ .installed = .custom, .facts = .{ .target = change(custom, "image_input", false) }, .expected = .rebind },
-        .{ .installed = .custom, .facts = .{ .target = change(custom, "image_input", null) }, .expected = .rebind },
-        .{ .installed = .custom, .declared = &.{ .{ .model = "m", .supported = true }, .{ .model = "other", .supported = true } }, .facts = .{ .target = custom }, .expected = .keep },
-        .{ .installed = .custom, .facts = .{ .target = change(change(custom, "source_generation", 8), "image_input", false) }, .expected = .keep },
+        .{ .installed = .custom, .facts = .{ .target = change(custom, "declared", .{ .image_input = false }) }, .expected = .rebind },
+        .{ .installed = .custom, .facts = .{ .target = change(custom, "declared", .{}) }, .expected = .rebind },
+        .{ .installed = .custom, .facts = .{ .target = change(custom, "declared", .{ .image_input = true, .max_output_tokens = 8_192 }) }, .expected = .rebind },
+        .{ .installed = .custom, .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true } }, .{ .model = "other", .facts = .{ .image_input = true } } }, .facts = .{ .target = custom }, .expected = .keep },
+        .{ .installed = .custom, .facts = .{ .target = change(change(custom, "source_generation", 8), "declared", .{ .image_input = false }) }, .expected = .keep },
         // Another chosen model.
         .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = metask }, .expected = .{ .set_model = .{ .renew = false } } },
         .{ .revision = 3, .facts = .{ .credential_generation = 10, .target = change(metask, "source_generation", 8) }, .expected = .{ .set_model = .{ .renew = true } } },
-        .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = change(change(metask, "model_id", "other"), "image_input", false) }, .expected = .{ .set_model = .{ .renew = false } } },
+        .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = change(change(metask, "model_id", "other"), "declared", .{ .image_input = false }) }, .expected = .{ .set_model = .{ .renew = false } } },
         .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = change(metask, "model_id", "added") }, .expected = .rebind },
-        .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = change(change(metask, "model_id", "added"), "image_input", null) }, .expected = .{ .set_model = .{ .renew = false } } },
+        .{ .revision = 3, .facts = .{ .credential_generation = 9, .target = change(change(metask, "model_id", "added"), "declared", .{}) }, .expected = .{ .set_model = .{ .renew = false } } },
         .{ .revision = 3, .installed = .custom, .facts = .{ .credential_generation = 9, .target = metask }, .expected = .rebind },
         .{ .revision = 3, .installed = .custom, .facts = .{ .target = custom }, .expected = .{ .set_model = .{ .renew = false } } },
         .{ .revision = 3, .installed = .custom, .facts = .{ .target = change(custom, "source_generation", 8) }, .expected = .rebind },
@@ -12286,7 +12291,7 @@ test "Task model binding plan answers projection and admission from one table" {
         if (case.installed != .none) {
             const base = if (case.installed == .metask) metask else custom;
             var execution = try owned_task_execution.OwnedTaskExecution.cloneTarget(std.testing.allocator, .{
-                .image_capabilities = case.declared,
+                .model_declarations = case.declared,
                 .provider_id = if (case.installed == .metask) "metask" else "custom_provider:slot",
                 .protocol = base.protocol,
                 .model = "m",

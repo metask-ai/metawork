@@ -1576,25 +1576,53 @@ fn expectImageDeclaration(runtime: *agent.Runtime, session: *agent.Session, supp
     try std.testing.expectEqual(source, parsed.value.image_input.source);
 }
 
-test "model image declarations reach canonical Core create restore and set_model without a provider call" {
+/// The window and output limit the Session now runs with. A null `max_tokens`
+/// leaves the output limit to AgentCore and is not checked.
+fn expectTokenLimits(runtime: *agent.Runtime, session: *agent.Session, max_input_tokens: u32, max_tokens: ?u32) !void {
+    var encoded = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer if (encoded.ptr != null) runtime.api.bufferRelease()(&encoded);
+    var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer if (diagnostic.ptr != null) runtime.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(sdk.types.STATUS_OK, runtime.api.sessionControl().describe()(session.raw, &encoded, &diagnostic));
+    var parsed = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?u32, max_input_tokens), parsed.value.max_input_tokens);
+    if (max_tokens) |expected| try std.testing.expectEqual(@as(?u32, expected), parsed.value.max_tokens);
+}
+
+test "model declarations reach canonical Core create restore and set_model without a provider call" {
     var h: Harness = undefined;
     try h.init("success", .{});
     defer h.deinit();
-    var declarations = [_]agent.ModelImageCapability{
-        .{ .model = "glm-5.3-flash", .supported = true },
-        .{ .model = "gpt-4o", .supported = false },
+    var declarations = [_]agent.ModelDeclaration{
+        .{ .model = "glm-5.3-flash", .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 },
+        .{ .model = "gpt-4o", .image_input = false },
+        // Limits alone leave the image input to AgentCore.
+        .{ .model = "metawork-limits-only-model", .max_input_tokens = 300_000 },
+        // AgentCore refuses a limit beyond u32 and an empty statement, so
+        // the first is left undeclared and the second entry is omitted.
+        .{ .model = "metawork-wide-model", .image_input = true, .max_input_tokens = @as(u64, std.math.maxInt(u32)) + 1 },
+        .{ .model = "metawork-beyond-model", .max_output_tokens = std.math.maxInt(u64) },
     };
     var options_value = openOptions(h.root, &h.fixture, .full_access);
     options_value.model_binding.target.model = "glm-5.3-flash";
-    options_value.model_binding.image_capabilities = &declarations;
+    options_value.model_binding.model_declarations = &declarations;
     const session = try h.runtime.createSession(options_value);
     // Core must own the borrowed declarations before this call returns.
-    declarations[0].supported = false;
+    declarations[0].image_input = false;
+    declarations[0].max_input_tokens = 524_288;
     try expectImageDeclaration(h.runtime, session, true, .host);
+    try expectTokenLimits(h.runtime, session, 1_048_576, 64_000);
     try session.setModel("gpt-4o");
     try expectImageDeclaration(h.runtime, session, false, .host);
+    try session.setModel("metawork-limits-only-model");
+    try expectImageDeclaration(h.runtime, session, false, .unknown);
+    try expectTokenLimits(h.runtime, session, 300_000, null);
+    try session.setModel("metawork-wide-model");
+    try expectImageDeclaration(h.runtime, session, true, .host);
     try session.setModel("glm-5.3-flash");
     try expectImageDeclaration(h.runtime, session, true, .host);
+    try expectTokenLimits(h.runtime, session, 1_048_576, 64_000);
     const limits: agent.CheckpointLimits = .{ .hard_bytes = 1024 * 1024, .max_section_bytes = 1024 * 1024, .max_string_bytes = 512 * 1024, .max_messages = 128, .max_blocks_per_message = 128, .chunk_bytes = 64 * 1024 };
     var bytes: RestoreBytes = .{};
     defer bytes.bytes.deinit(std.testing.allocator);
@@ -1606,7 +1634,7 @@ test "model image declarations reach canonical Core create restore and set_model
     };
     try session.close(.session_close);
     try h.runtime.releaseClosedSession(session);
-    declarations[1].supported = true;
+    declarations[1].image_input = true;
     const restored = try h.runtime.restoreSessionRoute(.{
         .session = options_value,
         .checkpoint_limits = limits,
@@ -1616,10 +1644,11 @@ test "model image declarations reach canonical Core create restore and set_model
     try std.testing.expectEqual(agent.CheckpointRestoreHealth.complete, restored.report.health);
     // Restore uses current Host facts rather than the checkpoint's old facts.
     try expectImageDeclaration(h.runtime, restored.session, false, .host);
+    try expectTokenLimits(h.runtime, restored.session, 524_288, 64_000);
     try restored.session.setModel("gpt-4o");
     try expectImageDeclaration(h.runtime, restored.session, true, .host);
     options_value.model_binding.target.model = "metawork-unknown-vision-model";
-    options_value.model_binding.image_capabilities = &.{};
+    options_value.model_binding.model_declarations = &.{};
     const unknown = try h.runtime.createSession(options_value);
     try expectImageDeclaration(h.runtime, unknown, false, .unknown);
     // The fixture creates its trace only when a request arrives.

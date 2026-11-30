@@ -5,7 +5,7 @@ const models_contract = @import("metawork_product_models_contract");
 pub const credential = @import("execution_credential.zig");
 
 pub const OwnedTaskExecution = struct {
-    image_capabilities: models_contract.OwnedImageCapabilities = .{},
+    model_declarations: models_contract.OwnedModelDeclarations = .{},
     allocator: std.mem.Allocator,
     provider_id: []u8,
     protocol: models_contract.Protocol,
@@ -52,7 +52,7 @@ pub const OwnedTaskExecution = struct {
         const owned_base_url = try allocator.dupe(u8, target.base_url);
         errdefer allocator.free(owned_base_url);
         return .{
-            .image_capabilities = try .copy(allocator, target.image_capabilities),
+            .model_declarations = try .copy(allocator, target.model_declarations),
             .allocator = allocator,
             .provider_id = provider_id,
             .protocol = target.protocol,
@@ -67,7 +67,7 @@ pub const OwnedTaskExecution = struct {
         std.debug.assert(self.owned);
         const result = self.*;
         self.owned = false;
-        self.image_capabilities = .{};
+        self.model_declarations = .{};
         self.provider_id = &.{};
         self.model = &.{};
         self.base_url = &.{};
@@ -82,7 +82,7 @@ pub const OwnedTaskExecution = struct {
         std.debug.assert(self.owned);
         return .{
             .target = .{
-                .image_capabilities = self.image_capabilities.entries,
+                .model_declarations = self.model_declarations.entries,
                 .provider_id = self.provider_id,
                 .protocol = self.protocol,
                 .model = self.model,
@@ -119,7 +119,7 @@ pub const OwnedTaskExecution = struct {
     }
 
     /// Whether the Session as installed serves this target: the same route,
-    /// and the same statement about the target model's own image input.
+    /// and the same statement about the target model's own execution.
     pub fn servesTarget(self: *const OwnedTaskExecution, target: models_contract.TargetFacts) bool {
         return self.servesRoute(target) and self.declaresAsTarget(target);
     }
@@ -137,9 +137,11 @@ pub const OwnedTaskExecution = struct {
     }
 
     /// Whether the installed statement about the target model's own image
-    /// input is the target's. Other models' statements are no part of it.
+    /// input and token limits is the target's. Other models' statements are
+    /// no part of it.
     pub fn declaresAsTarget(self: *const OwnedTaskExecution, target: models_contract.TargetFacts) bool {
-        return models_contract.declaredImageInput(self.image_capabilities.entries, target.model_id) == target.image_input;
+        const installed = models_contract.declaredFacts(self.model_declarations.entries, target.model_id);
+        return std.meta.eql(installed, target.declared);
     }
 
     pub fn reader(self: *OwnedTaskExecution, io: std.Io) std.mem.Allocator.Error!*credential.Source {
@@ -181,7 +183,7 @@ pub const OwnedTaskExecution = struct {
 
     pub fn deinit(self: *OwnedTaskExecution) void {
         if (!self.owned) return;
-        self.image_capabilities.deinit();
+        self.model_declarations.deinit();
         self.clearCredential();
         self.allocator.free(self.base_url);
         self.allocator.free(self.model);

@@ -212,16 +212,17 @@ pub const CatalogSession = struct {
             "",
         ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.SourceCandidateInvalid;
         errdefer result.deinit();
-        var declarations: [contract.max_model_image_capabilities]contract.ModelImageCapability = undefined;
+        var declarations: [contract.max_model_declarations]contract.ModelDeclaration = undefined;
         var count: usize = 0;
         for (self.models.items) |*entry| {
             if (entry.protocol != protocol) continue;
-            const image_input = entry.metadata.capabilities.image_input orelse continue;
+            const facts = contract.ModelFacts.fromMetadata(entry.metadata);
+            if (!facts.known()) continue;
             if (count == declarations.len) return error.SourceCandidateInvalid;
-            declarations[count] = .{ .model = entry.id.view(), .supported = image_input };
+            declarations[count] = .{ .model = entry.id.view(), .facts = facts };
             count += 1;
         }
-        result.image_capabilities = try .copy(self.allocator, declarations[0..count]);
+        result.model_declarations = try .copy(self.allocator, declarations[0..count]);
         contract.validateMetaskSourceCandidate(result.input()) catch
             return error.SourceCandidateInvalid;
         return result;
@@ -278,9 +279,10 @@ pub const CatalogSession = struct {
     }
 
     /// The model's own declaration, as a candidate for its route carries it.
-    pub fn imageInput(self: *const CatalogSession, model_id: []const u8) ?bool {
-        const index = self.findModel(model_id) orelse return null;
-        return self.models.items[index].metadata.capabilities.image_input;
+    /// What the catalog states about one model's execution.
+    pub fn modelFacts(self: *const CatalogSession, model_id: []const u8) contract.ModelFacts {
+        const index = self.findModel(model_id) orelse return .{};
+        return .fromMetadata(self.models.items[index].metadata);
     }
 
     pub fn firstImageModelId(self: *const CatalogSession) ?[]const u8 {
@@ -1402,14 +1404,14 @@ test "root token fields are authoritative and nested limits are ignored" {
     }
 }
 
-test "Metask image declarations freeze the exact execution route and survive ownership transfers" {
+test "Metask model declarations freeze the exact execution route and survive ownership transfers" {
     var session = CatalogSession.init(std.testing.allocator);
     defer session.deinit();
     try TestSupport.loadCatalogResponse(&session, "principal", "synthetic-token",
         \\{"object":"list","has_more":false,"data":[
-        \\{"id":"glm-5.3-flash","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}},
+        \\{"id":"glm-5.3-flash","object":"model","type":"model","max_input_tokens":1048576,"max_tokens":64000,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}},
         \\{"id":"text-model","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":false}}}},
-        \\{"id":"other-route","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}},"input":{"image":{"supported":true}}}},
+        \\{"id":"other-route","object":"model","type":"model","max_input_tokens":200000,"capabilities":{"endpoints":{"responses":{"supported":true}},"input":{"image":{"supported":true}}}},
         \\{"id":"image-model","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"input":{"image":{"supported":true}}}}
         \\]}
     );
@@ -1422,12 +1424,12 @@ test "Metask image declarations freeze the exact execution route and survive own
     var owned = config.take();
     defer owned.deinit();
     session.reset();
-    const declarations = owned.input().target.image_capabilities;
+    const declarations = owned.input().target.model_declarations;
     try std.testing.expectEqual(@as(usize, 2), declarations.len);
     try std.testing.expectEqualStrings("glm-5.3-flash", declarations[0].model);
-    try std.testing.expect(declarations[0].supported);
+    try std.testing.expectEqualDeep(contract.ModelFacts{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }, declarations[0].facts);
     try std.testing.expectEqualStrings("text-model", declarations[1].model);
-    try std.testing.expect(!declarations[1].supported);
+    try std.testing.expectEqualDeep(contract.ModelFacts{ .image_input = false }, declarations[1].facts);
 }
 
 test "a display name carrying the token it was loaded with is dropped at load" {

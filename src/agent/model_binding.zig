@@ -26,13 +26,18 @@ pub const ModelTarget = struct {
     model: []const u8,
 };
 
-pub const ModelImageCapability = struct {
+/// The Host's statement about one model. Null is no statement; each entry
+/// states at least one fact.
+pub const ModelDeclaration = struct {
     model: []const u8,
-    supported: bool,
+    image_input: ?bool = null,
+    /// The provider's full context window.
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
 };
 
 pub const ModelBinding = struct {
-    image_capabilities: []const ModelImageCapability = &.{},
+    model_declarations: []const ModelDeclaration = &.{},
     target: ModelTarget,
     credential: []const u8,
 };
@@ -41,10 +46,14 @@ pub fn validate(
     binding: ModelBinding,
     endpoint_policy: EndpointPolicy,
 ) ValidationError!void {
-    if (binding.image_capabilities.len > 256) return error.InvalidModelBinding;
-    for (binding.image_capabilities, 0..) |entry, index| {
+    if (binding.model_declarations.len > 256) return error.InvalidModelBinding;
+    for (binding.model_declarations, 0..) |entry, index| {
         try validateModel(entry.model);
-        for (binding.image_capabilities[0..index]) |prior| {
+        if (entry.image_input == null and entry.max_input_tokens == null and entry.max_output_tokens == null)
+            return error.InvalidModelBinding;
+        if ((entry.max_input_tokens orelse 1) == 0 or (entry.max_output_tokens orelse 1) == 0)
+            return error.InvalidModelBinding;
+        for (binding.model_declarations[0..index]) |prior| {
             if (std.ascii.eqlIgnoreCase(prior.model, entry.model)) return error.InvalidModelBinding;
         }
     }
@@ -190,12 +199,20 @@ test "endpoint policy distinguishes explicit endpoints from SDK defaults" {
     );
 }
 
-test "model image declarations reject ambiguous names and excessive ABI input" {
+test "model declarations reject ambiguous names, empty statements and excessive ABI input" {
     var binding: ModelBinding = .{ .target = .{ .provider_id = "fixture", .protocol = .anthropic_messages, .base_url = "", .model = "glm" }, .credential = "synthetic" };
-    const duplicate = [_]ModelImageCapability{ .{ .model = "GLM", .supported = true }, .{ .model = "glm", .supported = false } };
-    binding.image_capabilities = &duplicate;
+    const duplicate = [_]ModelDeclaration{ .{ .model = "GLM", .image_input = true }, .{ .model = "glm", .image_input = false } };
+    binding.model_declarations = &duplicate;
     try std.testing.expectError(error.InvalidModelBinding, validate(binding, .optional_sdk_default));
-    const excessive = [_]ModelImageCapability{.{ .model = "m", .supported = true }} ** 257;
-    binding.image_capabilities = &excessive;
+    const excessive = [_]ModelDeclaration{.{ .model = "m", .image_input = true }} ** 257;
+    binding.model_declarations = &excessive;
     try std.testing.expectError(error.InvalidModelBinding, validate(binding, .optional_sdk_default));
+    for ([_]ModelDeclaration{ .{ .model = "m" }, .{ .model = "m", .max_input_tokens = 0 }, .{ .model = "m", .image_input = true, .max_output_tokens = 0 } }) |entry| {
+        const single = [_]ModelDeclaration{entry};
+        binding.model_declarations = &single;
+        try std.testing.expectError(error.InvalidModelBinding, validate(binding, .optional_sdk_default));
+    }
+    const limits_only = [_]ModelDeclaration{.{ .model = "m", .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }};
+    binding.model_declarations = &limits_only;
+    try validate(binding, .optional_sdk_default);
 }
