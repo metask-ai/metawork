@@ -1450,9 +1450,20 @@ pub const Coordinator = struct {
         }
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        errdefer arena.deinit();
+        // Product lends the read events until its next call: they are
+        // copied before any.
+        var owned = work;
+        if (owned == .sync) if (owned.sync.work == .apply_reads) {
+            owned.sync.work.apply_reads = try copyFacts(arena.allocator(), work.sync.work.apply_reads);
+        };
         var identity: ?inbox.JobIdentity = null;
-        errdefer job.arena.deinit();
         self.call(.{ .identity = &identity });
+        // Likewise the confirmed ids, lent until the next call.
+        var confirmed: []const inbox.Id = &.{};
+        self.call(.{ .confirmed = &confirmed });
+        const kept = try arena.allocator().dupe(inbox.Id, confirmed);
         job.* = .{
             .allocator = self.allocator,
             .transport = self.transport,
@@ -1464,19 +1475,13 @@ pub const Coordinator = struct {
             .page_mutex = &self.page_mutex,
             .current_epoch = &self.epoch,
             .epoch = self.fence,
-            .work = work,
+            .work = owned,
             .cancellation = .{ .io = self.io },
             .wake_context = self.host.context,
             .wake_fn = self.host.wake_fn,
-            .arena = .init(self.allocator),
+            .arena = arena,
             .identity = identity,
-        };
-        var confirmed: []const inbox.Id = &.{};
-        self.call(.{ .confirmed = &confirmed });
-        job.confirmed = try job.arena.allocator().dupe(inbox.Id, confirmed);
-        // Product lends the read events until its next call.
-        if (work == .sync) if (work.sync.work == .apply_reads) {
-            job.work.sync.work.apply_reads = try copyFacts(job.arena.allocator(), work.sync.work.apply_reads);
+            .confirmed = kept,
         };
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         return job;

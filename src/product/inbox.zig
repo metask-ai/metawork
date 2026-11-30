@@ -2346,8 +2346,9 @@ pub const Runtime = struct {
 
     unread_total: ?u64 = null,
     by_peer: std.ArrayList(PeerUnread) = .empty,
-    /// The sequence of the unread fact shown: a hello's when it arrived, a
-    /// `/unread`'s when it was asked for. Only a newer one replaces it.
+    /// The sequence of the unread fact shown: a hello's when Application
+    /// handed it to Product on the main thread, a `/unread`'s when it was
+    /// asked for. Only a newer one replaces it.
     unread_seq: u64 = 0,
 
     stream: Stream = .{},
@@ -2945,7 +2946,10 @@ pub const Runtime = struct {
     }
 
     /// MetaTeam's count, unless the one shown is newer: a hello counts from
-    /// when it arrived, a `/unread` from when it was asked for.
+    /// when Application handed it over, a `/unread` from when it was asked
+    /// for. A `/unread` asked for between a hello's arrival and its handing
+    /// over counts as older; the one the hello asks for right after makes
+    /// up for it.
     fn takeUnread(self: *Runtime, sequence: u64, wall_ms: u64, unread: *const Unread) std.mem.Allocator.Error!void {
         if (sequence <= self.unread_seq) return;
         self.unread_seq = sequence;
