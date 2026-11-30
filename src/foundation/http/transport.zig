@@ -122,6 +122,12 @@ pub const Control = struct {
     cancellation: ?Cancellation = null,
     /// Only an HTTP response to a server request on an already-held MCP stream.
     continuation: bool = false,
+    /// A read that runs as long as its answer keeps coming, such as a sync
+    /// read to its end or an event stream. The caller bounds it by its own
+    /// idle watch through `cancellation`. It takes none of the ordinary
+    /// capacity, so it can never starve short requests, and they never
+    /// starve it.
+    standing: bool = false,
 };
 
 pub fn Result(comptime T: type) type {
@@ -230,14 +236,19 @@ pub fn writeSummary(writer: *Io.Writer, stats: *const Stats) Io.Writer.Error!voi
 }
 
 /// Fixed capacity, with no waiting request queue. Each held MCP parent can admit
-/// one continuation even when ordinary capacity is full. Slots also bound TLS
+/// one continuation even when ordinary capacity is full; a standing read has a
+/// lane of its own beside both. Slots also bound TLS
 /// buffers, CA bundles and idle connections; only one connection is retained per
 /// slot. An exclusively leased Client gives every handshake a fresh TLS clock.
 pub const Engine = struct {
     pub const request_limit = 8;
     pub const continuation_limit = request_limit;
+    /// Standing reads in flight at once. Today the inbox holds at most two:
+    /// its sync read and its event stream.
+    pub const standing_limit = 2;
     pub const resolver_limit = request_limit;
-    const slot_count = request_limit + continuation_limit;
+    const lane_limits = [_]usize{ request_limit, continuation_limit, standing_limit };
+    pub const slot_count = request_limit + continuation_limit + standing_limit;
     /// Idle limit without a server hint, and the cap on any hint.
     const idle_seconds = 30;
     const lifetime_seconds = 300;
@@ -259,7 +270,8 @@ pub const Engine = struct {
     io: Io,
     memory: memory.ZeroingAllocator,
     mutex: Io.Mutex = .init,
-    active: [2]usize = .{ 0, 0 },
+    /// In flight per lane: ordinary, continuation, standing.
+    active: [lane_limits.len]usize = @splat(0),
     resolving: usize = 0,
     next_id: u64 = 1,
     slots: [slot_count]Slot = undefined,
@@ -317,7 +329,8 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
-        std.debug.assert(self.active[0] == 0 and self.active[1] == 0 and self.resolving == 0);
+        for (self.active) |count| std.debug.assert(count == 0);
+        std.debug.assert(self.resolving == 0);
         self.report(true);
         for (&self.slots) |*slot| {
             std.debug.assert(!slot.busy);
@@ -350,9 +363,12 @@ pub const Engine = struct {
             });
         };
         operation.check() catch |err| return .{ .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.diagnose(err) };
-        const lane: usize = @intFromBool(control.continuation);
+        // A continuation answers a held stream; it is never itself one.
+        if (control.continuation and control.standing)
+            return .{ .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.diagnose(error.InvalidRequest) };
+        const lane: usize = if (control.standing) 2 else @intFromBool(control.continuation);
         self.mutex.lockUncancelable(self.io);
-        if (self.active[lane] == request_limit) {
+        if (self.active[lane] == lane_limits[lane]) {
             self.mutex.unlock(self.io);
             return .{ .outcome = .{ .failed = operation.fail(error.ResourceLimit) }, .send = .not_sent, .diagnostic = operation.diagnose(error.ResourceLimit) };
         }
@@ -1145,6 +1161,18 @@ pub const Request = struct {
     }
 
     pub fn readAll(self: *Request, response: *Client.Response, output: []u8) Error![]u8 {
+        var writer: Io.Writer = .fixed(output);
+        try self.stream(response, &writer);
+        return writer.buffered();
+    }
+
+    /// The body as it arrives, written to `sink`, for a caller that consumes
+    /// it while reading instead of holding all of it. The sink is flushed
+    /// after every read from the connection, so it sees each piece when it
+    /// comes, however small. A sink that refuses more (`WriteFailed`) ends
+    /// the read as `ResponseTooLarge`; why it refused is the caller's own
+    /// fact to keep.
+    pub fn stream(self: *Request, response: *Client.Response, sink: *Io.Writer) Error!void {
         const allocator = self.operation.allocator();
         const size: usize = switch (response.head.content_encoding) {
             .identity => 0,
@@ -1158,10 +1186,28 @@ pub const Request = struct {
         defer std.crypto.secureZero(u8, &transfer_buffer);
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, buffer);
-        var writer: Io.Writer = .fixed(output);
-        _ = reader.streamRemaining(&writer) catch |err| return self.operation.fail(if (err == error.WriteFailed) error.ResponseTooLarge else error.ReadFailed);
+        while (true) {
+            _ = reader.stream(sink, .unlimited) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.WriteFailed => return self.operation.fail(error.ResponseTooLarge),
+                error.ReadFailed => return self.operation.fail(error.ReadFailed),
+            };
+            sink.flush() catch return self.operation.fail(error.ResponseTooLarge);
+        }
+        // The end of what the reader gives is the end of the body only when
+        // the framing says so. A decompressor stops at its own end, before a
+        // chunked body's last chunk, so the framing is read to its end; a
+        // connection that closes before it left the body short, which is a
+        // failed read, not a complete one. Only a body without framing ends
+        // with its connection.
+        switch (self.raw.reader.state) {
+            .ready, .body_none => {},
+            else => {
+                _ = self.raw.reader.interface.discardRemaining() catch return self.operation.fail(error.ReadFailed);
+                if (self.raw.reader.state != .ready) return self.operation.fail(error.ReadFailed);
+            },
+        }
         self.operation.phase = .complete;
-        return writer.buffered();
     }
 };
 

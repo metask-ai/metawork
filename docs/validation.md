@@ -136,6 +136,7 @@ candidate probe、真实桌面验收、签名、公证和发布验证不属于 `
 收件箱的[产品事务](product-architecture.md#210-消息收件箱)与[Bridge 合同](renderer-bridge-contract.md#inbox-commands)分别定义行为与回执。
 
 - `zig build test-inbox test-inbox-host` 验证 Product 对会话、消息、成员与关联项的解释，并经过 Application、实际 HTTP 引擎与本地假 MetaTeam 检查账号绑定、翻页、冷启动和连接替换。发送只响应用户操作，丢答复后的显式重试复用同一请求键。用隔离的 SDK 凭据库检查 key 仅用于授权头，快照、命令响应和日志须符合凭据边界。
+- `zig build test-http-transport` 验证常驻通道：普通容量占满时仍接纳，不占普通容量，同时最多 2 条，continuation 不能是常驻读取；流式 body 每次读取都交给 sink，sink 拒收时以 `ResponseTooLarge` 结束，取消能唤醒阻塞中的读且不留连接；连接在 `Content-Length` 读够前关闭时，整份读取与流式读取都以 `ReadFailed` 结束，没有分帧的 body 以连接关闭为结尾，gzip 先于 chunked 分帧结束时仍读完最后一块再算读完。
 - Bridge 检查各命令的输入、连接代和回执。`node --test scripts/inbox.test.mjs` 检查未读、会话切换、详情、发起会话、发送与重试。architecture guard 检查依赖方向、Bearer 凭据路径和日志字段。
 - 真实 MetaTeam 账号上的未读数、会话、详情、回复、发起新会话、下载及授权拒绝由用户验收。
 
