@@ -4,7 +4,7 @@ const types = @import("types.zig");
 
 const WireMessage = struct {
     role: []const u8,
-    content: []const u8,
+    content: codec.Content(.chat),
 };
 
 pub fn encode(
@@ -18,7 +18,7 @@ pub fn encode(
     defer allocator.free(messages);
     var index: usize = 0;
     if (request.system.len != 0) {
-        messages[index] = .{ .role = "system", .content = request.system };
+        messages[index] = .{ .role = "system", .content = .{ .text = request.system } };
         index += 1;
     }
     for (request.messages) |message| {
@@ -27,7 +27,7 @@ pub fn encode(
                 .user => "user",
                 .assistant => "assistant",
             },
-            .content = message.text,
+            .content = .{ .text = message.text, .parts = message.parts },
         };
         index += 1;
     }

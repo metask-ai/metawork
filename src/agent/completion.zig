@@ -24,6 +24,8 @@ pub const ModelBinding = model_binding.ModelBinding;
 pub const Message = types.Message;
 pub const Request = types.Request;
 pub const Role = types.Role;
+pub const Part = types.Part;
+pub const Image = types.Image;
 pub const Usage = types.Usage;
 pub const StopReason = types.StopReason;
 pub const Failure = types.Failure;
@@ -164,8 +166,19 @@ fn validateRequest(request: Request) error{ InvalidRequest, ResourceLimit }!void
         return error.ResourceLimit;
     var total = request.system.len;
     for (request.messages) |message| {
-        if (message.text.len == 0 or !std.unicode.utf8ValidateSlice(message.text))
-            return error.InvalidRequest;
+        if ((message.parts.len == 0) == (message.text.len == 0) or !std.unicode.utf8ValidateSlice(message.text)) return error.InvalidRequest;
+        if (message.parts.len > 256 or (message.parts.len != 0 and message.role != .user)) return error.InvalidRequest;
+        for (message.parts) |part| {
+            const size = switch (part) {
+                .text => |s| if (s.len != 0 and std.unicode.utf8ValidateSlice(s)) s.len else return error.InvalidRequest,
+                .image => |img| size: {
+                    if (img.bytes.len == 0) return error.InvalidRequest;
+                    if (img.bytes.len > types.max_request_bytes) return error.ResourceLimit;
+                    break :size std.base64.standard.Encoder.calcSize(img.bytes.len);
+                },
+            };
+            total = std.math.add(usize, total, size) catch return error.ResourceLimit;
+        }
         total = std.math.add(usize, total, message.text.len) catch
             return error.ResourceLimit;
         if (total > types.max_request_bytes) return error.ResourceLimit;
@@ -506,4 +519,23 @@ test "Completion clears its owned credential copy" {
 test "Completion public surface is fully analyzed" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Completion);
+}
+
+test "image requests encode the ordered parts in all four provider dialects" {
+    const cfg = types.CodecConfig{ .credential = "fixture", .model = "m", .base_url = "https://example.test" };
+    const request = Request{ .messages = &.{.{ .role = .user, .parts = &.{ .{ .text = "Read this" }, .{ .image = .{ .format = .jpeg, .bytes = "\xff\xd8\xff" } } } }}, .max_output_tokens = 1024, .connect_timeout_ms = 1_000 };
+    inline for (.{ responses, openai, anthropic, gemini }, .{
+        \\[{"type":"input_text","text":"Read this"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/"}]
+        ,
+        \\[{"type":"text","text":"Read this"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}}]
+        ,
+        \\[{"type":"text","text":"Read this"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/"}}]
+        ,
+        \\[{"text":"Read this"},{"inlineData":{"mimeType":"image/jpeg","data":"/9j/"}}]
+        ,
+    }) |encoder, snapshot| {
+        var encoded = try encoder.encode(std.testing.allocator, cfg, request);
+        defer encoded.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, encoded.body, snapshot) != null);
+    }
 }

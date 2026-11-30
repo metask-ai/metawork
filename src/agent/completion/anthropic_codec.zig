@@ -4,7 +4,7 @@ const types = @import("types.zig");
 
 const WireMessage = struct {
     role: []const u8,
-    content: []const u8,
+    content: codec.Content(.anthropic),
 };
 
 pub fn encode(
@@ -21,7 +21,7 @@ pub fn encode(
                 .user => "user",
                 .assistant => "assistant",
             },
-            .content = message.text,
+            .content = .{ .text = message.text, .parts = message.parts },
         };
     }
     const body = if (request.system.len == 0)

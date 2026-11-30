@@ -8,7 +8,7 @@ const WirePart = struct {
 
 const WireContent = struct {
     role: []const u8,
-    parts: []const WirePart,
+    parts: codec.Content(.gemini),
 };
 
 const WireSystemInstruction = struct {
@@ -24,20 +24,16 @@ pub fn encode(
     config: types.CodecConfig,
     request: types.Request,
 ) codec.Error!codec.EncodedRequest {
-    const parts = allocator.alloc(WirePart, request.messages.len) catch
-        return error.OutOfMemory;
-    defer allocator.free(parts);
     const contents = allocator.alloc(WireContent, request.messages.len) catch
         return error.OutOfMemory;
     defer allocator.free(contents);
     for (request.messages, 0..) |message, index| {
-        parts[index] = .{ .text = message.text };
         contents[index] = .{
             .role = switch (message.role) {
                 .user => "user",
                 .assistant => "model",
             },
-            .parts = parts[index..][0..1],
+            .parts = .{ .text = message.text, .parts = message.parts },
         };
     }
     const body = if (request.system.len == 0)
