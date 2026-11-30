@@ -1,6 +1,9 @@
 import { decodeWorkbenchSnapshot as decodeScopedSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
-import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
+import {
+  initialViewScope,
+  modelErrorCategories,
+} from "../frontend/src/bridge/contracts.ts";
 import {
   decodeProductStateFixture as decodeWorkbenchSnapshot,
   decodeRunToolsFixture,
@@ -783,6 +786,75 @@ test("model error details accept the Host fixture and reject malformed or author
   run.terminal = terminal("failed", "provider_failure");
   delete run.terminal.modelError;
   assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
+});
+
+test("settings guidance names only the page that can fix the model error's source and category", () => {
+  const detail = JSON.parse(
+    readFileSync(
+      new URL("../src/product/control/model_error.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  task.activeOperation = null;
+  task.currentRunId = "0";
+  task.currentRunPhase = null;
+  const run = task.runs[0];
+  run.phase = "failed";
+  run.activity = null;
+  const decodedGuidance = (source, category, guidance) => {
+    run.terminal = {
+      ...terminal("failed", "provider_failure"),
+      modelError: { ...detail, source, category },
+      feedback: { guidance, reason: null, offerInputPreparation: true },
+    };
+    return decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal.feedback
+      .guidance;
+  };
+  const sources = ["metask", "custom_provider", null];
+  // What Product produces passes.
+  assert.equal(
+    decodedGuidance("custom_provider", "authentication", "model_settings"),
+    "model_settings",
+  );
+  for (const category of ["authentication", "payment_required"])
+    assert.equal(
+      decodedGuidance("metask", category, "account_settings"),
+      "account_settings",
+    );
+  for (const source of sources)
+    for (const category of modelErrorCategories)
+      assert.equal(decodedGuidance(source, category, "none"), "none");
+  // Models settings fix only a Custom Provider credential.
+  for (const source of ["metask", null])
+    assert.throws(
+      () => decodedGuidance(source, "authentication", "model_settings"),
+      /model guidance requires a Custom Provider authentication error/,
+    );
+  for (const category of modelErrorCategories.filter(
+    (category) => category !== "authentication",
+  ))
+    for (const source of sources)
+      assert.throws(
+        () => decodedGuidance(source, category, "model_settings"),
+        /model guidance requires a Custom Provider authentication error/,
+      );
+  // Account settings fix only a Metask login or payment failure.
+  for (const source of ["custom_provider", null])
+    for (const category of modelErrorCategories)
+      assert.throws(
+        () => decodedGuidance(source, category, "account_settings"),
+        /account guidance requires a Metask authentication or payment error/,
+      );
+  for (const category of modelErrorCategories.filter(
+    (category) =>
+      category !== "authentication" && category !== "payment_required",
+  ))
+    assert.throws(
+      () => decodedGuidance("metask", category, "account_settings"),
+      /account guidance requires a Metask authentication or payment error/,
+    );
 });
 
 test("Metask balance reason accepts the Host fixture and stays bound to a primary Metask model error", () => {

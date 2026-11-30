@@ -2849,6 +2849,15 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             feedbackPath,
             "account guidance requires a Metask authentication or payment error",
           );
+        if (
+          guidance === "model_settings" &&
+          (result.modelError?.source !== "custom_provider" ||
+            result.modelError.category !== "authentication")
+        )
+          fail(
+            feedbackPath,
+            "model guidance requires a Custom Provider authentication error",
+          );
         return result;
       })();
 }
