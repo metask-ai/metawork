@@ -34,6 +34,22 @@ pub const Limits = struct {
     /// A list row shows one line; the preview never carries a whole message
     /// into the snapshot.
     pub const preview_codepoints = 160;
+    /// A message's text kept for display; the rest is read and dropped.
+    pub const message_text_bytes = 1024 * 1024;
+    /// One message on the wire, everything included. Past this a read stops
+    /// for real: the only message that can hold a sync up.
+    pub const entry_wire_bytes: u64 = 64 * 1024 * 1024;
+    /// A read to the end commits this many messages, or this many kept bytes,
+    /// at a time.
+    pub const batch_entries = 200;
+    pub const batch_retained_bytes = 1024 * 1024;
+    /// A page asked for with `limit` is kept whole before it is committed;
+    /// past either bound it is asked for again with half the limit.
+    pub const page_retained_bytes = messages_bytes;
+    pub const page_wire_bytes: u64 = 16 * 1024 * 1024;
+    /// More recipients or linked ids than this make a message unreadable.
+    pub const message_recipients = 1024;
+    pub const message_links = 256;
     pub const poll_interval_ms: u64 = 10_000;
     /// Returning to the foreground asks again only when the last answer is at
     /// least this old, so focus flapping cannot become a request loop.
@@ -92,6 +108,20 @@ pub fn utf8Prefix(value: []const u8, bytes: usize) []const u8 {
     var end = bytes;
     while (end > 0 and value[end] & 0xc0 == 0x80) end -= 1;
     return value[0..end];
+}
+
+/// `bytes` without an incomplete last UTF-8 sequence: what is left of a
+/// valid string cut at a byte count.
+fn utf8Whole(bytes: []const u8) []const u8 {
+    var start = bytes.len;
+    var back: usize = 0;
+    while (start > 0 and back < 4) : (back += 1) {
+        start -= 1;
+        if (bytes[start] & 0xc0 != 0x80) break;
+    }
+    if (start == bytes.len) return bytes;
+    const length = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return bytes[0..start];
+    return if (start + length <= bytes.len) bytes else bytes[0..start];
 }
 
 pub const Id = Text(Limits.id_bytes);
@@ -480,6 +510,12 @@ pub const Message = struct {
     task_ids: []const Id,
     /// A received message the user had not read before this answer.
     is_new: bool = false,
+    /// The text was longer than `Limits.message_text_bytes` and was cut.
+    truncated: bool = false,
+    /// Whether the user read a message they received, as MetaTeam said in
+    /// this answer: `readAt: null` is unread, any other value read. Absent
+    /// says nothing.
+    read_state: ReadState = .unknown,
     /// The agent that sent it, as MetaTeam names it ("client@host").
     from_agent: ?Name = null,
     /// The conversations this message belongs to, seen from this user: what
@@ -861,6 +897,712 @@ pub fn parseMessages(allocator: std.mem.Allocator, bytes: []const u8) ParseError
     result.items = items[0..count];
     return result;
 }
+
+// ---------------------------------------------------------------------------
+// Messages read entry by entry, as the answer arrives.
+
+pub const ReadState = enum { unread, read, unknown };
+
+/// Why a message with an id cannot be shown: its fields are missing,
+/// mistyped or new to this client, or it carries the device key.
+pub const UnusableReason = enum { invalid, credential };
+
+/// A message kept without its content: the user sees one fixed line for it,
+/// and it counts as seen like any other.
+pub const Unusable = struct {
+    id: Id,
+    sent_at_ms: u64,
+    reason: UnusableReason,
+    /// Where it shows. Empty when neither its sender nor any recipient could
+    /// be read: then it shows nowhere.
+    conversations: []const Peer,
+};
+
+/// One element of `data.messages`, in the order MetaTeam sent it.
+pub const Entry = union(enum) {
+    message: Message,
+    unusable: Unusable,
+    /// No readable id: nothing can be kept or shown. Counted only.
+    unidentified,
+
+    pub fn id(self: *const Entry) ?[]const u8 {
+        return switch (self.*) {
+            .message => |*message| message.id.slice(),
+            .unusable => |*unusable| unusable.id.slice(),
+            .unidentified => null,
+        };
+    }
+
+    pub fn sentAt(self: *const Entry) ?u64 {
+        return switch (self.*) {
+            .message => |message| message.sent_at_ms,
+            .unusable => |unusable| unusable.sent_at_ms,
+            .unidentified => null,
+        };
+    }
+
+    pub fn conversations(self: *const Entry) []const Peer {
+        return switch (self.*) {
+            .message => |message| message.conversations,
+            .unusable => |unusable| unusable.conversations,
+            .unidentified => &.{},
+        };
+    }
+};
+
+/// Application's check for its device key inside every decoded string.
+/// Product only learns whether a string matched, never the key.
+pub const Screen = struct {
+    context: *anyopaque,
+    /// A new string starts: forget the overlap kept from the last one.
+    reset_fn: *const fn (*anyopaque) void,
+    /// The next decoded bytes of the current string, dropped ones included;
+    /// true once the key appeared in the string so far.
+    feed_fn: *const fn (*anyopaque, []const u8) bool,
+};
+
+/// Completed entries, owned by their arena.
+pub const Batch = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []Entry,
+    /// What these entries keep in memory, roughly: text and names.
+    retained: usize,
+
+    pub fn deinit(self: *Batch) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Reads `{"data":{"messages":[...]}}`, or the single `{"data":{"message":
+/// {...}}}` a send answers with, from bytes as they arrive. Each element is
+/// judged alone: a malformed one or one carrying the key becomes an
+/// `Unusable` row, one without an id is counted and dropped, and only the
+/// JSON grammar, the shape around the list, or a bound can fail the read.
+pub const MessageStream = struct {
+    pub const Shape = enum { list, single };
+    pub const Options = struct {
+        shape: Shape = .list,
+        /// The member the answer belongs to: what they sent is no
+        /// conversation of theirs.
+        me: ?Id = null,
+        screen: ?Screen = null,
+        /// When an unusable entry's own time cannot be read and no other
+        /// entry has one: the request's anchor, such as the cursor it
+        /// continued from.
+        anchor_ms: ?u64 = null,
+        /// A page asked for with `limit` is kept whole: past these the read
+        /// stops as `PageTooLarge`. A read to the end has none.
+        page: ?struct { retained: usize, wire: u64 } = null,
+        entry_wire: u64 = Limits.entry_wire_bytes,
+    };
+    pub const Error = error{
+        OutOfMemory,
+        /// Not JSON, or not the shape around the list.
+        InvalidResponse,
+        /// One message on the wire is larger than `entry_wire`.
+        EntryTooLarge,
+        /// The page as a whole is over its bounds.
+        PageTooLarge,
+    };
+
+    allocator: std.mem.Allocator,
+    options: Options,
+    scanner: std.json.Scanner,
+    frames: [Limits.json_depth]Frame = undefined,
+    depth: usize = 0,
+    /// Containers open inside a skipped one. They take no frame, so however
+    /// deep a value nobody reads goes, it never ends the read.
+    skipped: usize = 0,
+    /// Bytes of earlier inputs; the scanner's cursor counts the current one.
+    consumed: u64 = 0,
+    done: bool = false,
+    /// The shape around the list was there: `data` and its list or message.
+    found: bool = false,
+
+    batch: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+    batch_retained: usize = 0,
+    /// Leading entries waiting for a later entry's time.
+    unresolved: usize = 0,
+    last_time: ?u64 = null,
+
+    /// Every element of the list, whatever it held.
+    raw: usize = 0,
+    unidentified: usize = 0,
+    invalid: usize = 0,
+    credential: usize = 0,
+
+    /// The element being read.
+    entry: std.heap.ArenaAllocator,
+    builder: Builder = .{},
+    entry_start: u64 = 0,
+    /// The string or number being read, bounded by what it is for.
+    value: std.ArrayList(u8) = .empty,
+    value_cap: usize = 0,
+    value_over: bool = false,
+    value_is_key: bool = false,
+    /// A string or number is being read; its first fragment starts it.
+    in_value: bool = false,
+
+    const Kind = enum { root, data, list, entry, from, recipients, recipient, task_ids, skip };
+    const Key = enum { none, other, data, messages, message, id, at, time, direction, from, text, taskIds, recipients, readAt, fromAgent, username, name };
+    const Frame = struct { kind: Kind, object: bool, key: Key = .none, expect_key: bool = true };
+
+    const PeerBuilder = struct {
+        id: ?Id = null,
+        bad: bool = false,
+        name: ?Name = null,
+        username: ?Name = null,
+        read_state: ReadState = .unknown,
+        read_at_ms: ?u64 = null,
+
+        fn peer(self: *const PeerBuilder) ?Peer {
+            if (self.bad) return null;
+            const id = self.id orelse return null;
+            return .{ .id = id, .name = self.name orelse self.username orelse .truncated(id.slice()), .username = self.username };
+        }
+    };
+
+    const Builder = struct {
+        id: ?Id = null,
+        at_ms: ?u64 = null,
+        time_ms: ?u64 = null,
+        direction: ?Direction = null,
+        from: ?Peer = null,
+        text: ?[]const u8 = null,
+        truncated: bool = false,
+        recipients: std.ArrayList(Recipient) = .empty,
+        task_ids: std.ArrayList(Id) = .empty,
+        read_state: ReadState = .unknown,
+        from_agent: ?Name = null,
+        /// A required field is missing or mistyped, or a value is new.
+        invalid: bool = false,
+        credential: bool = false,
+        retained: usize = 0,
+        peer: PeerBuilder = .{},
+    };
+
+    pub fn init(allocator: std.mem.Allocator, options: Options) MessageStream {
+        return .{
+            .allocator = allocator,
+            .options = options,
+            .scanner = .initStreaming(allocator),
+            .batch = .init(allocator),
+            .entry = .init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *MessageStream) void {
+        self.scanner.deinit();
+        self.batch.deinit();
+        self.entry.deinit();
+        self.value.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// The next bytes of the answer. Completed entries wait for `take`.
+    pub fn feed(self: *MessageStream, bytes: []const u8) Error!void {
+        self.scanner.feedInput(bytes);
+        try self.drain();
+        self.consumed += bytes.len;
+    }
+
+    /// The answer ended. It must have been one whole document of the shape.
+    pub fn finish(self: *MessageStream) Error!void {
+        self.scanner.endInput();
+        try self.drain();
+        if (!self.done or !self.found) return error.InvalidResponse;
+        self.resolve(self.options.anchor_ms orelse 0);
+    }
+
+    /// Entries completed so far, oldest first. Empty while the leading ones
+    /// still wait for a time from a later entry.
+    pub fn pending(self: *const MessageStream) usize {
+        return if (self.unresolved != 0) 0 else self.entries.items.len;
+    }
+
+    /// What the pending entries keep in memory.
+    pub fn retained(self: *const MessageStream) usize {
+        return self.batch_retained;
+    }
+
+    /// Moves the completed entries out.
+    pub fn take(self: *MessageStream) Batch {
+        if (self.unresolved != 0) return .{ .arena = .init(self.allocator), .entries = &.{}, .retained = 0 };
+        const result: Batch = .{ .arena = self.batch, .entries = self.entries.items, .retained = self.batch_retained };
+        self.batch = .init(self.allocator);
+        self.entries = .empty;
+        self.batch_retained = 0;
+        return result;
+    }
+
+    fn position(self: *const MessageStream) u64 {
+        return self.consumed + self.scanner.cursor;
+    }
+
+    fn drain(self: *MessageStream) Error!void {
+        while (!self.done) {
+            const token = self.scanner.next() catch |err| switch (err) {
+                error.BufferUnderrun => break,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+            if (token == .end_of_document) {
+                self.done = true;
+                break;
+            }
+            try self.handle(token);
+            try self.bounds();
+        }
+        try self.bounds();
+    }
+
+    fn bounds(self: *const MessageStream) Error!void {
+        const at = self.position();
+        if (self.inEntry() and at - self.entry_start > self.options.entry_wire) return error.EntryTooLarge;
+        if (self.options.page) |page| {
+            if (at > page.wire) return error.PageTooLarge;
+            if (self.batch_retained + self.builder.retained + self.value.items.len > page.retained) return error.PageTooLarge;
+        }
+    }
+
+    fn inEntry(self: *const MessageStream) bool {
+        for (self.frames[0..self.depth]) |frame| if (frame.kind == .entry) return true;
+        return false;
+    }
+
+    fn top(self: *MessageStream) ?*Frame {
+        return if (self.depth == 0) null else &self.frames[self.depth - 1];
+    }
+
+    fn push(self: *MessageStream, frame: Frame) Error!void {
+        if (self.depth == self.frames.len) return error.InvalidResponse;
+        self.frames[self.depth] = frame;
+        self.depth += 1;
+    }
+
+    fn handle(self: *MessageStream, token: std.json.Token) Error!void {
+        if (self.skipped != 0) return self.skipNested(token);
+        switch (token) {
+            .object_begin, .array_begin => {
+                if (self.top()) |parent| if (parent.kind == .skip) {
+                    self.skipped = 1;
+                    return;
+                };
+                const object = token == .object_begin;
+                const kind = try self.open(object);
+                if (kind == .entry) self.beginEntry();
+                if (kind == .from or kind == .recipient) self.builder.peer = .{};
+                try self.push(.{ .kind = kind, .object = object });
+            },
+            .object_end, .array_end => {
+                const frame = self.frames[self.depth - 1];
+                self.depth -= 1;
+                try self.close(frame.kind);
+                self.valueDone();
+            },
+            .partial_string, .partial_number => |bytes| try self.fragment(bytes),
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |bytes| try self.fragment(&bytes),
+            .string, .number => |bytes| {
+                try self.fragment(bytes);
+                try self.scalar(if (token == .string) .string else .number);
+            },
+            .true, .false => try self.literal(if (token == .true) .true else .false),
+            .null => try self.literal(.null),
+            else => return error.InvalidResponse,
+        }
+    }
+
+    /// Inside a container nested in a skipped one: only its depth counts,
+    /// and its text still passes the key screen.
+    fn skipNested(self: *MessageStream, token: std.json.Token) Error!void {
+        switch (token) {
+            .object_begin, .array_begin => self.skipped += 1,
+            .object_end, .array_end => {
+                self.skipped -= 1;
+                // The nested container was one value of the skipped one.
+                if (self.skipped == 0) self.valueDone();
+            },
+            .partial_string, .partial_number => |bytes| self.screenNested(bytes),
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |bytes| self.screenNested(&bytes),
+            .string, .number => |bytes| {
+                self.screenNested(bytes);
+                self.in_value = false;
+            },
+            .true, .false, .null => {},
+            else => return error.InvalidResponse,
+        }
+    }
+
+    fn screenNested(self: *MessageStream, bytes: []const u8) void {
+        const screen = self.options.screen orelse return;
+        if (!self.inEntry()) return;
+        if (!self.in_value) {
+            self.in_value = true;
+            screen.reset_fn(screen.context);
+        }
+        if (screen.feed_fn(screen.context, bytes)) self.builder.credential = true;
+    }
+
+    /// What a container opened here is, from where it opened.
+    fn open(self: *MessageStream, object: bool) Error!Kind {
+        const parent = self.top() orelse return if (object) .root else error.InvalidResponse;
+        if (parent.object and parent.expect_key) return error.InvalidResponse;
+        return switch (parent.kind) {
+            .root => if (parent.key == .data) (if (object) .data else error.InvalidResponse) else .skip,
+            .data => switch (parent.key) {
+                .messages => if (self.options.shape == .list) (if (object) error.InvalidResponse else found: {
+                    self.found = true;
+                    break :found .list;
+                }) else .skip,
+                .message => if (self.options.shape == .single) (if (object) found: {
+                    self.found = true;
+                    break :found .entry;
+                } else error.InvalidResponse) else .skip,
+                else => .skip,
+            },
+            .list => {
+                self.raw += 1;
+                if (object) return .entry;
+                // An element that is no object has no id.
+                self.unidentified += 1;
+                return .skip;
+            },
+            .entry => switch (parent.key) {
+                .from => if (object) .from else invalid: {
+                    self.builder.invalid = true;
+                    break :invalid .skip;
+                },
+                .recipients => if (!object) .recipients else invalid: {
+                    self.builder.invalid = true;
+                    break :invalid .skip;
+                },
+                .taskIds => if (!object) .task_ids else invalid: {
+                    self.builder.invalid = true;
+                    break :invalid .skip;
+                },
+                // Present means an agent sent it, whatever its value.
+                .fromAgent => agent: {
+                    self.builder.from_agent = .truncated("agent");
+                    break :agent .skip;
+                },
+                .text, .id, .at, .time, .direction => invalid: {
+                    self.builder.invalid = true;
+                    break :invalid .skip;
+                },
+                else => .skip,
+            },
+            .recipients => if (object) .recipient else invalid: {
+                self.builder.invalid = true;
+                break :invalid .skip;
+            },
+            .task_ids => invalid: {
+                self.builder.invalid = true;
+                break :invalid .skip;
+            },
+            .from, .recipient => bad: {
+                if (parent.key == .id) self.builder.peer.bad = true;
+                break :bad .skip;
+            },
+            .skip => .skip,
+        };
+    }
+
+    fn close(self: *MessageStream, kind: Kind) Error!void {
+        switch (kind) {
+            .entry => try self.endEntry(),
+            .from => {
+                const peer = self.builder.peer.peer();
+                if (peer == null) self.builder.invalid = true;
+                self.builder.from = peer;
+            },
+            .recipient => {
+                const b = &self.builder;
+                const peer = b.peer.peer() orelse {
+                    b.invalid = true;
+                    return;
+                };
+                const read = b.peer.read_state == .read;
+                // The same member twice is one recipient, read if either says so.
+                for (b.recipients.items) |*seen| if (seen.peer.id.eql(peer.id.slice())) {
+                    if (read and !seen.read) seen.* = .{ .peer = seen.peer, .read = true, .read_at_ms = b.peer.read_at_ms };
+                    return;
+                };
+                if (b.recipients.items.len == Limits.message_recipients) {
+                    b.invalid = true;
+                    return;
+                }
+                try b.recipients.append(self.entry.allocator(), .{ .peer = peer, .read = read, .read_at_ms = if (read) b.peer.read_at_ms else null });
+                b.retained += @sizeOf(Recipient);
+            },
+            else => {},
+        }
+    }
+
+    /// A value ended in the current container: the next string of an object
+    /// is a key again.
+    fn valueDone(self: *MessageStream) void {
+        if (self.top()) |frame| if (frame.object) {
+            frame.expect_key = true;
+            frame.key = .none;
+        };
+    }
+
+    fn startValue(self: *MessageStream) void {
+        const frame = self.top() orelse return;
+        self.value_is_key = frame.object and frame.expect_key;
+        self.value_over = false;
+        self.value.clearRetainingCapacity();
+        self.value_cap = if (self.value_is_key) 16 else switch (frame.kind) {
+            .entry => switch (frame.key) {
+                .text => Limits.message_text_bytes,
+                .id => Id.max,
+                .fromAgent => Name.max,
+                .at, .time, .direction, .readAt => 64,
+                else => 0,
+            },
+            .from, .recipient => switch (frame.key) {
+                .id => Id.max,
+                .name, .username => Name.max,
+                .readAt => 64,
+                else => 0,
+            },
+            .task_ids => Id.max,
+            else => 0,
+        };
+        if (self.options.screen) |screen| if (self.inEntry()) screen.reset_fn(screen.context);
+    }
+
+    fn fragment(self: *MessageStream, bytes: []const u8) Error!void {
+        if (!self.in_value) {
+            self.in_value = true;
+            self.startValue();
+        }
+        if (self.options.screen) |screen| if (self.inEntry() and screen.feed_fn(screen.context, bytes)) {
+            self.builder.credential = true;
+        };
+        const room = self.value_cap -| self.value.items.len;
+        if (bytes.len > room) self.value_over = true;
+        try self.value.appendSlice(self.allocator, bytes[0..@min(room, bytes.len)]);
+    }
+
+    const Scalar = enum { string, number };
+
+    fn scalar(self: *MessageStream, kind: Scalar) Error!void {
+        defer self.in_value = false;
+        const frame = self.top() orelse return error.InvalidResponse;
+        const bytes = self.value.items;
+        if (self.value_is_key) {
+            frame.key = if (self.value_over) .other else std.meta.stringToEnum(Key, bytes) orelse .other;
+            if (frame.key == .none) frame.key = .other;
+            frame.expect_key = false;
+            return;
+        }
+        defer self.valueDone();
+        const b = &self.builder;
+        switch (frame.kind) {
+            .entry => switch (frame.key) {
+                .id => b.id = self.idOf(kind, bytes),
+                .at => b.at_ms = self.timeOf(kind, bytes),
+                .time => b.time_ms = self.timeOf(kind, bytes),
+                .direction => {
+                    b.direction = if (kind == .string and !self.value_over) std.meta.stringToEnum(Direction, bytes) else null;
+                    if (b.direction == null) b.invalid = true;
+                },
+                .text => {
+                    if (kind != .string) {
+                        b.invalid = true;
+                        return;
+                    }
+                    b.text = try self.entry.allocator().dupe(u8, if (self.value_over) utf8Whole(bytes) else bytes);
+                    b.truncated = self.value_over;
+                    b.retained += b.text.?.len;
+                },
+                .readAt => b.read_state = .read,
+                .fromAgent => b.from_agent = .truncated(if (bytes.len == 0) "agent" else utf8Whole(bytes)),
+                else => {},
+            },
+            .from, .recipient => switch (frame.key) {
+                .id => {
+                    b.peer.id = self.idOf(kind, bytes);
+                    if (b.peer.id == null) b.peer.bad = true;
+                },
+                .name => if (kind == .string and bytes.len != 0) {
+                    b.peer.name = .truncated(utf8Whole(bytes));
+                },
+                // A username is an address: kept exactly or not at all.
+                .username => if (kind == .string and bytes.len != 0 and !self.value_over) {
+                    b.peer.username = Name.init(bytes) catch null;
+                },
+                .readAt => {
+                    b.peer.read_state = .read;
+                    b.peer.read_at_ms = self.timeOf(kind, bytes);
+                },
+                else => {},
+            },
+            .task_ids => {
+                const id = self.idOf(kind, bytes) orelse {
+                    b.invalid = true;
+                    return;
+                };
+                for (b.task_ids.items) |*seen| if (seen.eql(id.slice())) return;
+                if (b.task_ids.items.len == Limits.message_links) {
+                    b.invalid = true;
+                    return;
+                }
+                try b.task_ids.append(self.entry.allocator(), id);
+            },
+            .list => {
+                // A bare string or number in the list has no id.
+                self.raw += 1;
+                self.unidentified += 1;
+            },
+            else => {},
+        }
+    }
+
+    const Literal = enum { true, false, null };
+
+    fn literal(self: *MessageStream, value: Literal) Error!void {
+        const frame = self.top() orelse return error.InvalidResponse;
+        if (frame.object and frame.expect_key) return error.InvalidResponse;
+        defer self.valueDone();
+        const b = &self.builder;
+        switch (frame.kind) {
+            .entry => switch (frame.key) {
+                .readAt => b.read_state = if (value == .null) .unread else .read,
+                .fromAgent => if (value != .null) {
+                    b.from_agent = .truncated("agent");
+                },
+                // Absent and null lists are empty.
+                .recipients, .taskIds => if (value != .null) {
+                    b.invalid = true;
+                },
+                .id, .at, .time, .direction, .text, .from => b.invalid = true,
+                else => {},
+            },
+            .from, .recipient => switch (frame.key) {
+                .id => b.peer.bad = true,
+                .readAt => b.peer.read_state = if (value == .null) .unread else .read,
+                else => {},
+            },
+            .task_ids => b.invalid = true,
+            .list => {
+                self.raw += 1;
+                self.unidentified += 1;
+            },
+            else => {},
+        }
+    }
+
+    /// A string as written, or a number as its integer digits; never a float.
+    fn idOf(self: *const MessageStream, kind: Scalar, bytes: []const u8) ?Id {
+        if (self.value_over or bytes.len == 0) return null;
+        switch (kind) {
+            .string => for (bytes) |byte| if (byte < 0x21 or byte > 0x7e) return null,
+            .number => if (!integerText(bytes)) return null,
+        }
+        return Id.init(bytes) catch null;
+    }
+
+    fn timeOf(self: *const MessageStream, kind: Scalar, bytes: []const u8) ?u64 {
+        if (self.value_over) return null;
+        const at = switch (kind) {
+            .number => if (integerText(bytes)) std.fmt.parseInt(u64, bytes, 10) catch return null else return null,
+            .string => parseIsoMilliseconds(bytes) orelse return null,
+        };
+        return if (at > max_time_ms) null else at;
+    }
+
+    fn beginEntry(self: *MessageStream) void {
+        _ = self.entry.reset(.retain_capacity);
+        self.builder = .{};
+        self.entry_start = self.position();
+    }
+
+    fn endEntry(self: *MessageStream) Error!void {
+        const b = &self.builder;
+        const time = b.at_ms orelse b.time_ms;
+        if (time) |at| self.last_time = at;
+        const id = b.id orelse {
+            self.unidentified += 1;
+            return self.timed(time);
+        };
+        const a = self.batch.allocator();
+        if (!b.credential and !b.invalid) usable: {
+            const direction = b.direction orelse break :usable;
+            const from = b.from orelse break :usable;
+            const text = b.text orelse break :usable;
+            const sent_at = time orelse break :usable;
+            // What went out belongs to its recipients; without any, nowhere.
+            if (direction == .out and b.recipients.items.len == 0) break :usable;
+            const recipients = try a.dupe(Recipient, b.recipients.items);
+            try self.entries.append(a, .{ .message = .{
+                .id = id,
+                .sent_at_ms = sent_at,
+                .direction = direction,
+                .from = from,
+                .recipients = recipients,
+                .text = try a.dupe(u8, text),
+                .truncated = b.truncated,
+                .task_ids = try a.dupe(Id, b.task_ids.items),
+                .read_state = if (direction == .out) .unknown else b.read_state,
+                .from_agent = b.from_agent,
+                .conversations = try conversationPeers(a, direction, from, recipients),
+            } });
+            self.batch_retained += b.retained + @sizeOf(Entry);
+            return self.timed(time);
+        }
+        const reason: UnusableReason = if (b.credential) .credential else .invalid;
+        if (reason == .credential) self.credential += 1 else self.invalid += 1;
+        try self.entries.append(a, .{ .unusable = .{
+            .id = id,
+            .sent_at_ms = time orelse self.last_time orelse 0,
+            .reason = reason,
+            .conversations = try self.unusablePeers(a),
+        } });
+        self.batch_retained += @sizeOf(Entry);
+        if (time == null and self.last_time == null) self.unresolved += 1 else self.timed(time);
+    }
+
+    /// An entry with this time completed: leading entries waiting for one
+    /// take it.
+    fn timed(self: *MessageStream, time: ?u64) void {
+        if (time) |at| self.resolve(at);
+    }
+
+    fn resolve(self: *MessageStream, at: u64) void {
+        if (self.unresolved == 0) return;
+        for (self.entries.items) |*entry| switch (entry.*) {
+            .unusable => |*unusable| if (unusable.sent_at_ms == 0) {
+                unusable.sent_at_ms = at;
+            },
+            else => {},
+        };
+        self.unresolved = 0;
+    }
+
+    /// Where an unusable message shows. A readable direction places it as
+    /// any message; otherwise it goes to its sender, unless that is the
+    /// user, and to every readable recipient who is not the user.
+    fn unusablePeers(self: *MessageStream, a: std.mem.Allocator) Error![]const Peer {
+        const b = &self.builder;
+        if (b.direction) |direction| if (b.from) |from| {
+            if (direction == .in or b.recipients.items.len != 0) return conversationPeers(a, direction, from, b.recipients.items);
+        };
+        var peers: std.ArrayList(Peer) = .empty;
+        const me = if (self.options.me) |*id| id.slice() else null;
+        if (b.from) |from| if (me == null or !from.id.eql(me.?)) try peers.append(a, from);
+        for (b.recipients.items) |recipient| {
+            if (me != null and recipient.peer.id.eql(me.?)) continue;
+            for (peers.items) |seen| {
+                if (seen.id.eql(recipient.peer.id.slice())) break;
+            } else try peers.append(a, recipient.peer);
+        }
+        return peers.items;
+    }
+};
 
 /// The name, which every kind needs, is the only required field. Optional
 /// fields and list entries that are missing or mistyped are left out: they
@@ -2313,6 +3055,266 @@ test "the preview is the first line, cut on a character boundary" {
     const cut = preview(long);
     try testing.expectEqual(@as(usize, Limits.preview_codepoints * 3), cut.len);
     try testing.expect(std.unicode.utf8ValidateSlice(cut.slice()));
+}
+
+/// A rolling match of one key across the fragments of a string.
+const TestScreen = struct {
+    key: []const u8,
+    tail: [64]u8 = undefined,
+    tail_len: usize = 0,
+    strings: usize = 0,
+
+    fn screen(self: *TestScreen) Screen {
+        return .{ .context = self, .reset_fn = reset, .feed_fn = feed };
+    }
+    fn reset(context: *anyopaque) void {
+        const self: *TestScreen = @ptrCast(@alignCast(context));
+        self.tail_len = 0;
+        self.strings += 1;
+    }
+    fn feed(context: *anyopaque, bytes: []const u8) bool {
+        const self: *TestScreen = @ptrCast(@alignCast(context));
+        if (std.mem.indexOf(u8, bytes, self.key) != null) return true;
+        for (1..self.key.len) |split| {
+            if (split > self.tail_len or self.key.len - split > bytes.len) continue;
+            if (std.mem.endsWith(u8, self.tail[0..self.tail_len], self.key[0..split]) and std.mem.startsWith(u8, bytes, self.key[split..])) return true;
+        }
+        var joined: [128]u8 = undefined;
+        const kept = @min(bytes.len, self.key.len - 1);
+        const from_tail = @min(self.tail_len, self.key.len - 1 - kept);
+        @memcpy(joined[0..from_tail], self.tail[self.tail_len - from_tail .. self.tail_len]);
+        @memcpy(joined[from_tail..][0..kept], bytes[bytes.len - kept ..]);
+        @memcpy(self.tail[0 .. from_tail + kept], joined[0 .. from_tail + kept]);
+        self.tail_len = from_tail + kept;
+        return false;
+    }
+};
+
+/// Feeds `body` in pieces of `chunk` bytes and takes everything.
+fn streamBody(options: MessageStream.Options, body: []const u8, chunk: usize) !struct { stream: MessageStream, batch: Batch } {
+    var stream: MessageStream = .init(testing.allocator, options);
+    errdefer stream.deinit();
+    var index: usize = 0;
+    while (index < body.len) : (index += chunk) try stream.feed(body[index..@min(body.len, index + chunk)]);
+    try stream.finish();
+    const batch = stream.take();
+    return .{ .stream = stream, .batch = batch };
+}
+
+const stream_page =
+    \\{"data":{"messages":[
+    \\{"id":"m1","at":1000,"time":"x","direction":"in","from":{"id":"ann","username":"ann_u","name":"Ann"},"text":"hi","taskIds":[9749,"o2-1",9749],"readAt":null},
+    \\{"id":7,"at":2000,"direction":"out","from":{"id":"me-id","name":"Me"},"text":"sent","recipients":[{"id":"ann","name":"Ann","readAt":2100},{"id":"bob","name":"Bob","readAt":null}],"fromAgent":"cli@host"},
+    \\{"id":"m3","time":"1970-01-01T00:00:03Z","direction":"self","from":{"id":"me-id","name":"Me"},"text":"note","recipients":[{"id":"me-id"},{"id":"bob"}],"readAt":1,"extra":{"deep":[1,{"x":"y"}]}}
+    \\],"next":null}}
+;
+
+test "the message stream reads each entry alone, however the answer is split" {
+    for ([_]usize{ 1, 7, 64, stream_page.len }) |chunk| {
+        var result = try streamBody(.{ .me = try .init("me-id") }, stream_page, chunk);
+        defer result.stream.deinit();
+        defer result.batch.deinit();
+        const entries = result.batch.entries;
+        try testing.expectEqual(@as(usize, 3), entries.len);
+        try testing.expectEqual(@as(usize, 3), result.stream.raw);
+        const first = entries[0].message;
+        try testing.expectEqualStrings("m1", first.id.slice());
+        try testing.expectEqual(@as(u64, 1000), first.sent_at_ms);
+        try testing.expectEqual(ReadState.unread, first.read_state);
+        try testing.expectEqual(@as(usize, 2), first.task_ids.len);
+        try testing.expectEqualStrings("o2-1", first.task_ids[1].slice());
+        try testing.expectEqualStrings("ann", first.conversations[0].id.slice());
+        try testing.expectEqualStrings("ann_u", first.from.username.?.slice());
+        const sent = entries[1].message;
+        try testing.expectEqualStrings("7", sent.id.slice());
+        try testing.expectEqual(ReadState.unknown, sent.read_state);
+        try testing.expect(sent.recipients[0].read and sent.recipients[0].read_at_ms.? == 2100);
+        try testing.expect(!sent.recipients[1].read);
+        try testing.expectEqualStrings("cli@host", sent.from_agent.?.slice());
+        try testing.expectEqual(@as(usize, 2), sent.conversations.len);
+        const note = entries[2].message;
+        try testing.expectEqual(@as(u64, 3000), note.sent_at_ms);
+        try testing.expectEqual(ReadState.read, note.read_state);
+        try testing.expectEqualStrings(self_peer_id, note.conversations[0].id.slice());
+        try testing.expectEqualStrings("bob", note.conversations[1].id.slice());
+    }
+}
+
+test "a malformed message or one with the key is kept as unusable; one without an id is only counted" {
+    const body =
+        \\{"data":{"messages":[
+        \\{"id":"a","at":1,"direction":"in","from":{"id":"ann"},"text":"ok"},
+        \\{"id":"b","at":2,"direction":"in","from":{"id":"ann"}},
+        \\{"id":"c","at":3,"direction":"sideways","from":{"id":"ann"},"text":"new kind"},
+        \\{"id":"d","at":4,"direction":"out","from":{"id":"me-id"},"text":"nobody"},
+        \\{"at":5,"direction":"in","from":{"id":"ann"},"text":"no id"},
+        \\"stray",
+        \\{"id":"e","at":6,"direction":"in","from":{"id":"ann"},"text":"carries mtk-SECRET-key here"},
+        \\{"id":"f","at":7,"direction":"in","from":{"id":"ann"},"text":"fine","taskIds":{"not":"a list"}}
+        \\]}}
+    ;
+    for ([_]usize{ 3, body.len }) |chunk| {
+        var screen: TestScreen = .{ .key = "mtk-SECRET-key" };
+        var result = try streamBody(.{ .me = try .init("me-id"), .screen = screen.screen() }, body, chunk);
+        defer result.stream.deinit();
+        defer result.batch.deinit();
+        const entries = result.batch.entries;
+        try testing.expectEqual(@as(usize, 8), result.stream.raw);
+        try testing.expectEqual(@as(usize, 2), result.stream.unidentified);
+        try testing.expectEqual(@as(usize, 6), entries.len);
+        try testing.expect(entries[0] == .message);
+        for (entries[1..4]) |entry| try testing.expectEqual(UnusableReason.invalid, entry.unusable.reason);
+        try testing.expectEqualStrings("e", entries[4].unusable.id.slice());
+        try testing.expectEqual(UnusableReason.credential, entries[4].unusable.reason);
+        try testing.expectEqual(UnusableReason.invalid, entries[5].unusable.reason);
+        // An unreadable direction still places it with its sender; what the
+        // user sent to nobody shows nowhere.
+        try testing.expectEqualStrings("ann", entries[2].unusable.conversations[0].id.slice());
+        try testing.expectEqual(@as(usize, 0), entries[3].unusable.conversations.len);
+        try testing.expectEqual(@as(usize, 1), result.stream.credential);
+        try testing.expectEqual(@as(usize, 4), result.stream.invalid);
+    }
+}
+
+test "a value nested past any depth is skipped inside its message, and still screened for the key" {
+    const deep = "[" ** 40 ++ "\"mtk-SECRET-key\"" ++ "]" ** 40;
+    const body = "{\"data\":{\"messages\":[" ++
+        "{\"id\":\"a\",\"at\":1,\"direction\":\"in\",\"from\":{\"id\":\"ann\"},\"text\":\"ok\",\"extra\":{\"x\":" ++ ("[" ** 40) ++ "1" ++ ("]" ** 40) ++ "}}," ++
+        "{\"id\":\"b\",\"at\":2,\"direction\":\"in\",\"from\":{\"id\":\"ann\"},\"text\":\"hidden\",\"extra\":" ++ deep ++ "}," ++
+        "{\"id\":\"c\",\"at\":3,\"direction\":\"in\",\"from\":{\"id\":\"ann\"},\"text\":\"after\"}" ++
+        "]}}";
+    for ([_]usize{ 5, body.len }) |chunk| {
+        var screen: TestScreen = .{ .key = "mtk-SECRET-key" };
+        var result = try streamBody(.{ .me = try .init("me-id"), .screen = screen.screen() }, body, chunk);
+        defer result.stream.deinit();
+        defer result.batch.deinit();
+        const entries = result.batch.entries;
+        try testing.expectEqual(@as(usize, 3), entries.len);
+        try testing.expectEqualStrings("ok", entries[0].message.text);
+        try testing.expectEqual(UnusableReason.credential, entries[1].unusable.reason);
+        try testing.expectEqualStrings("after", entries[2].message.text);
+    }
+}
+
+test "an unusable message without a time takes the previous entry's, else the next one's, else the anchor" {
+    const body =
+        \\{"data":{"messages":[
+        \\{"id":"x","direction":"in","from":{"id":"ann"},"text":"?","at":"soon"},
+        \\{"at":50},
+        \\{"id":"y","direction":"in","from":{"id":"ann"},"text":"?"},
+        \\{"id":"z","at":70,"direction":"in","from":{"id":"ann"},"text":"ok"}
+        \\]}}
+    ;
+    var stream: MessageStream = .init(testing.allocator, .{});
+    defer stream.deinit();
+    // Until a later entry brings a time, the leading one cannot be taken.
+    try stream.feed(body[0..std.mem.indexOf(u8, body, "{\"at\":50}").?]);
+    try testing.expectEqual(@as(usize, 0), stream.pending());
+    try stream.feed(body[std.mem.indexOf(u8, body, "{\"at\":50}").?..]);
+    try stream.finish();
+    var batch = stream.take();
+    defer batch.deinit();
+    try testing.expectEqual(@as(u64, 50), batch.entries[0].unusable.sent_at_ms);
+    try testing.expectEqual(@as(u64, 50), batch.entries[1].unusable.sent_at_ms);
+    try testing.expectEqual(@as(u64, 70), batch.entries[2].message.sent_at_ms);
+
+    const alone =
+        \\{"data":{"messages":[{"id":"x","direction":"in"}]}}
+    ;
+    for ([_]?u64{ 42, null }) |anchor| {
+        var result = try streamBody(.{ .anchor_ms = anchor }, alone, alone.len);
+        defer result.stream.deinit();
+        defer result.batch.deinit();
+        try testing.expectEqual(anchor orelse 0, result.batch.entries[0].unusable.sent_at_ms);
+    }
+}
+
+test "an unusable message without a direction belongs to its readable sender and recipients other than the user" {
+    const body =
+        \\{"data":{"messages":[
+        \\{"id":"g","at":1,"from":{"id":"ann"},"recipients":[{"id":"me-id"},{"id":"bob"},{"name":"no id"}],"text":"group"},
+        \\{"id":"h","at":2,"from":{"id":"me-id"},"recipients":[{"id":"me-id"}],"text":"to myself, unreadable"}
+        \\]}}
+    ;
+    var result = try streamBody(.{ .me = try .init("me-id") }, body, body.len);
+    defer result.stream.deinit();
+    defer result.batch.deinit();
+    const group = result.batch.entries[0].unusable;
+    try testing.expectEqual(@as(usize, 2), group.conversations.len);
+    try testing.expectEqualStrings("ann", group.conversations[0].id.slice());
+    try testing.expectEqualStrings("bob", group.conversations[1].id.slice());
+    try testing.expectEqual(@as(usize, 0), result.batch.entries[1].unusable.conversations.len);
+}
+
+test "a long text is cut on a character boundary, read to its end and screened whole" {
+    const allocator = testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try body.appendSlice(allocator, "{\"data\":{\"messages\":[{\"id\":\"long\",\"at\":1,\"direction\":\"in\",\"from\":{\"id\":\"ann\"},\"text\":\"a");
+    // Two-byte characters from an odd offset: the bound falls inside one.
+    for (0..Limits.message_text_bytes / 2 + 8) |_| try body.appendSlice(allocator, "é");
+    try body.appendSlice(allocator, "\"},{\"id\":\"past\",\"at\":2,\"direction\":\"in\",\"from\":{\"id\":\"ann\"},\"text\":\"");
+    // The key straddles the display bound: only its dropped half is past it.
+    for (0..Limits.message_text_bytes - 4) |_| try body.append(allocator, 'b');
+    try body.appendSlice(allocator, "mtk-SECRET-key\"}]}}");
+    var screen: TestScreen = .{ .key = "mtk-SECRET-key" };
+    var result = try streamBody(.{ .screen = screen.screen() }, body.items, 4096);
+    defer result.stream.deinit();
+    defer result.batch.deinit();
+    const long = result.batch.entries[0].message;
+    try testing.expect(long.truncated);
+    try testing.expect(long.text.len <= Limits.message_text_bytes and long.text.len >= Limits.message_text_bytes - 1);
+    try testing.expect(std.unicode.utf8ValidateSlice(long.text));
+    try testing.expectEqual(UnusableReason.credential, result.batch.entries[1].unusable.reason);
+}
+
+test "one message past the wire bound stops the read; a page past its own bounds asks to be halved" {
+    const body =
+        \\{"data":{"messages":[{"id":"a","at":1,"direction":"in","from":{"id":"ann"},"text":"short"},{"id":"b","at":2,"direction":"in","from":{"id":"ann"},"text":"this one is far longer than the bound"}]}}
+    ;
+    var stream: MessageStream = .init(testing.allocator, .{ .entry_wire = 90 });
+    defer stream.deinit();
+    try testing.expectError(error.EntryTooLarge, stream.feed(body));
+    // What completed before it stands.
+    try testing.expectEqual(@as(usize, 1), stream.pending());
+
+    var page: MessageStream = .init(testing.allocator, .{ .page = .{ .retained = 1024, .wire = 100 } });
+    defer page.deinit();
+    try testing.expectError(error.PageTooLarge, page.feed(body));
+    var kept: MessageStream = .init(testing.allocator, .{ .page = .{ .retained = 8, .wire = 1 << 20 } });
+    defer kept.deinit();
+    try testing.expectError(error.PageTooLarge, kept.feed(body));
+}
+
+test "a send answers with one message; the shape around a list is required" {
+    const answer =
+        \\{"data":{"message":{"id":"s1","at":5,"direction":"out","from":{"id":"me-id"},"text":"hi","recipients":[{"id":"ann","readAt":null}]}}}
+    ;
+    var result = try streamBody(.{ .shape = .single }, answer, 5);
+    defer result.stream.deinit();
+    defer result.batch.deinit();
+    try testing.expectEqualStrings("s1", result.batch.entries[0].message.id.slice());
+    try testing.expectEqualStrings("ann", result.batch.entries[0].message.conversations[0].id.slice());
+
+    for ([_][]const u8{
+        "{\"data\":{}}",
+        "{\"data\":{\"messages\":{}}}",
+        "{\"data\":{\"messages\":null}}",
+        "{\"data\":{\"messages\":[]",
+        "not json",
+        "[]",
+    }) |bad| {
+        var stream: MessageStream = .init(testing.allocator, .{});
+        defer stream.deinit();
+        const outcome = stream.feed(bad) catch |err| err;
+        if (outcome) |_| try testing.expectError(error.InvalidResponse, stream.finish()) else |err| try testing.expectEqual(error.InvalidResponse, err);
+    }
+    // Entries without ids are a page with no progress, not a failure.
+    var empty = try streamBody(.{}, "{\"data\":{\"messages\":[{\"at\":1},{}]}}", 4);
+    defer empty.stream.deinit();
+    defer empty.batch.deinit();
+    try testing.expectEqual(@as(usize, 0), empty.batch.entries.len);
+    try testing.expectEqual(@as(usize, 2), empty.stream.unidentified);
 }
 
 fn testPeers(comptime id: []const u8) []const Peer {
