@@ -34,6 +34,14 @@ pub fn wipe(allocator: Allocator, bytes: []u8) void {
 
 const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 } };
 
+/// Only containers whose full extent is verified may contribute original bytes.
+fn passthroughPixelBudget(original: []const u8) ?usize {
+    const facts = container.inspect(original) catch return null;
+    if (facts.container_end != original.len or facts.animated or
+        facts.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
+    return attachment.thumbnailPixelBudget(facts.width, facts.height);
+}
+
 /// One original and one decode buffer per active batch. The lane passes this
 /// value between its worker and the Native thread at completion boundaries.
 pub const Work = struct {
@@ -51,13 +59,20 @@ pub const Work = struct {
         const format = attachment.detectFormat(prefix[0..n]) orelse return null;
         const original = try store.readAlloc(allocator, file);
         errdefer wipe(allocator, original);
-        const facts = container.inspect(original) catch return error.UnsupportedType;
-        const passthrough = !facts.animated and facts.pixels() <= attachment.max_image_preview_pixels and original.len <= attachment.max_image_preview_bytes;
-        const budget = if (passthrough) attachment.thumbnailPixelBudget(facts.width, facts.height) else attachment.max_image_preview_pixels;
-        return .{ .original = original, .format = format, .passthrough = passthrough, .buffer = try allocator.alloc(u8, 4 * budget) };
+        const thumbnail_budget = passthroughPixelBudget(original);
+        return .{
+            .original = original,
+            .format = format,
+            .passthrough = thumbnail_budget != null,
+            .buffer = try allocator.alloc(u8, 4 * (thumbnail_budget orelse attachment.max_image_preview_pixels)),
+        };
     }
 
-    pub fn decode(self: *Work, decoder: Decoder) error{UnsupportedType}!void {
+    pub fn decode(self: *Work, allocator: Allocator, decoder: Decoder) error{UnsupportedType}!void {
+        defer if (!self.passthrough) {
+            wipe(allocator, self.original);
+            self.original = &.{};
+        };
         const call = decoder.decode_fn orelse return error.UnsupportedType;
         const size = call(decoder.context, self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
         if (size.width == 0 or size.height == 0 or @as(u64, size.width) * size.height > self.buffer.len / 4) return error.UnsupportedType;
@@ -68,8 +83,6 @@ pub const Work = struct {
         defer {
             wipe(allocator, self.buffer);
             self.buffer = &.{};
-            wipe(allocator, self.original);
-            self.original = &.{};
         }
         const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
         if (self.passthrough) {

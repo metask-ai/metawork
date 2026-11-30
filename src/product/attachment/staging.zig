@@ -344,8 +344,11 @@ pub const Lane = struct {
             const job: *Job = @ptrCast(@alignCast(taken.job));
             if (job.image != null) {
                 self.advanceImage(runtime, op.product_id, job) catch |err| {
-                    const cleaned = runtime.cancelReceiveChecked(op.product_id) catch false;
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = if (cleaned) reject(err) else .cleanup_failed });
+                    _ = runtime.cancelReceiveChecked(op.product_id) catch {
+                        self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
+                        continue;
+                    };
+                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
                     continue;
                 };
                 self.operation = op;
@@ -376,7 +379,7 @@ pub const Lane = struct {
             job.image_index += 1;
             job.phase = .inspected;
         } else {
-            try work.decode(runtime.images);
+            try work.decode(self.allocator, runtime.images);
             job.phase = .rendered;
         }
         try self.enqueue(job);
@@ -632,13 +635,15 @@ test "path probe reserves before copy and cancellation joins the writer" {
     try std.testing.expect(runtime.release(ready[0].id));
 }
 
-test "one main-loop decode per image and turn; workers finish bounded model and chip pixels" {
+test "one main-loop decode per image and turn; lane preserves original bytes and bounds transcoded pixels" {
     const Harness = struct {
         main: std.Thread.Id,
         turn: usize = 0,
         decode_turns: std.ArrayList(usize) = .empty,
         rendered: usize = 0,
         ready: usize = 0,
+        passthrough_id: u64 = 0,
+        rejection: ?Rejection = null,
         fn enqueue(context: *anyopaque, item: ExecutorJob) error{ ExecutorShuttingDown, QueueFull }!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             // Finish the worker before returning to the loop: exercise the
@@ -649,6 +654,9 @@ test "one main-loop decode per image and turn; workers finish bounded model and 
         fn execute(self: *@This(), item: ExecutorJob) void {
             std.debug.assert(std.Thread.getCurrentId() != self.main);
             const job: *Job = @ptrCast(@alignCast(item.context));
+            if (job.phase == .rendered and !job.image.?.passthrough) {
+                std.debug.assert(job.image.?.original.len == 0);
+            }
             item.execute_fn(item.context);
             if (job.phase == .rendered) {
                 const work = job.image.?;
@@ -661,10 +669,14 @@ test "one main-loop decode per image and turn; workers finish bounded model and 
                 self.rendered += 1;
             }
         }
-        fn decode(context: ?*anyopaque, _: []const u8, buffer: []u8, budget: usize) anyerror!attachment.ImageSize {
+        fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!attachment.ImageSize {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             try std.testing.expectEqual(self.main, std.Thread.getCurrentId());
             try self.decode_turns.append(std.testing.allocator, self.turn);
+            if (std.mem.eql(u8, bytes, attachment.testing.webp)) {
+                try std.testing.expectEqual(@as(usize, 6), budget);
+                return attachment.testing.decode(null, bytes, buffer, budget);
+            }
             try std.testing.expectEqual(attachment.max_image_preview_pixels, budget);
             const size: attachment.ImageSize = .{ .width = 1000, .height = 500 };
             var random = std.Random.DefaultPrng.init(42);
@@ -676,7 +688,14 @@ test "one main-loop decode per image and turn; workers finish bounded model and 
         }
         fn complete(context: *anyopaque, _: u64, result: Result) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            if (result == .ready) self.ready = result.ready.len;
+            switch (result) {
+                .ready => |files| {
+                    self.ready = files.len;
+                    self.passthrough_id = files[1].id;
+                },
+                .rejected => |reason| self.rejection = reason,
+                else => {},
+            }
         }
     };
     const allocator = std.testing.allocator;
@@ -702,7 +721,10 @@ test "one main-loop decode per image and turn; workers finish bounded model and 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.jpg", .data = &jpeg });
     const path = try std.fs.path.join(allocator, &.{ root, "large.jpg" });
     defer allocator.free(path);
-    const paths = try std.mem.join(allocator, "\n", &.{ path, path, path });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "small.webp", .data = attachment.testing.webp });
+    const small = try std.fs.path.join(allocator, &.{ root, "small.webp" });
+    defer allocator.free(small);
+    const paths = try std.mem.join(allocator, "\n", &.{ path, small, path });
     defer allocator.free(paths);
     const id = try lane.prepareAdd(&rt);
     try lane.beginPreparedPaths(&rt, 1, id, 3, paths);
@@ -715,4 +737,20 @@ test "one main-loop decode per image and turn; workers finish bounded model and 
     try std.testing.expectEqual(@as(usize, 3), h.decode_turns.items.len);
     try std.testing.expect(h.decode_turns.items[0] < h.decode_turns.items[1]);
     try std.testing.expect(h.decode_turns.items[1] < h.decode_turns.items[2]);
+    var parts: [1]attachment.BorrowedPart = undefined;
+    var indices: [1]usize = undefined;
+    var borrowed = try rt.borrow(&.{h.passthrough_id}, &parts, &indices, 1);
+    try std.testing.expectEqual(attachment.Format.webp, parts[0].image.format);
+    try std.testing.expectEqualSlices(u8, attachment.testing.webp, parts[0].image.bytes);
+    borrowed.consume();
+
+    // Invalidate a batch after its render job finishes but before its result
+    // is installed. There is no candidate left for the lane to clean up.
+    const stale = try lane.prepareAdd(&rt);
+    try lane.beginPreparedPaths(&rt, 2, stale, 1, small);
+    const sink: Sink = .{ .context = &h, .complete_fn = Harness.complete };
+    lane.drainCompletions(&rt, sink);
+    try std.testing.expect(try rt.cancelReceiveChecked(stale));
+    lane.drainCompletions(&rt, sink);
+    try std.testing.expectEqual(Rejection.stale_transfer, h.rejection.?);
 }

@@ -3,10 +3,37 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
+// Writer.Allocating can grow several times, or fail with a partially written
+// IDAT. Wipe each discarded allocation, including those replaced on growth.
+const Scratch = struct {
+    backing: Allocator,
+
+    fn allocator(self: *Scratch) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Scratch = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Scratch = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        self.backing.rawFree(memory, alignment, ra);
+    }
+};
+
 pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32) ![]u8 {
     const stride = try std.math.mul(usize, width, 4);
     if (stride == 0 or height == 0 or rgba.len != try std.math.mul(usize, stride, height)) return error.InvalidImage;
-    var png = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
+    var scratch: Scratch = .{ .backing = allocator };
+    var png = try std.Io.Writer.Allocating.initCapacity(scratch.allocator(), 4096);
     defer png.deinit();
     const out = &png.writer;
     try out.writeAll("\x89PNG\r\n\x1a\n");
@@ -25,6 +52,8 @@ pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32) !
         allocator.free(window);
     }
     var compressor = try flate.Compress.init(out, window, .zlib, .level_1);
+    // The compressor keeps literal tokens in addition to the filtered rows in window.
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&compressor));
     for (0..height) |y| {
         const row = rgba[y * stride ..][0..stride];
         try compressor.writer.writeByte(2);
@@ -47,6 +76,23 @@ pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32) !
     try out.writeInt(u32, std.hash.Crc32.hash(png.written()[idat + 4 ..]), .big);
     try out.writeAll("\x00\x00\x00\x00IEND\xae\x42\x60\x82");
     return png.toOwnedSlice();
+}
+
+test "discarded PNG output is wiped on writer growth and on encoding failure" {
+    var memory: [4096]u8 = @splat(0xab);
+    var backing = std.heap.FixedBufferAllocator.init(&memory);
+    var scratch: Scratch = .{ .backing = backing.allocator() };
+    var output = try std.Io.Writer.Allocating.initCapacity(scratch.allocator(), 16);
+    defer output.deinit();
+    try output.writer.writeAll(&([_]u8{0x55} ** 16));
+    try output.writer.writeAll(&([_]u8{0x77} ** 16));
+    try std.testing.expect(std.mem.allEqual(u8, memory[0..16], 0));
+
+    var limited: [4096]u8 = @splat(0xab);
+    var failing = std.heap.FixedBufferAllocator.init(&limited);
+    // The PNG header fits but allocating the compression window fails.
+    try std.testing.expectError(error.OutOfMemory, encode(failing.allocator(), &.{ 0, 0, 0, 255 }, 1, 1));
+    try std.testing.expect(std.mem.allEqual(u8, &limited, 0));
 }
 
 test "encoded PNG has valid chunks and Up-filtered zlib rows" {

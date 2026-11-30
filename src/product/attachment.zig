@@ -668,7 +668,7 @@ pub const Runtime = struct {
     fn classify(self: *Runtime, entry: *Entry) Error!void {
         var work = (try image.Work.load(self.allocator, self.file_store.?, entry.file)) orelse return;
         defer work.deinit(self.allocator);
-        try work.decode(self.images);
+        try work.decode(self.allocator, self.images);
         if (self.render_port) |port| {
             try port.render_fn(port.context, &work);
         } else if (@import("builtin").is_test) {
@@ -1118,7 +1118,7 @@ test "static originals are borrowed byte for byte with their model format; anima
     defer runtime.deinit();
     // Animated WebP with a 3x2 VP8X canvas. Native decoding is injected here.
     const animated = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x00\x00";
-    const samples = [_][]const u8{ testing.png, testing.jpeg ++ "metadata", testing.webp, animated };
+    const samples = [_][]const u8{ testing.png, testing.jpeg[0..2] ++ "\xff\xe1\x00\x0cExif\x00\x00note" ++ testing.jpeg[2..], testing.webp, animated };
     for (samples, 0..) |bytes, i| {
         var ds: [1]Descriptor = undefined;
         const ready = try runtime.stageBatch(&.{.{ .display_name = "input", .bytes = bytes }}, &ds);
@@ -1140,6 +1140,37 @@ test "static originals are borrowed byte for byte with their model format; anima
     }
 }
 
+test "trailing data and a decodable JPEG without EOI produce only bounded PNG pixels" {
+    const missing_eoi = testing.jpeg[0 .. testing.jpeg.len - 2];
+    const Decoder = struct {
+        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!ImageSize {
+            try std.testing.expectEqual(max_image_preview_pixels, budget);
+            // Model a Native decoder that accepts the JPEG scan without its end marker.
+            const input = if (std.mem.eql(u8, bytes, missing_eoi)) testing.jpeg else bytes;
+            return testing.decode(null, input, buffer, budget);
+        }
+    };
+    var fixture = try TestStore.init();
+    defer fixture.deinit();
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{ .decode_fn = Decoder.decode }, null);
+    defer runtime.deinit();
+    const inputs = [_][]const u8{ missing_eoi, testing.jpeg ++ "SECRET-KEY", testing.png ++ "SECRET-KEY" };
+    for (inputs) |bytes| {
+        var output: [1]Descriptor = undefined;
+        const ready = try runtime.stageBatch(&.{.{ .display_name = "sample", .bytes = bytes }}, &output);
+        var parts: [1]BorrowedPart = undefined;
+        var indices: [1]usize = undefined;
+        var borrowed = try runtime.borrow(&.{ready[0].id}, &parts, &indices, 1);
+        defer borrowed.consume();
+        const model = parts[0].image;
+        try std.testing.expectEqual(Format.png, model.format);
+        const info = try @import("image_container").inspect(model.bytes);
+        try std.testing.expectEqual(.png, info.format);
+        try std.testing.expectEqual(model.bytes.len, info.container_end);
+        try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
+    }
+}
+
 test "oversize static bytes transcode and a decoder refusal rejects the whole batch" {
     var fixture = try TestStore.init();
     defer fixture.deinit();
@@ -1151,14 +1182,24 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     defer rt.deinit();
     const large = try allocator.alloc(u8, limits.max_file_bytes);
     defer allocator.free(large);
-    @memset(large, 0);
-    @memcpy(large[0..testing.jpeg.len], testing.jpeg);
+    // A large ancillary chunk fully inside the container isolates the byte budget.
+    const ihdr_end = 33;
+    const payload_len = large.len - testing.png.len - 12;
+    @memcpy(large[0..ihdr_end], testing.png[0..ihdr_end]);
+    const chunk = large[ihdr_end..][0 .. 12 + payload_len];
+    std.mem.writeInt(u32, chunk[0..4], @intCast(payload_len), .big);
+    @memcpy(chunk[4..8], "tEXt");
+    @memset(chunk[8..][0..payload_len], 'a');
+    chunk[9] = 0;
+    std.mem.writeInt(u32, chunk[8 + payload_len ..][0..4], std.hash.Crc32.hash(chunk[4..][0 .. 4 + payload_len]), .big);
+    @memcpy(large[ihdr_end + chunk.len ..], testing.png[ihdr_end..]);
+    try std.testing.expectEqual(large.len, (try @import("image_container").inspect(large)).container_end);
     var ds: [2]Descriptor = undefined;
     const staged = try rt.stageBatch(&.{.{ .display_name = "padded", .bytes = large }}, &ds);
     var parts: [1]BorrowedPart = undefined;
     var indices: [1]usize = undefined;
     var borrowed = try rt.borrow(&.{staged[0].id}, &parts, &indices, 1);
-    try std.testing.expectEqual(Format.jpeg, staged[0].format.?);
+    try std.testing.expectEqual(Format.png, staged[0].format.?);
     try std.testing.expectEqual(Format.png, parts[0].image.format);
     try std.testing.expect(parts[0].image.bytes.len <= max_image_preview_bytes);
     borrowed.consume();

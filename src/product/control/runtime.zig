@@ -21771,8 +21771,13 @@ test "attachment chip thumbnails are refused when the derived pixels carry a kno
     @memcpy(@constCast(derived.bytes[0.."SECRET-KEY".len]), "SECRET-KEY");
     try std.testing.expectEqual(.png, product_attachment.detectFormat(control.mediaThumbnail(.{ .draft_attachment = staged[0].id }, &thumbnail_scratch).ready.bytes).?);
     try std.testing.expectEqual(FilePreviewState.restricted, control.mediaThumbnail(.{ .draft_attachment = staged[1].id }, &thumbnail_scratch).unavailable);
-    try std.testing.expect(control.releaseAttachment(staged[0].id));
-    try std.testing.expect(control.releaseAttachment(staged[1].id));
+    var task_input: Runtime.StagedTaskInput = .{};
+    const command: TaskRunInput = .{ .multimodal = .{ .text = "", .attachment_ids = &.{staged[1].id} } };
+    const model = (try control.borrowTaskInput(3, command, &task_input, false)).multimodal.attachments[0];
+    defer task_input.borrow.?.rollback();
+    try std.testing.expectEqual(.image, model.kind);
+    try std.testing.expectEqual(.png, model.format);
+    try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
 }
 
 test "attachment file preview reads the staged original and loses authority with the draft" {
