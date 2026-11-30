@@ -318,7 +318,7 @@ pub const AttachmentFileStore = product_attachment.FileStore;
 pub const AttachmentDescriptor = product_attachment.Descriptor;
 pub const AttachmentArchiveTool = product_attachment.ArchiveTool;
 pub const AttachmentImagePreparation = product_attachment.ImagePreparation;
-pub const AttachmentPreparedImage = product_attachment.PreparedImage;
+pub const AttachmentImageSize = product_attachment.ImageSize;
 pub const max_attachment_preview_pixels = product_attachment.max_image_preview_pixels;
 pub const max_attachment_preview_bytes = product_attachment.max_image_preview_bytes;
 pub const max_attachment_thumbnail_bytes = product_attachment.max_image_thumbnail_bytes;
@@ -1690,6 +1690,7 @@ pub const Runtime = struct {
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
         }, attachmentStagingExecutor(attachment_executor));
+        attachments.render_port = attachment_lane.renderPort();
         var attachment_lane_owned = true;
         errdefer if (attachment_lane_owned) {
             attachment_lane.stopAdmission();
@@ -10861,6 +10862,7 @@ test "updates Control publishes committed facts through the canonical live conte
 }
 
 pub const TestSupport = if (builtin.is_test) struct {
+    pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 
     pub fn snapshotProgress(control: *const Runtime) struct { id: u64, produced: usize } {
@@ -13562,10 +13564,6 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
     try std.testing.expectError(error.TaskClosing, control.runTask(3, .{ .text = "continue" }));
 }
 
-fn testAttachmentPreview(_: ?*anyopaque, allocator: std.mem.Allocator, bytes: []const u8, _: usize, _: usize) anyerror!AttachmentPreparedImage {
-    return .{ .bytes = try allocator.dupe(u8, bytes), .width = 8, .height = 4 };
-}
-
 test "Automatic Workspace snapshot exposes unavailable Skill authority with no query authorization" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13573,7 +13571,7 @@ test "Automatic Workspace snapshot exposes unavailable Skill authority with no q
     const path_len = try tmp.dir.realPath(std.testing.io, &path_buffer);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, path_buffer[0..path_len]);
     defer store.deinit();
-    var control = try testRuntimeWith(.{ .attachment_store = &store, .attachment_images = .{ .prepare_fn = testAttachmentPreview } });
+    var control = try testRuntimeWith(.{ .attachment_store = &store, .attachment_images = .{ .decode_fn = product_attachment.testing.decode } });
     defer control.deinit();
     product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
     control.testTaskSlots()[0].?.durable.project_id = null;
@@ -13633,7 +13631,7 @@ test "Product Control snapshot serializer matches the Renderer contract fixture"
     const path_len = try tmp.dir.realPath(std.testing.io, &path_buffer);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, path_buffer[0..path_len]);
     defer store.deinit();
-    var control = try testRuntimeWith(.{ .attachment_store = &store, .attachment_images = .{ .prepare_fn = testAttachmentPreview } });
+    var control = try testRuntimeWith(.{ .attachment_store = &store, .attachment_images = .{ .decode_fn = product_attachment.testing.decode } });
     defer control.deinit();
 
     try std.testing.expectEqual(
@@ -21707,7 +21705,7 @@ test "file preview immutable original transfer is sequential and revoked by secu
 fn testAttachmentMediaRuntime(control: *Runtime, store: *AttachmentFileStore) !void {
     try initTestRuntimeWithLimits(control, testLimits(), .{
         .attachment_store = store,
-        .attachment_images = .{ .prepare_fn = testAttachmentPreview },
+        .attachment_images = .{ .decode_fn = product_attachment.testing.decode },
     });
 }
 
@@ -21730,10 +21728,10 @@ test "attachment chip thumbnails deliver derived pixels without a file preview s
     var output: [1]product_attachment.Descriptor = undefined;
     const staged = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = staged_jpeg }}, &output);
     const ready = control.mediaThumbnail(.{ .draft_attachment = staged[0].id }, &thumbnail_scratch).ready;
-    try std.testing.expectEqualStrings(staged_jpeg, ready.bytes);
+    try std.testing.expectEqual(.png, product_attachment.detectFormat(ready.bytes).?);
     try std.testing.expectEqualStrings("image/png", ready.media_type);
-    try std.testing.expectEqual(@as(u32, 8), ready.width);
-    try std.testing.expectEqual(@as(u32, 4), ready.height);
+    try std.testing.expectEqual(@as(u32, 3), ready.width);
+    try std.testing.expectEqual(@as(u32, 2), ready.height);
     try std.testing.expectEqual(control.projectionSecurityEpoch(), ready.security_epoch);
     // Derived pixels answer on the main thread: no lane job, no original-image
     // slot, nothing held after the call.
@@ -21768,10 +21766,18 @@ test "attachment chip thumbnails are refused when the derived pixels carry a kno
         .{ .display_name = "clean.jpg", .bytes = staged_jpeg },
         .{ .display_name = "secret.jpg", .bytes = staged_jpeg ++ "SECRET-KEY" },
     }, &output);
-    try std.testing.expectEqualStrings(staged_jpeg, control.mediaThumbnail(.{ .draft_attachment = staged[0].id }, &thumbnail_scratch).ready.bytes);
+    // Inject a credential in the derived bytes to exercise the delivery-time scan.
+    const derived = control.attachments.thumbnailFor(staged[1].id).?;
+    @memcpy(@constCast(derived.bytes[0.."SECRET-KEY".len]), "SECRET-KEY");
+    try std.testing.expectEqual(.png, product_attachment.detectFormat(control.mediaThumbnail(.{ .draft_attachment = staged[0].id }, &thumbnail_scratch).ready.bytes).?);
     try std.testing.expectEqual(FilePreviewState.restricted, control.mediaThumbnail(.{ .draft_attachment = staged[1].id }, &thumbnail_scratch).unavailable);
-    try std.testing.expect(control.releaseAttachment(staged[0].id));
-    try std.testing.expect(control.releaseAttachment(staged[1].id));
+    var task_input: Runtime.StagedTaskInput = .{};
+    const command: TaskRunInput = .{ .multimodal = .{ .text = "", .attachment_ids = &.{staged[1].id} } };
+    const model = (try control.borrowTaskInput(3, command, &task_input, false)).multimodal.attachments[0];
+    defer task_input.borrow.?.rollback();
+    try std.testing.expectEqual(.image, model.kind);
+    try std.testing.expectEqual(.png, model.format);
+    try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
 }
 
 test "attachment file preview reads the staged original and loses authority with the draft" {
@@ -21951,7 +21957,7 @@ test "a Workspace attachment reference that is not an image is not copied and is
     limits.max_attachment_file_bytes = 16;
     try initTestRuntimeWithLimits(control, limits, .{
         .attachment_store = &store,
-        .attachment_images = .{ .prepare_fn = testAttachmentPreview },
+        .attachment_images = .{ .decode_fn = product_attachment.testing.decode },
     });
     defer control.deinit();
     try bindTestImageWorkspace(control, root);
@@ -22173,7 +22179,7 @@ test "a sent image attachment serves both media tiers from the identity its mess
     const sent: MediaTarget = .{ .message_attachment = .{ .task_id = 3, .message = .{ .run = 7 }, .index = 0 } };
 
     const ready = control.mediaThumbnail(sent, &thumbnail_scratch).ready;
-    try std.testing.expectEqualStrings(staged_jpeg, ready.bytes);
+    try std.testing.expectEqual(.png, product_attachment.detectFormat(ready.bytes).?);
     try std.testing.expectEqualStrings("image/png", ready.media_type);
     try std.testing.expectEqual(accepted.thumbnail_width, ready.width);
     try std.testing.expectEqual(control.projectionSecurityEpoch(), ready.security_epoch);
@@ -22201,7 +22207,7 @@ test "a sent image attachment serves both media tiers from the identity its mess
     run.submission = .{ .operation_id_len = "op-1".len };
     defer run.submission = null;
     @memcpy(run.submission.?.operation_id[0.."op-1".len], "op-1");
-    try std.testing.expectEqualStrings(staged_jpeg, control.mediaThumbnail(accepted_message, &thumbnail_scratch).ready.bytes);
+    try std.testing.expectEqual(.png, product_attachment.detectFormat(control.mediaThumbnail(accepted_message, &thumbnail_scratch).ready.bytes).?);
     try std.testing.expectEqual(FilePreviewState.missing, control.mediaThumbnail(sent, &thumbnail_scratch).unavailable);
     try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginMediaPreview(90, sent));
 

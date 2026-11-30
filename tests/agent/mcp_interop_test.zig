@@ -3797,20 +3797,7 @@ fn executeTaskSwitchRun(control: *product_control.Runtime, task_id: u64, input: 
     return error.TestUnexpectedResult;
 }
 
-const task_switch_png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
-
-// The platform preview port receives one already encoded canonical PNG. Core,
-// Product staging, owned originals, checkpoints and all protocol codecs are real;
-// OS image decoding and preview generation belong to desktop acceptance.
-fn prepareTaskSwitchPng(_: ?*anyopaque, allocator: std.mem.Allocator, bytes: []const u8, _: usize, _: usize) anyerror!product_control.AttachmentPreparedImage {
-    var expected: [128]u8 = undefined;
-    const size = try std.base64.standard.Decoder.calcSizeForSlice(task_switch_png_base64);
-    try std.base64.standard.Decoder.decode(expected[0..size], task_switch_png_base64);
-    // The chip derivative re-encodes the preview, so both calls see the same
-    // canonical bytes in this port.
-    try std.testing.expectEqualSlices(u8, expected[0..size], bytes);
-    return .{ .bytes = try allocator.dupe(u8, bytes), .width = 1, .height = 1 };
-}
+const task_switch_png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
 
 const task_switch_protocols = [_]models_contract.Protocol{ .anthropic_messages, .openai_chat_completions, .openai_responses, .gemini_native };
 
@@ -3906,7 +3893,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
         .attachment_store = &originals,
-        .attachment_images = .{ .prepare_fn = prepareTaskSwitchPng },
+        .attachment_images = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&registry, &manifest), .host_capabilities = .{ .connection_approval = true } },
     });
     preparation_owned = false;

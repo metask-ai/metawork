@@ -606,6 +606,8 @@ export default function App() {
   const attachmentOperation = useRef<{
     cancelled: boolean;
     add: AttachmentAddOperation;
+    scope: string;
+    pendingFiles: { name: string; size?: number }[];
   } | null>(null);
   const droppedAttachmentHandlerRef = useRef<(paths: string[]) => void>(
     () => undefined,
@@ -4088,7 +4090,20 @@ export default function App() {
       setAttachmentError(errorText(error));
       return;
     }
-    const operation = { cancelled: false, add };
+    const pendingFiles =
+      source.kind === "file_bytes"
+        ? source.files.map(({ name, size }) => ({ name, size }))
+        : source.kind === "native_paths"
+          ? source.paths.map((path) => ({
+              name: path.split(/[\\/]/).pop() ?? "",
+            }))
+          : [];
+    const operation = {
+      cancelled: false,
+      add,
+      scope: requestedScope,
+      pendingFiles,
+    };
     const abort = () => {
       operation.cancelled = true;
       void add.cancel().catch(() => {});
@@ -5543,6 +5558,12 @@ export default function App() {
         attachmentsEnabled={snapshot.capabilities.attachments.enabled}
         attachmentMaxFileBytes={snapshot.capabilities.attachments.maxFileBytes}
         attachmentBusy={attachmentBusy}
+        pendingFiles={
+          attachmentView === "adding" &&
+          attachmentOperation.current?.scope === composerDraftScope
+            ? attachmentOperation.current.pendingFiles
+            : undefined
+        }
         attachmentCancelling={attachmentView === "cancelling"}
         attachmentRemoving={attachmentRemoving}
         attachmentError={attachmentError}

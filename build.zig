@@ -461,13 +461,16 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
     b.step("test-skill-import-performance", "Measure Skill file lifecycle apart from presentation and Run execution").dependOn(&b.addRunArtifact(skill_import_measurement_tests).step);
     const attachments_step = b.step("test-attachments", "Run attachment resources, staging and Bridge admission tests");
+    const png_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(test_modules.product_attachment, "image_png") }));
+    attachments_step.dependOn(&png_tests.step);
+    artifacts.tests.step.dependOn(&png_tests.step);
     for ([_]*std.Build.Module{ test_modules.product_attachment, test_modules.product_attachment_staging }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_control_runtime }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{ "attachment", "Attachment", "unified add", "add debt" } })).step);
     attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = test_modules.app,
-        .filters = &.{ "previews reduce pixel count", "chip derivative" },
+        .filters = &.{"attachment image decode"},
     })).step);
     attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_media_source })).step);
     const product_views_step = b.step("test-product-views", "Run scoped Product view and strict Bridge request tests");
@@ -2195,12 +2198,17 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const image_png = b.createModule(.{ .root_source_file = b.path("src/image/png.zig"), .target = target, .optimize = root_module.optimize });
+    image_png.addImport("image_container", image_container);
+    product_attachment.addImport("image_png", image_png);
+    product_attachment.addImport("image_container", image_container);
     const attachment_staging = b.createModule(.{
         .root_source_file = b.path("src/product/attachment/staging.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     attachment_staging.addImport("metawork_product_attachment", product_attachment);
+    attachment_staging.addImport("image_container", image_container);
 
     const file_preview = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_preview.zig"),

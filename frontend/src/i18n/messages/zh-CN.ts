@@ -1053,6 +1053,7 @@ export const zhCN: Record<MessageId, string> = {
   "run.stop_requested": "已请求停止，等待当前工作结束…",
   "run.activity.unsynchronized": "状态尚未同步",
   "run.activity.requesting_stop": "正在请求停止…",
+  "attachment.processing": "处理中",
   "attachment.add": "添加文件",
   "composer.add": "添加内容",
   "attachment.error.reference_unavailable":

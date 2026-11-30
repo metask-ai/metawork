@@ -6005,14 +6005,14 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .prepare_fn = fixture.prepareTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer workbench.deinit();
     try installControlExecution(&workbench);
 
     const candidates = [_]product_control.AttachmentCandidate{
-        .{ .display_name = "diagram.png", .bytes = "\x89PNG\r\n\x1a\nbody" },
-        .{ .display_name = "brief.webp", .bytes = "RIFFxxxxWEBPbody" },
+        .{ .display_name = "diagram.png", .bytes = product_control.TestSupport.attachment_images.png },
+        .{ .display_name = "brief.webp", .bytes = product_control.TestSupport.attachment_images.webp },
     };
     var descriptor_storage: [2]product_control.AttachmentDescriptor = undefined;
     const descriptors = try workbench.stageAttachments(&candidates, &descriptor_storage);
@@ -6041,14 +6041,14 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Compare these\",\"attachments\":[{\"kind\":\"image\",\"format\":\"png\",\"displayName\":\"diagram.png\",\"sizeBytes\":\"12\",\"canReference\":true,\"media\":true,\"redacted\":false},{\"kind\":\"image\",\"format\":\"webp\",\"displayName\":\"brief.webp\",\"sizeBytes\":\"16\",\"canReference\":true,\"media\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
+        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Compare these\",\"attachments\":[{\"kind\":\"image\",\"format\":\"png\",\"displayName\":\"diagram.png\",\"sizeBytes\":\"69\",\"canReference\":true,\"media\":true,\"redacted\":false},{\"kind\":\"image\",\"format\":\"webp\",\"displayName\":\"brief.webp\",\"sizeBytes\":\"26\",\"canReference\":true,\"media\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "attachmentTokens") == null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "PNG\\r\\n") == null);
 
     const pure_media = [_]product_control.AttachmentCandidate{.{
         .display_name = "photo.jpg",
-        .bytes = "\xff\xd8\xffbody",
+        .bytes = product_control.TestSupport.attachment_images.jpeg,
     }};
     var pure_descriptor_storage: [1]product_control.AttachmentDescriptor = undefined;
     const pure_descriptors = try workbench.stageAttachments(
@@ -6071,7 +6071,7 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(std.mem.indexOf(
         u8,
         pure_snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"image\",\"format\":\"jpeg\",\"displayName\":\"photo.jpg\",\"sizeBytes\":\"7\",\"canReference\":true,\"media\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
+        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"image\",\"format\":\"jpeg\",\"displayName\":\"photo.jpg\",\"sizeBytes\":\"28\",\"canReference\":true,\"media\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
     ) != null);
 
     const text_files = [_]product_control.AttachmentCandidate{.{
@@ -6243,7 +6243,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
-            .attachment_images = .{ .prepare_fn = fixture.prepareTestAttachmentImage },
+            .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage },
         },
     );
     defer workbench.deinit();
@@ -9452,7 +9452,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .prepare_fn = fixture.prepareTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer workbench.deinit();
     try installControlExecution(&workbench);

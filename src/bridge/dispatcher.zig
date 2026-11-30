@@ -7320,14 +7320,14 @@ test "attachment media commands bind the draft grant to this connection and wind
     const item = decoded_result.value.object.get("thumbnail").?.object;
     try std.testing.expectEqualStrings("ready", decoded_result.value.object.get("state").?.string);
     try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
-    try std.testing.expectEqual(@as(i64, 8), item.get("width").?.integer);
-    try std.testing.expectEqual(@as(i64, 4), item.get("height").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
     const encoded = item.get("dataBase64").?.string;
     const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
     defer std.testing.allocator.free(decoded);
     try std.base64.standard.Decoder.decode(decoded, encoded);
     // The chip receives the derived PNG, never the staged original's identity.
-    try std.testing.expectEqualStrings(jpeg, decoded);
+    try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
     try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
 
     // An unregistered kind or a malformed token fails closed; a token this

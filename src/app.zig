@@ -1161,7 +1161,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
-        .attachment_images = .{ .context = &app.platform, .prepare_fn = attachment_images.prepare },
+        .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,

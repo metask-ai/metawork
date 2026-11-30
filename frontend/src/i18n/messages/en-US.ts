@@ -1215,6 +1215,7 @@ export const enUS = {
     "Stop requested. Waiting for the current work to finish stopping…",
   "run.activity.unsynchronized": "Status not synchronized",
   "run.activity.requesting_stop": "Requesting stop…",
+  "attachment.processing": "Processing",
   "attachment.add": "Add files",
   "composer.add": "Add to message",
   "attachment.error.reference_unavailable":
