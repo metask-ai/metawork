@@ -414,6 +414,7 @@ const Job = struct {
     send_status: ?u16 = null,
     sent: ?inbox.Message = null,
     people: ?[]inbox.Member = null,
+    read: ?inbox.ReadOutcome = null,
     /// The identity the job started under, when there was one.
     identity: ?inbox.JobIdentity = null,
     /// Message ids confirmed as from someone else when the job started:
@@ -440,6 +441,7 @@ const Job = struct {
             .sync => |start| switch (start.work) {
                 .me_check => try self.runMe(),
                 .rebuild => try self.runRebuild(start.identity.?),
+                .read => |read| try self.runRead(start.identity.?, read),
                 .unread_refresh => try self.runUnread(start.identity.?),
                 .list_backfill => |page| try self.runBackfill(start.identity.?, page.limit, page.by_time),
             },
@@ -520,6 +522,50 @@ const Job = struct {
             error.InvalidResponse => return self.unusable(.me, body.len),
         };
         if (self.store) |store| self.noteWrite(store.rememberOwner(&self.connection, self.me.?.id));
+    }
+
+    /// `POST /read` through the latest of what the user saw, unless there is
+    /// nothing to mark: no unread up to it here or on MetaTeam, or the same
+    /// mark as last time with MetaTeam's count unchanged since.
+    fn runRead(self: *Job, identity: inbox.JobIdentity, start: inbox.ReadStart) !void {
+        const store = self.store orelse return self.storageFailed(error.Unavailable);
+        const peer = start.peer.slice();
+        var chosen: ?struct { id: inbox.Id, order: cache.Order } = null;
+        for (start.candidates[0..start.count]) |candidate| {
+            const order = (store.locate(&identity.scope, peer, candidate.slice()) catch |err| return self.storageFailed(err)) orelse continue;
+            if (chosen == null or order.at_ms > chosen.?.order.at_ms or (order.at_ms == chosen.?.order.at_ms and order.seq > chosen.?.order.seq))
+                chosen = .{ .id = candidate, .order = order };
+        }
+        // Not kept here, as after a rebuild: MetaTeam decides alone.
+        const up_to = if (chosen) |value| value.id else start.candidates[start.count - 1];
+        if (chosen) |value| {
+            const state = store.state(&identity.scope, identity.floor) catch |err| return self.storageFailed(err);
+            if (state.head) |head| if (value.order.at_ms > head.at_ms) {
+                self.read = .waiting;
+                return;
+            };
+            const unread_here = store.unreadThrough(&identity.scope, peer, value.order) catch |err| return self.storageFailed(err);
+            if (start.server_unread == 0 and !unread_here) {
+                self.read = .skipped;
+                return;
+            }
+        }
+        if (start.last) |last| if (last.up_to.eql(up_to.slice()) and last.server_unread == start.server_unread) {
+            self.read = .skipped;
+            return;
+        };
+        var body_buffer: [512]u8 = undefined;
+        var body = std.Io.Writer.fixed(&body_buffer);
+        inbox.writeReadBody(&body, peer, up_to.slice()) catch return self.unusable(.read, 0);
+        var buffer: [4096]u8 = undefined;
+        _ = (try self.fetchSmall(.{ .read = .{ .body = body.buffered() } }, &buffer)) orelse return;
+        if (chosen) |value| {
+            self.page_mutex.lockUncancelable(self.io());
+            defer self.page_mutex.unlock(self.io());
+            if (self.current_epoch.load(.acquire) == self.epoch)
+                self.noteWrite(store.markRead(&identity.scope, peer, value.order));
+        }
+        self.read = .{ .marked = up_to };
     }
 
     fn runRebuild(self: *Job, identity: inbox.JobIdentity) !void {
@@ -1305,6 +1351,17 @@ pub const Coordinator = struct {
         return true;
     }
 
+    /// The user saw this conversation through `up_to`: Product decides
+    /// whether and when it is marked on MetaTeam.
+    pub fn markRead(self: *Coordinator, binding: u64, peer: []const u8, up_to: []const u8) inbox.CommandOutcome {
+        self.assertMain();
+        if (self.stopped or self.bound == null) return .unavailable;
+        var outcome: inbox.CommandOutcome = .unavailable;
+        self.call(.{ .mark_read = .{ .binding = binding, .peer = peer, .up_to = up_to, .out = &outcome } });
+        self.reconcile();
+        return outcome;
+    }
+
     pub fn loadEarlier(self: *Coordinator, binding: u64) inbox.CommandOutcome {
         self.assertMain();
         if (self.stopped) return .unavailable;
@@ -1521,6 +1578,7 @@ pub const Coordinator = struct {
                 const sync = job.work.sync;
                 const result: inbox.SyncResult = if (job.failure) |failure| .{ .failed = failure } else switch (sync.work) {
                     .me_check => if (job.me) |me| .{ .me = me } else .{ .failed = .{ .content = null } },
+                    .read => if (job.read) |outcome| .{ .read = outcome } else .{ .failed = .{ .content = null } },
                     .rebuild => .{ .rebuilt = job.rebuilt orelse 0 },
                     .unread_refresh => if (job.unread) |*unread| .{ .unread = unread } else .{ .failed = .{ .content = null } },
                     .list_backfill => if (job.backfill) |page| .{ .backfill = .{ .raw = page.raw, .limit = page.limit, .commit = job.commit } } else .{ .failed = .{ .content = null } },
@@ -2355,6 +2413,9 @@ const TestTransport = struct {
     sends: usize = 0,
     send_body: [256]u8 = undefined,
     send_body_len: usize = 0,
+    /// The body of the last `POST /read`.
+    read_body: [256]u8 = undefined,
+    read_body_len: usize = 0,
     people: []const u8 = "{\"data\":{\"people\":[{\"id\":\"u-me\",\"name\":\"Me\"},{\"id\":\"ann\",\"username\":\"ann_u\",\"name\":\"Ann\"},{\"id\":\"bob\",\"name\":\"Bob\"}]}}",
     task: []const u8 = "{\"data\":{\"id\":13066,\"name\":\"Inbox\",\"progress\":\"doing\"}}",
 
@@ -2383,7 +2444,11 @@ const TestTransport = struct {
             .unread => self.unread,
             .people => self.people,
             .task => self.task,
-            .read => "{\"data\":{\"marked\":1,\"unread\":0}}",
+            .read => |post| read: {
+                self.read_body_len = @min(post.body.len, self.read_body.len);
+                @memcpy(self.read_body[0..self.read_body_len], post.body[0..self.read_body_len]);
+                break :read "{\"data\":{\"marked\":1,\"unread\":0}}";
+            },
             .send => |post| send: {
                 self.sends += 1;
                 self.send_body_len = @min(post.body.len, self.send_body.len);
@@ -2425,6 +2490,9 @@ const TestTransport = struct {
                 return .{ .status = 200 };
             },
         }
+    }
+    fn readBody(self: *TestTransport) []const u8 {
+        return self.read_body[0..self.read_body_len];
     }
     fn url(self: *TestTransport, index: usize) []const u8 {
         return self.urls[index][0..self.url_lens[index]];
@@ -2780,6 +2848,67 @@ test "inbox coordinator sends to the member id, shows the message at once, keeps
     try testing.expect(fixture.coordinator.sendMessage(fixture.capture.responder(), "s", .{ .binding = fixture.binding(), .request_id = 3, .peer = "nobody", .text = "hi", .request_key = "0b6f7c2e-7d1a-4c55-9f0e-2a4b6c8d0e1f" }));
     try testing.expect(std.mem.indexOf(u8, fixture.capture.last(), "\"state\":\"unknown_peer\"") != null);
     try testing.expectEqual(@as(usize, 2), fixture.transport.sends);
+}
+
+test "inbox coordinator marks read only what the user saw: the latest of it kept here, once, and an id it does not keep as given" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    fixture.transport.first = "{\"data\":{\"messages\":[{\"id\":\"7\",\"at\":1795428968292,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"hello\",\"readAt\":null},{\"id\":\"8\",\"at\":1795428968400,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"again\",\"readAt\":null}]}}";
+    fixture.init();
+    defer fixture.deinit();
+    fixture.coordinator.start(true);
+    fixture.settle();
+    // Syncing and opening a conversation mark nothing.
+    try testing.expect(fixture.read(1, "ann", .latest, null, null));
+    fixture.settle();
+    try testing.expect(fixture.capture.with("\"id\":\"8\"") != null);
+    try testing.expectEqual(@as(usize, 0), fixture.transport.times("/open/v1/read"));
+    // Seen through 8, then 7 while the first mark is in flight: 8 is the
+    // latest of them in the conversation, and it is sent once.
+    fixture.transport.block.store(true, .release);
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "8"));
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "7"));
+    fixture.transport.block.store(false, .release);
+    fixture.settle();
+    try testing.expectEqual(@as(usize, 1), fixture.transport.times("/open/v1/read"));
+    try testing.expectEqualStrings("{\"peer\":\"ann\",\"upTo\":\"8\"}", fixture.transport.readBody());
+    // The mirror keeps it read, and MetaTeam's count is asked again.
+    const scope = fixture.scope();
+    const order = (try fixture.store().locate(&scope, "ann", "8")).?;
+    try testing.expect(!try fixture.store().unreadThrough(&scope, "ann", order));
+    try testing.expect(fixture.transport.times("/open/v1/unread") >= 2);
+    // The same mark with MetaTeam's count unchanged is not sent again.
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "8"));
+    fixture.settle();
+    try testing.expectEqual(@as(usize, 1), fixture.transport.times("/open/v1/read"));
+    // An id the mirror does not keep, as after a rebuild: MetaTeam decides.
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "x9"));
+    fixture.settle();
+    try testing.expectEqual(@as(usize, 2), fixture.transport.times("/open/v1/read"));
+    try testing.expectEqualStrings("{\"peer\":\"ann\",\"upTo\":\"x9\"}", fixture.transport.readBody());
+    // In the background nothing is accepted.
+    fixture.coordinator.setActive(false);
+    try testing.expectEqual(inbox.CommandOutcome.rejected, fixture.coordinator.markRead(fixture.binding(), "ann", "8"));
+}
+
+test "inbox coordinator sends no mark when nothing up to it is unread here or on MetaTeam" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    fixture.transport.first = "{\"data\":{\"messages\":[{\"id\":\"7\",\"at\":1795428968292,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"hello\",\"readAt\":1795428968300}]}}";
+    fixture.transport.unread = "{\"data\":{\"unread\":0,\"byPeer\":[]}}";
+    fixture.init();
+    defer fixture.deinit();
+    fixture.coordinator.start(true);
+    fixture.settle();
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "7"));
+    fixture.settle();
+    try testing.expectEqual(@as(usize, 0), fixture.transport.times("/open/v1/read"));
+    // MetaTeam still counting it unread is reason enough.
+    fixture.transport.unread = "{\"data\":{\"unread\":1,\"byPeer\":[{\"peer\":{\"id\":\"ann\",\"name\":\"Ann\"},\"unread\":1}]}}";
+    fixture.host.now_ms += inbox.Limits.poll_interval_ms;
+    fixture.coordinator.onTimer();
+    fixture.settle();
+    try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "7"));
+    fixture.settle();
+    try testing.expectEqual(@as(usize, 1), fixture.transport.times("/open/v1/read"));
 }
 
 test "inbox coordinator lists members by id; one from the directory can be opened" {

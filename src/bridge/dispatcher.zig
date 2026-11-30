@@ -190,6 +190,9 @@ pub const InboxHost = struct {
     /// The user's retry: every delay goes and MetaTeam is asked at once.
     retry_fn: *const fn (*anyopaque, u64) inbox.CommandOutcome,
     load_earlier_fn: *const fn (*anyopaque, u64) inbox.CommandOutcome,
+    /// What the user saw in one conversation; the Host marks it read on
+    /// MetaTeam when it decides to.
+    mark_read_fn: *const fn (*anyopaque, u64, []const u8, []const u8) inbox.CommandOutcome,
     /// The Renderer connection ended: answer every pending read now.
     cancel_fn: *const fn (*anyopaque) void,
     read_conversation_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, inbox.ConversationRequest) bool,
@@ -467,6 +470,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
+            .{ .name = commands.inbox_mark_read, .function = markInboxRead },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
@@ -1011,7 +1015,12 @@ pub const Dispatcher = struct {
         return self.inboxCommand(invocation, output, .earlier);
     }
 
-    fn inboxCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, comptime kind: enum { retry, earlier }) anyerror![]const u8 {
+    fn markInboxRead(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.inboxCommand(invocation, output, .mark_read);
+    }
+
+    fn inboxCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, comptime kind: enum { retry, earlier, mark_read }) anyerror![]const u8 {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
@@ -1029,6 +1038,13 @@ pub const Dispatcher = struct {
                 const binding = try handlers.parseWireId(parsed.value.binding);
                 const host = self.inbox_host orelse break :earlier .unavailable;
                 break :earlier host.load_earlier_fn(host.context, binding);
+            },
+            .mark_read => mark: {
+                var parsed = try handlers.parsePayload(handlers.InboxMarkRead, invocation.request.payload);
+                defer parsed.deinit();
+                const binding = try handlers.parseWireId(parsed.value.binding);
+                const host = self.inbox_host orelse break :mark .unavailable;
+                break :mark host.mark_read_fn(host.context, binding, parsed.value.peerId, parsed.value.upToId);
             },
         };
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
@@ -8588,6 +8604,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         inbox_calls: usize = 0,
         inbox_cancels: usize = 0,
         inbox_retries: usize = 0,
+        inbox_marked: usize = 0,
         inbox_kind: ?inbox.PageKind = null,
         inbox_anchor_present: bool = false,
         wake_calls: usize = 0,
@@ -8624,6 +8641,13 @@ test "Dispatcher validates authority before domain calls and preserves committed
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
             return if (binding == 4) .accepted else .rejected;
+        }
+        fn markInboxRead(context: *anyopaque, binding: u64, peer: []const u8, up_to: []const u8) inbox.CommandOutcome {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.inbox_calls += 1;
+            if (binding != 4 or !std.mem.eql(u8, peer, "ann") or !std.mem.eql(u8, up_to, "12")) return .rejected;
+            self.inbox_marked += 1;
+            return .accepted;
         }
         fn cancelInbox(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -8883,7 +8907,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate });
-    dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
+    dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
     );
@@ -9126,6 +9150,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
         "{\"id\":\"inbox-number\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":4}}",
         "{\"id\":\"inbox-old-intent\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":\"4\",\"explicit\":true}}",
         "{\"id\":\"inbox-earlier-empty\",\"command\":\"metawork.inbox.loadEarlier\",\"payload\":{}}",
+        "{\"id\":\"inbox-mark-extra\",\"command\":\"metawork.inbox.markRead\",\"payload\":{\"binding\":\"4\",\"peerId\":\"ann\",\"upToId\":\"12\",\"all\":true}}",
+        "{\"id\":\"inbox-mark-missing\",\"command\":\"metawork.inbox.markRead\",\"payload\":{\"binding\":\"4\",\"peerId\":\"ann\"}}",
     }) |request| {
         const denied = native_dispatcher.dispatch(request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, denied, "\"handler_failed\"") != null);
@@ -9134,6 +9160,9 @@ test "Dispatcher validates authority before domain calls and preserves committed
     const inbox_retry = native_dispatcher.dispatch("{\"id\":\"inbox-retry\",\"command\":\"metawork.inbox.retry\",\"payload\":{\"binding\":\"4\"}}", source, &response);
     try std.testing.expect(std.mem.indexOf(u8, inbox_retry, "\"outcome\":\"accepted\"") != null);
     try std.testing.expectEqual(@as(usize, 1), harness.inbox_retries);
+    const inbox_mark = native_dispatcher.dispatch("{\"id\":\"inbox-mark\",\"command\":\"metawork.inbox.markRead\",\"payload\":{\"binding\":\"4\",\"peerId\":\"ann\",\"upToId\":\"12\"}}", source, &response);
+    try std.testing.expect(std.mem.indexOf(u8, inbox_mark, "\"outcome\":\"accepted\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), harness.inbox_marked);
     const inbox_stale = native_dispatcher.dispatch("{\"id\":\"inbox-earlier\",\"command\":\"metawork.inbox.loadEarlier\",\"payload\":{\"binding\":\"5\"}}", source, &response);
     try std.testing.expect(std.mem.indexOf(u8, inbox_stale, "\"outcome\":\"rejected\"") != null);
     {

@@ -192,6 +192,7 @@ function fakeClient({
   sendGate = null,
   people = [],
   echo = null,
+  markOutcomes = [],
 } = {}) {
   const calls = [];
   return {
@@ -223,6 +224,10 @@ function fakeClient({
     async retryInbox(binding) {
       calls.push(["retry", binding]);
       return { outcome: "accepted" };
+    },
+    async markInboxRead(binding, peerId, upToId) {
+      calls.push(["mark", binding, peerId, upToId]);
+      return { outcome: markOutcomes.shift() ?? "accepted" };
     },
     async loadEarlierInbox(binding) {
       calls.push(["earlier", binding]);
@@ -1473,4 +1478,188 @@ test("task controls keep draft choice separate from default session and verified
   await user.click(confirm);
   saveLink.resolve();
   await waitFor(() => assert.deepEqual(opened, [["1"], ["3"]]));
+});
+
+/** Lays the transcript out: each row's box, and the scroll area's. */
+function layout(rows, view = { top: 0, bottom: 400 }) {
+  const scroll = document.querySelector(".inbox-transcript-scroll");
+  scroll.getBoundingClientRect = () => ({
+    top: view.top,
+    bottom: view.bottom,
+    height: view.bottom - view.top,
+  });
+  for (const row of document.querySelectorAll("[data-seen-id]")) {
+    const box = rows[row.dataset.seenId] ?? { top: -1000, bottom: -900 };
+    row.getBoundingClientRect = () => ({
+      top: box.top,
+      bottom: box.bottom,
+      height: box.bottom - box.top,
+    });
+  }
+  scroll.dispatchEvent(new window.Event("scroll"));
+}
+
+function marks(client) {
+  return client.calls.filter(([kind]) => kind === "mark");
+}
+
+test("what is seen is marked read a moment later, through the latest row seen, and never further back", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [
+          { ...message("10", "in", "First"), unread: true },
+          { ...message("11", "in", "Second"), unread: true },
+          { ...message("12", "in", "Third"), unread: true },
+        ],
+      },
+    },
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Third")));
+  // Only the first two rows show.
+  layout({ 10: { top: 0, bottom: 100 }, 11: { top: 100, bottom: 200 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "11"]),
+  );
+  // Scrolling down shows the third: the mark moves on.
+  layout({ 11: { top: 0, bottom: 100 }, 12: { top: 100, bottom: 200 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "12"]),
+  );
+  const count = marks(client).length;
+  // Scrolling back up never moves it back.
+  layout({ 10: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, count);
+});
+
+test("nothing is marked unless the page shows in front and the row is in view", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [{ ...message("10", "in", "Hidden"), unread: true }],
+      },
+    },
+  });
+  const { rerender } = render(element(client, view({ foreground: false })));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Hidden")));
+  layout({ 10: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+  // Back in front, but the row is out of view.
+  layout({ 10: { top: 500, bottom: 600 } });
+  rerender(element(client, view()));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+  // A long message counts once half the view is it, or its bottom shows.
+  layout({ 10: { top: -1000, bottom: 250 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "10"]),
+  );
+});
+
+test("a conversation MetaTeam still counts unread is marked when seen even if nothing here is unread, placeholders included", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": { messages: [unavailable("20")] },
+    },
+    echo: message("21", "out", "Mine"),
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("1 message can’t be shown")));
+  layout({ 20: { top: 0, bottom: 50 } });
+  await waitFor(() =>
+    assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "20"]),
+  );
+  // A sent message shown early is never what is marked through.
+  await user.type(
+    screen.getByRole("textbox", { name: "Message Ann" }),
+    "Mine{Enter}",
+  );
+  await waitFor(() => assert.ok(screen.getByText("Mine")));
+  assert.equal(document.querySelector('[data-seen-id="21"]'), null);
+});
+
+test("a mark the Host did not take goes again when the page next shows; one that took is not repeated once the count clears", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [{ ...message("10", "in", "Once"), unread: true }],
+      },
+    },
+    markOutcomes: ["rejected"],
+  });
+  const { rerender } = render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await waitFor(() => assert.ok(screen.getByText("Once")));
+  layout({ 10: { top: 0, bottom: 100 } });
+  await waitFor(() => assert.equal(marks(client).length, 1));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  rerender(element(client, view({ foreground: false })));
+  rerender(element(client, view()));
+  await waitFor(() => assert.equal(marks(client).length, 2));
+  // MetaTeam no longer counts it: nothing goes again.
+  rerender(
+    element(
+      client,
+      view({
+        unreadTotal: "0",
+        conversations: [
+          {
+            peerId: "ann",
+            username: "ann_u",
+            name: "Ann",
+            unread: "0",
+            latest: {
+              id: "10",
+              direction: "in",
+              preview: "Once",
+              sentAtMs: at("2026-11-23T08:00:00Z"),
+              unavailable: null,
+            },
+            lastAtMs: at("2026-11-23T08:00:00Z"),
+            revision: "1",
+          },
+        ],
+      }),
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 2);
+});
+
+test("with nothing unread here or on MetaTeam, seeing marks nothing", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: { "bob:latest:null": { messages: [message("9", "out", "Done")] } },
+  });
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Bob" }));
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-bubble").length, 1),
+  );
+  layout({ 9: { top: 0, bottom: 100 } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(marks(client).length, 0);
+});
+
+test("a row is seen when half of it shows, when it fills half the view, or when its bottom edge is in view", () => {
+  const { rowSeen } = inboxModule;
+  const view = { top: 0, bottom: 400, height: 400 };
+  const row = (top, bottom) => ({ top, bottom, height: bottom - top });
+  assert.equal(rowSeen(row(350, 450), view), true);
+  assert.equal(rowSeen(row(380, 480), view), false);
+  assert.equal(rowSeen(row(-1000, 250), view), true);
+  assert.equal(rowSeen(row(-1000, 100), view), true);
+  assert.equal(rowSeen(row(-1000, 2000), view), true);
+  assert.equal(rowSeen(row(-200, -100), view), false);
+  assert.equal(rowSeen(row(500, 600), view), false);
 });

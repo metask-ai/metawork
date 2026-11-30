@@ -15,6 +15,7 @@ export const commands = {
   updatesOpenDownload: "metawork.updates.openDownload",
   updatesOpenWebsite: "metawork.updates.openWebsite",
   inboxRetry: "metawork.inbox.retry",
+  inboxMarkRead: "metawork.inbox.markRead",
   inboxLoadEarlier: "metawork.inbox.loadEarlier",
   inboxReadConversation: "metawork.inbox.readConversation",
   inboxReadTask: "metawork.inbox.readTask",

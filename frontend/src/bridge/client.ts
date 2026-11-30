@@ -339,6 +339,15 @@ export class BridgeClient {
       await this.invoke(commands.inboxRetry, { binding }),
     );
   }
+  /**
+   * The user saw this conversation through `upToId`. The Host decides
+   * whether and when MetaTeam marks it read.
+   */
+  async markInboxRead(binding: string, peerId: string, upToId: string) {
+    return decodeInboxCommandResult(
+      await this.invoke(commands.inboxMarkRead, { binding, peerId, upToId }),
+    );
+  }
   /** Extends the conversation list with earlier conversations. */
   async loadEarlierInbox(binding: string) {
     return decodeInboxCommandResult(

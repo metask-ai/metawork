@@ -56,6 +56,9 @@ pub const Limits = struct {
     /// The global list goes back this many at a time, halved while a page
     /// does not fit.
     pub const backfill_page: u32 = 500;
+    /// What the user saw last in one conversation, kept until one of them
+    /// is marked: the newest of them in conversation order is sent.
+    pub const read_candidates = 4;
     pub const poll_interval_ms: u64 = 10_000;
     /// Returning to the foreground asks again only when the last answer is at
     /// least this old, so focus flapping cannot become a request loop.
@@ -1879,6 +1882,29 @@ pub const JobIdentity = struct {
     floor: u64,
 };
 
+/// `POST /read` for one conversation.
+pub const ReadStart = struct {
+    peer: Id,
+    /// What the user saw, in the order accepted; the latest of them in
+    /// conversation order is marked.
+    candidates: [Limits.read_candidates]Id = undefined,
+    count: usize = 0,
+    /// MetaTeam's count for this conversation when the job started.
+    server_unread: u64,
+    /// The last mark that took here, and MetaTeam's count then.
+    last: ?struct { up_to: Id, server_unread: u64 } = null,
+};
+
+pub const ReadOutcome = union(enum) {
+    /// Sent and taken: read through this message.
+    marked: Id,
+    /// Nothing unread up to it, or the same mark as last time with nothing
+    /// changed since: not sent.
+    skipped,
+    /// Later than the forward cursor: it waits for the forward sync.
+    waiting,
+};
+
 pub const SyncStart = struct {
     id: u64,
     /// Null only for `/me` before any identity is known.
@@ -1886,6 +1912,7 @@ pub const SyncStart = struct {
     work: union(enum) {
         me_check,
         rebuild,
+        read: ReadStart,
         unread_refresh,
         list_backfill: struct {
             limit: u32,
@@ -1917,6 +1944,7 @@ pub const CommitFacts = struct {
 
 pub const SyncResult = union(enum) {
     me: Member,
+    read: ReadOutcome,
     rebuilt: u64,
     unread: *const Unread,
     backfill: struct {
@@ -2028,6 +2056,8 @@ pub const Call = union(enum) {
     /// A send was taken, or may have been: only a forward sync brings it.
     sent: u64,
     record_people: struct { binding: u64, members: []const Member },
+    /// The user saw this conversation through `up_to`.
+    mark_read: struct { binding: u64, peer: []const u8, up_to: []const u8, out: *CommandOutcome },
     knows_peer: struct { binding: u64, peer: []const u8, out: *bool },
 };
 
@@ -2104,6 +2134,24 @@ pub const Runtime = struct {
     viewing_revision: ?u64 = null,
     directory: std.ArrayList(Member) = .empty,
     rows: std.ArrayList(ConversationView) = .empty,
+    /// What the user saw and is not marked yet, per conversation.
+    reads: std.ArrayList(PendingRead) = .empty,
+    /// The last mark that took per conversation, and MetaTeam's count then.
+    read_done: std.ArrayList(ReadDone) = .empty,
+    /// A mark later than the forward cursor waits for the forward sync.
+    read_waiting: bool = false,
+    read_generation: u32 = 0,
+    /// The acceptance the running mark was started from.
+    read_started: u32 = 0,
+
+    const PendingRead = struct {
+        peer: Id,
+        candidates: [Limits.read_candidates]Id = undefined,
+        count: usize = 0,
+        /// Bumped on every acceptance: a mark sent before one keeps it pending.
+        generation: u32 = 0,
+    };
+    const ReadDone = struct { peer: Id, up_to: Id, server_unread: u64 };
 
     const Health = enum { me, unread, pull };
     const Result = enum { unknown, ok, failed };
@@ -2130,6 +2178,8 @@ pub const Runtime = struct {
         self.summaries.deinit(self.allocator);
         self.directory.deinit(self.allocator);
         self.rows.deinit(self.allocator);
+        self.reads.deinit(self.allocator);
+        self.read_done.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -2185,6 +2235,7 @@ pub const Runtime = struct {
             .sent => |binding| if (self.accepts(binding)) self.want(.head_pull, true),
             .record_people => |call| return self.recordPeople(call.binding, call.members),
             .knows_peer => |call| call.out.* = self.knowsPeer(call.binding, call.peer),
+            .mark_read => |call| call.out.* = self.markRead(call.binding, call.peer, call.up_to),
         }
         return false;
     }
@@ -2235,6 +2286,9 @@ pub const Runtime = struct {
         self.reset_revision = 0;
         self.viewing_revision = null;
         self.directory.clearRetainingCapacity();
+        self.reads.clearRetainingCapacity();
+        self.read_done.clearRetainingCapacity();
+        self.read_waiting = false;
     }
 
     fn clearBinding(self: *Runtime) void {
@@ -2397,11 +2451,16 @@ pub const Runtime = struct {
     /// The next sync-lane request, one at a time, in this order.
     fn beginSync(self: *Runtime, now_ms: u64) ?SyncStart {
         if (!self.syncAllowed()) return null;
-        for ([_]Work{ .me_check, .rebuild, .unread_refresh, .list_backfill }) |work| {
+        for ([_]Work{ .me_check, .rebuild, .read, .unread_refresh, .list_backfill }) |work| {
             if (!self.due(work, now_ms)) continue;
             const identity = self.jobIdentity();
             if (work != .me_check and identity == null) continue;
             if (work != .me_check and work != .unread_refresh and !self.writable(now_ms)) continue;
+            // Marks are the user's, and only for what they saw in front.
+            if (work == .read and (!self.active or self.read_waiting or self.reads.items.len == 0)) {
+                if (self.reads.items.len == 0) self.items.getPtr(work).pending = false;
+                continue;
+            }
             if (work == .list_backfill and !self.head_known) {
                 self.items.getPtr(work).pending = false;
                 continue;
@@ -2413,6 +2472,7 @@ pub const Runtime = struct {
             return .{ .id = id, .identity = identity, .work = switch (work) {
                 .me_check => .me_check,
                 .rebuild => .rebuild,
+                .read => .{ .read = self.readStart() },
                 .unread_refresh => .unread_refresh,
                 .list_backfill => .{ .list_backfill = .{ .limit = self.backfill_limit, .by_time = self.backfill_by_time } },
                 else => unreachable,
@@ -2505,7 +2565,12 @@ pub const Runtime = struct {
         self.items.getPtr(work).running = null;
         switch (result) {
             .failed => |failure| {
-                self.fail(now_ms, work, failure);
+                // A mark MetaTeam refuses or cannot place is dropped: the
+                // next one the user sees is sent fresh.
+                if (work == .read and (failure == .not_found or failure == .content)) {
+                    self.settleRead(false);
+                    if (self.reads.items.len != 0) self.want(.read, true);
+                } else self.fail(now_ms, work, failure);
                 // An unknown cursor: is this still the same member?
                 if (failure == .not_found and work == .list_backfill) {
                     self.causes.insert(.tail_404);
@@ -2515,6 +2580,27 @@ pub const Runtime = struct {
             .me => |me| {
                 self.succeed(work);
                 try self.confirm(me.id);
+            },
+            .read => |outcome| {
+                // A mark that took is a request that worked, like any other.
+                if (outcome == .marked) {
+                    self.succeed(work);
+                    self.writeTook(now_ms);
+                }
+                self.items.getPtr(work).* = .{};
+                switch (outcome) {
+                    .marked => |up_to| {
+                        const peer = self.reads.items[0].peer;
+                        const count = if (self.unreadOf(peer.slice())) |entry| entry.unread else 0;
+                        try self.recordRead(peer, up_to, count);
+                        self.settleRead(true);
+                        self.want(.unread_refresh, true);
+                        self.list_dirty = true;
+                    },
+                    .skipped => self.settleRead(true),
+                    .waiting => self.read_waiting = true,
+                }
+                if (self.reads.items.len != 0 and !self.read_waiting) self.want(.read, true);
             },
             .rebuilt => |revision| {
                 self.succeed(work);
@@ -2620,6 +2706,7 @@ pub const Runtime = struct {
         self.head_known = true;
         self.initial_failed = false;
         self.list_dirty = true;
+        self.releaseReads();
         return first;
     }
 
@@ -2649,6 +2736,7 @@ pub const Runtime = struct {
             self.succeed(.head_pull);
             self.last_pull_ms = now_ms;
             self.synced_at_ms = wall_ms;
+            self.releaseReads();
             if (result.complete) {
                 // An empty answer on an empty mirror: there is no history.
                 self.head_known = true;
@@ -2681,6 +2769,81 @@ pub const Runtime = struct {
         if (epoch != self.identity_epoch) return false;
         _ = try self.noteCommit(commit);
         return false;
+    }
+
+    /// The user saw a conversation through `up_to`. Accepted only in the
+    /// foreground, for the current binding and member, while authorized, and
+    /// for a conversation Product can name; whether `up_to` is kept there
+    /// is the mark's own check.
+    fn markRead(self: *Runtime, binding: u64, peer: []const u8, up_to: []const u8) CommandOutcome {
+        if (!self.available) return .unavailable;
+        if (!self.active or !self.accepts(binding) or self.refused or self.owner_id == null) return .rejected;
+        if (!self.knowsPeer(binding, peer)) return .rejected;
+        const member = Id.init(peer) catch return .rejected;
+        const message = Id.init(up_to) catch return .rejected;
+        const entry = for (self.reads.items) |*item| {
+            if (item.peer.eql(peer)) break item;
+        } else blk: {
+            self.reads.append(self.allocator, .{ .peer = member }) catch return .rejected;
+            break :blk &self.reads.items[self.reads.items.len - 1];
+        };
+        // The latest seen goes last: seen again, a candidate moves there; a
+        // new one past the limit drops the oldest.
+        var index: usize = 0;
+        while (index < entry.count) : (index += 1) if (entry.candidates[index].eql(up_to)) break;
+        if (index == entry.count and entry.count == Limits.read_candidates) index = 0;
+        if (index < entry.count) {
+            std.mem.copyForwards(Id, entry.candidates[index .. entry.count - 1], entry.candidates[index + 1 .. entry.count]);
+            entry.count -= 1;
+        }
+        entry.candidates[entry.count] = message;
+        entry.count += 1;
+        self.read_generation +%= 1;
+        entry.generation = self.read_generation;
+        self.want(.read, true);
+        return .accepted;
+    }
+
+    fn readStart(self: *Runtime) ReadStart {
+        const entry = &self.reads.items[0];
+        var read: ReadStart = .{
+            .peer = entry.peer,
+            .count = entry.count,
+            .server_unread = if (self.unreadOf(entry.peer.slice())) |unread| unread.unread else 0,
+            .last = null,
+        };
+        @memcpy(read.candidates[0..entry.count], entry.candidates[0..entry.count]);
+        for (self.read_done.items) |*done| if (done.peer.eql(entry.peer.slice())) {
+            read.last = .{ .up_to = done.up_to, .server_unread = done.server_unread };
+        };
+        self.read_started = entry.generation;
+        return read;
+    }
+
+    /// The first conversation's mark is done; one accepted since stays.
+    fn settleRead(self: *Runtime, keep_newer: bool) void {
+        if (self.reads.items.len == 0) return;
+        if (keep_newer and self.reads.items[0].generation != self.read_started) {
+            // Another acceptance came in while this one ran: send again.
+            const entry = self.reads.orderedRemove(0);
+            self.reads.append(self.allocator, entry) catch {};
+            return;
+        }
+        _ = self.reads.orderedRemove(0);
+    }
+
+    fn recordRead(self: *Runtime, peer: Id, up_to: Id, count: u64) std.mem.Allocator.Error!void {
+        for (self.read_done.items) |*done| if (done.peer.eql(peer.slice())) {
+            done.* = .{ .peer = peer, .up_to = up_to, .server_unread = count };
+            return;
+        };
+        try self.read_done.append(self.allocator, .{ .peer = peer, .up_to = up_to, .server_unread = count });
+    }
+
+    fn releaseReads(self: *Runtime) void {
+        if (!self.read_waiting) return;
+        self.read_waiting = false;
+        if (self.reads.items.len != 0) self.want(.read, true);
     }
 
     fn beginList(self: *Runtime) ?ListStart {
@@ -4134,6 +4297,105 @@ test "the list shows local rows, unread senders without one and the open convers
     d.completeSync(backfill, .{ .backfill = .{ .raw = 125, .limit = 125, .commit = .{ .stored = true, .revision = 12 } } });
     try testing.expectEqual(@as(u32, 125), d.runtime.backfill_limit);
     try testing.expectEqual(@as(u32, 3 * Limits.list_page), d.runtime.k);
+}
+
+fn markReadOutcome(d: *Driver, peer: []const u8, up_to: []const u8) CommandOutcome {
+    var outcome: CommandOutcome = .unavailable;
+    _ = d.call(.{ .mark_read = .{ .binding = d.runtime.binding, .peer = peer, .up_to = up_to, .out = &outcome } });
+    return outcome;
+}
+
+test "a mark is accepted only in front, for the current member and a conversation Product can name" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    // No member yet.
+    try testing.expectEqual(CommandOutcome.rejected, markReadOutcome(&d, self_peer_id, "m1"));
+    d.tick();
+    d.me("u-1");
+    try testing.expectEqual(CommandOutcome.rejected, markReadOutcome(&d, "nobody", "m1"));
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    try testing.expectEqual(CommandOutcome.rejected, markReadOutcome(&d, self_peer_id, "m1"));
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = true } });
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m1"));
+    // What was seen accumulates; seen again it moves to the end.
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m2"));
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m1"));
+    const entry = d.runtime.reads.items[0];
+    try testing.expectEqual(@as(usize, 2), entry.count);
+    try testing.expectEqualStrings("m2", entry.candidates[0].slice());
+    try testing.expectEqualStrings("m1", entry.candidates[1].slice());
+    var other: Driver = .init();
+    defer other.deinit();
+    _ = other.bind(fingerprint_a);
+    try testing.expectEqual(CommandOutcome.rejected, markReadOutcome(&other, self_peer_id, "m1"));
+}
+
+test "a mark runs after /me and a rebuild, in front only; marked clears it and reads the count, a newer acceptance keeps it" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    var fact = unreadFact(1, self_peer_id, 1);
+    defer fact.deinit(testing.allocator);
+    d.completeSync(d.sync().?, .{ .unread = &fact });
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m1"));
+    d.runtime.items.getPtr(.unread_refresh).pending = true;
+    const read = d.sync().?;
+    try testing.expect(read.work == .read);
+    try testing.expectEqual(@as(u64, 1), read.work.read.server_unread);
+    try testing.expectEqualStrings("m1", read.work.read.candidates[0].slice());
+    // Seen further while the first ran: it stays for one more.
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m2"));
+    d.completeSync(read, .{ .read = .{ .marked = try .init("m1") } });
+    try testing.expectEqual(@as(usize, 1), d.runtime.reads.items.len);
+    try testing.expect(d.runtime.items.get(.unread_refresh).pending);
+    const again = d.sync().?;
+    try testing.expect(again.work == .read);
+    try testing.expectEqualStrings("m1", again.work.read.last.?.up_to.slice());
+    d.completeSync(again, .{ .read = .{ .marked = try .init("m2") } });
+    try testing.expectEqual(@as(usize, 0), d.runtime.reads.items.len);
+    // In the background nothing is marked.
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m3"));
+    _ = d.call(.{ .set_active = .{ .now_ms = d.now, .active = false } });
+    d.runtime.items.getPtr(.unread_refresh).pending = false;
+    d.runtime.items.getPtr(.head_pull).pending = false;
+    try testing.expect(d.sync() == null);
+}
+
+test "a mark later than head waits for the forward sync; one MetaTeam cannot find or refuses is dropped" {
+    var d: Driver = .init();
+    defer d.deinit();
+    _ = d.bind(fingerprint_a);
+    d.tick();
+    d.me("u-1");
+    d.runtime.items.getPtr(.unread_refresh).pending = false;
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m9"));
+    const read = d.sync().?;
+    d.completeSync(read, .{ .read = .waiting });
+    try testing.expect(d.runtime.read_waiting);
+    try testing.expect(d.sync() == null);
+    const pull = d.forward().?;
+    _ = d.call(.{ .forward_committed = .{ .id = pull.id, .revision = 4 } });
+    try testing.expect(!d.runtime.read_waiting);
+    const again = d.sync().?;
+    try testing.expect(again.work == .read);
+    d.completeSync(again, .{ .failed = .not_found });
+    try testing.expectEqual(@as(usize, 0), d.runtime.reads.items.len);
+    // Refused as given: dropped too, and the next mark is not held back.
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m8"));
+    d.completeSync(d.sync().?, .{ .failed = .{ .content = null } });
+    try testing.expectEqual(@as(usize, 0), d.runtime.reads.items.len);
+    try testing.expectEqual(CommandOutcome.accepted, markReadOutcome(&d, self_peer_id, "m7"));
+    const fresh = d.sync().?;
+    try testing.expect(fresh.work == .read);
+    // A transport failure keeps it, and backs off.
+    d.completeSync(fresh, .{ .failed = .{ .transport = .{ .diagnostic = null, .retry_after_s = null } } });
+    try testing.expectEqual(@as(usize, 1), d.runtime.reads.items.len);
+    try testing.expect(d.sync() == null);
+    // A failed mark leaves the connection state alone.
+    try testing.expect(d.state() != .@"unreachable");
 }
 
 test "unread from the user's own id belongs to Me" {

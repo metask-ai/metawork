@@ -20,6 +20,7 @@
             .{ .name = "metawork.updates.openDownload", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.openWebsite", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.retry", .origins = .{"zero://app"} },
+            .{ .name = "metawork.inbox.markRead", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.loadEarlier", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.readConversation", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.readTask", .origins = .{"zero://app"} },

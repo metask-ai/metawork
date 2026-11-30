@@ -6082,7 +6082,7 @@ export function decodeUpdateView(value: unknown) {
     fail(path, "inconsistent release availability");
   return result;
 }
-/** `metawork.inbox.retry` and `metawork.inbox.loadEarlier` answer alike. */
+/** `metawork.inbox.retry`, `metawork.inbox.loadEarlier` and `metawork.inbox.markRead` answer alike. */
 export function decodeInboxCommandResult(value: unknown) {
   return decodeUpdateCommandResult(value);
 }

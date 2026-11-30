@@ -1,5 +1,6 @@
 import {
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -42,6 +43,7 @@ import { inboxDiagnosticText } from "./inbox-diagnostics.ts";
 export type InboxClient = Pick<
   BridgeClient,
   | "retryInbox"
+  | "markInboxRead"
   | "loadEarlierInbox"
   | "readInboxConversation"
   | "readInboxTask"
@@ -135,6 +137,13 @@ export type OpenedConversation = Contact & {
   fresh: ReadonlySet<string>;
   /** Sent messages shown before the sync brings them. */
   echoes: readonly InboxMessage[];
+  /**
+   * The latest row seen during this visit, in conversation order: a mark
+   * never goes back when the user scrolls up.
+   */
+  seenUpTo: string | null;
+  /** A row seen during this visit was an unread one the user received. */
+  seenUnread: boolean;
 };
 
 /** Opening a shared file's download, as the Host answered. */
@@ -211,6 +220,73 @@ function revisionAfter(next: string, current: string | null) {
 
 /** MetaTeam's conversation of what the user sent to themself. */
 export const selfPeerId = "me";
+
+/** Seen rows are marked read this long after they were seen. */
+export const markReadDelayMs = 500;
+
+/**
+ * Whether one row counts as seen: at least half of it is in view, or it
+ * fills at least half of the view, or its bottom edge is in view.
+ */
+export function rowSeen(row: DOMRect, view: DOMRect) {
+  const top = Math.max(row.top, view.top);
+  const bottom = Math.min(row.bottom, view.bottom);
+  const visible = bottom - top;
+  if (visible <= 0) return false;
+  return (
+    (row.height > 0 && visible / row.height >= 0.5) ||
+    visible >= view.height / 2 ||
+    (row.bottom > view.top && row.bottom <= view.bottom)
+  );
+}
+
+/**
+ * Reports the rows of the transcript the user can see right now, whenever
+ * that may have changed: a row crossing a visibility threshold, the window
+ * gaining focus or becoming visible, the app coming to the foreground, or
+ * the rows themselves changing. Only while `active`.
+ */
+function useSeenRows(
+  scroll: RefObject<HTMLDivElement | null>,
+  active: boolean,
+  rows: unknown,
+  onSeen: (ids: readonly string[]) => void,
+) {
+  const report = useRef(onSeen);
+  report.current = onSeen;
+  useEffect(() => {
+    const root = scroll.current;
+    if (!root || !active) return;
+    const check = () => {
+      if (document.visibilityState !== "visible") return;
+      const view = root.getBoundingClientRect();
+      const seen: string[] = [];
+      for (const row of root.querySelectorAll<HTMLElement>("[data-seen-id]"))
+        if (rowSeen(row.getBoundingClientRect(), view))
+          seen.push(row.dataset.seenId!);
+      if (seen.length) report.current(seen);
+    };
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(check, {
+            root,
+            threshold: [0, 0.5, 1],
+          });
+    for (const row of root.querySelectorAll("[data-seen-id]"))
+      observer?.observe(row);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    root.addEventListener("scroll", check, { passive: true });
+    check();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+      root.removeEventListener("scroll", check);
+    };
+  }, [scroll, active, rows]);
+}
 
 function conversationName(
   peerId: string,
@@ -472,11 +548,71 @@ export function useInbox(
       revision: null,
       fresh: new Set(),
       echoes: [],
+      seenUpTo: null,
+      seenUnread: false,
     };
     conversationRef.current = opened;
     setConversation(opened);
     void read(contact, { kind: "latest" });
   }
+
+  /** Rows the user can see now; only the latest in order is kept. */
+  const markSeen = useCallback((ids: readonly string[]) => {
+    setConversation((current) => {
+      if (!current) return current;
+      const position = new Map(
+        current.messages.map((message, index) => [message.id, index]),
+      );
+      let latest = current.seenUpTo;
+      let unread = current.seenUnread;
+      for (const id of ids) {
+        const index = position.get(id);
+        if (index === undefined) continue;
+        const message = current.messages[index];
+        if (message.unread && message.direction !== "out") unread = true;
+        if (latest === null || index > (position.get(latest) ?? -1))
+          latest = id;
+      }
+      return latest === current.seenUpTo && unread === current.seenUnread
+        ? current
+        : { ...current, seenUpTo: latest, seenUnread: unread };
+    });
+  }, []);
+
+  // What shows counts as seen only with the page open and the app in front.
+  const seeing = open && !disabled && inbox.foreground;
+  // What was seen is marked read, a little after it was seen and while it
+  // still shows: when a seen row was unread, or MetaTeam still counts this
+  // conversation unread. The same mark goes again only while MetaTeam's
+  // count says it did not take.
+  const seenUpTo = conversation?.seenUpTo ?? null;
+  const seenUnread = conversation?.seenUnread ?? false;
+  const seenPeer = conversation?.peerId;
+  const rowUnread =
+    inbox.conversations.find((row) => row.peerId === seenPeer)?.unread ?? "0";
+  const sent = useRef<{ key: string; unread: string } | null>(null);
+  useEffect(() => {
+    if (!seeing || !seenPeer || seenUpTo === null) return;
+    if (!seenUnread && rowUnread === "0") return;
+    const key = seenPeer + "\u0000" + seenUpTo;
+    if (
+      sent.current?.key === key &&
+      (rowUnread === "0" || sent.current.unread === rowUnread)
+    )
+      return;
+    const timer = window.setTimeout(() => {
+      const mark = { key, unread: rowUnread };
+      sent.current = mark;
+      // Not taken: the next time it shows, it goes again.
+      const forget = () => {
+        if (sent.current === mark) sent.current = null;
+      };
+      client.markInboxRead(binding, seenPeer, seenUpTo).then((result) => {
+        if (result.outcome !== "accepted") forget();
+      }, forget);
+    }, markReadDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [client, binding, seeing, seenPeer, seenUpTo, seenUnread, rowUnread]);
 
   const rememberTitle = useCallback(
     (taskId: string, detail: InboxTaskDetail | null) => {
@@ -589,6 +725,8 @@ export function useInbox(
   return {
     /** The MetaTeam connection this inbox state belongs to. */
     binding,
+    /** Whether what shows counts as seen: page open, app in front. */
+    seeing,
     directory: usable && directory?.binding === binding ? directory : null,
     retryDirectory: () => retryDirectory((n) => n + 1),
     conversation,
@@ -670,6 +808,7 @@ export function useInbox(
       );
     },
     select,
+    markSeen,
     loadEarlierMessages() {
       const first = conversation?.messages[0];
       if (!conversation || !first || conversation.loading) return;
@@ -1801,6 +1940,8 @@ function InboxConversationView({
   conversation,
   attachmentSummaries,
   composer,
+  seeing,
+  onSeen,
   onLoadEarlier,
   onOpenTask,
   onRetry,
@@ -1809,6 +1950,9 @@ function InboxConversationView({
 }: {
   name: string;
   conversation: OpenedConversation;
+  /** The page shows, the window is visible and the app is in front. */
+  seeing: boolean;
+  onSeen: (ids: readonly string[]) => void;
   attachmentSummaries: InboxController["attachmentSummaries"];
   composer: Composer | null;
   onLoadEarlier: () => void;
@@ -1826,6 +1970,7 @@ function InboxConversationView({
     [conversation.messages, conversation.echoes],
   );
   const lastId = shownMessages.at(-1)?.id;
+  useSeenRows(transcript, seeing, conversation.messages, onSeen);
   // Keep the newest message in view as the conversation opens or grows.
   useLayoutEffect(() => {
     const scroll = transcript.current;
@@ -1880,7 +2025,11 @@ function InboxConversationView({
             const fresh = conversation.fresh.has(message.id);
             if (message.kind === "unavailable")
               return (
-                <li className="inbox-transcript-entry" key={message.id}>
+                <li
+                  className="inbox-transcript-entry"
+                  key={message.id}
+                  data-seen-id={message.id}
+                >
                   {(!previous ||
                     sentAt.toDateString() !==
                       new Date(Number(previous.sentAtMs)).toDateString()) && (
@@ -1922,8 +2071,14 @@ function InboxConversationView({
                   (recipient) => recipient.peerId !== message.fromPeerId,
                 )
               : [];
+            // A sent message shown early is not a row of the conversation yet.
+            const kept = !conversation.echoes.includes(message);
             return (
-              <li className="inbox-transcript-entry" key={message.id}>
+              <li
+                className="inbox-transcript-entry"
+                key={message.id}
+                data-seen-id={kept ? message.id : undefined}
+              >
                 {startsDay && (
                   <div className="inbox-transcript-date">
                     <time dateTime={sentAt.toISOString()}>
@@ -2102,6 +2257,8 @@ export function InboxMain({
             t,
           )}
           conversation={controller.conversation}
+          seeing={controller.seeing}
+          onSeen={controller.markSeen}
           attachmentSummaries={controller.attachmentSummaries}
           composer={controller.composer}
           onLoadEarlier={controller.loadEarlierMessages}

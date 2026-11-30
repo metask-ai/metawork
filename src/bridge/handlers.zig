@@ -261,6 +261,13 @@ pub const InboxBinding = struct {
     binding: []const u8,
 };
 
+/// The user saw the conversation `peerId` through the message `upToId`.
+pub const InboxMarkRead = struct {
+    binding: []const u8,
+    peerId: []const u8,
+    upToId: []const u8,
+};
+
 /// `page` is `latest`, `before` with `anchorId`, or `changes` with
 /// `sinceRevision`; the other one of the two is null.
 pub const InboxConversationRead = struct {

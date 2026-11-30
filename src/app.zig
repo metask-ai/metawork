@@ -468,7 +468,7 @@ const App = struct {
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
             self.inbox.?.start(native_runtime.app_active);
-            self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
+            self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
     }
@@ -492,6 +492,10 @@ const App = struct {
     fn cancelInboxReads(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
         if (self.inbox) |*coordinator| coordinator.cancelReads();
+    }
+    fn markInboxRead(context: *anyopaque, binding: u64, peer: []const u8, up_to: []const u8) product_inbox.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.inbox) |*coordinator| coordinator.markRead(binding, peer, up_to) else .unavailable;
     }
     fn loadEarlierInbox(context: *anyopaque, binding: u64) product_inbox.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
