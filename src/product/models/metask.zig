@@ -278,7 +278,6 @@ pub const CatalogSession = struct {
         return self.models.items[index].protocol != null;
     }
 
-    /// The model's own declaration, as a candidate for its route carries it.
     /// What the catalog states about one model's execution.
     pub fn modelFacts(self: *const CatalogSession, model_id: []const u8) contract.ModelFacts {
         const index = self.findModel(model_id) orelse return .{};

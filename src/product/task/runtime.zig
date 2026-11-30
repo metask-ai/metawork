@@ -4695,8 +4695,8 @@ pub const Runtime = struct {
             return if (same_intent and facts.installed_available) .keep else .{ .blocked = .model_unavailable };
         const execution = installed orelse return .restore;
         // A Custom Provider's address and key wait for the user to choose it
-        // again; a new statement about the model's own image input on the
-        // same route rebuilds once.
+        // again; a new statement about the model's own image input or token
+        // limits on the same route rebuilds once.
         if (same_intent and !execution.isMetask())
             return if (execution.servesRoute(target) and !execution.declaresAsTarget(target)) .rebind else .keep;
         if (!execution.servesTarget(target)) return .rebind;

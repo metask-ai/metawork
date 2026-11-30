@@ -2186,6 +2186,25 @@ test "model declarations do not admit a Custom model before readiness proof" {
     try std.testing.expectEqualDeep(contract.ModelFacts{ .image_input = true, .max_input_tokens = 200_000 }, declarations[0].facts);
 }
 
+test "a ready Custom model that states only its token limits is declared" {
+    var registry = Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    try testCreate(&registry, .{
+        .provider_id = "window-provider",
+        .spec = .{ .display_name = "Window", .protocol = .anthropic_messages, .normalized_base_url = "https://example.com/v1/messages" },
+        .credential_slot = .{ .id = "window-provider" },
+        .model = .{ .id = "window-model", .metadata = .{ .max_input_tokens = 128_000, .max_output_tokens = 8_192 } },
+    });
+    const command: contract.CustomModelTestCommand = .{ .model = .{ .source_id = "window-provider", .model_id = "window-model" }, .expected_provider_revision = 1, .expected_source_generation = 2, .expected_catalog_generation = 3 };
+    try registry.markTesting(command);
+    try registry.completeTest(command, true);
+    var output: [contract.max_model_declarations]contract.ModelDeclaration = undefined;
+    const declarations = registry.modelDeclarations("window-provider", &output);
+    try std.testing.expectEqual(@as(usize, 1), declarations.len);
+    try std.testing.expectEqualStrings("window-model", declarations[0].model);
+    try std.testing.expectEqualDeep(contract.ModelFacts{ .max_input_tokens = 128_000, .max_output_tokens = 8_192 }, declarations[0].facts);
+}
+
 fn testReadyBinding(registry: *Registry) ?Registry.ModelBinding {
     const target = registry.defaultSelection() orelse return null;
     for (registry.views()) |provider| if (std.mem.eql(u8, provider.id, target.source_id)) {
