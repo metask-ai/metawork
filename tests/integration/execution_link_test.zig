@@ -72,6 +72,30 @@ test "a bound on an event holds through waits that end early" {
     try std.testing.expect(execution_host.setWithin(io, &later, 10_000));
 }
 
+test "an unset host event gets a fresh bound after the observer resumes" {
+    const Clock = struct {
+        ms: i64 = 0,
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            std.debug.assert(clock == .awake);
+            return std.Io.Timestamp.zero.addDuration(.fromMilliseconds(self.ms));
+        }
+
+        fn wait(context: ?*anyopaque, _: *const u32, _: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.ms += if (self.ms == 0) 2 * std.time.ms_per_hour else timeout.duration.raw.toMilliseconds();
+        }
+    };
+    var clock: Clock = .{};
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    vtable.futexWait = Clock.wait;
+    var event: std.Io.Event = .unset;
+    try std.testing.expect(!execution_host.setWithin(.{ .userdata = &clock, .vtable = &vtable }, &event, 5_000));
+    try std.testing.expectEqual(2 * std.time.ms_per_hour + 5_000, clock.ms);
+}
+
 test "the execution half starts, agrees on identity and exits on end of stream" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
@@ -981,6 +1005,56 @@ fn suspendProcess(id: std.process.Child.Id) !void {
         .windows => if (NtSuspendProcess(id) != .SUCCESS) return error.SuspendFailed,
         else => try std.posix.kill(id, std.posix.SIG.STOP),
     }
+}
+
+test "a responsive execution process survives a two-hour jump before its next heartbeat" {
+    const Clock = struct {
+        var resumed: std.atomic.Value(bool) = .init(false);
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const value = io.vtable.now(context, clock);
+            if (clock == .awake and resumed.load(.acquire)) return value.addDuration(.fromSeconds(7200));
+            return value;
+        }
+
+        fn jump(_: ?*anyopaque, _: *const std.atomic.Value(bool)) void {
+            resumed.store(true, .release);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(.{ .userdata = io.userdata, .vtable = &vtable }, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
+        .wake = wake.notifier(),
+        .after_start = .{ .context = null, .call_fn = Clock.jump },
+    });
+    defer owner.deinit();
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    _ = try createRunningTask(&control, "Say something short");
+    // Wait for the reader to receive a pong stamped on the resumed clock.
+    // The watchdog may get scheduled arbitrarily late on a busy runner.
+    const generation = first: {
+        owner.mutex.lockUncancelable(owner.io);
+        defer owner.mutex.unlock(owner.io);
+        break :first owner.current orelse return error.NoProcess;
+    };
+    const resumed_ms = generation.started_ms + 2 * std.time.ms_per_hour;
+    var waited: u64 = 0;
+    while (generation.answered_ms.load(.acquire) < resumed_ms) : (waited += wait_tick_ms) {
+        try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+        if (waited >= wait_limit_ms) return error.NoPongAfterResume;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
 }
 
 test "a process that stops answering is given up within the deadline, and a call waiting on it returns" {

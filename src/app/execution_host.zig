@@ -453,6 +453,24 @@ pub const Host = struct {
     }
 };
 
+/// Continuous observation of a local process. If the observer itself was
+/// away for longer than the deadline, give the peer a fresh window.
+pub const ObservationWindow = struct {
+    bound_ms: i64,
+    start_ms: i64,
+    last_check_ms: i64,
+
+    pub fn init(start_ms: i64, bound_ms: u64) ObservationWindow {
+        return .{ .bound_ms = @intCast(bound_ms), .start_ms = start_ms, .last_check_ms = start_ms };
+    }
+
+    pub fn elapsed(self: *ObservationWindow, now_ms: i64) i64 {
+        if (now_ms - self.last_check_ms > self.bound_ms) self.start_ms = now_ms;
+        self.last_check_ms = now_ms;
+        return now_ms - self.start_ms;
+    }
+};
+
 /// Whether `event` is set within `bound_ms` on the awake clock.
 ///
 /// Not one call of `Event.waitTimeout`: that waits once and answers `Timeout`
@@ -463,12 +481,15 @@ pub const Host = struct {
 /// is left until the clock says the bound has passed.
 pub fn setWithin(io: std.Io, event: *std.Io.Event, bound_ms: u64) bool {
     const started = std.Io.Timestamp.now(io, .awake);
-    const bound: i64 = @intCast(bound_ms);
+    var window = ObservationWindow.init(0, bound_ms);
+    // Sample before the full bound so ordinary timer overshoot cannot
+    // turn every wait into an apparent suspension.
+    const interval_ms = @max(1, @divTrunc(window.bound_ms, 2));
     while (!event.isSet()) {
-        const elapsed: i64 = started.durationTo(.now(io, .awake)).toMilliseconds();
-        if (elapsed >= bound) return event.isSet();
+        const elapsed = window.elapsed(started.durationTo(.now(io, .awake)).toMilliseconds());
+        if (elapsed >= window.bound_ms) return event.isSet();
         event.waitTimeout(io, .{ .duration = .{
-            .raw = .fromMilliseconds(bound - elapsed),
+            .raw = .fromMilliseconds(@min(interval_ms, window.bound_ms - elapsed)),
             .clock = .awake,
         } }) catch {};
     }
