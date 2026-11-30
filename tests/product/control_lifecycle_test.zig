@@ -4238,7 +4238,11 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 14), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 15), fake_core.last_restored_allowed_tool_count);
+    const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
+    for (restored_tools) |name| {
+        if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;
+    } else return error.TestExpectedEqual;
 
     _ = try runPreparedTask(&restored, task_id, .{ .text = "continue after restart" });
     try waitTaskSnapshot(
