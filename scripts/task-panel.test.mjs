@@ -3962,7 +3962,7 @@ test("model error categories explain the failure in both locales and quote the c
   }
 });
 
-test("payment guidance matches the source and prioritizes settings without claiming completed operations", async () => {
+test("payment guidance offers settings only for a Metask account without claiming completed operations", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
@@ -3972,8 +3972,7 @@ test("payment guidance matches the source and prioritizes settings without claim
   for (const locale of ["en-US", "zh-CN"]) {
     for (const source of ["metask", "custom_provider", null]) {
       for (const partial of [false, true]) {
-        const recovery =
-          source === "metask" ? "account_settings" : "model_settings";
+        const recovery = source === "metask" ? "account_settings" : "none";
         const value = task({
           runs: [
             run({
@@ -4050,33 +4049,48 @@ test("payment guidance matches the source and prioritizes settings without claim
           ),
           false,
         );
-        const settings = screen.getByRole("button", {
-          name: translate(
-            locale,
-            source === "metask"
-              ? "run.model_error.open_account"
-              : "run.model_error.open_models",
-          ),
-        });
-        assert.ok(
-          screen.queryByRole("button", {
+        if (source === "metask") {
+          const settings = screen.getByRole("button", {
+            name: translate(locale, "run.model_error.open_account"),
+          });
+          assert.ok(
+            screen.queryByRole("button", {
+              name: translate(locale, "run.prepare_retry"),
+            }) === null,
+          );
+          assert.equal(settings.dataset.primary, "true");
+          fireEvent.click(settings);
+          assert.deepEqual(opened, ["account"]);
+          assert.equal(prepared.length, 0);
+          fireEvent.keyDown(
+            screen.getByRole("button", {
+              name: translate(locale, "run.actions"),
+            }),
+            { key: "ArrowDown" },
+          );
+          const retry = await screen.findByRole("menuitem", {
             name: translate(locale, "run.prepare_retry"),
-          }) === null,
-        );
-        assert.equal(settings.dataset.primary, "true");
-        fireEvent.click(settings);
-        assert.deepEqual(opened, [source === "metask" ? "account" : "models"]);
-        assert.equal(prepared.length, 0);
-        fireEvent.keyDown(
-          screen.getByRole("button", {
-            name: translate(locale, "run.actions"),
-          }),
-          { key: "ArrowDown" },
-        );
-        const retry = await screen.findByRole("menuitem", {
-          name: translate(locale, "run.prepare_retry"),
-        });
-        fireEvent.click(retry);
+          });
+          fireEvent.click(retry);
+        } else {
+          // A provider's quota is topped up with that provider, so no
+          // MetaWork settings page is offered.
+          for (const name of [
+            "run.model_error.open_account",
+            "run.model_error.open_models",
+          ])
+            assert.ok(
+              screen.queryByRole("button", {
+                name: translate(locale, name),
+              }) === null,
+            );
+          const retry = screen.getByRole("button", {
+            name: translate(locale, "run.prepare_retry"),
+          });
+          assert.equal(retry.dataset.primary, "false");
+          fireEvent.click(retry);
+          assert.deepEqual(opened, []);
+        }
         assert.deepEqual(prepared, [value.runs[0].input]);
         if (partial) assert.ok(screen.getByText("Retained partial answer"));
         view.unmount();
@@ -4283,10 +4297,12 @@ test("recharge stays unavailable while disconnected or an Account command is in 
   }
 });
 
-test("other sources keep source-matched settings and quote the cleaned upstream text instead of recharge", async () => {
+test("other sources quote the cleaned upstream text instead of recharge and open model settings only for a Custom credential", async () => {
   const sample = await metaskBalanceSample();
   for (const source of ["custom_provider", null]) {
     for (const category of ["payment_required", "authentication"]) {
+      const modelSettings =
+        source === "custom_provider" && category === "authentication";
       const opened = [],
         recharged = [];
       const view = render(
@@ -4297,7 +4313,7 @@ test("other sources keep source-matched settings and quote the cleaned upstream 
                 "9",
                 { ...sample.modelError, source, category },
                 {
-                  guidance: "model_settings",
+                  guidance: modelSettings ? "model_settings" : "none",
                   reason: null,
                   offerInputPreparation: true,
                 },
@@ -4327,10 +4343,16 @@ test("other sources keep source-matched settings and quote the cleaned upstream 
         sample.modelError.message,
       );
       assert.ok(screen.queryByRole("button", { name: "Recharge" }) === null);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Open model settings" }),
+      assert.ok(
+        screen.queryByRole("button", { name: "Open account settings" }) ===
+          null,
       );
-      assert.deepEqual(opened, ["models"]);
+      const settings = screen.queryByRole("button", {
+        name: "Open model settings",
+      });
+      if (modelSettings) fireEvent.click(settings);
+      else assert.equal(settings, null);
+      assert.deepEqual(opened, modelSettings ? ["models"] : []);
       assert.deepEqual(recharged, []);
       view.unmount();
     }

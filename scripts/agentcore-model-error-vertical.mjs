@@ -480,7 +480,8 @@ export async function runModelErrorVertical({
   if (provider.error) throw provider.error;
   assert.equal(paymentRun.terminal.modelError.category, "payment_required");
   assert.equal(paymentRun.terminal.modelError.source, "custom_provider");
-  assert.equal(paymentRun.terminal.feedback.guidance, "model_settings");
+  // The provider's quota is topped up with that provider, not in MetaWork.
+  assert.equal(paymentRun.terminal.feedback.guidance, "none");
   assert.deepEqual(paymentRun.fileChanges, {
     observation: "complete",
     changes: [],
@@ -490,14 +491,14 @@ export async function runModelErrorVertical({
   webview = await connect();
   try {
     await selectTask(paymentTaskId);
-    await openRunMenu();
+    // Without a settings entry the notice keeps the input preparation as
+    // its only, secondary action.
     assert.equal(
       await webview.evaluate(
-        "[...document.querySelectorAll('[role=menuitem]')].some(item=>/填回输入框|Copy to input box/.test(item.textContent))",
+        "(() => {const actions=[...document.querySelectorAll('.run-terminal-actions button')];return actions.length===1 && actions[0].dataset.primary==='false' && /填回输入框|Copy to input box|检查当前草稿|Review current draft/.test(actions[0].textContent);})()",
       ),
       true,
     );
-    await key("Escape", "Escape", 27);
 
     for (const width of [1320, 390]) {
       await resize(width, 900);
@@ -510,11 +511,12 @@ export async function runModelErrorVertical({
         );
         const observation = await webview.evaluate(`(() => {
           const notice=document.querySelector('.run-terminal-activity'), r=notice.getBoundingClientRect();
-          const settings=notice.querySelector('button[data-primary="true"]');
+          const action=notice.querySelector('.run-terminal-actions button');
+          const primary=notice.querySelector('button[data-primary="true"]');
           const retry=document.querySelector('button.run-options');
           return {text:notice.textContent, notices:document.querySelectorAll('.run-terminal-activity').length,
             fits:notice.scrollWidth<=notice.clientWidth+1 && r.left>=0 && r.right<=innerWidth+1,
-            controls:!!settings && !!retry && settings.getBoundingClientRect().height>=44 && retry.getBoundingClientRect().height>=32,
+            controls:!!action && !primary && !!retry && action.getBoundingClientRect().height>=44 && retry.getBoundingClientRect().height>=32,
             detailMounted:!!document.querySelector('.model-error-message'),
             fileWarning:[...document.querySelectorAll('[role=status]')].some(item=>/未能完整确认|could not fully verify/i.test(item.textContent))};
         })()`);
