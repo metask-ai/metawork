@@ -584,10 +584,12 @@ test("rejects development, prerelease and noncanonical release versions", async 
   }
 });
 
-test("lets npm's package.json and LICENSE through for a platform package only", async (t) => {
+test("lets npm's package.json, LICENSE and Node binding through for a platform package only", async (t) => {
   const { root: source, manifest } = await fixture(t);
   await writeFile(path.join(source, "package.json"), "{}");
   await writeFile(path.join(source, "LICENSE"), "license");
+  await mkdir(path.join(source, "node"));
+  await writeFile(path.join(source, "node", "metacodes.node"), "addon");
   await assert.rejects(
     validateAgentCoreBundle(source, injectedChecks),
     /filesystem contains missing or unknown entries/,
@@ -617,6 +619,12 @@ test("lets npm's package.json and LICENSE through for a platform package only", 
     validateAgentCoreBundle(source, npmChecks),
     /filesystem contains missing or unknown entries/,
   );
+  await rm(path.join(source, "index.js"));
+  await writeFile(path.join(source, "node", "other.node"), "addon");
+  await assert.rejects(
+    validateAgentCoreBundle(source, npmChecks),
+    /filesystem contains missing or unknown entries/,
+  );
 });
 
 async function installPlatformPackage(repositoryRoot, bundle) {
@@ -629,6 +637,8 @@ async function installPlatformPackage(repositoryRoot, bundle) {
   await cp(bundle, installed, { recursive: true });
   await writeFile(path.join(installed, "package.json"), "{}");
   await writeFile(path.join(installed, "LICENSE"), "license");
+  await mkdir(path.join(installed, "node"));
+  await writeFile(path.join(installed, "node", "metacodes.node"), "addon");
 }
 
 test("stages a target's platform package from node_modules", async (t) => {
