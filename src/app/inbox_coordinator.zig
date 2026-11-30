@@ -2746,6 +2746,9 @@ const TestEvents = struct {
     /// End the connection once what is pending is delivered.
     close: bool = false,
     connections: std.atomic.Value(u32) = .init(0),
+    /// The bound for the hello, as the HTTP adapter sets it; the job's own
+    /// when null.
+    hello_ms: ?u64 = null,
 
     fn push(self: *TestEvents, bytes: []const u8) void {
         self.mutex.lockUncancelable(testing.io);
@@ -2763,7 +2766,11 @@ const TestEvents = struct {
 
     fn serve(self: *TestEvents, sink: *std.Io.Writer, cancellation: *http.Cancellation) http.Error!http.Response {
         _ = self.connections.fetchAdd(1, .acq_rel);
+        // The hello must come within its bound, as the adapter has it.
+        cancellation.until_ms.store(http.Cancellation.now(testing.io) +| (self.hello_ms orelse cancellation.event_ms), .release);
         while (!cancellation.cancelled()) {
+            const until = cancellation.until_ms.load(.acquire);
+            if (until != 0 and http.Cancellation.now(testing.io) >= until) return error.Timeout;
             self.mutex.lockUncancelable(testing.io);
             const open = self.open;
             const status = self.status;
@@ -3637,6 +3644,32 @@ test "inbox coordinator: back in front while live, a sync 15 s old runs again" {
     fixture.settle();
     try testing.expect(fixture.transport.times("afterId=7") > forwards);
     try testing.expect(fixture.live());
+}
+
+test "inbox coordinator: a connection without a hello ends at its bound; the hello lifts the bound, and the connection stays past it" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    defer fixture.deinit();
+    fixture.init();
+    fixture.transport.events.open = true;
+    fixture.transport.events.hello_ms = 300;
+    // In the background, so no poll runs beside it.
+    fixture.coordinator.start(false);
+    if (fixture.coordinator.stream) |job| job.join();
+    fixture.settle();
+    try testing.expect(fixture.coordinator.stream == null);
+    try testing.expect(!fixture.live());
+    try testing.expectEqual(@as(u32, 1), fixture.transport.events.connections.load(.acquire));
+    fixture.host.now_ms += inbox.Limits.stream_retry_ms[0];
+    fixture.coordinator.onTimer();
+    try fixture.event(hello_event);
+    try testing.expect(fixture.live());
+    const job = fixture.coordinator.stream.?;
+    try testing.expectEqual(@as(u64, 0), job.cancellation.until_ms.load(.acquire));
+    std.Io.sleep(testing.io, .fromMilliseconds(600), .awake) catch {};
+    try testing.expect(!job.finished.load(.acquire));
+    fixture.settle();
+    try testing.expect(fixture.live());
+    try testing.expectEqual(@as(u32, 2), fixture.transport.events.connections.load(.acquire));
 }
 
 test "inbox coordinator: the member a hello confirms is the one the connection is remembered by, though /me never runs" {
