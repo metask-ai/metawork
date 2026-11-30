@@ -407,6 +407,9 @@ const ResponseCollector = struct {
     session_token: ?[]u8 = null,
     session_token_count: usize = 0,
     sse: ?SseMessages = null,
+    /// Event names MCP can tell apart: no name, or message. A longer name
+    /// does not fit and reads as null, so it cannot be message.
+    sse_event_name: ["message".len]u8 = undefined,
     failure: ?PortFailure = null,
     complete: bool = false,
     status: u16 = 0,
@@ -513,7 +516,7 @@ const ResponseCollector = struct {
                 self.output.len,
                 max_sse_framing_bytes,
             ) catch return self.fail(.fatal);
-            self.sse = SseMessages.init(self.output, max_wire_bytes);
+            self.sse = SseMessages.init(self.output, &self.sse_event_name, max_wire_bytes);
         }
         return .continue_reading;
     }
@@ -747,8 +750,11 @@ const SseMessages = struct {
     max_wire_bytes: usize,
     wire_bytes: usize = 0,
 
-    fn init(output: []u8, max_wire_bytes: usize) SseMessages {
-        return .{ .decoder = sse.Decoder.init(output), .max_wire_bytes = max_wire_bytes };
+    fn init(output: []u8, event_name: []u8, max_wire_bytes: usize) SseMessages {
+        return .{
+            .decoder = sse.Decoder.init(output, event_name),
+            .max_wire_bytes = max_wire_bytes,
+        };
     }
 
     /// The data of the message that ends at this byte, at the start of the
@@ -1063,9 +1069,10 @@ test "HTTP reads an SSE data line without a colon as an empty data line" {
 }
 
 test "HTTP delivers only unnamed SSE events and events named message" {
-    // Names that extend or shorten message, a 17-byte name that starts with
-    // it, a 16-byte name, and a long name after message are all other
-    // events; the last event line wins.
+    // Only no name or exactly message counts. A longer name never does,
+    // whether it extends message (messagex, 17 bytes from message) or not (16
+    // bytes, or after message, where the last event line wins); nor does a
+    // shorter one (messag).
     try expectSseMessage(
         "event: messagex\ndata: ignored\n\n" ++
             "event: messag\ndata: ignored\n\n" ++

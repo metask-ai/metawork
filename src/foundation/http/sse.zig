@@ -8,17 +8,18 @@
 //! one space after the colon is dropped; `data` lines are joined by LF and a
 //! blank line ends the event, which is reported when it had at least one
 //! `data` field, empty or not. Fields other than `data` and `event` (`id`,
-//! `retry`, unknown names and names longer than `max_name_bytes`) are ignored.
+//! `retry` and unknown names) are ignored.
 //!
-//! The output holds the data as reported: the LF before every `data` line
-//! after the first takes a byte when that line starts, and no trailing LF is
-//! kept. So `data:\ndata:\n\n` reports `"\n"`, and without output it
-//! overflows at its second colon.
+//! The caller gives the storage for an event's data and for its name. The
+//! output holds the data as reported: the LF before every `data` line after
+//! the first takes a byte when that line starts, and no trailing LF is kept.
+//! So `data:\ndata:\n\n` reports `"\n"`, and without output it overflows at
+//! its second colon.
 //!
 //! Two rules are the codec's own:
-//! - An event name longer than `max_name_bytes` is reported as `null`, where
-//!   the standard delivers any type. Consumers name their events in fewer
-//!   bytes, so `null` only says that the name is none of theirs.
+//! - An event name longer than the caller's name storage is reported as
+//!   `null`, where the standard delivers any type. How long a name can be
+//!   told apart is the caller's choice of storage.
 //! - A stream that starts with part of a byte order mark is `invalid`.
 //!
 //! What a result means for the stream is the caller's decision: `overflow`
@@ -26,14 +27,11 @@
 
 const std = @import("std");
 
-/// The longest field name and event name the decoder keeps.
-pub const max_name_bytes = 16;
-
 pub const Event = struct {
     /// `""` when the event had no `event` field, which the standard reads as
-    /// the default type; `null` when the name is longer than
-    /// `max_name_bytes`; otherwise the name as received. When several `event`
-    /// lines precede the blank line, the last one wins.
+    /// the default type; `null` when the name is longer than the caller's
+    /// name storage; otherwise the name as received, in that storage. When
+    /// several `event` lines precede the blank line, the last one wins.
     name: ?[]const u8,
     /// The `data` lines joined by LF, at the start of the caller's output.
     data: []const u8,
@@ -69,8 +67,12 @@ pub const Decoder = struct {
     const Mode = enum { decoding, overflowed, skipping, invalid };
     const LineKind = enum { pending, data, event, other, comment };
     const byte_order_mark = "\xef\xbb\xbf";
+    /// Room for the longest field names the format defines, `event` and
+    /// `retry`; a longer name is never a field the decoder acts on.
+    const field_name_capacity = "retry".len;
 
     output: []u8,
+    event_name: []u8,
     mode: Mode = .decoding,
     stream_start: bool = true,
     mark_len: u2 = 0,
@@ -80,20 +82,20 @@ pub const Decoder = struct {
     line_has_bytes: bool = false,
     in_value: bool = false,
     skip_value_space: bool = false,
-    field_storage: [max_name_bytes]u8 = undefined,
-    field_len: usize = 0,
-    field_too_long: bool = false,
+    field_name: [field_name_capacity]u8 = undefined,
+    field_name_len: usize = 0,
+    field_name_too_long: bool = false,
 
     data_len: usize = 0,
     saw_data: bool = false,
-    name_storage: [max_name_bytes]u8 = undefined,
-    name_len: usize = 0,
-    name_too_long: bool = false,
+    event_name_len: usize = 0,
+    event_name_too_long: bool = false,
 
-    /// Event data is written to the start of `output`; a longer event is an
-    /// `overflow`.
-    pub fn init(output: []u8) Decoder {
-        return .{ .output = output };
+    /// Event data is written to the start of `output`, and an event whose data
+    /// does not fit is an `overflow`. Event names are written to `event_name`,
+    /// and a name that does not fit is reported as `null`.
+    pub fn init(output: []u8, event_name: []u8) Decoder {
+        return .{ .output = output, .event_name = event_name };
     }
 
     pub fn feed(self: *Decoder, byte: u8) Result {
@@ -129,14 +131,14 @@ pub const Decoder = struct {
         if (self.line_kind == .comment) return .pending;
         if (!self.in_value) {
             if (byte != ':') {
-                if (self.field_len < self.field_storage.len) {
-                    self.field_storage[self.field_len] = byte;
-                    self.field_len += 1;
-                } else self.field_too_long = true;
+                if (self.field_name_len < self.field_name.len) {
+                    self.field_name[self.field_name_len] = byte;
+                    self.field_name_len += 1;
+                } else self.field_name_too_long = true;
                 return .pending;
             }
             self.in_value = true;
-            if (self.field_len == 0) {
+            if (self.field_name_len == 0) {
                 self.line_kind = .comment;
                 return .pending;
             }
@@ -151,11 +153,11 @@ pub const Decoder = struct {
         }
         switch (self.line_kind) {
             .data => if (!self.appendData(byte)) return self.overflow(),
-            .event => if (self.name_len < self.name_storage.len) {
-                self.name_storage[self.name_len] = byte;
-                self.name_len += 1;
+            .event => if (self.event_name_len < self.event_name.len) {
+                self.event_name[self.event_name_len] = byte;
+                self.event_name_len += 1;
             } else {
-                self.name_too_long = true;
+                self.event_name_too_long = true;
             },
             .pending, .other, .comment => {},
         }
@@ -184,10 +186,10 @@ pub const Decoder = struct {
 
     fn endEvent(self: *Decoder) Result {
         self.resetLine();
-        const name: ?[]const u8 = if (self.name_too_long)
+        const name: ?[]const u8 = if (self.event_name_too_long)
             null
         else
-            self.name_storage[0..self.name_len];
+            self.event_name[0..self.event_name_len];
         const result: Result = switch (self.mode) {
             .skipping => .{ .skipped = .{ .name = name } },
             .decoding => if (self.saw_data)
@@ -199,14 +201,14 @@ pub const Decoder = struct {
         self.mode = .decoding;
         self.data_len = 0;
         self.saw_data = false;
-        self.name_len = 0;
-        self.name_too_long = false;
+        self.event_name_len = 0;
+        self.event_name_too_long = false;
         return result;
     }
 
     fn classifyField(self: *Decoder) void {
-        const field = self.field_storage[0..self.field_len];
-        self.line_kind = if (self.field_too_long)
+        const field = self.field_name[0..self.field_name_len];
+        self.line_kind = if (self.field_name_too_long)
             .other
         else if (std.mem.eql(u8, field, "data"))
             .data
@@ -226,8 +228,8 @@ pub const Decoder = struct {
                 return stored;
             },
             .event => {
-                self.name_len = 0;
-                self.name_too_long = false;
+                self.event_name_len = 0;
+                self.event_name_too_long = false;
             },
             .pending, .other, .comment => {},
         }
@@ -252,12 +254,15 @@ pub const Decoder = struct {
         self.line_has_bytes = false;
         self.in_value = false;
         self.skip_value_space = false;
-        self.field_len = 0;
-        self.field_too_long = false;
+        self.field_name_len = 0;
+        self.field_name_too_long = false;
     }
 };
 
 const testing = std.testing;
+
+/// The name storage most tests give: 16-byte names fit, 17-byte ones do not.
+const test_name_capacity = 16;
 
 /// What feeding a whole input reports, in order, with the index of the byte
 /// that produced each non-pending result.
@@ -280,7 +285,7 @@ const Observed = struct {
     };
 
     records: [16]Record = undefined,
-    names: [16][max_name_bytes]u8 = undefined,
+    names: [16][test_name_capacity]u8 = undefined,
     data: [16][256]u8 = undefined,
     len: usize = 0,
 
@@ -314,7 +319,8 @@ const Observed = struct {
 /// set and stops otherwise; it stops at `invalid`.
 fn decode(output_len: usize, input: []const u8, skip: bool) Observed {
     var storage: [256]u8 = undefined;
-    var decoder = Decoder.init(storage[0..output_len]);
+    var names: [test_name_capacity]u8 = undefined;
+    var decoder = Decoder.init(storage[0..output_len], &names);
     var observed: Observed = .{};
     for (input, 0..) |byte, index| {
         const result = decoder.feed(byte);
@@ -367,7 +373,8 @@ test "SSE drops a whole byte order mark and rejects a partial one" {
     try expectEvents("data: \xef\xbb\n\n", &.{.{ .index = 9, .kind = .event, .name = "", .data = "\xef\xbb" }});
 
     var storage: [8]u8 = undefined;
-    var decoder = Decoder.init(&storage);
+    var names: [4]u8 = undefined;
+    var decoder = Decoder.init(&storage, &names);
     try testing.expectEqual(Result.pending, decoder.feed(0xef));
     try testing.expectEqual(Result.invalid, decoder.feed('d'));
     try testing.expectEqual(Result.invalid, decoder.feed('\n'));
@@ -396,13 +403,15 @@ test "SSE joins data lines with LF and drops one space after the colon" {
     );
 }
 
-test "SSE field names longer than 16 bytes name no field" {
-    // 17 bytes that start with "data" and "event": neither is a data or event line.
+test "SSE field names that only start with data or event name no field" {
+    // One byte past each name, then 17 bytes: none is a data or event line.
     try expectEvents(
-        "dataXXXXXXXXXXXXX: lost\n" ++
+        "datax: lost\n" ++
+            "eventx: lost\n" ++
+            "dataXXXXXXXXXXXXX: lost\n" ++
             "eventXXXXXXXXXXXX: lost\n" ++
             "data: kept\n\n",
-        &.{.{ .index = 59, .kind = .event, .name = "", .data = "kept" }},
+        &.{.{ .index = 84, .kind = .event, .name = "", .data = "kept" }},
     );
 }
 
@@ -435,7 +444,7 @@ test "SSE reports every event with a data field, empty data included, and none w
     );
 }
 
-test "SSE event names: default, exact 16 bytes, longer, and the last line wins" {
+test "SSE event names: default, filling the storage, longer, and the last line wins" {
     try expectEvents(
         "event: message\ndata: a\n\n" ++
             "event: abcdefghijklmnop\ndata: b\n\n" ++
@@ -454,6 +463,28 @@ test "SSE event names: default, exact 16 bytes, longer, and the last line wins" 
             .{ .index = 234, .kind = .event, .name = "", .data = "g" },
         },
     );
+}
+
+test "SSE event names fit the caller's name storage or read as null" {
+    var output: [8]u8 = undefined;
+    var names: [4]u8 = undefined;
+    var decoder = Decoder.init(&output, &names);
+    for ([_]struct { input: []const u8, name: ?[]const u8 }{
+        .{ .input = "event: read\ndata: a\n\n", .name = "read" },
+        .{ .input = "event: hello\ndata: b\n\n", .name = null },
+        .{ .input = "data: c\n\n", .name = "" },
+    }) |case| {
+        for (case.input[0 .. case.input.len - 1]) |byte|
+            try testing.expectEqual(Result.pending, decoder.feed(byte));
+        const event = switch (decoder.feed(case.input[case.input.len - 1])) {
+            .event => |event| event,
+            else => return error.TestUnexpectedResult,
+        };
+        if (case.name) |name|
+            try testing.expectEqualStrings(name, event.name.?)
+        else
+            try testing.expect(event.name == null);
+    }
 }
 
 test "SSE reports overflow at the byte that does not fit" {
