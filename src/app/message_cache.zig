@@ -662,6 +662,41 @@ pub const Store = struct {
         if (outcome != .committed) return mutationFailure(outcome);
     }
 
+    /// The user read these messages, here or anywhere else: what of them
+    /// they received is read. Nothing to change moves no revision.
+    pub fn readByUser(self: *const Store, arena: std.mem.Allocator, scope: *const Scope, ids: []const []const u8) Error!void {
+        const value: sql.Value = .{ .blob = scope };
+        const named: sql.Value = .{ .text = try std.json.Stringify.valueAlloc(arena, ids, .{}) };
+        const matching = "scope = ?1 AND unread = 1 AND message_id IN (SELECT value FROM json_each(?2))";
+        if (try self.count(scope, "SELECT count(*) FROM messages WHERE " ++ matching, &.{named}) == 0) return;
+        const outcome = self.db.mutate(&.{
+            .{ .statement = .{ .sql = bump_revision, .params = &.{value} }, .expected_changes = .{ .exactly = 1 } },
+            .{ .statement = .{ .sql = "UPDATE messages SET unread = 0, revision = (SELECT revision FROM sync_state WHERE scope = ?1) WHERE " ++ matching, .params = &.{ value, named } } },
+            .{ .statement = .{ .sql = stamp_conversations, .params = &.{ value, .{ .text = "[]" } } } },
+        });
+        if (outcome != .committed) return mutationFailure(outcome);
+    }
+
+    /// A member read these messages the user sent: their receipt, which
+    /// only grows. Nothing to change moves no revision.
+    pub fn readByMember(self: *const Store, arena: std.mem.Allocator, scope: *const Scope, member: []const u8, at_ms: ?u64, ids: []const []const u8) Error!void {
+        const value: sql.Value = .{ .blob = scope };
+        const named: sql.Value = .{ .text = try std.json.Stringify.valueAlloc(arena, ids, .{}) };
+        var receipt: std.json.Value = .{ .object = .empty };
+        if (at_ms) |at| try receipt.object.put(arena, "at", .{ .integer = @intCast(at) });
+        var patch: std.json.Value = .{ .object = .empty };
+        try patch.object.put(arena, member, receipt);
+        const receipts: sql.Value = .{ .text = try std.json.Stringify.valueAlloc(arena, patch, .{}) };
+        const matching = "scope = ?1 AND message_id IN (SELECT value FROM json_each(?2)) AND json_patch(read_receipts, ?3) IS NOT read_receipts";
+        if (try self.count(scope, "SELECT count(*) FROM messages WHERE " ++ matching, &.{ named, receipts }) == 0) return;
+        const outcome = self.db.mutate(&.{
+            .{ .statement = .{ .sql = bump_revision, .params = &.{value} }, .expected_changes = .{ .exactly = 1 } },
+            .{ .statement = .{ .sql = "UPDATE messages SET read_receipts = json_patch(read_receipts, ?3), revision = (SELECT revision FROM sync_state WHERE scope = ?1) WHERE " ++ matching, .params = &.{ value, named, receipts } } },
+            .{ .statement = .{ .sql = stamp_conversations, .params = &.{ value, .{ .text = "[]" } } } },
+        });
+        if (outcome != .committed) return mutationFailure(outcome);
+    }
+
     /// MetaTeam counts nothing unread from anyone outside `unread_peers`:
     /// what was unread here before the count was asked for, and only in
     /// conversations with none of them, is read.
@@ -1188,6 +1223,35 @@ test "inbox cache: the user's read and the count's clearing touch only what they
     try testing.expect(!page.messages[1].unread);
     try testing.expect(page.messages[2].unread);
     try testing.expect((try f.latest("bob")).messages[0].unread);
+}
+
+test "inbox cache: a read event marks what the user received read and gives a member their receipt; nothing to change moves nothing" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.commit(.forward, 0, &.{
+        f.message("1", 10, .in, "ann", "one", .unread),
+        f.message("2", 20, .in, "ann", "two", .unread),
+        f.message("3", 30, .out, "ann", "three", .unknown),
+    });
+    const conversation = (try f.store.conversationRevision(&f.scope, "ann")).?;
+    // Read elsewhere: only the ids named, and only what the user received.
+    try f.store.readByUser(f.a(), &f.scope, &.{ "2", "3", "unknown" });
+    var page = try f.latest("ann");
+    try testing.expect(page.messages[0].unread and !page.messages[1].unread);
+    const after_user = try f.revision();
+    try testing.expect((try f.store.conversationRevision(&f.scope, "ann")).? > conversation);
+    try f.store.readByUser(f.a(), &f.scope, &.{"2"});
+    try testing.expectEqual(after_user, try f.revision());
+    // Ann read what the user sent: a receipt, kept when told again without a time.
+    try f.store.readByMember(f.a(), &f.scope, "ann", 35, &.{"3"});
+    page = try f.latest("ann");
+    try testing.expect(page.messages[2].content.message.recipients[0].read);
+    try testing.expectEqual(@as(?u64, 35), page.messages[2].content.message.recipients[0].read_at_ms);
+    const after_member = try f.revision();
+    try f.store.readByMember(f.a(), &f.scope, "ann", null, &.{"3"});
+    try f.store.readByMember(f.a(), &f.scope, "ann", 35, &.{"3"});
+    try testing.expectEqual(after_member, try f.revision());
+    try testing.expectEqual(@as(?u64, 35), (try f.latest("ann")).messages[2].content.message.recipients[0].read_at_ms);
 }
 
 test "inbox cache: a page keeps to its size and text budget; changes go on from whole revisions" {
