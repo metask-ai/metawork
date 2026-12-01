@@ -357,17 +357,6 @@ test("each connection state says what is wrong and what can be done", async () =
   const { rerender } = render(
     element(
       client,
-      view({ state: "unavailable", unreadTotal: null, conversations: [] }),
-      { onOpenConnectors: () => connectors++ },
-    ),
-  );
-  assert.ok(screen.getByText("MetaTeam messaging is not connected"));
-  await user.click(screen.getByRole("button", { name: "Open connectors" }));
-  assert.equal(connectors, 1);
-
-  rerender(
-    element(
-      client,
       view({ state: "checking", unreadTotal: null, conversations: [] }),
     ),
   );
@@ -377,9 +366,12 @@ test("each connection state says what is wrong and what can be done", async () =
     element(
       client,
       view({ state: "reauthorize", unreadTotal: null, conversations: [] }),
+      { onOpenConnectors: () => connectors++ },
     ),
   );
   assert.ok(screen.getByText("Reconnect MetaTeam or confirm this device"));
+  await user.click(screen.getByRole("button", { name: "Open connectors" }));
+  assert.equal(connectors, 1);
   const before = client.calls.filter(([kind]) => kind === "retry").length;
   await user.click(screen.getByRole("button", { name: "Retry" }));
   // Retry is the user's own: it passes every retry delay and refusal.

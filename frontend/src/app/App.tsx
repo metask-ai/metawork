@@ -428,7 +428,9 @@ export default function App() {
     Record<string, string>
   >({});
   const [route, setRoute] = useState<ShellRoute>("workbench");
+  const inboxAvailable = workbench.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
+  if (inboxOpen && !inboxAvailable) setRoute("workbench");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -6055,16 +6057,13 @@ export default function App() {
                 </Tooltip.Positioner>
               </Tooltip.Portal>
             </Tooltip.Root>
-            <MessageNavigationItem
-              active={inboxOpen}
-              unread={inboxUnread(snapshot.inbox)}
-              onOpen={() => {
-                openWorkbenchPage("inbox");
-                // A narrow window keeps the drawer open on the conversation
-                // list; with nothing to list it shows the inbox state instead.
-                if (snapshot.inbox.state === "unavailable") dismissDrawer();
-              }}
-            />
+            {inboxAvailable && (
+              <MessageNavigationItem
+                active={inboxOpen}
+                unread={inboxUnread(snapshot.inbox)}
+                onOpen={() => openWorkbenchPage("inbox")}
+              />
+            )}
           </nav>
           <AccountIdentity
             account={snapshot.account}
