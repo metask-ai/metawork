@@ -57,6 +57,52 @@ test "Agent drain shares one event budget across both terminal observations" {
     try std.testing.expect(!runtime.hasPendingEvents());
 }
 
+test "approval is published at its preceding event sequence during continuous tool output" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .ui_wait_repeated, true, .manual, "\"pendingUi\":{\"requestId\":\"1\"");
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const task = control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const session = scenario.runtime.sessions[0].?;
+    const core = &fake_core.sessions[0];
+    const route = task.runtime.routeId();
+    control.limits.max_events_per_drain = 1;
+    control.limits.max_event_drain_ns = std.math.maxInt(u64);
+    try std.testing.expectEqual(0, scenario.runtime.pendingEventCount(route));
+
+    const start = "{\"tool_start\":{\"id\":\"build\",\"name\":\"Bash\",\"input\":\"build\"}}";
+    const before = "{\"tool_progress\":{\"id\":\"build\",\"text\":\"before approval\"}}";
+    const after = "{\"tool_progress\":{\"id\":\"build\",\"text\":\"still building\"}}";
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, start));
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, before));
+    try control.respondUi(scenario.task_id, run_id, 1, .{ .permission = .allow_once });
+    // The fixture emits permission provenance and then requests its second
+    // approval. Wait at admission without letting Product drain either event.
+    session.lock();
+    while (session.ui_request_id == 1) session.condition.waitUncancelable(std.testing.io, &session.mutex);
+    session.unlock();
+    const observed = session.pendingUiObservation().?;
+    try std.testing.expectEqual(2, observed.request_id);
+    try std.testing.expect(observed.preceding_event_sequence > 0);
+
+    control.syncLifecycle();
+    try std.testing.expectEqual(0, task.runtime.pending_ui_request_id);
+    // Keep the queue nonempty. The third drain applies the provenance event,
+    // the last predecessor of the second request.
+    for (0..3) |index| {
+        try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, after));
+        try std.testing.expectEqualDeep(observed, session.pendingUiObservation().?);
+        try control.drainAgentEvents();
+        try std.testing.expectEqual(3, scenario.runtime.pendingEventCount(route));
+        try std.testing.expectEqual(if (index < 2) 0 else observed.request_id, task.runtime.pending_ui_request_id);
+    }
+    var buffer: [256 * 1024]u8 = undefined;
+    const page = try control.writeViewFixture(&buffer, .{ .task_id = scenario.task_id });
+    try std.testing.expect(std.mem.indexOf(u8, page, "\"pendingUi\":{\"requestId\":\"2\"") != null);
+    const tool = task.durable.runs[0].?.tools[0].?;
+    try std.testing.expectEqualStrings("before approval", tool.progress);
+}
+
 test "only confirmed interactive Task choices remember a preference without replacing execution" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
