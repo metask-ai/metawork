@@ -166,7 +166,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 ### Host tools
 
-`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处，最多输出 1024 token。成功返回描述和模型名。无模型、格式、超限、路径、服务失败和取消分别返回有界分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
+`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处，最多输出 1024 token。成功返回描述、模型名和 `truncated`。达到输出上限时保留已有正文并标记截断；只有推理而没有正文时返回 `service_failed`。两种情况均计入服务返回的用量。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
 
 新建和恢复 Session 均显式传入同一 Host 固定规则，仅放行 `ViewImage`。首次恢复旧策略的 checkpoint 时，Core 可能报告 `degraded / policy_changed`。Product 通过 `restorePermission` 保留 Core 报告的恢复和失效计数。
 
@@ -316,7 +316,7 @@ Agent Runtime 的 catalog resolve 是同步 Core 调用；调用在哪条受界�
 - MetaWork-owned catalog projection：只包含 revision、health、可调用 Skill 的产品字段与 bounded issue；不包含 raw JSON、catalog scope、物理路径、Skill body 或内部 policy；
 - opaque catalog lease：内部持有 AgentCore handle 及查询用途、root/home/epoch/Runtime owner 绑定；只有 Workspace 用途可绑定 Session。每个 owned Host 引用由原 Runtime 消费一次；最后一个引用才精确调用一次 Core release，即使该调用报告失败也不重复释放。
 
-projection 与 lease 引用的生命周期独立，释放 query owner 不使已经复制的 projection 或 Session 持有的原 snapshot 失效。Create、Agent restore 与 idle refresh 均须拒绝管理用途或其他 Runtime、Workspace、home、epoch 的 lease。Session 在成功 create/restore/idle replacement 时保留原 lease 和 grant IDs 的 owned 副本，失败保持原输入；Session close 收口自己的引用，独立捕获的输入继续保留原 query snapshot。来源集合不是 Session identity；显式 idle refresh 可以替换同一绑定下的 catalog。Skill policy 仍由 Product 根据稳定 skill_policy_key 编译为 concrete ID；Agent 捕获精确 default-deny grant 集合，narrow 只取该集合与当前 Host ceiling 的交集，不绑定更宽的当前全局目录。冷恢复可用 null catalog/policy，后续交互 Run 按 Product Skill 合同自动准备；同进程切换必须使用原 captured 输入或经明确收缩的副本，不能把丢失输入视为正常空能力。Runtime shutdown 阻止新 query，等待调用收敛并关闭 Sessions；任何仍存活的外部捕获引用继续触发 CatalogLeasesOutstanding，上层释放后重试 shutdown。Agent 不拥有启用 policy、持久 revision、UI 或文件监听，permission_rules 保持 null。
+projection 与 lease 引用的生命周期独立，释放 query owner 不使已经复制的 projection 或 Session 持有的原 snapshot 失效。Create、Agent restore 与 idle refresh 均须拒绝管理用途或其他 Runtime、Workspace、home、epoch 的 lease。Session 在成功 create/restore/idle replacement 时保留原 lease 和 grant IDs 的 owned 副本，失败保持原输入；Session close 收口自己的引用，独立捕获的输入继续保留原 query snapshot。来源集合不是 Session identity；显式 idle refresh 可以替换同一绑定下的 catalog。Skill policy 仍由 Product 根据稳定 skill_policy_key 编译为 concrete ID；Agent 捕获精确 default-deny grant 集合，narrow 只取该集合与当前 Host ceiling 的交集，不绑定更宽的当前全局目录。冷恢复可用 null catalog/policy，后续交互 Run 按 Product Skill 合同自动准备；同进程切换必须使用原 captured 输入或经明确收缩的副本，不能把丢失输入视为正常空能力。Runtime shutdown 阻止新 query，等待调用收敛并关闭 Sessions；任何仍存活的外部捕获引用继续触发 CatalogLeasesOutstanding，上层释放后重试 shutdown。Agent 不拥有启用 policy、持久 revision、UI 或文件监听。新建和恢复 Session 时，Host 均通过 `permission_rules` 显式传入同一份固定规则，仅放行 `ViewImage`。
 
 可删除的内置组件来源必须随 query 提供进程内 source lifetime：调用方在查询期间保留其引用，成功 acquisition 由 Agent 再保留一次，直到对应 Core catalog 的最后一个 Host 引用被消费才释放，包括 Session 和同进程捕获的恢复输入。查询失败不留下引用；最终 Core release 报错仍遵守已消费 handle 的一次释放语义。回调只允许 thread-safe、nonblocking 的引用计数，不执行文件、分配、Product mutation 或 Agent 重入。该引用不编码到 SDK、checkpoint、Task 或 Session 持久数据，也不授予来源解析或 winner authority。
 

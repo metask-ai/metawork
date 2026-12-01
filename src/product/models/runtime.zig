@@ -999,8 +999,6 @@ pub const Runtime = struct {
         _ = self.commitCandidate(&candidate, false, .bookkeeping);
     }
 
-    /// Resolve the preferred model or the first eligible catalog entry with
-    /// the credential of this moment. No user selection is persisted.
     pub fn visionTarget(self: *Runtime, primary: contract.Target) ?contract.Target {
         self.assertMainThread();
         const source = contract.providerSourceId(primary.provider_id) orelse return null;
@@ -1017,6 +1015,8 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Resolve the preferred model or the first eligible catalog entry with
+    /// the credential of this moment. No user selection is persisted.
     pub fn prepareMediaCandidate(self: *Runtime, kind: contract.MediaKind) contract.MediaPreparation {
         self.assertMainThread();
         const catalog = if (self.metask.catalog) |*value| value else return .{ .rejected = .catalog_unavailable };
