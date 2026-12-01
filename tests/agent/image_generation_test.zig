@@ -1962,6 +1962,7 @@ const video_prompt = "Generate the fixture video.";
 const VideoGateway = struct {
     harness: *Harness,
     fail_next_poll_tls: bool = false,
+    created: std.Io.Event = .unset,
 
     fn transport(self: *VideoGateway) agent.CompletionTransport {
         return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
@@ -1982,7 +1983,9 @@ const VideoGateway = struct {
         var url: [1024]u8 = undefined;
         var local = request;
         local.url = std.fmt.bufPrint(&url, "{s}/v1/videos{s}", .{ origin, suffix }) catch return error.InvalidHttp;
-        return self.harness.network.transport().perform(local, cancellation, output);
+        const response = try self.harness.network.transport().perform(local, cancellation, output);
+        if (request.method == .post and suffix.len == 0) self.created.set(std.testing.io);
+        return response;
     }
 
     fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
@@ -2491,6 +2494,68 @@ test "GenerateVideo forwards create poll and download through the execution proc
     try expectProductVideoDelivery(true);
 }
 
+const video_test_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+
+fn notifyVideoTest(context: ?*anyopaque) agent.EventReadyNotification {
+    const wake: *std.Io.Event = @ptrCast(@alignCast(context.?));
+    wake.set(std.testing.io);
+    return .scheduled;
+}
+
+const VideoTaskPage = struct {
+    delivery_request: ?u64,
+    anchored_video: bool,
+};
+
+fn readVideoTaskPage(control: *image_product.control_api.Runtime, task_id: u64) !VideoTaskPage {
+    var storage: [256 * 1024]u8 = undefined;
+    const snapshot = try control.writeViewFixture(&storage, .{ .task_id = task_id });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+    defer parsed.deinit();
+    const task = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+    const pending = task.get("pendingUi").?;
+    const media = task.get("runs").?.array.items[0].object.get("fileReferences").?.object.get("media").?.array.items;
+    if (pending != .null) try std.testing.expectEqualStrings("DeliverFile", pending.object.get("tool").?.string);
+    return .{
+        .delivery_request = if (pending == .null) null else try std.fmt.parseInt(u64, pending.object.get("requestId").?.string, 10),
+        .anchored_video = media.len == 1 and media[0].object.get("generatedVideo").?.bool and media[0].object.get("presentationAnchor").? == .object,
+    };
+}
+
+fn checkParkedVideoApproval(control: *image_product.control_api.Runtime, task_id: u64, first_request: u64, wake: *std.Io.Event) !void {
+    const task = control.testTask(task_id).?;
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+
+    // Withhold Product's drain until the real worker parks DeliverFile and
+    // its preceding events have arrived. Link wakes drive this rendezvous.
+    const delivery_id = parked: while (true) {
+        wake.reset();
+        if (access.pendingUiObservation()) |observed| {
+            if (observed.request_id != first_request and observed.events_forwarded) break :parked observed.request_id;
+        }
+        try wake.waitTimeout(std.testing.io, video_test_timeout);
+    };
+    const backlog = control.agent_runtime.pendingEventCount(task.runtime.routeId());
+    try std.testing.expect(backlog > 0);
+    control.syncLifecycle();
+    const before = try readVideoTaskPage(control, task_id);
+    try std.testing.expect(before.delivery_request == null and !before.anchored_video);
+
+    // Release exactly one event per drain. Inspect each resulting task page,
+    // including the first one that offers the second approval.
+    for (0..backlog) |_| {
+        try control.drainAgentEvents();
+        const page = try readVideoTaskPage(control, task_id);
+        if (page.delivery_request) |id| {
+            try std.testing.expectEqual(delivery_id, id);
+            try std.testing.expect(page.anchored_video);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
 fn expectProductVideoDelivery(over_link: bool) !void {
     var h: Harness = undefined;
     try h.init("video-product", .{});
@@ -2517,7 +2582,12 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 };
+    var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 };
+    if (over_link) {
+        limits.max_events_per_drain = 1;
+        limits.max_event_drain_ns = std.math.maxInt(u64);
+    }
+    var wake: std.Io.Event = .unset;
     var execution: @import("app_execution_client").Owner = undefined;
     const port = if (over_link) remote: {
         try execution.init(std.testing.io, std.testing.allocator, .{
@@ -2526,11 +2596,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
             .queue_limits = .{},
             .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
             // The test drives the window event loop below.
-            .wake = .{ .context = null, .notify_fn = struct {
-                fn notify(_: ?*anyopaque) agent.EventReadyNotification {
-                    return .scheduled;
-                }
-            }.notify },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
         });
         break :remote execution.runtimePort();
     } else h.runtime.runtimePort();
@@ -2585,14 +2651,12 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     defer if (saved_path) |path| std.testing.allocator.free(path);
     var previous_request: ?u64 = null;
     var approvals: usize = 0;
-    var renewed = false;
+
     for (0..10_000) |_| {
         try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
-        var access = try task.runtime.acquireAccess();
-        defer access.deinit();
-        if (access.pendingUiObservation()) |request| if (previous_request != request.request_id) {
-            try std.testing.expectEqual(run_id, request.run_id);
+        const request_id = task.runtime.pending_ui_request_id;
+        if (request_id != 0 and previous_request != request_id) {
             try std.testing.expect(run.outputs[0] == null);
             try std.testing.expect(!delivery.reader.entered.load(.acquire));
             try std.testing.expect(run.video_execution != null);
@@ -2601,30 +2665,26 @@ fn expectProductVideoDelivery(over_link: bool) !void {
                 1 => {
                     saved_path = try onlyVideoPath(&h);
                     try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
-                    var inline_storage: [256 * 1024]u8 = undefined;
-                    const inline_snapshot = try control.writeViewFixture(&inline_storage, .{ .task_id = task_id });
-                    try std.testing.expect(std.mem.indexOf(u8, inline_snapshot, "\"generatedVideo\":true,\"presentationAnchor\":{") != null);
+                    const page = try readVideoTaskPage(&control, task_id);
+                    try std.testing.expectEqual(request_id, page.delivery_request);
+                    try std.testing.expect(page.anchored_video);
                 },
                 else => return error.TestUnexpectedResult,
             }
-            try control.respondUi(task_id, run_id, request.request_id, .{ .permission = .allow_once });
-            previous_request = request.request_id;
+            try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+            previous_request = request_id;
             approvals += 1;
-        };
-        if (!renewed and approvals == 1) {
-            const trace = try h.trace();
-            defer std.testing.allocator.free(trace);
-            if (count(trace, "video_create") == 1) {
+            if (approvals == 1) {
+                try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
                 try image_product.rotateCredential(&accounts, &platform, &coordinator);
                 try std.testing.expectEqual(@as(usize, 1), run.video_execution.?.authorization.versions.items.len);
                 try std.testing.expectEqualStrings("synthetic-dialogue-key", task.runtime.executionConst().?.secret);
-                renewed = true;
+                if (over_link) try checkParkedVideoApproval(&control, task_id, request_id, &wake);
             }
         }
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), approvals);
-    try std.testing.expect(renewed);
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(image_product.task_api.RunOutcome.completed, terminal.outcome);
     try std.testing.expect(run.video_execution == null and run.file_delivery == null);
