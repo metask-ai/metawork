@@ -485,6 +485,11 @@ function startHttp() {
             transport: "http",
             direction: "response",
             message: rpcResponse,
+            emptyMarkerOnToolResult:
+              message.method === "tools/call" &&
+              rpcResponse.result?.isError === false
+                ? request.headers["x-legacy-marker"] === ""
+                : undefined,
           });
           if (options.framing === "ping") {
             const ping = {

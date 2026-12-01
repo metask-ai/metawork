@@ -4200,7 +4200,7 @@ fn validateResolvedServerCredentials(
         for (server.transport.headers) |entry| {
             const locator = entry.credential_ref orelse return .unusable;
             const secret = resolvedCredential(credentials, locator) orelse return .unusable;
-            if (!validHttpHeaderCredential(std.mem.trim(u8, secret, " \t"))) return .unusable;
+            if (storedStaticHeaderValue(secret) == null) return .unusable;
             if (try appendUniqueSecret(allocator, &unique_secrets, secret)) {
                 total_bytes = std.math.add(usize, total_bytes, secret.len) catch
                     return .capacity_exceeded;
@@ -4282,6 +4282,13 @@ fn validEncodedOauthSecret(value: []const u8) bool {
 
 pub fn validHttpHeaderCredential(value: []const u8) bool {
     return value.len != 0 and http_contract.validHeaderValue(value);
+}
+
+/// Legacy static credentials containing only SP/HTAB sent a present, empty field.
+pub fn storedStaticHeaderValue(stored: []const u8) ?[]const u8 {
+    if (stored.len == 0) return null;
+    const value = std.mem.trim(u8, stored, " \t");
+    return if (http_contract.validHeaderValue(value)) value else null;
 }
 
 fn secureFree(allocator: std.mem.Allocator, bytes: []u8) void {
@@ -7566,6 +7573,9 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
     var padded = " replacement\t".*;
     try std.testing.expect((try management.prepareCaptureStaticSecret(5, .{ .server_id = "remote", .slot_name = "Authorization", .secret = &padded })) == .rejected);
     try std.testing.expect(std.mem.allEqual(u8, &padded, 0));
+    var whitespace_only = " \t ".*;
+    try std.testing.expect((try management.prepareCaptureStaticSecret(5, .{ .server_id = "remote", .slot_name = "Authorization", .secret = &whitespace_only })) == .rejected);
+    try std.testing.expect(std.mem.allEqual(u8, &whitespace_only, 0));
     var capture = switch (try management.prepareCaptureStaticSecret(5, .{
         .server_id = "remote",
         .slot_name = "Authorization",

@@ -2049,31 +2049,29 @@ fn createHttpOwner(
     context.custom_headers = try owned.alloc(std.http.Header, server.transport.headers.len);
     const installation_secret_count = if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
     const private_secret_count = if (server.transport.sensitive_endpoint) |endpoint| 1 + endpoint.secret_parts.len else 0;
-    context.secret_values = try owned.alloc([]u8, server.transport.headers.len + private_secret_count + installation_secret_count);
-    for (context.secret_values) |*secret| secret.* = &.{};
-    errdefer for (context.secret_values) |secret|
-        if (secret.len != 0) std.crypto.secureZero(u8, secret);
+    var secrets = try std.ArrayList([]u8).initCapacity(owned, server.transport.headers.len + private_secret_count + installation_secret_count);
+    errdefer for (secrets.items) |secret| std.crypto.secureZero(u8, secret);
     if (server.transport.sensitive_endpoint) |endpoint| {
-        context.secret_values[server.transport.headers.len] = @constCast(context.url);
-        for (endpoint.secret_parts, 0..) |part, i| {
+        secrets.appendAssumeCapacity(@constCast(context.url));
+        for (endpoint.secret_parts) |part| {
             if (part >= endpoint.credential_refs.len) return error.InvalidConfig;
             const value = resolvedCredential(preparation, endpoint.credential_refs[part]) orelse return error.InvalidConfig;
-            context.secret_values[server.transport.headers.len + 1 + i] = try owned.dupe(u8, value);
+            secrets.appendAssumeCapacity(try owned.dupe(u8, value));
         }
     }
-    for (server.transport.headers, context.custom_headers, context.secret_values[0..server.transport.headers.len]) |source, *header, *secret_value| {
+    for (server.transport.headers, context.custom_headers) |source, *header| {
         const locator = source.credential_ref orelse return error.InvalidConfig;
         const stored = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        const secret = std.mem.trim(u8, stored, " \t");
-        if (!mcp_configuration.validHttpHeaderCredential(secret))
-            return error.InvalidConfig;
-        secret_value.* = try owned.dupe(u8, secret);
+        const value = mcp_configuration.storedStaticHeaderValue(stored) orelse return error.InvalidConfig;
+        const header_value = try owned.dupe(u8, value);
+        // An empty field has no credential bytes to match in a response.
+        if (header_value.len != 0) secrets.appendAssumeCapacity(header_value);
         header.* = .{
             .name = try owned.dupe(u8, source.name),
-            .value = secret_value.*,
+            .value = header_value,
         };
     }
-    if (server.installation) |operation| for (operation.credentials, 0..) |slot, i| {
+    if (server.installation) |operation| for (operation.credentials) |slot| {
         const locator = slot.credential_ref orelse return error.InvalidConfig;
         const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
         // An installation may frame a stored token with a prefix and suffix.
@@ -2082,8 +2080,9 @@ fn createHttpOwner(
         const guarded = for (context.custom_headers) |header| {
             if (token.len != 0 and std.mem.indexOf(u8, header.value, token) != null) break token;
         } else value;
-        context.secret_values[server.transport.headers.len + private_secret_count + i] = try owned.dupe(u8, guarded);
+        secrets.appendAssumeCapacity(try owned.dupe(u8, guarded));
     };
+    context.secret_values = secrets.items;
     if (server.auth.oauth) |oauth| {
         const grant = oauth.grant orelse return error.InvalidConfig;
         const stored = resolvedCredential(

@@ -2887,23 +2887,23 @@ fn expectMcpProductAdmission(protocol_version: []const u8, transport: agent.McpT
 }
 
 fn expectMcpProductAdmissionCase(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace) !void {
-    try expectMcpProductAdmissionWithAuth(protocol_version, transport, race, false);
+    try expectMcpProductAdmissionWithAuth(protocol_version, transport, race, .none);
 }
 
 test "static HTTP header and STDIO env reach a new Product Task real MCP call" {
-    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, true);
-    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .expiry, true);
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .static);
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .expiry, .static);
 }
 
-fn verifyProtectedHttpDraft(workbench: *product_control.Runtime, registry: *DurableRegistry, endpoint: []const u8) !mcp_configuration.CreateResult {
+test "a saved whitespace-only static header reaches tools/call as a present empty field after restart" {
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .legacy_empty_header);
+}
+
+fn verifyProtectedHttpDraft(workbench: *product_control.Runtime, registry: *DurableRegistry, endpoint: []const u8, header: mcp_configuration.HttpDraftHeader) !mcp_configuration.CreateResult {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
-    const header = "Bearer mcp-static-fixture-secret";
-    var draft = try workbench.prepareMcpHttpDraftCreate(0, "Deterministic HTTP", endpoint, &.{.{
-        .name = "Authorization",
-        .value = header,
-    }});
+    var draft = try workbench.prepareMcpHttpDraftCreate(0, "Deterministic HTTP", endpoint, &.{header});
     defer draft.deinit();
     if (draft != .prepared) return error.TestUnexpectedResult;
     var candidate = (try draft.prepared.httpDraftPreparation(product_mcp_limits)) orelse return error.TestUnexpectedResult;
@@ -2925,12 +2925,15 @@ fn verifyProtectedHttpDraft(workbench: *product_control.Runtime, registry: *Dura
     try std.testing.expectEqual(@as(usize, 0), registry.credential_len);
     const port = workbench.mcpManagementPort();
     const result = try port.commit_http_draft_fn(port.context, 0, &draft);
-    try std.testing.expectEqualStrings(header, registry.credential[0..registry.credential_len]);
-    try std.testing.expect(std.mem.indexOf(u8, registry.storage[0..registry.len], header) == null);
+    try std.testing.expectEqualStrings(header.value, registry.credential[0..registry.credential_len]);
+    try std.testing.expect(std.mem.indexOf(u8, registry.storage[0..registry.len], header.value) == null);
     return result;
 }
 
-fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace, static_auth: bool) !void {
+const AdmissionAuth = enum { none, static, legacy_empty_header };
+
+fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace, auth: AdmissionAuth) !void {
+    const static_auth = auth != .none;
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -2947,7 +2950,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     const gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/publication", .{root_storage[0..root_len]});
     defer std.testing.allocator.free(gate);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.release", .data = "release" });
-    var fixture = try HttpFixture.startWithBearer(protocol_version, "json", trace_path, 2_000, "text", gate, 0, if (static_auth and transport == .streamable_http) "mcp-static-fixture-secret" else "");
+    var fixture = try HttpFixture.startWithBearer(protocol_version, "json", trace_path, 2_000, "text", gate, 0, if (auth == .static and transport == .streamable_http) "mcp-static-fixture-secret" else "");
     defer fixture.deinit();
     const registry_storage = try std.testing.allocator.alloc(
         u8,
@@ -3005,6 +3008,10 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         &initial_workbench,
         initial_runtime,
     );
+    const draft_header: mcp_configuration.HttpDraftHeader = if (auth == .legacy_empty_header)
+        .{ .name = "X-Legacy-Marker", .value = "seed-marker" }
+    else
+        .{ .name = "Authorization", .value = "Bearer mcp-static-fixture-secret" };
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
         if (transport == .stdio) (try initial_workbench.createMcpStdioServer(0, .{
@@ -3015,7 +3022,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             .arguments = if (static_auth) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env" } else &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000" },
             .auth_mode = if (static_auth) .static else .none,
             .environment_names = if (static_auth) &.{"MCP_FIXTURE_TOKEN"} else &.{},
-        })).outcome else if (static_auth) (try verifyProtectedHttpDraft(&initial_workbench, &durable_registry, fixture.endpoint)).outcome else (try initial_workbench.createMcpHttpServer(0, .{
+        })).outcome else if (static_auth) (try verifyProtectedHttpDraft(&initial_workbench, &durable_registry, fixture.endpoint, draft_header)).outcome else (try initial_workbench.createMcpHttpServer(0, .{
             .display_name = "Deterministic HTTP",
             .negotiation = if (std.mem.eql(u8, protocol_version, "2026-07-28")) "modern_only" else "automatic",
             .timeout_ms = 2000,
@@ -3045,9 +3052,15 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     shutdownProduct(&initial_workbench, initial_runtime);
     initial_product_live = false;
 
+    if (auth == .legacy_empty_header) {
+        var empty_vault: DurableRegistry = .{ .storage = &.{} };
+        var missing = try mcp_configuration.prepare(std.testing.allocator, durable_registry.storage[0..durable_registry.len], true, false, empty_vault.resolver(), product_mcp_limits);
+        defer missing.deinit();
+        try std.testing.expectEqual(.needs_authentication, missing.server_states[0]);
+    }
     if (static_auth and transport == .streamable_http) {
         // An old vault entry contains the complete user-supplied header.
-        const stored = " \tBearer mcp-static-fixture-secret\t ";
+        const stored: []const u8 = if (auth == .legacy_empty_header) " \t " else " \tBearer mcp-static-fixture-secret\t ";
         @memcpy(durable_registry.credential[0..stored.len], stored);
         durable_registry.credential_len = stored.len;
     }
@@ -3061,6 +3074,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     );
     var restarted_preparation_owned = true;
     errdefer if (restarted_preparation_owned) restarted_preparation.deinit();
+    try std.testing.expectEqual(.eligible, restarted_preparation.server_states[0]);
     var runtime_build = try mcp_platform.buildRuntime(
         std.testing.io,
         std.testing.allocator,
@@ -3187,6 +3201,8 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(4 * 1024 * 1024));
         defer std.testing.allocator.free(trace);
         try std.testing.expect(std.mem.indexOf(u8, trace, "tools/call") != null);
+        if (auth == .legacy_empty_header)
+            try std.testing.expect(std.mem.indexOf(u8, trace, "\"emptyMarkerOnToolResult\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, trace, "mcp-static-fixture-secret") == null);
         return;
     }
