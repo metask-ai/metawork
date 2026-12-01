@@ -32,16 +32,61 @@ const Text = struct {
     }
 };
 
-const Parsed = struct { id: ?Id = null, method: ?Text = null };
+const Parsed = struct {
+    id: ?Id = null,
+    method: ?Text = null,
+    params: ?[]const u8 = null,
+};
+
+pub const max_method_bytes = 256;
+pub const max_name_bytes = 4096;
+pub const RequestMetadata = struct { method: []const u8, name: ?[]const u8 };
+
+/// Decode just the fields mirrored by the modern HTTP transport. The returned
+/// slices borrow the caller's buffers through the synchronous HTTP effect.
+pub fn requestMetadata(bytes: []const u8, method_buf: *[max_method_bytes]u8, name_buf: *[max_name_bytes]u8) Error!RequestMetadata {
+    var method_writer = std.Io.Writer.fixed(method_buf);
+    const parsed = try parse(bytes, &method_writer);
+    const method = method_writer.buffered();
+    if (method.len == 0) return error.InvalidEnvelope;
+    const field = if (std.mem.eql(u8, method, "tools/call") or std.mem.eql(u8, method, "prompts/get"))
+        "name"
+    else if (std.mem.eql(u8, method, "resources/read"))
+        "uri"
+    else
+        return .{ .method = method, .name = null };
+    const params = parsed.params orelse return error.InvalidEnvelope;
+    return .{ .method = method, .name = try namedParameter(params, field, name_buf) };
+}
+
+fn namedParameter(params: []const u8, field: []const u8, buffer: []u8) Error![]const u8 {
+    var stack: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&stack);
+    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), params);
+    defer scanner.deinit();
+    if ((scanner.next() catch return error.InvalidEnvelope) != .object_begin) return error.InvalidEnvelope;
+
+    var writer = std.Io.Writer.fixed(buffer);
+    var found = false;
+    while ((scanner.peekNextTokenType() catch return error.InvalidEnvelope) != .object_end) {
+        if ((try text(&scanner, null)).eql(field)) {
+            if (found) return error.InvalidEnvelope;
+            _ = try text(&scanner, &writer);
+            found = true;
+        } else try skip(&scanner);
+    }
+    if (!found) return error.InvalidEnvelope;
+    return writer.buffered();
+}
 
 pub fn requestId(bytes: []const u8) Error!Id {
-    const value = try parse(bytes);
+    const value = try parse(bytes, null);
     if (value.method == null) return error.InvalidEnvelope;
     return value.id orelse error.InvalidEnvelope;
 }
 
 pub fn classify(bytes: []const u8, expected: Id) Error!Message {
-    const value = try parse(bytes);
+    const value = try parse(bytes, null);
     if (value.method) |method| {
         const id = value.id orelse return .notification;
         if (method.eql("ping")) return .{ .ping = id };
@@ -52,7 +97,7 @@ pub fn classify(bytes: []const u8, expected: Id) Error!Message {
     return .response;
 }
 
-fn parse(bytes: []const u8) Error!Parsed {
+fn parse(bytes: []const u8, method_writer: ?*std.Io.Writer) Error!Parsed {
     // Scanner stack and decoded fragments never scale with result contents.
     var storage: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
@@ -63,14 +108,14 @@ fn parse(bytes: []const u8) Error!Parsed {
     var version_seen = false;
     var id_seen = false;
     while ((scanner.peekNextTokenType() catch return error.InvalidEnvelope) != .object_end) {
-        const key = try text(&scanner);
+        const key = try text(&scanner, null);
         if (key.eql("id")) {
             if (id_seen) return error.InvalidEnvelope;
             id_seen = true;
             const start = scanner.cursor;
             switch (scanner.peekNextTokenType() catch return error.InvalidEnvelope) {
                 .string => {
-                    const value = try text(&scanner);
+                    const value = try text(&scanner, null);
                     result.id = .{ .value = .{ .string = value.digest }, .raw = literal(bytes[start..scanner.cursor]) };
                 },
                 .number => {
@@ -82,9 +127,15 @@ fn parse(bytes: []const u8) Error!Parsed {
             }
         } else if (key.eql("method")) {
             if (result.method != null) return error.InvalidEnvelope;
-            result.method = try text(&scanner);
+            result.method = try text(&scanner, method_writer);
+        } else if (method_writer != null and key.eql("params")) {
+            // params may precede method; retain its span until the method selects a field.
+            if (result.params != null) return error.InvalidEnvelope;
+            const start = scanner.cursor;
+            try skip(&scanner);
+            result.params = literal(bytes[start..scanner.cursor]);
         } else if (key.eql("jsonrpc")) {
-            if (version_seen or !(try text(&scanner)).eql("2.0")) return error.InvalidEnvelope;
+            if (version_seen or !(try text(&scanner, null)).eql("2.0")) return error.InvalidEnvelope;
             version_seen = true;
         } else try skip(&scanner);
     }
@@ -97,22 +148,19 @@ fn literal(bytes: []const u8) []const u8 {
     return std.mem.trim(u8, bytes, " \t\r\n:");
 }
 
-fn text(scanner: *std.json.Scanner) Error!Text {
+fn text(scanner: *std.json.Scanner, writer: ?*std.Io.Writer) Error!Text {
     if ((scanner.peekNextTokenType() catch return error.InvalidEnvelope) != .string) return error.InvalidEnvelope;
     var hash = Hash.init(.{});
     while (true) {
-        switch (scanner.next() catch return error.InvalidEnvelope) {
-            .string => |value| {
-                hash.update(value);
-                break;
-            },
-            .partial_string => |value| hash.update(value),
-            .partial_string_escaped_1 => |value| hash.update(&value),
-            .partial_string_escaped_2 => |value| hash.update(&value),
-            .partial_string_escaped_3 => |value| hash.update(&value),
-            .partial_string_escaped_4 => |value| hash.update(&value),
+        const token = scanner.next() catch return error.InvalidEnvelope;
+        const fragment = switch (token) {
+            .string, .partial_string => |value| value,
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |*value| value[0..],
             else => return error.InvalidEnvelope,
-        }
+        };
+        hash.update(fragment);
+        if (writer) |output| output.writeAll(fragment) catch return error.InvalidEnvelope;
+        if (token == .string) break;
     }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -155,6 +203,39 @@ pub const Budget = struct {
         return true;
     }
 };
+
+test "outbound HTTP metadata selects just its source field independent of key order" {
+    var method: [max_method_bytes]u8 = undefined;
+    var name: [max_name_bytes]u8 = undefined;
+    const rpc =
+        \\{"params":{"arguments":{"name":"nested"},"uri":57,"n\u0061me":"a\u000ab"},"jsonrpc":"2.0","method":"tools\/call","id":1}
+    ;
+    const fields = try requestMetadata(rpc, &method, &name);
+    try std.testing.expectEqualStrings("tools/call", fields.method);
+    try std.testing.expectEqualStrings("a\nb", fields.name.?);
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"params\":{\"name\":{}},\"method\":\"tools/list\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}",
+    }) |bytes| try std.testing.expect((try requestMetadata(bytes, &method, &name)).name == null);
+}
+
+test "outbound HTTP metadata rejects missing ambiguous and oversized fields" {
+    var method: [max_method_bytes]u8 = undefined;
+    var name: [max_name_bytes]u8 = undefined;
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        "{\"jsonrpc\":\"2.0\",\"method\":1}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ "a" ** (max_method_bytes + 1) ++ "\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"resources/read\",\"params\":{\"name\":\"other\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"resources/read\",\"params\":null}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":7}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"name\":\"b\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{},\"params\":{\"name\":\"b\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"prompts/get\",\"params\":{\"name\":\"" ++ "x" ** (max_name_bytes + 1) ++ "\"}}",
+    }) |bytes| try std.testing.expectError(error.InvalidEnvelope, requestMetadata(bytes, &method, &name));
+    const full = try requestMetadata("{\"jsonrpc\":\"2.0\",\"params\":{\"name\":\"" ++ "x" ** max_name_bytes ++ "\"},\"method\":\"tools/call\"}", &method, &name);
+    try std.testing.expectEqual(max_name_bytes, full.name.?.len);
+}
 
 test "envelope routes exact ids and ping without decoding result semantics" {
     const id = try requestId("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1}");

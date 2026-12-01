@@ -429,6 +429,16 @@ fn activateHttpFixture(protocol_version: []const u8, framing: []const u8) !void 
         else => return error.TestUnexpectedResult,
     };
     defer activation.deinit();
+    if (std.mem.eql(u8, protocol_version, "2026-07-28") and std.mem.eql(u8, framing, "ping")) {
+        try std.testing.expectEqual(agent.McpActivationState.unavailable, activation.state());
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, "http-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(trace);
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\"direction\":\"ping\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\"direction\":\"pong\"") == null);
+        // Any attempted modern pong would itself be rejected by the strict fixture.
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\"direction\":\"header_mismatch\"") == null);
+        return;
+    }
     try std.testing.expectEqual(agent.McpActivationState.ready, activation.state());
     try std.testing.expectEqual(@as(usize, 1), activation.catalogTools().len);
     try std.testing.expectEqualStrings("echo", activation.catalogTools()[0].name);
@@ -662,6 +672,10 @@ test "canonical AgentCore negotiates 2026 Streamable HTTP JSON framing" {
     try activateHttpFixture("2026-07-28", "json");
 }
 
+test "canonical AgentCore rejects an independent server ping on modern Streamable HTTP" {
+    try activateHttpFixture("2026-07-28", "ping");
+}
+
 test "canonical AgentCore negotiates 2025 Streamable HTTP SSE framing" {
     try activateHttpFixture("2025-11-25", "sse");
 }
@@ -732,11 +746,11 @@ test "canonical AgentCore AUTO downgrades a bare HTTP 400 probe" {
 }
 
 test "canonical AgentCore executes a selected Streamable HTTP tool" {
-    try expectSelectedHttpToolResult("text", "json");
+    try expectSelectedHttpToolResult("2026-07-28", "text", "json");
 }
 
 test "canonical AgentCore preserves MCP image payload as opaque tool-result text" {
-    try expectSelectedHttpToolResult("image", "json");
+    try expectSelectedHttpToolResult("2026-07-28", "image", "json");
 }
 
 test "canonical MCP allow once asks again for identical calls across Runs" {
@@ -2375,7 +2389,7 @@ fn runWithPermission(runtime: *agent.Runtime, session: *agent.Session, run_id: u
     return .{ .terminal = work.result.?, .answers = answers };
 }
 
-fn expectSelectedHttpToolResult(result_kind: []const u8, framing: []const u8) !void {
+fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, framing: []const u8) !void {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -2389,9 +2403,9 @@ fn expectSelectedHttpToolResult(result_kind: []const u8, framing: []const u8) !v
         "{s}/execution-trace.jsonl",
         .{root_storage[0..root_len]},
     );
-    var fixture = try HttpFixture.startWithResult("2026-07-28", framing, trace_path, 60_000, result_kind);
+    var fixture = try HttpFixture.startWithResult(version, framing, trace_path, 60_000, result_kind);
     defer fixture.deinit();
-    var preparation = try prepareHttpFixture(fixture.endpoint, "2026-07-28");
+    var preparation = try prepareHttpFixture(fixture.endpoint, version);
     defer preparation.deinit();
     var runtime_build = try mcp_platform.buildRuntime(
         std.testing.io,
@@ -2536,7 +2550,7 @@ fn expectSelectedHttpToolResult(result_kind: []const u8, framing: []const u8) !v
     };
     var current_owned = true;
     defer if (current_owned) current.deinit();
-    var current_preparation = try prepareHttpFixture(fixture.endpoint, "2026-07-28");
+    var current_preparation = try prepareHttpFixture(fixture.endpoint, version);
     var preparation_owned = true;
     defer if (preparation_owned) current_preparation.deinit();
     const current_registry = &current_preparation.registry.?;
@@ -4132,11 +4146,11 @@ test "canonical MCP STDIO routes notifications and replies ping before resuming"
 }
 
 test "canonical MCP SSE interleaving preserves tool envelope permission counts and RPC counts" {
-    try expectSelectedHttpToolResult("text", "interleaved");
+    try expectSelectedHttpToolResult("2026-07-28", "text", "interleaved");
 }
 
 test "canonical MCP SSE waits for pong before original tool response with exact permission and RPC counts" {
-    try expectSelectedHttpToolResult("text", "ping");
+    try expectSelectedHttpToolResult("2025-11-25", "text", "ping");
 }
 
 test "canonical MCP timeout bounds each RPC rather than the complete configuration apply" {

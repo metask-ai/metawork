@@ -298,7 +298,7 @@ Product MCP 拥有容量一的进程内安装提议信箱与主线程待处理�
 
 #### 连接配置、凭据与持久化
 
-STDIO 配置只接受可执行文件、argv、可选 cwd、environment name 与对应 secret slot；不提供 shell string、命令替换、credential argv 或整个进程环境继承。Host 只从启动环境复制非敏感 executable search path，并在绝对 command 前置其所在目录，以支持 `/usr/bin/env` shebang 和 bare executable lookup；该 `PATH` 与 Windows `SystemRoot` 是不可由用户 environment slot 覆盖的受控基线，其他变量一律不继承。Streamable HTTP 配置只接受 endpoint、auth mode 和有界 header name；endpoint 只允许原始 authority 被完整、无歧义解析的 HTTP 或 HTTPS 地址，任何主机均可使用 HTTP，允许原样保留 query，禁止 userinfo、fragment、authority percent encoding、空白、控制字符和反斜杠。
+STDIO 配置只接受可执行文件、argv、可选 cwd、environment name 与对应 secret slot；不提供 shell string、命令替换、credential argv 或整个进程环境继承。Host 只从启动环境复制非敏感 executable search path，并在绝对 command 前置其所在目录，以支持 `/usr/bin/env` shebang 和 bare executable lookup；该 `PATH` 与 Windows `SystemRoot` 是不可由用户 environment slot 覆盖的受控基线，其他变量一律不继承。Streamable HTTP 配置只接受 endpoint、auth mode 和有界 header name；endpoint 只允许原始 authority 被完整、无歧义解析的 HTTP 或 HTTPS 地址，任何主机均可使用 HTTP，允许原样保留 query，禁止 userinfo、fragment、authority percent encoding、空白、控制字符和反斜杠。新增或编辑服务时拒绝占用协议保留头名的配置。升级后，已保存的冲突服务保留原记录和凭据引用，单独标为配置无效，修正后可重新加载。协议头归属见 [AgentCore 集成契约](agentcore-integration.md#3-执行与恢复边界)。
 
 Renderer 可以提交公开配置，并通过普通 password input 临时采集用户显式填写的 static secret 与 OAuth client secret，经专用 typed command 交给 Host 写入独立系统 credential service；输入生命周期与提交边界遵守 [Renderer Bridge 合同](renderer-bridge-contract.md#mcp-服务与安装)。
 

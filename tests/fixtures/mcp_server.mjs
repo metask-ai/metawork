@@ -406,8 +406,31 @@ function startHttp() {
           message.method === "initialize" &&
           message.params?.protocolVersion === "2025-11-25" &&
           protocolHeader === "2025-11-25";
-        if (protocolHeader !== options.protocolVersion && !classicOffer)
+        // An older endpoint rejects a modern discovery probe before it can negotiate.
+        if (
+          message.method === "server/discover" &&
+          options.protocolVersion !== "2026-07-28"
+        )
           throw new Error("unexpected MCP protocol header");
+        if (
+          (protocolHeader !== options.protocolVersion && !classicOffer) ||
+          !validPostHeaders(request.headers, message, protocolHeader)
+        ) {
+          trace({
+            transport: "http",
+            direction: "header_mismatch",
+            method: message.method,
+          });
+          response.writeHead(400, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id ?? null,
+              error: { code: -32020, message: "Header mismatch" },
+            }),
+          );
+          return;
+        }
         trace({
           transport: "http",
           direction: "request",
@@ -774,6 +797,51 @@ function modernResult(value) {
       },
     },
   };
+}
+
+function validPostHeaders(headers, message, version) {
+  const accept = (headers.accept ?? "")
+    .split(",")
+    .map((type) => type.trim().toLowerCase());
+  if (
+    !accept.includes("application/json") ||
+    !accept.includes("text/event-stream") ||
+    headers["content-type"] !== "application/json"
+  )
+    return false;
+  if (version !== "2026-07-28")
+    return (
+      headers["mcp-method"] === undefined && headers["mcp-name"] === undefined
+    );
+  if (
+    typeof message.method !== "string" ||
+    headers["mcp-method"] !== message.method
+  )
+    return false;
+  if (
+    Object.hasOwn(message, "id") &&
+    message.params?._meta?.["io.modelcontextprotocol/protocolVersion"] !==
+      version
+  )
+    return false;
+  const field = {
+    "tools/call": "name",
+    "prompts/get": "name",
+    "resources/read": "uri",
+  };
+  if (!Object.hasOwn(field, message.method))
+    return headers["mcp-name"] === undefined;
+  const value = message.params?.[field[message.method]];
+  if (typeof value !== "string") return false;
+  const encoded =
+    /[^\x20-\x7e]|^ | $/.test(value) ||
+    (value.startsWith("=?base64?") && value.endsWith("?="));
+  return (
+    headers["mcp-name"] ===
+    (encoded
+      ? "=?base64?" + Buffer.from(value).toString("base64") + "?="
+      : value)
+  );
 }
 
 function requireModernMetadata(message) {
