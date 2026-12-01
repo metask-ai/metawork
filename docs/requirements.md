@@ -107,7 +107,7 @@ Scheduled Task 是持久自动化定义，独立描述“做什么、何时触�
 - automatic root 设置只影响修改后新建的 Task；已存在的 Workspace、Task、Run、Session、checkpoint 和历史记录继续引用创建时的 canonical root，不迁移、不扫描、不删除也不猜测旧目录。Scheduled occurrence 在每次触发时使用当时已提交的 effective root；
 - 任一历史 Automatic Workspace 的精确 canonical root 都不能重新注册为 Manual Workspace；当前 effective automatic root 及其子目录也是保留命名空间。custom root 不得等于既有 Manual Workspace，不得等于或位于任一既有 Automatic Workspace 内；它可以是既有 Automatic Workspace 的祖先。用户通过原生 picker 明确选择 automatic root 的祖先仍只取得该 Manual Workspace authority，不因此获得 strict isolation；
 - Product 投影 必须把 Workspace 作为独立对象发布，至少包含稳定 identity、kind、显示名称、规范路径、当前授权状态和可汇总的 Task 信号；每个被 Task 引用的 Automatic Workspace 必须出现在同一 canonical snapshot；
-- New task 工作目录候选来自全部已登记的 Manual Workspace，与是否有项目入口无关；最近使用与重新授权不能依赖 Renderer 从 Task 列表猜测。Automatic Workspace 不进入普通目录候选，但其 owning Task 仍可导航；
+- New task 工作目录菜单中的已有目录与侧栏项目列表共用同一组已登记项目。其他本地目录可通过文件夹选择器选中，选择结果保存在当前草稿中。最近使用与重新授权以 Workspace 投影为准。Automatic Workspace 的 owning Task 仍可导航；
 - New task 工作目录控件负责选择、登记和重新授权 Manual Workspace，保持其现有项目入口状态。Automatic Workspace 上级目录仍由独立全局存储策略设置。设置覆盖主界面内容区，保留窗口壳层和底层内容的挂载，关闭后恢复原 Task、草稿、滚动和焦点；Renderer 不维护全局 active Workspace 镜像；
 - 侧栏“添加项目”经 Host 原生 picker 登记或恢复目录并显式建立项目入口，零项目时仍可用。入口跨重启保存，移除只隐藏分组并释放项目入口名额，保留目录登记、Task 归属、授权、Run 和 Session；再次添加同一 canonical 目录或首次发送使用该目录的新 Task 时恢复分组。仅选择工作目录不建立或恢复入口。项目入口与已登记 Manual 目录分别限额，项目目录也消耗目录名额；目录登记达到上限时仍可选用已登记的目录。固定不变式为有项目入口就有目录登记：撤销目录授权成功时一并移除其入口、释放目录名额，Task 的项目归属仍保留。撤销只收口实际使用该目录的 Task，同项目但工作在其他有效目录的 Task 继续从“最近”访问；失败保留登记与当时入口状态。Automatic Workspace 仍随 owning Task 管理；
 - 用户可以从项目菜单打开其默认目录，从 Task 信息打开该 Task 的实际 Manual 工作目录。系统文件管理器直接进入目录，不切换 Task、不改变授权或历史；只允许打开当前可用且未脱敏的已授权 Manual Workspace，目录缺失、身份变化或系统打开失败须明确反馈，不自动重试；

@@ -1947,7 +1947,7 @@ export default function App() {
   const composerWorkspace = snapshot.workspaces.find(
     (workspace) => workspace.id === composerWorkspaceId,
   );
-  const composerWorkspaceLabel =
+  const composerWorkspaceTitle =
     composerWorkspace?.canonicalRoot || t("workspace.select");
   const newTaskWorkspaceReady = draftDirectoryId
     ? composerWorkspace?.authorization === "available"
@@ -3287,10 +3287,9 @@ export default function App() {
     if (!beginDraftContextChange()) return;
     if (
       workspaceId !== automaticWorkspaceOptionId &&
-      !snapshot.workspaces.some(
+      !projects.some(
         (workspace) =>
           workspace.id === workspaceId &&
-          workspace.kind === "manual" &&
           workspace.authorization === "available",
       )
     )
@@ -5579,8 +5578,10 @@ export default function App() {
           composerWorkspace &&
           composerWorkspace.authorization !== "available",
         )}
-        workspaceLabel={composerWorkspaceLabel}
-        workspaceTitle={composerWorkspaceLabel}
+        workspaceLabel={
+          composerWorkspace?.displayName || composerWorkspaceTitle
+        }
+        workspaceTitle={composerWorkspaceTitle}
         workspaceDiagnostic={composerCatalogFeedback?.diagnostic}
         workspaceNotice={
           workspaceSelectionFeedback?.tone === "attention" &&
@@ -5617,13 +5618,11 @@ export default function App() {
             disabled:
               Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
-          ...snapshot.workspaces
-            .filter((workspace) => workspace.kind === "manual")
-            .map((workspace) => ({
-              id: workspace.id,
-              label: workspace.displayName || workspace.canonicalRoot,
-              authorization: workspace.authorization,
-            })),
+          ...projects.map((workspace) => ({
+            id: workspace.id,
+            label: workspace.displayName || workspace.canonicalRoot,
+            authorization: workspace.authorization,
+          })),
         ]}
         selectedWorkspaceOptionId={
           newTaskDraftActive

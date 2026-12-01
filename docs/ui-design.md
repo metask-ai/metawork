@@ -248,7 +248,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - 无项目草稿默认选择 Automatic Workspace，项目草稿默认采用项目关联目录，已有明确目录选择优先。Automatic intent 的工具带按钮显示“选择工作目录”；此时不提前创建 Workspace 或 Task，首次发送才请求 Host 分配 Automatic Workspace。用户可以在发送前切换到已有 Manual Workspace 或打开原生目录选择器；用户确认目录后即完成授权并只更新草稿上下文，不得追加 trust 确认、自动创建 Task 或发送已有内容。选定 Manual Workspace 后，按钮显示目录名，悬停可查看完整目录。创建后可在右上角的任务信息查看已选目录。
 - New task 草稿按可空项目身份隔离，目录作为本槽位属性保存默认、明确 Manual 或 Automatic 选择。改目录保留文字与附件；从全局草稿进入项目草稿时，仅在目标没有内容或明确目录选择时迁移，目标已有任一项则保留两份并打开目标，通过轻量提示说明原草稿已保留。项目默认目录在目标槽位解析，已有 Task 草稿仍按 Task identity 保存；
 - Workspace projection 的 `kind` 是 Host 事实；一个 Manual Workspace 可以承载多个 Task，Automatic Workspace 精确归属一个 Task；
-- Composer 的工作目录控件选择、登记或重新授权 New task 路径。目录候选不按项目入口过滤，目录选择保存在项目草稿内。设置作为覆盖整个 主界面内容区的长期 surface 打开，保留窗口壳层和底层内容的挂载，拥有自己的分区导航与内容滚动，关闭后恢复原工作面；
+- Composer 的工作目录控件选择、登记或重新授权 New task 路径，目录选择保存在项目草稿内。设置作为覆盖整个 主界面内容区的长期 surface 打开，保留窗口壳层和底层内容的挂载，拥有自己的分区导航与内容滚动，关闭后恢复原工作面；
 - 历史 Manual 目录经 Host 恢复检查仍可用时可直接点选，不显示“需要访问权限”或要求重复目录选择器；真实失效目录才显示“目录不可用”并提供重新选择。再次打开历史 Task 只保证可浏览记录，能否继续执行还必须服从 §6.4 的 Conversation 与 execution binding 规则；
 - MetaWork 重启后，左栏直接使用 Product 恢复的 Task 列表和顺序；点击 Task 打开其已保存时间线，不自动创建新 Task、不重放最后一次输入，也不把恢复的 `interrupted` 显示成仍在运行；
 - `taskHistoryPersistenceHealth = degraded` 本身不显示常驻提示；`retainedTaskHistoryCount > 0` 时，左栏 Task 列表以一行静态说明告知有多少已保存 Task 无法在当前版本打开且已原样保留，不提供动作、不阻塞任何操作。`history_read_only` Task 正常出现在列表中，Composer 以 placeholder 说明只能查看，菜单中的重命名、归档与删除不可用。`read_failed / corrupt / write_failed / outcome_unknown` 显示非阻塞保存提示，但不得禁用 Composer、Task 操作、Workspace 选择、权限响应或取消。Host 发布 recovery available 时，提示内提供“使用新的存储继续”，并在就地确认中明确当前文件会保留为恢复副本；Renderer 只提交当前 snapshot revision，不选择路径或操作文件。取消不改变状态，失败保留提示，成功等待 Host snapshot 收口；
@@ -776,7 +776,7 @@ Composer 布局与输入规则：
 - 底部工具带左侧放添加菜单与审批，模型选择与唯一的发送或停止主动作组成右侧操作组；中央可用宽度不足时，右侧组整体换到下一行并保持靠右，模型名称可以省略，但发送/停止维持完整点击区。换行由输入框实际可用宽度决定，不只依赖整个窗口的宽度。textarea 与底部工具带共同组成一个完整圆角容器，不得拆成相互竞争的表单块。New task 的工作目录选择器紧跟审批，窄窗可换行。项目归属在创建后通过侧栏分组查看。
 - New task 没有有效模型选择时，在输入框下方显示一份模型准备提示，区分首次配置、授权、目录加载与失效重选。已有候选时直接打开模型列表；所有创建提交明确模型目标，创建失败保留草稿。偏好记忆失败不单独提示，也不把已成功 Task 显示成创建失败。
 - Composer 的模型和工作目录菜单使用基础选择菜单的紧凑布局。
-- New task 工具带内的 Workspace 菜单按已有最近顺序列出全部已登记 Manual 目录，每项显示文件夹图标和目录名，不可用的目录保留状态提示。菜单底部依次提供原生目录选择入口和带文件夹叉号图标的“不使用工作目录”。
+- New task 工具带内的 Workspace 菜单沿用侧栏项目顺序，每项显示文件夹图标和目录名，不可用的目录保留状态提示。菜单底部依次提供原生目录选择入口和带文件夹叉号图标的“不使用工作目录”。通过文件夹选择器选中的目录在触发按钮上显示目录名，悬停显示完整安全路径。
 - 输入框不允许用户拖拽改变大小。它随内容自动增高，达到约 7–8 行或视口高度的 28% 后改为内部滚动；
 - Automatic intent 不是 Workspace 缺失；`automaticWorkspaces` 可用时普通 Text 可以直接发送。只有所选 Manual Workspace 缺失或授权失效时发送才保持禁用，并在工作目录控件处提供明确恢复动作；Workspace 选择和发送是两个独立动作。
 
