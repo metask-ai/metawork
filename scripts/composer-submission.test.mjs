@@ -1368,6 +1368,40 @@ test("App previous-generation rejection cannot disturb a new connection's creati
   await fixture.settle();
 });
 
+test("the collapsed sidebar shortcut disappears while the new task page is visible", async (ctx) => {
+  const sidebarPreference = "metawork.panel.workspaces";
+  const previous = window.localStorage.getItem(sidebarPreference);
+  window.localStorage.removeItem(sidebarPreference);
+  ctx.after(() => {
+    if (previous === null) window.localStorage.removeItem(sidebarPreference);
+    else window.localStorage.setItem(sidebarPreference, previous);
+  });
+  await renderSubmissionApp(ctx);
+  const user = userEvent.setup({ document });
+  const titlebar = within(
+    document.querySelector(".commandbar-leading-actions"),
+  );
+  const sidebar = within(document.getElementById("workspace-sidebar"));
+  const toggle = titlebar.getByRole("button", { name: "Toggle task sidebar" });
+  const shortcut = { name: "New task", exact: true };
+  const draftHeading = { name: "What would you like to accomplish?" };
+
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+  await user.click(toggle);
+  await user.click(titlebar.getByRole("button", shortcut));
+  await screen.findByRole("heading", draftHeading);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+
+  await user.click(toggle);
+  assert.ok(sidebar.getByRole("button", shortcut));
+  await user.click(sidebar.getByRole("button", { name: "Skills" }));
+  await user.click(toggle);
+  await user.click(titlebar.getByRole("button", shortcut));
+  await screen.findByRole("heading", draftHeading);
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+});
+
 test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];
@@ -2389,12 +2423,14 @@ test("App creates a separate Task when the same Workspace is used for another ne
 
 test("changing the inherited working directory before sending creates the Task in the selected project", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
+  const inherited = fixture.snapshot.workspaces[0];
   const workspace = {
-    ...fixture.snapshot.workspaces[0],
+    ...inherited,
     id: "2",
     epoch: "3",
     displayName: "Project B",
     canonicalRoot: "/tmp/project-b",
+    recentOrder: String(BigInt(inherited.recentOrder) + 1n),
   };
   fixture.snapshot.workspaces.push(workspace);
   await fixture.publish();
@@ -2406,8 +2442,25 @@ test("changing the inherited working directory before sending creates the Task i
   const picker = screen.getByRole("combobox", {
     name: "Choose working directory",
   });
-  assert.equal(picker.textContent, fixture.snapshot.workspaces[0].displayName);
+  assert.equal(picker.textContent, inherited.displayName);
   await user.click(picker);
+  const sidebarProjects = Array.from(
+    document.querySelectorAll(".task-project-heading"),
+    (heading) => heading.textContent,
+  );
+  assert.deepEqual(sidebarProjects, [
+    workspace.displayName,
+    inherited.displayName,
+  ]);
+  assert.deepEqual(
+    within(await screen.findByRole("listbox"))
+      .getAllByRole("option")
+      .map(
+        (option) =>
+          option.querySelector(".selection-menu-item-copy").textContent,
+      ),
+    [...sidebarProjects, "Open local folder", "No working directory"],
+  );
   await user.click(await screen.findByRole("option", { name: "Project B" }));
   assert.equal(picker.textContent, workspace.displayName);
 
@@ -2971,9 +3024,10 @@ test("creation rejection after security refresh releases its session for an expl
   await fixture.settle();
 });
 
-test("an entry-free working directory becomes the project only on successful first creation", async (ctx) => {
+test("a working directory opened outside the project list becomes a project only on successful first creation", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const project = fixture.snapshot.workspaces[0];
   const directory = {
     ...structuredClone(project),
@@ -2982,18 +3036,37 @@ test("an entry-free working directory becomes the project only on successful fir
     canonicalRoot: "/directory-c",
     projectEntry: false,
   };
+  const chooseWorkspace = ctx.mock.method(
+    BridgeClient.prototype,
+    "chooseWorkspace",
+    async () => ({ selected: true, workspaceId: directory.id }),
+  );
   fixture.snapshot.workspaces.push(directory);
   await fixture.publish();
   await user.click(
     screen.getByRole("button", { name: "New task", exact: true }),
   );
   await user.type(fixture.textarea, "Work for P in C");
+  const picker = screen.getByRole("combobox", {
+    name: "Choose working directory",
+  });
+  await user.click(picker);
   await user.click(
-    screen.getByRole("combobox", { name: "Choose working directory" }),
+    await screen.findByRole("option", {
+      name: "Open local folder",
+      exact: true,
+    }),
   );
-  await user.click(
-    await screen.findByRole("option", { name: "Directory C", exact: true }),
+  assert.equal(chooseWorkspace.mock.callCount(), 1);
+  await waitFor(() => assert.equal(picker.textContent, directory.displayName));
+  assert.equal(picker.title, directory.canonicalRoot);
+  await user.click(picker);
+  await screen.findByRole("option", { name: project.displayName, exact: true });
+  assert.equal(
+    screen.queryByRole("option", { name: directory.displayName }),
+    null,
   );
+  await user.keyboard("{Escape}");
   assert.equal(fixture.textarea.value, "Work for P in C");
   assert.equal(screen.queryByRole("combobox", { name: "Project" }), null);
   assert.equal(screen.queryByText("No project", { exact: true }), null);

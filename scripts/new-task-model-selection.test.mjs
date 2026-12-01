@@ -168,6 +168,12 @@ test("official catalog icons identify model families without changing model auth
     "Hy4-preview",
     "hy3",
     "hunyuan-turbos-latest",
+    "qwen-max",
+    "Qwen3.8-Flash",
+    "Qwen3.8-Max",
+    "Qwen3.8-Omni-Flash",
+    "Qwen4-Max",
+    "qwen4other-model",
     "unrecognized-model",
     "my-deepseek-model",
   ];
@@ -188,6 +194,12 @@ test("official catalog icons identify model families without changing model auth
       "hunyuan",
       "hunyuan",
       "hunyuan",
+      "qwen",
+      "qwen",
+      "qwen",
+      "qwen",
+      "qwen",
+      "custom",
       "custom",
       "custom",
     ],
@@ -216,6 +228,7 @@ test("custom endpoints never infer brands from model ids and builtin presets kee
       "kimi-k3.1-pro",
       "minimax-m3",
       "hy4",
+      "Qwen4-Max",
     ].map((id) => ({ id, displayName: id, metadata, ready: true })),
   };
   models.customProviders = [
