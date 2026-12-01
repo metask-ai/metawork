@@ -90,9 +90,9 @@ import {
 import {
   copyCodeText,
   copyResponseMarkdown,
-  copyRunInput,
   latestCopyableResponseId,
   responseCopyEligible,
+  runInputCopyAction,
 } from "./response-copy.ts";
 type ReadingState = {
   scrollTop: number;
@@ -705,7 +705,7 @@ export function TaskContent({
           <MessageInfoBar
             role="user"
             time={time}
-            onCopy={() => copyRunInput(record.input)}
+            onCopy={runInputCopyAction(record.input)}
           />
         }
         notice={
@@ -848,7 +848,7 @@ export function TaskContent({
           nowUnixMs,
         )}
         latest={run.id === latestInputId && run.additionalInputs.length === 0}
-        onCopy={() => copyRunInput(run.input)}
+        onCopy={runInputCopyAction(run.input)}
         onEdit={
           editText === null
             ? undefined

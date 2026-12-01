@@ -7,7 +7,7 @@ import { Button } from "../../components/ui/button.tsx";
 import { MessageInfoBar } from "./MessageInfoBar.tsx";
 import type { RunTimestamp } from "./run-presentation.ts";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
-import { copyRunInput } from "./response-copy.ts";
+import { runInputCopyAction } from "./response-copy.ts";
 
 // A batch a Task mutation retired is resent through the same surface as a
 // failed submission.
@@ -44,7 +44,7 @@ export function AdditionalInput({
           role="user"
           time={submittedTime}
           latest={latest}
-          onCopy={() => copyRunInput(textInput)}
+          onCopy={runInputCopyAction(textInput)}
         />
       }
       notice={
