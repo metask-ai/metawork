@@ -1388,7 +1388,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     const task = control.testTask(task_id).?;
     const first = image_product.task_api.testing.state_module.findRun(task.durable.runs, run_id).?;
     try std.testing.expectEqual(@as(u64, 165), first.usage.input_tokens);
-    try std.testing.expectEqual(@as(u64, 15), first.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 1033), first.usage.output_tokens);
     try std.testing.expectEqual(@as(u64, 14), first.usage.cache_read_input_tokens);
     try std.testing.expectEqual(@as(u64, 6), first.usage.cache_creation_input_tokens);
     const expected_usage = first.usage;
@@ -1440,6 +1440,110 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     live = true;
     const restored = image_product.task_api.testing.state_module.findRun(control.testTask(task_id).?.durable.runs, run_id).?;
     try std.testing.expectEqual(expected_usage, restored.usage);
+}
+
+const VisionBudgetFixture = struct {
+    body: []const u8,
+    requests: usize = 0,
+
+    fn reply(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const probe: *@This() = @ptrCast(@alignCast(context.?));
+        probe.requests += 1;
+        if (std.mem.indexOf(u8, request.body, "\"Describe the image.\"") == null) return error.Unexpected;
+        return .{ .status = 200, .body = probe.body };
+    }
+
+    fn read(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+        return .{ .image = .{ .format = .png, .bytes = a.dupe(u8, image_product.control_api.TestSupport.attachment_images.png) catch return .{ .failed = .size_limit } } };
+    }
+
+    fn credential(_: *anyopaque, buffer: []u8) ?usize {
+        const synthetic = "synthetic-key";
+        @memcpy(buffer[0..synthetic.len], synthetic);
+        return synthetic.len;
+    }
+
+    fn input(self: *@This(), protocol: agent.Protocol, base_url: []const u8) agent.view_image.Input {
+        return .{
+            .target = .{ .provider_id = "fixture-source", .protocol = protocol, .base_url = base_url, .model = "fixture-vision" },
+            .transport = .{ .context = self, .perform_fn = reply },
+            .credential = .{ .context = self, .read_fn = credential },
+            .context = self,
+            .read_fn = read,
+        };
+    }
+
+    fn expectRunUsage(mode: []const u8, protocol: agent.Protocol, base_url: []const u8, body: []const u8) !void {
+        var harness: Harness = undefined;
+        try harness.init(mode, .{});
+        defer harness.deinit();
+        const session = try harness.session(.default, false);
+        var fixture: @This() = .{ .body = body };
+        const id = try session.prepareRunWithVision(.{ .text = "Inspect the fixture image." }, null, null, null, null, fixture.input(protocol, base_url));
+        var run = try session.beginRun(id);
+        defer run.deinit();
+        var terminal = run.execute();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), fixture.requests);
+        const usage = terminal.receipts.vision_usage orelse return error.MissingVisionUsage;
+        try std.testing.expectEqual(agent.view_image.Usage{ .input_tokens = 81, .output_tokens = 1024 }, usage);
+        const trace = try harness.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "vision_usage_result_checked"));
+    }
+};
+
+test "ViewImage Run receipt retains Anthropic thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .anthropic_messages, "https://fixture.example.test/v1/messages",
+        \\{"type":"message","content":[{"type":"thinking","thinking":"fixture reasoning"}],"stop_reason":"max_tokens","usage":{"input_tokens":81,"output_tokens":1024}}
+    );
+}
+
+test "ViewImage Run receipt retains Responses thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_responses, "https://fixture.example.test/v1/responses",
+        \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","summary":[]}],"usage":{"input_tokens":81,"output_tokens":1024,"output_tokens_details":{"reasoning_tokens":1024}}}
+    );
+}
+
+test "ViewImage Run receipt retains Chat Completions null content usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_chat_completions, "https://fixture.example.test/v1/chat/completions",
+        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"reasoning_content":"fixture reasoning"}}],"usage":{"prompt_tokens":81,"completion_tokens":1024,"completion_tokens_details":{"reasoning_tokens":1024}}}
+    );
+}
+
+test "ViewImage Run receipt retains Gemini Native thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .gemini_native, "https://fixture.example.test/v1beta/models",
+        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":0,"thoughtsTokenCount":1024,"totalTokenCount":1105}}
+    );
+}
+
+test "ViewImage Gemini Run counts candidate and thought tokens once" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-partial", .gemini_native, "https://fixture.example.test/v1beta/models",
+        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[{"text":"fixture reasoning","thought":true},{"text":"A tree"}]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":24,"thoughtsTokenCount":1000,"totalTokenCount":1105}}
+    );
+}
+
+test "ViewImage distinguishes invalid arguments from input size limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: VisionBudgetFixture = .{ .body =
+        \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
+    };
+    const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+    const cancellation = agent.CompletionCancellation.init(input.transport);
+    var usage: agent.view_image.Usage = .{};
+    for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
+        try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(@as(usize, 0), fixture.requests);
+    for ([_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"a\",\"question\":null}" }) |raw| {
+        const result = agent.view_image.inspect(a, input, raw, &cancellation, &usage);
+        try std.testing.expectEqualStrings("A tree", result.described.description);
+    }
 }
 
 fn expectVisionRun(control: *image_product.control_api.Runtime, task_id: u64, run_id: u64, expected: image_product.task_api.RunOutcome) !void {

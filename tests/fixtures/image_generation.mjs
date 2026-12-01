@@ -271,7 +271,7 @@ const server = createServer(async (request, response) => {
             stop_reason: general || partial ? "max_tokens" : "end_turn",
             usage: {
               input_tokens: 81,
-              output_tokens: general ? 1024 : 6,
+              output_tokens: general || partial ? 1024 : 6,
               cache_read_input_tokens: 7,
               cache_creation_input_tokens: 3,
             },
@@ -447,6 +447,32 @@ const server = createServer(async (request, response) => {
       schema: declaration?.input_schema,
       results: images.length ? "[image result verified]" : results,
     });
+    if (mode === "vision-usage-empty" || mode === "vision-usage-partial") {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (!results.length)
+        return response.end(
+          protocolToolSse("anthropic", messages.length, "ViewImage", {
+            path: "fixture.png",
+          }),
+        );
+      const [result] = results;
+      const body = JSON.parse(result.content);
+      if (mode === "vision-usage-empty") {
+        if (
+          !result.is_error ||
+          JSON.parse(body.error.detail).status !== "service_failed"
+        )
+          throw Error("expected an empty vision result to fail");
+      } else if (
+        result.is_error ||
+        body.description !== "A tree" ||
+        body.truncated !== true
+      ) {
+        throw Error("expected the truncated candidate text");
+      }
+      trace({ kind: "vision_usage_result_checked" });
+      return response.end(protocolTextSse("anthropic", "Inspection complete."));
+    }
     if (
       mode.startsWith("video") ||
       (restoreProbe &&

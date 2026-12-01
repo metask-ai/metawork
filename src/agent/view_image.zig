@@ -83,18 +83,3 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
         .truncated = result.stop_reason == .max_tokens or end < result.text.len,
     } };
 }
-
-test "ViewImage distinguishes invalid arguments from input size limits" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
-        try std.testing.expectError(error.InvalidArguments, parseArguments(a, raw));
-    try std.testing.expectError(error.SizeLimit, parseArguments(a, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}"));
-    try std.testing.expectError(error.SizeLimit, parseArguments(a, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}"));
-    for ([_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"a\",\"question\":null}" }) |raw| {
-        const args = try parseArguments(a, raw);
-        try std.testing.expectEqualStrings("a", args.path);
-        try std.testing.expectEqualStrings("", args.question);
-    }
-}
