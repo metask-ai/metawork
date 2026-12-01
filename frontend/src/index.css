@@ -28,6 +28,7 @@ html[data-metawork-renderer-window-controls="true"] {
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
+  .selection-menu-viewport,
   .ui-time-picker-scroll
 )::-webkit-scrollbar {
   width: 6px;
@@ -37,11 +38,13 @@ html[data-metawork-renderer-window-controls="true"] {
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
+  .selection-menu-viewport,
   .ui-time-picker-scroll
 )::-webkit-scrollbar-track,
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
+  .selection-menu-viewport,
   .ui-time-picker-scroll
 )::-webkit-scrollbar-corner {
   background: transparent;
@@ -50,6 +53,7 @@ html[data-metawork-renderer-window-controls="true"] {
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
+  .selection-menu-viewport,
   .ui-time-picker-scroll
 )::-webkit-scrollbar-thumb {
   border-radius: 999px;
@@ -58,7 +62,8 @@ html[data-metawork-renderer-window-controls="true"] {
 
 :is(
     .sidebar-navigation,
-    .ai-conversation-viewport
+    .ai-conversation-viewport,
+    .selection-menu-viewport
   )::-webkit-scrollbar-thumb:hover,
 .ui-time-picker-scroll:is(
     :hover,
@@ -70,6 +75,7 @@ html[data-metawork-renderer-window-controls="true"] {
 :is(
     .sidebar-navigation,
     .ai-conversation-viewport,
+    .selection-menu-viewport,
     .ui-time-picker-scroll
   )::-webkit-scrollbar-thumb:active {
   background: color-mix(in srgb, var(--ui-content-primary) 40%, transparent);
@@ -78,6 +84,7 @@ html[data-metawork-renderer-window-controls="true"] {
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
+  .selection-menu-viewport,
   .ui-time-picker-scroll
 )::-webkit-scrollbar-button {
   display: none;
@@ -2332,6 +2339,8 @@ summary::-webkit-details-marker {
 }
 
 .selection-menu-content {
+  display: flex;
+  flex-direction: column;
   min-width: min(var(--anchor-width), calc(100vw - 24px));
   max-height: min(360px, var(--available-height));
   overflow: hidden;
@@ -2344,6 +2353,7 @@ summary::-webkit-details-marker {
 }
 
 .selection-menu-viewport {
+  overflow: hidden auto;
   padding: 5px;
 }
 
