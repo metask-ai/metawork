@@ -64,9 +64,8 @@ pub const Adapter = struct {
 
     fn fetch(operation: *http.Operation, url: []const u8, head: bool, output: []u8) http.Error!Response {
         const uri = std.Uri.parse(url) catch return operation.fail(error.InvalidRequest);
-        var request = try operation.open(if (head) .HEAD else .GET, uri, .{ .headers = &.{
+        var request = try operation.open(if (head) .HEAD else .GET, uri, .{ .standard_headers = .{ .accept_encoding = .{ .override = "identity" } }, .headers = &.{
             .{ .name = "Accept", .value = "application/json" },
-            .{ .name = "Accept-Encoding", .value = "identity" },
             .{ .name = "Cache-Control", .value = "no-cache" },
         } });
         defer request.deinit();
@@ -128,9 +127,15 @@ test "updates HTTP real GET and HEAD enforce byte bounds and never follow redire
             var request = try server.receiveHead();
             try std.testing.expectEqual(if (self.mode == .head) std.http.Method.HEAD else .GET, request.head.method);
             var headers = request.iterateHeaders();
+            var encoding_count: usize = 0;
+            var identity_count: usize = 0;
             var cache = false;
             var auth = false;
             while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "Accept-Encoding")) {
+                    encoding_count += 1;
+                    if (std.mem.eql(u8, header.value, "identity")) identity_count += 1;
+                }
                 if (std.ascii.eqlIgnoreCase(header.name, "Cache-Control")) cache = std.mem.eql(u8, header.value, "no-cache");
                 if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) auth = true;
             }
@@ -142,6 +147,8 @@ test "updates HTTP real GET and HEAD enforce byte bounds and never follow redire
             } else {
                 try request.respond(if (self.mode == .oversized) "123456789" else "{}", .{ .keep_alive = false });
             }
+            try std.testing.expectEqual(@as(usize, 1), encoding_count);
+            try std.testing.expectEqual(@as(usize, 1), identity_count);
         }
     };
     for ([_]@FieldType(Server, "mode"){ .get, .head, .oversized, .redirect, .invalid_encoding }) |mode| {

@@ -150,17 +150,20 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
     const len = input.credential.read_fn(input.credential.context, auth[7..]) orelse return error.CredentialUnavailable;
     if (len == 0 or len > auth.len - 7 or std.mem.indexOfAny(u8, auth[7..][0..len], "\r\n\x00") != null)
         return error.CredentialUnavailable;
+    const token = std.mem.trim(u8, auth[7..][0..len], " \t");
+    if (token.len == 0) return error.CredentialUnavailable;
+    std.mem.copyForwards(u8, auth[7..][0..token.len], token);
     @memcpy(auth[0..7], "Bearer ");
     if (call.cancellation.isRequested()) return error.Cancelled;
     if (body.len != 0) call.sent = true;
     return input.transport.perform(.{
         .url = endpoint,
+        .require_identity_encoding = true,
         .method = if (body.len == 0) .get else .post,
         .headers = &.{
             .{ .name = "Content-Type", .value = "application/json" },
             .{ .name = "Accept", .value = if (stream == null) "application/json" else "video/mp4" },
-            .{ .name = "Accept-Encoding", .value = "identity" },
-            .{ .name = "Authorization", .value = auth[0 .. 7 + len], .sensitive = true },
+            .{ .name = "Authorization", .value = auth[0 .. 7 + token.len], .sensitive = true },
         },
         .body = body,
         .stream = stream,

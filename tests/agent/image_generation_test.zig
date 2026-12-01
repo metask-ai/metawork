@@ -2060,6 +2060,7 @@ test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or ab
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video_create"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video_download"));
+    try std.testing.expectEqual(@as(usize, 3), count(trace, "\"videoAcceptEncoding\":[\"identity\"]"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video/mp4"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, path));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));

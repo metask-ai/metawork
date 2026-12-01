@@ -80,6 +80,7 @@ const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
+      trace({ videoAcceptEncoding: request.headersDistinct["accept-encoding"] });
       const videoToken =
         mode === "video-product" && request.method === "GET"
           ? "synthetic-image-key-b"

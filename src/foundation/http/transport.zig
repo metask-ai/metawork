@@ -730,13 +730,13 @@ pub const Operation = struct {
         var host_storage: [Io.net.HostName.max_len]u8 = undefined;
         const host = uri.getHost(&host_storage) catch return self.fail(error.InvalidRequest);
         for (options.headers) |header| {
-            if (header.name.len == 0 or std.mem.indexOfAny(u8, header.name, "\r\n:") != null or std.mem.indexOfAny(u8, header.value, "\r\n") != null) return self.fail(error.InvalidRequest);
+            if (!contract.validHeaderName(header.name) or contract.isEngineManagedHeader(header.name) or !contract.validHeaderValue(header.value)) return self.fail(error.InvalidRequest);
         }
         const replayable = options.replayable orelse (method == .GET or method == .HEAD);
         if (method == .POST and replayable) return self.fail(error.InvalidRequest);
         inline for (@typeInfo(Client.Request.Headers).@"struct".fields) |field| switch (@field(options.standard_headers, field.name)) {
             .default, .omit => {},
-            .override => |bytes| if (std.mem.indexOfAny(u8, bytes, "\r\n") != null) return self.fail(error.InvalidRequest),
+            .override => |bytes| if (!contract.validHeaderValue(bytes)) return self.fail(error.InvalidRequest),
         };
         const criteria: Client.ConnectionPool.Criteria = .{ .host = host, .port = uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), .protocol = protocol };
         self.stats.requests += 1;

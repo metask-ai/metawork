@@ -1,6 +1,31 @@
-//! The facts an HTTP call returns. Pure data: no state, no effect, no `Io`,
-//! and nothing that can start a request. Any owner may import this module;
-//! only Application may import the engine that produces these facts.
+//! Pure outbound field rules and HTTP outcome facts (docs/architecture.md §3.8).
+//! Any owner may import this contract. Application composes the HTTP engine.
+
+const std = @import("std");
+
+/// RFC 9110 §5.1 field-name (token).
+pub fn validHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// RFC 9110 §5.5 field-value, excluding surrounding optional whitespace.
+pub fn validHeaderValue(value: []const u8) bool {
+    if (std.mem.trim(u8, value, " \t").len != value.len) return false;
+    for (value) |byte| if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return false;
+    return true;
+}
+
+pub fn isEngineManagedHeader(name: []const u8) bool {
+    for ([_][]const u8{ "Host", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Trailer", "Upgrade", "Proxy-Connection", "Accept-Encoding", "User-Agent" }) |managed| {
+        if (std.ascii.eqlIgnoreCase(name, managed)) return true;
+    }
+    return false;
+}
 
 /// Where a call stopped.
 pub const Phase = enum { admission, resolve, connect, send, head, body, complete };
