@@ -13210,11 +13210,7 @@ test "Control third consecutive denial keeps only current request manual then re
         try std.testing.expect(request_id != 0);
         transport.result = "{\"decision\":\"allow_once\",\"reason\":\"Ordinary task implementation.\"}";
         try control.respondUi(task_id, task.runtime.active_run_id, request_id, .{ .permission = answer });
-        for (0..2000) |_| {
-            control.syncLifecycle();
-            if (task.durable.ui_history_count == 4) break;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch break;
-        }
+        try waitControlSnapshot(&control, "\"review\":{\"outcome\":\"allow_once\"");
         try std.testing.expectEqual(@as(usize, 4), transport.calls.load(.acquire));
         try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
         try std.testing.expectEqual(.user, task.durable.ui_history[2].?.answered_by.?);
