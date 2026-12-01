@@ -352,6 +352,7 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
   );
   await waitFor(() => assertFocused(draft.querySelector("textarea")));
   assert.equal(sidebar.getAttribute("aria-expanded"), "false");
+  assert.equal(leading.queryByRole("button", newTask), null);
 
   await user.click(sidebar);
   assert.equal(leading.queryByRole("button", newTask), null);
@@ -362,6 +363,11 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
     narrow.dispatchEvent(new window.Event("change"));
     window.dispatchEvent(new window.Event("resize"));
   });
+  assert.equal(leading.queryByRole("button", newTask), null);
+  assert.equal(sidebar.getAttribute("aria-expanded"), "false");
+
+  await user.click(sidebar);
+  await user.click(taskRows("3")[0]);
   assert.ok(leading.getByRole("button", newTask));
   assert.equal(sidebar.getAttribute("aria-expanded"), "false");
 });
