@@ -1156,23 +1156,6 @@ pub const Coordinator = struct {
     fn prepareInstallationConnection(self: *Coordinator, observation: control_ports.McpInstallObservation, request: agent.McpInstallRequest) !void {
         const id = observation.server_id;
         const d = request.connection;
-        // Framed headers/environment are separate from the raw protected source.
-        for (request.credentials) |plan| {
-            if (plan.target == .endpoint) continue;
-            const raw = try self.installationValue(&id, plan.slot);
-            defer secureFree(self.allocator, raw);
-            const part = if (plan.target == .header) std.mem.trim(u8, raw, " \t") else raw;
-            if (plan.target == .header and part.len == 0) return error.CredentialUnavailable;
-            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, part, plan.suffix });
-            defer secureFree(self.allocator, value);
-            const current = self.control.installation(&id) orelse return error.InvalidState;
-            const outcome = switch (plan.target) {
-                .header, .environment => try self.control.captureMcpStaticSecret(current.generation, .{ .server_id = &id, .slot_name = plan.name.?, .secret = value }),
-                .client_secret => try self.control.captureMcpOauthClientSecret(current.generation, .{ .server_id = &id, .secret = value }),
-                .endpoint => unreachable,
-            };
-            if (outcome != .saved and outcome != .saved_recovery_required) return error.CredentialUnavailable;
-        }
         var endpoint_bytes: [4096]u8 = undefined;
         defer std.crypto.secureZero(u8, &endpoint_bytes);
         var writer = std.Io.Writer.fixed(&endpoint_bytes);
@@ -1229,6 +1212,24 @@ pub const Coordinator = struct {
         } };
         const outcome = try self.control.replaceInstallation(current.generation, &id, current.revision, connection);
         if (outcome != .saved and outcome != .saved_recovery_required and outcome != .unchanged) return error.InvalidState;
+        // Bind derived secrets to the final destination. Replacing a private
+        // endpoint first retires slots that belonged to the old destination.
+        for (request.credentials) |plan| {
+            if (plan.target == .endpoint) continue;
+            const raw = try self.installationValue(&id, plan.slot);
+            defer secureFree(self.allocator, raw);
+            const part = if (plan.target == .header) std.mem.trim(u8, raw, " \t") else raw;
+            if (plan.target == .header and part.len == 0) return error.CredentialUnavailable;
+            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, part, plan.suffix });
+            defer secureFree(self.allocator, value);
+            const updated = self.control.installation(&id) orelse return error.InvalidState;
+            const capture = switch (plan.target) {
+                .header, .environment => try self.control.captureMcpStaticSecret(updated.generation, .{ .server_id = &id, .slot_name = plan.name.?, .secret = value }),
+                .client_secret => try self.control.captureMcpOauthClientSecret(updated.generation, .{ .server_id = &id, .secret = value }),
+                .endpoint => unreachable,
+            };
+            if (capture != .saved and capture != .saved_recovery_required) return error.CredentialUnavailable;
+        }
     }
 
     fn confirmInstallation(self: *Coordinator, observation: control_ports.McpInstallObservation) !void {
