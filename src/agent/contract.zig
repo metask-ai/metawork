@@ -193,5 +193,6 @@ test {
     _ = image_generation;
     _ = generate_image;
     _ = generate_video;
+    _ = view_image;
     _ = mcp_install;
 }

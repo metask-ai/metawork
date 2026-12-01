@@ -3095,7 +3095,10 @@ pub const Session = struct {
         const outcome = self.performVision(arena.allocator(), raw);
         const value = switch (outcome) {
             .described => |v| std.json.Stringify.valueAlloc(runtime.allocator, v, .{}),
-            .failed => |v| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = v }, .{}),
+            .failed => |v| std.json.Stringify.valueAlloc(runtime.allocator, .{
+                .status = v,
+                .hint = if (v == .invalid_arguments) @as(?[]const u8, "Provide a nonempty string path and an optional string or null question, with no other fields.") else null,
+            }, .{ .emit_null_optional_fields = false }),
         } catch return wire.HOST_FATAL;
         result.* = .{ .ptr = value.ptr, .len = value.len };
         return if (outcome == .described) wire.HOST_OK else wire.HOST_FAILED;

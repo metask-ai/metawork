@@ -248,26 +248,30 @@ const server = createServer(async (request, response) => {
           response.on("close", () => trace({ kind: "vision_cancelled" }));
           return;
         }
+        const general = text === "Describe the image.";
+        const partial = text === "Read the heading again.";
         if (
           request.headers["x-api-key"] !== "synthetic-dialogue-key" ||
           image?.source?.media_type !== "image/png" ||
           Buffer.from(image.source.data, "base64").readUInt32BE(0) !==
             0x89504e47 ||
-          !text.includes("Read the heading") ||
+          !(general || partial || text === "Read the heading.") ||
           payload.max_tokens !== 1024
         )
           throw Error("vision request");
-        trace({ kind: "vision_request" });
+        trace({ kind: general ? "vision_thinking_only" : "vision_request" });
         response.writeHead(200, { "content-type": "application/json" });
         return response.end(
           JSON.stringify({
             type: "message",
             role: "assistant",
-            content: [{ type: "text", text: "Heading reads Orchid." }],
-            stop_reason: "end_turn",
+            content: general
+              ? [{ type: "thinking", thinking: "fixture reasoning" }]
+              : [{ type: "text", text: "Heading reads Orchid." }],
+            stop_reason: general || partial ? "max_tokens" : "end_turn",
             usage: {
               input_tokens: 81,
-              output_tokens: 6,
+              output_tokens: general ? 1024 : 6,
               cache_read_input_tokens: 7,
               cache_creation_input_tokens: 3,
             },
@@ -291,6 +295,44 @@ const server = createServer(async (request, response) => {
         }
         if (!text.includes("The heading is Orchid."))
           throw Error("missing first turn");
+        if (text.includes("Inspect without a question")) {
+          const last = payload.messages.at(-1).content;
+          const result =
+            Array.isArray(last) && last.find((p) => p.type === "tool_result");
+          const path = blocks.find(
+            (p) => p.type === "tool_use" && p.name === "ViewImage",
+          ).input.path;
+          if (!result)
+            return response.end(
+              protocolToolSse(
+                "anthropic",
+                payload.messages.length,
+                "ViewImage",
+                { path, question: null },
+              ),
+            );
+          const answer = JSON.stringify(result.content);
+          if (answer.includes("service_failed")) {
+            trace({ kind: "empty_description_rejected" });
+            return response.end(
+              protocolToolSse(
+                "anthropic",
+                payload.messages.length,
+                "ViewImage",
+                { path, extra: true },
+              ),
+            );
+          }
+          if (
+            !answer.includes("invalid_arguments") ||
+            !answer.includes("nonempty string path")
+          )
+            throw Error("invalid arguments result " + answer);
+          trace({ kind: "invalid_arguments_reported" });
+          return response.end(
+            protocolTextSse("anthropic", "Inspection failed."),
+          );
+        }
         if (image) {
           trace({ kind: "direct_image" });
         } else {
@@ -308,9 +350,15 @@ const server = createServer(async (request, response) => {
       const results = blocks.filter((p) => p.type === "tool_result");
       const result = results.at(-1);
       if (result) {
+        const content =
+          typeof result.content === "string"
+            ? result.content
+            : result.content[0].text;
+        const description = JSON.parse(content);
         if (
-          !JSON.stringify(result.content).includes("Heading reads Orchid.") ||
-          !JSON.stringify(result.content).includes("fixture-vision")
+          description.description !== "Heading reads Orchid." ||
+          description.model !== "fixture-vision" ||
+          description.truncated !== (results.length === 2)
         )
           throw Error("vision tool result " + JSON.stringify(result));
         if (results.length === 1) {

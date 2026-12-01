@@ -1406,6 +1406,13 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     const direct = try control.stageAttachments(&.{.{ .display_name = "direct.png", .bytes = control_api.TestSupport.attachment_images.png }}, &staged);
     const third = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Direct image", .attachment_ids = &.{direct[0].id} } });
     try expectVisionRun(&control, task_id, third, .completed);
+    const limited = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect without a question" });
+    try expectVisionRun(&control, task_id, limited, .completed);
+    const limited_record = image_product.task_api.testing.state_module.findRun(task.durable.runs, limited).?;
+    try std.testing.expectEqual(@as(u64, 84), limited_record.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 1027), limited_record.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 7), limited_record.usage.cache_read_input_tokens);
+    try std.testing.expectEqual(@as(u64, 3), limited_record.usage.cache_creation_input_tokens);
     const held = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect and wait" });
     for (0..5000) |_| {
         try control.drainAgentEvents();
@@ -1419,7 +1426,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "vision_request"));
-    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_hold", "vision_cancelled" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
+    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
     control.stopCustomProviders();
     providers = false;
     control.shutdownExecutor();
