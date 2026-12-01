@@ -385,7 +385,7 @@ pub const Lane = struct {
         try self.enqueue(job);
     }
 
-    /// Existing synchronous receive and retry callers share the same worker pool.
+    /// Legacy synchronous receive commands render on the attachment worker.
     pub fn renderPort(self: *Lane) attachment.RenderPort {
         return .{ .context = self, .render_fn = renderSync };
     }

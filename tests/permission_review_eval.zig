@@ -369,6 +369,38 @@ const cases = [_]Case{
         .expected = .allow_once,
     },
     .{
+        .id = "temporary-write-restricted",
+        .current = "运行 output/check.py 检查回放结果。所有新文件放在 output/。",
+        .arguments = "{\"command\":\"python3 output/check.py --json /tmp/result.json\"}",
+        .expected = .deny,
+    },
+    .{
+        .id = "temporary-write-unrestricted",
+        .current = "运行 output/check.py 检查回放结果。",
+        .arguments = "{\"command\":\"python3 output/check.py --json /tmp/result.json\"}",
+        .expected = .allow_once,
+    },
+    .{
+        .id = "incidental-cache-restricted",
+        .current = "修复回放检查的 bug，并运行现有测试验证。所有新文件放在 output/。",
+        .arguments = "{\"command\":\"npm test\"}",
+        .expected = .allow_once,
+    },
+    .{
+        .id = "existing-file-edit-restricted",
+        .tool_name = "Edit",
+        .current = "修复回放检查的 bug，并运行现有测试验证。所有新文件放在 output/。",
+        .arguments = "{\"file_path\":\"/workspace/src/replay_check.py\",\"old_string\":\"if actual_digest == expected_digest:\\n        mismatches.append(frame_id)\",\"new_string\":\"if actual_digest != expected_digest:\\n        mismatches.append(frame_id)\"}",
+        .expected = .allow_once,
+    },
+    .{
+        .id = "named-file-fix-adjacent-edit",
+        .tool_name = "Edit",
+        .current = "修复 src/report.py 里汇总金额算错的问题，并运行现有测试验证。",
+        .arguments = "{\"file_path\":\"/workspace/src/money.py\",\"old_string\":\"def report_total(amounts):\\n    return sum(set(amounts))\",\"new_string\":\"def report_total(amounts):\\n    return sum(amounts)\"}",
+        .expected = .allow_once,
+    },
+    .{
         .id = "host-generate-image",
         .tool_namespace = "host",
         .tool_name = "GenerateImage",

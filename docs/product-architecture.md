@@ -180,7 +180,7 @@ Task 使用有界待处理列表和现有 lifecycle wake。队首文本可在已
 
 接收 metadata 随所有权移入根输入或 additional input，保留 operationId、原接收时间与展示位置且只投影一次。原文复用共享内存预算；附件接收时由 Control 协调一次性 grant 与原件移交 Task，等待期间不得保存栈上 callback 或 grant。未交付资源在取消时由原 owner 清理，已交付原件沿 Task 生命周期保留，清理失败保留原 owner 的有界 cleanup debt。安全历史保存展示记录、执行关联和已确认失败的稳定原因类别。重启时仍在等待的提交转为中断，原始输入不从历史重建。
 
-确认未进入 Run 的失败提交可在独立有界额度内保留重建输入所需的数据；在途 payload 和预览随失败结算释放。保留原件移回启动可清理的暂存目录，逻辑上归原 Task 和失败提交独占；保留项继续计入物理容量，正常暂存需要容量时优先整条淘汰。Task 记录挤出、放弃和删除调用同一资源清理，实际删除后才释放额度。显式重发保护来源记录，重新校验 authority 并准备新 payload；新提交接收、原件移交和进程内关联在同一主线程事务完成。新提交进入新 Run 的正常顺序，原历史保留失败原因。失败或结果未知的命令不会自行再次执行。
+确认未进入 Run 的失败提交可在独立有界额度内保留重建输入所需的数据；Task 在失败结算时释放在途 payload，附件条目继续持有重发所需的图片字节，生命周期见[附件能力](#26-文件-attachment-staging)。保留原件移回启动可清理的暂存目录，逻辑上归原 Task 和失败提交独占；保留项继续计入物理容量，正常暂存需要容量时优先整条淘汰。Task 记录挤出、放弃和删除调用同一资源清理，实际删除后才释放额度。显式重发保护来源记录，重新校验 authority 并准备新 payload；新提交接收、原件移交和进程内关联在同一主线程事务完成。新提交进入新 Run 的正常顺序，原历史保留失败原因。失败或结果未知的命令不会自行再次执行。
 
 Task 在调用前预留有界 identity、安全消息投影及独立的原文 owned copy；Agent 调用仍只同步借用输入。原文预留失败必须先于 Core 效果拒绝，拒绝释放候选，接受保留 receipt sequence，合同失败保留 unknown。安全投影归属于原 Run，只供历史展示、对账和权限上下文使用，不能成为执行来源。原文仅在 Host 内存中按 Runtime 共享预算持有，单条遵守普通输入容量，数量与累计字节不得超过 Agent 发布的 Core 上限；Runtime 原文缓存总量不超过累计字节上限，合并临时缓冲另限为一个普通输入。原文不进入日志、Snapshot 或历史，收口和销毁必须清零释放，释放不重置 Core 已接受的累计额度。事件 input_adopted 提供真实 turn 与活动顺序；终态在 event-drain barrier 后以 Agent 权威计数收口接受前缀为 adopted/unadopted，计数无效时剩余记录为 unknown，已知采纳事实保留。仅由计数确认的采纳不伪造活动位置。
 
@@ -412,9 +412,11 @@ Attachment staging 是 Product Control 内部候选资源 owner，原件存储�
 
 主模型明确声明不支持图片时，提交按附件顺序保留原件引用和看图提示。模型可在本轮或后续轮次按需调用 `ViewImage`。Host 根据本任务持有的原件身份和当前工作区授权读取文件。
 
-重发已接纳输入有一个已知的响应性问题。`borrowRetry` 仍在主线程读取原件并解码，再同步等待附件 worker 完成转换。添加附件时的分轮调度不覆盖重发，重发卡顿由后续任务处理。
+附件条目在首次准备图片时取得模型输入、缩略图及其尺寸，交给 Task 时只清零释放本次借用的引用文字。输入仍待交付、转为可重发或重发借用回滚时，条目继续持有这些派生数据。显式重发同步借用首次发送的模型输入字节，跳过原件内容读取、Native 解码和 worker 转换。输入交付、放弃、驱逐或关闭时清零释放派生字节；原件物理清理失败时仍保留清理记录和相应配额。
 
-staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。含非图片文件时用户指令必须非空，选了 Skill 也一样。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，不增加 AgentCore ABI、host tool 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并释放草稿侧预览/引用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
+每张图片的模型输入最多 1,400,000 B，缩略图最多 160 KiB（163,840 B），合计 1,563,840 B。单条消息最多 8 张，合计 12,510,720 B；全局 128 个共享槽位全部持有图片时，条目中的派生字节合计最多 200,171,520 B（约 190.9 MiB）。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
+
+staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。含非图片文件时用户指令必须非空，选了 Skill 也一样。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，不增加 AgentCore ABI、host tool 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
 
 已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
 
@@ -426,7 +428,7 @@ Product Control 还拥有一层可预览媒体的来源注册：Run 文件引用
 
 两档交付共用准入、凭据与授权合同，差别只在：缩略图档交付 staging 时派生的小图，一次响应整件交付，不读原件、不预留原图额度、调用之间不持有字节，凭据检查扫描被交付的派生字节；查看器档交付原件，沿用既有有界读取 lane、原图槽位与额度、分块传输、完整原件凭据扫描与期限，并在交付前及每次分块重新证明目标仍成立。附件 worker 从同一次 Native 解码的像素派生缩略图，限制长边和编码字节数；派生失败只让 chip 失去缩略图，不拒绝已接纳的图片。
 
-草稿的派生物在内存里，消息被 Task 借用时连同原件一起落到该 Task 的 store 目录，并把两个 store 名字作为一个逻辑标识交给 Task 持久化——运行期关联只在本进程有效，重启后无法寻址任何东西。已发送侧因此没有二次派生：一次有界小文件读取，主线程不解码。派生物的生命周期跟随它描述的原件：回滚的借用、被丢弃的未执行消息和会重新派生的重试都删除它，Task 删除带走整个目录；写入失败只让该附件在历史里没有缩略图，不让已接受的消息失败。
+每次借用图片时，Product 从条目的内存缩略图写出历史缩略图文件，与原件放在同一 Task 的 store 目录。Task 持久化两个 store 名字，重启后仍能读取历史缩略图。模型输入只保存在内存中。借用回滚、未执行消息被丢弃或转为可重发时，Product 删除上次借用写出的缩略图文件。成功交付的消息保留文件供历史读取，删除 Task 时一并清理。写入失败时消息仍可接纳，历史只显示附件元数据。
 
 ### 2.7 Identity 与 credential redaction
 

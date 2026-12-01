@@ -39,8 +39,10 @@ pub fn visionFormat(original: []const u8) !attachment.Format {
 }
 
 pub fn wipe(allocator: Allocator, bytes: []u8) void {
+    if (bytes.len == 0) return;
     std.crypto.secureZero(u8, bytes);
-    allocator.free(bytes);
+    // Allocator.free may overwrite the zeros with its debug poison.
+    allocator.rawFree(bytes, .of(u8), @returnAddress());
 }
 
 const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 } };
