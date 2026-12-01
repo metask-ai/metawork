@@ -50,8 +50,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 4);
-            var tools = copy.host_tools.?[0..4].*;
+            std.debug.assert(copy.host_tool_count == 5);
+            var tools = copy.host_tools.?[0..5].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -63,9 +63,10 @@ const CoreProbe = struct {
         var copy = config.?.*;
         var host = copy.host.?.*;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 14);
+            std.debug.assert(host.allowed_tool_count == 15);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
-            host.allowed_tool_count -= 4 - active.legacy_host_count;
+            host.permission_rules = null;
+            host.allowed_tool_count -= 5 - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -402,7 +403,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 4) {
+    if (old_host_count < 5) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -459,7 +460,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 4 and grant;
+    const changed = old_host_count < 5 and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -475,6 +476,9 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try std.testing.expectEqual(last_run_id, described.value.last_run_id);
     const answers = try permissionRunText(h.runtime, restored.session, "Write the checkpoint fixture.", .allow_once, false);
     try std.testing.expectEqual(@as(usize, if (!grant or changed) 1 else 0), answers);
+    if (old_host_count >= 4) {
+        try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, restored.session, "Inspect the checkpoint image.", .deny_once, true));
+    }
     // Host authorization must still be requested independently of any Write grant.
     const prompt = if (target == .added_video) video_prompt else "Generate the fixture image.";
     try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, prompt, .allow_once, true));
@@ -488,8 +492,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(4, true, .current);
-    try checkpointTools(4, true, .changed_image_schema);
+    try checkpointTools(5, true, .current);
+    try checkpointTools(5, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -1273,6 +1277,12 @@ const image_product = struct {
         const id = try std.testing.allocator.dupe(u8, created.id);
         defer std.testing.allocator.free(id);
         const model = "claude-sonnet-4-20250514";
+        try addDialogueModel(control, id, model, image_input);
+        try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
+    }
+
+    fn addDialogueModel(control: *control_api.Runtime, id: []const u8, model: []const u8, image_input: bool) !void {
+        const created = control.modelsView().custom_providers[0];
         try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
             .source_id = id,
             .expected_provider_revision = created.provider_revision,
@@ -1292,7 +1302,6 @@ const image_product = struct {
         };
         candidate.deinit();
         try std.testing.expect(control.completeCustomModelTest(command, true).accepted);
-        try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
     }
 
     fn finish(control: *control_api.Runtime, task_id: u64, id: u64, stop_effects: ?*Effects) !void {
@@ -1327,6 +1336,232 @@ const image_product = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+test "ViewImage reads workspace images by signature and rejects out-of-scope paths and oversized bytes" {
+    try image_product.control_api.TestSupport.visionWorkspaceRead(@import("app_output_file").openImageSource);
+}
+
+test "ViewImage first restore invalidates a legacy Write grant, matching policy preserves it" {
+    try checkpointTools(4, true, .current);
+    try checkpointTools(5, true, .current);
+}
+
+test "ViewImage canonical Product image-only first turn survives a model change" {
+    const control_api = image_product.control_api;
+    var h: Harness = undefined;
+    try h.init("view-image", .{});
+    defer h.deinit();
+    var store = try control_api.AttachmentFileStore.init(std.testing.io, std.testing.allocator, h.root);
+    defer store.deinit();
+    var effects = image_product.Effects{ .network = &h.network, .endpoint = h.fixture.provider_endpoint, .trace_dir = h.tmp.dir };
+    var history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
+    defer history.deinit();
+    var typed_history: image_product.History = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
+    defer checkpoints.deinit();
+    const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1, .max_workspaces = 1 };
+    const configuration: control_api.Configuration = .{
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .directories = .{ .canonical_user_home = h.root },
+        .vision = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource },
+        .attachment_store = &store,
+        .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+    };
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
+    var live = true;
+    defer if (live) control.deinit();
+    try control.startCustomProviders(h.root, effects.vault());
+    var providers = true;
+    defer if (providers) control.stopCustomProviders();
+    try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
+    const provider_id = try std.testing.allocator.dupe(u8, control.modelsView().custom_providers[0].id);
+    defer std.testing.allocator.free(provider_id);
+    try image_product.addDialogueModel(&control, provider_id, "fixture-vision", true);
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .explicitly_trusted, .approval_mode = .manual }, try control_api.TestSupport.fixtureModelSelection(&control));
+    var staged: [1]control_api.AttachmentDescriptor = undefined;
+    const attachments = try control.stageAttachments(&.{.{ .display_name = "page.png", .bytes = control_api.TestSupport.attachment_images.png }}, &staged);
+    const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "", .attachment_ids = &.{attachments[0].id} } });
+    try expectVisionRun(&control, task_id, run_id, .completed);
+    const provider = control.modelsView().custom_providers[0];
+    const task = control.testTask(task_id).?;
+    const first = image_product.task_api.testing.state_module.findRun(task.durable.runs, run_id).?;
+    try std.testing.expectEqual(@as(u64, 165), first.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 1033), first.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 14), first.usage.cache_read_input_tokens);
+    try std.testing.expectEqual(@as(u64, 6), first.usage.cache_creation_input_tokens);
+    const expected_usage = first.usage;
+    var vision_calls: usize = 0;
+    for (first.tools) |item| if (item) |tool| {
+        if (std.mem.eql(u8, tool.name, "ViewImage")) {
+            try std.testing.expectEqualStrings("page.png · fixture-vision", tool.progress);
+            vision_calls += 1;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 2), vision_calls);
+    _ = try control.selectTaskModel(task_id, .{ .expected_selection_revision = task.durable.model_intent.?.revision, .target = .{ .source_id = provider_id, .model_id = "fixture-vision" }, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation });
+    const next = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "继续" });
+    try expectVisionRun(&control, task_id, next, .completed);
+    const direct = try control.stageAttachments(&.{.{ .display_name = "direct.png", .bytes = control_api.TestSupport.attachment_images.png }}, &staged);
+    const third = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Direct image", .attachment_ids = &.{direct[0].id} } });
+    try expectVisionRun(&control, task_id, third, .completed);
+    const limited = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect without a question" });
+    try expectVisionRun(&control, task_id, limited, .completed);
+    const limited_record = image_product.task_api.testing.state_module.findRun(task.durable.runs, limited).?;
+    try std.testing.expectEqual(@as(u64, 84), limited_record.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 1027), limited_record.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 7), limited_record.usage.cache_read_input_tokens);
+    try std.testing.expectEqual(@as(u64, 3), limited_record.usage.cache_creation_input_tokens);
+    const held = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect and wait" });
+    for (0..5000) |_| {
+        try control.drainAgentEvents();
+        const events = try h.trace();
+        defer std.testing.allocator.free(events);
+        if (std.mem.indexOf(u8, events, "vision_hold") != null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.VisionRequestNotStarted;
+    try control.stopTask(task_id);
+    try expectVisionRun(&control, task_id, held, .cancelled);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "vision_request"));
+    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
+    control.stopCustomProviders();
+    providers = false;
+    control.shutdownExecutor();
+    try control.drainAgentEvents();
+    control.deinit();
+    live = false;
+    const history_bytes = (try history.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(history_bytes);
+    typed_history.fixture_restore = history_bytes;
+    control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
+    live = true;
+    const restored = image_product.task_api.testing.state_module.findRun(control.testTask(task_id).?.durable.runs, run_id).?;
+    try std.testing.expectEqual(expected_usage, restored.usage);
+}
+
+const VisionBudgetFixture = struct {
+    body: []const u8,
+    requests: usize = 0,
+
+    fn reply(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const probe: *@This() = @ptrCast(@alignCast(context.?));
+        probe.requests += 1;
+        if (std.mem.indexOf(u8, request.body, "\"Describe the image.\"") == null) return error.Unexpected;
+        return .{ .status = 200, .body = probe.body };
+    }
+
+    fn read(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+        return .{ .image = .{ .format = .png, .bytes = a.dupe(u8, image_product.control_api.TestSupport.attachment_images.png) catch return .{ .failed = .size_limit } } };
+    }
+
+    fn credential(_: *anyopaque, buffer: []u8) ?usize {
+        const synthetic = "synthetic-key";
+        @memcpy(buffer[0..synthetic.len], synthetic);
+        return synthetic.len;
+    }
+
+    fn input(self: *@This(), protocol: agent.Protocol, base_url: []const u8) agent.view_image.Input {
+        return .{
+            .target = .{ .provider_id = "fixture-source", .protocol = protocol, .base_url = base_url, .model = "fixture-vision" },
+            .transport = .{ .context = self, .perform_fn = reply },
+            .credential = .{ .context = self, .read_fn = credential },
+            .context = self,
+            .read_fn = read,
+        };
+    }
+
+    fn expectRunUsage(mode: []const u8, protocol: agent.Protocol, base_url: []const u8, body: []const u8) !void {
+        var harness: Harness = undefined;
+        try harness.init(mode, .{});
+        defer harness.deinit();
+        const session = try harness.session(.default, false);
+        var fixture: @This() = .{ .body = body };
+        const id = try session.prepareRunWithVision(.{ .text = "Inspect the fixture image." }, null, null, null, null, fixture.input(protocol, base_url));
+        var run = try session.beginRun(id);
+        defer run.deinit();
+        var terminal = run.execute();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), fixture.requests);
+        const usage = terminal.receipts.vision_usage orelse return error.MissingVisionUsage;
+        try std.testing.expectEqual(agent.view_image.Usage{ .input_tokens = 81, .output_tokens = 1024 }, usage);
+        const trace = try harness.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "vision_usage_result_checked"));
+    }
+};
+
+test "ViewImage Run receipt retains Anthropic thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .anthropic_messages, "https://fixture.example.test/v1/messages",
+        \\{"type":"message","content":[{"type":"thinking","thinking":"fixture reasoning"}],"stop_reason":"max_tokens","usage":{"input_tokens":81,"output_tokens":1024}}
+    );
+}
+
+test "ViewImage Run receipt retains Responses thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_responses, "https://fixture.example.test/v1/responses",
+        \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","summary":[]}],"usage":{"input_tokens":81,"output_tokens":1024,"output_tokens_details":{"reasoning_tokens":1024}}}
+    );
+}
+
+test "ViewImage Run receipt retains Chat Completions null content usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_chat_completions, "https://fixture.example.test/v1/chat/completions",
+        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"reasoning_content":"fixture reasoning"}}],"usage":{"prompt_tokens":81,"completion_tokens":1024,"completion_tokens_details":{"reasoning_tokens":1024}}}
+    );
+}
+
+test "ViewImage Run receipt retains Gemini Native thinking-only usage" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .gemini_native, "https://fixture.example.test/v1beta/models",
+        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":0,"thoughtsTokenCount":1024,"totalTokenCount":1105}}
+    );
+}
+
+test "ViewImage Gemini Run counts candidate and thought tokens once" {
+    try VisionBudgetFixture.expectRunUsage("vision-usage-partial", .gemini_native, "https://fixture.example.test/v1beta/models",
+        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[{"text":"fixture reasoning","thought":true},{"text":"A tree"}]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":24,"thoughtsTokenCount":1000,"totalTokenCount":1105}}
+    );
+}
+
+test "ViewImage distinguishes invalid arguments from input size limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: VisionBudgetFixture = .{ .body =
+        \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
+    };
+    const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+    const cancellation = agent.CompletionCancellation.init(input.transport);
+    var usage: agent.view_image.Usage = .{};
+    for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
+        try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(@as(usize, 0), fixture.requests);
+    for ([_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"a\",\"question\":null}" }) |raw| {
+        const result = agent.view_image.inspect(a, input, raw, &cancellation, &usage);
+        try std.testing.expectEqualStrings("A tree", result.described.description);
+    }
+}
+
+fn expectVisionRun(control: *image_product.control_api.Runtime, task_id: u64, run_id: u64, expected: image_product.task_api.RunOutcome) !void {
+    const state = image_product.task_api.testing.state_module;
+    const task = control.testTask(task_id).?;
+    for (0..10_000) |_| {
+        try control.drainAgentEvents();
+        const record = state.findRun(task.durable.runs, run_id).?;
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and record.execution == null) {
+            const terminal = state.productTerminalFacts(record) orelse return error.MissingTerminal;
+            if (terminal.outcome != expected) std.debug.print("image-only turn: outcome={s} cause={?s}\n", .{ @tagName(terminal.outcome), if (terminal.cause) |c| @tagName(c) else null });
+            try std.testing.expectEqual(expected, terminal.outcome);
+            return;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.RunTimeout;
+}
 
 test "GenerateImage canonical Product Run freezes authorization and restores without image authority" {
     try expectCanonicalImageProduct("success", false, true);

@@ -809,19 +809,20 @@ fn answerSession(
                 entry.installation.input(value.task_id)
             else
                 null;
-            if (request.image == null and request.video == null and !request.delivery) {
+            if (request.image == null and request.video == null and !request.delivery and request.vision == null) {
                 break :prepared reply(self, method, if (installation) |value|
                     session.prepareRunWithTools(request.input, null, null, value, null)
                 else
                     session.prepareRun(request.input));
             }
-            const effects = RunEffects.create(self, entry, request.image, request.video) catch self.fail(.resource_unavailable);
-            const run_id = session.prepareRunWithTools(
+            const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
+            const run_id = session.prepareRunWithVision(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
                 installation,
                 if (request.video != null) effects.videoInput() else null,
+                if (request.vision != null) effects.visionInput() else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -1254,6 +1255,8 @@ const RunEffects = struct {
     arena: std.heap.ArenaAllocator,
     image: ?rpc.ImageRun = null,
     video: ?rpc.VideoRun = null,
+    vision: ?contract.view_image.Target = null,
+    vision_side: Side = .{ .tool = .vision },
     image_side: Side = .{ .tool = .image },
     video_side: Side = .{ .tool = .video },
 
@@ -1263,7 +1266,7 @@ const RunEffects = struct {
         effects: *RunEffects = undefined,
     };
 
-    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun) std.mem.Allocator.Error!*RunEffects {
+    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?contract.view_image.Target) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
         self.* = .{ .server = half, .handle = entry.installation.handle, .arena = .init(half.allocator) };
@@ -1271,6 +1274,8 @@ const RunEffects = struct {
         self.image_side.effects = self;
         self.video_side.effects = self;
         const arena = self.arena.allocator();
+        self.vision_side.effects = self;
+        if (vision) |v| self.vision = .{ .provider_id = try arena.dupe(u8, v.provider_id), .base_url = try arena.dupe(u8, v.base_url), .model = try arena.dupe(u8, v.model), .protocol = v.protocol };
         if (image) |value| self.image = .{
             .endpoint = try arena.dupe(u8, value.endpoint),
             .source = try arena.dupe(u8, value.source),
@@ -1321,6 +1326,21 @@ const RunEffects = struct {
             .transport = .{ .context = &self.video_side, .perform_fn = perform },
             .output = .{ .context = self, .commit_fn = commitVideo },
         };
+    }
+
+    fn visionInput(self: *RunEffects) contract.view_image.Input {
+        return .{ .target = self.vision.?, .credential = .{ .context = &self.vision_side, .read_fn = readCredential }, .transport = .{ .context = &self.vision_side, .perform_fn = perform }, .context = self, .read_fn = readVision };
+    }
+
+    fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .vision_read, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) orelse return .{ .failed = if (cancellation.isRequested()) .cancelled else .service_failed };
+        defer answer.deinit();
+        const image = switch (answer.value) {
+            .failed => return answer.value,
+            .image => |img| img,
+        };
+        return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .size_limit } } };
     }
 
     fn deliveryInput(self: *RunEffects) contract.FileDeliveryInput {

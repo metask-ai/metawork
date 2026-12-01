@@ -364,6 +364,13 @@ pub const ToolView = struct {
 };
 
 pub const UsageView = struct {
+    pub fn plus(self: UsageView, other: anytype) error{ProjectionCapacity}!UsageView {
+        var value: UsageView = undefined;
+        inline for (@typeInfo(UsageView).@"struct".fields) |field| {
+            @field(value, field.name) = std.math.add(u64, @field(self, field.name), @field(other, field.name)) catch return error.ProjectionCapacity;
+        }
+        return value;
+    }
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     cache_read_input_tokens: u64 = 0,
@@ -1047,6 +1054,15 @@ pub const OutputRecord = struct {
     redacted: bool = false,
 };
 
+pub const OwnedVision = struct {
+    input: agent.view_image.Input,
+    original_name_fn: *const fn (*anyopaque, []const u8) ?[]const u8,
+    release_fn: *const fn (*anyopaque) void,
+    pub fn deinit(self: *OwnedVision) void {
+        self.release_fn(self.input.context);
+    }
+};
+
 pub const OwnedFileDelivery = struct {
     input: agent.FileDeliveryInput,
     release_fn: *const fn (*anyopaque) void,
@@ -1113,6 +1129,7 @@ pub const RunRecord = struct {
     /// Never encoded in history or reconstructed from a checkpoint.
     image_execution: ?OwnedImageExecution = null,
     video_execution: ?OwnedVideoExecution = null,
+    vision: ?OwnedVision = null,
     file_delivery: ?OwnedFileDelivery = null,
     updated_output_ids: []const [32]u8 = &.{},
 
@@ -2673,6 +2690,14 @@ fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agen
     );
     tool.input_truncated = input.truncated;
     tool.redacted = tool.redacted or input.redacted;
+    if (std.mem.eql(u8, result.name, agent.view_image.name)) {
+        var storage: [512]u8 = undefined;
+        if (visionSummary(run.vision, result.input, result.content, &storage)) |summary| {
+            const projected = try projection.replaceText(&tool.progress, summary, run.initial_credentials[0]);
+            tool.progress_truncated = projected.truncated;
+            tool.redacted = tool.redacted or projected.redacted;
+        }
+    }
     const content = try projection.replaceText(
         &tool.content,
         imageReadSummary(result.name, result.is_error, result.content) orelse result.content,
@@ -2682,6 +2707,19 @@ fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agen
     tool.redacted = tool.redacted or content.redacted;
     if (!tool.receipt_metadata)
         try projection.replaceFileReferences(tool, envelope, run.initial_credentials[0], task_id, run.generation);
+}
+
+fn visionSummary(vision: ?OwnedVision, input: []const u8, content: []const u8, buffer: []u8) ?[]const u8 {
+    // Read display facts before ordinary field truncation. Only already
+    // projected text leaves the Tool record.
+    var scratch: [8192]u8 = undefined;
+    var memory = std.heap.FixedBufferAllocator.init(&scratch);
+    const args = std.json.parseFromSliceLeaky(struct { path: []const u8 }, memory.allocator(), input, .{ .ignore_unknown_fields = true }) catch return null;
+    const original = if (vision) |v| v.original_name_fn(v.input.context, args.path) else null;
+    const filename = original orelse std.fs.path.basename(args.path);
+    const result = std.json.parseFromSliceLeaky(struct { model: []const u8 }, memory.allocator(), content, .{ .ignore_unknown_fields = true }) catch
+        return std.fmt.bufPrint(buffer, "{s}", .{filename}) catch null;
+    return std.fmt.bufPrint(buffer, "{s} · {s}", .{ filename, result.model }) catch null;
 }
 
 fn clearTrackedText(target: *TrackedText) void {

@@ -1136,10 +1136,10 @@ pub fn runtimeCreate(
     fake_core.lock();
     defer fake_core.unlock();
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 4) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 4) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 5) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 5) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 4 and
+        config.?.host_tool_count == 5 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1160,6 +1160,11 @@ pub fn runtimeCreate(
         false;
     out_runtime.?.* = @ptrCast(&fake_core.runtime);
     return wire.STATUS_OK;
+}
+
+fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
+    const rules = optional orelse return false;
+    return rules.allow_count == 1 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
 }
 
 pub fn runtimeDestroy(
@@ -1243,7 +1248,7 @@ pub fn sessionCreate(
         true;
     if ((bound_catalog != null and !policy_valid) or
         (bound_catalog == null and host.skill_policy != null) or
-        host.permission_rules != null or
+        !validHostRules(host.permission_rules) or
         !mcp_selection_valid or
         host.durable_budget != null)
     {
@@ -1298,7 +1303,7 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 14 and
+                host.allowed_tool_count == 15 and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "DeliverFile") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "InstallMcpServer") and

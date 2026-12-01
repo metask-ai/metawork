@@ -174,6 +174,7 @@ const App = struct {
     main_thread_id: std.Thread.Id,
     automation: app_automation.Adapter,
     platform: app_platform.Adapter,
+    vision_decodes: attachment_images.Queue = .{},
     completion_transport: completion_http_transport.Backend,
     account_path: []const u8 = "",
     account_platform_binding: ?account_platform_binding.Adapter = null,
@@ -532,6 +533,7 @@ const App = struct {
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
             coordinator.beginShutdown();
+        self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
@@ -651,6 +653,7 @@ const App = struct {
         _ = native_runtime;
         switch (value) {
             .effects_wake => {
+                self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
@@ -1099,6 +1102,7 @@ pub fn run(init: std.process.Init) !void {
     var control: product_control.Runtime = undefined;
     app.control_storage = &control;
     app.history_restore_owner = &stores_state;
+    app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .change_notifier = .{
             .context = &app.platform,
@@ -1161,6 +1165,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
+        .vision = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{

@@ -24,8 +24,19 @@ pub const Size = struct {
 
 pub const Decoder = struct {
     context: ?*anyopaque = null,
+    worker_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize, *const std.atomic.Value(u32)) anyerror!Size = null,
+    cancellation: ?*const std.atomic.Value(u32) = null,
     decode_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize) anyerror!Size = null,
 };
+
+pub fn visionFormat(original: []const u8) !attachment.Format {
+    const format = attachment.detectFormat(original) orelse return error.UnsupportedType;
+    if (format == .webp) {
+        const facts = container.inspect(original) catch return error.UnsupportedType;
+        if (facts.animated) return error.UnsupportedType;
+    }
+    return format;
+}
 
 pub fn wipe(allocator: Allocator, bytes: []u8) void {
     if (bytes.len == 0) return;
@@ -61,6 +72,11 @@ pub const Work = struct {
         const format = attachment.detectFormat(prefix[0..n]) orelse return null;
         const original = try store.readAlloc(allocator, file);
         errdefer wipe(allocator, original);
+        return try fromOriginal(allocator, original, format);
+    }
+
+    /// Takes ownership on success; the caller owns the bytes on error.
+    pub fn fromOriginal(allocator: Allocator, original: []u8, format: attachment.Format) !Work {
         const thumbnail_budget = passthroughPixelBudget(original);
         return .{
             .original = original,
@@ -75,10 +91,22 @@ pub const Work = struct {
             wipe(allocator, self.original);
             self.original = &.{};
         };
-        const call = decoder.decode_fn orelse return error.UnsupportedType;
-        const size = call(decoder.context, self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
+        const size = if (decoder.worker_fn) |call|
+            call(decoder.context, self.original, self.buffer, self.buffer.len / 4, decoder.cancellation orelse return error.UnsupportedType) catch return error.UnsupportedType
+        else
+            (decoder.decode_fn orelse return error.UnsupportedType)(decoder.context, self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
         if (size.width == 0 or size.height == 0 or @as(u64, size.width) * size.height > self.buffer.len / 4) return error.UnsupportedType;
         self.decoded = size;
+    }
+
+    pub fn renderModel(self: *Work, allocator: Allocator) !void {
+        if (self.passthrough) {
+            self.model = self.original;
+            self.original = &.{};
+        } else {
+            const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
+            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded, attachment.max_image_preview_bytes)).bytes;
+        }
     }
 
     pub fn render(self: *Work, allocator: Allocator) !void {
@@ -87,12 +115,7 @@ pub const Work = struct {
             self.buffer = &.{};
         }
         const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
-        if (self.passthrough) {
-            self.model = self.original;
-            self.original = &.{};
-        } else {
-            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded, attachment.max_image_preview_bytes)).bytes;
-        }
+        try self.renderModel(allocator);
         const longest = @max(self.decoded.width, self.decoded.height);
         const side = @min(attachment.max_image_thumbnail_side, longest);
         const chip: Size = .{

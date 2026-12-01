@@ -1459,6 +1459,11 @@ const RecordingEffects = struct {
         return .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(1) } };
     }
 
+    fn readVision(_: *anyopaque, a: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+        if (!std.mem.eql(u8, path, "shot.png")) return .{ .failed = .path_denied };
+        return .{ .image = .{ .format = .jpeg, .bytes = a.dupe(u8, "\xff\xd8\xff") catch return .{ .failed = .size_limit } } };
+    }
+
     fn readCredential(_: *anyopaque, buffer: []u8) ?usize {
         const key = "renewed-key";
         @memcpy(buffer[0..key.len], key);
@@ -1538,7 +1543,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     var effects: RecordingEffects = .{};
     const reader: agent.ImageGenerationCredentialReader = .{ .context = &effects, .read_fn = RecordingEffects.readCredential };
     const transport: agent.CompletionTransport = .{ .context = &effects, .perform_fn = RecordingEffects.perform };
-    const prepared = route.session.prepareRunWithTools(.{ .text = "hello" }, .{
+    const prepared = route.session.prepareRunWithVision(.{ .text = "hello" }, .{
         .binding = .{
             .endpoint = "https://media.example.test/v1/images/generations",
             .source = "fixture-source",
@@ -1555,6 +1560,12 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .credential = reader,
         .transport = transport,
         .output = .{ .context = &effects, .commit_fn = RecordingEffects.commitVideo },
+    }, .{
+        .context = &effects,
+        .read_fn = RecordingEffects.readVision,
+        .credential = reader,
+        .transport = transport,
+        .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
     });
 
     const run_id = prepared catch |err| {
@@ -1566,7 +1577,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
-        "inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
+        "vision=vision:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
             "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;",
         effects.report[0..effects.report_len],
     );

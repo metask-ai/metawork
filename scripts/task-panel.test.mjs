@@ -1081,6 +1081,16 @@ test("Task supplements retain canonical Task and Run identity when tools were no
   ]);
 });
 
+test("ViewImage process row shows the filename and the vision model together", () => {
+  const tool = technicalTool({
+    name: "ViewImage",
+    progress: "page.png · fixture-vision",
+    fileRefs: [{ id: "file-1", title: "page.png", displayPath: "page.png" }],
+  });
+  render(runProcessElement(run({ tools: [tool] })));
+  assert.ok(screen.getByText("page.png · fixture-vision"));
+});
+
 function runProcessElement(
   value,
   { expanded = true, onExpandedChange = () => {}, onReviewFileChanges } = {},

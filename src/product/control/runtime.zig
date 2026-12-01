@@ -491,6 +491,7 @@ pub const Configuration = struct {
     builtin_skill_root: ?[]const u8 = null,
     custom_providers: CustomProviderCapabilities = .{},
     mcp: McpStartupConfiguration = .{},
+    vision: ?@import("vision_run.zig").Effects = null,
     completion_factory: CompletionFactory = .{},
 };
 
@@ -1525,6 +1526,7 @@ pub const Runtime = struct {
     custom_providers: models_aggregate.Runtime,
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
+    vision: ?@import("vision_run.zig").Effects,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -1809,6 +1811,7 @@ pub const Runtime = struct {
             .custom_providers = custom_providers,
             .canonical_user_home = canonical_user_home,
             .custom_provider_capabilities = configuration.custom_providers,
+            .vision = configuration.vision,
             .completion_factory = configuration.completion_factory,
         };
         skill_owned = false;
@@ -4678,6 +4681,7 @@ pub const Runtime = struct {
         defer if (delivery) |*value| value.deinit();
         run_effects.image_execution = &image;
         run_effects.file_delivery = &delivery;
+        run_effects.vision = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
         run_effects.model_target = binding.modelTarget();
         // A scheduled Task always runs in its own Automatic Workspace, so only
         // the global file applies.
@@ -5636,6 +5640,7 @@ pub const Runtime = struct {
         operation_effects.image_execution = &image;
         operation_effects.video_execution = &video;
         operation_effects.file_delivery = &delivery;
+        operation_effects.vision = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         var instructions = try self.prepareRunInstructions(task_id, workspace);
         defer instructions.deinit();
@@ -10860,6 +10865,7 @@ test "updates Control publishes committed facts through the canonical live conte
 }
 
 pub const TestSupport = if (builtin.is_test) struct {
+    pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 

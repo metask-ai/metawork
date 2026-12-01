@@ -20,6 +20,7 @@ const session_binding = @import("binding.zig");
 const image = contract.image_generation;
 const image_tool = contract.generate_image;
 const video_tool = contract.generate_video;
+const vision_tool = contract.view_image;
 const delivery_tool = @import("agent_file_delivery");
 const mcp_install = contract.mcp_install;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
@@ -64,6 +65,15 @@ const McpRefreshLease = struct {
     raw_runtime: *wire.RuntimeHandle,
     expected_servers: []const mcp_runtime.ExpectedServer,
     registry_generation: ?u64,
+};
+
+const vision_allow = [_]wire.BytesViewV1{sdk.bytesView(vision_tool.name)};
+const host_rules = blk: {
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &vision_allow;
+    rules.allow_count = vision_allow.len;
+    break :blk rules;
 };
 
 const max_mcp_configuration_applies: usize = 128;
@@ -218,7 +228,15 @@ pub const Runtime = struct {
         video_descriptor.input_schema_json = sdk.bytesView(video_tool.schema);
         video_descriptor.execute = Session.executeVideo;
         video_descriptor.release_result = Session.releaseVideoResult;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor };
+        var vision_descriptor = std.mem.zeroes(wire.HostToolV1);
+        vision_descriptor.struct_size = @sizeOf(wire.HostToolV1);
+        vision_descriptor.ctx = self;
+        vision_descriptor.name = sdk.bytesView(vision_tool.name);
+        vision_descriptor.description = sdk.bytesView(vision_tool.description);
+        vision_descriptor.input_schema_json = sdk.bytesView(vision_tool.schema);
+        vision_descriptor.execute = Session.executeVision;
+        vision_descriptor.release_result = Session.releaseVisionResult;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -278,7 +296,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));
@@ -1030,7 +1048,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = null;
+        host_config.permission_rules = &host_rules;
         const raw_mcp_selection = if (options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(options.mcp_selection)
         else
@@ -1282,7 +1300,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = null;
+        host_config.permission_rules = &host_rules;
         const raw_mcp_selection = if (session_options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(session_options.mcp_selection)
         else

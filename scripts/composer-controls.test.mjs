@@ -3999,14 +3999,16 @@ test("multimodal drafts expose ordered removable chips and preserve keyboard foc
     },
   });
   assert.equal(composer.textarea.value, "Compare these files");
-  assert.equal(screen.getAllByRole("listitem").length, 2);
+  const chips = screen.getAllByRole("listitem");
+  assert.equal(chips.length, 2);
   assert.match(
-    screen.getByText("diagram.png").parentElement.textContent,
+    within(chips[0]).getByText("diagram.png").parentElement.textContent,
     /2 KB/,
   );
-  assert.match(
+  assert.ok(within(chips[1]).getByText("brief.webp"));
+  assert.equal(
     screen.getByRole("status").textContent,
-    /image input is unsupported/,
+    "This model cannot view images directly. It can ask a vision model to inspect them when needed.",
   );
   fireEvent.click(screen.getByRole("button", { name: "Remove diagram.png" }));
   assert.deepEqual(removed, ["a".repeat(48)]);

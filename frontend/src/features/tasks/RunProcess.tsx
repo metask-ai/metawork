@@ -215,6 +215,7 @@ function toolSummary(tool: ToolView): string | null {
     .map((reference) => reference.displayPath)
     .join(", ");
   const summary =
+    (tool.name === "ViewImage" && tool.progress) ||
     tool.bash?.description ||
     fileNames ||
     toolPresentationSummary(tool) ||

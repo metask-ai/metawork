@@ -262,15 +262,16 @@ pub const Access = struct {
         return self.get().prepareRun(input);
     }
 
-    pub fn prepareRunWithTools(
+    pub fn prepareRunWithVision(
         self: *Access,
         input: agent.RunInput,
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
         mcp: ?agent.McpInstallationInput,
         video: ?agent.VideoGenerationRunInput,
+        vision: ?agent.view_image.Input,
     ) !u64 {
-        return self.get().prepareRunWithTools(input, image, delivery, mcp, video);
+        return self.get().prepareRunWithVision(input, image, delivery, mcp, video, vision);
     }
 
     pub fn beginRunOutcome(self: *Access, run_id: u64) agent.BeginRunOutcome {

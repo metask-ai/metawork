@@ -24,6 +24,7 @@ pub const Limits = struct {
 pub const metask_source_id = "metask";
 pub const metask_anthropic_messages_url =
     "https://www.metask-ai.com/v1/messages";
+pub const metask_default_vision_model = "DeepSeek-V4.1-Flash-1017";
 pub const metask_default_image_model = "gemini-3.1-flash-image-preview";
 pub const metask_images_generations_url =
     "https://www.metask-ai.com/v1/images/generations";

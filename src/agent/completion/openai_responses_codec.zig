@@ -8,7 +8,7 @@ pub fn encode(
     config: types.CodecConfig,
     request: types.Request,
 ) codec.Error!codec.EncodedRequest {
-    const Input = struct { role: []const u8, content: []const u8 };
+    const Input = struct { role: []const u8, content: codec.Content(.responses) };
     const input = allocator.alloc(Input, request.messages.len) catch return error.OutOfMemory;
     defer allocator.free(input);
     for (request.messages, input) |message, *item| item.* = .{
@@ -16,7 +16,7 @@ pub fn encode(
             .user => "user",
             .assistant => "assistant",
         },
-        .content = message.text,
+        .content = .{ .text = message.text, .parts = message.parts },
     };
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = config.model,

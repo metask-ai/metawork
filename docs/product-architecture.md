@@ -124,6 +124,8 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 Models 退役格式硬切前只提取可验证的 Custom Provider id 和已有待删除 id，合并去重后持久写入当前空 registry 的 credential deletion 队列；canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。该过程不恢复旧 Provider、模型、偏好或执行 authority；无法完整保全清理义务时保留原文件并报告恢复失败。用户显式重置当前或未知 schema 解不开的文件时：先原样另存（读得了的复制，超出字节上限的不读、直接改名），删除队列为内存里的 Provider id 与 tombstone 加上原文件里能读出且是合法凭据槽的 id；读不全照常重置，并以 `credentials_retained` 说明可能仍有凭据未清理；空文件按缺失处理。
 
 
+看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
+
 生图与生视频的默认模型和正式服务 target 由 [Models 值合同](../src/product/models/contract.zig)拥有。每次 Run preparation 优先采用当前目录中具备对应资格的默认模型，缺失或不合格时按已发布目录的顺序采用第一个具备对应资格的成员。没有合格成员时返回不可用。模型解析仅在请求发送前发生。
 
 生成执行 candidate 由 Models 在解析时经凭据端口取当次凭据构造：凭据的账号须与目录的 principal 一致，没有目录时拒绝。Models 在同一主线程调用内解析模型并复制这份有界 credential，不保存它，也不获取、刷新或持久化授权。owned model、固定 Metask target、catalog generation 与 credential 构成生成配置，并带上取凭据时的 Account 代次，供之后原位续期与 401 报告；不包含对话 protocol、Product execution generation 或 principal。消费者不提交或覆盖模型与 URL。已接纳 Run 冻结目标、模型与可用性，credential 按上述续期规则消费，执行 owner 静止后清零释放。
@@ -407,6 +409,8 @@ Attachment staging 是 Product Control 内部候选资源 owner，原件存储�
 单条消息/单批数量与全局存活记录容量分别约束。全局记录池在初始化时固定分配，草稿、待执行原件与删除债务共用；Bridge grant、清理关联及完整断连释放必须覆盖该存量上界，不能复用单批数量作为存量限制。删除债务关联去重后须对应不同的存活 Product 记录；关联容量不足明确失败并保留现有 batch/grant 追踪，不能 panic、丢失关联或误报已经清理。
 
 添加普通附件的路径和字节入口都整批原子 staging，共用单文件、数量和总容量限制。Product 按签名识别 PNG/JPEG/WebP，在 worker 上检查容器结构、尺寸、动画标记及结束位置。容器检查通过、恰好在文件末尾结束且符合模型字节和像素预算的静态图片，由 Application 在 Native 主线程按缩略图预算解码一次，成功后原件字节连同容器内元数据直接作为模型输入。其余已识别图片（包括容器检查失败或带尾随数据的图片）均按模型像素预算交给 Native 解码一次。解码失败时拒绝该批次，成功后立即清零并释放内存中的原件副本，由 worker 从像素生成 PNG，超出字节预算时对同一批像素做面积平均缩小后再编码；其他非空普通文件保留为不透明原件，不校验 UTF-8 或 NUL。图片和其他文件共用单文件上限，不按扩展名或 MIME 分类；非图片仍使用既有 file grant，不新增 binary wire kind。所有来源共用一个 Product 输入批次与固定容量的资源槽；整批元数据和数量、字节配额必须在创建任何原件前完成校验与预留。失败必须撤销整批候选 authority；清理候选时，只有确认物理删除的原件才返还配额。删除失败的 identity 保留为有界 cleanup debt，不发布 descriptor，不阻止其他合法 ready/borrowed 附件；后续显式添加可有界重试清理，不能用重连或取消假装释放。原件的存储 identity 只由 Host 生成。未发送原件位于 store 的 staging namespace，重启清除该 namespace，已接纳原件不因此丢失。
+
+主模型明确声明不支持图片时，提交按附件顺序保留原件引用和看图提示。模型可在本轮或后续轮次按需调用 `ViewImage`。Host 根据本任务持有的原件身份和当前工作区授权读取文件。
 
 附件条目在首次准备图片时取得模型输入、缩略图及其尺寸，交给 Task 时只清零释放本次借用的引用文字。输入仍待交付、转为可重发或重发借用回滚时，条目继续持有这些派生数据。显式重发同步借用首次发送的模型输入字节，跳过原件内容读取、Native 解码和 worker 转换。输入交付、放弃、驱逐或关闭时清零释放派生字节；原件物理清理失败时仍保留清理记录和相应配额。
 

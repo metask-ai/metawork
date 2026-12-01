@@ -21,6 +21,7 @@ pub const model_error = @import("session/model_error.zig");
 pub const capabilities = @import("capabilities.zig");
 pub const image_generation = @import("image_generation.zig");
 pub const generate_image = @import("generate_image.zig");
+pub const view_image = @import("view_image.zig");
 pub const generate_video = @import("generate_video.zig");
 pub const mcp_install = @import("mcp_install.zig");
 

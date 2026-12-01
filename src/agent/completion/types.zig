@@ -18,9 +18,23 @@ pub const CodecConfig = struct {
     model: []const u8,
 };
 
+pub const Image = struct {
+    format: enum { png, jpeg, webp },
+    bytes: []const u8,
+
+    pub fn mime(self: Image) []const u8 {
+        return switch (self.format) {
+            .png => "image/png",
+            .jpeg => "image/jpeg",
+            .webp => "image/webp",
+        };
+    }
+};
+pub const Part = union(enum) { text: []const u8, image: Image };
 pub const Message = struct {
     role: Role,
-    text: []const u8,
+    text: []const u8 = "",
+    parts: []const Part = &.{},
 };
 
 pub const Request = struct {

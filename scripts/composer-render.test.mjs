@@ -160,6 +160,18 @@ function hasBooleanAttribute(markup, name) {
   return new RegExp(`\\b${name}=""`).test(markup);
 }
 
+test("composer explains how a text model can inspect an attached image", () => {
+  assert.match(
+    render({ attachmentModelWarning: "image" }),
+    /This model cannot view images directly/,
+  );
+  assert.doesNotMatch(render(), /This model cannot view images directly/);
+  assert.equal(
+    translate("zh-CN", "attachment.model_warning.image"),
+    "当前模型不能直接查看图片，需要时会通过视觉模型看图",
+  );
+});
+
 function render(props = {}) {
   return renderToStaticMarkup(
     createElement(

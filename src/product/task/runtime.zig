@@ -445,7 +445,17 @@ pub const EventDrainStatus = struct {
     }
 };
 
+pub const VisionPreparation = struct {
+    pub const Task = task_state.Task;
+    pub const Execution = owned_task_execution.OwnedTaskExecution;
+    pub const Credential = owned_task_execution.credential.Source;
+    context: *anyopaque,
+    workspace_root: []const u8,
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedVision,
+};
+
 pub const OperationEffects = struct {
+    vision: ?VisionPreparation = null,
     /// Main-thread borrowed view used only while accepting a Skill selection.
     input_catalog: ?product_skill.catalog.CatalogProjection = null,
     /// Catalog-recompiled queued input, borrowed only by prepareRun.
@@ -2584,7 +2594,7 @@ pub const Runtime = struct {
             if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         }
         var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog);
+        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, null);
         const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
         var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes, selection);
         errdefer payload.deinit(self.allocator);
@@ -3620,7 +3630,10 @@ pub const Runtime = struct {
         const instructions_used = try applyInstructions(task, &access, effects);
         const execution = try taskExecutionInput(task);
         var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null);
+        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer input_arena.deinit();
+        const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
+        const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
         const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
@@ -3684,7 +3697,9 @@ pub const Runtime = struct {
         errdefer if (rewound) if (task.runtime.attached()) |attached| {
             attached.health = .session_poisoned;
         };
-        const run_id = try access.prepareRunWithTools(agent_input, image, delivery, mcp_installation, video);
+        var vision = if (effects.vision) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
+        defer if (vision) |*value| value.deinit();
+        const run_id = try access.prepareRunWithVision(agent_input, image, delivery, mcp_installation, video, if (vision) |value| value.input else null);
         var prepared = true;
         errdefer if (prepared)
             task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -3694,6 +3709,8 @@ pub const Runtime = struct {
         var record_owned = true;
         errdefer if (record_owned) discardRun(self, task, slot, effects.release);
         const run_record = &task.durable.runs[slot].?;
+        run_record.vision = vision;
+        vision = null;
         run_record.id = run_id;
         run_record.instructions = instructions_used;
         run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
@@ -5995,6 +6012,11 @@ pub const Runtime = struct {
                 run.updated_output_ids = ids;
                 changed = true;
             }
+        }
+        if (execution.terminal_receipts.vision_usage) |usage| {
+            run.usage = try run.usage.plus(usage);
+            execution.terminal_receipts.vision_usage = null;
+            changed = true;
         }
         for (&execution.terminal_receipts.delivered_files) |*entry| if (entry.*) |*receipt| {
             try recordEventOutput(&context, run, receipt);
@@ -10106,6 +10128,10 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         video.deinit();
         run.video_execution = null;
     }
+    if (run.vision) |*v| {
+        v.deinit();
+        run.vision = null;
+    }
     if (run.file_delivery) |*delivery| {
         delivery.deinit();
         run.file_delivery = null;
@@ -10411,6 +10437,7 @@ fn validateRunInput(
     limits: OperationLimits,
     parts: *[agent.multimodal_input_limits.max_parts]agent.InputPart,
     input_catalog: ?product_skill.catalog.CatalogProjection,
+    image_reference_allocator: ?std.mem.Allocator,
 ) RunError!agent.RunInput {
     return switch (input) {
         .text => |value| .{ .text = value },
@@ -10426,6 +10453,17 @@ fn validateRunInput(
             var requires_instruction = false;
             for (multimodal.attachments) |item| {
                 if (part_count >= parts.len) return error.RunInputTooLarge;
+                if (item.kind == .image) {
+                    if (image_reference_allocator) |allocator| {
+                        const reference = if (item.reference.len != 0)
+                            try std.mem.concat(allocator, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
+                        else
+                            "这是一张图片，缺少原件路径。";
+                        parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = reference } };
+                        part_count += 1;
+                        continue;
+                    }
+                }
                 parts[part_count] = switch (item.kind) {
                     .image => .{ .image = .{
                         .format = switch (item.format orelse return error.InvalidRunInput) {
@@ -10845,6 +10883,7 @@ fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.prepared_input = null;
     clean.image_execution = null;
     clean.video_execution = null;
+    clean.vision = null;
     clean.file_delivery = null;
     clean.mcp_installation = null;
     return clean;

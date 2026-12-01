@@ -9,6 +9,52 @@ pub const Error = error{
     UnsupportedResponse,
 };
 
+const Dialect = enum { responses, chat, anthropic, gemini };
+
+pub fn Content(comptime dialect: Dialect) type {
+    return struct {
+        text: []const u8 = "",
+        parts: []const types.Part = &.{},
+
+        pub fn jsonStringify(self: @This(), json: *std.json.Stringify) std.json.Stringify.Error!void {
+            if (self.parts.len == 0 and dialect != .gemini) return json.write(self.text);
+            try json.beginArray();
+            if (self.parts.len == 0) try json.write(.{ .text = self.text });
+            for (self.parts) |part| switch (part) {
+                .text => |s| switch (dialect) {
+                    .responses => try json.write(.{ .type = "input_text", .text = s }),
+                    .chat, .anthropic => try json.write(.{ .type = "text", .text = s }),
+                    .gemini => try json.write(.{ .text = s }),
+                },
+                .image => |img| {
+                    const data = ImageData{ .image = img, .as_url = dialect == .chat or dialect == .responses };
+                    switch (dialect) {
+                        .responses => try json.write(.{ .type = "input_image", .image_url = data }),
+                        .chat => try json.write(.{ .type = "image_url", .image_url = .{ .url = data } }),
+                        .anthropic => try json.write(.{ .type = "image", .source = .{ .type = "base64", .media_type = img.mime(), .data = data } }),
+                        .gemini => try json.write(.{ .inlineData = .{ .mimeType = img.mime(), .data = data } }),
+                    }
+                },
+            };
+            try json.endArray();
+        }
+    };
+}
+
+const ImageData = struct {
+    image: types.Image,
+    as_url: bool,
+
+    pub fn jsonStringify(self: ImageData, json: *std.json.Stringify) std.json.Stringify.Error!void {
+        try json.beginWriteRaw();
+        try json.writer.writeByte('"');
+        if (self.as_url) try json.writer.print("data:{s};base64,", .{self.image.mime()});
+        try std.base64.standard.Encoder.encodeWriter(json.writer, self.image.bytes);
+        try json.writer.writeByte('"');
+        json.endWriteRaw();
+    }
+};
+
 pub const max_headers: usize = 6;
 
 pub const EncodedRequest = struct {

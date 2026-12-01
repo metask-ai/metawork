@@ -691,6 +691,18 @@ fn stable(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
         std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
 }
 
+/// Open a regular image source beneath an already authorized absolute root.
+pub fn openImageSource(io: std.Io, path: []const u8, relative: []const u8) !std.Io.File {
+    try validateTargetPath(relative);
+    var dir = try openRoot(io, path);
+    defer dir.close(io);
+    var file = try openScopedFile(io, dir, relative);
+    errdefer file.close(io);
+    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
+    if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
+    return file;
+}
+
 fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
     var current = root;
     var owned = false;
@@ -703,6 +715,7 @@ fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
             errdefer child.close(io);
             // Windows' no-follow flag on a multi-component file open protects
             // only the last component. Inspect every intermediate directory.
+            try rejectReparse(child.handle);
             if ((try child.stat(io)).kind != .directory) return error.RestrictedOutput;
             if (owned) current.close(io);
             current = child;
@@ -714,11 +727,14 @@ fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
     // No Windows directory holds one.
     if (builtin.os.tag != .windows and (try current.statFile(io, name, .{ .follow_symlinks = false })).kind != .file)
         return error.NotRegularOutput;
-    return current.openFile(io, name, .{
+    const file = try current.openFile(io, name, .{
         .allow_directory = false,
         .follow_symlinks = false,
         .resolve_beneath = true,
     });
+    errdefer file.close(io);
+    try rejectReparse(file.handle);
+    return file;
 }
 
 /// Application filesystem effects share the same no-follow ancestor walk.
@@ -727,16 +743,26 @@ pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     const volume = parts.root() orelse return error.InvalidWorkspaceRoot;
     var current = try std.Io.Dir.openDirAbsolute(io, volume, .{ .access_sub_paths = true, .follow_symlinks = false });
     errdefer current.close(io);
+    try rejectReparse(current.handle);
     if ((try current.stat(io)).kind != .directory) return error.InvalidWorkspaceRoot;
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.InvalidWorkspaceRoot;
         var child = try current.openDir(io, part.name, .{ .access_sub_paths = true, .follow_symlinks = false });
         errdefer child.close(io);
+        try rejectReparse(child.handle);
         if ((try child.stat(io)).kind != .directory) return error.InvalidWorkspaceRoot;
         current.close(io);
         current = child;
     }
     return current;
+}
+
+fn rejectReparse(handle: std.Io.File.Handle) !void {
+    if (builtin.os.tag != .windows) return;
+    const w = std.os.windows;
+    var information: w.FILE.ATTRIBUTE_TAG_INFO = undefined;
+    var status: w.IO_STATUS_BLOCK = undefined;
+    if (w.ntdll.NtQueryInformationFile(handle, &status, &information, @sizeOf(@TypeOf(information)), .AttributeTag) != .SUCCESS or @as(w.FILE.ATTRIBUTE, @bitCast(information.FileAttributes)).REPARSE_POINT) return error.RestrictedOutput;
 }
 
 const Hook = struct { context: *anyopaque, call_fn: *const fn (*anyopaque) anyerror!void };
@@ -1105,6 +1131,14 @@ test "output inspection refuses a Windows junction at a relative ancestor or Wor
     if (work.execute()) |_| return error.TestUnexpectedResult else |_| {}
     const linked = try std.fs.path.join(std.testing.allocator, &.{ workspace, "linked" });
     defer std.testing.allocator.free(linked);
+    if (openImageSource(std.testing.io, workspace, "linked/private.txt")) |file| {
+        file.close(std.testing.io);
+        return error.UnexpectedImageAccess;
+    } else |_| {}
+    if (openImageSource(std.testing.io, linked, "private.txt")) |file| {
+        file.close(std.testing.io);
+        return error.UnexpectedImageAccess;
+    } else |_| {}
     work.request.workspace_root = linked;
     work.request.relative_path = "private.txt";
     if (work.execute()) |_| return error.TestUnexpectedResult else |_| {}

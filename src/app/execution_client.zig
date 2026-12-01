@@ -1183,6 +1183,18 @@ fn performCallback(
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {}) catch null;
         },
+        .vision_read => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id);
+            defer if (loan) |value| value.giveBack();
+            const input = (if (loan) |value| value.effects.vision else null) orelse
+                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable }) catch null;
+            var cancel: contract.CompletionCancellation = .{};
+            callback.watchHttp(&cancel);
+            defer callback.unwatchHttp();
+            const result = input.read_fn(input.context, allocator, request.path, &cancel);
+            defer if (result == .image) allocator.free(result.image.bytes);
+            return rpc.encodeOk(method, allocator, result) catch null;
+        },
         .delivery_inspect => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
@@ -1195,6 +1207,7 @@ fn performCallback(
             defer if (loan) |value| value.giveBack();
             const reader: ?contract.ImageGenerationCredentialReader = if (loan) |value| switch (request.tool) {
                 .image => if (value.effects.image) |image| image.binding.credential_reader else null,
+                .vision => if (value.effects.vision) |vision| vision.credential else null,
                 .video => if (value.effects.video) |video| video.credential else null,
             } else null;
             const source = reader orelse return rpc.encodeOk(method, allocator, null) catch null;
@@ -1325,6 +1338,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     defer if (loan) |value| value.giveBack();
     const transport: contract.http_transport.Transport = (if (loan) |value| switch (request.tool) {
         .image => if (value.effects.image) |image| image.transport else null,
+        .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
     } else null) orelse return rpc.encodeOk(method, allocator, .{ .failure = .Unexpected });
     // What one answer can carry, less room for the rest of it.
@@ -2406,6 +2420,7 @@ fn sessionPrepareRun(context: ?*anyopaque, input: surface.RunInput) Allocating!u
 
 /// A Run's effects that stay with the Host, by what Product prepared.
 const RunEffects = struct {
+    vision: ?contract.view_image.Input = null,
     image: ?surface.ImageGenerationRunInput,
     video: ?contract.VideoGenerationRunInput,
     delivery: ?contract.FileDeliveryInput,
@@ -2426,6 +2441,7 @@ fn sessionPrepareRunWithTools(
     delivery: ?contract.FileDeliveryInput,
     mcp: ?contract.McpInstallationInput,
     video: ?contract.VideoGenerationRunInput,
+    vision: ?contract.view_image.Input,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
@@ -2434,7 +2450,7 @@ fn sessionPrepareRunWithTools(
         defer owner.mutex.unlock(owner.io);
         remote.installation = installation;
     }
-    const has_effects = image != null or video != null or delivery != null;
+    const has_effects = image != null or video != null or delivery != null or vision != null;
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
@@ -2452,11 +2468,12 @@ fn sessionPrepareRunWithTools(
         } else null,
         .video = if (video) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
         .delivery = delivery != null,
+        .vision = if (vision) |v| v.target else null,
     });
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
-        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .video = video, .delivery = delivery } });
+        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .video = video, .delivery = delivery } });
     }
     return run_id;
 }

@@ -256,6 +256,7 @@ pub const TerminalReceipts = struct {
         tool_route_digest: [tool_route_digest_bytes]u8,
         receipt: images.Receipt,
     };
+    vision_usage: ?@import("../view_image.zig").Usage = null,
     delivered_files: [delivery.max_receipts_per_run]?delivery.Receipt = @splat(null),
     generated_images: [images.production_limits.sends_per_run]?GeneratedImage = @splat(null),
     generated_video: ?struct {
@@ -264,6 +265,7 @@ pub const TerminalReceipts = struct {
     } = null,
 
     pub fn isEmpty(self: *const TerminalReceipts) bool {
+        if (self.vision_usage != null) return false;
         for (self.delivered_files) |entry| if (entry != null) return false;
         for (self.generated_images) |entry| if (entry != null) return false;
         return self.generated_video == null;

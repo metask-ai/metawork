@@ -6,15 +6,16 @@
 
 ## 1. 目标
 
-MetaWork 只需要为当前产品提供一个简单的文本 Completion：
+Completion 接收文本或带图片的用户消息，返回文本。
 
 ```text
 Completion.complete(request, cancellation) -> Result | Failure
 ```
 
-当前消费者只有：
+当前消费者包括
 
 - Custom Model Probe；每次 preparation 精确绑定 `ModelRef + provider revision + source generation + catalog generation`，完成时任一 token 过期都只销毁结果，不提交 Models 状态；
+- `ViewImage` 发送图片和问题，最多生成 1024 token。
 - 首个 Run 的自动标题生成；
 - 用户选择自动评审后的本次 permission 建议；接纳、授权与历史仍归 Product Task，见 [Product 架构](product-architecture.md#22-workspace-与-task-admission)。
 
@@ -25,7 +26,7 @@ Completion.complete(request, cancellation) -> Result | Failure
 - `src/agent` 拥有 Completion 请求、结果、错误、协议 codec 和调用语义。
 - `src/app` 为 Completion 实现单次有界 HTTP/TLS 请求及请求级取消。
 - Product Models 合同拥有通用 Protocol/ExecutionConfig；Account 只拥有 Metask credential authority，Models aggregate 独立拥有 Custom Provider credential authority，Completion 不拥有任一服务实例或 credential authority。
-- Completion 使用与对应 Agent Run 相同、已冻结的模型执行绑定；不发现、选择或替换模型。
+- 调用方提供冻结的模型绑定。`ViewImage` 使用 Models 为本轮解析的同服务视觉模型，每次调用读取当时的凭据。
 - MetaWork 不修改 `metacodes`，也不要求 AgentCore 提供 Completion。
 
 Agent 的共享输入是 borrowed `ModelTarget { provider_id, protocol, base_url, model }`
@@ -58,7 +59,7 @@ endpoint policy 是显式的：Completion 与 Provider Probe 使用
 
 Responses Completion 固定 `stream: false`、`store: false`，仅返回最终文本，不返回或续传 reasoning items，不引入服务端会话状态。
 
-每个 codec 只支持无 Tool 的文本子集：
+用户消息可以携带有序的文字和图片。Responses 编码 `input_image.image_url`，Chat Completions 编码 `image_url.url`，两者均使用 data URL。Anthropic 编码 base64 `image.source`，Gemini 编码 `inlineData`。请求按 base64 膨胀后的大小和实际序列化结果执行 16 MiB 上限。
 
 - 编码 system/messages、model 和认证 header；
 - 编码调用方给出的非零、有界 `max_output_tokens`；
@@ -109,6 +110,8 @@ Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界�
 - `stop_reason`。
 
 `max_tokens` 表示生成预算耗尽，此时最终 `text` 可以为空；仅有 thinking 的合法截断响应也须保留该终止原因和 usage，不能误归为格式错误。消费者必须先检查 `stop_reason` 再接纳文本，截断结果不能成为标题、连通性成功或审批决定。声称 `end_turn` 却没有最终文本的响应仍拒绝。
+
+Chat Completions 的 `completion_tokens` 已包含推理用量。Gemini Native 分开报告候选正文和推理，`output_tokens` 取 `candidatesTokenCount` 与 `thoughtsTokenCount` 之和。`ViewImage` 在触顶且正文为空时返回 `service_failed`，本轮终态回执仍保留该视觉请求的输入和输出用量。
 
 失败使用 MetaWork-owned typed union：
 

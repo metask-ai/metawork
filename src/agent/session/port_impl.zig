@@ -231,8 +231,9 @@ const session_vtable: port.SessionPort.VTable = .{
             delivery_input: ?delivery.Input,
             mcp_input: ?mcp_install.Input,
             video_input: ?generate_video.Input,
+            vision: ?contract.view_image.Input,
         ) (surface.Error || std.mem.Allocator.Error)!u64 {
-            return sessionOf(context).prepareRunWithTools(input, image_input, delivery_input, mcp_input, video_input);
+            return sessionOf(context).prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, vision);
         }
     }.call,
     .begin_run_outcome = struct {
