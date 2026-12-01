@@ -111,6 +111,8 @@ Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界�
 
 `max_tokens` 表示生成预算耗尽，此时最终 `text` 可以为空；仅有 thinking 的合法截断响应也须保留该终止原因和 usage，不能误归为格式错误。消费者必须先检查 `stop_reason` 再接纳文本，截断结果不能成为标题、连通性成功或审批决定。声称 `end_turn` 却没有最终文本的响应仍拒绝。
 
+Chat Completions 的 `completion_tokens` 已包含推理用量。Gemini Native 分开报告候选正文和推理，`output_tokens` 取 `candidatesTokenCount` 与 `thoughtsTokenCount` 之和。`ViewImage` 在触顶且正文为空时返回 `service_failed`，本轮终态回执仍保留该视觉请求的输入和输出用量。
+
 失败使用 MetaWork-owned typed union：
 
 - invalid config/request；

@@ -80,8 +80,8 @@ pub fn decode(
         if (message.get(field)) |value| if (value != .null)
             return error.UnsupportedResponse;
     }
-    const text = try codec.string(message.get("content") orelse
-        return error.MalformedResponse);
+    const content = message.get("content") orelse .null;
+    const text = if (reason == .max_tokens and content == .null) "" else try codec.string(content);
     const usage = if (root.get("usage")) |value|
         try decodeUsage(try codec.object(value))
     else
@@ -135,6 +135,12 @@ test "OpenAI Chat codec encodes an explicit completion budget" {
         root.get("max_completion_tokens").?.integer,
     );
     try std.testing.expect(root.get("max_tokens") == null);
+}
+
+test "Chat does not accept null content as a completed text answer" {
+    try std.testing.expectError(error.MalformedResponse, decode(std.testing.allocator,
+        \\{"choices":[{"message":{"content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":81,"completion_tokens":1024}}
+    ));
 }
 
 test "OpenAI codec decodes one non-streaming text result" {

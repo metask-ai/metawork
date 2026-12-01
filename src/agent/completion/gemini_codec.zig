@@ -83,13 +83,19 @@ pub fn decode(
         return error.MalformedResponse);
     if (candidates.items.len != 1) return error.UnsupportedResponse;
     const candidate = try codec.object(candidates.items[0]);
-    const content = try codec.object(candidate.get("content") orelse
-        return error.MalformedResponse);
-    const parts = try codec.array(content.get("parts") orelse
-        return error.MalformedResponse);
+    const reason = try stopReason(try codec.string(candidate.get("finishReason") orelse
+        return error.MalformedResponse));
+    const parts: []const std.json.Value = parts: {
+        if (candidate.get("content")) |value| {
+            const content = try codec.object(value);
+            if (content.get("parts")) |items| break :parts (try codec.array(items)).items;
+        }
+        if (reason == .max_tokens) break :parts &.{};
+        return error.MalformedResponse;
+    };
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(allocator);
-    for (parts.items) |part_value| {
+    for (parts) |part_value| {
         const part = try codec.object(part_value);
         inline for (.{
             "functionCall",
@@ -107,8 +113,6 @@ pub fn decode(
             false;
         if (!thought) try codec.appendText(allocator, &output, text);
     }
-    const reason = try stopReason(try codec.string(candidate.get("finishReason") orelse
-        return error.MalformedResponse));
     const usage = if (root.get("usageMetadata")) |value|
         try decodeUsage(try codec.object(value))
     else
@@ -117,9 +121,11 @@ pub fn decode(
 }
 
 fn decodeUsage(value: std.json.ObjectMap) codec.Error!types.Usage {
+    const candidates = try codec.usageField(value, "candidatesTokenCount");
+    const thoughts = try codec.usageField(value, "thoughtsTokenCount");
     return .{
         .input_tokens = try codec.usageField(value, "promptTokenCount"),
-        .output_tokens = try codec.usageField(value, "candidatesTokenCount"),
+        .output_tokens = std.math.add(u64, candidates, thoughts) catch return error.MalformedResponse,
         .cache_read_input_tokens = try codec.usageField(value, "cachedContentTokenCount"),
     };
 }
@@ -206,4 +212,23 @@ test "Gemini codec rejects function calls" {
             "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{}}]},\"finishReason\":\"STOP\"}]}",
         ),
     );
+}
+
+test "Gemini may omit empty parts when thinking exhausted the budget" {
+    const usage =
+        \\,"usageMetadata":{"promptTokenCount":81,"thoughtsTokenCount":1024}}
+    ;
+    for ([_][]const u8{
+        "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]" ++ usage,
+        "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"role\":\"model\"}}]" ++ usage,
+    }) |body| {
+        var result = try decode(std.testing.allocator, body);
+        defer result.deinit();
+        try std.testing.expectEqual(types.StopReason.max_tokens, result.stop_reason);
+        try std.testing.expectEqualStrings("", result.text);
+        try std.testing.expectEqual(@as(u64, 1024), result.usage.output_tokens);
+    }
+    try std.testing.expectError(error.MalformedResponse, decode(std.testing.allocator,
+        \\{"candidates":[{"finishReason":"STOP"}]}
+    ));
 }
