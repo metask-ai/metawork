@@ -2031,6 +2031,22 @@ fn onlyVideoPath(h: *Harness) ![]u8 {
     return path;
 }
 
+fn expectVideoIdentityEncoding(trace: []const u8) !void {
+    var observed = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer observed.deinit();
+    var lines = std.mem.tokenizeScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "{\"kind\":\"video_"))
+            try observed.writer.print("{s}\n", .{line});
+    }
+    try std.testing.expectEqualStrings(
+        \\{"kind":"video_create","videoAcceptEncoding":["identity"]}
+        \\{"kind":"video_poll","videoAcceptEncoding":["identity"]}
+        \\{"kind":"video_download","videoAcceptEncoding":["identity"]}
+        \\
+    , observed.written());
+}
+
 test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or absent execution" {
     var h: Harness = undefined;
     try h.init("video", .{});
@@ -2057,10 +2073,7 @@ test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or ab
     try h.evidence(0, 0, "unavailable");
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_create"));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_download"));
-    try std.testing.expectEqual(@as(usize, 3), count(trace, "\"videoAcceptEncoding\":[\"identity\"]"));
+    try expectVideoIdentityEncoding(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video/mp4"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, path));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
@@ -2471,6 +2484,14 @@ const ProductDeliveryEffect = struct {
 };
 
 test "GenerateVideo canonical Product prepares an ordinary Run and delivers its MP4 through DeliverFile" {
+    try expectProductVideoDelivery(false);
+}
+
+test "GenerateVideo forwards create poll and download through the execution process" {
+    try expectProductVideoDelivery(true);
+}
+
+fn expectProductVideoDelivery(over_link: bool) !void {
     var h: Harness = undefined;
     try h.init("video-product", .{});
     defer h.deinit();
@@ -2497,7 +2518,24 @@ test "GenerateVideo canonical Product prepares an ordinary Run and delivers its 
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
     const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 };
-    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
+    var execution: @import("app_execution_client").Owner = undefined;
+    const port = if (over_link) remote: {
+        try execution.init(std.testing.io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            // The test drives the window event loop below.
+            .wake = .{ .context = null, .notify_fn = struct {
+                fn notify(_: ?*anyopaque) agent.EventReadyNotification {
+                    return .scheduled;
+                }
+            }.notify },
+        });
+        break :remote execution.runtimePort();
+    } else h.runtime.runtimePort();
+    defer if (over_link) execution.deinit();
+    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
     defer {
         control.stopCustomProviders();
         control.deinit();
@@ -2617,9 +2655,8 @@ test "GenerateVideo canonical Product prepares an ordinary Run and delivers its 
     try h.evidence(0, 0, "\\\"status\\\":\\\"delivered\\\"");
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_create"));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "video_download"));
+    try expectVideoIdentityEncoding(trace);
+    if (over_link) return std.testing.expect(execution.currentProcess() != null);
     try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
 }

@@ -65,6 +65,7 @@ const agent = lifecycle_fixture.lifecycle;
 
 pub const ignore_eof_flag = "--ignore-eof";
 pub const with_runtime_flag = "--with-runtime";
+pub const canonical_core_flag = "--canonical-core";
 pub const hold_runs_flag = "--hold-runs";
 pub const text_events_flag = "--text-events";
 pub const slow_events_flag = "--slow-events";
@@ -90,6 +91,7 @@ pub const fault_core_abi_revision: u16 = 28;
 const Flags = struct {
     ignore_eof: bool = false,
     with_runtime: bool = false,
+    canonical_core: bool = false,
     hold_runs: bool = false,
     text_events: bool = false,
     slow_events: bool = false,
@@ -116,6 +118,7 @@ fn readFlags(init: std.process.Init) Flags {
     while (iterator.next()) |argument| {
         if (std.mem.eql(u8, argument, ignore_eof_flag)) flags.ignore_eof = true;
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
+        if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
@@ -188,11 +191,15 @@ const FakeRuntime = struct {
             for (bytes, 0..) |*byte, index| byte.* = @truncate(index % 251);
             lifecycle_fixture.fake_core.checkpoint_payload = bytes;
         }
-        const runtime = lifecycle_fixture.createTestRuntime(.{
+        const limits: agent.Limits = .{
             .max_sessions = 8,
             .event_ready_notifier = notifier,
             .session_id_floor = self.flags.session_id_floor,
-        }) catch return null;
+        };
+        const runtime = if (self.flags.canonical_core)
+            agent.Runtime.init(self.io, std.heap.c_allocator, limits) catch return null
+        else
+            lifecycle_fixture.createTestRuntime(limits) catch return null;
         self.runtime = runtime;
         var runtime_port = runtime.runtimePort();
         if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
