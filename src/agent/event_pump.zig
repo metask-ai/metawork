@@ -99,6 +99,7 @@ pub const EventPump = struct {
         self: *EventPump,
         envelope: OwnedCoreEvent,
         stopped: *const std.atomic.Value(bool),
+        last_sequence: ?*std.atomic.Value(u64),
     ) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -117,6 +118,8 @@ pub const EventPump = struct {
                 self.condition.waitUncancelable(self.io, &self.mutex);
                 continue;
             };
+            // Publish admission before another producer or consumer can take the lock.
+            if (last_sequence) |sequence| sequence.store(self.next_order, .release);
             return;
         }
     }
@@ -157,8 +160,21 @@ pub const EventPump = struct {
     /// The caller must observe producer quiescence before using zero as a
     /// terminal barrier. Other Sessions do not participate in that barrier.
     pub fn pendingForSession(self: *EventPump, session_id: u64) usize {
+        return self.pendingForSessionThrough(session_id, null);
+    }
+
+    pub fn pendingForSessionThrough(self: *EventPump, session_id: u64, through: ?u64) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (through) |sequence| {
+            if (sequence == 0 or self.count == 0) return 0;
+            var count: usize = 0;
+            for (self.entries) |slot| {
+                const entry = slot orelse continue;
+                if (entry.envelope.session_id == session_id and entry.envelope.sequence <= sequence) count += 1;
+            }
+            return count;
+        }
         for (self.sessions) |usage| {
             if (usage.session_id == session_id) return usage.count;
         }
@@ -201,7 +217,9 @@ pub const EventPump = struct {
         if (self.next_order == std.math.maxInt(u64)) return error.SequenceExhausted;
         const slot = findEmpty(self.entries) orelse return error.GlobalCapacity;
         self.next_order += 1;
-        self.entries[slot] = .{ .envelope = envelope, .order = self.next_order, .class = class };
+        var queued = envelope;
+        if (queued.sequence == 0) queued.sequence = self.next_order;
+        self.entries[slot] = .{ .envelope = queued, .order = self.next_order, .class = class };
         self.count += 1;
         self.bytes += envelope.ownedBytes();
         usage.count += 1;

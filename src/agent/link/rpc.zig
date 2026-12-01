@@ -340,6 +340,7 @@ pub const ExportResponse = struct {
 };
 
 pub const Event = struct {
+    sequence: u64,
     session_id: u64,
     run_id: u64,
     encoded_bytes: u64,
@@ -949,6 +950,7 @@ test "events and credit round-trip" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const event: Event = .{
+        .sequence = 1 << 33,
         .session_id = 1 << 32,
         .run_id = 3,
         .encoded_bytes = 5,
@@ -960,6 +962,7 @@ test "events and credit round-trip" {
     const bytes = try payload.encodeAlloc(Event, testing.allocator, event);
     defer testing.allocator.free(bytes);
     const back = try payload.decodeExact(Event, arena.allocator(), bytes);
+    try testing.expectEqual(event.sequence, back.sequence);
     try testing.expectEqual(event.session_id, back.session_id);
     try testing.expectEqualStrings("{}", back.json);
     try testing.expectEqualStrings("images/one.png", back.generated_image_path.?);

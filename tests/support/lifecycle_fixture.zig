@@ -162,7 +162,7 @@ pub const PumpEnqueueContext = struct {
 
 pub fn enqueuePumpOnThread(context: *PumpEnqueueContext) void {
     defer context.finished.store(true, .release);
-    context.pump.enqueueWaiting(context.envelope, &context.stopped) catch |err| {
+    context.pump.enqueueWaiting(context.envelope, &context.stopped, null) catch |err| {
         context.failure = err;
         return;
     };
@@ -2951,7 +2951,7 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
     return wire.STATUS_OK;
 }
 
-fn emitInputEvent(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, json: []const u8) bool {
+pub fn emitInputEvent(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, json: []const u8) bool {
     const callback = session.callbacks.on_event orelse return false;
     const context: wire.RunContextV1 = .{
         .struct_size = @sizeOf(wire.RunContextV1),

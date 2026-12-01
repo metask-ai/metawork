@@ -447,7 +447,7 @@ test "the child refuses us too, rather than serving a peer it cannot match" {
 // an integration test.
 
 const Wake = struct {
-    calls: std.atomic.Value(u64) = .init(0),
+    event: std.Io.Event = .unset,
 
     fn notifier(self: *Wake) agent.EventReadyNotifier {
         return .{ .context = self, .notify_fn = notify };
@@ -455,7 +455,7 @@ const Wake = struct {
 
     fn notify(context: ?*anyopaque) agent.EventReadyNotification {
         const self: *Wake = @ptrCast(@alignCast(context.?));
-        _ = self.calls.fetchAdd(1, .monotonic);
+        self.event.set(io);
         return .scheduled;
     }
 };
@@ -597,6 +597,58 @@ test "a Run crosses into the execution process and its events arrive ahead of it
         const snapshot = try control.writeAggregateFixture(output);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "typed event") != null);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"recordingIncomplete\":true") == null);
+    }
+}
+
+test "Product with an empty local queue waits for execution to forward preceding approval events" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, 1);
+    defer owner.deinit();
+    var limits = product_limits;
+    limits.max_events_per_drain = 1;
+    limits.max_event_drain_ns = std.math.maxInt(u64);
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "Request permission twice" });
+    const task = control.testTask(task_id).?;
+    const session = task.runtime.attached().?.binding.owner.?.session;
+
+    // The first event uses the sole credit. A bounded drain applies it but
+    // leaves the new credit batched until the next sweep.
+    _ = try waitApproval(&wake, session, 1, true);
+    try control.drainAgentEvents();
+    try control.respondUi(task_id, run_id, 1, .{ .permission = .deny_once });
+    const blocked = try waitApproval(&wake, session, 2, false);
+    try std.testing.expect(blocked.preceding_event_sequence > 0);
+    try std.testing.expectEqual(0, control.agent_runtime.pendingEventCount(task.runtime.routeId()));
+    control.syncLifecycle();
+    try std.testing.expectEqual(0, task.runtime.pending_ui_request_id);
+
+    var buffer: [256 * 1024]u8 = undefined;
+    const page = try control.writeViewFixture(&buffer, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, page, "\"pendingUi\":null") != null);
+
+    owner.sweep();
+    const forwarded = try waitApproval(&wake, session, 2, true);
+    try std.testing.expectEqual(blocked.preceding_event_sequence, forwarded.preceding_event_sequence);
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(forwarded.request_id, task.runtime.pending_ui_request_id);
+}
+
+fn waitApproval(wake: *Wake, session: agent.SessionPort, request_id: u64, forwarded: bool) !agent.SessionPort.PendingUiObservation {
+    while (true) {
+        wake.event.reset();
+        if (session.pendingUiObservation()) |value| {
+            if (value.request_id == request_id and value.events_forwarded == forwarded) return value;
+        }
+        if (!execution_host.setWithin(io, &wake.event, wait_limit_ms)) return error.ApprovalNeverObserved;
     }
 }
 

@@ -281,12 +281,7 @@ const session_vtable: port.SessionPort.VTable = .{
     }.call,
     .pending_ui_observation = struct {
         fn call(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
-            const observation = sessionOf(context).pendingUiObservation() orelse return null;
-            return .{
-                .run_id = observation.run_id,
-                .request_id = observation.request_id,
-                .input_adopted_count = observation.input_adopted_count,
-            };
+            return sessionOf(context).pendingUiObservation();
         }
     }.call,
     .permission_stop_request = struct {
@@ -348,8 +343,8 @@ const runtime_vtable: port.RuntimePort.VTable = .{
         }
     }.call,
     .pending_event_count = struct {
-        fn call(context: ?*anyopaque, session_id: u64) usize {
-            return runtimeOf(context).pendingEventCount(session_id);
+        fn call(context: ?*anyopaque, session_id: u64, through: ?u64) usize {
+            return runtimeOf(context).events.pendingForSessionThrough(session_id, through);
         }
     }.call,
     .notify_event_consumer = struct {

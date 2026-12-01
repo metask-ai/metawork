@@ -149,9 +149,9 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
 const default_attachment_file_bytes: usize = 100_000_000;
 const default_attachment_count: usize = product_attachment.max_files_per_message;
 
-fn pendingAgentEvents(context: *anyopaque, session_id: u64) usize {
+fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize {
     const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
-    return runtime.pendingEventCount(session_id);
+    return runtime.pendingEventCountThrough(session_id, through);
 }
 
 pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
@@ -6370,6 +6370,7 @@ pub const Runtime = struct {
         // candidate; snapshot reads never supply another lifecycle turn.
         changed = self.syncApprovalChanges() or changed;
         const task_sync = self.task_runtime.reconcileLifecycle(.{
+            .events = self.eventDrainStatus(),
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
             .text = self.taskRuntimeTextProjection(),
@@ -7389,10 +7390,11 @@ pub const Runtime = struct {
     /// Commits the final suffix only after the owning Session has drained.
     /// Any later event for the Run is rejected by `applyEvent`.
     pub fn finalizeMarkedTerminalRunsAfterEventDrain(self: *Runtime) void {
-        self.finalizeTerminalRunsAfterDrain(.{
-            .context = self.agent_runtime,
-            .pending_fn = pendingAgentEvents,
-        });
+        self.finalizeTerminalRunsAfterDrain(self.eventDrainStatus());
+    }
+
+    fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
+        return .{ .context = self.agent_runtime, .pending_fn = pendingAgentEvents };
     }
 
     fn finalizeTerminalRunsAfterDrain(self: *Runtime, events: task_runtime.EventDrainStatus) void {
@@ -12832,7 +12834,7 @@ fn finalizeTestTerminalDrain(control: *Runtime) void {
     control.finalizeTerminalRunsAfterDrain(.{
         .context = control,
         .pending_fn = struct {
-            fn count(_: *anyopaque, _: u64) usize {
+            fn count(_: *anyopaque, _: u64, _: ?u64) usize {
                 return 0;
             }
         }.count,
@@ -12850,7 +12852,7 @@ test "terminal Run waits for its Session queue before publishing completion" {
     const events: task_runtime.EventDrainStatus = .{
         .context = &pending,
         .pending_fn = struct {
-            fn count(context: *anyopaque, _: u64) usize {
+            fn count(context: *anyopaque, _: u64, _: ?u64) usize {
                 return @as(*usize, @ptrCast(@alignCast(context))).*;
             }
         }.count,

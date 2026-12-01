@@ -20,6 +20,7 @@
 //!   * `--hold-runs` -- in the first process only (floor zero), the first
 //!     Session's Run reports that it is executing tools and then waits until
 //!     it is aborted.
+//!   * `--repeated-approval` -- request two permissions with a provenance event between them.
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
 //!     so a terminal that did not wait for its events would overtake them.
@@ -93,6 +94,7 @@ const Flags = struct {
     with_runtime: bool = false,
     canonical_core: bool = false,
     hold_runs: bool = false,
+    repeated_approval: bool = false,
     text_events: bool = false,
     slow_events: bool = false,
     checkpoint_bytes: ?usize = null,
@@ -120,6 +122,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
         if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
+        if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
         if (std.mem.eql(u8, argument, large_messages_flag)) flags.large_messages = true;
@@ -177,6 +180,10 @@ const FakeRuntime = struct {
             std.log.warn("fixture grandchild not started: {s}", .{@errorName(err)});
         if (self.flags.hold_runs and self.flags.session_id_floor == 0)
             lifecycle_fixture.fake_core.setNextPlan(.controlled_executing_tools);
+        if (self.flags.repeated_approval) {
+            lifecycle_fixture.fake_core.setNextPlan(.ui_wait_repeated);
+            lifecycle_fixture.fake_core.input_enabled = true;
+        }
         if (self.flags.text_events) {
             // Two events per Run: the `run_state` the input gate reports
             // when the Run starts, then the text.

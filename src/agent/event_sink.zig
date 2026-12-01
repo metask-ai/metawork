@@ -12,6 +12,8 @@ pub const OwnedCoreEvent = struct {
     generated_video_path: ?[]u8 = null,
     /// Agent-verified receipt, never decoded from Core JSON or tool text.
     delivered_file: ?file_delivery.Receipt = null,
+    /// Enqueue order at the source, preserved across the execution link.
+    sequence: u64 = 0,
     session_id: u64,
     run_id: u64,
     encoded_bytes: usize,

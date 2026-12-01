@@ -57,6 +57,52 @@ test "Agent drain shares one event budget across both terminal observations" {
     try std.testing.expect(!runtime.hasPendingEvents());
 }
 
+test "approval is published at its preceding event sequence during continuous tool output" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .ui_wait_repeated, true, .manual, "\"pendingUi\":{\"requestId\":\"1\"");
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const task = control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const session = scenario.runtime.sessions[0].?;
+    const core = &fake_core.sessions[0];
+    const route = task.runtime.routeId();
+    control.limits.max_events_per_drain = 1;
+    control.limits.max_event_drain_ns = std.math.maxInt(u64);
+    try std.testing.expectEqual(0, scenario.runtime.pendingEventCount(route));
+
+    const start = "{\"tool_start\":{\"id\":\"build\",\"name\":\"Bash\",\"input\":\"build\"}}";
+    const before = "{\"tool_progress\":{\"id\":\"build\",\"text\":\"before approval\"}}";
+    const after = "{\"tool_progress\":{\"id\":\"build\",\"text\":\"still building\"}}";
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, start));
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, before));
+    try control.respondUi(scenario.task_id, run_id, 1, .{ .permission = .allow_once });
+    // The fixture emits permission provenance and then requests its second
+    // approval. Wait at admission without letting Product drain either event.
+    session.lock();
+    while (session.ui_request_id == 1) session.condition.waitUncancelable(std.testing.io, &session.mutex);
+    session.unlock();
+    const observed = session.pendingUiObservation().?;
+    try std.testing.expectEqual(2, observed.request_id);
+    try std.testing.expect(observed.preceding_event_sequence > 0);
+
+    control.syncLifecycle();
+    try std.testing.expectEqual(0, task.runtime.pending_ui_request_id);
+    // Keep the queue nonempty. The third drain applies the provenance event,
+    // the last predecessor of the second request.
+    for (0..3) |index| {
+        try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, after));
+        try std.testing.expectEqualDeep(observed, session.pendingUiObservation().?);
+        try control.drainAgentEvents();
+        try std.testing.expectEqual(3, scenario.runtime.pendingEventCount(route));
+        try std.testing.expectEqual(if (index < 2) 0 else observed.request_id, task.runtime.pending_ui_request_id);
+    }
+    var buffer: [256 * 1024]u8 = undefined;
+    const page = try control.writeViewFixture(&buffer, .{ .task_id = scenario.task_id });
+    try std.testing.expect(std.mem.indexOf(u8, page, "\"pendingUi\":{\"requestId\":\"2\"") != null);
+    const tool = task.durable.runs[0].?.tools[0].?;
+    try std.testing.expectEqualStrings("before approval", tool.progress);
+}
+
 test "only confirmed interactive Task choices remember a preference without replacing execution" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
@@ -545,7 +591,7 @@ const ReviewerTransport = struct {
 
     fn awaitEntered(self: *@This(), control: *product_control.Runtime) !void {
         for (0..1000) |_| {
-            control.syncLifecycle();
+            try control.drainAgentEvents();
             if (self.entered.load(.acquire)) return;
             std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
         }
@@ -911,7 +957,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
         id.* = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
         _ = try runPreparedTask(&control, id.*, .{ .text = "Perform the bounded operation" });
         for (0..1000) |_| {
-            control.syncLifecycle();
+            try control.drainAgentEvents();
             const task = control.testTask(id.*).?;
             if (if (index < 8) task.runtime.permission_review.phase == .reviewing else task.runtime.permission_review.phase == .needs_user) break;
             std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
@@ -924,7 +970,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
     fake_core.setNextPlan(.ui_wait);
     _ = try runPreparedTask(&control, ids[0], .{ .text = "A new bounded operation" });
     for (0..1000) |_| {
-        control.syncLifecycle();
+        try control.drainAgentEvents();
         if (first.runtime.permission_review.phase == .needs_user) break;
         std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
     }
@@ -11484,24 +11530,13 @@ test "active input adopted before the next permission request enters its complet
     const task = scenario.control.testTask(scenario.task_id).?;
     var access = try task.runtime.acquireAccess();
     defer access.deinit();
-    var first: ?u64 = null;
-    for (0..5000) |_| {
-        if (access.pendingUiObservation()) |pending| {
-            first = pending.request_id;
-            break;
-        }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(first != null);
+    try waitControlSnapshot(&scenario.control, "\"pendingUi\":{\"requestId\":\"1\"");
     fake_core.adopt_input_before_receipt = true;
     _ = try scenario.control.testSendInput("adopted-constraint", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "Preserve the exact directory constraint" });
-    _ = try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, first.?, .{ .permission = .deny_once });
-    for (0..5000) |_| {
-        if (access.pendingUiObservation()) |pending| if (pending.request_id != first.?) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, 1, .{ .permission = .deny_once });
+    try waitControlSnapshot(&scenario.control, "\"pendingUi\":{\"requestId\":\"2\"");
     const pending = access.pendingUiObservation().?;
-    try std.testing.expect(pending.request_id != first.?);
+    try std.testing.expectEqual(2, pending.request_id);
     try std.testing.expectEqual(@as(u32, 1), pending.input_adopted_count);
     var review = try scenario.prepare();
     defer review.deinit();
@@ -13221,11 +13256,7 @@ test "Control third consecutive denial keeps only current request manual then re
         try std.testing.expect(request_id != 0);
         transport.result = "{\"decision\":\"allow_once\",\"reason\":\"Ordinary task implementation.\"}";
         try control.respondUi(task_id, task.runtime.active_run_id, request_id, .{ .permission = answer });
-        for (0..2000) |_| {
-            control.syncLifecycle();
-            if (task.durable.ui_history_count == 4) break;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch break;
-        }
+        try waitControlSnapshot(&control, "\"review\":{\"outcome\":\"allow_once\"");
         try std.testing.expectEqual(@as(usize, 4), transport.calls.load(.acquire));
         try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
         try std.testing.expectEqual(.user, task.durable.ui_history[2].?.answered_by.?);
