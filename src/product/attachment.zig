@@ -531,7 +531,6 @@ pub const Runtime = struct {
                 if (entry.workspace_path == null) return error.UnknownAttachment;
                 entry.file.task_id = task_id;
             } else {
-                if (retrying) try self.classify(entry);
                 try self.file_store.?.move(&entry.file, task_id);
                 self.retainThumbnail(entry);
             }
@@ -611,8 +610,7 @@ pub const Runtime = struct {
         entry.state = .retry_owned;
         entry.retry_task_id = task_id;
         entry.retry_group = group;
-        // The retry re-derives from the original, so this derivative would be
-        // orphaned under the Task directory with nothing left pointing at it.
+        // The next borrow writes its own history thumbnail from the entry.
         self.releaseThumbnailFile(entry);
         if (entry.in_place) {
             entry.file.task_id = 0;
@@ -657,6 +655,7 @@ pub const Runtime = struct {
         self.releaseThumbnailFile(entry);
         if (!entry.in_place) {
             self.file_store.?.deleteChecked(entry.file) catch {
+                self.releaseImage(entry);
                 entry.state = .task_cleanup_pending;
                 return false;
             };
@@ -695,11 +694,8 @@ pub const Runtime = struct {
         work.thumbnail.bytes = &.{};
     }
 
-    /// The chip derivative follows the original into Task ownership: the copy in
-    /// memory is wiped the moment the batch is retained, and a sent message has
-    /// to keep showing what was attached. A failed write costs this attachment
-    /// its history thumbnail and nothing else -- an accepted message must not
-    /// fail because a derivative could not be stored.
+    /// Each borrow writes a history thumbnail alongside the Task original.
+    /// If the write fails, the message can still be accepted without it.
     fn retainThumbnail(self: *Runtime, entry: *Entry) void {
         std.debug.assert(entry.thumbnail_file == null);
         if (entry.thumbnail.len == 0 or entry.thumbnail.len > max_image_thumbnail_bytes) return;
@@ -851,10 +847,12 @@ pub const Runtime = struct {
         // Input cleanup owns only the staging namespace. A failed Run rollback
         // must never turn its Task original into an input-cleanup target.
         if (!keep_original and entry.file.task_id != 0) {
+            self.releaseImage(entry);
             entry.state = .cleanup_pending;
             return false;
         }
         if (!keep_original) self.file_store.?.deleteChecked(entry.file) catch {
+            self.releaseImage(entry);
             entry.state = .cleanup_pending;
             return false;
         };
@@ -862,12 +860,19 @@ pub const Runtime = struct {
         self.freeEntryMemory(entry);
         return true;
     }
+    fn releaseImage(self: *Runtime, entry: *Entry) void {
+        image.wipe(self.allocator, entry.preview);
+        image.wipe(self.allocator, entry.thumbnail);
+        entry.preview = &.{};
+        entry.thumbnail = &.{};
+        entry.thumbnail_width = 0;
+        entry.thumbnail_height = 0;
+    }
     fn freeEntryMemory(self: *Runtime, entry: *Entry) void {
+        self.releaseImage(entry);
         if (entry.workspace_path) |path| self.allocator.free(path);
-        for ([_][]u8{ entry.display_name, entry.preview, entry.thumbnail, entry.reference }) |bytes| {
-            std.crypto.secureZero(u8, bytes);
-            self.allocator.free(bytes);
-        }
+        image.wipe(self.allocator, entry.display_name);
+        image.wipe(self.allocator, entry.reference);
         entry.* = undefined;
     }
     fn freeSlotCount(self: *const Runtime) usize {
@@ -908,22 +913,11 @@ pub const Borrow = struct {
                 entry.file.task_id = 0;
                 break :in_place true;
             } else if (self.runtime.file_store.?.move(&entry.file, 0)) |_| true else |_| false;
-            std.crypto.secureZero(u8, entry.reference);
-            self.runtime.allocator.free(entry.reference);
+            image.wipe(self.runtime.allocator, entry.reference);
             entry.reference = &.{};
             entry.state = if (entry.retry_group == 0) .ready else .retry_owned;
-            if (entry.state == .retry_owned) {
-                // A retry re-derives both from the original in `classify`.
-                for ([_][]u8{ entry.preview, entry.thumbnail }) |bytes| {
-                    std.crypto.secureZero(u8, bytes);
-                    self.runtime.allocator.free(bytes);
-                }
-                entry.preview = &.{};
-                entry.thumbnail = &.{};
-                entry.thumbnail_width = 0;
-                entry.thumbnail_height = 0;
-                if (!moved and self.runtime.destroyTaskInput(entry)) self.runtime.slots[index] = null;
-            }
+            if (entry.state == .retry_owned and !moved and self.runtime.destroyTaskInput(entry))
+                self.runtime.slots[index] = null;
         }
         self.active = false;
     }
@@ -944,14 +938,7 @@ pub const Borrow = struct {
             entry.state = .task_owned;
             entry.retry_group = 0;
             entry.retry_task_id = 0;
-            for ([_][]u8{ entry.preview, entry.thumbnail, entry.reference }) |bytes| {
-                std.crypto.secureZero(u8, bytes);
-                self.runtime.allocator.free(bytes);
-            }
-            entry.preview = &.{};
-            entry.thumbnail = &.{};
-            entry.thumbnail_width = 0;
-            entry.thumbnail_height = 0;
+            image.wipe(self.runtime.allocator, entry.reference);
             entry.reference = &.{};
         }
         self.active = false;
@@ -1097,8 +1084,90 @@ test "a staged image owns a chip thumbnail and a readable original until it is b
     try std.testing.expect(runtime.originalFor(id, &relative) == null);
     borrowed.retainForTask();
     try std.testing.expect(runtime.thumbnailFor(id) == null);
-    try std.testing.expectEqual(@as(usize, 0), runtime.slots[runtime.findIndex(id).?].?.thumbnail.len);
+    try std.testing.expectEqual(thumbnail.bytes.ptr, runtime.slots[indices[0]].?.thumbnail.ptr);
     try runtime.settleTaskInput(id, 7, false);
+}
+
+test "image attachment allocations survive task ownership and retry rollback until final release" {
+    const Watch = struct {
+        var live: [2]?[*]const u8 = undefined;
+        var zeroed: bool = undefined;
+        fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            for (&live) |*pointer| {
+                if (pointer.* == memory.ptr) {
+                    zeroed = zeroed and std.mem.allEqual(u8, memory, 0);
+                    pointer.* = null;
+                }
+            }
+            std.testing.allocator.vtable.free(context, memory, alignment, ra);
+        }
+    };
+    const End = enum { delivered, abandoned, discarded_retry, evicted, shutdown, deletion_failed };
+    for (std.enums.values(End)) |end| {
+        var fixture = try TestStore.init();
+        defer fixture.deinit();
+        var table = std.testing.allocator.vtable.*;
+        table.free = Watch.free;
+        Watch.live = .{ null, null };
+        Watch.zeroed = true;
+        var runtime = try Runtime.init(.{ .ptr = std.testing.allocator.ptr, .vtable = &table }, testLimits(), &fixture.store, .{ .decode_fn = testing.decode }, null);
+        var closed = false;
+        defer if (!closed) runtime.deinit();
+        var output: [1]Descriptor = undefined;
+        const ready = try runtime.stageBatch(&.{.{ .display_name = "image.png", .bytes = testing.png }}, &output);
+        const id = ready[0].id;
+        var parts: [1]BorrowedPart = undefined;
+        var indices: [1]usize = undefined;
+        var borrow = try runtime.borrow(&.{id}, &parts, &indices, 42);
+        const entry = &runtime.slots[indices[0]].?;
+        Watch.live = .{ entry.preview.ptr, entry.thumbnail.ptr };
+        const size = entry.thumbnail.len;
+        try std.testing.expect(size > 0);
+        borrow.retainForTask();
+        try std.testing.expectEqual(.task_owned, entry.state);
+        try std.testing.expectEqual(0, entry.reference.len);
+        if (end == .discarded_retry or end == .evicted) {
+            try std.testing.expect(runtime.retainTaskInputForRetry(id, 42, id));
+            try std.testing.expect(entry.thumbnail_file == null);
+            var retry = try runtime.borrowRetry(&.{id}, &parts, &indices, 42);
+            const media = runtime.acceptedMedia(id).?;
+            try std.testing.expectEqual(size, media.thumbnail_size_bytes);
+            try std.testing.expectEqual(8, media.thumbnail_width);
+            try std.testing.expectEqual(4, media.thumbnail_height);
+            retry.rollback();
+            try std.testing.expectEqual(.retry_owned, entry.state);
+            try std.testing.expect(entry.thumbnail_file == null);
+        }
+        try std.testing.expectEqual(@as(?[*]const u8, entry.preview.ptr), Watch.live[0]);
+        try std.testing.expectEqual(@as(?[*]const u8, entry.thumbnail.ptr), Watch.live[1]);
+        try std.testing.expectEqualSlices(u8, testing.png, entry.preview);
+        try std.testing.expectEqual(size, entry.thumbnail.len);
+        switch (end) {
+            .delivered, .abandoned => try runtime.settleTaskInput(id, 42, end == .delivered),
+            .discarded_retry => runtime.discardRetryInput(id, 42),
+            .evicted => try std.testing.expect(runtime.evictOldestRetry()),
+            .shutdown => {
+                runtime.deinit();
+                closed = true;
+            },
+            .deletion_failed => {
+                var path_buffer: [max_original_relative_bytes]u8 = undefined;
+                const path = try store.relativePath(entry.file, &path_buffer);
+                try fixture.store.deleteChecked(entry.file);
+                try fixture.store.root.createDir(std.testing.io, path, .default_dir);
+                try std.testing.expectError(error.CleanupFailed, runtime.settleTaskInput(id, 42, false));
+                try std.testing.expectEqual(.task_cleanup_pending, entry.state);
+                try std.testing.expectEqual(testing.png.len, runtime.used_bytes);
+                try std.testing.expectEqual(0, entry.preview.len);
+                try std.testing.expectEqual(0, entry.thumbnail.len);
+                try fixture.store.root.deleteDir(std.testing.io, path);
+                try std.testing.expect(runtime.retryCleanup());
+            },
+        }
+        try std.testing.expectEqual([2]?[*]const u8{ null, null }, Watch.live);
+        try std.testing.expect(Watch.zeroed);
+        if (!closed) try std.testing.expect(!runtime.hasEntry(id));
+    }
 }
 
 test "a failed thumbnail derivation still accepts the image" {
