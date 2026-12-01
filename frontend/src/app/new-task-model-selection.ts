@@ -31,6 +31,8 @@ export type NewTaskModelSelectionState = {
 /** Presentation only, for the official catalog; never infer a custom source's vendor. */
 function catalogModelVendor(modelId: string): Brand {
   const family = modelId.toLowerCase().split("-", 1)[0];
+  if (/^qwen(?:\d+(?:\.\d+)*)?$/.test(family)) return "qwen";
+
   switch (family) {
     case "deepseek":
     case "glm":
