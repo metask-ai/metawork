@@ -12,6 +12,7 @@ pub const HttpRequest = struct {
     body: []const u8,
     method: enum { post, get } = .post,
     stream: ?ResponseStream = null,
+    require_identity_encoding: bool = false,
     /// Bound for DNS, TCP and TLS. The overall request is bounded by the
     /// caller's own cancellation, so every caller states this explicitly.
     connect_timeout_ms: u32,

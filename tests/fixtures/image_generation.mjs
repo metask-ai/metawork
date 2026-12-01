@@ -80,6 +80,7 @@ const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
+      const videoAcceptEncoding = request.headersDistinct["accept-encoding"];
       const videoToken =
         mode === "video-product" && request.method === "GET"
           ? "synthetic-image-key-b"
@@ -98,7 +99,7 @@ const server = createServer(async (request, response) => {
           video.parameters.audio !== true
         )
           throw Error("video payload");
-        trace({ kind: "video_create" });
+        trace({ kind: "video_create", videoAcceptEncoding });
         if (mode === "video-hold") {
           setTimeout(() => response.destroy(), 10_000).unref();
           return;
@@ -110,7 +111,7 @@ const server = createServer(async (request, response) => {
       if (request.method !== "GET" || chunks.length)
         throw Error("video read method");
       if (request.url === `/v1/videos/${id}`) {
-        trace({ kind: "video_poll" });
+        trace({ kind: "video_poll", videoAcceptEncoding });
         videoPolls++;
         if (mode === "video-poll-connection" && videoPolls === 1)
           return request.socket.destroy();
@@ -135,7 +136,7 @@ const server = createServer(async (request, response) => {
       }
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
-      trace({ kind: "video_download" });
+      trace({ kind: "video_download", videoAcceptEncoding });
       if (mode === "video-download-failed") {
         response.writeHead(502);
         return response.end();

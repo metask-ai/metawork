@@ -208,12 +208,13 @@ pub const Adapter = struct {
             else => null,
         };
         if (request == .send and !inbox.validRequestKey(request.send.request_key orelse "")) return error.InvalidResponse;
-        if (target.key.len == 0 or target.key.len > max_authorization_bytes - "Bearer ".len) return error.InvalidResponse;
+        const key = std.mem.trim(u8, target.key, " \t");
+        if (key.len == 0 or key.len > max_authorization_bytes - "Bearer ".len) return error.InvalidResponse;
         var authorization: [max_authorization_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &authorization);
         @memcpy(authorization[0.."Bearer ".len], "Bearer ");
-        @memcpy(authorization["Bearer ".len..][0..target.key.len], target.key);
-        const header = authorization[0 .. "Bearer ".len + target.key.len];
+        @memcpy(authorization["Bearer ".len..][0..key.len], key);
+        const header = authorization[0 .. "Bearer ".len + key.len];
         const streamed = body == .stream;
         const forward = streamed and body.stream.forward;
         const events = request == .events;
@@ -257,23 +258,20 @@ pub const Adapter = struct {
     fn fetch(operation: *http.Operation, url: []const u8, authorization: []const u8, request_kind: inbox.Request, post: ?inbox.Post, body: Body, cancellation: *Cancellation) http.Error!Response {
         const uri = std.Uri.parse(url) catch return operation.fail(error.InvalidRequest);
         var request = if (post) |message| if (message.request_key) |key| try operation.open(.POST, uri, .{
-            .standard_headers = .{ .content_type = .{ .override = "application/json" } },
+            .standard_headers = .{ .accept_encoding = .{ .override = "identity" }, .content_type = .{ .override = "application/json" } },
             .headers = &.{
                 .{ .name = "Accept", .value = "application/json" },
-                .{ .name = "Accept-Encoding", .value = "identity" },
                 .{ .name = "X-Request-Id", .value = key },
                 .{ .name = "Authorization", .value = authorization },
             },
         }) else try operation.open(.POST, uri, .{
-            .standard_headers = .{ .content_type = .{ .override = "application/json" } },
+            .standard_headers = .{ .accept_encoding = .{ .override = "identity" }, .content_type = .{ .override = "application/json" } },
             .headers = &.{
                 .{ .name = "Accept", .value = "application/json" },
-                .{ .name = "Accept-Encoding", .value = "identity" },
                 .{ .name = "Authorization", .value = authorization },
             },
-        }) else try operation.open(.GET, uri, .{ .headers = &.{
+        }) else try operation.open(.GET, uri, .{ .standard_headers = .{ .accept_encoding = .{ .override = "identity" } }, .headers = &.{
             .{ .name = "Accept", .value = if (request_kind == .events) "text/event-stream" else "application/json" },
-            .{ .name = "Accept-Encoding", .value = "identity" },
             .{ .name = "Cache-Control", .value = "no-cache" },
             .{ .name = "Authorization", .value = authorization },
         } });
@@ -402,6 +400,8 @@ const Exchange = struct {
     authorization_len: usize = 0,
     accept: [64]u8 = undefined,
     accept_len: usize = 0,
+    encoding_count: usize = 0,
+    identity_count: usize = 0,
     request_id: [80]u8 = undefined,
     request_id_len: usize = 0,
     body: [256]u8 = undefined,
@@ -417,6 +417,10 @@ const Exchange = struct {
         self.target_len = copy(&self.target, request.head.target);
         var headers = request.iterateHeaders();
         while (headers.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "Accept-Encoding")) {
+                self.encoding_count += 1;
+                if (std.mem.eql(u8, header.value, "identity")) self.identity_count += 1;
+            }
             if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) self.authorization_len = copy(&self.authorization, header.value);
             if (std.ascii.eqlIgnoreCase(header.name, "Accept")) self.accept_len = copy(&self.accept, header.value);
             if (std.ascii.eqlIgnoreCase(header.name, "X-Request-Id")) self.request_id_len = copy(&self.request_id, header.value);
@@ -520,6 +524,8 @@ test "inbox HTTP sends the key only as a Bearer header, reads small answers whol
         var diagnostic: ?inbox.Diagnostic = null;
         const result = try rig.perform(server.base(&base_buffer), .me, .{ .buffer = &buffer }, &diagnostic);
         server.stop();
+        try testing.expectEqual(@as(usize, 1), server.exchange.encoding_count);
+        try testing.expectEqual(@as(usize, 1), server.exchange.identity_count);
         try testing.expectEqual(@as(?anyerror, null), server.failure);
         try testing.expectEqualStrings("/team/open/v1/me", server.exchange.target[0..server.exchange.target_len]);
         try testing.expectEqualStrings("Bearer " ++ test_key, server.exchange.authorization[0..server.exchange.authorization_len]);
@@ -554,6 +560,8 @@ test "inbox HTTP posts a message once with its request key, and its status decid
         var diagnostic: ?inbox.Diagnostic = null;
         const result = try rig.perform(server.base(&base_buffer), .{ .send = .{ .body = body, .request_key = request_key } }, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic);
         server.stop();
+        try testing.expectEqual(@as(usize, 1), server.exchange.encoding_count);
+        try testing.expectEqual(@as(usize, 1), server.exchange.identity_count);
         try testing.expectEqual(@as(?anyerror, null), server.failure);
         try testing.expectEqual(std.http.Method.POST, server.exchange.method.?);
         try testing.expectEqualStrings("/team/open/v1/messages", server.exchange.target[0..server.exchange.target_len]);
@@ -588,6 +596,8 @@ test "inbox HTTP marks read with a plain POST" {
     var diagnostic: ?inbox.Diagnostic = null;
     const result = try rig.perform(server.base(&base_buffer), .{ .read = .{ .body = "{\"peer\":\"me\",\"upTo\":\"m1\"}" } }, .{ .buffer = &buffer }, &diagnostic);
     server.stop();
+    try testing.expectEqual(@as(usize, 1), server.exchange.encoding_count);
+    try testing.expectEqual(@as(usize, 1), server.exchange.identity_count);
     try testing.expectEqual(@as(u16, 200), result.status);
     try testing.expectEqualStrings("/team/open/v1/read", server.exchange.target[0..server.exchange.target_len]);
     try testing.expectEqualStrings("{\"peer\":\"me\",\"upTo\":\"m1\"}", server.exchange.body[0..server.exchange.body_len]);

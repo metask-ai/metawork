@@ -283,7 +283,7 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
     defer allocator.free(request);
     var current: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &current);
-    const credential = if (binding.credential_reader) |reader| live: {
+    const stored = if (binding.credential_reader) |reader| live: {
         const len = reader.read_fn(reader.context, &current) orelse return .{ .failed = .unavailable };
         if (len == 0 or len > current.len or std.mem.indexOfAny(u8, current[0..len], "\r\n\x00") != null) return .{ .failed = .unavailable };
         break :live current[0..len];
@@ -294,6 +294,8 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         // Failing closed keeps that true for a binding built any other way,
         // rather than sending an empty bearer.
         return .{ .failed = .unavailable };
+    const credential = std.mem.trim(u8, stored, " \t");
+    if (credential.len == 0) return .{ .failed = .unavailable };
     const bearer = std.fmt.allocPrint(allocator, "Bearer {s}", .{credential}) catch return .{ .failed = .capacity };
     defer {
         std.crypto.secureZero(u8, bearer);

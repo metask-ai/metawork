@@ -166,6 +166,7 @@ pub const HttpRequest = struct {
     headers: []const contract.http_transport.Header,
     body: []const u8,
     method: @FieldType(contract.http_transport.HttpRequest, "method"),
+    require_identity_encoding: bool,
     streams: bool,
     connect_timeout_ms: u32,
     source: []const u8,

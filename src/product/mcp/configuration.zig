@@ -3,6 +3,7 @@
 //! credential material is resolved by a separate Host capability.
 
 const std = @import("std");
+const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const mcp_http_protocol = @import("agent_mcp_http_protocol");
 const grant_schedule = @import("grant_schedule.zig");
@@ -1765,8 +1766,8 @@ pub const ManagementPort = struct {
         const replacement_connection = connectionFingerprint(replacement);
         if (!std.mem.eql(u8, &existing_connection, &replacement_connection))
             replacement.connection_approval = .{ .fingerprint = &replacement_connection };
-        if (serverWireEqual(base.servers[index], replacement)) return .unchanged;
         if (serverProblem(replacement, self.limits) != null) return .rejected;
+        if (serverWireEqual(base.servers[index], replacement)) return .unchanged;
         const servers = try self.allocator.dupe(ServerWire, base.servers);
         defer self.allocator.free(servers);
         servers[index] = replacement;
@@ -2169,7 +2170,7 @@ pub const ManagementPort = struct {
                 input.secret,
             );
         }
-        if (!std.mem.eql(u8, existing.transport.kind, "streamable_http"))
+        if (!std.mem.eql(u8, existing.transport.kind, "streamable_http") or !validHttpHeaderCredential(input.secret))
             return .rejected;
         const slots = try self.allocator.dupe(
             SecretSlotWire,
@@ -2523,7 +2524,7 @@ pub const ManagementPort = struct {
         if (secret_required != (input.client_secret != null)) return .rejected;
         if (input.client_secret) |secret|
             if (secret.len > self.limits.max_credential_secret_bytes or
-                !validHttpHeaderCredential(secret))
+                !validEncodedOauthSecret(secret))
                 return .rejected;
         var locator_storage: [35]u8 = undefined;
         const secret_locator = if (input.client_secret != null)
@@ -2595,7 +2596,7 @@ pub const ManagementPort = struct {
             return .rejected;
         if (input.refresh_token) |secret|
             if (secret.len > self.limits.max_credential_secret_bytes or
-                !validHttpHeaderCredential(secret))
+                !validEncodedOauthSecret(secret))
                 return .rejected;
         const index = findServerIndex(base.servers, input.server_id) orelse return .rejected;
         var replacement = base.servers[index];
@@ -2655,7 +2656,7 @@ pub const ManagementPort = struct {
             return .rejected;
         if (input.refresh_token) |secret|
             if (secret.len > self.limits.max_credential_secret_bytes or
-                !validHttpHeaderCredential(secret))
+                !validEncodedOauthSecret(secret))
                 return .rejected;
         const base = if (self.desired) |registry| registry.value else return .rejected;
         const operation = base.oauth_operation orelse return .rejected;
@@ -4199,7 +4200,7 @@ fn validateResolvedServerCredentials(
         for (server.transport.headers) |entry| {
             const locator = entry.credential_ref orelse return .unusable;
             const secret = resolvedCredential(credentials, locator) orelse return .unusable;
-            if (!validHttpHeaderCredential(secret)) return .unusable;
+            if (storedStaticHeaderValue(secret) == null) return .unusable;
             if (try appendUniqueSecret(allocator, &unique_secrets, secret)) {
                 total_bytes = std.math.add(usize, total_bytes, secret.len) catch
                     return .capacity_exceeded;
@@ -4222,7 +4223,7 @@ fn validateResolvedServerCredentials(
         };
         if (oauth.registration.client_secret_ref) |locator| {
             const secret = resolvedCredential(credentials, locator) orelse return .unusable;
-            if (!validHttpHeaderCredential(secret)) return .unusable;
+            if (!validEncodedOauthSecret(secret)) return .unusable;
             if (try appendUniqueSecret(allocator, &unique_secrets, secret))
                 total_bytes = std.math.add(usize, total_bytes, secret.len) catch
                     return .capacity_exceeded;
@@ -4232,13 +4233,13 @@ fn validateResolvedServerCredentials(
             credentials,
             grant.access_token_ref,
         ) orelse return .unusable;
-        if (!validHttpHeaderCredential(access_token)) return .unusable;
+        if (!validHttpHeaderCredential(std.mem.trim(u8, access_token, " \t"))) return .unusable;
         if (try appendUniqueSecret(allocator, &unique_secrets, access_token))
             total_bytes = std.math.add(usize, total_bytes, access_token.len) catch
                 return .capacity_exceeded;
         if (grant.refresh_token_ref) |locator| {
             const refresh_token = resolvedCredential(credentials, locator) orelse return .unusable;
-            if (!validHttpHeaderCredential(refresh_token)) return .unusable;
+            if (!validEncodedOauthSecret(refresh_token)) return .unusable;
             if (try appendUniqueSecret(allocator, &unique_secrets, refresh_token))
                 total_bytes = std.math.add(usize, total_bytes, refresh_token.len) catch
                     return .capacity_exceeded;
@@ -4275,11 +4276,19 @@ pub fn validEnvironmentCredential(value: []const u8) bool {
     return value.len != 0 and std.mem.indexOfScalar(u8, value, 0) == null;
 }
 
+fn validEncodedOauthSecret(value: []const u8) bool {
+    return value.len != 0 and http_contract.validHeaderValue(std.mem.trim(u8, value, " \t"));
+}
+
 pub fn validHttpHeaderCredential(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |byte| if ((byte < 0x20 and byte != '\t') or byte == 0x7f)
-        return false;
-    return true;
+    return value.len != 0 and http_contract.validHeaderValue(value);
+}
+
+/// Legacy static credentials containing only SP/HTAB sent a present, empty field.
+pub fn storedStaticHeaderValue(stored: []const u8) ?[]const u8 {
+    if (stored.len == 0) return null;
+    const value = std.mem.trim(u8, stored, " \t");
+    return if (http_contract.validHeaderValue(value)) value else null;
 }
 
 fn secureFree(allocator: std.mem.Allocator, bytes: []u8) void {
@@ -5566,12 +5575,7 @@ pub fn consentResourceMatches(consent: OauthConsentWire, resource: []const u8, i
 }
 
 fn reservedHttpHeader(name: []const u8) bool {
-    inline for (.{
-        "Accept-Encoding",
-        "Content-Length",
-        "Host",
-    }) |reserved| if (std.ascii.eqlIgnoreCase(name, reserved)) return true;
-    return mcp_http_protocol.isReservedRequestHeader(name);
+    return http_contract.isEngineManagedHeader(name) or mcp_http_protocol.isReservedRequestHeader(name);
 }
 
 fn validateValueSource(value: ValueSourceWire, limits: Limits) ?[]const u8 {
@@ -5755,12 +5759,7 @@ fn validEnvironmentName(value: []const u8) bool {
 }
 
 fn validHeaderName(value: []const u8) bool {
-    if (value.len == 0 or value.len > 256) return false;
-    for (value) |byte|
-        if (!std.ascii.isAlphanumeric(byte) and
-            std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null)
-            return false;
-    return true;
+    return value.len <= 256 and http_contract.validHeaderName(value);
 }
 
 fn validText(value: []const u8, max_bytes: usize, allow_empty: bool) bool {
@@ -6420,6 +6419,14 @@ test "registry reserves transport and Agent protocol HTTP headers" {
     inline for (.{
         "Accept",
         "accept-encoding",
+        "TRANSFER-encoding",
+        "Connection",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Proxy-Connection",
+        "User-Agent",
         "Content-Length",
         "content-type",
         "Host",
@@ -6445,11 +6452,17 @@ test "registry reserves transport and Agent protocol HTTP headers" {
 }
 
 test "restoring a reserved MCP header isolates that server and preserves its credential reference" {
-    const legacy =
+    for ([_][]const u8{ "mCP-pArAm-Region", "tRaNsFeR-EnCoDiNg" }) |name| try expectReservedHeaderIsolation(name);
+}
+
+fn expectReservedHeaderIsolation(name: []const u8) !void {
+    const template =
         \\{"schema_version":1,"generation":1,"servers":[
-        \\{"id":"remote","namespace":"remote","display_name":"Remote","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"streamable_http","url":"https://mcp.example.test/rpc","headers":[{"name":"mCP-pArAm-Region","value":{"credential_ref":"secret/region"}}]}},
+        \\{"id":"remote","namespace":"remote","display_name":"Remote","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"streamable_http","url":"https://mcp.example.test/rpc","headers":[{"name":"HEADER","value":{"credential_ref":"secret/region"}}]}},
         \\{"id":"ready","namespace":"ready","display_name":"Ready","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"tool"}}]}
     ;
+    const legacy = try std.mem.replaceOwned(u8, std.testing.allocator, template, "HEADER", name);
+    defer std.testing.allocator.free(legacy);
     const saved = try approvedSchema2TestBytes(std.testing.allocator, legacy);
     defer std.testing.allocator.free(saved);
     var prepared = try prepare(std.testing.allocator, saved, true, false, .{}, test_limits);
@@ -6458,7 +6471,7 @@ test "restoring a reserved MCP header isolates that server and preserves its cre
     try std.testing.expectEqual(ServerPreparationState{ .invalid_catalog = .invalid_transport }, prepared.server_states[0]);
     try std.testing.expectEqual(ServerPreparationState.eligible, prepared.server_states[1]);
     const slot = prepared.registry.?.value.servers[0].transport.headers[0];
-    try std.testing.expectEqualStrings("mCP-pArAm-Region", slot.name);
+    try std.testing.expectEqualStrings(name, slot.name);
     try std.testing.expectEqualStrings("secret/region", slot.credential_ref.?);
     try std.testing.expectEqual(@as(usize, 0), prepared.credentials.len);
     var management = try ManagementPort.init(std.testing.allocator, prepared.registry.?.value, .{
@@ -6467,6 +6480,9 @@ test "restoring a reserved MCP header isolates that server and preserves its cre
         .credentials = .{ .available = true },
     });
     defer management.deinit();
+    const url = "https://mcp.example.test/rpc";
+    try std.testing.expect((try management.prepareCreateHttpServer(1, .{ .display_name = "Other", .url = url, .auth_mode = .static, .header_names = &.{name} })) == .rejected);
+    try std.testing.expect((try management.prepareUpdateHttpConnection(1, .{ .server_id = "remote", .display_name = "Remote", .negotiation = "automatic", .timeout_ms = 1000, .url = url, .auth_mode = .static, .header_names = &.{name} })) == .rejected);
     var repair = switch (try management.prepareUpdateHttpConnection(1, .{
         .server_id = "remote",
         .display_name = "Remote",
@@ -7554,6 +7570,12 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
         try management.commitPreparedMutation(&approval),
     );
     var secret = [_]u8{ 'r', 'e', 'p', 'l', 'a', 'c', 'e', 'm', 'e', 'n', 't' };
+    var padded = " replacement\t".*;
+    try std.testing.expect((try management.prepareCaptureStaticSecret(5, .{ .server_id = "remote", .slot_name = "Authorization", .secret = &padded })) == .rejected);
+    try std.testing.expect(std.mem.allEqual(u8, &padded, 0));
+    var whitespace_only = " \t ".*;
+    try std.testing.expect((try management.prepareCaptureStaticSecret(5, .{ .server_id = "remote", .slot_name = "Authorization", .secret = &whitespace_only })) == .rejected);
+    try std.testing.expect(std.mem.allEqual(u8, &whitespace_only, 0));
     var capture = switch (try management.prepareCaptureStaticSecret(5, .{
         .server_id = "remote",
         .slot_name = "Authorization",

@@ -5,6 +5,7 @@
 //! owner of durable product state and operation markers.
 
 const std = @import("std");
+const http_contract = @import("metawork_http_contract");
 const http_execution = @import("metawork_http_transport");
 const oauth_mechanics = @import("metawork_oauth_mechanics");
 const oauth_loopback = @import("metawork_oauth_loopback");
@@ -268,10 +269,6 @@ pub const StdHttpTransport = struct {
         var header_count: usize = 0;
         var authorization: ?[]const u8 = null;
         for (request.headers) |header| {
-            if (header.name.len == 0 or
-                std.mem.indexOfAny(u8, header.name, "\r\n:") != null or
-                std.mem.indexOfAny(u8, header.value, "\r\n") != null)
-                return error.InvalidResponse;
             if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
                 if (authorization != null) return error.InvalidResponse;
                 authorization = header.value;
@@ -631,23 +628,26 @@ pub const AuthorizationServer = struct {
 
 pub const Secret = oauth_mechanics.Secret(.{ .max_bytes = Limits.secret_bytes });
 
-/// Token and client secrets travel in HTTP headers, so MCP admits no control
-/// byte other than tab on top of the length limit.
+/// The access token will be sent as a Bearer credential.
 fn admitSecret(
     allocator: std.mem.Allocator,
     value: []const u8,
 ) (error{InvalidTokenResponse} || std.mem.Allocator.Error)!Secret {
-    if (!validSecretValue(value)) return error.InvalidTokenResponse;
+    if (!http_contract.validHeaderValue(value)) return error.InvalidTokenResponse;
+    return copySecret(allocator, value);
+}
+
+// Basic authentication and form data encode the secret before transmission.
+fn admitEncodedSecret(allocator: std.mem.Allocator, value: []const u8) (error{InvalidTokenResponse} || std.mem.Allocator.Error)!Secret {
+    if (!http_contract.validHeaderValue(std.mem.trim(u8, value, " \t"))) return error.InvalidTokenResponse;
+    return copySecret(allocator, value);
+}
+
+fn copySecret(allocator: std.mem.Allocator, value: []const u8) (error{InvalidTokenResponse} || std.mem.Allocator.Error)!Secret {
     return Secret.init(allocator, value) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FieldTooLarge => error.InvalidTokenResponse,
     };
-}
-
-fn validSecretValue(value: []const u8) bool {
-    for (value) |byte|
-        if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return false;
-    return true;
 }
 
 pub const Registration = struct {
@@ -1870,7 +1870,7 @@ fn parseRegistrationResponse(
         allocator.free(result.client_id);
     }
     if (value.client_secret) |secret|
-        result.client_secret = admitSecret(allocator, secret) catch |err| switch (err) {
+        result.client_secret = admitEncodedSecret(allocator, secret) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidRegistrationResponse,
         };
@@ -2073,7 +2073,7 @@ fn parseTokenResponse(
     };
     errdefer result.access_token.deinit();
     if (response.refresh_token) |secret|
-        result.refresh_token = try admitSecret(allocator, secret);
+        result.refresh_token = try admitEncodedSecret(allocator, secret);
     errdefer if (result.refresh_token) |*secret| secret.deinit();
     if (response.expires_in) |seconds| {
         const duration = std.math.mul(u64, seconds, 1000) catch
@@ -2517,6 +2517,7 @@ test "MCP OAuth token secrets reject HTTP control bytes" {
         error.InvalidTokenResponse,
         admitSecret(std.testing.allocator, "access\r\ninjected"),
     );
+    try std.testing.expectError(error.InvalidTokenResponse, admitSecret(std.testing.allocator, " access\t"));
     try std.testing.expectError(
         error.InvalidTokenResponse,
         admitSecret(std.testing.allocator, "access\x7f"),

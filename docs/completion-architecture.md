@@ -99,7 +99,7 @@ Application 的 Completion adapter 通过共享 HTTP 执行层完成一次请求
 - 生产 TLS 使用系统 CA，不接受 Completion 自定义证书配置；
 - redirect 不自动跟随。
 
-Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界缓冲的 GET，以及在请求 worker 内借用成功响应 reader 的 GET。视频下载消费后者，reader 和 header 仅在同步回调内有效。请求返回前须等待读取和回调静止，协议与落盘规则由 [AgentCore 集成契约](agentcore-integration.md#host-tools)定义。
+Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界缓冲的 GET，以及在请求 worker 内借用成功响应 reader 的 GET。视频下载使用流式 GET，reader 和 header 仅在同步回调内有效。视频创建、轮询和下载使用 `require_identity_encoding` 声明需要原始响应字节，由 Application 适配器设置标准请求头。请求返回前须等待读取和回调静止，协议与落盘规则由 [AgentCore 集成契约](agentcore-integration.md#host-tools)定义。
 
 ## 5. Completion 结果
 

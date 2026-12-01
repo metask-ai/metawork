@@ -1,5 +1,6 @@
 //! Product Account OAuth policy and value types.
 const std = @import("std");
+const http_contract = @import("metawork_http_contract");
 const contract = @import("metawork_account_contract");
 const mechanics = @import("metawork_oauth_mechanics");
 
@@ -212,6 +213,7 @@ pub fn parseTokenResponse(
     ) catch return error.ExpiryOverflow;
     if (expires_at < 0) return error.ExpiryOverflow;
 
+    if (!http_contract.validHeaderValue(response.access_token)) return error.InvalidTokenResponse;
     var result: TokenSet = .{
         .access_token = try Secret.init(allocator, response.access_token),
         .refresh_token = undefined,

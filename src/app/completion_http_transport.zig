@@ -43,7 +43,10 @@ pub const Backend = struct {
         var headers: [16]std.http.Header = undefined;
         for (input.headers, 0..) |header, index| headers[index] = .{ .name = header.name, .value = header.value };
         const uri = std.Uri.parse(input.url) catch return operation.fail(error.InvalidRequest);
-        var request = try operation.open(if (input.method == .post) .POST else .GET, uri, .{ .headers = headers[0..input.headers.len] });
+        var request = try operation.open(if (input.method == .post) .POST else .GET, uri, .{
+            .headers = headers[0..input.headers.len],
+            .standard_headers = .{ .accept_encoding = if (input.require_identity_encoding) .{ .override = "identity" } else .default },
+        });
         defer request.deinit();
         try request.send(if (input.method == .post) input.body else null);
         var response = try request.receiveHead();

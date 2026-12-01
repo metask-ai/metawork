@@ -202,6 +202,10 @@ Product Control history schema -> Foundation SQL contract <- Foundation SQLite b
 
 MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application 创建唯一引擎实例并注入；业务 owner 保留 endpoint、响应解释、重试与 shutdown 顺序，AgentCore 内部网络仍由其自身拥有。HTTP 引擎对请求、解析和连接实行有界 admission，容量不足明确失败；多地址连接不得依赖共享异步额度；除下述复用连接上的一次重试外，单次调用不得重放 HTTP。已占用流的 MCP continuation 使用预留容量并继承原始 deadline，不能延长原流的预算。
 
+引擎在解析主机或取得连接前校验请求头。普通头名必须是 RFC 9110 token，字段值允许空值、内部空格和制表符、可见 ASCII 和 obs-text。首尾空格或制表符、其他控制字节和 DEL 会使请求以 `invalid_request` 结束。业务方在拼接认证前缀前处理凭据，协议要求的编码也由调用方完成。[RFC 9110 §5](https://www.rfc-editor.org/rfc/rfc9110.html#section-5)
+
+普通头禁止使用以下名字，比较忽略 ASCII 大小写。`Host`、`User-Agent`、`Connection`、`Accept-Encoding` 只能通过对应的 `standard_headers` 字段改写，例如用 `.accept_encoding = .{ .override = "identity" }` 请求原始响应字节。所有标准字段的改写值都接受相同校验。`Content-Length` 和 `Transfer-Encoding` 由引擎根据正文管理。`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Proxy-Connection` 保留给引擎。[RFC 9112 §6](https://www.rfc-editor.org/rfc/rfc9112.html#section-6)
+
 长时间运行的读取（例如读到底的同步、事件流）走单独的常驻通道：它有自己的容量上限（目前为 2，收件箱的同步读取与事件流各一条），不占普通容量，普通请求占满时也照样能接纳，反过来也一样。常驻读取没有整次调用的 deadline：调用方给出连接预算，并用自己的空闲看门狗经取消来约束它；正文可以边到边交给调用方的 sink，sink 拒收时以 `ResponseTooLarge` 结束，拒收原因由调用方自己保留。continuation 不能同时是常驻读取。读完的连接照常回池；没读完就结束的，连接不回池。
 
 每个调用方显式给出整次调用的 deadline，或在由自身取消约束整次调用时给出 DNS、TCP 与 TLS 的连接预算。多地址连接最多两路并行，后一地址至少在前一次尝试开始 250 ms 后才启动；只有其后仍有地址的尝试才按剩余预算分摊设上限（不少于 2 秒），最后或唯一地址使用全部剩余预算。未尝试的地址不构成失败；对外报告的失败按 TLS、连接、DNS 的顺序取最具体者，诊断只记录各类尝试的计数。

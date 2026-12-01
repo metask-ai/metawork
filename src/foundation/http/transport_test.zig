@@ -1691,3 +1691,68 @@ test "HTTP a cancelled standing read wakes from its blocked read and keeps no co
     try pool.waitClosed(0);
     for (&engine.slots) |*slot| try std.testing.expectEqual(@as(usize, 0), slot.client.connection_pool.free_len);
 }
+
+test "HTTP field syntax and managed names" {
+    for ([_]struct { []const u8, bool }{
+        .{ "x-Token_123", true }, .{ "!#$%&'*+-.^_", true }, .{ "|~", true },
+        .{ "", false },           .{ "has space", false },   .{ ":", false },
+        .{ "(", false },          .{ "a\x00", false },       .{ "\xff", false },
+    }) |case| try std.testing.expectEqual(case[1], contract.validHeaderName(case[0]));
+    try std.testing.expect(contract.validHeaderName(&.{0x60}));
+    try std.testing.expect(contract.validHeaderValue(""));
+    for (0..256) |n| {
+        const byte: u8 = @intCast(n);
+        const expected = (byte >= 0x20 and byte != 0x7f) or byte == '\t';
+        try std.testing.expectEqual(expected, contract.validHeaderValue(&.{ 'x', byte, 'y' }));
+        if (byte == ' ' or byte == '\t') {
+            try std.testing.expect(!contract.validHeaderValue(&.{ byte, 'x' }));
+            try std.testing.expect(!contract.validHeaderValue(&.{ 'x', byte }));
+        }
+    }
+    for (managed_names) |name| try std.testing.expect(contract.isEngineManagedHeader(name));
+    for ([_][]const u8{ "X-Host", "Connection-Type", "Authorization", "Content-Type", "Accept", "" }) |name|
+        try std.testing.expect(!contract.isEngineManagedHeader(name));
+}
+
+const managed_names = [_][]const u8{
+    "hOsT",    "CONTENT-length", "Transfer-ENCODING", "connection",      "KEEP-alive", "Te",
+    "trailer", "upGRADE",        "Proxy-CONNECTION",  "Accept-encoding", "user-AGENT",
+};
+
+test "HTTP invalid headers stop at admission before lookup or connect" {
+    const Check = struct {
+        fn lookup(_: ?*anyopaque, _: Io.net.HostName, _: *Io.Queue(Io.net.HostName.LookupResult), _: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+            @panic("invalid headers reached name resolution");
+        }
+        fn connect(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            @panic("invalid headers reached TCP");
+        }
+        fn open(operation: *http.Operation, options: http.Operation.Options) http.Error!void {
+            var request = try operation.open(.GET, comptime std.Uri.parse("http://fixture.test/") catch unreachable, options);
+            defer request.deinit();
+        }
+        fn rejected(engine: *http.Engine, options: http.Operation.Options) !void {
+            const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .connect = .fromSeconds(1) } }, open, .{options});
+            try std.testing.expectEqual(contract.Cause.invalid_request, result.diagnostic.?.cause);
+            try std.testing.expectEqual(contract.Phase.admission, result.diagnostic.?.phase);
+            try std.testing.expectEqual(contract.Send.not_sent, result.send);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.netLookup = Check.lookup;
+    vtable.netConnectIp = Check.connect;
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, .{ .userdata = std.testing.io.userdata, .vtable = &vtable });
+    defer engine.deinit();
+    for (managed_names) |name| try Check.rejected(&engine, .{ .headers = &.{.{ .name = name, .value = "test" }} });
+    for ([_][]const u8{ "", "a b", "a:", "a\x00", "a(", "\xff" }) |name|
+        try Check.rejected(&engine, .{ .headers = &.{.{ .name = name, .value = "test" }} });
+    for ([_][]const u8{ "\r", "\n", "\x00", "x\x1fy", "\x7f", " x", "x ", "\tx", "x\t" }) |value| {
+        try Check.rejected(&engine, .{ .headers = &.{.{ .name = "X-Test", .value = value }} });
+        inline for (@typeInfo(std.http.Client.Request.Headers).@"struct".fields) |field| {
+            var options: http.Operation.Options = .{};
+            @field(options.standard_headers, field.name) = .{ .override = value };
+            try Check.rejected(&engine, options);
+        }
+    }
+}

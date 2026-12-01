@@ -137,7 +137,8 @@ pub const Adapter = struct {
             undefined;
         defer std.crypto.secureZero(u8, &authorization_storage);
         var authorization: []const u8 = "";
-        if (request.bearer) |bearer| {
+        if (request.bearer) |stored| {
+            const bearer = std.mem.trim(u8, stored, " \t");
             if (bearer.len == 0 or
                 bearer.len > oauth.Limits.secret_bytes or
                 std.mem.indexOfAny(u8, bearer, "\r\n") != null)

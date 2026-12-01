@@ -284,7 +284,6 @@ pub fn build(b: *std.Build) void {
         test_modules,
         bundle.link_libc,
     ));
-    artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc));
     const module_tests = [_]struct {
         name: []const u8,
         root_module: *std.Build.Module,
@@ -777,6 +776,7 @@ pub fn build(b: *std.Build) void {
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
     });
+    artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
@@ -1454,11 +1454,12 @@ fn addMcpAppTests(
     step.dependOn(&b.addRunArtifact(tests).step);
 }
 
-fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool) *std.Build.Step {
+fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool, execution_fixture: std.Build.LazyPath) *std.Build.Step {
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for image fixture"));
     fixture_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/image_generation.mjs"));
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
+    fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
     fixture_options.addOption([]const u8, "xlsx_path", b.pathFromRoot("tests/fixtures/office/checked-summary.xlsx"));
     fixture_options.addOption([]const u8, "xlsx_report_path", b.pathFromRoot("tests/fixtures/office/checked-summary-report.json"));
@@ -1468,6 +1469,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
     cases.addImport("image_http_backend", backend);
+    cases.addImport("app_execution_client", modules.app_execution_client);
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
     cases.addImport("video_output", modules.video_output);
@@ -2037,6 +2039,7 @@ fn wireAgentCore(
     agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
     // Update publishes the engine's typed failure facts; the engine itself
     // stays Application-only.
+    account_oauth.addImport("metawork_http_contract", metawork_http_contract);
     product_update.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
@@ -2118,6 +2121,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
     models_runtime.addImport("product_models_providers", models_providers);
@@ -2641,6 +2645,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
         .root_source_file = b.path("src/product/mcp.zig"),
@@ -2951,6 +2956,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_oauth.addImport("metawork_http_contract", metawork_http_contract);
     mcp_oauth.addImport("metawork_oauth_mechanics", metawork_oauth_mechanics);
     mcp_oauth.addImport("metawork_http_transport", metawork_http_transport);
     mcp_oauth.addImport("metawork_oauth_loopback", metawork_oauth_loopback);
