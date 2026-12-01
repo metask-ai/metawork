@@ -2185,15 +2185,6 @@ export function InboxMain({
       </pre>
     </DiagnosticDisclosure>
   );
-  if (inbox.state === "unavailable")
-    return (
-      <InboxNotice
-        title={t("inbox.unavailable")}
-        hint={t("inbox.unavailable_hint")}
-      >
-        {connectors}
-      </InboxNotice>
-    );
   if (inbox.state === "checking")
     return <InboxNotice title={t("inbox.checking")} />;
   if (inbox.state === "reauthorize")

@@ -201,10 +201,7 @@ export const enUS = {
   "app.workbench_tools": "Workbench tools",
   "inbox.title": "Messages",
   "inbox.toggle_conversations": "Toggle conversation list",
-  "inbox.unavailable": "MetaTeam messaging is not connected",
   "inbox.title_unread": "Messages, {count} unread",
-  "inbox.unavailable_hint":
-    "Install and enable the MetaTeam connection to see team messages here.",
   "inbox.open_connectors": "Open connectors",
   "inbox.checking": "Connecting to MetaTeam…",
   "inbox.reauthorize": "Reconnect MetaTeam or confirm this device",

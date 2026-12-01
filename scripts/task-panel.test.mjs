@@ -8860,7 +8860,7 @@ test("App groups tools in the Workbench sidebar and keeps the primary entry avai
   const navigation = screen.getByRole("navigation", {
     name: "Primary navigation",
   });
-  assert.equal(within(navigation).getAllByRole("button").length, 2);
+  assert.equal(within(navigation).getAllByRole("button").length, 1);
   const workbench = within(navigation).getByRole("button", {
     name: "Workbench",
   });
@@ -8906,8 +8906,52 @@ test("App groups tools in the Workbench sidebar and keeps the primary entry avai
   assert.equal(listToggle.getAttribute("aria-expanded"), "false");
 });
 
-test("App shows the disconnected inbox and keeps workbench navigation state", async (ctx) => {
-  await renderAppFixture(ctx, 1440);
+async function publishInboxState({ snapshot, publish }, state) {
+  snapshot.inbox.state = state;
+  snapshot.inbox.binding = state === "unavailable" ? "0" : "1";
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+}
+
+for (const width of [1440, 390]) {
+  test(`App shows Messages only for a configured connection at ${width}px`, async (ctx) => {
+    const fixture = await renderAppFixture(ctx, width);
+    if (width === 390)
+      fireEvent.click(
+        screen.getByRole("button", { name: "Toggle navigation drawer" }),
+      );
+    const navigation = within(
+      screen.getByRole("navigation", { name: "Primary navigation" }),
+    );
+    assert.ok(!navigation.queryByRole("button", { name: "Messages" }));
+
+    for (const state of ["checking", "ready", "reauthorize", "unreachable"]) {
+      await publishInboxState(fixture, state);
+      const messages = await navigation.findByRole("button", {
+        name: "Messages",
+      });
+      assert.equal(messages.getAttribute("aria-current"), null);
+      fireEvent.click(messages);
+      assert.equal(messages.getAttribute("aria-current"), "page");
+
+      await publishInboxState(fixture, "unavailable");
+      await waitFor(() =>
+        assert.ok(!navigation.queryByRole("button", { name: "Messages" })),
+      );
+      assert.equal(
+        navigation
+          .getByRole("button", { name: "Workbench" })
+          .getAttribute("aria-current"),
+        "page",
+      );
+      assert.ok(screen.getByRole("navigation", { name: "Workbench tools" }));
+    }
+  });
+}
+
+test("App returns from Messages to the selected task and restores its panels on disconnect", async (ctx) => {
+  const fixture = await renderAppFixture(ctx, 1440);
+  await publishInboxState(fixture, "checking");
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
   fireEvent.click(screen.getByRole("button", { name: "Toggle task sidebar" }));
@@ -8920,7 +8964,7 @@ test("App shows the disconnected inbox and keeps workbench navigation state", as
   assert.equal(messages.getAttribute("aria-description"), null);
   const sidebar = screen.getByRole("region", { name: "Messages" });
   assert.equal(within(sidebar).queryByRole("button"), null);
-  screen.getByRole("heading", { name: "MetaTeam messaging is not connected" });
+  screen.getByRole("heading", { name: "Connecting to MetaTeam…" });
   assert.equal(screen.queryByRole("textbox", { name: /^Reply to / }), null);
   assert.equal(document.querySelector(".commandbar-task"), null);
   assert.equal(
@@ -8930,7 +8974,10 @@ test("App shows the disconnected inbox and keeps workbench navigation state", as
   assert.equal(screen.queryByRole("button", { name: /side panel/i }), null);
   assertTaskPanelShellHidden();
 
-  fireEvent.click(workbench);
+  await publishInboxState(fixture, "unavailable");
+  await waitFor(() =>
+    assert.ok(!screen.queryByRole("button", { name: "Messages" })),
+  );
   assert.equal(workbench.getAttribute("aria-current"), "page");
   assert.match(
     document.querySelector(".commandbar-task").textContent,
@@ -8947,36 +8994,6 @@ test("App shows the disconnected inbox and keeps workbench navigation state", as
       .getByRole("button", { name: "Hide side panel" })
       .getAttribute("aria-expanded"),
     "true",
-  );
-});
-
-test("App closes the narrow navigation drawer to show the disconnected inbox", async (ctx) => {
-  await renderAppFixture(ctx, 390);
-  const toggle = screen.getByRole("button", {
-    name: "Toggle navigation drawer",
-  });
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
-
-  fireEvent.click(toggle);
-  fireEvent.click(screen.getByRole("button", { name: "Messages" }));
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
-  assert.equal(document.activeElement, toggle);
-  screen.getByRole("heading", { name: "MetaTeam messaging is not connected" });
-
-  fireEvent.click(toggle);
-  assert.equal(
-    screen
-      .getByRole("button", { name: "Messages" })
-      .getAttribute("aria-current"),
-    "page",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Workbench" }));
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
-  assert.equal(
-    screen.queryByRole("heading", {
-      name: "MetaTeam messaging is not connected",
-    }),
-    null,
   );
 });
 

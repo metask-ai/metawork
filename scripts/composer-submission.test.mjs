@@ -3265,7 +3265,9 @@ for (const path of ["fresh", "lost", "not-created"]) {
       });
       await fixture.publish();
       const user = userEvent.setup({ document });
-      await user.click(screen.getByRole("button", { name: /^Messages/ }));
+      await user.click(
+        await screen.findByRole("button", { name: /^Messages/ }),
+      );
       await user.click(await screen.findByRole("button", { name: /^Ann/ }));
       await user.click(
         (
