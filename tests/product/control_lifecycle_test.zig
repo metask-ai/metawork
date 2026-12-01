@@ -545,7 +545,7 @@ const ReviewerTransport = struct {
 
     fn awaitEntered(self: *@This(), control: *product_control.Runtime) !void {
         for (0..1000) |_| {
-            control.syncLifecycle();
+            try control.drainAgentEvents();
             if (self.entered.load(.acquire)) return;
             std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
         }
@@ -911,7 +911,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
         id.* = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
         _ = try runPreparedTask(&control, id.*, .{ .text = "Perform the bounded operation" });
         for (0..1000) |_| {
-            control.syncLifecycle();
+            try control.drainAgentEvents();
             const task = control.testTask(id.*).?;
             if (if (index < 8) task.runtime.permission_review.phase == .reviewing else task.runtime.permission_review.phase == .needs_user) break;
             std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
@@ -924,7 +924,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
     fake_core.setNextPlan(.ui_wait);
     _ = try runPreparedTask(&control, ids[0], .{ .text = "A new bounded operation" });
     for (0..1000) |_| {
-        control.syncLifecycle();
+        try control.drainAgentEvents();
         if (first.runtime.permission_review.phase == .needs_user) break;
         std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
     }
@@ -11484,24 +11484,13 @@ test "active input adopted before the next permission request enters its complet
     const task = scenario.control.testTask(scenario.task_id).?;
     var access = try task.runtime.acquireAccess();
     defer access.deinit();
-    var first: ?u64 = null;
-    for (0..5000) |_| {
-        if (access.pendingUiObservation()) |pending| {
-            first = pending.request_id;
-            break;
-        }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(first != null);
+    try waitControlSnapshot(&scenario.control, "\"pendingUi\":{\"requestId\":\"1\"");
     fake_core.adopt_input_before_receipt = true;
     _ = try scenario.control.testSendInput("adopted-constraint", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "Preserve the exact directory constraint" });
-    _ = try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, first.?, .{ .permission = .deny_once });
-    for (0..5000) |_| {
-        if (access.pendingUiObservation()) |pending| if (pending.request_id != first.?) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, 1, .{ .permission = .deny_once });
+    try waitControlSnapshot(&scenario.control, "\"pendingUi\":{\"requestId\":\"2\"");
     const pending = access.pendingUiObservation().?;
-    try std.testing.expect(pending.request_id != first.?);
+    try std.testing.expectEqual(2, pending.request_id);
     try std.testing.expectEqual(@as(u32, 1), pending.input_adopted_count);
     var review = try scenario.prepare();
     defer review.deinit();

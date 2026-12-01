@@ -435,7 +435,7 @@ pub const RunClock = struct {
     }
 };
 
-/// Borrowed queue observation after terminal publication. Never retained.
+/// Borrowed main-thread observation of the per-Session event backlog.
 pub const EventDrainStatus = struct {
     context: *anyopaque,
     pending_fn: *const fn (*anyopaque, u64) usize,
@@ -1216,6 +1216,7 @@ pub const RecoverySync = struct {
 };
 
 pub const LifecycleEffects = struct {
+    events: EventDrainStatus,
     /// Only after admission is closed and both executors have joined. The
     /// existing close owner joins and consumes each rebind close exactly once.
     join_rebind_closes: bool = false,
@@ -4115,7 +4116,7 @@ pub const Runtime = struct {
         var access = task.runtime.acquireAccess() catch return null;
         defer access.deinit();
         const observation = access.pendingUiObservation() orelse return null;
-        if (observation.run_id != run.id or
+        if (observation.run_id != run.id or task.runtime.pending_ui_request_id != observation.request_id or
             task.runtime.permission_review.settled_request_id == observation.request_id)
             return null;
         if (task.runtime.permission_review.identity) |identity| {
@@ -7892,7 +7893,7 @@ pub const Runtime = struct {
     /// Reconciles Task-owned Session observations and immutable Run/Compact
     /// terminal facts. It performs no cross-owner effect and does not touch
     /// persistence, revision publication, Workspace, Skill or MCP authority.
-    pub fn syncOperationRecords(self: *Runtime) LifecycleSync {
+    pub fn syncOperationRecords(self: *Runtime, events: EventDrainStatus) LifecycleSync {
         var result: LifecycleSync = .{};
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
@@ -7912,7 +7913,13 @@ pub const Runtime = struct {
                 observation.run_id,
                 observation.request_id,
             )) {
-                .inserted => {},
+                .inserted => {
+                    // Product applies events on this thread. Sample the queue *after*
+                    // the ordered observation; a bounded drain can leave a suffix.
+                    if (task.runtime.pending_ui_request_id != observation.request_id and
+                        (!observation.events_forwarded or events.pending(task.runtime.routeId()) != 0))
+                        pending = null;
+                },
                 .already_resolved => pending = null,
                 .identity_collision => {
                     pending = null;
@@ -8842,7 +8849,7 @@ pub const Runtime = struct {
         result.mcp_refresh_needed = recovery.mcp_refresh_needed;
 
         result.changed = self.requestPermissionStops() or result.changed;
-        const operations = self.syncOperationRecords();
+        const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
         result.durable_changed = operations.durable_changed or result.durable_changed;
         result.changed = self.syncCheckpointPostprocesses(effects.checkpoint) or result.changed;

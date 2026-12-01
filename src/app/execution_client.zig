@@ -882,6 +882,10 @@ fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, b
             }
             return .ok;
         },
+        .event_ready => {
+            _ = owner.options.wake.notify();
+            return .ok;
+        },
         .event => {
             var empty: [0]u8 = .{};
             var no_arena = std.heap.FixedBufferAllocator.init(&empty);

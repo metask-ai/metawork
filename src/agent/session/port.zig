@@ -312,6 +312,9 @@ pub const SessionPort = struct {
     pub const PendingUiObservation = struct {
         run_id: u64,
         request_id: u64,
+        /// True when all preceding events have reached the consumer's queue.
+        /// In process the Agent enqueues directly into that queue.
+        events_forwarded: bool = true,
         input_adopted_count: u32 = 0,
     };
 

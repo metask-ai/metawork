@@ -6370,6 +6370,7 @@ pub const Runtime = struct {
         // candidate; snapshot reads never supply another lifecycle turn.
         changed = self.syncApprovalChanges() or changed;
         const task_sync = self.task_runtime.reconcileLifecycle(.{
+            .events = self.eventDrainStatus(),
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
             .text = self.taskRuntimeTextProjection(),
@@ -7389,10 +7390,11 @@ pub const Runtime = struct {
     /// Commits the final suffix only after the owning Session has drained.
     /// Any later event for the Run is rejected by `applyEvent`.
     pub fn finalizeMarkedTerminalRunsAfterEventDrain(self: *Runtime) void {
-        self.finalizeTerminalRunsAfterDrain(.{
-            .context = self.agent_runtime,
-            .pending_fn = pendingAgentEvents,
-        });
+        self.finalizeTerminalRunsAfterDrain(self.eventDrainStatus());
+    }
+
+    fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
+        return .{ .context = self.agent_runtime, .pending_fn = pendingAgentEvents };
     }
 
     fn finalizeTerminalRunsAfterDrain(self: *Runtime, events: task_runtime.EventDrainStatus) void {

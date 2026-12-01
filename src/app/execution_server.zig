@@ -228,6 +228,7 @@ const Server = struct {
     forward_condition: std.Io.Condition = .init,
     /// Set by anything the forwarder has to look at again.
     forward_signal: bool = false,
+    runtime_wake: bool = false,
     granted: rpc.Credit = .{ .count = 0, .bytes = 0 },
     deferred: std.ArrayList(Deferred) = .empty,
 
@@ -238,19 +239,23 @@ const Server = struct {
         hardExit(@intFromEnum(exit));
     }
 
-    fn signalForwarder(self: *Server) void {
+    fn signalRuntimeWake(self: *Server) void {
         self.forward_mutex.lockUncancelable(self.io);
+        self.runtime_wake = true;
         self.forward_signal = true;
         self.forward_condition.signal(self.io);
         self.forward_mutex.unlock(self.io);
     }
 };
 
-/// A terminal waiting for its Session's events to be out.
+/// Replies whose ordering depends on the forwarder's held event.
 const Deferred = struct {
     route_id: u64,
     correlation: u64,
-    bytes: []u8,
+    result: union(enum) {
+        terminal: []u8,
+        pending_ui: contract.port.SessionPort.PendingUiObservation,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -564,14 +569,10 @@ fn send(self: *Server, correlation: u64, bytes: []u8) void {
     _ = submitted;
 }
 
-fn deferTerminal(self: *Server, route_id: u64, correlation: u64, bytes: []u8) void {
+fn deferReply(self: *Server, item: Deferred) void {
     self.forward_mutex.lockUncancelable(self.io);
     defer self.forward_mutex.unlock(self.io);
-    self.deferred.append(self.allocator, .{
-        .route_id = route_id,
-        .correlation = correlation,
-        .bytes = bytes,
-    }) catch self.fail(.resource_unavailable);
+    self.deferred.append(self.allocator, item) catch self.fail(.resource_unavailable);
     self.forward_signal = true;
     self.forward_condition.signal(self.io);
 }
@@ -597,9 +598,13 @@ fn dispatch(
     // that is not the UI half this process was started by.
     const entry = self.registry.acquire(handle) orelse self.fail(.protocol_violation);
     defer self.registry.release(entry);
+    if (comptime method == .pending_ui_observation) {
+        const observation = entry.session.pendingUiObservation() orelse return send(self, correlation, reply(self, method, null));
+        return deferReply(self, .{ .route_id = entry.route_id, .correlation = correlation, .result = .{ .pending_ui = observation } });
+    }
     const bytes = answerSession(self, method, handle, entry, request, arena);
     if (comptime method.isTerminal())
-        deferTerminal(self, entry.route_id, correlation, bytes)
+        deferReply(self, .{ .route_id = entry.route_id, .correlation = correlation, .result = .{ .terminal = bytes } })
     else
         send(self, correlation, bytes);
 }
@@ -841,7 +846,7 @@ fn answerSession(
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
-        .pending_ui_observation => reply(self, method, session.pendingUiObservation()),
+        .pending_ui_observation => unreachable, // answered on the forwarder
         .permission_stop_request => reply(self, method, session.permissionStopRequest()),
         .capture_restore_inputs => captured: {
             var inputs = session.captureRestoreInputs() catch |err| break :captured replyError(self, err);
@@ -1465,7 +1470,7 @@ const RunEffects = struct {
 
 fn notifyEvents(context: ?*anyopaque) contract.control.EventReadyNotification {
     const self: *Server = @ptrCast(@alignCast(context.?));
-    self.signalForwarder();
+    self.signalRuntimeWake();
     return .scheduled;
 }
 
@@ -1482,8 +1487,14 @@ fn forwarderMain(self: *Server) void {
         while (!self.forward_signal)
             self.forward_condition.waitUncancelable(self.io, &self.forward_mutex);
         self.forward_signal = false;
+        const wake = self.runtime_wake;
+        self.runtime_wake = false;
         self.forward_mutex.unlock(self.io);
+        const sent = forwarding.sent.count;
         forward(self, &forwarding);
+        // A parked UI callback also wakes Product when no event accompanies it.
+        if (wake and sent == forwarding.sent.count)
+            _ = self.outbound.submitWaiting(.event_ready, 0, &.{}) catch self.fail(.resource_unavailable);
     }
 }
 
@@ -1511,7 +1522,7 @@ fn forward(self: *Server, forwarding: *Forwarding) void {
                 progressed = true;
             }
         }
-        if (flushTerminals(self, forwarding.held)) progressed = true;
+        if (flushOrderedReplies(self, forwarding.held)) progressed = true;
         if (!progressed) return;
     }
 }
@@ -1533,10 +1544,11 @@ fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
     _ = self.outbound.submitWaiting(.event, 0, bytes) catch self.fail(.resource_unavailable);
 }
 
-/// Sends every waiting terminal whose Session has no event left to send.
+/// A terminal can wait for credit; a UI observation is queried by the credit
+/// producer itself, so report whether its Session has drained without waiting.
 /// The forwarder is the only thread that takes events, so "none in the
 /// Runtime and none held here" is "all of them are out".
-fn flushTerminals(self: *Server, held: ?contract.OwnedCoreEvent) bool {
+fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
     self.forward_mutex.lockUncancelable(self.io);
     var waiting = self.deferred;
     self.deferred = .empty;
@@ -1550,13 +1562,21 @@ fn flushTerminals(self: *Server, held: ?contract.OwnedCoreEvent) bool {
     while (index < waiting.items.len) {
         const item = waiting.items[index];
         const held_for_it = if (held) |event| event.session_id == item.route_id else false;
-        if (!held_for_it and self.runtime.port.pendingEventCount(item.route_id) == 0) {
-            send(self, item.correlation, item.bytes);
-            _ = waiting.orderedRemove(index);
-            sent_any = true;
-            continue;
-        }
-        index += 1;
+        const forwarded = !held_for_it and self.runtime.port.pendingEventCount(item.route_id) == 0;
+        const bytes = switch (item.result) {
+            .terminal => |bytes| if (forwarded) bytes else {
+                index += 1;
+                continue;
+            },
+            .pending_ui => |value| observation: {
+                var observed = value;
+                observed.events_forwarded = forwarded;
+                break :observation reply(self, .pending_ui_observation, observed);
+            },
+        };
+        send(self, item.correlation, bytes);
+        _ = waiting.orderedRemove(index);
+        sent_any = true;
     }
     self.forward_mutex.lockUncancelable(self.io);
     defer self.forward_mutex.unlock(self.io);
@@ -1731,7 +1751,7 @@ test "a terminal goes out only after every event of its Session" {
     var forwarding: Forwarding = .{};
 
     // No room yet, so the events stay put -- and so must the terminal.
-    deferTerminal(&under_test, 5, 9, try std.testing.allocator.dupe(u8, "terminal"));
+    deferReply(&under_test, .{ .route_id = 5, .correlation = 9, .result = .{ .terminal = try std.testing.allocator.dupe(u8, "terminal") } });
     forward(&under_test, &forwarding);
     try std.testing.expectEqual(@as(usize, 1), under_test.deferred.items.len);
 
@@ -1743,6 +1763,49 @@ test "a terminal goes out only after every event of its Session" {
     var kinds: [8]agent_link.Kind = undefined;
     const written = try writtenKinds(file, &kinds);
     try std.testing.expectEqualSlices(agent_link.Kind, &.{ .event, .event, .response }, written);
+}
+
+test "UI observation reports queued and held events of its Session without waiting for credit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "link", .{ .read = true });
+    defer file.close(std.testing.io);
+    var fake: FakeEvents = .{};
+    defer fake.deinit();
+    try fake.add(5);
+
+    var server_state: Server = undefined;
+    try testServer(&server_state, &fake, file);
+    defer server_state.deferred.deinit(std.testing.allocator);
+    var forwarding: Forwarding = .{};
+    const query: Deferred = .{ .route_id = 5, .correlation = 1, .result = .{ .pending_ui = .{ .run_id = 1, .request_id = 2 } } };
+
+    deferReply(&server_state, query);
+    forward(&server_state, &forwarding); // queued in the Runtime
+    server_state.granted.count = 1;
+    deferReply(&server_state, query);
+    var other = query;
+    other.route_id = 8;
+    deferReply(&server_state, other);
+    forward(&server_state, &forwarding); // held for byte credit
+    server_state.granted.bytes = 1024;
+    deferReply(&server_state, query);
+    forward(&server_state, &forwarding);
+    server_state.outbound.stop();
+
+    var buffer: [1024]u8 = undefined;
+    var reader = file.reader(std.testing.io, &buffer);
+    for ([_]?bool{ false, false, true, null, true }) |ready| {
+        const header = try agent_link.frame.decode(try reader.interface.takeArray(agent_link.frame.header_bytes));
+        const body = try reader.interface.take(header.payload_len);
+        if (ready) |expected| {
+            try std.testing.expectEqual(agent_link.Kind.response, header.kind);
+            const response = try rpc.decodeResponse(rpc.Method.pending_ui_observation, std.testing.allocator, body);
+            try std.testing.expectEqual(expected, response.ok.?.events_forwarded);
+        } else {
+            try std.testing.expectEqual(agent_link.Kind.event, header.kind);
+        }
+    }
 }
 
 test "a restore source replays its bytes and then its last result" {
