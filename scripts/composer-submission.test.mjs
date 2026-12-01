@@ -1368,6 +1368,40 @@ test("App previous-generation rejection cannot disturb a new connection's creati
   await fixture.settle();
 });
 
+test("the collapsed sidebar shortcut disappears while the new task page is visible", async (ctx) => {
+  const sidebarPreference = "metawork.panel.workspaces";
+  const previous = window.localStorage.getItem(sidebarPreference);
+  window.localStorage.removeItem(sidebarPreference);
+  ctx.after(() => {
+    if (previous === null) window.localStorage.removeItem(sidebarPreference);
+    else window.localStorage.setItem(sidebarPreference, previous);
+  });
+  await renderSubmissionApp(ctx);
+  const user = userEvent.setup({ document });
+  const titlebar = within(
+    document.querySelector(".commandbar-leading-actions"),
+  );
+  const sidebar = within(document.getElementById("workspace-sidebar"));
+  const toggle = titlebar.getByRole("button", { name: "Toggle task sidebar" });
+  const shortcut = { name: "New task", exact: true };
+  const draftHeading = { name: "What would you like to accomplish?" };
+
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+  await user.click(toggle);
+  await user.click(titlebar.getByRole("button", shortcut));
+  await screen.findByRole("heading", draftHeading);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+
+  await user.click(toggle);
+  assert.ok(sidebar.getByRole("button", shortcut));
+  await user.click(sidebar.getByRole("button", { name: "Skills" }));
+  await user.click(toggle);
+  await user.click(titlebar.getByRole("button", shortcut));
+  await screen.findByRole("heading", draftHeading);
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+});
+
 test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];

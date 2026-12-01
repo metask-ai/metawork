@@ -208,7 +208,7 @@ export function AppShell({
   attentionBusy?: boolean;
   attentionAnnouncement?: { key: number; text: string } | null;
   onSearch: (opener: HTMLButtonElement) => void;
-  onNewTask: () => void;
+  onNewTask?: () => void;
   newTaskDisabled: boolean;
   searchButtonRef?: RefObject<HTMLButtonElement | null>;
   taskStageRef?: Ref<HTMLElement>;
@@ -526,18 +526,21 @@ export function AppShell({
             >
               <Icon name="search" />
             </button>
-            {leftAvailable && !effectiveLeftOpen && !showingConversations && (
-              <button
-                type="button"
-                className="icon-button focus-ring"
-                aria-label={t("task.new")}
-                title={`${t("task.new")} (${newTaskShortcut})`}
-                disabled={newTaskDisabled}
-                onClick={onNewTask}
-              >
-                <Icon name="new-task" />
-              </button>
-            )}
+            {onNewTask &&
+              leftAvailable &&
+              !effectiveLeftOpen &&
+              !showingConversations && (
+                <button
+                  type="button"
+                  className="icon-button focus-ring"
+                  aria-label={t("task.new")}
+                  title={`${t("task.new")} (${newTaskShortcut})`}
+                  disabled={newTaskDisabled}
+                  onClick={onNewTask}
+                >
+                  <Icon name="new-task" />
+                </button>
+              )}
           </div>
         </div>
         <div

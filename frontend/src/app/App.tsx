@@ -1714,6 +1714,7 @@ export default function App() {
   const taskDrafts = useTaskDrafts(workbench.activeTaskId);
   const newTaskDraftActive =
     workbench.draftOpen || workbench.activeTaskId === null;
+  const showingNewTaskDraft = route === "workbench" && newTaskDraftActive;
   const handoff = newTaskDraftActive
     ? handoffDrafts.find(
         (d) =>
@@ -5950,7 +5951,7 @@ export default function App() {
         ) : null
       }
       onSearch={openGlobalSearch}
-      onNewTask={beginNewTask}
+      onNewTask={showingNewTaskDraft ? undefined : beginNewTask}
       newTaskDisabled={bridgeUnavailable}
       searchButtonRef={searchButton}
       taskStageRef={taskStage}
@@ -6098,7 +6099,7 @@ export default function App() {
             <button
               type="button"
               className="sidebar-action sidebar-new-task focus-ring"
-              data-active={route === "workbench" && newTaskDraftActive}
+              data-active={showingNewTaskDraft}
               disabled={bridgeUnavailable}
               onClick={() => {
                 dismissDrawer();
