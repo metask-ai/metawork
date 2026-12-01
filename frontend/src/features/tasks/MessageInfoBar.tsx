@@ -17,7 +17,7 @@ export function MessageInfoBar({
   time?: RunTimestamp | null;
   model?: string;
   latest?: boolean;
-  onCopy: () => void | Promise<unknown>;
+  onCopy?: () => void | Promise<unknown>;
   /** Opens this message for editing, which reruns the conversation from it. */
   onEdit?: () => void;
 }) {
@@ -25,13 +25,15 @@ export function MessageInfoBar({
   const editLabel = t("input.edit");
   const copy = (
     <>
-      <CopyButton
-        className="message-info-copy"
-        copyLabel={t(role === "user" ? "copy.input" : "copy.response")}
-        copiedLabel={t("copy.copied")}
-        failedLabel={t("copy.failed")}
-        onCopy={onCopy}
-      />
+      {onCopy && (
+        <CopyButton
+          className="message-info-copy"
+          copyLabel={t(role === "user" ? "copy.input" : "copy.response")}
+          copiedLabel={t("copy.copied")}
+          failedLabel={t("copy.failed")}
+          onCopy={onCopy}
+        />
+      )}
       {onEdit && (
         <Tooltip.Root>
           <Tooltip.Trigger

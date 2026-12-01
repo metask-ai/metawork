@@ -34,22 +34,16 @@ export function runInputClipboardText(input: RunInputView): string {
     case "skill":
       return [`/${input.invocationName}`, ...input.argumentValues].join(" ");
     case "multimodal":
-      // A selected Skill reads first, the way the user would type it.
-      return [
-        input.skill
-          ? [`/${input.skill.invocationName}`, input.text]
-              .filter(Boolean)
-              .join(" ")
-          : input.text,
-        ...input.attachments.map(({ displayName }) => displayName),
-      ]
-        .filter((value): value is string => Boolean(value))
-        .join("\n");
+      if (!input.skill) return input.text ?? "";
+      return [`/${input.skill.invocationName}`, input.text]
+        .filter(Boolean)
+        .join(" ");
   }
 }
 
-export async function copyRunInput(input: RunInputView): Promise<void> {
-  await writePlainClipboard(runInputClipboardText(input));
+export function runInputCopyAction(input: RunInputView) {
+  const text = runInputClipboardText(input);
+  return text ? () => writePlainClipboard(text) : undefined;
 }
 
 export async function copyCodeText(value: string): Promise<void> {

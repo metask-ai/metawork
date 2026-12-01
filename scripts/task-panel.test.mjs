@@ -2882,6 +2882,42 @@ test("reply metadata keeps each Run's actual model when the next-run model chang
   assertModels();
 });
 
+test("multimodal input keeps its submission time and offers copy only with text", () => {
+  const submitted = new Date("2026-09-11T10:25:00Z");
+  const input = {
+    kind: "multimodal",
+    text: null,
+    skill: null,
+    attachments: [
+      {
+        kind: "file",
+        displayName: "notes.md",
+        sizeBytes: "24",
+        redacted: false,
+      },
+    ],
+    redacted: false,
+  };
+  const value = task({
+    runs: [
+      run({ id: "1", input, submittedAtUnixMs: String(submitted.getTime()) }),
+      run({ id: "2", input: { ...input, text: "Read these notes" } }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const [attachmentOnly, withText] = view.container.querySelectorAll(
+    ".message-info-bar[data-role=user]",
+  );
+  assert.equal(
+    attachmentOnly.querySelector("time").dateTime,
+    submitted.toISOString(),
+  );
+  assert.ok(
+    !within(attachmentOnly).queryByRole("button", { name: "Copy input" }),
+  );
+  assert.ok(within(withText).getByRole("button", { name: "Copy input" }));
+});
+
 test("input metadata puts the timestamp before accessible message action icons", async (context) => {
   const user = userEvent.setup({ document: dom.window.document });
   const submittedAt = new Date(2026, 8, 11, 10, 25).getTime();

@@ -17,10 +17,10 @@ const {
   writeRichClipboard,
 } = await vite.ssrLoadModule("/src/platform/clipboard.ts");
 const {
-  copyRunInput,
   latestCopyableResponseId,
   responseCopyEligible,
   runInputClipboardText,
+  runInputCopyAction,
 } = await vite.ssrLoadModule("/src/features/tasks/response-copy.ts");
 
 test.after(async () => {
@@ -300,7 +300,7 @@ test("input copy preserves text and projects structured inputs readably", async 
       ],
       redacted: false,
     }),
-    "Compare these\nbefore.png\nnotes.md",
+    "Compare these",
   );
   // A selected Skill reads first, the way the user would type it.
   const selected = {
@@ -322,13 +322,11 @@ test("input copy preserves text and projects structured inputs readably", async 
     },
     redacted: false,
   };
+  assert.equal(runInputClipboardText(selected), "/xlsx Summarize by month");
+  assert.equal(runInputClipboardText({ ...selected, text: null }), "/xlsx");
   assert.equal(
-    runInputClipboardText(selected),
-    "/xlsx Summarize by month\nsales.xlsx",
-  );
-  assert.equal(
-    runInputClipboardText({ ...selected, text: null }),
-    "/xlsx\nsales.xlsx",
+    runInputClipboardText({ ...selected, text: null, skill: null }),
+    "",
   );
 
   const writes = [];
@@ -337,8 +335,9 @@ test("input copy preserves text and projects structured inputs readably", async 
       writes.push(value);
     },
   });
-  await copyRunInput({ kind: "text", text: "copy me", redacted: false });
-  assert.deepEqual(writes, ["copy me"]);
+  const copy = runInputCopyAction(selected);
+  await copy();
+  assert.deepEqual(writes, ["/xlsx Summarize by month"]);
 });
 
 function run(
