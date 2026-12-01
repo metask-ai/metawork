@@ -2053,11 +2053,6 @@ fn createHttpOwner(
     for (context.secret_values) |*secret| secret.* = &.{};
     errdefer for (context.secret_values) |secret|
         if (secret.len != 0) std.crypto.secureZero(u8, secret);
-    if (server.installation) |operation| for (operation.credentials, 0..) |slot, i| {
-        const locator = slot.credential_ref orelse return error.InvalidConfig;
-        const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        context.secret_values[server.transport.headers.len + private_secret_count + i] = try owned.dupe(u8, value);
-    };
     if (server.transport.sensitive_endpoint) |endpoint| {
         context.secret_values[server.transport.headers.len] = @constCast(context.url);
         for (endpoint.secret_parts, 0..) |part, i| {
@@ -2068,8 +2063,8 @@ fn createHttpOwner(
     }
     for (server.transport.headers, context.custom_headers, context.secret_values[0..server.transport.headers.len]) |source, *header, *secret_value| {
         const locator = source.credential_ref orelse return error.InvalidConfig;
-        const secret = resolvedCredential(preparation, locator) orelse
-            return error.InvalidConfig;
+        const stored = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
+        const secret = std.mem.trim(u8, stored, " \t");
         if (!mcp_configuration.validHttpHeaderCredential(secret))
             return error.InvalidConfig;
         secret_value.* = try owned.dupe(u8, secret);
@@ -2078,12 +2073,24 @@ fn createHttpOwner(
             .value = secret_value.*,
         };
     }
+    if (server.installation) |operation| for (operation.credentials, 0..) |slot, i| {
+        const locator = slot.credential_ref orelse return error.InvalidConfig;
+        const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
+        // An installation may frame a stored token with a prefix and suffix.
+        // Protect the token itself if the server echoes it without that framing.
+        const token = std.mem.trim(u8, value, " \t");
+        const guarded = for (context.custom_headers) |header| {
+            if (token.len != 0 and std.mem.indexOf(u8, header.value, token) != null) break token;
+        } else value;
+        context.secret_values[server.transport.headers.len + private_secret_count + i] = try owned.dupe(u8, guarded);
+    };
     if (server.auth.oauth) |oauth| {
         const grant = oauth.grant orelse return error.InvalidConfig;
-        const access_token = resolvedCredential(
+        const stored = resolvedCredential(
             preparation,
             grant.access_token_ref,
         ) orelse return error.InvalidConfig;
+        const access_token = std.mem.trim(u8, stored, " \t");
         if (!mcp_configuration.validHttpHeaderCredential(access_token))
             return error.InvalidConfig;
         context.authorization = try HttpAuthSlot.create(

@@ -3045,6 +3045,12 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     shutdownProduct(&initial_workbench, initial_runtime);
     initial_product_live = false;
 
+    if (static_auth and transport == .streamable_http) {
+        // An old vault entry contains the complete user-supplied header.
+        const stored = " \tBearer mcp-static-fixture-secret\t ";
+        @memcpy(durable_registry.credential[0..stored.len], stored);
+        durable_registry.credential_len = stored.len;
+    }
     var restarted_preparation = try mcp_configuration.prepare(
         std.testing.allocator,
         durable_registry.storage[0..durable_registry.len],
@@ -4621,7 +4627,7 @@ const InstallationTestHost = struct {
     }
 };
 
-const AutomaticInstallationCase = enum { public_http, plain_http_key_path, plain_http_page_request, failed_retry, no_tools_retry, catalog_refresh, manual_credential, oauth_cancel, credential_template, stdio_environment };
+const AutomaticInstallationCase = enum { public_http, plain_http_key_path, plain_http_page_request, failed_retry, no_tools_retry, catalog_refresh, manual_credential, manual_header, oauth_cancel, credential_template, stdio_environment };
 /// The connection key an installation page hands out inside the MCP URL path.
 const plain_http_path_key = "page-issued-path-key";
 /// A non-local plain HTTP installation page. Host never fetches the source URL.
@@ -4645,7 +4651,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const refresh_gate = try std.fmt.allocPrint(a, "{s}/refresh", .{root});
     defer a.free(refresh_gate);
     const plain_http_page = mode == .plain_http_key_path or mode == .plain_http_page_request;
-    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", if (mode == .catalog_refresh) refresh_gate else "", 0, "", if (mode == .credential_template or mode == .manual_credential) "mcp-static-fixture-secret" else "", if (plain_http_page) plain_http_path_key else "", request_file, empty_catalog_file);
+    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", if (mode == .catalog_refresh) refresh_gate else "", 0, if (mode == .manual_header) "mcp-static-fixture-secret" else "", if (mode == .credential_template or mode == .manual_credential) "mcp-static-fixture-secret" else "", if (plain_http_page) plain_http_path_key else "", request_file, empty_catalog_file);
     defer fixture.deinit();
     const source_url = if (plain_http_page) try a.dupe(u8, plain_http_source_url) else try std.fmt.allocPrint(a, "{s}#agent-install", .{fixture.endpoint});
     defer a.free(source_url);
@@ -4664,6 +4670,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
         // The literal connection URL obtained from an installation page, as
         // `claude mcp add --transport http <name> <url>` would take it.
         .plain_http_key_path, .plain_http_page_request => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Page HTTP", .transport = "streamable_http", .endpoint = key_path_endpoint, .authMode = "none" } }, .{}),
+        .manual_header => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Manual header", .transport = "streamable_http", .endpoint = fixture.endpoint, .authMode = "static", .headerNames = .{"Authorization"} }, .credentials = .{.{ .slot = "token", .kind = "user_input", .target = "header", .name = "Authorization", .prefix = "Bearer " }} }, .{}),
         .manual_credential => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Manual credential", .transport = "streamable_http", .endpoint = template, .authMode = "none" }, .credentials = .{.{ .slot = "token", .kind = "user_input", .target = "endpoint" }} }, .{}),
         .oauth_cancel => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic OAuth", .transport = "streamable_http", .endpoint = "https://mcp.example.test/mcp", .authMode = "oauth" } }, .{}),
         .credential_template => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic template", .transport = "streamable_http", .endpoint = template, .authMode = "none" }, .credentials = .{.{ .slot = "token", .kind = "http_json", .url = "https://credentials.example/key", .jsonPointer = "/data/key", .target = "endpoint" }} }, .{}),
@@ -4757,8 +4764,8 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
                 try std.testing.expect(!control.mcp.?.state.management.?.desiredRegistry().?.servers[0].enabled);
                 return;
             }
-            if (mode == .manual_credential and server.installation.?.phase == .needs_credentials and !manual_submitted) {
-                try std.testing.expectEqual(.saved, try coordinator.captureSecret(registry.generation, server.id, .{ .installation_credential = "token" }, "mcp-static-fixture-secret"));
+            if ((mode == .manual_credential or mode == .manual_header) and server.installation.?.phase == .needs_credentials and !manual_submitted) {
+                try std.testing.expectEqual(.saved, try coordinator.captureSecret(registry.generation, server.id, .{ .installation_credential = "token" }, if (mode == .manual_header) " \tmcp-static-fixture-secret\t " else "mcp-static-fixture-secret"));
                 manual_submitted = true;
                 continue;
             }
@@ -4794,7 +4801,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
         try std.testing.expectEqual(@as(usize, 1), registry.servers.len);
         try std.testing.expectEqualStrings(&retry_id.?, registry.servers[0].id);
     }
-    if (mode == .manual_credential) try std.testing.expect(manual_submitted);
+    if (mode == .manual_credential or mode == .manual_header) try std.testing.expect(manual_submitted);
     const uses_credentials = mode == .credential_template or mode == .stdio_environment;
     try std.testing.expectEqual(@as(usize, if (uses_credentials) 1 else 0), host.fetches.load(.acquire));
     try std.testing.expectEqual(@as(usize, if (uses_credentials) 1 else 0), host.confirmations);
@@ -4890,6 +4897,10 @@ test "automatic installation corrected retry reuses the same failed server" {
 
 test "automatic installation OAuth refusal settles without reopening consent" {
     try expectAutomaticInstallation(.oauth_cancel);
+}
+
+test "automatic installation frames a saved header credential after removing outer whitespace" {
+    try expectAutomaticInstallation(.manual_header);
 }
 
 test "automatic installation manual credential resumes on notification and gives a new Task tools" {

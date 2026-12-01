@@ -2504,6 +2504,13 @@ test "GenerateVideo canonical Product prepares an ordinary Run and delivers its 
     }
     try control.startCustomProviders(h.root, effects.vault());
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
+    // Reopen models.json with a pre-upgrade vault entry. The dialogue fixture
+    // accepts only the complete Authorization value "Bearer synthetic-dialogue-key".
+    control.stopCustomProviders();
+    const stored = " \tsynthetic-dialogue-key\t ";
+    @memcpy(effects.key[0..stored.len], stored);
+    effects.key_len = stored.len;
+    try control.startCustomProviders(h.root, effects.vault());
     control.setAccountProjectionCredentials(account.accessTokenProjection());
     var gateway: VideoGateway = .{ .harness = &h };
     var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());

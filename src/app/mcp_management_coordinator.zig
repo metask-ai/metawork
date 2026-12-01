@@ -1161,7 +1161,9 @@ pub const Coordinator = struct {
             if (plan.target == .endpoint) continue;
             const raw = try self.installationValue(&id, plan.slot);
             defer secureFree(self.allocator, raw);
-            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, raw, plan.suffix });
+            const part = if (plan.target == .header) std.mem.trim(u8, raw, " \t") else raw;
+            if (plan.target == .header and part.len == 0) return error.CredentialUnavailable;
+            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, part, plan.suffix });
             defer secureFree(self.allocator, value);
             const current = self.control.installation(&id) orelse return error.InvalidState;
             const outcome = switch (plan.target) {

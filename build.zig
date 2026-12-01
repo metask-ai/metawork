@@ -2037,6 +2037,7 @@ fn wireAgentCore(
     agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
     // Update publishes the engine's typed failure facts; the engine itself
     // stays Application-only.
+    account_oauth.addImport("metawork_http_contract", metawork_http_contract);
     product_update.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
@@ -2118,6 +2119,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
     models_runtime.addImport("product_models_providers", models_providers);
@@ -2641,6 +2643,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
         .root_source_file = b.path("src/product/mcp.zig"),
@@ -2951,6 +2954,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_oauth.addImport("metawork_http_contract", metawork_http_contract);
     mcp_oauth.addImport("metawork_oauth_mechanics", metawork_oauth_mechanics);
     mcp_oauth.addImport("metawork_http_transport", metawork_http_transport);
     mcp_oauth.addImport("metawork_oauth_loopback", metawork_oauth_loopback);

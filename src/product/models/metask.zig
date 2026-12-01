@@ -175,12 +175,13 @@ pub const CatalogSession = struct {
         self: *CatalogSession,
         model_id: []const u8,
         metask_source_generation: u64,
-        bearer: []const u8,
+        stored_bearer: []const u8,
     ) Error!contract.OwnedSourceCandidate {
         if (metask_source_generation == 0)
             return error.SourceCandidateInvalid;
         const model_index = self.findModel(model_id) orelse return error.ModelNotFound;
         const protocol = self.models.items[model_index].protocol orelse return error.ModelNotFound;
+        const bearer = std.mem.trim(u8, stored_bearer, " \t");
         if (!validHeaderCredential(bearer))
             return error.SourceCandidateInvalid;
 

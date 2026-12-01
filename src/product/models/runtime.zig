@@ -1,6 +1,7 @@
 //! Product Models runtime owned by Product Control.
 
 const std = @import("std");
+const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
 const ports = @import("product_models_ports");
@@ -489,10 +490,8 @@ pub const Runtime = struct {
             entry.failed_revision = revision;
             return;
         };
-        const value: []const u8 = if (read) |bytes|
-            if (contract.customProviderKeyIsSecret(bytes)) bytes else &.{}
-        else
-            &.{};
+        const key = std.mem.trim(u8, read orelse "", " \t");
+        const value: []const u8 = if (contract.customProviderKeyIsSecret(read orelse "")) key else &.{};
         if (entry.secret) |*held| if (std.mem.eql(u8, held.view(), value)) {
             entry.revision = revision;
             return;
@@ -1416,7 +1415,7 @@ pub const Runtime = struct {
         self.assertMainThread();
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
         contract.validateCustomProviderSpec(spec) catch return .rejected(.invalid_provider);
-        if (secret.len == 0 or secret.len > contract.Limits.credential_bytes)
+        if (secret.len == 0 or secret.len > contract.Limits.credential_bytes or !http_contract.validHeaderValue(secret))
             return .rejected(.invalid_provider);
         const vault = self.credential_vault orelse return .rejected(.capture_unavailable);
         var slot_storage: [ports.credential_slot_bytes]u8 = undefined;
@@ -1478,7 +1477,7 @@ pub const Runtime = struct {
     ) contract.CommandResult {
         self.assertMainThread();
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
-        if (secret.len == 0 or secret.len > contract.Limits.credential_bytes)
+        if (secret.len == 0 or secret.len > contract.Limits.credential_bytes or !http_contract.validHeaderValue(secret))
             return .rejected(.invalid_provider);
         const vault = self.credential_vault orelse return .rejected(.capture_unavailable);
 
@@ -1596,8 +1595,10 @@ pub const Runtime = struct {
         const vault = self.credential_vault orelse return error.CredentialStoreUnavailable;
         var secret_storage: [contract.Limits.credential_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret_storage);
-        const secret = (try vault.get(binding.provider_id, &secret_storage)) orelse
+        const stored = (try vault.get(binding.provider_id, &secret_storage)) orelse
             return error.CredentialNotFound;
+        const secret = std.mem.trim(u8, stored, " \t");
+        if (secret.len == 0 or !http_contract.validHeaderValue(secret)) return error.InvalidProvider;
         var declarations: [contract.max_model_declarations]contract.ModelDeclaration = undefined;
         var owned_declarations = try contract.OwnedModelDeclarations.copy(self.allocator, self.registry.modelDeclarations(binding.provider_id, &declarations));
         errdefer owned_declarations.deinit();
@@ -2553,6 +2554,8 @@ test "credential replacement revokes readiness before writing and restores fresh
     }, true).accepted);
     try std.testing.expect(runtime.rememberPreference(.{ .source_id = TestVault.slot, .model_id = "model-1" }).accepted);
 
+    try std.testing.expect(!runtime.replaceCredential(" new-secret\t", selection).accepted);
+    try std.testing.expectEqualStrings(old_secret, vault.secret[0..vault.secret_len]);
     vault.fail_store = true;
     const new_secret = "new-secret";
     vault.expected_secret_ptr = new_secret.ptr;
