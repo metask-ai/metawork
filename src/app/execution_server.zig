@@ -1531,6 +1531,7 @@ fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
     if (self.event_delay_ms != 0)
         std.Io.sleep(self.io, .fromMilliseconds(@intCast(self.event_delay_ms)), .awake) catch {};
     const bytes = payload.encodeAlloc(rpc.Event, self.allocator, .{
+        .sequence = event.sequence,
         .session_id = event.session_id,
         .run_id = event.run_id,
         .encoded_bytes = event.encoded_bytes,
@@ -1545,9 +1546,8 @@ fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
 }
 
 /// A terminal can wait for credit; a UI observation is queried by the credit
-/// producer itself, so report whether its Session has drained without waiting.
-/// The forwarder is the only thread that takes events, so "none in the
-/// Runtime and none held here" is "all of them are out".
+/// producer itself. Report immediately whether its fixed prefix has been sent,
+/// including the event the forwarder may have taken while waiting for credit.
 fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
     self.forward_mutex.lockUncancelable(self.io);
     var waiting = self.deferred;
@@ -1561,8 +1561,15 @@ fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
     var index: usize = 0;
     while (index < waiting.items.len) {
         const item = waiting.items[index];
-        const held_for_it = if (held) |event| event.session_id == item.route_id else false;
-        const forwarded = !held_for_it and self.runtime.port.pendingEventCount(item.route_id) == 0;
+        const through: ?u64 = switch (item.result) {
+            .terminal => null,
+            .pending_ui => |observed| observed.preceding_event_sequence,
+        };
+        const held_for_it = if (held) |event|
+            event.session_id == item.route_id and event.sequence <= (through orelse std.math.maxInt(u64))
+        else
+            false;
+        const forwarded = !held_for_it and self.runtime.port.pendingEventCountThrough(item.route_id, through) == 0;
         const bytes = switch (item.result) {
             .terminal => |bytes| if (forwarded) bytes else {
                 index += 1;
@@ -1626,6 +1633,7 @@ test "handles are issued once and never reused" {
 /// A Runtime whose only content is a queue of ready events, for the
 /// forwarder's tests.
 const FakeEvents = struct {
+    last_sequence: u64 = 0,
     events: std.ArrayList(contract.OwnedCoreEvent) = .empty,
 
     const vtable: contract.port.RuntimePort.VTable = vtable: {
@@ -1641,11 +1649,11 @@ const FakeEvents = struct {
         return self.events.orderedRemove(0);
     }
 
-    fn pending(context: ?*anyopaque, session_id: u64) usize {
+    fn pending(context: ?*anyopaque, session_id: u64, through: ?u64) usize {
         const self: *FakeEvents = @ptrCast(@alignCast(context.?));
         var count: usize = 0;
         for (self.events.items) |event| {
-            if (event.session_id == session_id) count += 1;
+            if (event.session_id == session_id and event.sequence <= (through orelse std.math.maxInt(u64))) count += 1;
         }
         return count;
     }
@@ -1654,7 +1662,9 @@ const FakeEvents = struct {
         const allocator = std.testing.allocator;
         const json = try allocator.dupe(u8, "{\"text_chunk\":\"x\"}");
         errdefer allocator.free(json);
+        self.last_sequence += 1;
         try self.events.append(allocator, .{
+            .sequence = self.last_sequence,
             .session_id = session_id,
             .run_id = 1,
             .encoded_bytes = json.len,
@@ -1778,8 +1788,9 @@ test "UI observation reports queued and held events of its Session without waiti
     try testServer(&server_state, &fake, file);
     defer server_state.deferred.deinit(std.testing.allocator);
     var forwarding: Forwarding = .{};
-    const query: Deferred = .{ .route_id = 5, .correlation = 1, .result = .{ .pending_ui = .{ .run_id = 1, .request_id = 2 } } };
+    const query: Deferred = .{ .route_id = 5, .correlation = 1, .result = .{ .pending_ui = .{ .run_id = 1, .request_id = 2, .preceding_event_sequence = fake.last_sequence } } };
 
+    try fake.add(5); // A later event of the same Session stays queued after the prefix is sent.
     deferReply(&server_state, query);
     forward(&server_state, &forwarding); // queued in the Runtime
     server_state.granted.count = 1;
@@ -1788,14 +1799,18 @@ test "UI observation reports queued and held events of its Session without waiti
     other.route_id = 8;
     deferReply(&server_state, other);
     forward(&server_state, &forwarding); // held for byte credit
-    server_state.granted.bytes = 1024;
+    server_state.granted.bytes = forwarding.held.?.encoded_bytes;
     deferReply(&server_state, query);
     forward(&server_state, &forwarding);
+    server_state.granted.count = 2;
+    deferReply(&server_state, query);
+    forward(&server_state, &forwarding); // later event held for byte credit
+    defer forwarding.held.?.deinit();
     server_state.outbound.stop();
 
     var buffer: [1024]u8 = undefined;
     var reader = file.reader(std.testing.io, &buffer);
-    for ([_]?bool{ false, false, true, null, true }) |ready| {
+    for ([_]?bool{ false, false, true, null, true, true }) |ready| {
         const header = try agent_link.frame.decode(try reader.interface.takeArray(agent_link.frame.header_bytes));
         const body = try reader.interface.take(header.payload_len);
         if (ready) |expected| {

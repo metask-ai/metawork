@@ -607,6 +607,8 @@ pub const Session = struct {
     active_callback_refs: usize = 0,
     ui_active: bool = false,
     ui_request_id: u64 = 0,
+    last_event_sequence: std.atomic.Value(u64) = .init(0),
+    ui_preceding_event_sequence: u64 = 0,
     ui_input_adopted_count: u32 = 0,
     ui_answered: bool = false,
     ui_request_json: ?[]u8 = null,
@@ -1875,11 +1877,7 @@ pub const Session = struct {
         return self.active_run_id;
     }
 
-    pub const PendingUiObservation = struct {
-        run_id: u64,
-        request_id: u64,
-        input_adopted_count: u32 = 0,
-    };
+    pub const PendingUiObservation = SessionPort.PendingUiObservation;
 
     /// Bounded execution observation that exposes neither Session lifecycle nor
     /// external owner identity.
@@ -1887,7 +1885,12 @@ pub const Session = struct {
         self.lock();
         defer self.unlock();
         if (!self.ui_active) return null;
-        return .{ .run_id = self.active_run_id, .request_id = self.ui_request_id, .input_adopted_count = self.ui_input_adopted_count };
+        return .{
+            .run_id = self.active_run_id,
+            .request_id = self.ui_request_id,
+            .preceding_event_sequence = self.ui_preceding_event_sequence,
+            .input_adopted_count = self.ui_input_adopted_count,
+        };
     }
 
     pub fn copyPendingUiRequest(
@@ -3542,7 +3545,7 @@ pub const Session = struct {
             .allocator = self.agent_runtime.allocator,
         };
         const event_kind = std.meta.activeTag(parsed.value.known);
-        const admission: event_pump.Error!void = self.agent_runtime.events.enqueueWaiting(envelope, &self.event_delivery_stopped);
+        const admission: event_pump.Error!void = self.agent_runtime.events.enqueueWaiting(envelope, &self.event_delivery_stopped, &self.last_event_sequence);
         admission catch |err| {
             envelope.deinit();
             if (err == error.ConsumerStopped) {
@@ -3659,6 +3662,7 @@ pub const Session = struct {
             return wire.UI_FATAL;
         }
         self.ui_request_id += 1;
+        self.ui_preceding_event_sequence = self.last_event_sequence.load(.acquire);
         self.ui_input_adopted_count = self.submitted_inputs.adopted;
         self.ui_active = true;
         self.ui_answered = false;

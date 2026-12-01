@@ -906,6 +906,7 @@ fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, b
 }
 
 fn buildEvent(allocator: std.mem.Allocator, value: rpc.Event) !contract.OwnedCoreEvent {
+    if (value.sequence == 0) return error.InvalidEventSequence;
     const json = try allocator.dupe(u8, value.json);
     errdefer allocator.free(json);
     const image_path = if (value.generated_image_path) |path| try allocator.dupe(u8, path) else null;
@@ -913,6 +914,7 @@ fn buildEvent(allocator: std.mem.Allocator, value: rpc.Event) !contract.OwnedCor
     const video_path = if (value.generated_video_path) |path| try allocator.dupe(u8, path) else null;
     errdefer if (video_path) |path| allocator.free(path);
     return .{
+        .sequence = value.sequence,
         .generated_image_path = image_path,
         .generated_video_path = video_path,
         .delivered_file = value.delivered_file,
@@ -1776,8 +1778,8 @@ fn runtimeHasPendingEvents(context: ?*anyopaque) bool {
     return ownerOf(context).pump.stats().count != 0;
 }
 
-fn runtimePendingEventCount(context: ?*anyopaque, session_id: u64) usize {
-    return ownerOf(context).pump.pendingForSession(session_id);
+fn runtimePendingEventCount(context: ?*anyopaque, session_id: u64, through: ?u64) usize {
+    return ownerOf(context).pump.pendingForSessionThrough(session_id, through);
 }
 
 fn runtimeNotifyEventConsumer(context: ?*anyopaque) control.EventReadyNotification {

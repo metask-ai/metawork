@@ -312,6 +312,8 @@ pub const SessionPort = struct {
     pub const PendingUiObservation = struct {
         run_id: u64,
         request_id: u64,
+        /// Last event admitted for this Session when this request was accepted.
+        preceding_event_sequence: u64,
         /// True when all preceding events have reached the consumer's queue.
         /// In process the Agent enqueues directly into that queue.
         events_forwarded: bool = true,
@@ -520,7 +522,7 @@ pub const RuntimePort = struct {
         release_closed_session: *const fn (?*anyopaque, SessionPort) Error!void,
         take_event: *const fn (?*anyopaque) ?event_pump.OwnedCoreEvent,
         has_pending_events: *const fn (?*anyopaque) bool,
-        pending_event_count: *const fn (?*anyopaque, u64) usize,
+        pending_event_count: *const fn (?*anyopaque, u64, ?u64) usize,
         notify_event_consumer: *const fn (?*anyopaque) session_control.EventReadyNotification,
         request_run_termination: *const fn (?*anyopaque, u64, u64, session_control.TerminationSignal) Error!void,
         restore_admission: *const fn (?*anyopaque, ?u64) RestoreAdmission,
@@ -617,7 +619,7 @@ pub const RuntimePort = struct {
             }
         }.call,
         .pending_event_count = struct {
-            fn call(_: ?*anyopaque, _: u64) usize {
+            fn call(_: ?*anyopaque, _: u64, _: ?u64) usize {
                 return 0;
             }
         }.call,
@@ -727,7 +729,11 @@ pub const RuntimePort = struct {
     }
 
     pub fn pendingEventCount(self: RuntimePort, session_id: u64) usize {
-        return self.vtable.pending_event_count(self.context, session_id);
+        return self.pendingEventCountThrough(session_id, null);
+    }
+
+    pub fn pendingEventCountThrough(self: RuntimePort, session_id: u64, through: ?u64) usize {
+        return self.vtable.pending_event_count(self.context, session_id, through);
     }
 
     pub fn notifyEventConsumer(self: RuntimePort) session_control.EventReadyNotification {

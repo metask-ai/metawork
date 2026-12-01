@@ -149,9 +149,9 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
 const default_attachment_file_bytes: usize = 100_000_000;
 const default_attachment_count: usize = product_attachment.max_files_per_message;
 
-fn pendingAgentEvents(context: *anyopaque, session_id: u64) usize {
+fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize {
     const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
-    return runtime.pendingEventCount(session_id);
+    return runtime.pendingEventCountThrough(session_id, through);
 }
 
 pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
@@ -12834,7 +12834,7 @@ fn finalizeTestTerminalDrain(control: *Runtime) void {
     control.finalizeTerminalRunsAfterDrain(.{
         .context = control,
         .pending_fn = struct {
-            fn count(_: *anyopaque, _: u64) usize {
+            fn count(_: *anyopaque, _: u64, _: ?u64) usize {
                 return 0;
             }
         }.count,
@@ -12852,7 +12852,7 @@ test "terminal Run waits for its Session queue before publishing completion" {
     const events: task_runtime.EventDrainStatus = .{
         .context = &pending,
         .pending_fn = struct {
-            fn count(context: *anyopaque, _: u64) usize {
+            fn count(context: *anyopaque, _: u64, _: ?u64) usize {
                 return @as(*usize, @ptrCast(@alignCast(context))).*;
             }
         }.count,

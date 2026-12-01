@@ -162,7 +162,7 @@ pub const PumpEnqueueContext = struct {
 
 pub fn enqueuePumpOnThread(context: *PumpEnqueueContext) void {
     defer context.finished.store(true, .release);
-    context.pump.enqueueWaiting(context.envelope, &context.stopped) catch |err| {
+    context.pump.enqueueWaiting(context.envelope, &context.stopped, null) catch |err| {
         context.failure = err;
         return;
     };

@@ -438,10 +438,14 @@ pub const RunClock = struct {
 /// Borrowed main-thread observation of the per-Session event backlog.
 pub const EventDrainStatus = struct {
     context: *anyopaque,
-    pending_fn: *const fn (*anyopaque, u64) usize,
+    pending_fn: *const fn (*anyopaque, u64, ?u64) usize,
 
     pub fn pending(self: EventDrainStatus, route_id: u64) usize {
-        return self.pending_fn(self.context, route_id);
+        return self.pendingThrough(route_id, null);
+    }
+
+    pub fn pendingThrough(self: EventDrainStatus, route_id: u64, through: ?u64) usize {
+        return self.pending_fn(self.context, route_id, through);
     }
 };
 
@@ -7914,10 +7918,10 @@ pub const Runtime = struct {
                 observation.request_id,
             )) {
                 .inserted => {
-                    // Product applies events on this thread. Sample the queue *after*
-                    // the ordered observation; a bounded drain can leave a suffix.
+                    // Product applies events on this thread. Once the ordered reply
+                    // arrives, only queued predecessors can still delay publication.
                     if (task.runtime.pending_ui_request_id != observation.request_id and
-                        (!observation.events_forwarded or events.pending(task.runtime.routeId()) != 0))
+                        (!observation.events_forwarded or events.pendingThrough(task.runtime.routeId(), observation.preceding_event_sequence) != 0))
                         pending = null;
                 },
                 .already_resolved => pending = null,
@@ -12183,7 +12187,7 @@ test "Task model retired credential waits for Compact return and the canonical e
     const drain: EventDrainStatus = .{
         .context = &pending,
         .pending_fn = struct {
-            fn count(context: *anyopaque, _: u64) usize {
+            fn count(context: *anyopaque, _: u64, _: ?u64) usize {
                 const value: *usize = @ptrCast(@alignCast(context));
                 return value.*;
             }

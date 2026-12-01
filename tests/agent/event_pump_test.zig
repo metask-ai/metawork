@@ -183,7 +183,7 @@ test "event pump consumer stop wakes waiters and remains sticky" {
     // re-enter the wait even if close has already drained the old queue.
     var first = pump.takeFair().?;
     first.deinit();
-    try std.testing.expectError(error.ConsumerStopped, pump.enqueueWaiting(context.envelope, &context.stopped));
+    try std.testing.expectError(error.ConsumerStopped, pump.enqueueWaiting(context.envelope, &context.stopped, null));
 }
 
 test "event pump does not wait for an envelope that cannot fit an empty queue" {
@@ -202,7 +202,7 @@ test "event pump does not wait for an envelope that cannot fit an empty queue" {
     var envelope = try pumpEnvelope(1, 1, "{\"text_chunk\":\"larger than the queue\"}");
     defer envelope.deinit();
     const stopped: std.atomic.Value(bool) = .init(false);
-    try std.testing.expectError(error.EventTooLarge, pump.enqueueWaiting(envelope, &stopped));
+    try std.testing.expectError(error.EventTooLarge, pump.enqueueWaiting(envelope, &stopped, null));
 }
 
 test "delivery sideband uses event byte admission and transport retains only original Core JSON" {
