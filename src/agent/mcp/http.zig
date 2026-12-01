@@ -257,7 +257,7 @@ fn performRequest(
         .output = &.{},
     };
     defer pong_collector.deinit();
-    collector.pong_collector = &pong_collector;
+    if (connection.era != .modern_2026_07_28) collector.pong_collector = &pong_collector;
     collector.request_bytes = bytes;
     collector.budget = &budget;
     const port = performEffect(
@@ -350,7 +350,10 @@ fn performEffect(
     cancellation: connector.Cancellation,
     collector: *ResponseCollector,
 ) PerformOutcome {
-    var headers: [4]Header = undefined;
+    var headers: [6]Header = undefined;
+    var method_buf: [envelope.max_method_bytes]u8 = undefined;
+    var name_buf: [envelope.max_name_bytes]u8 = undefined;
+    var encoded_buf: [11 + std.base64.standard.Encoder.calcSize(envelope.max_name_bytes)]u8 = undefined;
     var count: usize = 0;
     headers[count] = .{
         .name = HeaderName.accept,
@@ -365,6 +368,17 @@ fn performEffect(
     if (collector.kind != .close) {
         headers[count] = .{ .name = HeaderName.content_type, .value = "application/json" };
         count += 1;
+    }
+    if (collector.kind != .close and connection.era == .modern_2026_07_28) {
+        const metadata = envelope.requestMetadata(body, &method_buf, &name_buf) catch return .{ .failure = .fatal };
+        // The sentinel encoding is defined for Mcp-Name; Mcp-Method must match literally.
+        if (!plainHeaderValue(metadata.method)) return .{ .failure = .fatal };
+        headers[count] = .{ .name = HeaderName.method, .value = metadata.method };
+        count += 1;
+        if (metadata.name) |name| {
+            headers[count] = .{ .name = HeaderName.name, .value = encodeHeaderValue(name, &encoded_buf) catch return .{ .failure = .fatal } };
+            count += 1;
+        }
     }
     if (connection.session_token.len != 0) {
         headers[count] = .{
@@ -384,6 +398,18 @@ fn performEffect(
         .timeout_ms = timeout_ms,
         .cancellation = cancellation,
     }, &sink);
+}
+
+fn plainHeaderValue(value: []const u8) bool {
+    if (value.len != 0 and (value[0] == ' ' or value[value.len - 1] == ' ')) return false;
+    for (value) |byte| if (byte < 0x20 or byte > 0x7e) return false;
+    return true;
+}
+
+fn encodeHeaderValue(value: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
+    const sentinel = std.mem.startsWith(u8, value, "=?base64?") and std.mem.endsWith(u8, value, "?=");
+    if (plainHeaderValue(value) and !sentinel) return value;
+    return std.fmt.bufPrint(buffer, "=?base64?{b64}?=", .{value});
 }
 
 const ResponseMediaType = enum { json, event_stream };
@@ -607,6 +633,10 @@ const ResponseCollector = struct {
                                     continue;
                                 },
                                 .ping => |id| {
+                                    if (self.pong_collector == null) {
+                                        _ = self.fail(.fatal);
+                                        return .{ .consumed = index + 1, .flow = .stop };
+                                    }
                                     const budget = self.budget.?;
                                     if (budget.remainingMs() == null) {
                                         _ = self.fail(.timeout);
@@ -887,15 +917,36 @@ test "HTTP protocol versions remain Agent transport facts" {
 }
 
 test "HTTP protocol reserves only Agent-owned request headers" {
-    try std.testing.expectEqual(@as(usize, 4), reserved_request_header_names.len);
+    try std.testing.expect(!protocol.isReservedRequestHeader("Mcp-Parameter"));
     inline for (.{
         "accept",
         "CONTENT-TYPE",
         "mcp-protocol-version",
         "MCP-SESSION-ID",
+        "mCP-method",
+        "Mcp-NAME",
+        "mcP-ParaM-Region",
     }) |name| try std.testing.expect(protocol.isReservedRequestHeader(name));
     try std.testing.expect(!protocol.isReservedRequestHeader("Accept-Encoding"));
     try std.testing.expect(!protocol.isReservedRequestHeader("Host"));
+}
+
+test "HTTP header values use canonical UTF-8 Base64 only when required" {
+    const cases = [_]struct { raw: []const u8, wire: []const u8 }{
+        .{ .raw = "echo tool", .wire = "echo tool" },
+        .{ .raw = "x=?base64?a?=", .wire = "x=?base64?a?=" },
+        .{ .raw = "=?BASE64?x?=", .wire = "=?BASE64?x?=" },
+        .{ .raw = "雪", .wire = "=?base64?6Zuq?=" },
+        .{ .raw = "a\tb", .wire = "=?base64?YQli?=" },
+        .{ .raw = "a\r\nb", .wire = "=?base64?YQ0KYg==?=" },
+        .{ .raw = "\x7f", .wire = "=?base64?fw==?=" },
+        .{ .raw = " a", .wire = "=?base64?IGE=?=" },
+        .{ .raw = "a ", .wire = "=?base64?YSA=?=" },
+        .{ .raw = "=?base64?literal?=", .wire = "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=" },
+    };
+    var buffer: [64]u8 = undefined;
+    for (cases) |case| try std.testing.expectEqualStrings(case.wire, try encodeHeaderValue(case.raw, &buffer));
+    try std.testing.expectError(error.NoSpaceLeft, encodeHeaderValue("雪", buffer[0..1]));
 }
 
 test "HTTP classifies JSON and event-stream response media types" {
@@ -1109,8 +1160,16 @@ test "HTTP delivers only unnamed SSE events and events named message" {
     );
 }
 
+const list_request =
+    \\{"jsonrpc":"2.0","method":"tools/list","id":1,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
+;
+const initialized_notification =
+    \\{"jsonrpc":"2.0","method":"notifications/initialized"}
+;
+
 const FakeEndpoint = struct {
     valid: bool = true,
+    validate_metadata: bool = true,
     failure: ?PortFailure = null,
     status: u16 = 200,
     content_type: []const u8 = "application/json",
@@ -1152,6 +1211,16 @@ const FakeEndpoint = struct {
         const self: *FakeEndpoint = @ptrCast(@alignCast(context));
         self.calls += 1;
         self.checkProtocolHeaders(request_value);
+        if (!self.headers_valid) {
+            if (sink.begin_fn(sink.context, 400) == .stop) return .completed;
+            _ = sink.header_fn(sink.context, "Content-Type", "application/json");
+            _ = sink.end_headers_fn(sink.context);
+            _ = sink.feed_fn(sink.context,
+                \\{"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"Header mismatch"}}
+            );
+            _ = sink.finish_fn(sink.context);
+            return .completed;
+        }
         if (self.failure) |failure| return .{ .failure = failure };
         if (request_value.method == .delete) {
             self.deletes += 1;
@@ -1160,7 +1229,7 @@ const FakeEndpoint = struct {
             _ = sink.finish_fn(sink.context);
             return .completed;
         }
-        const notification = std.mem.eql(u8, request_value.body, "opaque-notify");
+        const notification = std.mem.eql(u8, request_value.body, initialized_notification);
         self.saw_notification = notification;
         if (sink.begin_fn(
             sink.context,
@@ -1195,7 +1264,9 @@ const FakeEndpoint = struct {
                         self.pongs += 1;
                         if (self.expected_pong) |expected| self.pong_valid = self.pong_valid and std.mem.eql(u8, expected, post.body);
                         const session = if (self.session_token.len != 0) self.session_token else headerValue(request_value.headers, HeaderName.session_id) orelse "";
-                        self.pong_valid = self.pong_valid and std.mem.eql(u8, headerValue(post.headers, HeaderName.session_id) orelse "", session) and
+                        self.pong_valid = self.pong_valid and
+                            headerValue(post.headers, "Mcp-Method") == null and headerValue(post.headers, "Mcp-Name") == null and
+                            std.mem.eql(u8, headerValue(post.headers, HeaderName.session_id) orelse "", session) and
                             std.mem.eql(u8, headerValue(post.headers, HeaderName.protocol_version) orelse "", headerValue(request_value.headers, HeaderName.protocol_version) orelse "") and
                             std.mem.eql(u8, headerValue(post.headers, HeaderName.content_type) orelse "", "application/json");
                         if (self.pong_delay_ms != 0) std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(self.pong_delay_ms)), .awake) catch return .{ .failure = .cancelled };
@@ -1221,26 +1292,62 @@ const FakeEndpoint = struct {
     }
 
     fn checkProtocolHeaders(self: *FakeEndpoint, request_value: Request) void {
-        const expected_protocol = self.expected_protocol_version orelse return;
-        self.headers_valid = self.headers_valid and std.mem.eql(
-            u8,
-            headerValue(request_value.headers, "Accept") orelse "",
-            "application/json, text/event-stream",
-        ) and std.mem.eql(
-            u8,
-            headerValue(request_value.headers, "MCP-Protocol-Version") orelse "",
-            expected_protocol,
-        ) and ((request_value.method == .post) == std.mem.eql(
-            u8,
-            headerValue(request_value.headers, "Content-Type") orelse "",
-            "application/json",
-        ));
-        const expected_session = if (self.calls == 1) "" else self.expected_session_token;
-        self.headers_valid = self.headers_valid and std.mem.eql(
-            u8,
-            headerValue(request_value.headers, "Mcp-Session-Id") orelse "",
-            expected_session,
-        );
+        const headers = request_value.headers;
+        const version = headerValue(headers, "MCP-Protocol-Version") orelse "";
+        const expected = self.expected_protocol_version orelse "2026-07-28";
+        self.headers_valid = self.headers_valid and
+            std.mem.eql(u8, version, expected) and
+            std.mem.eql(u8, headerValue(headers, "Accept") orelse "", "application/json, text/event-stream") and
+            ((request_value.method == .post) == std.mem.eql(u8, headerValue(headers, "Content-Type") orelse "", "application/json"));
+        if (self.expected_session_token.len != 0) {
+            const session = if (self.calls == 1) "" else self.expected_session_token;
+            self.headers_valid = self.headers_valid and std.mem.eql(u8, headerValue(headers, "Mcp-Session-Id") orelse "", session);
+        }
+        if (request_value.method == .delete or !std.mem.eql(u8, version, "2026-07-28")) {
+            self.headers_valid = self.headers_valid and headerValue(headers, "Mcp-Method") == null and headerValue(headers, "Mcp-Name") == null;
+            return;
+        }
+        if (self.validate_metadata) self.headers_valid = self.headers_valid and validMetadata(headers, request_value.body);
+    }
+
+    fn validMetadata(headers: []const Header, body: []const u8) bool {
+        const Message = struct {
+            method: []const u8,
+            id: ?u64 = null,
+            params: struct {
+                name: ?[]const u8 = null,
+                uri: ?[]const u8 = null,
+                _meta: struct { @"io.modelcontextprotocol/protocolVersion": ?[]const u8 = null } = .{},
+            } = .{},
+        };
+        const parsed = std.json.parseFromSlice(Message, std.testing.allocator, body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer parsed.deinit();
+        const msg = parsed.value;
+        if (msg.id != null and !std.mem.eql(u8, msg.params._meta.@"io.modelcontextprotocol/protocolVersion" orelse "", "2026-07-28")) return false;
+        if (!std.mem.eql(u8, headerValue(headers, "Mcp-Method") orelse return false, msg.method)) return false;
+        const wire_name = headerValue(headers, "Mcp-Name");
+        const name = if (std.mem.eql(u8, msg.method, "resources/read"))
+            msg.params.uri orelse return false
+        else if (std.mem.eql(u8, msg.method, "tools/call") or std.mem.eql(u8, msg.method, "prompts/get"))
+            msg.params.name orelse return false
+        else
+            return wire_name == null;
+        const wire = wire_name orelse return false;
+        const sentinel = std.mem.startsWith(u8, wire, "=?base64?") and std.mem.endsWith(u8, wire, "?=") and wire.len >= 11;
+        const printable = for (name) |c| {
+            if (c < 0x20 or c > 0x7e) break false;
+        } else true;
+        const literal_sentinel = std.mem.startsWith(u8, name, "=?base64?") and std.mem.endsWith(u8, name, "?=");
+        const needs_encoding = !printable or std.mem.trim(u8, name, " ").len != name.len or literal_sentinel;
+        if (sentinel != needs_encoding) return false;
+        if (!sentinel) return std.mem.eql(u8, wire, name);
+        var decoded: [4096]u8 = undefined;
+        const payload = wire[9 .. wire.len - 2];
+        const decoder = std.base64.standard.Decoder;
+        const len = decoder.calcSizeForSlice(payload) catch return false;
+        if (len > decoded.len) return false;
+        decoder.decode(decoded[0..len], payload) catch return false;
+        return std.mem.eql(u8, decoded[0..len], name);
     }
 
     fn headerValue(headers: []const Header, name: []const u8) ?[]const u8 {
@@ -1336,7 +1443,7 @@ test "HTTP owns protocol headers, complete envelope bytes, and session token" {
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", response.body);
     try std.testing.expectEqual(
         @as(?connector.Failure, null),
-        transport.notify_fn(connection, "opaque-notify", 1000, .{}),
+        transport.notify_fn(connection, initialized_notification, 1000, .{}),
     );
     try std.testing.expect(endpoint.saw_notification);
     transport.close_fn(connection);
@@ -1367,7 +1474,7 @@ test "HTTP failures map exactly and poison an indeterminate connection" {
     switch (transport.request_fn(
         connection,
         std.testing.allocator,
-        "opaque",
+        list_request,
         1000,
         .{},
     )) {
@@ -1382,7 +1489,7 @@ test "HTTP failures map exactly and poison an indeterminate connection" {
     }
     try std.testing.expectEqual(
         @as(?connector.Failure, .fatal),
-        transport.notify_fn(connection, "opaque", 1000, .{}),
+        transport.notify_fn(connection, list_request, 1000, .{}),
     );
     try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
 }
@@ -1409,7 +1516,7 @@ test "HTTP complete authorization response preserves status for AgentCore" {
     switch (transport.request_fn(
         connection,
         std.testing.allocator,
-        "opaque",
+        list_request,
         1000,
         .{},
     )) {
@@ -1422,7 +1529,7 @@ test "HTTP complete authorization response preserves status for AgentCore" {
 }
 
 test "HTTP complete protocol rejection preserves raw status and body" {
-    var endpoint: FakeEndpoint = .{ .status = 400 };
+    var endpoint: FakeEndpoint = .{ .status = 400, .response_body = "legacy evidence" };
     var backend = try Backend.init(.{
         .io = std.testing.io,
         .allocator = std.testing.allocator,
@@ -1443,7 +1550,7 @@ test "HTTP complete protocol rejection preserves raw status and body" {
     const response = switch (transport.request_fn(
         connection,
         std.testing.allocator,
-        "legacy evidence",
+        list_request,
         1000,
         .{},
     )) {
@@ -1458,7 +1565,7 @@ test "HTTP complete protocol rejection preserves raw status and body" {
 test "HTTP error responses preserve status and body regardless of media type" {
     for ([_]u16{ 400, 401, 403, 502 }) |status| {
         for ([_][]const u8{ "text/html", "text/plain", "application/octet-stream" }) |media_type| {
-            var endpoint: FakeEndpoint = .{ .status = status, .content_type = media_type };
+            var endpoint: FakeEndpoint = .{ .status = status, .content_type = media_type, .response_body = "error evidence" };
             var backend = try Backend.init(.{
                 .io = std.testing.io,
                 .allocator = std.testing.allocator,
@@ -1471,7 +1578,7 @@ test "HTTP error responses preserve status and body regardless of media type" {
                 .failure => return error.TestUnexpectedResult,
             };
             defer transport.close_fn(connection);
-            const response = switch (transport.request_fn(connection, std.testing.allocator, "error evidence", 1000, .{})) {
+            const response = switch (transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{})) {
                 .response => |value| value,
                 .failure => return error.TestUnexpectedResult,
             };
@@ -1501,7 +1608,7 @@ test "HTTP SSE skips notifications in one POST and returns the complete matching
         else => return error.TestUnexpectedResult,
     };
     defer transport.close_fn(connection);
-    const response = switch (transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{})) {
+    const response = switch (transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{})) {
         .response => |value| value,
         else => return error.TestUnexpectedResult,
     };
@@ -1520,7 +1627,7 @@ test "HTTP inspection sees the complete envelope across SSE chunks" {
     };
     var collector = try ResponseCollector.init(std.testing.allocator, .request, 1024, 128);
     defer collector.deinit();
-    collector.request_bytes = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}";
+    collector.request_bytes = list_request;
     const sink = collector.sink();
     _ = sink.begin_fn(sink.context, 200);
     _ = sink.header_fn(sink.context, "Content-Type", "text/event-stream");
@@ -1544,7 +1651,7 @@ test "HTTP SSE accepts more than 128 notifications without replaying POST" {
         else => return error.TestUnexpectedResult,
     };
     defer transport.close_fn(connection);
-    const response = switch (transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{})) {
+    const response = switch (transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{})) {
         .response => |value| value,
         else => return error.TestUnexpectedResult,
     };
@@ -1553,10 +1660,10 @@ test "HTTP SSE accepts more than 128 notifications without replaying POST" {
     try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
 }
 
-test "HTTP SSE replies outside the pump and resumes the same buffered stream for every era" {
+test "HTTP SSE replies outside the pump and resumes the same buffered stream for both legacy eras" {
     const result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":42}}";
     const Case = struct { ping: []const u8, pong: []const u8 };
-    for ([_]connector.Era{ .modern_2026_07_28, .compat_2025_11_25, .compat_2025_06_18 }) |era| {
+    for ([_]connector.Era{ .compat_2025_11_25, .compat_2025_06_18 }) |era| {
         for ([_]Case{
             .{ .ping = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":-9}", .pong = "{\"jsonrpc\":\"2.0\",\"id\":-9,\"result\":{}}" },
             .{ .ping = "{\"id\":\"pong\\u002did\",\"method\":\"ping\",\"jsonrpc\":\"2.0\"}", .pong = "{\"jsonrpc\":\"2.0\",\"id\":\"pong\\u002did\",\"result\":{}}" },
@@ -1569,7 +1676,7 @@ test "HTTP SSE replies outside the pump and resumes the same buffered stream for
             const transport = backend.transport();
             const connection = transport.open_fn(transport.context, .actual, era, 1000).connection;
             defer transport.close_fn(connection);
-            const outcome = transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{});
+            const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
             try std.testing.expect(outcome == .response);
             defer std.testing.allocator.free(outcome.response.body);
             try std.testing.expectEqualStrings(result, outcome.response.body);
@@ -1583,13 +1690,13 @@ test "HTTP SSE replies outside the pump and resumes the same buffered stream for
 test "HTTP pong rejection body and session mismatch cannot release the original response" {
     const Case = struct { status: u16 = 202, body: ?[]const u8 = null, session: ?[]const u8 = null, failure: connector.Failure = .fatal };
     for ([_]Case{ .{ .status = 500, .failure = .server }, .{ .body = "unexpected" }, .{ .session = "different-session" } }) |case| {
-        var endpoint: FakeEndpoint = .{ .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", .session_token = "stream-session", .expected_session_token = "stream-session", .pong_status = case.status, .pong_body = case.body, .pong_session = case.session };
+        var endpoint: FakeEndpoint = .{ .expected_protocol_version = "2025-11-25", .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", .session_token = "stream-session", .expected_session_token = "stream-session", .pong_status = case.status, .pong_body = case.body, .pong_session = case.session };
         var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
         defer backend.deinit() catch unreachable;
         const transport = backend.transport();
-        const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+        const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 1000).connection;
         defer transport.close_fn(connection);
-        const outcome = transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{});
+        const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
         try std.testing.expectEqual(case.failure, outcome.failure);
         try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
         try std.testing.expectEqual(@as(usize, 1), endpoint.pongs);
@@ -1598,13 +1705,13 @@ test "HTTP pong rejection body and session mismatch cannot release the original 
 
 test "HTTP pong continuation retains the cumulative bytes and original deadline" {
     for ([_]bool{ false, true }) |deadline| {
-        var endpoint: FakeEndpoint = .{ .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n" ** 2 ++ "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", .pong_delay_ms = if (deadline) 60 else 0 };
+        var endpoint: FakeEndpoint = .{ .expected_protocol_version = "2025-11-25", .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n" ** 2 ++ "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", .pong_delay_ms = if (deadline) 60 else 0 };
         var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability(), .max_response_bytes = if (deadline) 4096 else 64 });
         defer backend.deinit() catch unreachable;
         const transport = backend.transport();
-        const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+        const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 1000).connection;
         defer transport.close_fn(connection);
-        const outcome = transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", if (deadline) 30 else 1000, .{});
+        const outcome = transport.request_fn(connection, std.testing.allocator, list_request, if (deadline) 30 else 1000, .{});
         try std.testing.expectEqual(if (deadline) connector.Failure.timeout else .fatal, outcome.failure);
         try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
         try std.testing.expectEqual(@as(usize, 1), endpoint.pongs);
@@ -1612,13 +1719,13 @@ test "HTTP pong continuation retains the cumulative bytes and original deadline"
 }
 
 test "HTTP cannot reply into a changed session on an existing connection" {
-    var endpoint: FakeEndpoint = .{ .session_token = "original-session", .expected_session_token = "original-session" };
+    var endpoint: FakeEndpoint = .{ .expected_protocol_version = "2025-11-25", .session_token = "original-session", .expected_session_token = "original-session" };
     var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
     defer backend.deinit() catch unreachable;
     const transport = backend.transport();
-    const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 1000).connection;
     defer transport.close_fn(connection);
-    const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}";
+    const rpc = list_request;
     const first = transport.request_fn(connection, std.testing.allocator, rpc, 1000, .{});
     try std.testing.expect(first == .response);
     defer std.testing.allocator.free(first.response.body);
@@ -1633,15 +1740,15 @@ test "HTTP cannot reply into a changed session on an existing connection" {
 
 test "HTTP many pongs fit one bounded response reservation without per-pong buffers" {
     const result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
-    var endpoint: FakeEndpoint = .{ .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n" ** 129 ++ "data: " ++ result ++ "\n\n" };
+    var endpoint: FakeEndpoint = .{ .expected_protocol_version = "2025-11-25", .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n" ** 129 ++ "data: " ++ result ++ "\n\n" };
     var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability(), .max_response_bytes = 16 * 1024 });
     defer backend.deinit() catch unreachable;
     const transport = backend.transport();
-    const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 1000).connection;
     defer transport.close_fn(connection);
     var reservation: [16 * 1024 + 64]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&reservation);
-    const outcome = transport.request_fn(connection, fixed.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{});
+    const outcome = transport.request_fn(connection, fixed.allocator(), list_request, 1000, .{});
     try std.testing.expect(outcome == .response);
     defer fixed.allocator().free(outcome.response.body);
     try std.testing.expectEqualStrings(result, outcome.response.body);
@@ -1663,7 +1770,7 @@ test "HTTP SSE rejects response mismatch byte exhaustion and missing terminal en
             else => return error.TestUnexpectedResult,
         };
         defer transport.close_fn(connection);
-        const outcome = transport.request_fn(connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 1000, .{});
+        const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
         try std.testing.expect(outcome == .failure);
         try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
     }
@@ -1691,7 +1798,7 @@ test "HTTP complete successful response may have an empty body" {
     const response = switch (transport.request_fn(
         connection,
         std.testing.allocator,
-        "opaque",
+        list_request,
         1000,
         .{},
     )) {
@@ -1700,4 +1807,43 @@ test "HTTP complete successful response may have an empty body" {
     };
     try std.testing.expectEqual(@as(u32, 204), response.http_status);
     try std.testing.expectEqual(@as(usize, 0), response.body.len);
+}
+
+test "modern HTTP mirrors methods and names for requests and notifications" {
+    // Subsequent named requests exercise all six headers, including the session ID.
+    var endpoint: FakeEndpoint = .{ .session_token = "fixture-session", .expected_session_token = "fixture-session" };
+    var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
+    defer backend.deinit() catch unreachable;
+    const transport = backend.transport();
+    const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    defer transport.close_fn(connection);
+    const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}";
+    for ([_][]const u8{
+        list_request,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"," ++ meta ++ "}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":{\"name\":\"\\u96ea\"," ++ meta ++ "},\"method\":\"prompts/get\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///a b\"," ++ meta ++ "}}",
+    }) |rpc| {
+        const outcome = transport.request_fn(connection, std.testing.allocator, rpc, 1000, .{});
+        try std.testing.expect(outcome == .response);
+        defer std.testing.allocator.free(outcome.response.body);
+        if (outcome.response.http_status != 200) std.debug.print("HTTP {d}: {s}\n", .{ outcome.response.http_status, outcome.response.body });
+        try std.testing.expectEqual(@as(u32, 200), outcome.response.http_status);
+    }
+    try std.testing.expectEqual(@as(?connector.Failure, null), transport.notify_fn(connection, initialized_notification, 1000, .{}));
+    try std.testing.expect(endpoint.saw_notification);
+}
+
+test "modern HTTP fails a server ping without sending a pong" {
+    // A permissive server can still accept the request and send a forbidden ping.
+    var endpoint: FakeEndpoint = .{ .validate_metadata = false, .content_type = "text/event-stream", .response_body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n" };
+    var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
+    defer backend.deinit() catch unreachable;
+    const transport = backend.transport();
+    const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    defer transport.close_fn(connection);
+    const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
+    defer if (outcome == .response) std.testing.allocator.free(outcome.response.body);
+    try std.testing.expectEqual(@as(usize, 0), endpoint.pongs);
+    try std.testing.expect(outcome == .failure and outcome.failure == .fatal);
 }

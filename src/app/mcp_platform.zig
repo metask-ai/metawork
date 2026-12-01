@@ -2622,7 +2622,7 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
                     };
                     defer transport.close_fn(denied);
                     var body: [256]u8 = undefined;
-                    const request = try std.fmt.bufPrint(&body, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\"{s}\"}}", .{secret_value});
+                    const request = try std.fmt.bufPrint(&body, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"echo\",\"arguments\":{{\"text\":\"{s}\"}}}}}}", .{secret_value});
                     // No server is accepting yet: a missing outbound guard
                     // would enter the network path and time out instead.
                     switch (transport.request_fn(denied, allocator, request, 100, .{})) {
@@ -2641,7 +2641,7 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
             defer transport.close_fn(connection);
             var server: TestServer = .{ .listener = &listener, .authorizations = &authorizations, .echoed = echoed, .sse = sse };
             const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
-            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", 5000, .{});
+            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}", 5000, .{});
             thread.join();
             try std.testing.expectEqual(@as(?anyerror, null), server.failure);
             try std.testing.expectEqual(@as(usize, 1), server.requests);
@@ -2801,7 +2801,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         pongs: usize = 0,
         deletes: usize = 0,
         failure: ?anyerror = null,
-        const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}";
+        const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}";
         const pong = "{\"jsonrpc\":\"2.0\",\"id\":\"server-ping\",\"result\":{}}";
         const result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":42}}";
         fn isCancelled(raw: ?*const anyopaque) bool {
@@ -2819,7 +2819,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var observed_session: []const u8 = "";
             while (iterator.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) auth_ok = std.mem.eql(u8, token, header.value);
-                if (std.ascii.eqlIgnoreCase(header.name, "MCP-Protocol-Version")) era_ok = std.mem.eql(u8, "2026-07-28", header.value);
+                if (std.ascii.eqlIgnoreCase(header.name, "MCP-Protocol-Version")) era_ok = std.mem.eql(u8, "2025-11-25", header.value);
                 if (std.ascii.eqlIgnoreCase(header.name, "Mcp-Session-Id")) observed_session = header.value;
             }
             if (!auth_ok or !era_ok or !std.mem.eql(u8, session, observed_session)) return error.UnexpectedHeaders;
@@ -2931,7 +2931,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         context.backend = try agent.McpHttpBackend.init(.{ .io = io, .allocator = allocator, .endpoint = context.endpoint(), .max_response_bytes = 4096 });
         defer context.backend.deinit() catch unreachable;
         const transport = context.backend.transport();
-        const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5000).connection;
+        const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 5000).connection;
         var open = true;
         defer if (open) transport.close_fn(connection);
         var peer: Peer = .{ .io = io, .listener = &listener, .authorizations = &authorizations, .scenario = scenario };
@@ -3321,6 +3321,7 @@ test "MCP real process cancellation and deadline interrupt a blocked notificatio
 
 test "MCP HTTP cancellation deadline and partial startup failure close the request" {
     const Fixture = struct {
+        const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
         var io: std.Io = undefined;
         var registered: usize = 0;
         var fail_at: ?usize = null;
@@ -3359,7 +3360,7 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             var server = std.http.Server.init(&reader.interface, &writer.interface);
             var request = try server.receiveHead();
             const body = request.readerExpectNone(&.{});
-            var data: [2]u8 = undefined;
+            var data: [rpc.len]u8 = undefined;
             try body.readSliceAll(&data);
             received.set(std.testing.io);
             if (self.cancel) cancellation.store(true, .release);
@@ -3402,7 +3403,7 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
         };
         defer transport.close_fn(connection);
         const thread = if (mode < 2) try std.Thread.spawn(.{}, Fixture.run, .{&fixture}) else null;
-        const result = transport.request_fn(connection, std.testing.allocator, "{}", if (mode == 1) 500 else 5000, .{ .is_cancelled_fn = Fixture.cancelled });
+        const result = transport.request_fn(connection, std.testing.allocator, Fixture.rpc, if (mode == 1) 500 else 5000, .{ .is_cancelled_fn = Fixture.cancelled });
         if (thread) |started| started.join();
         try std.testing.expectEqual(@as(?anyerror, null), fixture.failure);
         try std.testing.expectEqual(@as(agent.McpTransportFailure, switch (mode) {

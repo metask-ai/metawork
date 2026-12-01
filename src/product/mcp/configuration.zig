@@ -6425,6 +6425,9 @@ test "registry reserves transport and Agent protocol HTTP headers" {
         "Host",
         "mcp-protocol-version",
         "Mcp-Session-Id",
+        "MCP-method",
+        "mcp-NAME",
+        "mCp-pArAm-Region",
     }) |header_name| {
         const bytes = try std.fmt.allocPrint(
             std.testing.allocator,
@@ -6435,10 +6438,52 @@ test "registry reserves transport and Agent protocol HTTP headers" {
         var parsed = try decode(std.testing.allocator, bytes, test_limits);
         defer parsed.deinit();
         try std.testing.expectEqual(
-            ServerProblem.invalid_transport,
-            serverProblem(parsed.value.servers[0], test_limits).?,
+            @as(?ServerProblem, .invalid_transport),
+            serverProblem(parsed.value.servers[0], test_limits),
         );
     }
+}
+
+test "restoring a reserved MCP header isolates that server and preserves its credential reference" {
+    const legacy =
+        \\{"schema_version":1,"generation":1,"servers":[
+        \\{"id":"remote","namespace":"remote","display_name":"Remote","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"streamable_http","url":"https://mcp.example.test/rpc","headers":[{"name":"mCP-pArAm-Region","value":{"credential_ref":"secret/region"}}]}},
+        \\{"id":"ready","namespace":"ready","display_name":"Ready","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"tool"}}]}
+    ;
+    const saved = try approvedSchema2TestBytes(std.testing.allocator, legacy);
+    defer std.testing.allocator.free(saved);
+    var prepared = try prepare(std.testing.allocator, saved, true, false, .{}, test_limits);
+    defer prepared.deinit();
+    try std.testing.expectEqual(PreparationState.available, prepared.state);
+    try std.testing.expectEqual(ServerPreparationState{ .invalid_catalog = .invalid_transport }, prepared.server_states[0]);
+    try std.testing.expectEqual(ServerPreparationState.eligible, prepared.server_states[1]);
+    const slot = prepared.registry.?.value.servers[0].transport.headers[0];
+    try std.testing.expectEqualStrings("mCP-pArAm-Region", slot.name);
+    try std.testing.expectEqualStrings("secret/region", slot.credential_ref.?);
+    try std.testing.expectEqual(@as(usize, 0), prepared.credentials.len);
+    var management = try ManagementPort.init(std.testing.allocator, prepared.registry.?.value, .{
+        .limits = test_limits,
+        .persistence = .{ .available = true },
+        .credentials = .{ .available = true },
+    });
+    defer management.deinit();
+    var repair = switch (try management.prepareUpdateHttpConnection(1, .{
+        .server_id = "remote",
+        .display_name = "Remote",
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .url = "https://mcp.example.test/rpc",
+        .auth_mode = .none,
+    })) {
+        .prepared => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer repair.deinit();
+    const repaired = try std.json.Stringify.valueAlloc(std.testing.allocator, repair.target(), .{});
+    defer std.testing.allocator.free(repaired);
+    var restored = try prepare(std.testing.allocator, repaired, true, false, .{}, test_limits);
+    defer restored.deinit();
+    try std.testing.expectEqualSlices(ServerPreparationState, &.{ .eligible, .eligible }, restored.server_states);
 }
 
 test "registry bounds the aggregate credential locator count" {
