@@ -49,8 +49,8 @@ const Files = struct {
         var normalized: [4096]u8 = undefined;
         if (path.len > normalized.len) return null;
         @memcpy(normalized[0..path.len], path);
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, normalized[0..path.len], '\\', '/');
-        return self.originals.get(under(store, normalized[0..path.len]) orelse return null);
+        const absolute = normalizeAbsolute(normalized[0..path.len]) orelse return null;
+        return self.originals.get(under(store, absolute) orelse return null);
     }
 
     fn readCredential(ctx: *anyopaque, buffer: []u8) ?usize {
@@ -65,6 +65,25 @@ const Files = struct {
         return if (matches) absolute[prefix.len + 1 ..] else null;
     }
 
+    /// Keep the native volume root, and reject parent traversal before matching either authority.
+    fn normalizeAbsolute(path: []u8) ?[]const u8 {
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
+        var parts = std.fs.path.componentIterator(path);
+        const volume = parts.root() orelse return null;
+        var end = volume.len;
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part.name, "..")) return null;
+            if (std.mem.eql(u8, part.name, ".")) continue;
+            if (end > 0 and path[end - 1] != '/') {
+                path[end] = '/';
+                end += 1;
+            }
+            @memmove(path[end..][0..part.name.len], part.name);
+            end += part.name.len;
+        }
+        return path[0..end];
+    }
+
     fn read(ctx: *anyopaque, allocator: Allocator, path: []const u8, cancel: *const agent.CompletionCancellation) Vision.Read {
         const self: *Files = @ptrCast(@alignCast(ctx));
         if (cancel.isRequested()) return .{ .failed = .cancelled };
@@ -72,8 +91,7 @@ const Files = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
-        const normalized = absolute catch return .{ .failed = .size_limit };
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, normalized, '\\', '/');
+        const normalized = normalizeAbsolute(absolute catch return .{ .failed = .size_limit }) orelse return .{ .failed = .path_denied };
         var root = self.workspace;
         const relative = allowed: {
             if (self.store) |store| if (under(store, normalized)) |rel| {
@@ -169,6 +187,8 @@ pub fn testWorkspaceRead(open: Open) !void {
     defer dir.cleanup();
     try dir.dir.createDir(io, "workspace", .default_dir);
     try dir.dir.writeFile(io, .{ .sub_path = "workspace/screenshot.bin", .data = attachment.testing.png });
+    try dir.dir.createDir(io, "workspace/sub", .default_dir);
+    try dir.dir.writeFile(io, .{ .sub_path = "workspace/sub/screenshot.bin", .data = attachment.testing.png });
     try dir.dir.writeFile(io, .{ .sub_path = "workspace/notes.png", .data = "just text" });
     try dir.dir.writeFile(io, .{ .sub_path = "outside.png", .data = attachment.testing.png });
     const root = try dir.dir.realPathFileAlloc(io, "workspace", a);
@@ -177,14 +197,25 @@ pub fn testWorkspaceRead(open: Open) !void {
     var files: Files = .{ .open_file = open, .io = io, .arena = .init(a), .workspace = root, .store = null, .limit = 8192, .decoder = .{ .decode_fn = attachment.testing.decode }, .credential = undefined };
     defer files.arena.deinit();
     var cancel: agent.CompletionCancellation = .{};
-    const good = Files.read(&files, a, "screenshot.bin", &cancel);
-    try std.testing.expect(good == .image);
-    defer a.free(good.image.bytes);
-    try std.testing.expectEqualSlices(u8, attachment.testing.png, good.image.bytes);
+    for ([_][]const u8{ "screenshot.bin", "./screenshot.bin", "sub//screenshot.bin", "sub/./screenshot.bin" }) |path| {
+        const good = Files.read(&files, a, path, &cancel);
+        try std.testing.expect(good == .image);
+        defer a.free(good.image.bytes);
+        try std.testing.expectEqualSlices(u8, attachment.testing.png, good.image.bytes);
+    }
     const outside = try dir.dir.realPathFileAlloc(io, "outside.png", a);
     defer a.free(outside);
-    for ([_][]const u8{ outside, "../outside.png", "." }) |path| try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, path, &cancel).failed);
+    for ([_][]const u8{ outside, "../outside.png", "sub/../screenshot.bin", "." }) |path| try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, path, &cancel).failed);
     try std.testing.expectEqual(Vision.Failure.unsupported_format, Files.read(&files, a, "notes.png", &cancel).failed);
+    // When the store is inside the workspace, its own original-file allowlist still applies.
+    files.store = try std.fmt.allocPrint(files.arena.allocator(), "{s}/sub", .{root});
+    try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, "./sub//screenshot.bin", &cancel).failed);
+    try files.originals.put(files.arena.allocator(), "screenshot.bin", "capture.png");
+    const alias = try std.fmt.allocPrint(files.arena.allocator(), "{s}/./sub//screenshot.bin", .{root});
+    const original = Files.read(&files, a, alias, &cancel);
+    try std.testing.expect(original == .image);
+    defer a.free(original.image.bytes);
+    try std.testing.expectEqualStrings("capture.png", Files.originalName(&files, alias).?);
     if (builtin.os.tag != .windows) {
         try dir.dir.symLink(io, "../outside.png", "workspace/link", .{});
         try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, "link", &cancel).failed);
