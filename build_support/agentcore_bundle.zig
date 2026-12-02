@@ -160,7 +160,7 @@ pub fn verify(b: *std.Build, root: []const u8, expected_target_id: []const u8) B
         !std.mem.eql(u8, asset.path, executable) or
         !std.mem.eql(u8, asset.upstream, "https://github.com/BurntSushi/ripgrep") or
         !std.mem.eql(u8, asset.license, "MIT OR Unlicense") or
-        !std.mem.eql(u8, asset.role, "Glob/Grep execution dependency"))
+        !std.mem.eql(u8, asset.role, "bundled workspace search executable"))
         @panic("unsupported AgentCore runtime asset contract");
     const runtime_files = [2][]const u8{ executable, "bin/ripgrep-LICENSE-MIT" };
     for (runtime_files) |runtime_file| {
@@ -184,6 +184,32 @@ pub fn verify(b: *std.Build, root: []const u8, expected_target_id: []const u8) B
         .system_libraries = lock.link.system_libraries,
         .system_frameworks = lock.link.system_frameworks,
     };
+}
+
+/// The Windows Core archive defines Zig's UBSan handlers in the object that
+/// exports the ABI entry point. Linking another copy in the same executable
+/// gives lld-link two COFF weak aliases with different defaults. Select the
+/// archive's runtime for its consumers while keeping C/C++ instrumentation.
+/// Called after the app and all named test steps have finished wiring imports.
+pub fn useBundledUbsan(b: *std.Build, session_modules: []const *std.Build.Module) void {
+    var steps: std.AutoArrayHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    for (b.top_level_steps.values()) |top|
+        steps.put(b.allocator, &top.step, {}) catch @panic("OOM");
+
+    var index: usize = 0;
+    while (index < steps.count()) : (index += 1) {
+        const step = steps.keys()[index];
+        for (step.dependencies.items) |dep|
+            steps.put(b.allocator, dep, {}) catch @panic("OOM");
+        const compile = step.cast(std.Build.Step.Compile) orelse continue;
+        if (compile.kind != .exe and compile.kind != .@"test") continue;
+        for (compile.root_module.getGraph().modules) |module| {
+            if (std.mem.indexOfScalar(*std.Build.Module, session_modules, module) != null) {
+                compile.bundle_ubsan_rt = false;
+                break;
+            }
+        }
+    }
 }
 
 fn validateTarget(manifest: Manifest) struct {

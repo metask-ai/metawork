@@ -114,7 +114,7 @@ async function fixture(t, mutateManifest = () => {}) {
         path: "bin/rg.exe",
         upstream: "https://github.com/BurntSushi/ripgrep",
         license: "MIT OR Unlicense",
-        role: "Glob/Grep execution dependency",
+        role: "bundled workspace search executable",
       },
     ],
     files,
@@ -366,6 +366,9 @@ test("requires the exact runtime asset declaration and checksum-pinned license",
     },
     (manifest) => {
       manifest.runtime_assets[0].path = "../rg.exe";
+    },
+    (manifest) => {
+      manifest.runtime_assets[0].role = "unknown";
     },
     (manifest) => {
       manifest.runtime_assets[0].unrecognized = true;

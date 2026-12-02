@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const agentcore = @import("metask_agentcore");
 const wire = agentcore.types;
 
@@ -117,8 +116,7 @@ fn makeRuntime(api: agentcore.Api) !*wire.RuntimeHandle {
     return runtime orelse error.MissingRuntime;
 }
 
-fn makeHostConfig() wire.SessionHostConfigV1 {
-    const workspace = if (builtin.os.tag == .windows) "C:\\" else "/";
+fn makeHostConfig(workspace: []const u8) wire.SessionHostConfigV1 {
     var host = std.mem.zeroes(wire.SessionHostConfigV1);
     host.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host.provider_kind_code = wire.PROVIDER_OPENAI;
@@ -203,7 +201,7 @@ fn releaseOwned(api: agentcore.Api, bytes: *wire.OwnedBytesV1) void {
 fn runText(api: agentcore.Api, session: *wire.SessionHandle, id: u64, text: []const u8) !void {
     var options = std.mem.zeroes(wire.RunOptionsV1);
     options.struct_size = @sizeOf(wire.RunOptionsV1);
-    options.max_turns = 1;
+    options.max_turns = 3;
     var result = std.mem.zeroes(wire.RunResultV1);
     var diagnostic = emptyOwnedBytes();
     defer releaseOwned(api, &diagnostic);
@@ -216,7 +214,10 @@ pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;
     const api = try agentcore.Api.discover();
     const callbacks = makeCallbacks();
-    var host = makeHostConfig();
+    var host = makeHostConfig(init.environ_map.get("METAWORK_RESTORE_WORKSPACE") orelse return error.MissingWorkspace);
+    const searches = [_]wire.BytesViewV1{ agentcore.bytesView("Glob"), agentcore.bytesView("Grep") };
+    host.allowed_tools = &searches;
+    host.allowed_tool_count = searches.len;
     host.base_url = agentcore.bytesView(init.environ_map.get("METAWORK_RESTORE_PROBE_URL") orelse return error.MissingFixtureUrl);
     const limits = makeLimits();
 

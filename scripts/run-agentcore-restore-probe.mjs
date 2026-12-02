@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -19,6 +20,10 @@ import {
   stagedAgentCoreBundleRoot,
   validateAgentCoreBundle,
 } from "./agentcore-bundle.mjs";
+import {
+  protocolTextSse,
+  protocolToolSse,
+} from "../tests/fixtures/provider_protocol.mjs";
 import { runChild } from "./run-child-process.mjs";
 
 const repositoryRoot = path.resolve(
@@ -50,6 +55,7 @@ console.log(
 const scratch = await mkdtemp(
   path.join(tmpdir(), "metawork-agentcore-restore-probe-"),
 );
+const workspace = path.join(await realpath(scratch), "workspace");
 let requestCount = 0;
 let requestError;
 const server = createServer(async (request, response) => {
@@ -59,27 +65,77 @@ const server = createServer(async (request, response) => {
     const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     requestCount += 1;
     assert.equal(request.url, "/v1/chat/completions");
-    const messages = JSON.stringify(payload.messages);
-    assert.ok(messages.includes("checkpoint original conversation"));
-    if (requestCount === 2) {
-      assert.ok(messages.includes("checkpoint preserved answer"));
-      assert.ok(messages.includes("checkpoint restored continuation"));
+    const { messages } = payload;
+    assert.ok(
+      messages.some(
+        (m) =>
+          m.role === "user" &&
+          JSON.stringify(m.content).includes(
+            "checkpoint original conversation",
+          ),
+      ),
+    );
+    const searches = [
+      {
+        name: "Glob",
+        args: { pattern: "*.txt", path: workspace },
+        result: "preserved.txt",
+      },
+      {
+        name: "Grep",
+        args: { pattern: "needle", path: workspace, output_mode: "content" },
+        result: "needle in old conversation",
+      },
+    ];
+    for (const search of searches.slice(0, requestCount - 1)) {
+      const call = messages
+        .flatMap((m) => m.tool_calls ?? [])
+        .find((c) => c.function.name === search.name);
+      assert.ok(call, `missing ${search.name} call`);
+      const result = messages.find(
+        (m) => m.role === "tool" && m.tool_call_id === call.id,
+      );
+      assert.ok(
+        result && JSON.stringify(result.content).includes(search.result),
+        `missing ${search.name} result: ${result?.content}`,
+      );
+    }
+    const search = searches[requestCount - 1];
+    if (requestCount === 4) {
+      assert.ok(
+        messages.some(
+          (m) =>
+            m.role === "assistant" &&
+            JSON.stringify(m.content).includes("checkpoint preserved answer"),
+        ),
+      );
+      assert.ok(
+        JSON.stringify(messages.at(-1).content).includes(
+          "checkpoint restored continuation",
+        ),
+      );
     }
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(
-      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "checkpoint preserved answer" }, finish_reason: null }] })}\n\n` +
-        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\n` +
-        "data: [DONE]\n\n",
+      search
+        ? protocolToolSse("chat", requestCount, search.name, search.args)
+        : protocolTextSse("chat", "checkpoint preserved answer"),
     );
   } catch (error) {
     requestError = error;
-    response.writeHead(500);
+    console.error(error);
+    response.writeHead(400);
     response.end();
   }
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const baseUrl = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
 try {
+  await mkdir(workspace);
+  await writeFile(
+    path.join(workspace, "preserved.txt"),
+    "needle in old conversation",
+  );
   const zigConsumerRoot = path.join(scratch, "zig-consumer");
   await mkdir(zigConsumerRoot);
   await symlink(
@@ -156,6 +212,7 @@ pub fn build(b: *std.Build) void {
     {
       cwd: zigConsumerRoot,
       label: "isolated AgentCore restore probe",
+      env: { ...process.env, METAWORK_RESTORE_WORKSPACE: workspace },
     },
   );
   await validateAgentCoreBundle(bundle.root, {
@@ -165,7 +222,7 @@ pub fn build(b: *std.Build) void {
   if (requestError) throw requestError;
   assert.equal(
     requestCount,
-    2,
+    4,
     "fresh and restored Run must both reach Provider",
   );
 } finally {

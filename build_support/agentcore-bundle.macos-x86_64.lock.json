@@ -2,9 +2,9 @@
   "schema_version": 1,
   "vendor": "metask",
   "name": "agentcore",
-  "version": "0.16.0-fork.3",
+  "version": "0.17.0-fork.3",
   "source": {
-    "commit": "e68d8c073c9df6d51ab5f5578758784623fc1c84",
+    "commit": "9a6cef84ee1a139fdd2da48ea78d52952c86b5e1",
     "dirty": false
   },
   "toolchain": {
@@ -49,17 +49,17 @@
       "path": "bin/rg",
       "upstream": "https://github.com/BurntSushi/ripgrep",
       "license": "MIT OR Unlicense",
-      "role": "Glob/Grep execution dependency"
+      "role": "bundled workspace search executable"
     }
   ],
   "files": [
     {
       "path": "lib/libmetask_agentcore.a",
-      "sha256": "56424665683a192e4bcbfe31afbfa85e9004be2e3888a8432b3b459e1ad2fff9"
+      "sha256": "f60ee25b3b2368dbf6b0ee41ab5709c4b3d07547e540059c42c94165ed7cb901"
     },
     {
       "path": "lib/libmetask_agentcore.dylib",
-      "sha256": "fc77022e67e59017658933e2a0e5ecf32225fc8d89676a31404a804c53ef5ebf"
+      "sha256": "6934ef0c4785e32dd515b8ce34f457ed9357bd32d5e086bd63e6d2458efc3cc3"
     },
     {
       "path": "bin/rg",
@@ -67,7 +67,7 @@
     },
     {
       "path": "bin/metacodes-fs-helper",
-      "sha256": "9d277736764dd382f7e41a897d6ee3308fbb2b32b58e3988fb1a1c17f90e4197"
+      "sha256": "42f6aaf15f830ea709c85e2cf52a830581e0d1aee274192fca3ae84f603f04eb"
     },
     {
       "path": "bin/ripgrep-LICENSE-MIT",
@@ -79,7 +79,7 @@
     },
     {
       "path": "include/metask/agentcore.h",
-      "sha256": "7b4ae0aff8f9fc2993d5fb3d9c4c3e5fb1ba80da932239a93a18bd36d766dca4"
+      "sha256": "4a35d3694a0885bbba0e90c6aa241b11189e5bd61afb7c874476cf6275c0c3dd"
     },
     {
       "path": "bindings/zig/build.zig",
@@ -87,7 +87,7 @@
     },
     {
       "path": "bindings/zig/build.zig.zon",
-      "sha256": "9eb29f3028f6e8021eb419d03509e3393aeb9fcffed86f43e37ce804d4836dad"
+      "sha256": "4d950467d7f5a7d3b5b93fc8212517d10ebee48acf9cfe409f5a66c05bf14c0e"
     },
     {
       "path": "bindings/zig/src/root.zig",
@@ -103,11 +103,11 @@
     },
     {
       "path": "bindings/rust/Cargo.toml",
-      "sha256": "97bce6d7ecde07221b15a4763f8524e8188c00448dd5d41a336e523569d77eaf"
+      "sha256": "462a7d8280fd016c65f8c60a09c70c5a50285c300d5b7f85f0c950fd8d75c95c"
     },
     {
       "path": "bindings/rust/Cargo.lock",
-      "sha256": "b5c3b9591bc55fab5c74f315f2bf8cf18381370ff285f6815141b3f50ae15780"
+      "sha256": "66df70afc1411b21a6c4bcc0856894f39fba3db9727ab969737e3665bfe269d3"
     },
     {
       "path": "bindings/rust/link.cfg",
@@ -131,7 +131,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "b78b2ab94165e965a3631fbd9f780446e4f9ddb246a3bd1ec61b7d168a05a2e1"
+      "sha256": "4445baf36c642ca0370e10dacce6b916e787e851eeb9b5333316df95a5c98f2d"
     }
   ]
 }

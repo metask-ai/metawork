@@ -132,6 +132,7 @@ pub fn build(b: *std.Build) void {
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
+    office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
     const skill_resource_tests = b.addRunArtifact(b.addTest(.{
         .name = "metawork-skill-resource-context",
@@ -933,6 +934,8 @@ pub fn build(b: *std.Build) void {
         "test-single-instance",
         "Run Application single-instance lifecycle race tests",
     ).dependOn(&b.addRunArtifact(single_instance_tests).step);
+    if (app_target.os.tag == .windows)
+        agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }
 
 fn addRendererWireGenerator(b: *std.Build) void {

@@ -591,7 +591,9 @@ const Compaction = struct {
     compacted_assistant_position: u64,
 };
 
-const fill_text_bytes = 256 * 1024;
+// Leave room for several turns before the prepared request reaches the
+// context limit, so there is an older prefix to compact.
+const fill_text_bytes = 32 * 1024;
 const max_fill_turns = 18;
 
 /// Varied filler. A long run of one byte would tokenize far cheaper than

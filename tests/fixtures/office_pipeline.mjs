@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { appendFileSync, mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { windowsPowerShell } from "../../scripts/test-support/windows-powershell.mjs";
 import { protocolTextSse } from "./provider_protocol.mjs";
 
 const [tracePath, mode, archive] = process.argv.slice(2);
@@ -44,17 +45,21 @@ function start() {
   ];
 }
 function command() {
+  if (mode === "bash-search") return "rg -n needle existing.txt";
+  if (mode === "bash-write")
+    return "echo updated > existing.txt; echo created > created.txt";
+  if (mode === "bash-background") return "echo done > background.txt";
   if (["long-run", "slow-stop"].includes(mode))
     return process.platform === "win32"
-      ? `[Console]::Write('round-${requests}')`
+      ? windowsPowerShell(`[Console]::Write('round-${requests}')`)
       : `printf 'round-${requests}'`;
   if (mode === "nonzero")
     return process.platform === "win32"
-      ? "[IO.File]::WriteAllText('operation.txt', 'controlled-exit-7'); [Console]::Write([IO.File]::ReadAllText('operation.txt')); exit 7"
+      ? windowsPowerShell("[IO.File]::WriteAllText('operation.txt', 'controlled-exit-7'); [Console]::Write([IO.File]::ReadAllText('operation.txt')); exit 7")
       : "printf 'controlled-exit-7' > operation.txt; cat operation.txt; exit 7";
   if (mode === "deny")
     return process.platform === "win32"
-      ? "[IO.File]::WriteAllText('denied.txt', 'must-not-execute')"
+      ? windowsPowerShell("[IO.File]::WriteAllText('denied.txt', 'must-not-execute')")
       : "printf 'must-not-execute' > denied.txt";
   if (mode === "stale-entry" || mode === "unreachable-preparation") {
     if (process.platform !== "darwin") throw Error("macOS preparation-path fixture required");
@@ -78,7 +83,7 @@ function command() {
     );
     if (process.platform === "win32") {
       const quote = (text) => "'" + text.replaceAll("'", "''") + "'";
-      return (
+      return windowsPowerShell(
         "$env:LOCALAPPDATA=" +
         quote(workspace) +
         "; & " +
@@ -96,7 +101,7 @@ function command() {
     );
   }
   return process.platform === "win32"
-    ? "[IO.File]::WriteAllText('operation.txt', 'controlled-office-tool'); [Console]::Write([IO.File]::ReadAllText('operation.txt'))"
+    ? windowsPowerShell("[IO.File]::WriteAllText('operation.txt', 'controlled-office-tool'); [Console]::Write([IO.File]::ReadAllText('operation.txt'))")
     : "printf 'controlled-office-tool' > operation.txt; cat operation.txt";
 }
 function strings(value) {
@@ -262,6 +267,9 @@ const server = createServer(async (request, response) => {
       const result = results.at(-1);
       if (mode === "deny") {
         if (!result.is_error) throw Error("denied operation was not refused");
+      } else if (mode === "bash-background") {
+        if (result.is_error || JSON.parse(result.content).status !== "started")
+          throw Error("background Bash command did not start");
       } else {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.
@@ -274,6 +282,8 @@ const server = createServer(async (request, response) => {
           bash.exit_code !== expectedExit
         )
           throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, stderr=${bash.stderr?.slice(0, 1024)}`);
+        if (mode === "bash-search" && bash.stdout.trim() !== "1:needle")
+          throw Error("Bash search missed the workspace fixture");
         if (["success", "nonzero", "retry", "multi-run"].includes(mode)) {
           const expectedOutput = mode === "nonzero"
             ? "controlled-exit-7"
@@ -323,7 +333,11 @@ const server = createServer(async (request, response) => {
         index: 1,
         delta: {
           type: "input_json_delta",
-          partial_json: JSON.stringify({ command: command(), timeout: 10000 }),
+          partial_json: JSON.stringify({
+            command: command(),
+            timeout: 10000,
+            ...(mode === "bash-background" && { run_in_background: true }),
+          }),
         },
       },
       { type: "content_block_stop", index: 1 },

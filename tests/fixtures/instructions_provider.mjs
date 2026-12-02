@@ -4,6 +4,7 @@
 // test reads from the trace what canonical Core actually sent.
 import { createServer } from "node:http";
 import { appendFileSync } from "node:fs";
+import { windowsPowerShell } from "../../scripts/test-support/windows-powershell.mjs";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
 const [tracePath, globalPath] = process.argv.slice(2);
@@ -86,7 +87,7 @@ const server = createServer((request, response) => {
         Bash: {
           command:
             process.platform === "win32"
-              ? `Set-Content -LiteralPath ${quote(globalPath)} -Value 'ordinary Bash' -NoNewline`
+              ? windowsPowerShell(`Set-Content -LiteralPath ${quote(globalPath)} -Value 'ordinary Bash' -NoNewline`)
               : `printf %s 'ordinary Bash' > ${quote(globalPath)}`,
         },
       };
