@@ -1360,7 +1360,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     defer typed_history.deinit();
     var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
     defer checkpoints.deinit();
-    const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1, .max_workspaces = 1 };
+    const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 };
     const configuration: control_api.Configuration = .{
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
@@ -1620,7 +1620,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 }, configuration);
+    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 }, configuration);
     var control_live = true;
     defer if (control_live) control.deinit();
     control.setAccountProjectionCredentials(account.accessTokenProjection());
@@ -1760,7 +1760,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     try std.testing.expect(std.mem.indexOf(u8, restored, "synthetic-image-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, restored, "image_execution") == null);
     typed_history.fixture_restore = restored;
-    control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 }, configuration);
+    control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 }, configuration);
     control_live = true;
     control.setAccountProjectionCredentials(account.accessTokenProjection());
     try control.startCustomProviders(h.root, effects.vault());
@@ -2582,7 +2582,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 };
+    var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
     if (over_link) {
         limits.max_events_per_drain = 1;
         limits.max_event_drain_ns = std.math.maxInt(u64);
@@ -2770,7 +2770,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 4 };
+    const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
     var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
     var control_live = true;
     defer if (control_live) {
@@ -2860,7 +2860,7 @@ test "Session pressure canonical Product preserves checkpoint history with one l
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 3, .max_workspaces = 1, .max_runs_per_task = 4 }, configuration);
+    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 3, .max_runs_per_task = 4 }, configuration);
     defer {
         control.stopCustomProviders();
         control.deinit();

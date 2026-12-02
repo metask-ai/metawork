@@ -102,7 +102,6 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     UiRequestIdentityCollision,
     WorkspaceCapacity,
     WorkspaceDirectoryCapacity,
-    ProjectCapacity,
     ProjectUnavailable,
     WorkspaceIdentityExhausted,
     WorkspaceIdentityUntrusted,
@@ -187,9 +186,9 @@ pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
     };
 }
 
-pub fn persistenceLimits(limits: Limits, max_workspaces: usize) task_persistence.Limits {
+pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
     return .{
-        .max_workspaces = @max(max_workspaces, std.math.maxInt(u32)),
+        .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
         .max_tasks = std.math.maxInt(u32),
         .max_runs_per_task = std.math.maxInt(u32),
         .max_pending_inputs_per_task = limits.max_pending_inputs_per_task,
@@ -218,7 +217,6 @@ pub const Limits = struct {
     max_events_per_drain: usize = 64,
     max_event_drain_ns: u64 = 8 * std.time.ns_per_ms,
     max_tasks: usize = 50,
-    max_workspaces: usize = 16,
     max_manual_directories: usize = 32,
     max_scheduled_tasks: usize = 16,
     max_skill_assets: usize = 256,
@@ -1555,7 +1553,7 @@ pub const Runtime = struct {
         agent_runtime.* = agent_port;
         if (limits.worker_count == 0 or limits.queue_capacity == 0 or
             limits.max_events_per_drain == 0 or limits.max_event_drain_ns == 0 or
-            limits.max_tasks == 0 or limits.max_workspaces == 0 or limits.max_manual_directories == 0 or
+            limits.max_tasks == 0 or limits.max_manual_directories == 0 or
             limits.max_scheduled_tasks == 0 or
             limits.max_skill_assets == 0 or
             limits.max_pending_inputs_per_task == 0 or limits.max_pending_inputs_per_task > 64 or
@@ -1614,7 +1612,6 @@ pub const Runtime = struct {
         var workspace = try product_workspace.Runtime.init(
             allocator,
             io,
-            limits.max_workspaces,
             limits.max_manual_directories,
             limits.max_tasks,
             limits.max_workspace_bytes,
@@ -12233,7 +12230,7 @@ fn testLimits() Limits {
 fn testTaskPersistenceLimits() task_persistence.Limits {
     const limits = testLimits();
     return .{
-        .max_workspaces = limits.max_workspaces,
+        .max_workspaces = workspaceRecordCapacity(limits).?,
         .max_tasks = limits.max_tasks,
         .max_runs_per_task = limits.max_runs_per_task,
         .max_compacts_per_task = limits.max_compacts_per_task,
@@ -13184,7 +13181,7 @@ test "Workspace registry owns empty selection recent use authorization and capac
         std.testing.io,
         test_agent_port,
         .{
-            .max_workspaces = 2,
+            .max_manual_directories = 2,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -13241,7 +13238,7 @@ test "Workspace registry owns empty selection recent use authorization and capac
         control.copyWorkspaceProjections(&no_space),
     );
     try std.testing.expectError(
-        error.WorkspaceCapacity,
+        error.WorkspaceDirectoryCapacity,
         control.openWorkspace(.{
             .workspace_root = tests_path,
             .trust = .{ .temporary = root_path },
@@ -13291,10 +13288,10 @@ test "Workspace upsert unknown outcome stays usable and heals on retry" {
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
 }
 
-test "Project removal frees a slot and re-addition preserves Workspace identity and authorization" {
+test "Project removal and re-addition preserve Workspace identity and authorization" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{ .max_workspaces = 1, .max_tasks = 1 }, .{});
+    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{ .max_tasks = 1 }, .{});
     defer control.deinit();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
@@ -13302,7 +13299,6 @@ test "Project removal frees a slot and re-addition preserves Workspace identity 
     const another = try tmp.dir.realPathFileAlloc(std.testing.io, "another", std.testing.allocator);
     defer std.testing.allocator.free(another);
     const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .{ .temporary = root } });
-    try std.testing.expectError(error.WorkspaceCapacity, control.openWorkspace(.{ .workspace_root = another, .trust = .explicitly_trusted }));
     try std.testing.expectError(error.WorkspaceEpochMismatch, control.removeProjectAtEpoch(id, 2));
     try std.testing.expect(control.workspace.facts(id).?.project_entry);
     try control.removeProjectAtEpoch(id, 1);
@@ -13313,9 +13309,8 @@ test "Project removal frees a slot and re-addition preserves Workspace identity 
     try std.testing.expectEqual(@as(u64, 1), removed.epoch);
     try std.testing.expectEqualStrings(root, removed.trust.temporary);
     const another_id = try control.openWorkspace(.{ .workspace_root = another, .trust = .explicitly_trusted });
-    try std.testing.expectError(error.WorkspaceCapacity, control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     try std.testing.expect(!control.workspace.facts(id).?.project_entry);
-    try control.removeProjectAtEpoch(another_id, 1);
+    try std.testing.expect(control.workspace.facts(another_id).?.project_entry);
     try std.testing.expectEqual(id, try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     const restored = control.workspace.facts(id).?;
     try std.testing.expect(restored.project_entry);
@@ -13332,7 +13327,7 @@ test "Project removal survives Host restart while Workspace authority remains av
     const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(storage);
     var persistence = TestTaskPersistence{ .storage = storage };
-    const limits: Limits = .{ .max_workspaces = 1, .max_tasks = 1 };
+    const limits: Limits = .{ .max_tasks = 1 };
     {
         var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
         defer control.deinit();
@@ -13382,8 +13377,6 @@ test "Project removal retains running Task state, Workspace epoch and durable Ta
 test "hidden Workspace record with Task history cannot be reused" {
     var control = try testRuntime();
     defer control.deinit();
-    control.limits.max_workspaces = 1;
-    product_workspace.testing.setManualLimit(&control.workspace, 1);
 
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
@@ -19456,17 +19449,18 @@ fn maximumProjectionFixtureWithTools(control: *Runtime, tool_inputs: bool, limit
             "/maximum-task-{d}",
             .{task_index + 1},
         );
+        const manual = task_index < limits.max_manual_directories;
         product_workspace.testing.installOwned(&control.workspace, task_index, .{
             .id = @intCast(task_index + 1),
-            .kind = if (task_index < limits.max_workspaces) .manual else .automatic,
-            .automatic_task_id = if (task_index < limits.max_workspaces) 0 else @intCast(task_index + 1),
-            .visible = task_index < limits.max_workspaces,
+            .kind = if (manual) .manual else .automatic,
+            .automatic_task_id = if (manual) 0 else @intCast(task_index + 1),
+            .visible = manual,
             .canonical_root = try control.copyBounded(root, limits.max_workspace_bytes),
             .projected_root_storage = try control.copyBounded(root, limits.max_workspace_bytes),
             .projected_root_len = root.len,
             .display_name_storage = try control.copyBounded("maximum", limits.max_workspace_bytes),
             .display_name_len = "maximum".len,
-            .recent_order = if (task_index < limits.max_workspaces) @intCast(task_index + 1) else 0,
+            .recent_order = if (manual) @intCast(task_index + 1) else 0,
         });
         control.skill.registerWorkspaceOwned(.{
             .id = @intCast(task_index + 1),
@@ -26695,10 +26689,10 @@ test "history allowance admits more than sixteen Runs beyond the old shared proj
     try std.testing.expect(task_persistence.validateCandidate(&owned.candidate.value, control.taskPersistenceLimits()) == null);
 }
 
-test "directory selection preserves entry intent and has independent capacity" {
+test "directory selection at capacity preserves entry intent until successful creation or explicit add" {
     var control = try testRuntime();
     defer control.deinit();
-    product_workspace.testing.setManualLimit(&control.workspace, 1);
+    control.workspace.max_directories = 2;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -26710,9 +26704,6 @@ test "directory selection preserves entry intent and has independent capacity" {
         .ensure_project_entry = true,
     } };
     try std.testing.expect(!control.workspace.facts(directory).?.project_entry);
-    try std.testing.expectError(error.ProjectCapacity, control.workspace.ensureProjectEntry(directory, request.manual.expected_epoch));
-    try std.testing.expectError(error.WorkspaceCapacity, control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
-    try control.removeProjectAtEpoch(1, 1);
     try std.testing.expectEqual(directory, try control.openWorkspace(.{ .workspace_root = root, .intent = .directory, .trust = .explicitly_trusted }));
     try std.testing.expect(!control.workspace.facts(directory).?.project_entry);
     const model = try TestSupport.fixtureModelSelection(&control);

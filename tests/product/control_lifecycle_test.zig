@@ -114,7 +114,7 @@ test "only confirmed interactive Task choices remember a preference without repl
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2, .max_workspaces = 1 }, productControlConfiguration());
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, productControlConfiguration());
     defer workbench.deinit();
     var vault: TaskModelsVault = .{};
     try workbench.startCustomProviders(root, vault.port());
@@ -165,7 +165,6 @@ test "ordinary Task creation does not retry MCP errors on null Selection or gene
             .worker_count = 1,
             .queue_capacity = 1,
             .max_tasks = 1,
-            .max_workspaces = 1,
         }, productControlConfiguration());
         defer control.deinit();
         try installControlExecution(&control);
@@ -316,7 +315,7 @@ test "history capacity creates one hundred Tasks with one live Session" {
             shutdownTestComposition(runtime) catch unreachable;
             deinitTestComposition(runtime);
         }
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_workspaces = 1, .max_runs_per_task = 1 }, configuration);
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
         defer control.deinit();
         try installControlExecution(&control);
         var input = productControlTaskInput();
@@ -460,7 +459,7 @@ test "approval modes start with automatic review and restore the global choice w
     var persistence = TaskPersistenceProbe{ .storage = history };
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 3, .max_workspaces = 1 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 3 };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -505,7 +504,7 @@ test "approval modes restore each saved choice instead of applying the fresh-ins
         var persistence = TaskPersistenceProbe{ .storage = history };
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
-        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_workspaces = 1 };
+        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1 };
         var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
         defer control.deinit();
         try installControlExecution(&control);
@@ -1695,7 +1694,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     defer std.testing.allocator.free(history);
     var persistence: TaskPersistenceProbe = .{ .storage = history };
     const input: product_control.TaskCreateInput = .{ .workspace_root = home, .trust = .explicitly_trusted };
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1, .max_runs_per_task = 1 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
@@ -1743,7 +1742,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     const history = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(history);
     var persistence: TaskPersistenceProbe = .{ .storage = history };
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_workspaces = 1, .max_tasks = 1, .max_runs_per_task = 1 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .task_persistence = persistence.capability() });
@@ -1793,7 +1792,6 @@ test "Automatic catalog uses personal discovery after creation and waits for Ses
         var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
@@ -1862,7 +1860,6 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
@@ -1923,7 +1920,6 @@ test "Skill source authorization returns after close failures and checkpoint int
         var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
@@ -2040,7 +2036,6 @@ test "new Task model selection binds only the created Task and rejects stale aut
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -2098,7 +2093,6 @@ test "new Task model selection is independent of default execution admission" {
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
@@ -2166,7 +2160,6 @@ test "new Task model selection uses the full custom connection with or without a
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_workspaces = 1,
         .max_tasks = 2,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
@@ -2240,7 +2233,6 @@ test "a Custom Provider placeholder key is sent but never masked, refused or scr
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_workspaces = 1,
         .max_tasks = 2,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
@@ -2394,7 +2386,6 @@ test "Task source settings stay pinned until an explicit same-model selection in
         var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         }, configuration);
@@ -2520,7 +2511,6 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, configuration);
@@ -2644,7 +2634,6 @@ test "Task model rebind confirms a full target connection and restores the origi
         var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         }, configuration);
@@ -3033,7 +3022,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = .{ .context = &barrier, .enabled = true, .commit_fn = Barrier.save, .confirmed_commit_fn = Barrier.save };
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 2, .max_runs_per_task = 2 }, configuration);
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2, .max_runs_per_task = 2 }, configuration);
     defer workbench.deinit();
     defer {
         barrier.writer_released.store(true, .release);
@@ -3211,7 +3200,7 @@ test "Task model rebind shutdown settles completed and running close workers wit
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1, .max_runs_per_task = 3 }, configuration);
+        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 }, configuration);
         defer workbench.deinit();
         var barrier = CloseBarrier{ .stop_at = if (candidate) 2 else 1 };
         workbench.task_runtime.test_rebind_close_join_observer = .{ .context = &barrier, .observe_fn = CloseBarrier.observeJoin };
@@ -3314,7 +3303,7 @@ test "detached Task restores its committed target across restart without a globa
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         configuration.checkpoint_store = .{ .file_store = &store };
-        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1, .max_runs_per_task = 3 };
+        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 };
         const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
         defer {
             shutdownTestComposition(runtime) catch unreachable;
@@ -3432,7 +3421,7 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &store };
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1, .max_runs_per_task = 3 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 };
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -3678,7 +3667,6 @@ test "Product Control Task admission consumes the fixed MetaWork Agent tool surf
             .worker_count = 1,
             .queue_capacity = 1,
             .max_tasks = 1,
-            .max_workspaces = 1,
             .max_runs_per_task = 1,
         },
         productControlConfiguration(),
@@ -3712,7 +3700,6 @@ test "Task permission profile is immutable and successful interactive create rem
             .worker_count = 1,
             .queue_capacity = 1,
             .max_tasks = 5,
-            .max_workspaces = 1,
             .max_runs_per_task = 1,
         },
         configuration,
@@ -4060,7 +4047,6 @@ test "restart recovery revalidates live authority and continues the same Convers
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -4139,7 +4125,6 @@ test "restart recovery revalidates live authority and continues the same Convers
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -4334,7 +4319,6 @@ test "restart recovery revalidates live authority and continues the same Convers
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -4421,7 +4405,6 @@ test "restart recovery revalidates live authority and continues the same Convers
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -4546,7 +4529,6 @@ test "automatic Task binding adoption survives another restart and admits a seco
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -4602,7 +4584,6 @@ test "automatic Task binding adoption survives another restart and admits a seco
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -4669,7 +4650,6 @@ test "automatic Task binding adoption survives another restart and admits a seco
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -5059,7 +5039,6 @@ test "recovery enqueue failure releases the job lease and remains retryable" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -5106,7 +5085,6 @@ test "recovery enqueue failure releases the job lease and remains retryable" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 3,
             .max_runs_per_task = 1,
         },
@@ -5208,7 +5186,6 @@ test "terminal drain candidate restarts without a stale active operation" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -5261,7 +5238,6 @@ test "terminal drain candidate restarts without a stale active operation" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -5577,7 +5553,6 @@ test "scheduled noninteractive permission request automatically stops the Produc
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -5684,7 +5659,6 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -5755,7 +5729,6 @@ test "scheduled durable admission failure does not block an interactive Product 
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 2,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -5842,7 +5815,6 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -5930,7 +5902,6 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -5991,7 +5962,6 @@ test "interactive Product Task remains accepted when history commit outcome is u
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -6051,7 +6021,6 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -6223,7 +6192,6 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, configuration);
@@ -6285,7 +6253,6 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -6392,7 +6359,6 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
@@ -6528,7 +6494,6 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -6666,6 +6631,47 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expect(try control.lookupHandoffReceipt(binding, &control.inbox.account_scope.?, &instance, "create-1") == null);
 }
 
+test "adding projects and first Task creation beyond sixteen project entries" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1 }, productControlConfiguration());
+    defer control.deinit();
+    try installControlExecution(&control);
+    for (0..20) |index| {
+        var buffer: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, "project-{d}", .{index});
+        try tmp.dir.createDir(std.testing.io, name, .default_dir);
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        const project = try control.openWorkspace(.{ .workspace_root = path, .intent = .project, .trust = .explicitly_trusted });
+        try std.testing.expect(control.workspace.facts(project).?.project_entry);
+    }
+
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const directory = try control.openWorkspace(.{ .workspace_root = root, .intent = .directory, .trust = .explicitly_trusted });
+    const facts = control.workspace.facts(directory).?;
+    try std.testing.expect(!facts.project_entry);
+    const task = try control.createTaskForWorkspace(.{ .manual = .{
+        .workspace_id = directory,
+        .expected_epoch = facts.epoch,
+        .ensure_project_entry = true,
+    } }, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try std.testing.expect(control.workspace.facts(directory).?.project_entry);
+    try std.testing.expectEqual(directory, control.testTask(task).?.durable.workspace_id);
+    try std.testing.expectEqual(@as(?u64, directory), try control.taskProjectId(task));
+
+    try control.removeProjectAtEpoch(directory, facts.epoch);
+    try std.testing.expectEqual(directory, try control.openWorkspace(.{ .workspace_root = root, .intent = .project, .trust = .explicitly_trusted }));
+    try std.testing.expect(control.workspace.facts(directory).?.project_entry);
+}
+
 test "Manual Task persistence failure keeps Product Task usable in memory" {
     fake_core.reset();
     const runtime = try createTestComposition(.{
@@ -6687,7 +6693,6 @@ test "Manual Task persistence failure keeps Product Task usable in memory" {
         .{
             .worker_count = 1,
             .queue_capacity = 1,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -6730,7 +6735,6 @@ test "Task model selection during a Run persists intent for the next explicit ad
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, productControlConfiguration());
@@ -6822,7 +6826,6 @@ test "Task model selection save failure preserves installed execution and unknow
             .{
                 .worker_count = 1,
                 .queue_capacity = 1,
-                .max_workspaces = 1,
                 .max_tasks = 2,
                 .max_runs_per_task = 1,
             },
@@ -6857,7 +6860,6 @@ test "Task model selection save failure preserves installed execution and unknow
             .{
                 .worker_count = 1,
                 .queue_capacity = 1,
-                .max_workspaces = 1,
                 .max_tasks = 2,
                 .max_runs_per_task = 1,
             },
@@ -6928,7 +6930,6 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 2,
             .max_runs_per_task = 2,
         },
@@ -7096,7 +7097,6 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 2,
             .max_runs_per_task = 1,
         },
@@ -7141,7 +7141,6 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 2,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
@@ -7247,7 +7246,6 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 2,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
@@ -7510,7 +7508,6 @@ test "Workspace reauthorization reschedules the latest catalog query" {
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -7582,7 +7579,6 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -7671,7 +7667,6 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -7899,7 +7894,6 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
@@ -7937,7 +7931,6 @@ test "Workspace removal failure remains a retryable Workspace fact" {
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
@@ -9098,7 +9091,6 @@ test "fresh attach preserves Product Run and UI request allocation floors" {
     try std.testing.expect(attached.durable.checkpoint == null);
     // The attachment is published only after the new binding is canonical.
     var canonical = try product_task.history.decode(std.testing.allocator, persistence_storage[0..persistence.len], .{
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 2,
         .max_compacts_per_task = 8,
@@ -9498,7 +9490,6 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
         .{
             .worker_count = 1,
             .queue_capacity = 2,
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
@@ -9576,7 +9567,7 @@ test "approval mutation workers retain the same Session and historical Run permi
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1 }, configuration);
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
         defer control.deinit();
         try installControlExecution(&control);
         var input = productControlTaskInput();
@@ -9623,7 +9614,6 @@ test "approval mutation workers retain the same Session and historical Run permi
             var verified = try checkpoint_store.openVerified(checkpoint.blob, &cancel);
             verified.deinit();
             var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
-                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -9722,7 +9712,7 @@ test "approval mutation workers retain the same Session and historical Run permi
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         var restart_configuration = configuration;
         restart_configuration.task_persistence = history.capabilityRestored(bytes[0..history.len]);
-        var restarted = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1 }, restart_configuration);
+        var restarted = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, restart_configuration);
         defer restarted.deinit();
         const saved = restarted.testTask(task_id).?;
         try std.testing.expectEqual(.full_access, try restarted.taskApprovalMode(task_id));
@@ -9800,7 +9790,7 @@ test "approval Core refusal and export failure keep the old mode or restore its 
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1 }, configuration);
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
         defer control.deinit();
         try installControlExecution(&control);
         var input = productControlTaskInput();
@@ -10402,7 +10392,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability(null);
         configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = if (case.writer_waiter) 2 else 1, .max_workspaces = 1 };
+        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = if (case.writer_waiter) 2 else 1 };
         var input = productControlTaskInput();
         input.workspace_root = home;
         input.trust = .explicitly_trusted;
@@ -10776,7 +10766,7 @@ test "approval delegation can change while the only Run worker waits for permiss
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability();
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_workspaces = 1 }, configuration);
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
         defer control.deinit();
         defer transport.released.store(true, .release);
         try installControlExecution(&control);
@@ -10864,7 +10854,6 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             const self: *@This() = @ptrCast(@alignCast(context.?));
             if (std.Thread.getCurrentId() == self.main_thread) self.main_writes += 1;
             var parsed = product_task.history.decode(std.testing.allocator, bytes, .{
-                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -10962,7 +10951,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability(null);
         configuration.checkpoint_store = .{ .file_store = &store };
-        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_workspaces = 1, .max_tasks = 1 };
+        const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 };
         var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
         defer control.deinit();
         try installControlExecution(&control);
@@ -11169,7 +11158,6 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             // Its immutable file needs the same retirement owner as an old
             // checkpoint after a successful mode commit.
             var rejected = try product_task.history.decode(std.testing.allocator, candidate[0..history.candidate_len], .{
-                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -11984,7 +11972,6 @@ test "a stop for an approval mode change is distinguishable from a user stop in 
         // The reason survives a restart: history keeps the Product cause, not
         // the cancellation Core observed.
         var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
-            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 8,
             .max_compacts_per_task = 8,
@@ -12721,7 +12708,6 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
@@ -12833,7 +12819,6 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = if (close_running_task) 3 else 2,
-        .max_workspaces = 1,
     }, configuration);
     defer control.deinit();
     defer fake_core.releaseControlled();
@@ -12967,7 +12952,6 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 2,
-        .max_workspaces = 2,
     }, configuration);
     defer control.deinit();
     var first: Hold = .{};
@@ -13076,7 +13060,7 @@ test "Session pressure never cancels busy work or automatically retries a failed
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 3, .max_workspaces = 1, .max_runs_per_task = 2 }, configuration);
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 3, .max_runs_per_task = 2 }, configuration);
     defer control.deinit();
     defer fake_core.releaseControlled();
     try installControlExecution(&control);
@@ -13353,7 +13337,6 @@ test "a Run carries the user's instruction files, and a later Run replaces them 
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
         .max_runs_per_task = 4,
     }, configuration);
     defer workbench.deinit();
@@ -13429,7 +13412,6 @@ test "an instruction file that cannot be read or that Core refuses never stops a
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
         .max_runs_per_task = 4,
     }, configuration);
     defer workbench.deinit();
@@ -13497,7 +13479,6 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
-        .max_workspaces = 2,
         .max_tasks = 2,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
@@ -13559,7 +13540,6 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
         .max_runs_per_task = 4,
     }, configuration);
     defer workbench.deinit();
