@@ -1964,6 +1964,8 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
     logging.flush(logging.deadline(io, 1000));
     const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
     defer std.testing.allocator.free(bytes);
+    // This host-only fixture stops before a Renderer has ever chosen a locale.
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"ui_language\":null") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);

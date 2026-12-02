@@ -62,16 +62,13 @@ pub const Engine = struct {
     thread: std.Thread = undefined,
 
     language: Atomic(log.StartupLanguage) = .init(.unset),
-    language_field: ?usize = null,
+    startup_header: ?*const fn (log.Process, ?log.StartupLanguage) log.Fields = null,
+    startup_wake: std.Io.Event = .unset,
+    shutting_down: Atomic(bool) = .init(false),
 
-    pub fn trackStartupLanguage(self: *Engine) void {
-        const key = "\"ui_language\":";
-        const pos = (std.mem.indexOf(u8, self.header.json(), key) orelse unreachable) + key.len;
-        std.debug.assert(std.mem.startsWith(u8, self.header.json()[pos..], "\"unset\""));
-        // Keep the header valid and immediately readable even if startup dies
-        // before the Renderer selects a language (BCP 47 undetermined).
-        @memcpy(self.header.bytes[pos..][0..7], "\"und\"  ");
-        self.language_field = pos;
+    pub fn rendererLanguage(self: *Engine, locale: log.StartupLanguage) void {
+        if (self.language.cmpxchgStrong(.unset, locale, .release, .monotonic) == null)
+            self.startup_wake.set(self.io);
     }
 
     pub fn init(self: *Engine, io: std.Io, directory: []const u8, process: log.Process, session: log.Session, header: log.Fields) !void {
@@ -134,6 +131,9 @@ pub const Engine = struct {
     /// Wait only for admissions preceding this call. The worker stays live
     /// for later owner teardown if the SDK returns to the composition root.
     pub fn flush(self: *Engine, deadline: std.Io.Clock.Timestamp) void {
+        // The SDK may terminate the process as soon as its stop callback returns.
+        self.shutting_down.store(true, .release);
+        self.startup_wake.set(self.io);
         const target = self.tail.load(.acquire);
         while (self.head.load(.acquire) < target) {
             const now = std.Io.Clock.Timestamp.now(self.io, deadline.clock);
@@ -147,6 +147,7 @@ pub const Engine = struct {
     /// storage alive until process exit; a test can wait again and join it.
     pub fn finish(self: *Engine, deadline: std.Io.Clock.Timestamp) bool {
         self.stop.store(true, .release);
+        self.startup_wake.set(self.io);
         self.wake.set(self.io);
         while (!self.finished.isSet()) {
             if (std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return false;
@@ -165,6 +166,7 @@ pub const Engine = struct {
         var backoff: i64 = 100;
         while (true) {
             self.wake.reset();
+            if (self.startup_header != null) self.startup_wake.reset();
             self.drainLoss(&loss);
             const now = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             const head = self.head.load(.monotonic);
@@ -174,7 +176,17 @@ pub const Engine = struct {
                 if (files.pump(&loss, if (ready) &slot.entry else null)) |_| {
                     backoff = 100;
                     retry_at = 0;
-                } else |_| {
+                } else |err| {
+                    if (err == error.AwaitingLanguage) {
+                        // Keep admitted events in the bounded queue until first paint.
+                        // Only the child needs to poll for the other writer's publication.
+                        if (self.process == .ui) {
+                            self.startup_wake.waitUncancelable(self.io);
+                        } else {
+                            self.startup_wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(100) } }) catch {};
+                        }
+                        continue;
+                    }
                     files.close();
                     retry_at = now + backoff;
                     backoff = @min(backoff * 2, 10_000);
@@ -187,14 +199,10 @@ pub const Engine = struct {
                 continue;
             }
             if (self.stop.load(.acquire) and head == self.tail.load(.acquire)) return;
-            // A child can start before first paint. Wake its writer to pick
-            // up its session's language even when no further events arrive.
-            const check_language = self.language_field != null and
-                (self.process == .execution or self.language.load(.acquire) != .unset);
-            if (retry_at == 0 and !check_language) {
+            if (retry_at == 0) {
                 self.wake.waitUncancelable(self.io);
             } else {
-                const delay = if (retry_at != 0) @max(0, retry_at - now) else 250;
+                const delay = @max(0, retry_at - now);
                 self.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(delay) } }) catch {};
             }
         }
@@ -209,14 +217,6 @@ const Files = struct {
     seq: u64 = 0,
     started: bool = false,
     next_archive: usize = 0,
-    language_offset: ?u64 = null,
-    // Even a short startup can straddle the end of yesterday's current file.
-    // Retention bounds the number of full archives still on disk.
-    pending_archives: [retain_bytes / rotate_bytes + 2]PendingArchive = undefined,
-    archive_count: usize = 0,
-    next_language_check: i64 = 0,
-
-    const PendingArchive = struct { name: [96]u8, len: usize, offset: u64 };
 
     fn name(self: Files) []const u8 {
         return if (self.engine.process == .ui) "ui.log" else "execution.log";
@@ -230,7 +230,7 @@ const Files = struct {
         self.dir = null;
     }
 
-    fn open(self: *Files) !void {
+    fn openDir(self: *Files) !void {
         const e = self.engine;
         if (self.dir == null) {
             self.dir = try std.Io.Dir.cwd().createDirPathOpen(e.io, e.directory[0..e.dir_len], .{
@@ -239,6 +239,11 @@ const Files = struct {
             });
             clean(e.io, self.dir.?, retain_bytes) catch {};
         }
+    }
+
+    fn open(self: *Files) !void {
+        const e = self.engine;
+        try self.openDir();
         if (self.file == null) {
             const file = try self.dir.?.createFile(e.io, self.name(), .{ .read = true, .truncate = false, .resolve_beneath = true });
             self.file = file;
@@ -266,73 +271,48 @@ const Files = struct {
         self.file.?.close(io);
         self.file = null;
         try self.dir.?.renamePreserve(self.name(), self.dir.?, archive, io);
-        if (self.language_offset) |offset| {
-            if (self.archive_count == self.pending_archives.len) {
-                const saved = &self.pending_archives;
-                std.mem.copyForwards(PendingArchive, saved[0 .. saved.len - 1], saved[1..]);
-                self.archive_count -= 1;
-            }
-            self.pending_archives[self.archive_count] = .{ .name = buffer, .len = archive.len, .offset = offset };
-            self.archive_count += 1;
-        }
-        self.language_offset = null;
         try self.open();
         clean(io, self.dir.?, retain_bytes) catch {};
         self.started = false;
     }
 
-    // A fixed-size record carries the first rendered locale to child
-    // generations. The session id rejects stale data from a prior launch.
-    // Each process's writer owns all updates to its own header.
-    fn resolveLanguage(self: *Files) !void {
+    fn startupLanguage(self: *Files) !?log.StartupLanguage {
         const e = self.engine;
-        const field = e.language_field orelse return;
-        var language = e.language.load(.acquire);
         var packet: [@sizeOf(log.Session) + 1]u8 = undefined;
         if (e.process == .ui) {
-            if (language == .unset) return;
+            const language = e.language.load(.acquire);
+            if (language == .unset) return null;
+            try self.openDir();
             packet[0..e.session.len].* = e.session;
             packet[e.session.len] = @intFromEnum(language);
             var file = try self.dir.?.createFileAtomic(e.io, "startup.locale", .{ .replace = true });
             defer file.deinit(e.io);
             try file.file.writeStreamingAll(e.io, &packet);
             try file.replace(e.io);
-        } else {
-            const now = std.Io.Timestamp.now(e.io, .awake).toMilliseconds();
-            if (now < self.next_language_check and !e.stop.load(.acquire)) return;
-            self.next_language_check = now + 250;
-            const data = self.dir.?.readFile(e.io, "startup.locale", &packet) catch return;
-            if (data.len != packet.len or !std.mem.eql(u8, packet[0..e.session.len], &e.session)) return;
-            language = std.enums.fromInt(log.StartupLanguage, packet[e.session.len]) orelse return;
-            if (language == .unset) return;
+            return language;
         }
-        const tag = @tagName(language);
-        comptime {
-            for (std.enums.values(log.StartupLanguage)) |value|
-                if (@tagName(value).len != 5) @compileError("startup language tags must fit their header slot");
-        }
-        var quoted: [7]u8 = undefined;
-        const bytes = std.fmt.bufPrint(&quoted, "\"{s}\"", .{tag}) catch unreachable;
-        if (self.language_offset) |pos| try self.file.?.writePositionalAll(e.io, bytes, pos);
-        while (self.archive_count > 0) {
-            const saved = &self.pending_archives[self.archive_count - 1];
-            if (self.dir.?.openFile(e.io, saved.name[0..saved.len], .{ .mode = .write_only, .allow_directory = false, .follow_symlinks = false })) |archive| {
-                defer archive.close(e.io);
-                try archive.writePositionalAll(e.io, bytes, saved.offset);
-            } else |err| switch (err) {
-                error.FileNotFound => {}, // retention already removed it
-                else => return err,
-            }
-            self.archive_count -= 1;
-        }
-        @memcpy(e.header.bytes[field..][0..quoted.len], bytes);
-        e.language_field = null;
-        self.language_offset = null;
+        try self.openDir();
+        const data = self.dir.?.readFile(e.io, "startup.locale", &packet) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (data.len != packet.len or !std.mem.eql(u8, packet[0..e.session.len], &e.session)) return null;
+        const language = std.enums.fromInt(log.StartupLanguage, packet[e.session.len]) orelse return null;
+        return if (language == .unset) null else language;
     }
 
     fn pump(self: *Files, loss: *Loss, entry: ?*const Entry) !void {
+        const e = self.engine;
+        if (e.startup_header) |makeHeader| {
+            // Read the shutdown flags before sampling the locale. A signal
+            // arriving during the sample wakes the next pass through the gate.
+            const closing = e.stop.load(.acquire) or e.shutting_down.load(.acquire);
+            const language = try self.startupLanguage();
+            if (language == null and !closing) return error.AwaitingLanguage;
+            e.header = makeHeader(e.process, language);
+            e.startup_header = null;
+        }
         try self.open();
-        self.resolveLanguage() catch {};
         if (!self.started or self.size == 0) try self.writeMeta(.@"log.header", self.engine.header, 0);
         if (loss.count != 0) {
             const count = loss.count;
@@ -358,11 +338,6 @@ const Files = struct {
             }
             const n = try self.file.?.writePositional(self.engine.io, &.{bytes}, self.size);
             if (n != bytes.len) return error.ShortWrite;
-            if (header) {
-                // The encoded fields are followed only by the envelope's } and LF.
-                if (self.engine.language_field) |field|
-                    self.language_offset = self.size + bytes.len - 2 - entry.fields.len + field;
-            }
             self.size += n;
             self.seq += skipped + 1;
             self.started = true;
@@ -509,47 +484,91 @@ test "rotation only across the boundary starts an archive successor with a heade
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "\"seq\":4") != null);
 }
 
-test "first rendered language completes headers across rotation and rejects a stale session" {
+test "both writers publish the rendered locale in the first bytes and preserve them across rotation" {
     const io = std.testing.io;
+    const id: log.Session = @splat(1);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    const engine = try std.testing.allocator.create(Engine);
-    defer std.testing.allocator.destroy(engine);
-    const fields = log.Fields.init(.{ .ui_language = log.StartupLanguage.unset });
-    const session: log.Session = @splat(1);
-    {
-        try engine.init(io, path, .ui, session, fields);
-        engine.trackStartupLanguage();
-        var files: Files = .{ .engine = engine };
-        defer files.close();
-        var loss: Loss = .{};
-        try files.pump(&loss, null);
-        try files.rotate();
-        try files.pump(&loss, null);
-        engine.language.store(.@"en-US", .release);
-        try files.pump(&loss, null);
-        var it = tmp.dir.iterate();
-        var headers: usize = 0;
-        while (try it.next(io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, ".log")) continue;
-            var buf: [log.max_line]u8 = undefined;
-            const bytes = try tmp.dir.readFile(io, entry.name, &buf);
-            try std.testing.expect(std.mem.indexOf(u8, bytes, "\"ui_language\":\"en-US\"") != null);
-            headers += 1;
+    // A child that starts before first paint may see the previous launch's marker.
+    try tmp.dir.writeFile(io, .{ .sub_path = "startup.locale", .data = &([_]u8{2} ** 16 ++ [_]u8{@intFromEnum(log.StartupLanguage.@"en-US")}) });
+    const Check = struct {
+        var original: std.Io = undefined;
+        var first_bytes: [log.max_line]u8 = undefined;
+        var length: usize = 0;
+        var writes_at_zero: usize = 0;
+
+        fn write(context: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            const n = try original.vtable.fileWritePositional(context, file, prefix, data, splat, offset);
+            if (offset == 0) {
+                // Capture the actual first write before the engine can issue another.
+                std.debug.assert(prefix.len == 0 and data.len == 1 and splat == 1);
+                @memcpy(first_bytes[0..n], data[0][0..n]);
+                length = n;
+                writes_at_zero += 1;
+            }
+            return n;
         }
-        try std.testing.expectEqual(2, headers);
+        fn header(_: log.Process, locale: ?log.StartupLanguage) log.Fields {
+            return log.Fields.init(.{ .ui_language = locale });
+        }
+        fn firstLine(dir: std.Io.Dir, name: []const u8, buffer: []u8) ![]const u8 {
+            const data = try dir.readFile(std.testing.io, name, buffer);
+            const end = std.mem.indexOfScalar(u8, data, '\n') orelse return error.IncompleteHeader;
+            return data[0 .. end + 1];
+        }
+    };
+    Check.original = io;
+    var table = io.vtable.*;
+    table.fileWritePositional = Check.write;
+    const observed_io: std.Io = .{ .userdata = io.userdata, .vtable = &table };
+    const ui = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(ui);
+    const child = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(child);
+    var writers: [2]Files = .{ .{ .engine = ui }, .{ .engine = child } };
+    defer for (&writers) |*files| files.close();
+    var loss: Loss = .{};
+    for (&writers, [_]log.Process{ .ui, .execution }) |*files, process| {
+        try files.engine.init(observed_io, path, process, id, log.Fields.init(.{}));
+        files.engine.startup_header = Check.header;
+        try std.testing.expectError(error.AwaitingLanguage, files.pump(&loss, null));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, files.name(), .{}));
     }
-    for ([_]log.Session{ @splat(2), session }, [_][]const u8{ "\"und\"", "\"en-US\"" }) |id, expected| {
-        try engine.init(io, path, .execution, id, fields);
-        engine.trackStartupLanguage();
-        var files: Files = .{ .engine = engine };
-        defer files.close();
-        var loss: Loss = .{};
+    try std.testing.expectEqual(0, Check.writes_at_zero);
+    ui.rendererLanguage(.@"zh-CN");
+    const entry: Entry = .{ .event = "app.started", .level = .info, .tid = 1, .ts = 10, .fields = log.Fields.init(.{}) };
+    for (&writers) |*files| {
         try files.pump(&loss, null);
-        try std.testing.expect(std.mem.indexOf(u8, engine.header.json(), expected) != null);
+        var initial_buf: [log.max_line]u8 = undefined;
+        const initial = try Check.firstLine(tmp.dir, files.name(), &initial_buf);
+        try std.testing.expectEqualSlices(u8, Check.first_bytes[0..Check.length], initial);
+        try std.testing.expect(std.mem.indexOf(u8, initial, "\"ui_language\":\"zh-CN\"") != null);
+        var buf: [log.max_line]u8 = undefined;
+        ui.rendererLanguage(.@"en-US");
+        try files.pump(&loss, &entry);
+        try std.testing.expectEqualSlices(u8, initial, try Check.firstLine(tmp.dir, files.name(), &buf));
+
+        files.size = rotate_bytes;
+        try files.file.?.setLength(io, files.size);
+        try files.pump(&loss, &entry);
+        var rotated_buf: [log.max_line]u8 = undefined;
+        const rotated = try Check.firstLine(tmp.dir, files.name(), &rotated_buf);
+        try std.testing.expectEqualSlices(u8, Check.first_bytes[0..Check.length], rotated);
+        try std.testing.expect(std.mem.indexOf(u8, rotated, "\"ui_language\":\"zh-CN\"") != null);
+        try files.pump(&loss, &entry);
+        try std.testing.expectEqualSlices(u8, rotated, try Check.firstLine(tmp.dir, files.name(), &buf));
+        var it = tmp.dir.iterate();
+        var count: usize = 0;
+        while (try it.next(io)) |file| {
+            if (!isArchive(file.name) or !std.mem.startsWith(u8, file.name, @tagName(files.engine.process))) continue;
+            try std.testing.expectEqualSlices(u8, initial, try Check.firstLine(tmp.dir, file.name, &buf));
+            count += 1;
+        }
+        try std.testing.expectEqual(1, count);
     }
+    try std.testing.expectEqual(4, Check.writes_at_zero);
 }
 
 test "cleanup uses modification age and total bytes across processes and keeps current files" {

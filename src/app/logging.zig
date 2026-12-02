@@ -50,25 +50,28 @@ fn webviewVersion(buffer: []u8) ?log.Version {
     return log.Version.init(bytes);
 }
 
-pub fn install(process: log.Process, launch: Launch) void {
+fn startupHeader(process: log.Process, language: ?log.StartupLanguage) log.Fields {
     var version_buffer: [96]u8 = undefined;
     var webview_buffer: [96]u8 = undefined;
     const core_version = log.literal(core.version);
-    const fields = log.Fields.init(.{
+    return log.Fields.init(.{
         .product_version = log.literal(identity.version),
         .build_number = log.literal(identity.version),
         .build_type = identity.artifact_kind,
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
-        .ui_language = log.StartupLanguage.unset,
+        .ui_language = language,
         .webview_version = if (process == .ui) webviewVersion(&webview_buffer) else null,
         .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
     });
+}
+
+pub fn install(process: log.Process, launch: Launch) void {
     threaded = .init(std.heap.page_allocator, .{});
-    engine.init(threaded.io(), launch.directory, process, launch.session, fields) catch return;
-    engine.trackStartupLanguage();
+    engine.init(threaded.io(), launch.directory, process, launch.session, log.Fields.init(.{})) catch return;
+    engine.startup_header = startupHeader;
     engine.start() catch return;
     installed.store(true, .release);
     record(.@"app.started", .{});
@@ -116,8 +119,7 @@ pub fn installExecution(init: std.process.Init) void {
 
 pub fn rendererLanguage(locale: log.StartupLanguage) void {
     if (!installed.load(.acquire)) return;
-    if (engine.language.cmpxchgStrong(.unset, locale, .release, .monotonic) == null)
-        engine.wake.set(engine.io);
+    engine.rendererLanguage(locale);
 }
 
 pub fn record(comptime event: log.Event, values: anytype) void {

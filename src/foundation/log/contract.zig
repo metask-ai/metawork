@@ -2,8 +2,7 @@ const std = @import("std");
 const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
-// Fixed-width tags let the writer fill in the startup language after first
-// paint without moving records already written during startup.
+// The numeric values are shared with execution children through the session marker.
 pub const StartupLanguage = enum(u8) { unset, @"en-US", @"zh-CN", @"en-XA" };
 pub const Process = enum { ui, execution, renderer };
 pub const Session = [16]u8;
