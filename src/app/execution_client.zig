@@ -200,6 +200,7 @@ pub const Options = struct {
     heartbeat_deadline_ms: u64 = default_heartbeat_deadline_ms,
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
+    logging: ?@import("app_logging").Launch = null,
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
@@ -431,15 +432,15 @@ pub const Owner = struct {
         self.mcp_mutex.unlock(self.io);
         if (registry_generation == 0 or members.items.len == 0) return;
         if (!complete) {
-            std.log.warn("execution process started without its MCP servers: OutOfMemory", .{});
+            std.log.scoped(.metawork).warn("execution process started without its MCP servers: OutOfMemory", .{});
             return;
         }
         const outcome = applyMembership(generation, registry_generation, members.items) catch |err| {
-            std.log.warn("execution process started without its MCP servers: {s}", .{@errorName(err)});
+            std.log.scoped(.metawork).warn("execution process started without its MCP servers: {s}", .{@errorName(err)});
             return;
         };
         if (outcome != .applied)
-            std.log.warn("execution process refused its MCP servers: {s}", .{@tagName(outcome)});
+            std.log.scoped(.metawork).warn("execution process refused its MCP servers: {s}", .{@tagName(outcome)});
     }
 
     /// The running process, without starting one.
@@ -465,7 +466,7 @@ pub const Owner = struct {
         const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
         const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
         self.starts_held_until_ms = now(self.io) + hold_ms;
-        std.log.warn("execution process ended soon after starting {d} times in a row; the next start waits {d} ms", .{ self.quick_losses, hold_ms });
+        std.log.scoped(.metawork).warn("execution process ended soon after starting {d} times in a row; the next start waits {d} ms", .{ self.quick_losses, hold_ms });
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {
@@ -544,14 +545,23 @@ const Generation = struct {
             self.floor,
         }) catch unreachable;
         var root_text: [4096 + execution_host.data_root_flag.len]u8 = undefined;
-        var arguments_storage: [2][]const u8 = undefined;
+        var arguments_storage: [execution_host.Host.max_extra_arguments][]const u8 = undefined;
         var arguments: std.ArrayList([]const u8) = .initBuffer(&arguments_storage);
         arguments.appendAssumeCapacity(floor_argument);
         if (owner.options.data_root) |data_root| if (std.fmt.bufPrint(&root_text, "{s}{s}", .{
             execution_host.data_root_flag,
             data_root,
         })) |argument| arguments.appendAssumeCapacity(argument) else |_| {};
-        var argv_storage: [16][]const u8 = undefined;
+        const logging = @import("app_logging");
+        var directory_text: [4096 + logging.directory_flag.len]u8 = undefined;
+        var session_text: [32 + logging.session_flag.len]u8 = undefined;
+        if (owner.options.logging) |launch| {
+            if (std.fmt.bufPrint(&directory_text, logging.directory_flag ++ "{s}", .{launch.directory})) |arg| {
+                arguments.appendAssumeCapacity(arg);
+                arguments.appendAssumeCapacity(std.fmt.bufPrint(&session_text, logging.session_flag ++ "{x}", .{&launch.session}) catch unreachable);
+            } else |_| {}
+        }
+        var argv_storage: [18][]const u8 = undefined;
         const spawn: execution_host.Host.Spawn = switch (owner.options.spawn) {
             .self => .{ .self_with = arguments.items },
             .explicit => |prefix| explicit: {
@@ -578,7 +588,7 @@ const Generation = struct {
             return null;
         };
         if (failure) |value| {
-            std.log.warn("execution process did not start: {any}", .{value});
+            std.log.scoped(.metawork).warn("execution process did not start: {any}", .{value});
             self.pending.deinit();
             owner.allocator.destroy(self);
             return null;
@@ -821,7 +831,7 @@ fn watchMain(self: *Generation) void {
         if (self.lost.load(.acquire)) return;
         switch (heartbeat.check(now(io), self.answered_ms.load(.acquire))) {
             .lost => |silent_ms| {
-                std.log.warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
+                std.log.scoped(.metawork).warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
                 self.lose();
                 return;
             },
@@ -2091,7 +2101,7 @@ fn releaseNamed(owner: *Owner, number: u32, name: u64) void {
         var value = reply;
         defer value.deinit();
         if (value.answer == .err)
-            std.log.warn("execution process refused to release a skill catalog: {s}", .{@errorName(value.answer.err)});
+            std.log.scoped(.metawork).warn("execution process refused to release a skill catalog: {s}", .{@errorName(value.answer.err)});
     }
 }
 

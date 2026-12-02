@@ -3885,7 +3885,7 @@ pub const Dispatcher = struct {
 
     fn workspaceOpenFailed(comptime reason: []const u8, err: anyerror) []const u8 {
         // Workspace roots are user paths; the reason and error name are enough.
-        std.log.warn("workspace directory open failed: reason=" ++ reason ++ " error={s}", .{@errorName(err)});
+        std.log.scoped(.metawork).warn("workspace directory open failed: reason=" ++ reason ++ " error={s}", .{@errorName(err)});
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
     }
 
@@ -6340,7 +6340,7 @@ pub const Dispatcher = struct {
 
     fn notifyCommitted(self: *Dispatcher) void {
         self.platform.wake_fn(self.platform.context) catch |err|
-            std.log.warn("committed Workbench mutation could not schedule a UI wake: {s}", .{
+            std.log.scoped(.metawork).warn("committed Workbench mutation could not schedule a UI wake: {s}", .{
                 @errorName(err),
             });
     }

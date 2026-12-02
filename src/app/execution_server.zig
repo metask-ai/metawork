@@ -160,7 +160,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .context = self,
         .notify_fn = notifyEvents,
     }) orelse return .resource_unavailable;
-    std.log.info(serving_marker, .{});
+    std.log.scoped(.metawork).info(serving_marker, .{});
 
     const forwarder = std.Thread.spawn(
         .{ .stack_size = channel.io_thread_stack_bytes },

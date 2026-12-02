@@ -1,0 +1,130 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const log = @import("metawork_log_contract");
+const Engine = @import("metawork_log_engine").Engine;
+const identity = @import("metawork_product_identity");
+const core = @import("agentcore_identity");
+
+// Process lifetime, including a writer still in a kernel call at shutdown.
+var threaded: std.Io.Threaded = undefined;
+var engine: Engine = undefined;
+var installed = std.atomic.Value(bool).init(false);
+
+pub const Launch = struct {
+    directory: []const u8,
+    session: log.Session,
+};
+
+pub const directory_flag = "--log-dir=";
+pub const session_flag = "--log-session=";
+
+pub fn newSession(io: std.Io) log.Session {
+    var session: log.Session = undefined;
+    io.random(&session);
+    return session;
+}
+
+pub fn install(process: log.Process, launch: Launch) void {
+    var version_buffer: [96]u8 = undefined;
+    const unavailable = log.literal("unknown");
+    const core_version = log.literal(core.version);
+    const fields = log.Fields.init(.{
+        .product_version = log.literal(identity.version),
+        .build_number = log.literal(identity.version),
+        .build_type = identity.artifact_kind,
+        .os = builtin.os.tag,
+        .os_version = osVersion(&version_buffer),
+        .arch = builtin.cpu.arch,
+        // Renderer owns the selected locale in WebView local storage. It has
+        // not connected at the point either process must emit its header.
+        .ui_language = unavailable,
+        .webview_version = if (process == .ui) @as(?@TypeOf(unavailable), unavailable) else null,
+        .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
+        .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
+    });
+    threaded = .init(std.heap.page_allocator, .{});
+    engine.init(threaded.io(), launch.directory, process, launch.session, fields) catch return;
+    engine.start() catch return;
+    installed.store(true, .release);
+    record(.@"app.started", .{});
+}
+
+fn osVersion(buffer: []u8) ?log.Version {
+    switch (builtin.os.tag) {
+        .macos => {
+            var size = buffer.len;
+            if (std.c.sysctlbyname("kern.osproductversion", buffer.ptr, &size, null, 0) != 0) return null;
+            return log.Version.init(std.mem.trimEnd(u8, buffer[0..size], "\x00"));
+        },
+        .windows => {
+            var info: std.os.windows.RTL_OSVERSIONINFOW = undefined;
+            info.dwOSVersionInfoSize = @sizeOf(@TypeOf(info));
+            if (std.os.windows.ntdll.RtlGetVersion(&info) != .SUCCESS) return null;
+            return log.Version.init(std.fmt.bufPrint(buffer, "{d}.{d}.{d}", .{ info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber }) catch return null);
+        },
+        else => return null,
+    }
+}
+
+pub fn installExecution(init: std.process.Init) void {
+    var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return;
+    defer args.deinit();
+    var path: [4096]u8 = undefined;
+    var directory: ?[]const u8 = null;
+    var session: ?log.Session = null;
+    while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, directory_flag)) {
+            const value = arg[directory_flag.len..];
+            if (value.len > path.len or !std.fs.path.isAbsolute(value)) return;
+            @memcpy(path[0..value.len], value);
+            directory = path[0..value.len];
+        }
+        if (std.mem.startsWith(u8, arg, session_flag)) {
+            var id: log.Session = undefined;
+            if (arg.len != session_flag.len + id.len * 2) return;
+            _ = std.fmt.hexToBytes(&id, arg[session_flag.len..]) catch return;
+            session = id;
+        }
+    }
+    install(.execution, .{ .directory = directory orelse return, .session = session orelse return });
+}
+
+pub fn record(comptime event: log.Event, values: anytype) void {
+    if (installed.load(.acquire)) engine.sink().record(.info, event, values);
+}
+
+pub fn deadline(io: std.Io, ms: u64) std.Io.Clock.Timestamp {
+    return .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) });
+}
+
+pub fn finish(reason: anytype, until: std.Io.Clock.Timestamp) void {
+    if (!installed.load(.acquire)) return;
+    record(.@"app.exited", .{ .reason = reason });
+    close(until);
+}
+
+pub fn flush(until: std.Io.Clock.Timestamp) void {
+    if (installed.load(.acquire)) engine.flush(until);
+}
+
+pub fn close(until: std.Io.Clock.Timestamp) void {
+    if (!installed.swap(false, .acq_rel)) return;
+    _ = engine.finish(until);
+}
+
+pub fn legacy(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    // Dependencies have their own logging contracts. Only product-owned
+    // call sites have been audited for the local support log.
+    if (scope != .metawork) return std.log.defaultLog(level, scope, format, args);
+    if (level == .debug or !installed.load(.acquire)) return;
+    var buffer: [log.max_line]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const truncated = if (writer.print(format, args)) |_| false else |_| true;
+    const fields = log.Fields.legacy(writer.buffered(), truncated);
+    engine.sink().submit(&engine, switch (level) {
+        .err => .@"error",
+        .warn => .warn,
+        .info => .info,
+        .debug => unreachable,
+    }, "legacy." ++ @tagName(scope), &fields);
+}

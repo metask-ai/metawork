@@ -6682,7 +6682,7 @@ pub const Runtime = struct {
             self.taskEventEffects(),
         ) catch |err| {
             if (self.task_runtime.takeEventRejectionDiagnostic(envelope.session_id, envelope.run_id)) |rejection|
-                std.log.warn("task.event_rejection session_id={d} run_id={d} core_manifest_sha256={s} facts={any}", .{
+                std.log.scoped(.metawork).warn("task.event_rejection session_id={d} run_id={d} core_manifest_sha256={s} facts={any}", .{
                     envelope.session_id, envelope.run_id, lifecycle.core_manifest_sha256, rejection,
                 });
             return @errorCast(err);
@@ -6692,7 +6692,7 @@ pub const Runtime = struct {
             .late_terminal => |late| {
                 // A late event cannot change a published product terminal, and
                 // is not by itself proof of an AgentCore contract violation.
-                if (builtin.mode == .Debug) std.log.warn(
+                if (builtin.mode == .Debug) std.log.scoped(.metawork).warn(
                     "control.late_terminal_event task_id={d} run_id={d} count={d}",
                     .{ late.task_id, envelope.run_id, late.count },
                 );
@@ -9427,7 +9427,7 @@ pub const Runtime = struct {
         if (transaction) |tx| tx.plan.project(scratch.state.tasks);
         const persistence_limits = self.taskPersistenceLimits();
         if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
-            if (!builtin.is_test) std.log.err(
+            if (!builtin.is_test) std.log.scoped(.metawork).err(
                 "Task history invariant rejected scope={s} entity_id={d} code={s}",
                 .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) },
             );
@@ -9450,7 +9450,7 @@ pub const Runtime = struct {
                 }
             },
             .failed => {
-                if (!builtin.is_test) if (candidate.failure) |failure| std.log.err("Task history invariant rejected scope={s} entity_id={d} code={s}", .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) });
+                if (!builtin.is_test) if (candidate.failure) |failure| std.log.scoped(.metawork).err("Task history invariant rejected scope={s} entity_id={d} code={s}", .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) });
                 self.markTaskPersistenceWriteFailed();
                 return error.TaskPersistenceFailed;
             },

@@ -212,6 +212,7 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
   "metawork_oauth_loopback",
@@ -219,6 +220,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
   "metawork_oauth_loopback_transport",
@@ -564,7 +566,7 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
     "src/app/inbox_http_transport.zig",
   ]) {
     for (const call of read(file).matchAll(
-      /std\.log\.\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
+      /std\.log\.(?:scoped\(\.\w+\)\.)?\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
     )) {
       logs += 1;
       for (const argument of call[1].split(",").map((part) => part.trim()))

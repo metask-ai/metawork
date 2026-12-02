@@ -356,7 +356,7 @@ pub const Engine = struct {
             // Only typed facts. No endpoint, headers, payload or backend message.
             // Connection attempts are counts only: never addresses or hosts.
             const attempts = &operation.attempts;
-            std.log.warn("http id={d} consumer={s} phase={s} cause={s} send={s} reused={} retried={} elapsed_ms={d} addresses={d} attempted={d} tls={d} connect={d} capped={d}", .{
+            std.log.scoped(.metawork).warn("http id={d} consumer={s} phase={s} cause={s} send={s} reused={} retried={} elapsed_ms={d} addresses={d} attempted={d} tls={d} connect={d} capped={d}", .{
                 id,                            @tagName(control.consumer),        @tagName(operation.phase),                      @errorName(err),    @tagName(operation.sendFact()),
                 operation.reused,              operation.retried,                 started.untilNow(self.io).raw.toMilliseconds(), attempts.addresses, attempts.attempted.load(.monotonic),
                 attempts.tls.load(.monotonic), attempts.connect.load(.monotonic), attempts.capped.load(.monotonic),
@@ -505,7 +505,7 @@ pub const Engine = struct {
         var writer: Io.Writer = .fixed(&buffer);
         writeSummary(&writer, &snapshot) catch {};
         var lines = std.mem.tokenizeScalar(u8, writer.buffered(), '\n');
-        while (lines.next()) |line| std.log.info("{s}", .{line});
+        while (lines.next()) |line| std.log.scoped(.metawork).info("{s}", .{line});
     }
 
     /// Closes idle connections of this isolation now; one in use closes when
@@ -805,7 +805,7 @@ pub const Operation = struct {
             } else |err| {
                 if (err == error.Canceled) return self.fail(error.Cancelled);
                 if (slot.ca_scanned == null) return self.fail(error.TlsFailed);
-                std.log.warn("http consumer={s} root certificate rescan failed; keeping the previous bundle", .{@tagName(self.control.consumer)});
+                std.log.scoped(.metawork).warn("http consumer={s} root certificate rescan failed; keeping the previous bundle", .{@tagName(self.control.consumer)});
             }
         }
         client.now = now;

@@ -33,6 +33,9 @@ pub fn build(b: *std.Build) void {
     addRendererWireGenerator(b);
     if (b.option([]const u8, "install-prefix", "Independent output directory for this artifact")) |prefix|
         b.resolveInstallPrefix(prefix, .{});
+    if (b.user_input_options.get("trace")) |trace| {
+        if (trace.value != .scalar or !std.mem.eql(u8, trace.value.scalar, "off")) @panic("MetaWork requires SDK trace=off");
+    } else _ = b.addUserInputOption("trace", "off") catch @panic("cannot configure SDK trace");
     const artifacts = native_sdk.addAppArtifacts(b, b.dependency("native_sdk", .{}), .{ .name = "metawork" });
     // No UBSan instrumentation on the vendored C/C++ compilation units.
     // ucrt's `wmemcmp` is inline and reads 8 bytes at a time from whatever
@@ -1877,6 +1880,7 @@ fn wireAgentCore(
     session.addImport("agent_contract", agent_contract);
     const core_identity = b.addOptions();
     core_identity.addOption([]const u8, "manifest_sha256", &bundle.manifest_sha256);
+    core_identity.addOption([]const u8, "version", bundle.version);
     core_identity.addOption(u16, "abi_revision", bundle.abi_revision);
     session.addOptions("agentcore_identity", core_identity);
     session.addImport("metask_agentcore", sdk);
@@ -2026,6 +2030,29 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const metawork_log_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
+    const metawork_log_engine = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/engine.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        .link_libc = true,
+    });
+    metawork_log_engine.addImport("metawork_log_contract", metawork_log_contract);
+    const app_logging = b.createModule(.{
+        .root_source_file = b.path("src/app/logging.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_logging.addImport("metawork_log_engine", metawork_log_engine);
+    app_logging.addImport("metawork_log_contract", metawork_log_contract);
+    app_logging.addImport("metawork_product_identity", product_identity);
+    app_logging.addImport("agentcore_identity", existingImport(session, "agentcore_identity"));
+    app_execution_client.addImport("app_logging", app_logging);
     const metawork_http_transport = b.createModule(.{
         .root_source_file = b.path("src/foundation/http/transport.zig"),
         .target = target,
@@ -3012,6 +3039,7 @@ fn wireAgentCore(
     app.addImport("metawork_storage_sql", metawork_storage_sql);
     app.addImport("runner", runner);
     app.addImport("build_options", existingImport(runner, "build_options"));
+    app.addImport("app_logging", app_logging);
     app.addImport("native_sdk", existingImport(root_module, "native_sdk"));
     // `window.zig` titles notifications with the manifest display name
     // instead of repeating it as a literal.

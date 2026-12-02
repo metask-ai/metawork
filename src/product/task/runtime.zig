@@ -3678,7 +3678,7 @@ pub const Runtime = struct {
                         // refused means that record and Core's history
                         // disagree, so say so with the numbers rather than
                         // telling the user the edit is unsupported.
-                        std.log.err(
+                        std.log.scoped(.metawork).err(
                             "task.rewind_position_rejected task_id={d} position={d} refusal={s} source={s} message_count={?d} compact_boundary={?d}",
                             .{
                                 task.durable.id,
@@ -10936,7 +10936,7 @@ fn applyInstructions(
             // The profile Core had stays, so this Run carries what the last
             // install left, which may be nothing of the user's; the
             // unchanged fingerprint makes the next turn retry.
-            std.log.warn("task.instructions_update_failed task_id={d} error={s}", .{ task.durable.id, @errorName(err) });
+            std.log.scoped(.metawork).warn("task.instructions_update_failed task_id={d} error={s}", .{ task.durable.id, @errorName(err) });
             return candidate.useKept(if (attached.instructions) |installed| installed.use else null);
         },
     };
