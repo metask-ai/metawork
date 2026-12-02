@@ -6473,7 +6473,6 @@ fn taskCreateRejection(err: anyerror) ?[]const u8 {
         error.TaskPersistenceUnavailable, error.TaskPersistenceFailed => "history_unavailable",
         error.InvalidWorkspace => "workspace_unavailable",
         error.ProjectUnavailable => "project_unavailable",
-        error.ProjectCapacity => "project_capacity",
         error.WorkspaceEpochMismatch => "workspace_changed",
         error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
         error.WorkspaceRemovalInProgress => "workspace_removing",
