@@ -6,15 +6,41 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
+### Added
+
+- 重新开放消息入口（MetaTeam 收件箱），只在配置了 MetaTeam 连接时显示。消息经 MetaTeam `/open/v1` 同步进本机镜像 `message.sqlite`，在前台看到后才标为已读；应用运行期间保持长连接 `GET /open/v1/events`，新消息、别处的已读和回执随即同步，长连接不在时前台每 10 秒轮询。
+- 对话里提到的文件可以直接作为附件引用（Renderer 新增直接依赖 `unified` 与 `remark-parse`）。
+- 不支持图片的文本模型可以按需查看任务里的图片。
+- 自定义模型可以声明是否支持图片输入。
+- 一次性定时任务可以选择日期。
+
 ### Changed
 
-- AgentCore 升级至 `0.17.0-fork.3`（ABI revision 29）。Bash 对工作区的文件修改可在本轮文件修改面板中查看。需要审批时，Core 识别的只读 Bash 搜索可直接执行，写入命令仍需审批。Windows 安装 Git Bash 时优先使用它。
-- 重新开放消息入口（MetaTeam 收件箱）。
-- 收件箱改用 MetaTeam `/open/v1` 接口：读取不再把消息标为已读，消息在前台看到后才标为已读；消息同步进本机镜像 `message.sqlite`；首次同步与不带 limit 的向后同步走 HTTP 引擎新增的常驻通道，按空闲而不按总时长约束。
-- 收件箱接入 MetaTeam 长连接 `GET /open/v1/events`：应用运行期间前台、后台都保持，新消息、别处的已读和回执经它提示后随即同步，后台只更新角标和列表；长连接不在时，前台每 10 秒轮询一次。
+- AgentCore 升级至 `0.17.0-fork.3`（ABI revision 29）。Bash 改动的文件会出现在本轮文件修改面板；需要审批时，Core 识别的只读 Bash 搜索直接执行，写入命令仍需审批；Windows 装有 Git Bash 时优先使用它。模型的 token 上限按声明交给 AgentCore。
+- Native SDK 升级至 `0.11.1-fork.5`。
 - Product 历史库 schema 升到 17，记录上传附件的原件身份；旧版本打开新库会判为不兼容。
-- Renderer 新增直接依赖 `unified` 与 `remark-parse`，用于在对话文件选择器中找出回复提到的文件。
-- 新增 Foundation SSE 解码合同 `metawork_http_sse`，按 HTML 标准解析事件流；MCP 的 SSE 帧还原改用它，流开头不完整的 BOM 不再立即判失败，按普通字节处理。
+- 新增 Foundation SSE 解码合同 `metawork_http_sse`，按 HTML 标准解析事件流；MCP 的 SSE 帧还原改用它，流开头不完整的 BOM 按普通字节处理，不再立即判失败。
+- 改进模型菜单和任务控件。
+
+### Removed
+
+- 移除“模型偏好未保存”提示。
+
+### Fixed
+
+- 任务运行中输入框只有空白时，停止按钮不再消失。
+- 从托盘退出时不再崩溃，下次启动也不再提示“上次没有正常退出”。
+- Metask 模型目录跟随当前账号，在前台刷新；模型模块出错不再影响其他模块。
+- 上下文压缩后任务不再卡住。
+- 失败提示只在能解决问题的页面给出设置入口。
+- 睡眠唤醒后不再误判执行超时。
+- 临时写入遵守用户明确的输出限制。
+- 准备图片附件时界面不再卡顿；重试时复用已准备好的图片。
+- MCP 的 Streamable HTTP 请求带上规范要求的请求头；非法请求头在连接前就拒绝。
+- 复制用户消息时只复制文字。
+- 审批不再先于它之前的会话事件出现。
 
 ## [0.3.0] - 2026-11-26
 
@@ -658,7 +684,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/metask-ai/metawork/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/metask-ai/metawork/compare/v0.2.14...v0.3.0
 [0.2.14]: https://github.com/metask-ai/metawork/compare/v0.2.13...v0.2.14
 [0.2.13]: https://github.com/metask-ai/metawork/compare/v0.2.12...v0.2.13
