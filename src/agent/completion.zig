@@ -539,3 +539,27 @@ test "image requests encode the ordered parts in all four provider dialects" {
         try std.testing.expect(std.mem.indexOf(u8, encoded.body, snapshot) != null);
     }
 }
+
+test "Completion omits reasoning control by default and encodes disabling per protocol" {
+    const cfg = types.CodecConfig{ .credential = "fixture", .model = "m", .base_url = "https://example.test" };
+    inline for (.{
+        .{ responses, "{\"model\":\"m\",", "\"instructions\":\"s\",", "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_output_tokens\":8", ",\"reasoning\":{\"effort\":\"none\"}", ",\"stream\":false,\"store\":false}" },
+        .{ openai, "{\"model\":\"m\",\"messages\":[", "{\"role\":\"system\",\"content\":\"s\"},", "{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":8", ",\"reasoning_effort\":\"none\"", "}" },
+        .{ anthropic, "{\"model\":\"m\",", "\"system\":\"s\",", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8", ",\"thinking\":{\"type\":\"disabled\"}", "}" },
+        .{ gemini, "{", "\"systemInstruction\":{\"parts\":[{\"text\":\"s\"}]},", "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8", ",\"thinkingConfig\":{\"thinkingBudget\":0}", "}}" },
+    }) |fixture| {
+        const encoder, const prefix, const system_field, const messages, const disabled_field, const suffix = fixture;
+        inline for (.{ false, true }) |with_system| {
+            const body = prefix ++ (if (with_system) system_field else "") ++ messages;
+            var request: Request = .{ .system = if (with_system) "s" else "", .messages = &.{.{ .role = .user, .text = "hi" }}, .max_output_tokens = 8, .connect_timeout_ms = 1000 };
+            var original = try encoder.encode(std.testing.allocator, cfg, request);
+            defer original.deinit();
+            try std.testing.expectEqualStrings(body ++ suffix, original.body);
+
+            request.disable_reasoning = true;
+            var disabled = try encoder.encode(std.testing.allocator, cfg, request);
+            defer disabled.deinit();
+            try std.testing.expectEqualStrings(body ++ disabled_field ++ suffix, disabled.body);
+        }
+    }
+}

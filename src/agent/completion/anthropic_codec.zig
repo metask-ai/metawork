@@ -24,19 +24,14 @@ pub fn encode(
             .content = .{ .text = message.text, .parts = message.parts },
         };
     }
-    const body = if (request.system.len == 0)
-        std.json.Stringify.valueAlloc(allocator, .{
-            .model = config.model,
-            .messages = messages,
-            .max_tokens = request.max_output_tokens,
-        }, .{}) catch return error.OutOfMemory
-    else
-        std.json.Stringify.valueAlloc(allocator, .{
-            .model = config.model,
-            .system = request.system,
-            .messages = messages,
-            .max_tokens = request.max_output_tokens,
-        }, .{}) catch return error.OutOfMemory;
+    const Thinking = struct { type: []const u8 = "disabled" };
+    const body = std.json.Stringify.valueAlloc(allocator, .{
+        .model = config.model,
+        .system = if (request.system.len != 0) request.system else @as(?[]const u8, null),
+        .messages = messages,
+        .max_tokens = request.max_output_tokens,
+        .thinking = if (request.disable_reasoning) @as(?Thinking, .{}) else null,
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     var encoded = try codec.EncodedRequest.init(allocator, config.base_url, body);
     errdefer encoded.deinit();
     try encoded.addHeader("content-type", "application/json", false);
