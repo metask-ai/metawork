@@ -3025,6 +3025,24 @@ test("Composer Enter handling does not submit an active IME composition", () => 
   assert.equal(composer.submissions(), 1);
 });
 
+test("Enter keeps the running task's empty draft and Shift+Enter inserts a newline", async () => {
+  const composer = renderComposer({
+    draft: { kind: "text", text: "" },
+    stopAction: "run",
+    canSubmit: false,
+  });
+  const user = userEvent.setup({ document });
+  composer.textarea.focus();
+  await user.keyboard("{Enter}");
+  assert.equal(composer.textarea.value, "");
+  assert.equal(composer.currentDraft().text, "");
+  assert.ok(screen.getByRole("button", { name: "Stop task" }));
+  await user.keyboard("{Shift>}{Enter}{/Shift}");
+  assert.equal(composer.currentDraft().text, "\n");
+  assert.ok(screen.getByRole("button", { name: "Stop task" }));
+  assert.equal(composer.submissions(), 0);
+});
+
 function renderSkillComposer(overrides = {}) {
   const skill = {
     skillId: "builtin.review",
@@ -3119,6 +3137,21 @@ for (const kind of ["text", "skill"]) {
         fireEvent.keyDown(input, { key: "Enter", [primary]: true });
         fireEvent.keyDown(input, { key: "Enter" });
         assert.equal(composer.submissions(), 2);
+        cleanup();
+
+        const disabled =
+          kind === "skill"
+            ? renderSkillComposer({ canSubmit: false })
+            : renderComposer({ canSubmit: false });
+        const original = disabled.textarea.value;
+        for (const keys of [{}, { [primary]: true }]) {
+          assert.equal(
+            fireEvent.keyDown(disabled.textarea, { key: "Enter", ...keys }),
+            false,
+          );
+          assert.equal(disabled.textarea.value, original);
+          assert.equal(disabled.submissions(), 0);
+        }
         cleanup();
       }
     } finally {

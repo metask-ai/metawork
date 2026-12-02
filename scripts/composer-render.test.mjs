@@ -1038,9 +1038,23 @@ test("an active Run with content shows only Send", () => {
   assert.match(markup, /class="[^\"]*composer-send/);
 });
 
-test("drafts that are not yet sendable never expose Stop instead", () => {
+test("a whitespace-only draft shows Stop when running and disabled Send when idle", () => {
+  const draft = { kind: "text", text: " \n" };
+  for (const stopAction of ["run", "compact"]) {
+    const markup = render({ draft, stopAction });
+    assert.match(markup, /composer-stop/);
+    assert.doesNotMatch(markup, /aria-label="Send"/);
+  }
+  const idle = render({ draft });
+  assert.match(
+    idle,
+    /<button(?=[^>]*aria-label="Send")(?=[^>]*disabled)[^>]*>/,
+  );
+  assert.doesNotMatch(idle, /composer-stop/);
+});
+
+test("drafts with content that is not yet sendable keep disabled Send", () => {
   const drafts = [
-    { kind: "text", text: " \n" },
     {
       kind: "multimodal",
       text: "",

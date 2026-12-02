@@ -34,6 +34,7 @@ import {
 import { ModelSelector, type ModelSelectorOption } from "./ModelSelector.tsx";
 import { SlashMenu } from "./SlashMenu.tsx";
 import {
+  composerDraftHasContent,
   composerDraftText,
   composerDraftWithinLimits,
   draftSkillProblem,
@@ -365,9 +366,8 @@ export function ComposerFooter({
   const sendEnabled =
     canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
   const hasDraft =
-    draft.kind === "skill" ||
-    draft.text.length > 0 ||
-    (draft.kind === "multimodal" && draft.attachments.length > 0);
+    (draft.kind === "multimodal" && draft.attachments.length > 0) ||
+    composerDraftHasContent(draft);
   const submitPrimary = () => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
