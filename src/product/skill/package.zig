@@ -1,4 +1,5 @@
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub const Limits = struct {
@@ -592,14 +593,11 @@ fn lessThanFileEntry(_: void, left: FileEntry, right: FileEntry) bool {
 }
 
 fn openRegularFile(io: std.Io, dir: std.Io.Dir, path: []const u8) Error!std.Io.File {
-    var file = dir.openFile(io, path, .{
+    const file = no_follow_file.open(dir, io, path, .{
         .allow_directory = false,
         .follow_symlinks = false,
         .resolve_beneath = true,
     }) catch return error.SourceUnavailable;
-    // Zig 0.16 opens a no-follow Windows handle asynchronously but reports it
-    // as blocking. Match the File flag to the handle before any positional I/O.
-    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     return file;
 }
 

@@ -110,6 +110,42 @@ function filesWithExtensions(directory, extensions) {
 
 const zigFiles = (directory) => filesWithExtensions(directory, [".zig"]);
 
+test("nonblocking file flags come from matching open handles", () => {
+  // Raw handle constructors outside Dir.openFile: an O_NONBLOCK descriptor,
+  // an AFD socket, and the ASYNCHRONOUS server end of a Windows test pipe.
+  const allowed = new Map([
+    [
+      "src/product/instructions/handle.zig",
+      "return .{ .handle = fd, .flags = .{ .nonblocking = true } };",
+    ],
+    [
+      "src/foundation/http/idle_probe.zig",
+      ".file = .{ .handle = handle, .flags = .{ .nonblocking = true } },",
+    ],
+    [
+      "src/app/mcp_platform.zig",
+      "connection.stderr = .{ .handle = pipe[0], .flags = .{ .nonblocking = true } };",
+    ],
+    [
+      "src/product/no_follow_file.zig",
+      "var file = try dir.openFile(io, path, options);\n    if (builtin.os.tag == .windows) file.flags.nonblocking = true;",
+    ],
+  ]);
+  const files = [
+    "build.zig",
+    ...["src/", "tests/", "build_support/", "scripts/"].flatMap(zigFiles),
+  ];
+  for (const file of files) {
+    const source = read(file);
+    const permitted = allowed.get(file);
+    const remaining = permitted ? source.replace(permitted, "") : source;
+    assert.ok(
+      !/\.\s*nonblocking\s*=(?!=)(?!\s*false\s*[,;}])/.test(remaining),
+      `${file}: open the file through no_follow_file before using nonblocking I/O`,
+    );
+  }
+});
+
 function assertNoImports(files, forbidden) {
   for (const file of files) {
     const source = read(file);
