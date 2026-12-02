@@ -2225,23 +2225,14 @@ fn expectVideoPollRecovery(mode: []const u8, polls: usize, fail_first_poll_tls: 
 }
 
 test "GenerateVideo retries HTTP 429 and 502 status queries without creating a second job" {
-    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
-    defer if (@import("builtin").os.tag == .windows)
-        std.debug.print("case_ns {d} GenerateVideo retries HTTP 429 and 502 status queries without creating a second job\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     try expectVideoPollRecovery("video-poll-retry", 3, false);
 }
 
 test "GenerateVideo retries a disconnected status query without creating a second job" {
-    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
-    defer if (@import("builtin").os.tag == .windows)
-        std.debug.print("case_ns {d} GenerateVideo retries a disconnected status query without creating a second job\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     try expectVideoPollRecovery("video-poll-connection", 2, false);
 }
 
 test "GenerateVideo retries a TLS handshake failure during status polling" {
-    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
-    defer if (@import("builtin").os.tag == .windows)
-        std.debug.print("case_ns {d} GenerateVideo retries a TLS handshake failure during status polling\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     try expectVideoPollRecovery("video", 1, true);
 }
 
