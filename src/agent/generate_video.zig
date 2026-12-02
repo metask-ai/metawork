@@ -28,9 +28,12 @@ pub const Input = struct {
     credential: images.CredentialReader,
     transport: http.Transport,
     output: Output,
+    poll_interval_ms: u32 = 5_000,
+    max_poll_backoff_ms: u32 = 30_000,
 
     pub fn validate(self: Input) !void {
         try images.validateEndpoint(self.endpoint);
+        if (self.poll_interval_ms == 0 or self.poll_interval_ms > self.max_poll_backoff_ms) return error.InvalidBinding;
         if (!std.mem.endsWith(u8, self.endpoint, "/v1/videos") or self.model.len == 0 or self.model.len > 512 or
             !std.unicode.utf8ValidateSlice(self.model)) return error.InvalidBinding;
     }
@@ -112,8 +115,6 @@ pub fn result(buffer: []u8, outcome: Outcome) ![]const u8 {
 
 const max_id_bytes = 256;
 const max_json_bytes = 64 * 1024;
-const poll_interval_ns = 5 * std.time.ns_per_s;
-const max_poll_backoff_ns = 30 * std.time.ns_per_s;
 const TaskState = enum { pending, complete, failed };
 const Task = struct {
     id: [max_id_bytes]u8 = undefined,
@@ -206,7 +207,9 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
     var url_buffer: [2048 + 1 + max_id_bytes + "/content".len]u8 = undefined;
     const query_url = std.fmt.bufPrint(&url_buffer, "{s}/{s}", .{ input.endpoint, initial.idView() }) catch unreachable;
     var state = initial.state;
-    var interval_ns: i96 = poll_interval_ns;
+    const poll_interval_ns = @as(i96, input.poll_interval_ms) * std.time.ns_per_ms;
+    const max_poll_backoff_ns = @as(i96, input.max_poll_backoff_ms) * std.time.ns_per_ms;
+    var interval_ns = poll_interval_ns;
     while (state == .pending) {
         if (!waitForPoll(call, interval_ns)) return .{ .failed = .outcome_unknown };
         const queried = request(input, call, query_url, &.{}, buffer, null) catch |err| switch (err) {
