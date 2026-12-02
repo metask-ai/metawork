@@ -10,6 +10,8 @@ var threaded: std.Io.Threaded = undefined;
 var engine: Engine = undefined;
 var installed = std.atomic.Value(bool).init(false);
 
+pub const LanguageTag = log.LanguageTag;
+
 pub const Launch = struct {
     directory: []const u8,
     session: log.Session,
@@ -27,6 +29,7 @@ pub fn newSession(io: std.Io) log.Session {
 extern fn metawork_observe_menu_quit() ?*anyopaque;
 extern fn metawork_end_menu_observation(?*anyopaque) void;
 extern fn metawork_native_menu_quit() bool;
+extern fn metawork_preferred_language([*]u8, usize) usize;
 extern fn metawork_webkit_version([*]u8, usize) usize;
 
 pub fn observeMenuQuit() ?*anyopaque {
@@ -44,13 +47,23 @@ pub fn nativeMenuQuit() bool {
 fn webviewVersion(buffer: []u8) ?log.Version {
     const bytes = switch (builtin.os.tag) {
         .macos => buffer[0..metawork_webkit_version(buffer.ptr, buffer.len)],
-        .windows => @import("webview_version").version(buffer) orelse return null,
+        .windows => @import("windows_logging").version(buffer) orelse return null,
         else => return null,
     };
     return log.Version.init(bytes);
 }
 
-fn startupHeader(process: log.Process, language: ?log.StartupLanguage) log.Fields {
+pub fn systemLanguage(buffer: *[log.LanguageTag.max_bytes + 1]u8) log.LanguageTag {
+    const bytes = switch (builtin.os.tag) {
+        .macos => buffer[0..metawork_preferred_language(buffer, buffer.len)],
+        .windows => @import("windows_logging").userInterfaceLanguage(buffer) orelse "",
+        else => "",
+    };
+    return log.LanguageTag.init(bytes);
+}
+
+fn startupHeader(process: log.Process) log.Fields {
+    var language_buffer: [log.LanguageTag.max_bytes + 1]u8 = undefined;
     var version_buffer: [96]u8 = undefined;
     var webview_buffer: [96]u8 = undefined;
     const core_version = log.literal(core.version);
@@ -61,7 +74,7 @@ fn startupHeader(process: log.Process, language: ?log.StartupLanguage) log.Field
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
-        .ui_language = language,
+        .ui_language = systemLanguage(&language_buffer),
         .webview_version = if (process == .ui) webviewVersion(&webview_buffer) else null,
         .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
@@ -70,8 +83,7 @@ fn startupHeader(process: log.Process, language: ?log.StartupLanguage) log.Field
 
 pub fn install(process: log.Process, launch: Launch) void {
     threaded = .init(std.heap.page_allocator, .{});
-    engine.init(threaded.io(), launch.directory, process, launch.session, log.Fields.init(.{})) catch return;
-    engine.startup_header = startupHeader;
+    engine.init(threaded.io(), launch.directory, process, launch.session, startupHeader(process)) catch return;
     engine.start() catch return;
     installed.store(true, .release);
     record(.@"app.started", .{});
@@ -115,11 +127,6 @@ pub fn installExecution(init: std.process.Init) void {
         }
     }
     install(.execution, .{ .directory = directory orelse return, .session = session orelse return });
-}
-
-pub fn rendererLanguage(locale: log.StartupLanguage) void {
-    if (!installed.load(.acquire)) return;
-    engine.rendererLanguage(locale);
 }
 
 pub fn record(comptime event: log.Event, values: anytype) void {

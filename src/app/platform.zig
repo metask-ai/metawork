@@ -4,6 +4,7 @@ const native_sdk = @import("native_sdk");
 const bridge_api = @import("metawork_bridge");
 const control_ports = @import("metawork_product_control_ports");
 const automation_api = @import("metawork_automation");
+const logging = @import("app_logging");
 const app_window = @import("window.zig");
 const output_file = @import("app_output_file");
 const output_browser_handoff = @import("metawork_output_browser_handoff");
@@ -385,6 +386,7 @@ pub const Adapter = struct {
             .window_chrome_refresh_fn = windowChromeRefresh,
             .window_chrome_control_fn = windowChromeControl,
             .register_notification_text_fn = registerNotificationText,
+            .display_language_fn = displayLanguage,
             .open_external_url_fn = openExternalUrl,
             .open_directory_fn = openDirectory,
             .now_fn = now,
@@ -589,11 +591,15 @@ pub const Adapter = struct {
     ) void {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return));
         self.window.setNotificationText(table.*);
-        if (table.locale) |locale| @import("app_logging").rendererLanguage(switch (locale) {
-            .@"zh-CN" => .@"zh-CN",
-            .@"en-US" => .@"en-US",
-            .pseudo => .@"en-XA",
-        });
+    }
+
+    fn displayLanguage(_: ?*anyopaque, locale: bridge_api.notification_text.Locale) void {
+        const tag = switch (locale) {
+            .@"en-US" => "en-US",
+            .@"zh-CN" => "zh-CN",
+            .pseudo => "en-XA",
+        };
+        logging.record(.@"bridge.display_language", .{ .language = logging.LanguageTag.init(tag) });
     }
 
     fn wake(context: ?*anyopaque) anyerror!void {

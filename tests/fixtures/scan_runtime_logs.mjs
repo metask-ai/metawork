@@ -22,7 +22,7 @@ async function records(role) {
       assert(["info", "warn", "error"].includes(row.level));
       let privacyInput = line;
       if (row.event === "log.header") {
-        assert.equal(row.fields.ui_language, "zh-CN");
+        assert.equal(row.fields.ui_language, process.argv[3]);
         // WebView2's four-part runtime version may look like an IPv4 address.
         // Validate its own grammar before scanning the rest of the record.
         if (role === "ui" && process.platform === "darwin")

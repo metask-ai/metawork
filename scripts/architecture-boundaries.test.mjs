@@ -3666,16 +3666,17 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/platform.zig"],
   );
-  const versionProbe = "src/native_sdk_compat/logging_windows.zig";
-  assert.deepEqual(externSymbols(read(versionProbe), ["kernel32", "ole32"]), [
+  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
+  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
     "CoTaskMemFree",
     "FreeLibrary",
     "GetProcAddress",
+    "GetUserPreferredUILanguages",
     "LoadLibraryExW",
   ]);
   assert.deepEqual(
     zigFiles("src/").filter((file) =>
-      read(file).includes('@import("webview_version")'),
+      read(file).includes('@import("windows_logging")'),
     ),
     ["src/app/logging.zig"],
   );

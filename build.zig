@@ -2078,7 +2078,7 @@ fn wireAgentCore(
         app_logging.linkFramework("AppKit", .{});
         app_logging.linkFramework("WebKit", .{});
     } else if (target.result.os.tag == .windows) {
-        app_logging.addAnonymousImport("webview_version", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
+        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
         app_logging.linkSystemLibrary("ole32", .{});
     }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);

@@ -61,16 +61,6 @@ pub const Engine = struct {
     finished: std.Io.Event = .unset,
     thread: std.Thread = undefined,
 
-    language: Atomic(log.StartupLanguage) = .init(.unset),
-    startup_header: ?*const fn (log.Process, ?log.StartupLanguage) log.Fields = null,
-    startup_wake: std.Io.Event = .unset,
-    shutting_down: Atomic(bool) = .init(false),
-
-    pub fn rendererLanguage(self: *Engine, locale: log.StartupLanguage) void {
-        if (self.language.cmpxchgStrong(.unset, locale, .release, .monotonic) == null)
-            self.startup_wake.set(self.io);
-    }
-
     pub fn init(self: *Engine, io: std.Io, directory: []const u8, process: log.Process, session: log.Session, header: log.Fields) !void {
         if (directory.len > self.directory.len or process == .renderer) return error.InvalidOptions;
         self.* = .{ .io = io, .dir_len = directory.len, .process = process, .session = session, .header = header };
@@ -131,9 +121,6 @@ pub const Engine = struct {
     /// Wait only for admissions preceding this call. The worker stays live
     /// for later owner teardown if the SDK returns to the composition root.
     pub fn flush(self: *Engine, deadline: std.Io.Clock.Timestamp) void {
-        // The SDK may terminate the process as soon as its stop callback returns.
-        self.shutting_down.store(true, .release);
-        self.startup_wake.set(self.io);
         const target = self.tail.load(.acquire);
         while (self.head.load(.acquire) < target) {
             const now = std.Io.Clock.Timestamp.now(self.io, deadline.clock);
@@ -147,7 +134,6 @@ pub const Engine = struct {
     /// storage alive until process exit; a test can wait again and join it.
     pub fn finish(self: *Engine, deadline: std.Io.Clock.Timestamp) bool {
         self.stop.store(true, .release);
-        self.startup_wake.set(self.io);
         self.wake.set(self.io);
         while (!self.finished.isSet()) {
             if (std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return false;
@@ -166,7 +152,6 @@ pub const Engine = struct {
         var backoff: i64 = 100;
         while (true) {
             self.wake.reset();
-            if (self.startup_header != null) self.startup_wake.reset();
             self.drainLoss(&loss);
             const now = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             const head = self.head.load(.monotonic);
@@ -176,17 +161,7 @@ pub const Engine = struct {
                 if (files.pump(&loss, if (ready) &slot.entry else null)) |_| {
                     backoff = 100;
                     retry_at = 0;
-                } else |err| {
-                    if (err == error.AwaitingLanguage) {
-                        // Keep admitted events in the bounded queue until first paint.
-                        // Only the child needs to poll for the other writer's publication.
-                        if (self.process == .ui) {
-                            self.startup_wake.waitUncancelable(self.io);
-                        } else {
-                            self.startup_wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(100) } }) catch {};
-                        }
-                        continue;
-                    }
+                } else |_| {
                     files.close();
                     retry_at = now + backoff;
                     backoff = @min(backoff * 2, 10_000);
@@ -230,7 +205,7 @@ const Files = struct {
         self.dir = null;
     }
 
-    fn openDir(self: *Files) !void {
+    fn open(self: *Files) !void {
         const e = self.engine;
         if (self.dir == null) {
             self.dir = try std.Io.Dir.cwd().createDirPathOpen(e.io, e.directory[0..e.dir_len], .{
@@ -239,11 +214,6 @@ const Files = struct {
             });
             clean(e.io, self.dir.?, retain_bytes) catch {};
         }
-    }
-
-    fn open(self: *Files) !void {
-        const e = self.engine;
-        try self.openDir();
         if (self.file == null) {
             const file = try self.dir.?.createFile(e.io, self.name(), .{ .read = true, .truncate = false, .resolve_beneath = true });
             self.file = file;
@@ -276,42 +246,7 @@ const Files = struct {
         self.started = false;
     }
 
-    fn startupLanguage(self: *Files) !?log.StartupLanguage {
-        const e = self.engine;
-        var packet: [@sizeOf(log.Session) + 1]u8 = undefined;
-        if (e.process == .ui) {
-            const language = e.language.load(.acquire);
-            if (language == .unset) return null;
-            try self.openDir();
-            packet[0..e.session.len].* = e.session;
-            packet[e.session.len] = @intFromEnum(language);
-            var file = try self.dir.?.createFileAtomic(e.io, "startup.locale", .{ .replace = true });
-            defer file.deinit(e.io);
-            try file.file.writeStreamingAll(e.io, &packet);
-            try file.replace(e.io);
-            return language;
-        }
-        try self.openDir();
-        const data = self.dir.?.readFile(e.io, "startup.locale", &packet) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        if (data.len != packet.len or !std.mem.eql(u8, packet[0..e.session.len], &e.session)) return null;
-        const language = std.enums.fromInt(log.StartupLanguage, packet[e.session.len]) orelse return null;
-        return if (language == .unset) null else language;
-    }
-
     fn pump(self: *Files, loss: *Loss, entry: ?*const Entry) !void {
-        const e = self.engine;
-        if (e.startup_header) |makeHeader| {
-            // Read the shutdown flags before sampling the locale. A signal
-            // arriving during the sample wakes the next pass through the gate.
-            const closing = e.stop.load(.acquire) or e.shutting_down.load(.acquire);
-            const language = try self.startupLanguage();
-            if (language == null and !closing) return error.AwaitingLanguage;
-            e.header = makeHeader(e.process, language);
-            e.startup_header = null;
-        }
         try self.open();
         if (!self.started or self.size == 0) try self.writeMeta(.@"log.header", self.engine.header, 0);
         if (loss.count != 0) {
@@ -484,15 +419,13 @@ test "rotation only across the boundary starts an archive successor with a heade
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "\"seq\":4") != null);
 }
 
-test "both writers publish the rendered locale in the first bytes and preserve them across rotation" {
+test "both writers publish the system language in the first bytes and preserve them across rotation" {
     const io = std.testing.io;
     const id: log.Session = @splat(1);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    // A child that starts before first paint may see the previous launch's marker.
-    try tmp.dir.writeFile(io, .{ .sub_path = "startup.locale", .data = &([_]u8{2} ** 16 ++ [_]u8{@intFromEnum(log.StartupLanguage.@"en-US")}) });
     const Check = struct {
         var original: std.Io = undefined;
         var first_bytes: [log.max_line]u8 = undefined;
@@ -509,9 +442,6 @@ test "both writers publish the rendered locale in the first bytes and preserve t
                 writes_at_zero += 1;
             }
             return n;
-        }
-        fn header(_: log.Process, locale: ?log.StartupLanguage) log.Fields {
-            return log.Fields.init(.{ .ui_language = locale });
         }
         fn firstLine(dir: std.Io.Dir, name: []const u8, buffer: []u8) ![]const u8 {
             const data = try dir.readFile(std.testing.io, name, buffer);
@@ -531,22 +461,16 @@ test "both writers publish the rendered locale in the first bytes and preserve t
     defer for (&writers) |*files| files.close();
     var loss: Loss = .{};
     for (&writers, [_]log.Process{ .ui, .execution }) |*files, process| {
-        try files.engine.init(observed_io, path, process, id, log.Fields.init(.{}));
-        files.engine.startup_header = Check.header;
-        try std.testing.expectError(error.AwaitingLanguage, files.pump(&loss, null));
-        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, files.name(), .{}));
+        try files.engine.init(observed_io, path, process, id, log.Fields.init(.{ .ui_language = log.LanguageTag.init("fr-CA") }));
     }
-    try std.testing.expectEqual(0, Check.writes_at_zero);
-    ui.rendererLanguage(.@"zh-CN");
     const entry: Entry = .{ .event = "app.started", .level = .info, .tid = 1, .ts = 10, .fields = log.Fields.init(.{}) };
     for (&writers) |*files| {
         try files.pump(&loss, null);
         var initial_buf: [log.max_line]u8 = undefined;
         const initial = try Check.firstLine(tmp.dir, files.name(), &initial_buf);
         try std.testing.expectEqualSlices(u8, Check.first_bytes[0..Check.length], initial);
-        try std.testing.expect(std.mem.indexOf(u8, initial, "\"ui_language\":\"zh-CN\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, initial, "\"ui_language\":\"fr-CA\"") != null);
         var buf: [log.max_line]u8 = undefined;
-        ui.rendererLanguage(.@"en-US");
         try files.pump(&loss, &entry);
         try std.testing.expectEqualSlices(u8, initial, try Check.firstLine(tmp.dir, files.name(), &buf));
 
@@ -556,7 +480,7 @@ test "both writers publish the rendered locale in the first bytes and preserve t
         var rotated_buf: [log.max_line]u8 = undefined;
         const rotated = try Check.firstLine(tmp.dir, files.name(), &rotated_buf);
         try std.testing.expectEqualSlices(u8, Check.first_bytes[0..Check.length], rotated);
-        try std.testing.expect(std.mem.indexOf(u8, rotated, "\"ui_language\":\"zh-CN\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rotated, "\"ui_language\":\"fr-CA\"") != null);
         try files.pump(&loss, &entry);
         try std.testing.expectEqualSlices(u8, rotated, try Check.firstLine(tmp.dir, files.name(), &buf));
         var it = tmp.dir.iterate();
@@ -637,6 +561,15 @@ test "blocked filesystem, disk full, recovery and bounded finish" {
     try engine.start();
     engine.sink().record(.info, .@"app.started", .{});
     try std.testing.expect(engine.finish(testDeadline(io, 1000)));
+}
+
+test "language fields preserve well-formed bounded tags and redact invalid input" {
+    const longest = "x-12345678-abcdefgh-12345678-abcdef";
+    try std.testing.expectEqual(log.LanguageTag.max_bytes, longest.len);
+    for ([_][]const u8{ "en-US", "zh-Hant-TW", "es-419", "de-CH-1901", "i-klingon", "en-u-ca-gregory", longest }) |value|
+        try std.testing.expectEqualStrings(value, log.LanguageTag.init(value).bytes());
+    for ([_][]const u8{ "", longest ++ "g", "en_US", "-en", "en--US", "123", "en-", "en-a", "en-x", "en-中文", "en-u-ca-u-xx", "sl-rozaj-ROZAJ", "en-abcdefghi" }) |value|
+        try std.testing.expectEqualStrings("{\"language\":\"invalid\"}", log.Fields.init(.{ .language = log.LanguageTag.init(value) }).json());
 }
 
 test "dedicated fields encode public facts without the original path or endpoint" {

@@ -1935,6 +1935,42 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
     try std.testing.expectEqual(.started, try composition.mcp_management.?.applyConfiguration(.retry_all));
 }
 
+test "SDK consumption writes both startup logs before a Renderer or peer exists" {
+    const io = std.testing.io;
+    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const expected = logging.systemLanguage(&language_buffer).bytes();
+    try std.testing.expect(!std.mem.eql(u8, expected, "invalid"));
+    inline for (.{ .ui, .execution }, [_][]const u8{ "ui.log", "execution.log" }) |role, name| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        logging.install(role, .{ .directory = path, .session = logging.newSession(io) });
+        defer logging.close(logging.deadline(io, 1000));
+        const until = logging.deadline(io, 2000);
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const bytes = tmp.dir.readFile(io, name, &buf) catch |err| switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+            var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+            if (lines.next()) |first| {
+                if (lines.next()) |second| {
+                    const header = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first, .{});
+                    defer header.deinit();
+                    try std.testing.expectEqualStrings("log.header", header.value.object.get("event").?.string);
+                    try std.testing.expectEqualStrings(expected, header.value.object.get("fields").?.object.get("ui_language").?.string);
+                    try std.testing.expect(std.mem.indexOf(u8, second, "\"app.started\"") != null);
+                    break;
+                }
+            }
+            if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, until)) return error.LogNotWritten;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+}
+
 test "SDK consumption records a tray quit before the shutdown callback returns" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1964,8 +2000,6 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
     logging.flush(logging.deadline(io, 1000));
     const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
     defer std.testing.allocator.free(bytes);
-    // This host-only fixture stops before a Renderer has ever chosen a locale.
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"ui_language\":null") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);

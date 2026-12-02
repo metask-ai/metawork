@@ -27,6 +27,14 @@ void metawork_end_menu_observation(void *token) {
 
 bool metawork_native_menu_quit(void) { return menuQuit; }
 
+size_t metawork_preferred_language(char *buffer, size_t size) {
+    @autoreleasepool {
+        NSString *language = NSLocale.preferredLanguages.firstObject;
+        if (![language getCString:buffer maxLength:size encoding:NSASCIIStringEncoding]) return 0;
+        return strlen(buffer);
+    }
+}
+
 size_t metawork_webkit_version(char *buffer, size_t size) {
     @autoreleasepool {
         NSBundle *webkit = [NSBundle bundleForClass:[WKWebView class]];

@@ -2,8 +2,6 @@ const std = @import("std");
 const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
-// The numeric values are shared with execution children through the session marker.
-pub const StartupLanguage = enum(u8) { unset, @"en-US", @"zh-CN", @"en-XA" };
 pub const Process = enum { ui, execution, renderer };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -12,6 +10,7 @@ pub const max_line = 4096;
 pub const Event = enum {
     @"log.header",
     @"log.dropped",
+    @"bridge.display_language",
     @"app.started",
     @"app.exited",
     @"app.shutdown_received",
@@ -68,6 +67,70 @@ pub const Version = struct {
         if (value.len == 0 or value.len > 96 or !std.ascii.isDigit(value[0])) return null;
         for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '+') return null;
         return .{ .value = .init(value) };
+    }
+};
+
+pub const LanguageTag = struct {
+    value: CheckedText,
+    pub const max_bytes = 35;
+
+    pub fn init(text: []const u8) LanguageTag {
+        return .{ .value = .init(if (wellFormed(text)) text else "invalid") };
+    }
+
+    pub fn bytes(self: LanguageTag) []const u8 {
+        return self.value.bytes();
+    }
+
+    fn alphabetic(s: []const u8) bool {
+        for (s) |c| if (!std.ascii.isAlphabetic(c)) return false;
+        return true;
+    }
+
+    // RFC 5646 section 2.1. Validate syntax without a registry lookup.
+    fn wellFormed(text: []const u8) bool {
+        if (text.len == 0 or text.len > max_bytes) return false;
+        var parts: [(max_bytes + 1) / 2][]const u8 = undefined;
+        var count: usize = 0;
+        var split = std.mem.splitScalar(u8, text, '-');
+        while (split.next()) |part| {
+            if (part.len == 0 or part.len > 8) return false;
+            for (part) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+            parts[count] = part;
+            count += 1;
+        }
+        const primary = parts[0];
+        if (std.ascii.eqlIgnoreCase(primary, "x")) return count > 1;
+        // Irregular grandfathered tags are the exceptions to the grammar below.
+        for ([_][]const u8{ "en-GB-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon", "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-BE-FR", "sgn-BE-NL", "sgn-CH-DE" }) |tag|
+            if (std.ascii.eqlIgnoreCase(tag, text)) return true;
+        if (primary.len < 2 or !alphabetic(primary)) return false;
+        var i: usize = 1;
+        if (primary.len <= 3) {
+            while (i < count and i <= 3 and parts[i].len == 3 and alphabetic(parts[i])) i += 1;
+        }
+        if (i < count and parts[i].len == 4 and alphabetic(parts[i])) i += 1;
+        if (i < count) {
+            const region = parts[i];
+            if ((region.len == 2 and alphabetic(region)) or (region.len == 3 and
+                std.ascii.isDigit(region[0]) and std.ascii.isDigit(region[1]) and std.ascii.isDigit(region[2]))) i += 1;
+        }
+        const first_variant = i;
+        while (i < count and (parts[i].len >= 5 or (parts[i].len == 4 and std.ascii.isDigit(parts[i][0])))) : (i += 1) {
+            for (parts[first_variant..i]) |prior| if (std.ascii.eqlIgnoreCase(prior, parts[i])) return false;
+        }
+        var extensions = std.StaticBitSet(128).initEmpty();
+        while (i < count) {
+            const singleton = parts[i];
+            if (singleton.len != 1) return false;
+            const key = std.ascii.toLower(singleton[0]);
+            i += 1;
+            if (key == 'x') return i < count;
+            if (extensions.isSet(key) or i == count or parts[i].len == 1) return false;
+            extensions.set(key);
+            while (i < count and parts[i].len > 1) i += 1;
+        }
+        return true;
     }
 };
 
@@ -198,7 +261,7 @@ pub const Fields = struct {
             .optional => if (value) |present| try writeValue(stream, present, cap) else try stream.write(null),
             .@"struct" => {
                 if (T == Legacy) return writeText(stream, value.value, cap);
-                if (T == Version or T == RequestId) return writeText(stream, value.value.bytes(), cap);
+                if (T == Version or T == LanguageTag or T == RequestId) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
                 if (T == PathFeatures or T == HttpSummary or T == Model) {
                     try stream.beginObject();
