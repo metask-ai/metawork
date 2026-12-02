@@ -53,6 +53,7 @@ fn runFixture(root: []const u8, class: plan.Class, nonce: []const u8) !std.proce
     );
     defer environment.deinit();
     try environment.put(plan.root_variable, root);
+    if (class == .sdk_panic) try environment.put("NATIVE_SDK_LOG_DIR", root);
     try environment.put(plan.nonce_variable, nonce);
     try environment.put(plan.class_variable, @tagName(class));
     const arguments = [_][]const u8{path};
@@ -291,4 +292,15 @@ test "the instance marker reports one unclean exit and then stops" {
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(std.testing.io, report_path, .{}),
     );
+}
+
+test "SDK panic capture still writes its final report with runtime trace off" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const root = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try expectFaulted(try runFixture(root, .sdk_panic, &mintNonce()));
+    const report = try directory.dir.readFileAlloc(std.testing.io, "last-panic.txt", std.testing.allocator, .limited(2048));
+    defer std.testing.allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "logging fixture panic") != null);
 }

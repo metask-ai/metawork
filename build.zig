@@ -94,6 +94,20 @@ pub fn build(b: *std.Build) void {
         wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks)
     else
         modules;
+    const logging = existingImport(test_modules.app, "app_logging");
+    const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
+    const engine_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(logging, "metawork_log_engine") }));
+    log_step.dependOn(&engine_tests.step);
+    const invalid = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    invalid.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const negative = b.addObject(.{ .name = "log-runtime-string", .root_module = invalid });
+    negative.expect_errors = .{ .contains = "error: runtime strings are not log fields; use a dedicated constructor" };
+    log_step.dependOn(&negative.step);
+    artifacts.tests.step.dependOn(log_step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -721,6 +735,8 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app_fault.optimize,
         .link_libc = bundle.link_libc,
     });
+    fault_capture_fixture_module.addImport("native_sdk", existingImport(test_modules.app, "native_sdk"));
+    fault_capture_fixture_module.addImport("metawork_app", test_modules.app);
     fault_capture_fixture_module.addImport("app_fault", test_modules.app_fault);
     const fault_capture_fixture = b.addExecutable(.{
         .name = "metawork-fault-capture-fixture",
@@ -772,6 +788,8 @@ pub fn build(b: *std.Build) void {
     execution_link_fixture_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_fixture_module.addImport("app_execution_server", test_modules.app_execution_server);
     execution_link_fixture_module.addImport("metawork_agent_link", test_modules.agent_link);
+    execution_link_fixture_module.addImport("app_logging", logging);
+    execution_link_fixture_module.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
     execution_link_fixture_module.addImport("app_fault", test_modules.app_fault);
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
@@ -794,6 +812,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("app_fault", test_modules.app_fault);
     const execution_link_tests_run = b.addRunArtifact(b.addTest(.{
         .name = "metawork-execution-link",
@@ -807,6 +826,7 @@ pub fn build(b: *std.Build) void {
         else
             "metawork-execution-link-fixture",
     ));
+    execution_link_tests_run.setEnvironmentVariable("METAWORK_LOG_SCAN", b.pathFromRoot("tests/fixtures/scan_runtime_logs.mjs"));
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_VERSION", "fixture-0");
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_DIGEST", "1");
     artifacts.tests.step.dependOn(&execution_link_tests_run.step);

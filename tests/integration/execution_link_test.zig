@@ -898,11 +898,35 @@ test "nothing of a dead execution process is left once its Session is released" 
 }
 
 test "a Task idle when its process dies is given up, and its next message starts a new process" {
+    const logging = @import("app_logging");
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const launch: logging.Launch = .{ .directory = directory, .session = logging.newSession(io) };
+    logging.install(.ui, launch);
+    {
+        defer logging.finish(.normal, logging.deadline(io, 1000));
+        try restartWithLogging(launch);
+    }
+    const script = try std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_LOG_SCAN");
+    defer allocator.free(script);
+    const scan = try std.process.run(allocator, io, .{ .argv = &.{ "node", script, directory } });
+    defer allocator.free(scan.stdout);
+    defer allocator.free(scan.stderr);
+    if (scan.term != .exited or scan.term.exited != 0) {
+        std.debug.print("{s}", .{scan.stderr});
+        return error.LogScanFailed;
+    }
+}
+
+fn restartWithLogging(launch: @import("app_logging").Launch) !void {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
-    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--log-http-failure" }, fixture_message_limits, null);
+    owner.options.logging = launch;
     defer owner.deinit();
     // A checkpoint store and history, so the Run's checkpoint is exported
     // across the link and committed, and the next message has something to
@@ -924,7 +948,7 @@ test "a Task idle when its process dies is given up, and its next message starts
         configuration.directories.canonical_user_home = home;
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
         defer control.deinit();
-        const task_id = try createRunningTask(&control, "Say something short");
+        const task_id = try createRunningTask(&control, "private-log-sentinel test@example.invalid https://fixture.invalid/ +14155550117 Bearer sk-fixture-secret C:\\Users\\fixture");
         try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
         var waited_for_checkpoint: u64 = 0;
         while (control.testTask(task_id).?.durable.checkpoint == null) : (waited_for_checkpoint += wait_tick_ms) {
