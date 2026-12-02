@@ -8159,10 +8159,11 @@ test("App pages through all retained history while keeping the current Run live"
   await publishAppFixture(fixture);
   await screen.findByText("Current Run still receives live output");
   assert.ok(screen.getByText("History input 1"));
+  // The old page stays visible until the revision notification is consumed.
+  source.runs[0].output.response = "Oldest response in the new history epoch";
   fixture.snapshot.historyEpoch = "2";
   await publishAppFixture(fixture);
-  for (const id of [1, 5, 9, 16])
-    await screen.findByText(`History input ${id}`);
+  await screen.findByText("Oldest response in the new history epoch");
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const fetchSnapshot = BridgeClient.prototype.fetchSnapshot;
   const oldestPage = Promise.withResolvers();
@@ -8174,7 +8175,10 @@ test("App pages through all retained history while keeping the current Run live"
     "fetchSnapshot",
     async function (scope) {
       const snapshot = await fetchSnapshot.call(this, scope);
-      if (scope.beforeRunId === "5" && snapshot.revision === updateRevision) {
+      if (
+        snapshot.revision === updateRevision &&
+        snapshot.historyPage?.runs.some((run) => run.id === "1")
+      ) {
         oldestPageRequested = true;
         await oldestPage.promise;
       }
@@ -8194,16 +8198,6 @@ test("App pages through all retained history while keeping the current Run live"
     within(
       document.querySelector(`[data-run-id="${updatedRun.id}"]`),
     ).getByRole("button", { name: /File changes.*Review changes/ });
-  // The updated Run's file changes are asserted below, once the oldest page
-  // has arrived, and not here. The mock holds that page's read until it is
-  // resolved further down, and the comment above states the design this test
-  // is built on: the reading goal needs the oldest page before the loaded
-  // interval is restored. Reading the update through that hold expects it to
-  // bypass the very serialization that sentence describes, which it does only
-  // when the publish happens to land first -- it did so reliably enough on
-  // `main` to pass, and not on this branch, which changes how many passes
-  // follow a publish. Five full-suite runs are clean without this read, under
-  // heavier load than the runs that failed with it.
   assert.equal(screen.queryByText("History input 1"), null);
   assert.equal(
     document.querySelector(".conversation-history-loading").textContent,
