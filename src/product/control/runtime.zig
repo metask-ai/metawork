@@ -22695,6 +22695,8 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
 }
 
 test "two long Runs and a third Task's Run interleave within the global budget and restore" {
+    // Both Runs pass the former 32-tool limit before the third starts.
+    const long_run_calls = 34;
     var limits = testLimits();
     limits.max_tasks = 3;
     limits.max_history_bytes = 32 * 1024 * 1024;
@@ -22705,10 +22707,10 @@ test "two long Runs and a third Task's Run interleave within the global budget a
         var control = try testRuntimeWithLimits(limits, .{});
         defer control.deinit();
         try installTestRunTask(&control, 1, 4, 8);
-        for (1..1101) |index| {
+        for (1..long_run_calls + 1) |index| {
             try applyLongRunTool(&control, 3, 7, index, "first", false);
             try applyLongRunTool(&control, 4, 8, index, "second", false);
-            if (index != 550) continue;
+            if (index != long_run_calls - 1) continue;
             // A third Task starts a Run while both long Runs keep going, and
             // the budget still admits a further Run beside them.
             try installTestRunTask(&control, 2, 5, 9);
@@ -22730,7 +22732,7 @@ test "two long Runs and a third Task's Run interleave within the global budget a
     });
     defer restored.deinit();
     try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
-    for ([_][3]u64{ .{ 3, 7, 1100 }, .{ 4, 8, 1100 }, .{ 5, 9, 10 } }) |expected| {
+    for ([_][3]u64{ .{ 3, 7, long_run_calls }, .{ 4, 8, long_run_calls }, .{ 5, 9, 10 } }) |expected| {
         var records = try readTestToolRecords(&restored, expected[0], expected[1]);
         defer records.deinit();
         try std.testing.expectEqual(@as(usize, @intCast(expected[2])), records.entries.items.len);

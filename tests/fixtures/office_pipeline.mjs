@@ -49,7 +49,7 @@ function command() {
   if (mode === "bash-write")
     return "echo updated > existing.txt; echo created > created.txt";
   if (mode === "bash-background") return "echo done > background.txt";
-  if (["long-run", "slow-stop"].includes(mode))
+  if (mode === "slow-stop")
     return process.platform === "win32"
       ? windowsPowerShell(`[Console]::Write('round-${requests}')`)
       : `printf 'round-${requests}'`;
@@ -247,7 +247,7 @@ const server = createServer(async (request, response) => {
       response.on("close", () => clearTimeout(timer));
       return;
     }
-    if (["long-run", "slow-stop"].includes(mode)) {
+    if (mode === "slow-stop") {
       if (requests > 1) {
         if (results.length !== 1 || results[0].is_error)
           throw Error("missing long-run tool result");
@@ -255,14 +255,14 @@ const server = createServer(async (request, response) => {
         if (result.exit_code !== 0 || result.stdout !== `round-${requests - 1}`)
           throw Error("long-run tool result mismatch");
       }
-      const lastRequest = mode === "slow-stop" ? 501 : 41;
+      const lastRequest = 501;
       if (requests === lastRequest) {
         response.writeHead(200, { "content-type": "text/event-stream" });
         return response.end(protocolTextSse("anthropic", "Long run completed."));
       }
       if (requests > lastRequest) throw Error("unexpected long-run replay");
     }
-    if (results.length && !["long-run", "slow-stop"].includes(mode)) {
+    if (results.length && mode !== "slow-stop") {
       const failed = ["nonzero", "missing-environment", "stale-entry", "unreachable-preparation", "deny"].includes(mode);
       const result = results.at(-1);
       if (mode === "deny") {
