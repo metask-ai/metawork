@@ -2717,12 +2717,8 @@ test "old Schedule canonical is quarantined before bootstrap installs the empty 
     var count: usize = 0;
     while (try it.next(std.testing.io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".quarantine")) continue;
-        var file = try dir.openFile(std.testing.io, entry.name, .{});
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
-        defer file.close(std.testing.io);
-        var bytes: [retired_schedule_bytes.len]u8 = undefined;
-        try std.testing.expectEqual(bytes.len, try file.readPositionalAll(std.testing.io, &bytes, 0));
-        try std.testing.expectEqualStrings(retired_schedule_bytes, &bytes);
+        var bytes: [retired_schedule_bytes.len + 1]u8 = undefined;
+        try std.testing.expectEqualStrings(retired_schedule_bytes, try dir.readFile(std.testing.io, entry.name, &bytes));
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), count);
