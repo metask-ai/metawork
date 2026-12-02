@@ -1,6 +1,7 @@
 //! Workspace-owned Automatic Workspace root configuration and file store.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const automatic_root = @import("product_workspace_automatic_root");
 
@@ -352,7 +353,8 @@ pub const FileStore = struct {
         allocator: std.mem.Allocator,
     ) FileStoreError!?[]u8 {
         if (self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
-        var file = self.dir.openFile(
+        const file = no_follow_file.open(
+            self.dir,
             self.io,
             file_name,
             .{ .follow_symlinks = false, .resolve_beneath = true },
@@ -360,7 +362,6 @@ pub const FileStore = struct {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;
@@ -862,12 +863,12 @@ test "automatic root file recovery quarantines exact prior canonical bytes" {
         }
     }
     const name = quarantine_name orelse return error.TestExpectedEqual;
-    var quarantine = try tmp.dir.openFile(
+    const quarantine = try no_follow_file.open(
+        tmp.dir,
         std.testing.io,
         name,
         .{ .follow_symlinks = false },
     );
-    if (builtin.os.tag == .windows) quarantine.flags.nonblocking = true;
     defer quarantine.close(std.testing.io);
     var bytes: [previous.len]u8 = undefined;
     try std.testing.expectEqual(
@@ -966,12 +967,12 @@ test "failed automatic root restore remains fail closed without a pending marker
         }
     }
     const name = quarantine_name orelse return error.TestExpectedEqual;
-    var quarantine = try tmp.dir.openFile(
+    const quarantine = try no_follow_file.open(
+        tmp.dir,
         std.testing.io,
         name,
         .{ .follow_symlinks = false },
     );
-    if (builtin.os.tag == .windows) quarantine.flags.nonblocking = true;
     defer quarantine.close(std.testing.io);
     var bytes: [previous.len]u8 = undefined;
     try std.testing.expectEqual(

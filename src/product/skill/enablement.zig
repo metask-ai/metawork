@@ -1,6 +1,7 @@
 //! Product Skill enablement policy and durable user/Workspace overrides.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub const schema_version: u8 = 1;
@@ -311,14 +312,13 @@ pub const FileStore = struct {
     }
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
-        var file = self.dir.openFile(self.io, file_name, .{
+        const file = no_follow_file.open(self.dir, self.io, file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;

@@ -1,5 +1,6 @@
 //! Product recovery exercised through the real Application-owned file capability.
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const configuration = @import("mcp_configuration");
 const platform = @import("mcp_platform");
@@ -31,9 +32,8 @@ test "quarantine resumes before and after each rename and preserves exact compan
             if (count == fail_at and after) return error.WriteFailed;
         }
         fn expectBytes(dir: std.Io.Dir, name: []const u8, expected: []const u8) !void {
-            var file = try dir.openFile(std.testing.io, name, .{ .follow_symlinks = false });
+            const file = try no_follow_file.open(dir, std.testing.io, name, .{ .follow_symlinks = false });
             defer file.close(std.testing.io);
-            if (builtin.os.tag == .windows) file.flags.nonblocking = true;
             var bytes: [256]u8 = undefined;
             try std.testing.expectEqual(expected.len, try file.length(std.testing.io));
             const length = try file.readPositionalAll(std.testing.io, bytes[0..expected.len], 0);

@@ -5,6 +5,7 @@
 //! bytes nor a separate platform locator enter this registry or its views.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
 
@@ -1290,14 +1291,13 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) (FileStoreError || std.mem.Allocator.Error)!?[]u8 {
-        var file = self.dir.openFile(self.io, store_file_name, .{
+        const file = no_follow_file.open(self.dir, self.io, store_file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length > max_store_bytes) return error.TooLarge;
