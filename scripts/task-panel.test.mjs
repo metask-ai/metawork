@@ -8164,6 +8164,8 @@ test("App pages through all retained history while keeping the current Run live"
   fixture.snapshot.historyEpoch = "2";
   await publishAppFixture(fixture);
   await screen.findByText("Oldest response in the new history epoch");
+  for (const id of [1, 5, 9, 16])
+    assert.ok(screen.getByText(`History input ${id}`));
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const fetchSnapshot = BridgeClient.prototype.fetchSnapshot;
   const oldestPage = Promise.withResolvers();
@@ -8189,8 +8191,8 @@ test("App pages through all retained history while keeping the current Run live"
   updatedRun.contentVersion = "2";
   updatedRun.fileChanges = { observation: "complete", changes: [fileChange()] };
   await publishAppFixture(fixture);
-  // Run 6 arrives on an intermediate page; the saved reading goal still
-  // requires the oldest page before the full loaded interval is restored.
+  // A change to Run 6 can shift the page boundaries. Hold the page with
+  // Run 1 until the loading state and the live Run have been checked.
   await waitFor(() => assert.equal(oldestPageRequested, true), {
     timeout: 5_000,
   });
