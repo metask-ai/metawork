@@ -12297,6 +12297,8 @@ test "Task model binding plan answers projection and admission from one table" {
         .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{}) }, .expected = .rebind },
         .{ .declared = &.{}, .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{}) }, .expected = .keep },
         .{ .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true } }, .{ .model = "other", .facts = .{ .image_input = true } } }, .facts = .{ .credential_generation = 9, .target = metask }, .expected = .keep },
+        // The independent vision request reads reasoning control at Run preparation.
+        .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .can_disable_reasoning = true }) }, .expected = .keep },
         // Token limits are part of the model's own declaration.
         .{ .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .max_input_tokens = 1_048_576 }) }, .expected = .rebind },
         .{ .declared = &.{ .{ .model = "m", .facts = .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 } }, .{ .model = "other", .facts = .{ .image_input = false } } }, .facts = .{ .credential_generation = 9, .target = change(metask, "declared", .{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 32_000 }) }, .expected = .rebind },

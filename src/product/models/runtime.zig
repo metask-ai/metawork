@@ -999,19 +999,30 @@ pub const Runtime = struct {
         _ = self.commitCandidate(&candidate, false, .bookkeeping);
     }
 
-    pub fn visionTarget(self: *Runtime, primary: contract.Target) ?contract.Target {
+    pub const VisionTarget = struct {
+        target: contract.Target,
+        can_disable_reasoning: bool,
+    };
+
+    pub fn visionTarget(self: *Runtime, primary: contract.Target) ?VisionTarget {
         self.assertMainThread();
         const source = contract.providerSourceId(primary.provider_id) orelse return null;
         if (std.mem.eql(u8, source, contract.metask_source_id)) {
             const catalog = if (self.metask.catalog) |*value| value else return null;
             const model = catalog.selectVisionModel() orelse return null;
             const protocol = catalog.modelProtocol(model) orelse return null;
-            return .{ .provider_id = primary.provider_id, .model = model, .protocol = protocol, .base_url = contract.metaskEndpoint(protocol) orelse return null };
+            return .{
+                .target = .{ .provider_id = primary.provider_id, .model = model, .protocol = protocol, .base_url = contract.metaskEndpoint(protocol) orelse return null },
+                .can_disable_reasoning = catalog.modelFacts(model).can_disable_reasoning,
+            };
         }
         const provider = findProviderView(self.registry.views(), source) orelse return null;
         if (!provider.enabled or provider.protocol != primary.protocol or !std.mem.eql(u8, provider.normalized_base_url, primary.base_url)) return null;
         for (provider.models) |model| if (model.metadata.capabilities.image_input == true)
-            return .{ .provider_id = primary.provider_id, .model = model.id, .protocol = primary.protocol, .base_url = primary.base_url };
+            return .{
+                .target = .{ .provider_id = primary.provider_id, .model = model.id, .protocol = primary.protocol, .base_url = primary.base_url },
+                .can_disable_reasoning = false,
+            };
         return null;
     }
 
@@ -3380,7 +3391,7 @@ test "vision target stays in its source and follows dialogue image capability an
     }
     const primary: contract.Target = .{ .provider_id = contract.metask_source_id, .protocol = .anthropic_messages, .model = "primary", .base_url = contract.metask_anthropic_messages_url };
     const first =
-        \\{"id":"first","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}}
+        \\{"id":"first","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}},"reasoning":{"disable":{"supported":true}}}}
     ;
     const media =
         \\{"id":"generation","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"input":{"image":{"supported":true}}}}
@@ -3392,14 +3403,17 @@ test "vision target stays in its source and follows dialogue image capability an
         });
         defer std.testing.allocator.free(entries);
         try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalogResponse(&runtime, "principal", entries));
-        try std.testing.expectEqualStrings(if (std.mem.eql(u8, flag, "true")) contract.metask_default_vision_model else "first", runtime.visionTarget(primary).?.model);
+        const vision = runtime.visionTarget(primary).?;
+        const preferred = std.mem.eql(u8, flag, "true");
+        try std.testing.expectEqualStrings(if (preferred) contract.metask_default_vision_model else "first", vision.target.model);
+        try std.testing.expectEqual(!preferred, vision.can_disable_reasoning);
         var custom = primary;
         custom.provider_id = "custom_provider:another-service";
         try std.testing.expect(runtime.visionTarget(custom) == null);
     }
     inline for (.{ first, media }) |entry| {
         try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalogResponse(&runtime, "principal", "{\"object\":\"list\",\"has_more\":false,\"data\":[" ++ entry ++ "]}"));
-        if (std.mem.eql(u8, entry, first)) try std.testing.expectEqualStrings("first", runtime.visionTarget(primary).?.model) else try std.testing.expect(runtime.visionTarget(primary) == null);
+        if (std.mem.eql(u8, entry, first)) try std.testing.expectEqualStrings("first", runtime.visionTarget(primary).?.target.model) else try std.testing.expect(runtime.visionTarget(primary) == null);
     }
 }
 

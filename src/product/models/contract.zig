@@ -141,6 +141,7 @@ pub const ModelCapabilities = struct {
     citations: ?bool = null,
     code_execution: ?bool = null,
     structured_outputs: ?bool = null,
+    can_disable_reasoning: ?bool = null,
     thinking: struct {
         supported: ?bool = null,
         adaptive: ?bool = null,
@@ -247,10 +248,10 @@ pub const CatalogFailure = struct {
 /// Whether the Metask source can resolve now, for the account it follows.
 pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };
 
-/// What a route states about one model's execution: its image input and its
-/// token limits. Null is no statement; an explicit false image input remains
-/// an authoritative declaration.
+/// What a route states about one model's execution. Null is no statement.
+/// An explicit false image input remains an authoritative declaration.
 pub const ModelFacts = struct {
+    can_disable_reasoning: bool = false,
     image_input: ?bool = null,
     /// The model's full context window, as Anthropic's `/v1/models` reports it.
     max_input_tokens: ?u64 = null,
@@ -259,11 +260,13 @@ pub const ModelFacts = struct {
     pub fn fromMetadata(metadata: ModelMetadata) ModelFacts {
         return .{
             .image_input = metadata.capabilities.image_input,
+            .can_disable_reasoning = metadata.capabilities.can_disable_reasoning == true,
             .max_input_tokens = metadata.max_input_tokens,
             .max_output_tokens = metadata.max_output_tokens,
         };
     }
 
+    /// A dialogue binding carries image input and token limits to AgentCore.
     pub fn known(self: ModelFacts) bool {
         return self.image_input != null or self.max_input_tokens != null or self.max_output_tokens != null;
     }

@@ -1388,7 +1388,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     const task = control.testTask(task_id).?;
     const first = image_product.task_api.testing.state_module.findRun(task.durable.runs, run_id).?;
     try std.testing.expectEqual(@as(u64, 165), first.usage.input_tokens);
-    try std.testing.expectEqual(@as(u64, 1033), first.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 8201), first.usage.output_tokens);
     try std.testing.expectEqual(@as(u64, 14), first.usage.cache_read_input_tokens);
     try std.testing.expectEqual(@as(u64, 6), first.usage.cache_creation_input_tokens);
     const expected_usage = first.usage;
@@ -1410,7 +1410,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     try expectVisionRun(&control, task_id, limited, .completed);
     const limited_record = image_product.task_api.testing.state_module.findRun(task.durable.runs, limited).?;
     try std.testing.expectEqual(@as(u64, 84), limited_record.usage.input_tokens);
-    try std.testing.expectEqual(@as(u64, 1027), limited_record.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 8195), limited_record.usage.output_tokens);
     try std.testing.expectEqual(@as(u64, 7), limited_record.usage.cache_read_input_tokens);
     try std.testing.expectEqual(@as(u64, 3), limited_record.usage.cache_creation_input_tokens);
     const held = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect and wait" });
@@ -1444,13 +1444,26 @@ test "ViewImage canonical Product image-only first turn survives a model change"
 
 const VisionBudgetFixture = struct {
     body: []const u8,
+    status: u16 = 200,
+    failure: ?agent.CompletionTransportError = null,
+    check_chat_disable: ?bool = null,
     requests: usize = 0,
 
     fn reply(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const probe: *@This() = @ptrCast(@alignCast(context.?));
         probe.requests += 1;
         if (std.mem.indexOf(u8, request.body, "\"Describe the image.\"") == null) return error.Unexpected;
-        return .{ .status = 200, .body = probe.body };
+        if (probe.check_chat_disable) |disable| {
+            const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.body, .{}) catch return error.Unexpected;
+            defer parsed.deinit();
+            const fields = parsed.value.object;
+            if (fields.get("max_completion_tokens").?.integer != 8192) return error.Unexpected;
+            if (fields.get("reasoning_effort")) |effort| {
+                if (!disable or !std.mem.eql(u8, effort.string, "none")) return error.Unexpected;
+            } else if (disable) return error.Unexpected;
+        }
+        if (probe.failure) |failure| return failure;
+        return .{ .status = probe.status, .body = probe.body };
     }
 
     fn read(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
@@ -1523,6 +1536,57 @@ test "ViewImage Gemini Run counts candidate and thought tokens once" {
     try VisionBudgetFixture.expectRunUsage("vision-usage-partial", .gemini_native, "https://fixture.example.test/v1beta/models",
         \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[{"text":"fixture reasoning","thought":true},{"text":"A tree"}]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":24,"thoughtsTokenCount":1000,"totalTokenCount":1105}}
     );
+}
+
+test "ViewImage requests the vision budget and only disables reasoning when declared" {
+    for ([_]bool{ false, true }) |disable| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fixture: VisionBudgetFixture = .{ .body =
+            \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
+        , .check_chat_disable = disable };
+        var input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+        input.can_disable_reasoning = disable;
+        var usage: agent.view_image.Usage = .{};
+        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+        try std.testing.expect(outcome == .described);
+        try std.testing.expectEqualStrings("A tree", outcome.described.description);
+        try std.testing.expect(!outcome.described.truncated);
+    }
+}
+
+test "ViewImage clips descriptions at a UTF-8 boundary within 32 KiB" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prefix = "x" ** (32 * 1024 - 1);
+    var fixture: VisionBudgetFixture = .{ .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"" ++ prefix ++ "树\"}}]}" };
+    const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+    var usage: agent.view_image.Usage = .{};
+    const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+    try std.testing.expectEqualStrings(prefix, outcome.described.description);
+    try std.testing.expect(outcome.described.truncated);
+}
+
+test "ViewImage returns bounded failure facts to the calling model" {
+    const Case = struct { status: u16 = 200, failure: ?agent.CompletionTransportError = null, body: []const u8 = "private provider detail", expected: []const u8 };
+    for ([_]Case{
+        .{ .status = 429, .expected = "{\"status\":\"provider_rejected\",\"http_status\":429,\"category\":\"rate_limited\"}" },
+        .{ .status = 503, .expected = "{\"status\":\"provider_rejected\",\"http_status\":503,\"category\":\"provider_failure\"}" },
+        .{ .failure = error.TlsFailed, .expected = "{\"status\":\"transport_failed\",\"stage\":\"tls\"}" },
+        .{ .failure = error.ReadFailed, .expected = "{\"status\":\"transport_failed\",\"stage\":\"read\"}" },
+        .{ .failure = error.ResponseTooLarge, .expected = "{\"status\":\"resource_limit\"}" },
+        .{ .body = "{", .expected = "{\"status\":\"malformed_response\"}" },
+        .{ .body = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"tool_calls\":[]}}]}", .expected = "{\"status\":\"unsupported_response\"}" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var fixture: VisionBudgetFixture = .{ .body = case.body, .status = case.status, .failure = case.failure };
+        const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+        var usage: agent.view_image.Usage = .{};
+        const outcome = agent.view_image.inspect(allocator, input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+        try std.testing.expectEqualStrings(case.expected, try std.json.Stringify.valueAlloc(allocator, outcome, .{}));
+    }
 }
 
 test "ViewImage distinguishes invalid arguments from input size limits" {

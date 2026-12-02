@@ -1617,6 +1617,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .read_fn = RecordingEffects.readVision,
         .credential = reader,
         .transport = transport,
+        .can_disable_reasoning = true,
         .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
     });
 
@@ -1629,7 +1630,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
-        "vision=vision:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
+        "vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
             "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;",
         effects.report[0..effects.report_len],
     );

@@ -155,6 +155,11 @@ pub const ImageRun = struct {
     renews_credential: bool,
 };
 
+pub const VisionRun = struct {
+    target: contract.view_image.Target,
+    can_disable_reasoning: bool,
+};
+
 pub const VideoRun = struct {
     endpoint: []const u8,
     source: []const u8,
@@ -447,7 +452,7 @@ fn MethodRequest(comptime method: Method) type {
             image: ?ImageRun,
             video: ?VideoRun,
             delivery: bool,
-            vision: ?contract.view_image.Target = null,
+            vision: ?VisionRun = null,
         },
         .begin_run, .cancel_prepared_run, .fail_ui_request_identity_contract => struct { run_id: u64 },
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },

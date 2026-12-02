@@ -302,7 +302,7 @@ const FakeRuntime = struct {
             const result = vision.read_fn(vision.context, std.heap.page_allocator, "shot.png", &cancel);
             if (result == .image) {
                 defer std.heap.page_allocator.free(result.image.bytes);
-                summary.print("vision={s}:{s}:{x};", .{ vision.target.model, @tagName(result.image.format), result.image.bytes }) catch {};
+                summary.print("vision={s}:{}:{s}:{x};", .{ vision.target.model, vision.can_disable_reasoning, @tagName(result.image.format), result.image.bytes }) catch {};
             }
         }
         exerciseEffects(&summary, stashed_image, stashed_delivery, stashed_video) catch {};

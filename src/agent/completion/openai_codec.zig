@@ -35,7 +35,8 @@ pub fn encode(
         .model = config.model,
         .messages = messages,
         .max_completion_tokens = request.max_output_tokens,
-    }, .{}) catch return error.OutOfMemory;
+        .reasoning_effort = if (request.disable_reasoning) @as(?[]const u8, "none") else null,
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     var encoded = try codec.EncodedRequest.init(allocator, config.base_url, body);
     errdefer encoded.deinit();
     try encoded.addHeader("content-type", "application/json", false);

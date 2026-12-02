@@ -17,6 +17,7 @@ const WireSystemInstruction = struct {
 
 const WireGenerationConfig = struct {
     maxOutputTokens: u64,
+    thinkingConfig: ?struct { thinkingBudget: u32 = 0 } = null,
 };
 
 pub fn encode(
@@ -36,23 +37,15 @@ pub fn encode(
             .parts = .{ .text = message.text, .parts = message.parts },
         };
     }
-    const body = if (request.system.len == 0)
-        std.json.Stringify.valueAlloc(allocator, .{
-            .contents = contents,
-            .generationConfig = WireGenerationConfig{
-                .maxOutputTokens = request.max_output_tokens,
-            },
-        }, .{}) catch return error.OutOfMemory
-    else body: {
-        const system_parts = [_]WirePart{.{ .text = request.system }};
-        break :body std.json.Stringify.valueAlloc(allocator, .{
-            .systemInstruction = WireSystemInstruction{ .parts = &system_parts },
-            .contents = contents,
-            .generationConfig = WireGenerationConfig{
-                .maxOutputTokens = request.max_output_tokens,
-            },
-        }, .{}) catch return error.OutOfMemory;
-    };
+    const system_parts = [_]WirePart{.{ .text = request.system }};
+    const body = std.json.Stringify.valueAlloc(allocator, .{
+        .systemInstruction = if (request.system.len != 0) @as(?WireSystemInstruction, .{ .parts = &system_parts }) else null,
+        .contents = contents,
+        .generationConfig = WireGenerationConfig{
+            .maxOutputTokens = request.max_output_tokens,
+            .thinkingConfig = if (request.disable_reasoning) .{} else null,
+        },
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     const encoded_model = try encodePathSegment(allocator, config.model);
     defer allocator.free(encoded_model);
     const separator: []const u8 = if (std.mem.endsWith(u8, config.base_url, "/")) "" else "/";

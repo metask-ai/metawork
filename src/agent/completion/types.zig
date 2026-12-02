@@ -41,6 +41,7 @@ pub const Request = struct {
     system: []const u8 = "",
     messages: []const Message,
     max_output_tokens: u64,
+    disable_reasoning: bool = false,
     /// DNS, TCP and TLS budget; each consumer provides its own bound.
     connect_timeout_ms: u32,
 };
