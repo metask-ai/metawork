@@ -604,6 +604,9 @@ test "Skill resource context reads a managed import through tool and typed input
 }
 
 test "canonical single Run keeps all 40 Tool records without replay" {
+    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    defer if (@import("builtin").os.tag == .windows)
+        std.debug.print("case_ns {d} canonical single Run keeps all 40 Tool records without replay\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     try qualify("long-run");
 }
 

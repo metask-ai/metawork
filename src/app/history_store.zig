@@ -1181,6 +1181,9 @@ test "SQLite history credential cleanup covers readonly retained memory and SQL 
 }
 
 test "SQLite history 100 Tasks and 256 Runs exceed old store size and survive restart" {
+    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    defer if (@import("builtin").os.tag == .windows)
+        std.debug.print("case_ns {d} SQLite history 100 Tasks and 256 Runs exceed old store size and survive restart\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();

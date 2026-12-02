@@ -22695,6 +22695,9 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
 }
 
 test "two long Runs and a third Task's Run interleave within the global budget and restore" {
+    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    defer if (@import("builtin").os.tag == .windows)
+        std.debug.print("case_ns {d} two long Runs and a third Task's Run interleave within the global budget and restore\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     var limits = testLimits();
     limits.max_tasks = 3;
     limits.max_history_bytes = 32 * 1024 * 1024;
