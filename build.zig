@@ -2068,6 +2068,19 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| {
+            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
+            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
+        }
+        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
+        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
+        app_logging.linkFramework("AppKit", .{});
+        app_logging.linkFramework("WebKit", .{});
+    } else if (target.result.os.tag == .windows) {
+        app_logging.addAnonymousImport("webview_version", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
+        app_logging.linkSystemLibrary("ole32", .{});
+    }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);
     app_logging.addImport("metawork_log_contract", metawork_log_contract);
     app_logging.addImport("metawork_product_identity", product_identity);

@@ -540,21 +540,25 @@ const App = struct {
         if (self.updates) |*coordinator| coordinator.cancelDownload();
     }
 
+    fn closeMainWindowLog(self: *App) void {
+        if (!self.window_logged) return;
+        self.window_logged = false;
+        logging.record(.@"app.window_closed", .{ .window_id = app_window.main_window_id });
+    }
+
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
         // The SDK can terminate the process as soon as this callback returns.
         // It delivers a generic shutdown for both session end and normal quit.
+        if (logging.nativeMenuQuit()) self.exit_reason = .user_quit;
         logging.record(.@"app.shutdown_received", .{ .source = self.exit_reason });
         defer {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
             logging.flush(self.log_deadline.?);
         }
-        if (self.window_logged) {
-            logging.record(.@"app.window_closed", .{ .window_id = app_window.main_window_id });
-            self.window_logged = false;
-        }
+        self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
@@ -767,9 +771,9 @@ const App = struct {
                 }
             },
             .window_closed => |closed| {
-                logging.record(.@"app.window_closed", .{ .window_id = closed.window_id });
-                self.window_logged = false;
-                if (closed.window_id == app_window.main_window_id) self.exit_reason = .user_quit;
+                if (closed.window_id == app_window.main_window_id) {
+                    self.closeMainWindowLog();
+                } else logging.record(.@"app.window_closed", .{ .window_id = closed.window_id });
             },
             .command => |command| {
                 if (command.source == .tray) {
@@ -1057,6 +1061,8 @@ pub fn run(init: std.process.Init) !void {
     const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
     const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
     if (launch) |config| logging.install(.ui, config);
+    const quit_observer = logging.observeMenuQuit();
+    defer logging.endMenuObservation(quit_observer);
     defer {
         const until = app.log_deadline orelse logging.deadline(init.io, 50);
         if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
@@ -1954,8 +1960,11 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
     try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
     try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
+    try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
+    logging.flush(logging.deadline(io, 1000));
     const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
     defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"user_quit\"") != null);

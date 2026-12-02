@@ -61,6 +61,19 @@ pub const Engine = struct {
     finished: std.Io.Event = .unset,
     thread: std.Thread = undefined,
 
+    language: Atomic(log.StartupLanguage) = .init(.unset),
+    language_field: ?usize = null,
+
+    pub fn trackStartupLanguage(self: *Engine) void {
+        const key = "\"ui_language\":";
+        const pos = (std.mem.indexOf(u8, self.header.json(), key) orelse unreachable) + key.len;
+        std.debug.assert(std.mem.startsWith(u8, self.header.json()[pos..], "\"unset\""));
+        // Keep the header valid and immediately readable even if startup dies
+        // before the Renderer selects a language (BCP 47 undetermined).
+        @memcpy(self.header.bytes[pos..][0..7], "\"und\"  ");
+        self.language_field = pos;
+    }
+
     pub fn init(self: *Engine, io: std.Io, directory: []const u8, process: log.Process, session: log.Session, header: log.Fields) !void {
         if (directory.len > self.directory.len or process == .renderer) return error.InvalidOptions;
         self.* = .{ .io = io, .dir_len = directory.len, .process = process, .session = session, .header = header };
@@ -174,10 +187,15 @@ pub const Engine = struct {
                 continue;
             }
             if (self.stop.load(.acquire) and head == self.tail.load(.acquire)) return;
-            if (retry_at == 0) {
+            // A child can start before first paint. Wake its writer to pick
+            // up its session's language even when no further events arrive.
+            const check_language = self.language_field != null and
+                (self.process == .execution or self.language.load(.acquire) != .unset);
+            if (retry_at == 0 and !check_language) {
                 self.wake.waitUncancelable(self.io);
             } else {
-                self.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@max(0, retry_at - now)) } }) catch {};
+                const delay = if (retry_at != 0) @max(0, retry_at - now) else 250;
+                self.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(delay) } }) catch {};
             }
         }
     }
@@ -191,6 +209,14 @@ const Files = struct {
     seq: u64 = 0,
     started: bool = false,
     next_archive: usize = 0,
+    language_offset: ?u64 = null,
+    // Even a short startup can straddle the end of yesterday's current file.
+    // Retention bounds the number of full archives still on disk.
+    pending_archives: [retain_bytes / rotate_bytes + 2]PendingArchive = undefined,
+    archive_count: usize = 0,
+    next_language_check: i64 = 0,
+
+    const PendingArchive = struct { name: [96]u8, len: usize, offset: u64 };
 
     fn name(self: Files) []const u8 {
         return if (self.engine.process == .ui) "ui.log" else "execution.log";
@@ -240,13 +266,73 @@ const Files = struct {
         self.file.?.close(io);
         self.file = null;
         try self.dir.?.renamePreserve(self.name(), self.dir.?, archive, io);
+        if (self.language_offset) |offset| {
+            if (self.archive_count == self.pending_archives.len) {
+                const saved = &self.pending_archives;
+                std.mem.copyForwards(PendingArchive, saved[0 .. saved.len - 1], saved[1..]);
+                self.archive_count -= 1;
+            }
+            self.pending_archives[self.archive_count] = .{ .name = buffer, .len = archive.len, .offset = offset };
+            self.archive_count += 1;
+        }
+        self.language_offset = null;
         try self.open();
         clean(io, self.dir.?, retain_bytes) catch {};
         self.started = false;
     }
 
+    // A fixed-size record carries the first rendered locale to child
+    // generations. The session id rejects stale data from a prior launch.
+    // Each process's writer owns all updates to its own header.
+    fn resolveLanguage(self: *Files) !void {
+        const e = self.engine;
+        const field = e.language_field orelse return;
+        var language = e.language.load(.acquire);
+        var packet: [@sizeOf(log.Session) + 1]u8 = undefined;
+        if (e.process == .ui) {
+            if (language == .unset) return;
+            packet[0..e.session.len].* = e.session;
+            packet[e.session.len] = @intFromEnum(language);
+            var file = try self.dir.?.createFileAtomic(e.io, "startup.locale", .{ .replace = true });
+            defer file.deinit(e.io);
+            try file.file.writeStreamingAll(e.io, &packet);
+            try file.replace(e.io);
+        } else {
+            const now = std.Io.Timestamp.now(e.io, .awake).toMilliseconds();
+            if (now < self.next_language_check and !e.stop.load(.acquire)) return;
+            self.next_language_check = now + 250;
+            const data = self.dir.?.readFile(e.io, "startup.locale", &packet) catch return;
+            if (data.len != packet.len or !std.mem.eql(u8, packet[0..e.session.len], &e.session)) return;
+            language = std.enums.fromInt(log.StartupLanguage, packet[e.session.len]) orelse return;
+            if (language == .unset) return;
+        }
+        const tag = @tagName(language);
+        comptime {
+            for (std.enums.values(log.StartupLanguage)) |value|
+                if (@tagName(value).len != 5) @compileError("startup language tags must fit their header slot");
+        }
+        var quoted: [7]u8 = undefined;
+        const bytes = std.fmt.bufPrint(&quoted, "\"{s}\"", .{tag}) catch unreachable;
+        if (self.language_offset) |pos| try self.file.?.writePositionalAll(e.io, bytes, pos);
+        while (self.archive_count > 0) {
+            const saved = &self.pending_archives[self.archive_count - 1];
+            if (self.dir.?.openFile(e.io, saved.name[0..saved.len], .{ .mode = .write_only, .allow_directory = false, .follow_symlinks = false })) |archive| {
+                defer archive.close(e.io);
+                try archive.writePositionalAll(e.io, bytes, saved.offset);
+            } else |err| switch (err) {
+                error.FileNotFound => {}, // retention already removed it
+                else => return err,
+            }
+            self.archive_count -= 1;
+        }
+        @memcpy(e.header.bytes[field..][0..quoted.len], bytes);
+        e.language_field = null;
+        self.language_offset = null;
+    }
+
     fn pump(self: *Files, loss: *Loss, entry: ?*const Entry) !void {
         try self.open();
+        self.resolveLanguage() catch {};
         if (!self.started or self.size == 0) try self.writeMeta(.@"log.header", self.engine.header, 0);
         if (loss.count != 0) {
             const count = loss.count;
@@ -272,6 +358,11 @@ const Files = struct {
             }
             const n = try self.file.?.writePositional(self.engine.io, &.{bytes}, self.size);
             if (n != bytes.len) return error.ShortWrite;
+            if (header) {
+                // The encoded fields are followed only by the envelope's } and LF.
+                if (self.engine.language_field) |field|
+                    self.language_offset = self.size + bytes.len - 2 - entry.fields.len + field;
+            }
             self.size += n;
             self.seq += skipped + 1;
             self.started = true;
@@ -418,6 +509,49 @@ test "rotation only across the boundary starts an archive successor with a heade
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "\"seq\":4") != null);
 }
 
+test "first rendered language completes headers across rotation and rejects a stale session" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    const fields = log.Fields.init(.{ .ui_language = log.StartupLanguage.unset });
+    const session: log.Session = @splat(1);
+    {
+        try engine.init(io, path, .ui, session, fields);
+        engine.trackStartupLanguage();
+        var files: Files = .{ .engine = engine };
+        defer files.close();
+        var loss: Loss = .{};
+        try files.pump(&loss, null);
+        try files.rotate();
+        try files.pump(&loss, null);
+        engine.language.store(.@"en-US", .release);
+        try files.pump(&loss, null);
+        var it = tmp.dir.iterate();
+        var headers: usize = 0;
+        while (try it.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".log")) continue;
+            var buf: [log.max_line]u8 = undefined;
+            const bytes = try tmp.dir.readFile(io, entry.name, &buf);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, "\"ui_language\":\"en-US\"") != null);
+            headers += 1;
+        }
+        try std.testing.expectEqual(2, headers);
+    }
+    for ([_]log.Session{ @splat(2), session }, [_][]const u8{ "\"und\"", "\"en-US\"" }) |id, expected| {
+        try engine.init(io, path, .execution, id, fields);
+        engine.trackStartupLanguage();
+        var files: Files = .{ .engine = engine };
+        defer files.close();
+        var loss: Loss = .{};
+        try files.pump(&loss, null);
+        try std.testing.expect(std.mem.indexOf(u8, engine.header.json(), expected) != null);
+    }
+}
+
 test "cleanup uses modification age and total bytes across processes and keeps current files" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -463,7 +597,11 @@ test "blocked filesystem, disk full, recovery and bounded finish" {
     try engine.init(io, path, .ui, @splat(1), log.Fields.init(.{}));
     engine.sink().record(.info, .@"app.started", .{});
     try engine.start();
-    Fault.entered.waitUncancelable(io);
+    Fault.entered.waitTimeout(io, .{ .deadline = testDeadline(io, 5000) }) catch |err| {
+        Fault.release.set(io);
+        try std.testing.expect(engine.finish(testDeadline(io, 5000)));
+        return err;
+    };
     engine.sink().record(.info, .@"app.started", .{});
     const started = std.Io.Timestamp.now(io, .awake);
     const finished = engine.finish(testDeadline(io, 10));

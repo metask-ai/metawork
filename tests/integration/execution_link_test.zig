@@ -905,6 +905,7 @@ test "a Task idle when its process dies is given up, and its next message starts
     defer allocator.free(directory);
     const launch: logging.Launch = .{ .directory = directory, .session = logging.newSession(io) };
     logging.install(.ui, launch);
+    logging.rendererLanguage(.@"zh-CN");
     {
         defer logging.finish(.normal, logging.deadline(io, 1000));
         try restartWithLogging(launch);

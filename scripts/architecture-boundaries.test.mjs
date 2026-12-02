@@ -3666,6 +3666,19 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/platform.zig"],
   );
+  const versionProbe = "src/native_sdk_compat/logging_windows.zig";
+  assert.deepEqual(externSymbols(read(versionProbe), ["kernel32", "ole32"]), [
+    "CoTaskMemFree",
+    "FreeLibrary",
+    "GetProcAddress",
+    "LoadLibraryExW",
+  ]);
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("webview_version")'),
+    ),
+    ["src/app/logging.zig"],
+  );
   const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
   const mcpQuarantine = "src/native_sdk_compat/mcp_quarantine.zig";

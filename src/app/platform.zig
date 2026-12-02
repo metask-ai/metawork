@@ -589,6 +589,11 @@ pub const Adapter = struct {
     ) void {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return));
         self.window.setNotificationText(table.*);
+        if (table.locale) |locale| @import("app_logging").rendererLanguage(switch (locale) {
+            .@"zh-CN" => .@"zh-CN",
+            .@"en-US" => .@"en-US",
+            .pseudo => .@"en-XA",
+        });
     }
 
     fn wake(context: ?*anyopaque) anyerror!void {

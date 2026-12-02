@@ -20,8 +20,21 @@ async function records(role) {
       assert(Number.isInteger(row.pid) && row.pid > 0);
       assert(Number.isInteger(row.tid) && row.tid > 0);
       assert(["info", "warn", "error"].includes(row.level));
+      let privacyInput = line;
+      if (row.event === "log.header") {
+        assert.equal(row.fields.ui_language, "zh-CN");
+        // WebView2's four-part runtime version may look like an IPv4 address.
+        // Validate its own grammar before scanning the rest of the record.
+        if (role === "ui" && process.platform === "darwin")
+          assert.equal(typeof row.fields.webview_version, "string");
+        if (row.fields.webview_version != null) {
+          assert.match(row.fields.webview_version, /^\d+(?:\.\d+)+$/);
+          const fields = { ...row.fields, webview_version: null };
+          privacyInput = JSON.stringify({ ...row, fields });
+        }
+      }
       assert.doesNotMatch(
-        line,
+        privacyInput,
         /private-log-sentinel|typed event|Say something else|https?:[/][/]|[\w.-]+@[\w.-]+|(?:[a-z0-9-]+\.)+(?:invalid|test|com|net|org)\b|(?:\b\d{1,3}\.){3}\d{1,3}\b|(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private)\/)|\+?\b1\d{10}\b|\bBearer\s+|\bsk-[\w-]+/i,
       );
       return row;

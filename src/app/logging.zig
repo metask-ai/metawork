@@ -24,9 +24,35 @@ pub fn newSession(io: std.Io) log.Session {
     return session;
 }
 
+extern fn metawork_observe_menu_quit() ?*anyopaque;
+extern fn metawork_end_menu_observation(?*anyopaque) void;
+extern fn metawork_native_menu_quit() bool;
+extern fn metawork_webkit_version([*]u8, usize) usize;
+
+pub fn observeMenuQuit() ?*anyopaque {
+    return if (builtin.os.tag == .macos) metawork_observe_menu_quit() else null;
+}
+
+pub fn endMenuObservation(token: ?*anyopaque) void {
+    if (builtin.os.tag == .macos) metawork_end_menu_observation(token);
+}
+
+pub fn nativeMenuQuit() bool {
+    return builtin.os.tag == .macos and metawork_native_menu_quit();
+}
+
+fn webviewVersion(buffer: []u8) ?log.Version {
+    const bytes = switch (builtin.os.tag) {
+        .macos => buffer[0..metawork_webkit_version(buffer.ptr, buffer.len)],
+        .windows => @import("webview_version").version(buffer) orelse return null,
+        else => return null,
+    };
+    return log.Version.init(bytes);
+}
+
 pub fn install(process: log.Process, launch: Launch) void {
     var version_buffer: [96]u8 = undefined;
-    const unavailable = log.literal("unknown");
+    var webview_buffer: [96]u8 = undefined;
     const core_version = log.literal(core.version);
     const fields = log.Fields.init(.{
         .product_version = log.literal(identity.version),
@@ -35,15 +61,14 @@ pub fn install(process: log.Process, launch: Launch) void {
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
-        // Renderer owns the selected locale in WebView local storage. It has
-        // not connected at the point either process must emit its header.
-        .ui_language = unavailable,
-        .webview_version = if (process == .ui) @as(?@TypeOf(unavailable), unavailable) else null,
+        .ui_language = log.StartupLanguage.unset,
+        .webview_version = if (process == .ui) webviewVersion(&webview_buffer) else null,
         .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
     });
     threaded = .init(std.heap.page_allocator, .{});
     engine.init(threaded.io(), launch.directory, process, launch.session, fields) catch return;
+    engine.trackStartupLanguage();
     engine.start() catch return;
     installed.store(true, .release);
     record(.@"app.started", .{});
@@ -87,6 +112,12 @@ pub fn installExecution(init: std.process.Init) void {
         }
     }
     install(.execution, .{ .directory = directory orelse return, .session = session orelse return });
+}
+
+pub fn rendererLanguage(locale: log.StartupLanguage) void {
+    if (!installed.load(.acquire)) return;
+    if (engine.language.cmpxchgStrong(.unset, locale, .release, .monotonic) == null)
+        engine.wake.set(engine.io);
 }
 
 pub fn record(comptime event: log.Event, values: anytype) void {
