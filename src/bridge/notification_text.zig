@@ -59,7 +59,10 @@ pub fn slotLimit(slot: Slot) usize {
 /// A complete, Renderer-registered table. Held by value in Application state:
 /// bounded, copyable, and owning its bytes, so no Renderer buffer outlives the
 /// registration call.
+pub const Locale = enum { @"en-US", @"zh-CN", pseudo };
+
 pub const Table = struct {
+    locale: ?Locale = null,
     bytes: [Slot.count][max_slot_bytes]u8,
     lengths: [Slot.count]u16,
 
@@ -81,14 +84,15 @@ pub const Registration = struct {
     runCompleted: []const u8,
     runFailed: []const u8,
     runNeedsApproval: []const u8,
+    locale: ?Locale = null,
 };
 
 comptime {
     const slots = @typeInfo(Slot).@"enum".fields;
     const fields = @typeInfo(Registration).@"struct".fields;
-    if (slots.len != fields.len)
+    if (slots.len + 1 != fields.len)
         @compileError("every notification text slot needs exactly one wire field");
-    for (slots, fields) |slot, field| {
+    for (slots, fields[0..slots.len]) |slot, field| {
         if (!std.mem.eql(u8, camelCase(slot.name), field.name))
             @compileError("notification wire field '" ++ field.name ++
                 "' does not name slot '" ++ slot.name ++ "'");
@@ -117,8 +121,8 @@ fn camelCase(comptime snake: []const u8) []const u8 {
 /// registration rather than installing a table that would show a blank,
 /// broken or unsendable banner.
 pub fn decode(value: Registration) ?Table {
-    var table: Table = .{ .bytes = undefined, .lengths = @splat(0) };
-    inline for (@typeInfo(Registration).@"struct".fields, 0..) |field, index| {
+    var table: Table = .{ .bytes = undefined, .lengths = @splat(0), .locale = value.locale };
+    inline for (@typeInfo(Registration).@"struct".fields[0..Slot.count], 0..) |field, index| {
         const text = @field(value, field.name);
         if (text.len == 0 or text.len > slotLimit(@enumFromInt(index))) return null;
         if (!std.unicode.utf8ValidateSlice(text)) return null;
@@ -157,7 +161,7 @@ test "a registration is refused whole rather than installed half-filled" {
         .runNeedsApproval = "g",
     };
     try std.testing.expect(decode(complete) != null);
-    inline for (@typeInfo(Registration).@"struct".fields, 0..) |field, index| {
+    inline for (@typeInfo(Registration).@"struct".fields[0..Slot.count], 0..) |field, index| {
         var empty = complete;
         @field(empty, field.name) = "";
         try std.testing.expectEqual(@as(?Table, null), decode(empty));

@@ -56,6 +56,9 @@
 
 const std = @import("std");
 
+const logging = @import("app_logging");
+pub const std_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
+
 const execution_mode = @import("app_execution_mode");
 const execution_server = @import("app_execution_server");
 const fault = @import("app_fault");
@@ -92,6 +95,7 @@ pub const fault_core_abi_revision: u16 = 28;
 const Flags = struct {
     ignore_eof: bool = false,
     with_runtime: bool = false,
+    log_http_failure: bool = false,
     canonical_core: bool = false,
     hold_runs: bool = false,
     repeated_approval: bool = false,
@@ -119,6 +123,7 @@ fn readFlags(init: std.process.Init) Flags {
     _ = iterator.next();
     while (iterator.next()) |argument| {
         if (std.mem.eql(u8, argument, ignore_eof_flag)) flags.ignore_eof = true;
+        if (std.mem.eql(u8, argument, "--log-http-failure")) flags.log_http_failure = true;
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
         if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
@@ -493,6 +498,8 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
 
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
+    logging.installExecution(init);
+    if (flags.log_http_failure) try exerciseFailedHttp(init.io);
     if (flags.linger) {
         std.Io.sleep(init.io, .fromSeconds(60), .awake) catch {};
         std.process.exit(0);
@@ -541,6 +548,7 @@ pub fn main(init: std.process.Init) !void {
     if (flags.ignore_eof) while (true) {
         std.Io.sleep(init.io, .fromSeconds(1), .awake) catch {};
     };
+    logging.finish(exit, logging.deadline(init.io, 50));
     if (flags.with_runtime) execution_server.hardExit(@intFromEnum(exit));
     std.process.exit(@intFromEnum(exit));
 }
@@ -553,4 +561,22 @@ comptime {
         execution_mode.Options,
     ) execution_mode.Exit);
     std.debug.assert(agent_link.revision > 0);
+}
+
+fn exerciseFailedHttp(io: std.Io) !void {
+    const http = @import("metawork_http_transport");
+    const Fetch = struct {
+        fn run(op: *http.Operation) http.Error!void {
+            const uri = std.Uri.parse("http://127.0.0.1:0/private-log-sentinel") catch unreachable;
+            var req = try op.open(.GET, uri, .{});
+            defer req.deinit();
+            try req.send(null);
+            _ = try req.receiveHead();
+        }
+    };
+    var http_engine: http.Engine = undefined;
+    http_engine.init(std.heap.c_allocator, io);
+    defer http_engine.deinit();
+    const result = http_engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .deadline = logging.deadline(io, 1000) } }, Fetch.run, .{});
+    if (result.diagnostic == null) return error.ExpectedHttpFailure;
 }

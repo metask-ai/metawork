@@ -407,7 +407,7 @@ function handoffInput(draft: ComposerDraft, handoff?: HandoffDraft) {
 }
 
 export default function App() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const inputRetryActions = useRef(new Set<string>());
   const [workbench, dispatchWorkbench] = useReducer(
     workbenchReducer,
@@ -2301,9 +2301,9 @@ export default function App() {
   useEffect(() => {
     if (!client.available()) return;
     client
-      .registerNotificationText(notificationTextRegistration(t))
+      .registerNotificationText({ ...notificationTextRegistration(t), locale })
       .catch(() => undefined);
-  }, [client, t]);
+  }, [client, locale, t]);
   useEffect(() => {
     if (!notificationTarget) return;
     if (BigInt(notificationTarget.generation) < BigInt(bridgeGeneration)) {

@@ -33,6 +33,9 @@ pub fn build(b: *std.Build) void {
     addRendererWireGenerator(b);
     if (b.option([]const u8, "install-prefix", "Independent output directory for this artifact")) |prefix|
         b.resolveInstallPrefix(prefix, .{});
+    if (b.user_input_options.get("trace")) |trace| {
+        if (trace.value != .scalar or !std.mem.eql(u8, trace.value.scalar, "off")) @panic("MetaWork requires SDK trace=off");
+    } else _ = b.addUserInputOption("trace", "off") catch @panic("cannot configure SDK trace");
     const artifacts = native_sdk.addAppArtifacts(b, b.dependency("native_sdk", .{}), .{ .name = "metawork" });
     // No UBSan instrumentation on the vendored C/C++ compilation units.
     // ucrt's `wmemcmp` is inline and reads 8 bytes at a time from whatever
@@ -91,6 +94,29 @@ pub fn build(b: *std.Build) void {
         wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks)
     else
         modules;
+    const logging = existingImport(test_modules.app, "app_logging");
+    const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
+    const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
+    log_step.dependOn(&engine_tests.step);
+    const invalid = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    invalid.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const negative = b.addObject(.{ .name = "log-runtime-string", .root_module = invalid });
+    negative.expect_errors = .{ .contains = "error: runtime strings are not log fields; use a dedicated constructor" };
+    log_step.dependOn(&negative.step);
+    const runtime_event = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_event.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    runtime_event.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const invalid_event = b.addObject(.{ .name = "log-runtime-event", .root_module = runtime_event });
+    invalid_event.expect_errors = .{ .contains = "error: unable to resolve comptime value" };
+    log_step.dependOn(&invalid_event.step);
+    artifacts.tests.step.dependOn(log_step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -718,6 +744,8 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app_fault.optimize,
         .link_libc = bundle.link_libc,
     });
+    fault_capture_fixture_module.addImport("native_sdk", existingImport(test_modules.app, "native_sdk"));
+    fault_capture_fixture_module.addImport("metawork_app", test_modules.app);
     fault_capture_fixture_module.addImport("app_fault", test_modules.app_fault);
     const fault_capture_fixture = b.addExecutable(.{
         .name = "metawork-fault-capture-fixture",
@@ -769,6 +797,8 @@ pub fn build(b: *std.Build) void {
     execution_link_fixture_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_fixture_module.addImport("app_execution_server", test_modules.app_execution_server);
     execution_link_fixture_module.addImport("metawork_agent_link", test_modules.agent_link);
+    execution_link_fixture_module.addImport("app_logging", logging);
+    execution_link_fixture_module.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
     execution_link_fixture_module.addImport("app_fault", test_modules.app_fault);
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
@@ -791,6 +821,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("app_fault", test_modules.app_fault);
     const execution_link_tests_run = b.addRunArtifact(b.addTest(.{
         .name = "metawork-execution-link",
@@ -804,6 +835,7 @@ pub fn build(b: *std.Build) void {
         else
             "metawork-execution-link-fixture",
     ));
+    execution_link_tests_run.setEnvironmentVariable("METAWORK_LOG_SCAN", b.pathFromRoot("tests/fixtures/scan_runtime_logs.mjs"));
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_VERSION", "fixture-0");
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_DIGEST", "1");
     artifacts.tests.step.dependOn(&execution_link_tests_run.step);
@@ -1878,6 +1910,7 @@ fn wireAgentCore(
     session.addImport("agent_contract", agent_contract);
     const core_identity = b.addOptions();
     core_identity.addOption([]const u8, "manifest_sha256", &bundle.manifest_sha256);
+    core_identity.addOption([]const u8, "version", bundle.version);
     core_identity.addOption(u16, "abi_revision", bundle.abi_revision);
     session.addOptions("agentcore_identity", core_identity);
     session.addImport("metask_agentcore", sdk);
@@ -2027,6 +2060,42 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const metawork_log_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
+    const metawork_log_engine = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/engine.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        .link_libc = true,
+    });
+    metawork_log_engine.addImport("metawork_log_contract", metawork_log_contract);
+    const app_logging = b.createModule(.{
+        .root_source_file = b.path("src/app/logging.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| {
+            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
+            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
+        }
+        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
+        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
+        app_logging.linkFramework("AppKit", .{});
+        app_logging.linkFramework("WebKit", .{});
+    } else if (target.result.os.tag == .windows) {
+        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
+        app_logging.linkSystemLibrary("ole32", .{});
+    }
+    app_logging.addImport("metawork_log_engine", metawork_log_engine);
+    app_logging.addImport("metawork_log_contract", metawork_log_contract);
+    app_logging.addImport("metawork_product_identity", product_identity);
+    app_logging.addImport("agentcore_identity", existingImport(session, "agentcore_identity"));
+    app_execution_client.addImport("app_logging", app_logging);
     const metawork_http_transport = b.createModule(.{
         .root_source_file = b.path("src/foundation/http/transport.zig"),
         .target = target,
@@ -3036,6 +3105,7 @@ fn wireAgentCore(
     app.addImport("metawork_storage_sql", metawork_storage_sql);
     app.addImport("runner", runner);
     app.addImport("build_options", existingImport(runner, "build_options"));
+    app.addImport("app_logging", app_logging);
     app.addImport("native_sdk", existingImport(root_module, "native_sdk"));
     // `window.zig` titles notifications with the manifest display name
     // instead of repeating it as a literal.

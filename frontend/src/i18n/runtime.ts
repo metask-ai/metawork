@@ -1,8 +1,9 @@
+import type { Locale } from "../platform/local-preferences.ts";
 import { enUS, type MessageId } from "./messages/en-US.ts";
 import { zhCN } from "./messages/zh-CN.ts";
 import { pseudoLocalize } from "./pseudo-locale.ts";
 
-export type Locale = "en-US" | "zh-CN" | "pseudo";
+export type { Locale } from "../platform/local-preferences.ts";
 export type MessageValues = Record<string, string | number | bigint>;
 
 export function initialLocale(

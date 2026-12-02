@@ -333,8 +333,7 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    std.log.warn("abandoning undecodable Skill store file={s} error={s}", .{
-                        management.file_name,
+                    std.log.scoped(.metawork).warn("abandoning undecodable Skill store kind=management error={s}", .{
                         @errorName(err),
                     });
                     var empty = management.Inventory.init(
@@ -352,8 +351,7 @@ pub const State = struct {
                     };
                     configuration.management.file_store.?.commit(bytes) catch |commit_err| {
                         management_health = .corrupt;
-                        std.log.warn("failed to replace abandoned Skill store file={s} error={s}", .{
-                            management.file_name,
+                        std.log.scoped(.metawork).warn("failed to replace abandoned Skill store kind=management error={s}", .{
                             @errorName(commit_err),
                         });
                     };
@@ -425,8 +423,7 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    std.log.warn("abandoning undecodable Skill store file={s} error={s}", .{
-                        enablement.file_name,
+                    std.log.scoped(.metawork).warn("abandoning undecodable Skill store kind=enablement error={s}", .{
                         @errorName(err),
                     });
                     var empty = try enablement.Store.init(
@@ -444,8 +441,7 @@ pub const State = struct {
                     };
                     configuration.enablement.file_store.?.commit(bytes) catch |commit_err| {
                         enablement_health = .corrupt;
-                        std.log.warn("failed to replace abandoned Skill store file={s} error={s}", .{
-                            enablement.file_name,
+                        std.log.scoped(.metawork).warn("failed to replace abandoned Skill store kind=enablement error={s}", .{
                             @errorName(commit_err),
                         });
                     };

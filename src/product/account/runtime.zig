@@ -632,7 +632,7 @@ const RevokeJob = struct {
             .deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .raw = .fromSeconds(5), .clock = .boot }),
         };
         metask_client.revokeRefreshToken(self.transport, &self.token, control) catch |err|
-            std.log.warn("Metask authorization was not revoked: {s}", .{@errorName(err)});
+            std.log.scoped(.metawork).warn("Metask authorization was not revoked: {s}", .{@errorName(err)});
     }
 
     fn join(self: *RevokeJob) void {
@@ -1402,7 +1402,7 @@ pub const Runtime = struct {
         while (next) |job| : (next = job.next) job.cancellation.cancel();
         const job = self.allocator.create(RevokeJob) catch {
             token.deinit();
-            return std.log.warn("Metask authorization was not revoked: OutOfMemory", .{});
+            return std.log.scoped(.metawork).warn("Metask authorization was not revoked: OutOfMemory", .{});
         };
         job.* = .{
             .allocator = self.allocator,
@@ -1415,7 +1415,7 @@ pub const Runtime = struct {
         };
         job.thread = std.Thread.spawn(.{}, RevokeJob.run, .{job}) catch {
             job.destroy();
-            return std.log.warn("Metask authorization was not revoked: ThreadSpawnFailed", .{});
+            return std.log.scoped(.metawork).warn("Metask authorization was not revoked: ThreadSpawnFailed", .{});
         };
         self.revokes = job;
     }

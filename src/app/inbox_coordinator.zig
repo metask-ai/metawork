@@ -521,7 +521,7 @@ const Job = struct {
             self.status = response.status;
             // The execution layer logs requests that failed on their way out;
             // an answered refusal is the one it cannot see. Typed facts only.
-            std.log.warn("inbox request consumer=inbox request={s} status={d}", .{ @tagName(request), response.status });
+            std.log.scoped(.metawork).warn("inbox request consumer=inbox request={s} status={d}", .{ @tagName(request), response.status });
             return null;
         }
         const body = buffer[0..response.body_len];
@@ -539,7 +539,7 @@ const Job = struct {
     /// An answered request whose body this client cannot use.
     fn unusable(self: *Job, kind: std.meta.Tag(inbox.Request), body_len: usize) void {
         self.failure = .{ .content = null };
-        std.log.warn("inbox response consumer=inbox request={s} body_bytes={d} result=invalid_response", .{ @tagName(kind), body_len });
+        std.log.scoped(.metawork).warn("inbox response consumer=inbox request={s} body_bytes={d} result=invalid_response", .{ @tagName(kind), body_len });
     }
 
     /// A mirror failure the work cannot go on from.
@@ -625,11 +625,11 @@ const Job = struct {
         // when it opens again. Typed facts only, and none for an end this
         // side chose.
         const response = self.transport.perform_fn(self.transport.context, self.target(), .events, .{ .stream = .{ .sink = &feed.writer } }, &self.cancellation, &diagnostic) catch |err| {
-            if (!feed.org and err != error.Cancelled) std.log.warn("inbox request consumer=inbox request=events result={s}", .{@errorName(err)});
+            if (!feed.org and err != error.Cancelled) std.log.scoped(.metawork).warn("inbox request consumer=inbox request=events result={s}", .{@errorName(err)});
             return;
         };
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
-            std.log.warn("inbox request consumer=inbox request=events status={d}", .{response.status});
+            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=events status={d}", .{response.status});
             self.stream_end = switch (failure) {
                 .refused => .refused,
                 .transport => |value| .{ .ended = value.retry_after_s },
@@ -819,7 +819,7 @@ const Job = struct {
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
             self.failure = failure;
             self.status = response.status;
-            std.log.warn("inbox request consumer=inbox request=messages status={d}", .{response.status});
+            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=messages status={d}", .{response.status});
             return false;
         }
         return feed.stop == null;
@@ -1013,7 +1013,7 @@ const Job = struct {
         };
         self.send_status = response.status;
         if (inbox.sendState(response.status) != .sent) {
-            std.log.warn("inbox request consumer=inbox request=send status={d}", .{response.status});
+            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=send status={d}", .{response.status});
             return;
         }
         // The answer only shows the message early; an unreadable one is
@@ -1168,7 +1168,7 @@ const EventFeed = struct {
             var data = framed.data;
             if (data) |text| if (responseContainsKey(job.allocator, text, job.key)) {
                 data = null;
-                std.log.warn("inbox event consumer=inbox event={s} result=credential", .{@tagName(kind)});
+                std.log.scoped(.metawork).warn("inbox event consumer=inbox event={s} result=credential", .{@tagName(kind)});
             };
             const event = inbox.readEvent(job.allocator, .{ .kind = kind, .data = data }) catch return error.WriteFailed;
             job.post(event);
@@ -1321,7 +1321,7 @@ pub const Coordinator = struct {
                 inline for (mirror_slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
             },
             // The same instance, after the work's next delay.
-            error.Busy, error.OutOfMemory, error.Rejected => std.log.warn("inbox cache operation failed: {s}", .{@errorName(err)}),
+            error.Busy, error.OutOfMemory, error.Rejected => std.log.scoped(.metawork).warn("inbox cache operation failed: {s}", .{@errorName(err)}),
         }
     }
 

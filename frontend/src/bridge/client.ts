@@ -1,3 +1,4 @@
+import type { Locale } from "../platform/local-preferences.ts";
 import type { SkillImportTarget, SkillImportEffect } from "./contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
@@ -499,7 +500,9 @@ export class BridgeClient {
    * refuses one that is missing a slot rather than showing a wordless banner.
    */
   async registerNotificationText(
-    registration: NotificationTextRegistration,
+    registration: NotificationTextRegistration & {
+      locale?: Locale;
+    },
   ): Promise<void> {
     await this.invoke(commands.registerNotificationText, { ...registration });
   }

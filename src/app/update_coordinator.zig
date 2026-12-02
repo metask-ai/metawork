@@ -71,7 +71,7 @@ const Job = struct {
     /// the record carries no endpoint, header or response body.
     fn answered(self: *Job, response: http.Response, kind: update.CheckError) void {
         self.check_completion = .{ .failed = .{ .kind = kind } };
-        std.log.warn("update check consumer=update status={d} body_bytes={d} kind={s}", .{
+        std.log.scoped(.metawork).warn("update check consumer=update status={d} body_bytes={d} kind={s}", .{
             response.status, response.body_len, @tagName(kind),
         });
     }
@@ -85,7 +85,7 @@ const Job = struct {
     fn prechecked(self: *Job, status: u16) void {
         self.head_result = update.headResult(status);
         const ruled_out = ruledOut(self.head_result) orelse return;
-        std.log.warn("update download consumer=update status={d} result={s}", .{ status, @tagName(ruled_out) });
+        std.log.scoped(.metawork).warn("update download consumer=update status={d} result={s}", .{ status, @tagName(ruled_out) });
     }
 
     /// The precheck answers worth recording. `accessible` and `unsupported`

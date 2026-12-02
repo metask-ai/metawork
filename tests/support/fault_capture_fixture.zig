@@ -13,6 +13,8 @@
 
 const std = @import("std");
 const fault = @import("app_fault");
+const native_sdk = @import("native_sdk");
+pub const panic = @import("metawork_app").panic;
 
 /// The scenario, shared with the parent so neither side can drift from it.
 pub const plan = struct {
@@ -56,6 +58,7 @@ pub const plan = struct {
         trap,
         /// The C runtime's `abort()`, the only caller that raises SIGABRT.
         abort,
+        sdk_panic,
         /// Exit cleanly, which must clear the marker.
         clean,
     };
@@ -158,6 +161,12 @@ pub fn main(init: std.process.Init) !void {
     switch (class) {
         .trap => @trap(),
         .abort => abort(),
+        .sdk_panic => {
+            var buffers: native_sdk.debug.LogPathBuffers = .{};
+            const setup = try native_sdk.debug.setupLoggingIn(init.io, init.environ_map, root, &buffers);
+            native_sdk.debug.installPanicCapture(init.io, setup.paths);
+            @panic("logging fixture panic");
+        },
         .clean => {
             fault.clearInstanceMarker(lease);
             return;

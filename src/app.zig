@@ -51,6 +51,9 @@ const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
 
+pub const log_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
+const logging = @import("app_logging");
+
 pub const panic = std.debug.FullPanic(capturePanic);
 
 /// The SDK still owns the panic artifact (`last-panic.txt`). This only adds
@@ -202,6 +205,10 @@ const App = struct {
     mcp_budget: ?*mcp_platform.CatalogBudget = null,
     mcp_oauth_refresh: ?mcp_oauth_coordinator.Coordinator = null,
     mcp_candidate_turn: bool = false,
+    log_deadline: ?std.Io.Clock.Timestamp = null,
+    exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
+    window_logged: bool = false,
+    exit_logged: bool = false,
     single_instance: ?*app_single_instance.Coordinator = null,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
@@ -232,6 +239,11 @@ const App = struct {
         };
     }
 
+    fn instanceHandoff(self: *App) void {
+        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff });
+        self.platform.activateMainWindow();
+    }
+
     fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
         const self: *@This() = @ptrCast(@alignCast(context));
         return frontend.source(self.env_map, self.frontend_asset_root);
@@ -239,12 +251,13 @@ const App = struct {
 
     fn start(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        errdefer self.exit_reason = .startup_failed;
         try self.platform.start(native_runtime);
         if (self.single_instance) |coordinator|
             if (coordinator.bindWakeAndDrain(.{
                 .context = &self.platform,
                 .notify_fn = app_platform.Adapter.notifyMainLoop,
-            })) self.platform.activateMainWindow();
+            })) self.instanceHandoff();
         self.mcp_credential_store = .{
             .io = self.io,
             .runtime = native_runtime,
@@ -259,7 +272,7 @@ const App = struct {
         );
         var preparation = startup_preparation.preparation;
         if (preparation.recovery_diagnostic != .none)
-            std.log.warn("MCP startup recovery: {s}", .{@tagName(preparation.recovery_diagnostic)});
+            std.log.scoped(.metawork).warn("MCP startup recovery: {s}", .{@tagName(preparation.recovery_diagnostic)});
         var preparation_owned = true;
         defer if (preparation_owned) preparation.deinit();
         var runtime_manifest = try mcp_startup.emptyRuntimeManifest(std.heap.c_allocator);
@@ -527,8 +540,25 @@ const App = struct {
         if (self.updates) |*coordinator| coordinator.cancelDownload();
     }
 
+    fn closeMainWindowLog(self: *App) void {
+        if (!self.window_logged) return;
+        self.window_logged = false;
+        logging.record(.@"app.window_closed", .{ .window_id = app_window.main_window_id });
+    }
+
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
+        // The SDK can terminate the process as soon as this callback returns.
+        // It delivers a generic shutdown for both session end and normal quit.
+        if (logging.nativeMenuQuit()) self.exit_reason = .user_quit;
+        logging.record(.@"app.shutdown_received", .{ .source = self.exit_reason });
+        defer {
+            logging.record(.@"app.exited", .{ .reason = self.exit_reason });
+            self.exit_logged = true;
+            logging.flush(self.log_deadline.?);
+        }
+        self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
@@ -650,14 +680,18 @@ const App = struct {
         value: native_sdk.Event,
     ) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
-        _ = native_runtime;
+        var windows: [1]native_sdk.WindowInfo = undefined;
+        if (value == .lifecycle and value.lifecycle == .start and native_runtime.listWindows(&windows).len != 0 and windows[0].id == app_window.main_window_id and windows[0].open) {
+            logging.record(.@"app.window_created", .{ .window_id = app_window.main_window_id });
+            self.window_logged = true;
+        }
         switch (value) {
             .effects_wake => {
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
-                    if (coordinator.drain()) self.platform.activateMainWindow();
+                    if (coordinator.drain()) self.instanceHandoff();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
                 if (self.models_coordinator) |coordinator|
@@ -736,10 +770,17 @@ const App = struct {
                     try self.dispatcher.?.emitProductChanged();
                 }
             },
+            .window_closed => |closed| {
+                if (closed.window_id == app_window.main_window_id) {
+                    self.closeMainWindowLog();
+                } else logging.record(.@"app.window_closed", .{ .window_id = closed.window_id });
+            },
             .command => |command| {
                 if (command.source == .tray) {
                     const result = self.platform.handleTrayCommand(command.tray_item_id);
+                    logging.record(.@"app.tray_command", .{ .item_id = command.tray_item_id, .result = result });
                     if (result == .quit_requested) {
+                        self.exit_reason = .user_quit;
                         if (self.single_instance) |coordinator| coordinator.stopIngress();
                         try self.platform.requestExplicitQuit();
                     }
@@ -783,7 +824,7 @@ const App = struct {
                         range.spawned_unix_ms,
                         &summary_storage,
                     );
-                    if (summary.len != 0) std.log.warn("{s}", .{summary});
+                    if (summary.len != 0) std.log.scoped(.metawork).warn("execution fault report bytes={d}", .{summary.len});
                 }
                 control.abandonSessionsInRouteRange(range.first, range.end);
                 control.expireMcpCatalog();
@@ -872,6 +913,7 @@ comptime {
 /// The execution process: the Agent Runtime, served over the link to the
 /// window that started it. Never returns.
 fn runExecutionHalf(init: std.process.Init) noreturn {
+    logging.installExecution(init);
     const Factory = struct {
         io: std.Io,
         floor: u64,
@@ -880,7 +922,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch |failure| {
-                std.log.err("execution half cannot create the Agent Runtime: {s}", .{@errorName(failure)});
+                std.log.scoped(.metawork).err("execution half cannot create the Agent Runtime: {s}", .{@errorName(failure)});
                 return null;
             };
             self.runtime = runtime;
@@ -890,7 +932,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         fn shutdown(context: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.runtime.?.shutdown() catch |failure|
-                std.log.warn("execution half Agent Runtime shutdown: {s}", .{@errorName(failure)});
+                std.log.scoped(.metawork).warn("execution half Agent Runtime shutdown: {s}", .{@errorName(failure)});
         }
     };
     // The window passes its data root, which it alone resolved and holds the
@@ -902,7 +944,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             .data_root = data_root,
             .identity = fault_identity,
         }) catch |failure| {
-            std.log.warn("execution process fault capture unavailable: {s}", .{@errorName(failure)});
+            std.log.scoped(.metawork).warn("execution process fault capture unavailable: {s}", .{@errorName(failure)});
             break :installed false;
         };
         break :installed true;
@@ -921,6 +963,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .queue_limits = link_queue_limits,
         .server = execution_server.server(&options),
     });
+    logging.finish(exit, logging.deadline(init.io, 50));
     execution_server.hardExit(@intFromEnum(exit));
 }
 
@@ -955,11 +998,7 @@ pub fn run(init: std.process.Init) !void {
     defer if (account_detached) std.process.exit(0);
     errdefer if (account_detached) std.process.exit(1);
     const http_engine = try std.heap.c_allocator.create(@import("metawork_http_transport").Engine);
-    http_engine.init(std.heap.c_allocator, init.io);
-    defer if (!account_detached) {
-        http_engine.deinit();
-        std.heap.c_allocator.destroy(http_engine);
-    };
+    defer if (!account_detached) std.heap.c_allocator.destroy(http_engine);
     var app = App{
         .env_map = init.environ_map,
         .io = init.io,
@@ -1018,6 +1057,20 @@ pub fn run(init: std.process.Init) !void {
         single_instance_state.deinit();
     }
 
+    var log_path: [4096]u8 = undefined;
+    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
+    const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
+    if (launch) |config| logging.install(.ui, config);
+    const quit_observer = logging.observeMenuQuit();
+    defer logging.endMenuObservation(quit_observer);
+    defer {
+        const until = app.log_deadline orelse logging.deadline(init.io, 50);
+        if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
+    }
+    http_engine.init(std.heap.c_allocator, init.io);
+    defer if (!account_detached) http_engine.deinit();
+    errdefer app.exit_reason = .startup_failed;
+
     // Fault capture belongs to the instance that owns the data root, and only
     // this one does: a forwarding launch exits in milliseconds and would
     // otherwise share the record file with the live instance. Holding the
@@ -1038,7 +1091,7 @@ pub fn run(init: std.process.Init) !void {
         &previous_record_storage,
     );
     fault.install(init.io, fault_options) catch |failure|
-        std.log.warn("fault capture unavailable: {s}", .{@errorName(failure)});
+        std.log.scoped(.metawork).warn("fault capture unavailable: {s}", .{@errorName(failure)});
     const previous_run: fault.PreviousRun = .{
         .marker = fault.adoptInstanceMarker(single_instance_state.leaseFile(), fault_options),
         .record = previous_record,
@@ -1054,7 +1107,7 @@ pub fn run(init: std.process.Init) !void {
             previous_run,
             &summary_storage,
         );
-        std.log.warn("{s}", .{summary});
+        std.log.scoped(.metawork).warn("previous unclean exit fault={} report_bytes={d}", .{ previous_run.faultOfLastExit() != null, summary.len });
     }
 
     // AgentCore runs in a process of its own. Nothing is started here: the
@@ -1065,6 +1118,7 @@ pub fn run(init: std.process.Init) !void {
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
+        .logging = launch,
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
     });
@@ -1075,7 +1129,7 @@ pub fn run(init: std.process.Init) !void {
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
         office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
-            std.log.warn("Office Skill publication unavailable: {s}", .{@errorName(failure)});
+            std.log.scoped(.metawork).warn("Office Skill publication unavailable: {s}", .{@errorName(failure)});
             break :failed null;
         }
     else
@@ -1879,4 +1933,93 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
     composition.mcp_management.?.control.inspect_fn = Effects.waiting;
     composition.mcp_management.?.control.prepare_apply_fn = Effects.noStep;
     try std.testing.expectEqual(.started, try composition.mcp_management.?.applyConfiguration(.retry_all));
+}
+
+test "SDK consumption writes both startup logs before a Renderer or peer exists" {
+    const io = std.testing.io;
+    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const expected = logging.systemLanguage(&language_buffer).bytes();
+    try std.testing.expect(!std.mem.eql(u8, expected, "invalid"));
+    inline for (.{ .ui, .execution }) |role| {
+        var filename: [32]u8 = undefined;
+        const name = try logging.testing.currentFilename(role, &filename);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        logging.install(role, .{ .directory = path, .session = logging.newSession(io) });
+        defer logging.close(logging.deadline(io, 1000));
+        const until = logging.deadline(io, 2000);
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const bytes = tmp.dir.readFile(io, name, &buf) catch |err| switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+            var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+            if (lines.next()) |first| {
+                if (lines.next()) |second| {
+                    const header = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first, .{});
+                    defer header.deinit();
+                    try std.testing.expectEqualStrings("log.header", header.value.object.get("event").?.string);
+                    try std.testing.expectEqualStrings(expected, header.value.object.get("fields").?.object.get("ui_language").?.string);
+                    try std.testing.expect(std.mem.indexOf(u8, second, "\"app.started\"") != null);
+                    break;
+                }
+            }
+            if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, until)) return error.LogNotWritten;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+}
+
+test "SDK consumption records a tray quit before the shutdown callback returns" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    var composition: App = .{
+        .env_map = undefined,
+        .io = io,
+        .frontend_asset_root = "",
+        .main_thread_id = std.Thread.getCurrentId(),
+        .automation = undefined,
+        .platform = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
+        .completion_transport = undefined,
+    };
+    // Model a slow final write. Reading immediately after stop distinguishes
+    // a completed exit record from one merely submitted to the worker.
+    const SlowExit = struct {
+        fn write(ctx: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            for (data) |part| {
+                if (std.mem.indexOf(u8, part, "\"event\":\"app.exited\"") != null)
+                    try std.testing.io.sleep(.fromMilliseconds(200), .awake);
+            }
+            return std.testing.io.vtable.fileWritePositional(ctx, file, prefix, data, splat, offset);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = SlowExit.write;
+    logging.testing.installWithIo(.{ .userdata = io.userdata, .vtable = &vtable }, .ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 1000));
+    composition.instanceHandoff();
+    const callbacks: native_sdk.App = .{ .name = "quit-log", .context = &composition, .event_fn = App.event, .stop_fn = App.stop };
+    try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
+    try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
+    try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
+    try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
+    var buf: [32 * 1024]u8 = undefined;
+    const bytes = tmp.dir.readFile(io, "ui.log", &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.ExitRecordMissingAfterStop,
+        else => return err,
+    };
+    if (std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") == null) return error.ExitRecordMissingAfterStop;
+    try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
+    for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
+        try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"user_quit\"") != null);
 }

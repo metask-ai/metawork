@@ -199,7 +199,7 @@ pub const Runtime = struct {
                 self.freeEntryMemory(entry);
             }
         };
-        if (incomplete) std.log.warn("attachment shutdown left physical cleanup incomplete", .{});
+        if (incomplete) std.log.scoped(.metawork).warn("attachment shutdown left physical cleanup incomplete", .{});
         self.allocator.free(self.slots);
         if (self.archive_description) |description| self.allocator.free(description);
         self.* = undefined;

@@ -57,6 +57,7 @@ const Manifest = struct {
 };
 
 pub const Bundle = struct {
+    version: []const u8,
     manifest_sha256: [64]u8,
     /// Accepted binary ABI revision of this exact bundle. Verified above and
     /// carried out so the Agent can publish it as part of process identity.
@@ -174,6 +175,7 @@ pub fn verify(b: *std.Build, root: []const u8, expected_target_id: []const u8) B
     var manifest_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lock_bytes, &manifest_digest, .{});
     return .{
+        .version = lock.version,
         .manifest_sha256 = std.fmt.bytesToHex(manifest_digest, .lower),
         .abi_revision = @intCast(lock.contract.binary_abi_revision),
         .deployment_target = target.deployment_target,

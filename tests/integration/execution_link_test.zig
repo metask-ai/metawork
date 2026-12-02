@@ -131,6 +131,79 @@ test "the execution half starts, agrees on identity and exits on end of stream" 
     );
 }
 
+test "two live execution processes write complete separate logs for the same session" {
+    const logging = @import("app_logging");
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const session = logging.newSession(io);
+    const session_id = std.fmt.bytesToHex(session, .lower);
+    const dir_arg = try std.mem.concat(allocator, u8, &.{ logging.directory_flag, directory });
+    defer allocator.free(dir_arg);
+    const session_arg = logging.session_flag.* ++ session_id;
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+
+    var hosts: [2]execution_host.Host = undefined;
+    var started: usize = 0;
+    defer for (hosts[0..started]) |*host| host.deinit();
+    for (&hosts) |*host| {
+        if (try host.start(io, allocator, matching_identity, .{}, .{ .explicit = &.{ fixture, dir_arg, &session_arg } }, test_handshake_deadline_ms) != null)
+            return error.StartFailed;
+        started += 1;
+    }
+    try std.testing.expect(hosts[0].pid != hosts[1].pid);
+    const until = logging.deadline(io, 5000);
+    var filenames: [2][32]u8 = undefined;
+    var names: [2][]const u8 = undefined;
+    for (&hosts, &filenames, &names) |*host, *buffer, *name| {
+        name.* = try std.fmt.bufPrint(buffer, "execution.{d}.log", .{host.pid});
+        while (true) {
+            var prefix: [4096]u8 = undefined;
+            if (logs.dir.readFile(io, name.*, &prefix)) |contents| {
+                if (std.mem.indexOf(u8, contents, "\"app.started\"") != null) break;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+            if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, until)) return error.MissingLiveLog;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+    for (&hosts) |*host| try std.testing.expect(!host.reaped.isSet());
+    for (&hosts, names) |*host, name| {
+        try std.testing.expectEqual(execution_host.Stopped{ .exited = @intFromEnum(execution_mode.Exit.link_closed) }, host.stop());
+        const contents = try logs.dir.readFileAlloc(io, name, allocator, .limited(64 * 1024));
+        defer allocator.free(contents);
+        try std.testing.expect(std.mem.endsWith(u8, contents, "\n"));
+        var lines = std.mem.splitScalar(u8, contents[0 .. contents.len - 1], '\n');
+        var seq: i64 = 0;
+        var starts: usize = 0;
+        var exits: usize = 0;
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer row.deinit();
+            const fields = row.value.object;
+            seq += 1;
+            try std.testing.expectEqual(seq, fields.get("seq").?.integer);
+            try std.testing.expectEqual(@as(i64, host.pid), fields.get("pid").?.integer);
+            try std.testing.expectEqualStrings("execution", fields.get("proc").?.string);
+            try std.testing.expectEqualStrings(&session_id, fields.get("session").?.string);
+            const event = fields.get("event").?.string;
+            try std.testing.expectEqual(seq == 1, std.mem.eql(u8, event, "log.header"));
+            if (std.mem.eql(u8, event, "app.started")) starts += 1;
+            if (std.mem.eql(u8, event, "app.exited")) {
+                exits += 1;
+                try std.testing.expect(lines.peek() == null);
+                try std.testing.expectEqualStrings("link_closed", fields.get("fields").?.object.get("reason").?.string);
+            }
+        }
+        try std.testing.expectEqual(1, starts);
+        try std.testing.expectEqual(1, exits);
+    }
+}
+
 test "the execution process is started through the window's one spawn boundary" {
     // An MCP server started at the same moment as the execution process
     // must not inherit the link's pipe ends, and the only thing keeping it
@@ -898,11 +971,39 @@ test "nothing of a dead execution process is left once its Session is released" 
 }
 
 test "a Task idle when its process dies is given up, and its next message starts a new process" {
+    const logging = @import("app_logging");
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const launch: logging.Launch = .{ .directory = directory, .session = logging.newSession(io) };
+    logging.install(.ui, launch);
+    {
+        defer logging.finish(.normal, logging.deadline(io, 1000));
+        try restartWithLogging(launch);
+    }
+    const script = try std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_LOG_SCAN");
+    defer allocator.free(script);
+    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const scan = try std.process.run(allocator, io, .{
+        .argv = &.{ "node", script, directory, logging.systemLanguage(&language_buffer).bytes() },
+        .timeout = .{ .deadline = logging.deadline(io, 30_000) },
+    });
+    defer allocator.free(scan.stdout);
+    defer allocator.free(scan.stderr);
+    if (scan.term != .exited or scan.term.exited != 0) {
+        std.debug.print("{s}", .{scan.stderr});
+        return error.LogScanFailed;
+    }
+}
+
+fn restartWithLogging(launch: @import("app_logging").Launch) !void {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
-    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--log-http-failure" }, fixture_message_limits, null);
+    owner.options.logging = launch;
     defer owner.deinit();
     // A checkpoint store and history, so the Run's checkpoint is exported
     // across the link and committed, and the next message has something to
@@ -924,7 +1025,7 @@ test "a Task idle when its process dies is given up, and its next message starts
         configuration.directories.canonical_user_home = home;
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
         defer control.deinit();
-        const task_id = try createRunningTask(&control, "Say something short");
+        const task_id = try createRunningTask(&control, "private-log-sentinel test@example.invalid https://fixture.invalid/ +14155550117 Bearer sk-fixture-secret C:\\Users\\fixture");
         try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
         var waited_for_checkpoint: u64 = 0;
         while (control.testTask(task_id).?.durable.checkpoint == null) : (waited_for_checkpoint += wait_tick_ms) {

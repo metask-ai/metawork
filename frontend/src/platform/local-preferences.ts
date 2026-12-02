@@ -1,3 +1,5 @@
+export type Locale = "en-US" | "zh-CN" | "pseudo";
+
 export function readLocalPreference(key: string): string | null {
   if (typeof window === "undefined") return null;
   try {

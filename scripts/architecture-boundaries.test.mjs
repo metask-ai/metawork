@@ -309,6 +309,7 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
   "metawork_oauth_loopback",
@@ -316,6 +317,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
   "metawork_oauth_loopback_transport",
@@ -661,7 +663,7 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
     "src/app/inbox_http_transport.zig",
   ]) {
     for (const call of read(file).matchAll(
-      /std\.log\.\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
+      /std\.log\.(?:scoped\(\.\w+\)\.)?\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
     )) {
       logs += 1;
       for (const argument of call[1].split(",").map((part) => part.trim()))
@@ -3713,6 +3715,30 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
+test("only Application adapts raw legacy fields into the logging sink", () => {
+  const owner = "src/app/logging.zig";
+  const files = [...zigFiles("src/"), ...zigFiles("tests/")];
+  for (const pattern of [
+    /\bFields\s*\.\s*legacy\b|\.\s*legacy\s*\(/,
+    /\.\s*submitLegacy\b/,
+  ]) {
+    assert.deepEqual(
+      files.filter((file) => pattern.test(read(file))),
+      [owner],
+    );
+  }
+  assert.deepEqual(
+    files.filter((file) => /\.emit_log_fn\b/.test(read(file))).sort(),
+    ["src/foundation/log/contract.zig", "src/foundation/log/engine.zig"],
+  );
+  const contract = read("src/foundation/log/contract.zig");
+  assert.doesNotMatch(contract, /\bpub\s+fn\s+submit\s*\(|^\s*submit\s*:/m);
+  assert.match(
+    contract,
+    /pub fn record\(self: Sink, level: Level, comptime event: Event,/,
+  );
+});
+
 test("Native compatibility seams have exact owners and symbol allowlists", () => {
   const compatFiles = zigFiles("src/native_sdk_compat/");
   const compatSource = compatFiles.map(read).join("\n");
@@ -3760,6 +3786,20 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
       read(file).includes('@import("metawork_output_browser_handoff")'),
     ),
     ["src/app/platform.zig"],
+  );
+  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
+  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
+    "CoTaskMemFree",
+    "FreeLibrary",
+    "GetProcAddress",
+    "GetUserPreferredUILanguages",
+    "LoadLibraryExW",
+  ]);
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("windows_logging")'),
+    ),
+    ["src/app/logging.zig"],
   );
   const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
