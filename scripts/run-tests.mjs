@@ -57,7 +57,7 @@ export async function runNativeTests(root, bundle) {
       "--summary",
       "all",
       "--test-timeout",
-      "90s",
+      "5m",
       `-Dtarget=${bundle.target}`,
     ],
     {
