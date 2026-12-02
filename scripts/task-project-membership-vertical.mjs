@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { windowsPowerShell } from "./test-support/windows-powershell.mjs";
 import { fixtureModelSelection } from "./test-support/fixture-model-selection.mjs";
 
 // Real Application, Bridge, SQL history and canonical Core. Only the Provider
@@ -74,7 +75,9 @@ export async function runTaskProjectMembershipVertical({
       toolSse("membership-tool", `write-${marker}`, "Bash", {
         command:
           process.platform === "win32"
-            ? `[IO.File]::WriteAllText('${marker}', 'membership-cwd'); [Console]::Write([IO.File]::ReadAllText('${marker}'))`
+            ? windowsPowerShell(
+                `[IO.File]::WriteAllText('${marker}', 'membership-cwd'); [Console]::Write([IO.File]::ReadAllText('${marker}'))`,
+              )
             : `printf 'membership-cwd' > '${marker}'; cat '${marker}'`,
         description: "Write and read in the Task working directory",
       }),

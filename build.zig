@@ -132,6 +132,7 @@ pub fn build(b: *std.Build) void {
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
+    office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
     const skill_resource_tests = b.addRunArtifact(b.addTest(.{
         .name = "metawork-skill-resource-context",

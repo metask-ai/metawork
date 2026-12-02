@@ -275,7 +275,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expect(terminal.cause != .dependency_contract_failure);
                 try std.testing.expect(terminal.cause != .event_pipeline_failure);
             } else if (!std.mem.eql(u8, mode, "cancel")) {
-                try std.testing.expect(answered != null);
+                try std.testing.expectEqual(!std.mem.eql(u8, mode, "bash-search"), answered != null);
                 try std.testing.expect(run.commentary_count > 0);
                 try std.testing.expect(run.assistant_output_kind == .final);
                 const tool_failed = std.mem.eql(u8, mode, "nonzero") or std.mem.eql(u8, mode, "missing-environment") or
@@ -336,7 +336,15 @@ fn qualify(mode: []const u8) !void {
     try control.startCustomProviders(root, vault.capability());
     defer control.stopCustomProviders();
     try configureProvider(&control, provider.endpoint);
-    const task_id = try control.createTask(.{ .workspace_root = root, .trust = .explicitly_trusted, .approval_mode = if (std.mem.eql(u8, mode, "slow-stop")) .full_access else .manual }, try control_api.TestSupport.fixtureModelSelection(&control));
+    // Keep provider traces and Product persistence outside the observed root.
+    const bash_case = std.mem.startsWith(u8, mode, "bash-");
+    const workspace = if (bash_case) work: {
+        try temporary.dir.createDir(std.testing.io, "workspace", .default_dir);
+        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/existing.txt", .data = "needle" });
+        break :work try temporary.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    } else root;
+    defer if (bash_case) std.testing.allocator.free(workspace);
+    const task_id = try control.createTask(.{ .workspace_root = workspace, .trust = .explicitly_trusted, .approval_mode = if (std.mem.eql(u8, mode, "slow-stop")) .full_access else .manual }, try control_api.TestSupport.fixtureModelSelection(&control));
     const repetitions: usize = if (std.mem.eql(u8, mode, "multi-run")) 2 else 1;
     for (0..repetitions) |_| {
         const id = try f.runPreparedTask(&control, task_id, .{ .text = "Run the synthetic Office pipeline operation." });
@@ -387,6 +395,34 @@ fn qualify(mode: []const u8) !void {
             }
             return err;
         };
+        if (bash_case) {
+            const run = state.findRun(control.testTask(task_id).?.durable.runs, id).?;
+            const permission = run.permission_provenance orelse return error.MissingBashPermission;
+            try std.testing.expectEqualStrings("Bash", permission.toolName());
+            const expected_source: agent.PermissionDecisionSource = if (std.mem.eql(u8, mode, "bash-search")) .builtin_classification else .callback;
+            try std.testing.expectEqual(expected_source, permission.source);
+            var created: usize = 0;
+            var modified: usize = 0;
+            for (run.file_changes) |slot| {
+                const change = slot orelse continue;
+                if (std.mem.eql(u8, change.display_path, "created.txt") and change.kind == .created) {
+                    created += 1;
+                } else if (std.mem.eql(u8, change.display_path, "existing.txt") and change.kind == .modified) {
+                    try std.testing.expect(!change.diff_complete);
+                    modified += 1;
+                } else return error.UnexpectedBashFileChange;
+                try std.testing.expectEqual(.applied, change.status);
+            }
+            const writes: usize = @intFromBool(std.mem.eql(u8, mode, "bash-write"));
+            try std.testing.expectEqual(writes, created);
+            try std.testing.expectEqual(writes, modified);
+            if (std.mem.eql(u8, mode, "bash-background")) {
+                try std.testing.expect(run.file_changes_known_loss);
+                try std.testing.expectEqual(.incomplete, run.file_change_observation.?);
+            } else if (std.mem.eql(u8, mode, "bash-search")) {
+                try std.testing.expectEqual(.complete, run.file_change_observation.?);
+            }
+        }
         if (stop_started) |started| {
             const elapsed = started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
             std.debug.print("slow-stop terminal_ns={d}\n", .{elapsed});
@@ -433,6 +469,10 @@ fn qualify(mode: []const u8) !void {
     var snapshot: [256 * 1024]u8 = undefined;
     const encoded = try control.writeAggregateFixture(&snapshot);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "office-pipeline-synthetic-key") == null);
+}
+
+test "Bash file changes and approvals reach their owning Product Run" {
+    for ([_][]const u8{ "bash-search", "bash-write", "bash-background" }) |mode| try qualify(mode);
 }
 
 test "Office canonical Product pipeline tools, legitimate failures, denial and multi-run" {
