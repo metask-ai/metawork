@@ -661,7 +661,7 @@ test("the root test entry discovers Node tests and reaches the Native graph", ()
   assert.equal(packageJson.scripts.test, "node scripts/run-tests.mjs");
   assert.doesNotMatch(JSON.stringify(packageJson.scripts), /\.test\.mjs/);
   assert.match(runner, /name\.endsWith\("\.test\.mjs"\)/);
-  assert.match(runner, /nativeCli, "test", "\."/);
+  assert.match(runner, /runChild\(\s*"zig",\s*\[\s*"build",\s*"test",/);
 });
 
 test("Product Models contract has one protocol axis and no ProviderKind", () => {

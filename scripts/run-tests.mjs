@@ -2,7 +2,7 @@ import { readdir } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
-import { nativeCli, repositoryRoot } from "./build.mjs";
+import { repositoryRoot } from "./build.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
 import { generateRendererWire } from "./generate-renderer-wire.mjs";
@@ -50,8 +50,16 @@ export async function runNativeTests(root, bundle) {
     bundle.manifest.runtime_assets[0].path,
   );
   await runChild(
-    process.execPath,
-    [nativeCli, "test", ".", "--yes", `-Dtarget=${bundle.target}`],
+    "zig",
+    [
+      "build",
+      "test",
+      "--summary",
+      "all",
+      "--test-timeout",
+      "90s",
+      `-Dtarget=${bundle.target}`,
+    ],
     {
       cwd: root,
       label: "Native test graph",
