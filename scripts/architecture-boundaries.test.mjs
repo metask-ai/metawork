@@ -3715,6 +3715,30 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
+test("only Application adapts raw legacy fields into the logging sink", () => {
+  const owner = "src/app/logging.zig";
+  const files = [...zigFiles("src/"), ...zigFiles("tests/")];
+  for (const pattern of [
+    /\bFields\s*\.\s*legacy\b|\.\s*legacy\s*\(/,
+    /\.\s*submitLegacy\b/,
+  ]) {
+    assert.deepEqual(
+      files.filter((file) => pattern.test(read(file))),
+      [owner],
+    );
+  }
+  assert.deepEqual(
+    files.filter((file) => /\.emit_log_fn\b/.test(read(file))).sort(),
+    ["src/foundation/log/contract.zig", "src/foundation/log/engine.zig"],
+  );
+  const contract = read("src/foundation/log/contract.zig");
+  assert.doesNotMatch(contract, /\bpub\s+fn\s+submit\s*\(|^\s*submit\s*:/m);
+  assert.match(
+    contract,
+    /pub fn record\(self: Sink, level: Level, comptime event: Event,/,
+  );
+});
+
 test("Native compatibility seams have exact owners and symbol allowlists", () => {
   const compatFiles = zigFiles("src/native_sdk_compat/");
   const compatSource = compatFiles.map(read).join("\n");

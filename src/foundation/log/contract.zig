@@ -6,8 +6,9 @@ pub const Process = enum { ui, execution, renderer };
 pub const Session = [16]u8;
 pub const max_line = 4096;
 
-// All non-legacy event names are registered here.
+// All on-disk event names are registered here.
 pub const Event = enum {
+    @"legacy.metawork",
     @"log.header",
     @"log.dropped",
     @"bridge.display_language",
@@ -290,9 +291,13 @@ pub const Fields = struct {
 
 pub const Sink = struct {
     context: *anyopaque,
-    submit: *const fn (*anyopaque, Level, []const u8, *const Fields) void,
+    emit_log_fn: *const fn (*anyopaque, Level, Event, *const Fields) void,
+
+    pub fn submitLegacy(self: Sink, level: Level, fields: *const Fields) void {
+        self.emit_log_fn(self.context, level, .@"legacy.metawork", fields);
+    }
 
     pub fn record(self: Sink, level: Level, comptime event: Event, values: anytype) void {
-        if (level != .debug) self.submit(self.context, level, @tagName(event), &Fields.init(values));
+        if (level != .debug) self.emit_log_fn(self.context, level, event, &Fields.init(values));
     }
 };

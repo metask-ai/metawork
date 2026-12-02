@@ -1940,7 +1940,9 @@ test "SDK consumption writes both startup logs before a Renderer or peer exists"
     var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
     const expected = logging.systemLanguage(&language_buffer).bytes();
     try std.testing.expect(!std.mem.eql(u8, expected, "invalid"));
-    inline for (.{ .ui, .execution }, [_][]const u8{ "ui.log", "execution.log" }) |role, name| {
+    inline for (.{ .ui, .execution }) |role| {
+        var filename: [32]u8 = undefined;
+        const name = try logging.testing.currentFilename(role, &filename);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
@@ -1989,17 +1991,33 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
         .platform = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
         .completion_transport = undefined,
     };
-    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    // Model a slow final write. Reading immediately after stop distinguishes
+    // a completed exit record from one merely submitted to the worker.
+    const SlowExit = struct {
+        fn write(ctx: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            for (data) |part| {
+                if (std.mem.indexOf(u8, part, "\"event\":\"app.exited\"") != null)
+                    try std.testing.io.sleep(.fromMilliseconds(200), .awake);
+            }
+            return std.testing.io.vtable.fileWritePositional(ctx, file, prefix, data, splat, offset);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = SlowExit.write;
+    logging.testing.installWithIo(.{ .userdata = io.userdata, .vtable = &vtable }, .ui, .{ .directory = path, .session = logging.newSession(io) });
     defer logging.close(logging.deadline(io, 1000));
     composition.instanceHandoff();
     const callbacks: native_sdk.App = .{ .name = "quit-log", .context = &composition, .event_fn = App.event, .stop_fn = App.stop };
     try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
-    try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
     try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
-    logging.flush(logging.deadline(io, 1000));
-    const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
-    defer std.testing.allocator.free(bytes);
+    try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
+    var buf: [32 * 1024]u8 = undefined;
+    const bytes = tmp.dir.readFile(io, "ui.log", &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.ExitRecordMissingAfterStop,
+        else => return err,
+    };
+    if (std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") == null) return error.ExitRecordMissingAfterStop;
     try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);

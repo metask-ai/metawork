@@ -107,6 +107,15 @@ pub fn build(b: *std.Build) void {
     const negative = b.addObject(.{ .name = "log-runtime-string", .root_module = invalid });
     negative.expect_errors = .{ .contains = "error: runtime strings are not log fields; use a dedicated constructor" };
     log_step.dependOn(&negative.step);
+    const runtime_event = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_event.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    runtime_event.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const invalid_event = b.addObject(.{ .name = "log-runtime-event", .root_module = runtime_event });
+    invalid_event.expect_errors = .{ .contains = "error: unable to resolve comptime value" };
+    log_step.dependOn(&invalid_event.step);
     artifacts.tests.step.dependOn(log_step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);

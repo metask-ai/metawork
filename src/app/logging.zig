@@ -69,7 +69,6 @@ fn startupHeader(process: log.Process) log.Fields {
     const core_version = log.literal(core.version);
     return log.Fields.init(.{
         .product_version = log.literal(identity.version),
-        .build_number = log.literal(identity.version),
         .build_type = identity.artifact_kind,
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
@@ -83,7 +82,16 @@ fn startupHeader(process: log.Process) log.Fields {
 
 pub fn install(process: log.Process, launch: Launch) void {
     threaded = .init(std.heap.page_allocator, .{});
-    engine.init(threaded.io(), launch.directory, process, launch.session, startupHeader(process)) catch return;
+    start(threaded.io(), process, launch);
+}
+
+pub const testing = if (builtin.is_test) struct {
+    pub const installWithIo = start;
+    pub const currentFilename = @import("metawork_log_engine").currentFilename;
+} else struct {};
+
+fn start(io: std.Io, process: log.Process, launch: Launch) void {
+    engine.init(io, launch.directory, process, launch.session, startupHeader(process)) catch return;
     engine.start() catch return;
     installed.store(true, .release);
     record(.@"app.started", .{});
@@ -161,10 +169,10 @@ pub fn legacy(comptime level: std.log.Level, comptime scope: @EnumLiteral(), com
     var writer = std.Io.Writer.fixed(&buffer);
     const truncated = if (writer.print(format, args)) |_| false else |_| true;
     const fields = log.Fields.legacy(writer.buffered(), truncated);
-    engine.sink().submit(&engine, switch (level) {
+    engine.sink().submitLegacy(switch (level) {
         .err => .@"error",
         .warn => .warn,
         .info => .info,
         .debug => unreachable,
-    }, "legacy." ++ @tagName(scope), &fields);
+    }, &fields);
 }

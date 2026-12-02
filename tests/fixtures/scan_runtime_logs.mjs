@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
-async function records(role) {
-  const file = await readFile(
-    path.join(process.argv[2], role + ".log"),
-    "utf8",
-  );
+async function records(role, filename) {
+  const file = await readFile(path.join(process.argv[2], filename), "utf8");
   assert(file.endsWith("\n"));
   const rows = file
     .trimEnd()
@@ -15,6 +12,8 @@ async function records(role) {
       assert(Buffer.byteLength(line) + 1 <= 4096);
       const row = JSON.parse(line);
       assert.equal(row.proc, role);
+      if (role === "execution")
+        assert.equal(filename, `execution.${row.pid}.log`);
       assert.equal(new Date(row.ts).toISOString(), row.ts);
       assert.match(row.session, /^[0-9a-f]{32}$/);
       assert(Number.isInteger(row.pid) && row.pid > 0);
@@ -22,6 +21,7 @@ async function records(role) {
       assert(["info", "warn", "error"].includes(row.level));
       let privacyInput = line;
       if (row.event === "log.header") {
+        assert(!Object.hasOwn(row.fields, "build_number"));
         assert.equal(row.fields.ui_language, process.argv[3]);
         // WebView2's four-part runtime version may look like an IPv4 address.
         // Validate its own grammar before scanning the rest of the record.
@@ -49,8 +49,14 @@ async function records(role) {
   return rows;
 }
 
-const ui = await records("ui");
-const execution = await records("execution");
+const ui = await records("ui", "ui.log");
+const executionFiles = (await readdir(process.argv[2])).filter((name) =>
+  /^execution\.\d+\.log$/.test(name),
+);
+assert.equal(executionFiles.length, 2);
+const execution = (
+  await Promise.all(executionFiles.map((name) => records("execution", name)))
+).flat();
 assert(ui.some((r) => r.event === "app.started"));
 assert(ui.some((r) => r.event === "app.exited"));
 assert(
