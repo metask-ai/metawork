@@ -15,7 +15,7 @@ Completion.complete(request, cancellation) -> Result | Failure
 当前消费者包括
 
 - Custom Model Probe；每次 preparation 精确绑定 `ModelRef + provider revision + source generation + catalog generation`，完成时任一 token 过期都只销毁结果，不提交 Models 状态；
-- `ViewImage` 发送图片和问题，最多生成 1024 token。
+- `ViewImage` 发送图片和问题，输出预算为 8192 token。
 - 首个 Run 的自动标题生成；
 - 用户选择自动评审后的本次 permission 建议；接纳、授权与历史仍归 Product Task，见 [Product 架构](product-architecture.md#22-workspace-与-task-admission)。
 
@@ -26,7 +26,7 @@ Completion.complete(request, cancellation) -> Result | Failure
 - `src/agent` 拥有 Completion 请求、结果、错误、协议 codec 和调用语义。
 - `src/app` 为 Completion 实现单次有界 HTTP/TLS 请求及请求级取消。
 - Product Models 合同拥有通用 Protocol/ExecutionConfig；Account 只拥有 Metask credential authority，Models aggregate 独立拥有 Custom Provider credential authority，Completion 不拥有任一服务实例或 credential authority。
-- 调用方提供冻结的模型绑定。`ViewImage` 使用 Models 为本轮解析的同服务视觉模型，每次调用读取当时的凭据。
+- 调用方提供冻结的模型绑定。`ViewImage` 使用 Models 为本轮解析的同服务视觉模型，每次调用读取当时的凭据。Models 同时冻结该视觉目标能否关闭思考。Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown` 时，`ViewImage` 才请求关闭思考。自定义服务商沿用模型默认行为。
 - MetaWork 不修改 `metacodes`，也不要求 AgentCore 提供 Completion。
 
 Agent 的共享输入是 borrowed `ModelTarget { provider_id, protocol, base_url, model }`
@@ -66,14 +66,14 @@ Responses Completion 固定 `stream: false`、`store: false`，仅返回最终�
 - 解码最终文本、usage 和 stop reason；
 - tool/function call、未知 terminal reason 或非文本结果 fail closed。
 
-输出预算在四种 wire dialect 中使用各自的原生字段：
+Completion 默认省略思考控制字段。调用方显式请求关闭思考时，codec 使用该协议的标准字段。
 
-| Protocol | 输出预算字段 |
-| --- | --- |
-| `openai_responses` | `max_output_tokens` |
-| `openai_chat_completions` | `max_completion_tokens` |
-| `anthropic_messages` | `max_tokens` |
-| `gemini_native` | `generationConfig.maxOutputTokens` |
+| Protocol | 输出预算字段 | 显式关闭思考 |
+| --- | --- | --- |
+| `openai_responses` | `max_output_tokens` | `reasoning.effort = "none"` |
+| `openai_chat_completions` | `max_completion_tokens` | `reasoning_effort = "none"` |
+| `anthropic_messages` | `max_tokens` | `thinking.type = "disabled"` |
+| `gemini_native` | `generationConfig.maxOutputTokens` | `generationConfig.thinkingConfig.thinkingBudget = 0` |
 
 Completion 不为某个 codec 私设默认预算；每个消费者显式提供自己的有界预算，不从 Provider 或主 Agent 请求继承预算。
 
@@ -111,7 +111,7 @@ Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界�
 
 `max_tokens` 表示生成预算耗尽，此时最终 `text` 可以为空；仅有 thinking 的合法截断响应也须保留该终止原因和 usage，不能误归为格式错误。消费者必须先检查 `stop_reason` 再接纳文本，截断结果不能成为标题、连通性成功或审批决定。声称 `end_turn` 却没有最终文本的响应仍拒绝。
 
-Chat Completions 的 `completion_tokens` 已包含推理用量。Gemini Native 分开报告候选正文和推理，`output_tokens` 取 `candidatesTokenCount` 与 `thoughtsTokenCount` 之和。`ViewImage` 在触顶且正文为空时返回 `service_failed`，本轮终态回执仍保留该视觉请求的输入和输出用量。
+Chat Completions 的 `completion_tokens` 已包含推理用量。Gemini Native 分开报告候选正文和推理，`output_tokens` 取 `candidatesTokenCount` 与 `thoughtsTokenCount` 之和。`ViewImage` 在触顶且正文为空时返回 `output_limit`。有正文时最多保留 32 KiB 完整 UTF-8 文本，生成触顶或正文裁剪均设置 `truncated`。本轮终态回执保留该视觉请求的输入和输出用量。
 
 失败使用 MetaWork-owned typed union：
 
@@ -122,7 +122,7 @@ Chat Completions 的 `completion_tokens` 已包含推理用量。Gemini Native �
 - malformed/unsupported response；
 - resource limit / out of memory。
 
-Provider 非 2xx 响应按 HTTP status 分类，不把响应正文、credential 或 header 写入错误、日志、event、snapshot 或产品历史。
+`ViewImage` 工具结果以 `status` 返回 Completion 的失败类别。`provider_rejected` 附带 `http_status` 和 `category`，`transport_failed` 附带 `stage`。Provider 非 2xx 响应按 HTTP status 分类，不把响应正文、credential 或 header 写入错误、日志、event、snapshot 或产品历史。
 
 Transport 的取消、响应缓冲超限和 host allocation failure 分别投影为
 `cancelled`、`resource_limit` 与 `out_of_memory`；只有 DNS、连接、TLS、读写、HTTP

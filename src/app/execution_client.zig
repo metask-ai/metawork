@@ -2475,7 +2475,7 @@ fn sessionPrepareRunWithTools(
         } else null,
         .video = if (video) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
         .delivery = delivery != null,
-        .vision = if (vision) |v| v.target else null,
+        .vision = if (vision) |v| .{ .target = v.target, .can_disable_reasoning = v.can_disable_reasoning } else null,
     });
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());

@@ -1260,7 +1260,7 @@ const RunEffects = struct {
     arena: std.heap.ArenaAllocator,
     image: ?rpc.ImageRun = null,
     video: ?rpc.VideoRun = null,
-    vision: ?contract.view_image.Target = null,
+    vision: ?rpc.VisionRun = null,
     vision_side: Side = .{ .tool = .vision },
     image_side: Side = .{ .tool = .image },
     video_side: Side = .{ .tool = .video },
@@ -1271,7 +1271,7 @@ const RunEffects = struct {
         effects: *RunEffects = undefined,
     };
 
-    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?contract.view_image.Target) std.mem.Allocator.Error!*RunEffects {
+    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
         self.* = .{ .server = half, .handle = entry.installation.handle, .arena = .init(half.allocator) };
@@ -1280,7 +1280,15 @@ const RunEffects = struct {
         self.video_side.effects = self;
         const arena = self.arena.allocator();
         self.vision_side.effects = self;
-        if (vision) |v| self.vision = .{ .provider_id = try arena.dupe(u8, v.provider_id), .base_url = try arena.dupe(u8, v.base_url), .model = try arena.dupe(u8, v.model), .protocol = v.protocol };
+        if (vision) |v| self.vision = .{
+            .target = .{
+                .provider_id = try arena.dupe(u8, v.target.provider_id),
+                .base_url = try arena.dupe(u8, v.target.base_url),
+                .model = try arena.dupe(u8, v.target.model),
+                .protocol = v.target.protocol,
+            },
+            .can_disable_reasoning = v.can_disable_reasoning,
+        };
         if (image) |value| self.image = .{
             .endpoint = try arena.dupe(u8, value.endpoint),
             .source = try arena.dupe(u8, value.source),
@@ -1334,7 +1342,15 @@ const RunEffects = struct {
     }
 
     fn visionInput(self: *RunEffects) contract.view_image.Input {
-        return .{ .target = self.vision.?, .credential = .{ .context = &self.vision_side, .read_fn = readCredential }, .transport = .{ .context = &self.vision_side, .perform_fn = perform }, .context = self, .read_fn = readVision };
+        const vision = self.vision.?;
+        return .{
+            .target = vision.target,
+            .can_disable_reasoning = vision.can_disable_reasoning,
+            .credential = .{ .context = &self.vision_side, .read_fn = readCredential },
+            .transport = .{ .context = &self.vision_side, .perform_fn = perform },
+            .context = self,
+            .read_fn = readVision,
+        };
     }
 
     fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {

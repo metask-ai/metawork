@@ -170,11 +170,12 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
             .read_fn = Files.read,
             .credential = .{ .context = self, .read_fn = Files.readCredential },
             .transport = effects.transport,
+            .can_disable_reasoning = route.can_disable_reasoning,
             .target = .{
-                .provider_id = try a.dupe(u8, route.provider_id),
-                .base_url = try a.dupe(u8, route.base_url),
-                .model = try a.dupe(u8, route.model),
-                .protocol = @import("product_agent_protocol_adapter").toAgent(route.protocol),
+                .provider_id = try a.dupe(u8, route.target.provider_id),
+                .base_url = try a.dupe(u8, route.target.base_url),
+                .model = try a.dupe(u8, route.target.model),
+                .protocol = @import("product_agent_protocol_adapter").toAgent(route.target.protocol),
             },
         },
     };
