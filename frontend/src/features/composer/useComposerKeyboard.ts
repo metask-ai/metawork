@@ -145,9 +145,9 @@ export function useComposerKeyboard({
       event.preventDefault();
       return;
     }
-    if (sendEnabled && submitKey(event)) {
+    if (submitKey(event)) {
       event.preventDefault();
-      onSubmit();
+      if (sendEnabled) onSubmit();
     }
   }
 
