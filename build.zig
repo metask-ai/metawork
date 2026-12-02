@@ -934,6 +934,8 @@ pub fn build(b: *std.Build) void {
         "test-single-instance",
         "Run Application single-instance lifecycle race tests",
     ).dependOn(&b.addRunArtifact(single_instance_tests).step);
+    if (app_target.os.tag == .windows)
+        agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }
 
 fn addRendererWireGenerator(b: *std.Build) void {
