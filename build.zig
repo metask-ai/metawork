@@ -602,7 +602,8 @@ pub fn build(b: *std.Build) void {
     review_eval_module.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_evaluation", review_eval_module);
-    const review_eval_main = b.createModule(.{ .root_source_file = b.path("tests/permission_review_eval_main.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
+    // The standalone evaluator also runs the loopback fail-fast regression.
+    const review_eval_main = b.createModule(.{ .root_source_file = b.path("tests/permission_review_eval_main.zig"), .target = modules.agent.resolved_target, .optimize = test_modules.agent.optimize, .link_libc = bundle.link_libc });
     review_eval_main.addImport("metawork_agent", modules.agent);
     review_eval_main.addImport("completion_http_backend", review_http_backend);
     review_eval_main.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
@@ -1676,7 +1677,11 @@ fn wireAgentCore(
     metawork_storage_sqlite.addIncludePath(sqlite.path("."));
     metawork_storage_sqlite.addCSourceFile(.{
         .file = sqlite.path("sqlite3.c"),
+        // Keep the owner and its tests in their selected mode. Only optimize
+        // the pinned third-party amalgamation and omit its C instrumentation.
         .flags = &.{
+            "-O2",
+            "-fno-sanitize=all",
             "-DSQLITE_THREADSAFE=2",
             "-DSQLITE_OMIT_LOAD_EXTENSION",
             "-DSQLITE_DQS=0",
