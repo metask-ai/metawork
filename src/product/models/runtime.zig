@@ -1,6 +1,7 @@
 //! Product Models runtime owned by Product Control.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
@@ -2800,8 +2801,7 @@ test "retired Models canonical is quarantined exactly before continuing with an 
     var count: usize = 0;
     while (try it.next(std.testing.io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".quarantine")) continue;
-        var file = try dir.openFile(std.testing.io, entry.name, .{});
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
+        const file = try no_follow_file.open(dir, std.testing.io, entry.name, .{ .follow_symlinks = false });
         defer file.close(std.testing.io);
         var bytes: [retired.len]u8 = undefined;
         try std.testing.expectEqual(bytes.len, try file.readPositionalAll(std.testing.io, &bytes, 0));

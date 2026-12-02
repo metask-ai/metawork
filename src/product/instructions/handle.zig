@@ -50,10 +50,11 @@ fn openWithoutWaiting(io: std.Io, path: []const u8) OpenError!std.Io.File {
         };
     }
     const posix = std.posix;
-    var flags: posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true };
+    var flags: posix.O = .{ .ACCMODE = .RDONLY };
     if (@hasField(posix.O, "CLOEXEC")) flags.CLOEXEC = true;
     if (@hasField(posix.O, "NOCTTY")) flags.NOCTTY = true;
     if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    flags.NONBLOCK = true;
     const fd = posix.openat(posix.AT.FDCWD, path, flags, 0) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,

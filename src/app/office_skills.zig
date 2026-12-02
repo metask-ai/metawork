@@ -1,5 +1,6 @@
 //! Small immutable built-in Skill resources. No runtime or catalog version owner.
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const archive = @embedFile("office-skills.tar.gz");
 fn versionName() [64]u8 {
@@ -61,9 +62,8 @@ fn visit(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, write:
             defer file.close(io);
             try file.writeStreamingAll(io, data);
         } else {
-            var file = try directory.openFile(io, entry.name, .{ .follow_symlinks = false });
+            const file = try no_follow_file.open(directory, io, entry.name, .{ .follow_symlinks = false });
             defer file.close(io);
-            if (builtin.os.tag == .windows) file.flags.nonblocking = true;
             if ((try file.stat(io)).size != data.len) return error.SkillSourceChanged;
             const actual = try allocator.alloc(u8, data.len);
             defer allocator.free(actual);

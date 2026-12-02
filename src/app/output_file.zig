@@ -2,6 +2,7 @@
 //! file, or the bytes, at a locator; it does not register a Product Output or
 //! infer delivery from ordinary file references or tool text.
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub fn absolutePath(allocator: std.mem.Allocator, root: []const u8, relative: []const u8) ![]u8 {
@@ -124,7 +125,6 @@ fn locateAnd(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bo
     defer root.close(io);
     var file = try openScopedFile(io, root, request.relative_path);
     defer file.close(io);
-    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.NotRegularOutput;
     const proof: Proof = .{ .root_inode = (try root.stat(io)).inode, .file = stat };
@@ -545,8 +545,7 @@ pub const Save = struct {
         // same exclusive temporary name before copying.
         if (builtin.os.tag == .windows) {
             const temporary_name = std.fmt.hex(self.pending.?.atomic_file.file_basename_hex);
-            var readable = try parent.openFile(self.io, &temporary_name, .{ .mode = .read_write, .allow_directory = false, .follow_symlinks = false, .resolve_beneath = true });
-            readable.flags.nonblocking = true;
+            const readable = try no_follow_file.open(parent, self.io, &temporary_name, .{ .mode = .read_write, .allow_directory = false, .follow_symlinks = false, .resolve_beneath = true });
             self.pending.?.atomic_file.file.close(self.io);
             self.pending.?.atomic_file.file = readable;
         }
@@ -641,7 +640,6 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     const root_before = try root.stat(io);
     var file = try openScopedFile(io, root, request.relative_path);
     defer file.close(io);
-    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     const before = try file.stat(io);
     if (before.kind != .file) return error.NotRegularOutput;
     if (before.size > max_file_bytes) return error.OutputTooLarge;
@@ -698,7 +696,6 @@ pub fn openImageSource(io: std.Io, path: []const u8, relative: []const u8) !std.
     defer dir.close(io);
     var file = try openScopedFile(io, dir, relative);
     errdefer file.close(io);
-    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
     return file;
 }
@@ -727,7 +724,7 @@ fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
     // No Windows directory holds one.
     if (builtin.os.tag != .windows and (try current.statFile(io, name, .{ .follow_symlinks = false })).kind != .file)
         return error.NotRegularOutput;
-    const file = try current.openFile(io, name, .{
+    const file = try no_follow_file.open(current, io, name, .{
         .allow_directory = false,
         .follow_symlinks = false,
         .resolve_beneath = true,

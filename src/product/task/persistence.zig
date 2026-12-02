@@ -3,6 +3,7 @@
 //! orchestration, revision publication, and snapshot encoding remain outside.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
@@ -297,7 +298,8 @@ pub const FileStore = struct {
     }
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
-        var file = self.dir.openFile(
+        const file = no_follow_file.open(
+            self.dir,
             self.io,
             file_name,
             .{ .follow_symlinks = false, .resolve_beneath = true },
@@ -308,7 +310,6 @@ pub const FileStore = struct {
                 null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;
@@ -5727,12 +5728,12 @@ test "task file store recovery quarantines the previous canonical bytes" {
         }
     }
     const name = quarantine_name orelse return error.TestExpectedEqual;
-    var quarantine = try tmp.dir.openFile(
+    const quarantine = try no_follow_file.open(
+        tmp.dir,
         std.testing.io,
         name,
         .{ .follow_symlinks = false },
     );
-    if (builtin.os.tag == .windows) quarantine.flags.nonblocking = true;
     defer quarantine.close(std.testing.io);
     var quarantine_bytes: [previous.len]u8 = undefined;
     try std.testing.expectEqual(
