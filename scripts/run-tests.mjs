@@ -56,6 +56,7 @@ export async function runNativeTests(root, bundle) {
       "test",
       "--summary",
       "all",
+      // The large SQLite history recovery case measured 114s on macOS CI.
       "--test-timeout",
       "5m",
       `-Dtarget=${bundle.target}`,

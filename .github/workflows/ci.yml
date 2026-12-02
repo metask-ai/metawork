@@ -174,28 +174,6 @@ jobs:
       - name: Run strict Native SDK checks
         run: npm run check:sdk
 
-      - name: Measure slowest individual test in each executable (calibration only)
-        shell: python
-        run: |
-          import json, pathlib, re, subprocess
-          env = subprocess.check_output(["zig", "env"], text=True)
-          std_dir = json.loads(re.search(r'^\s*\.std_dir = (".*"),$', env, re.M)[1])
-          source = pathlib.Path(std_dir) / "Build" / "Step" / "Run.zig"
-          code = source.read_text()
-          marker = "run.cached_test_metadata = tm.toCachedTestMetadata();"
-          assert code.count(marker) == 1
-          source.write_text(code.replace(marker, r"""
-              var peak: u64 = 0;
-              var slowest: u32 = 0;
-              for (tm.ns_per_test, 0..) |ns, i| {
-                  if (ns != std.math.maxInt(u64) and ns > peak) {
-                      peak = ns;
-                      slowest = @intCast(i);
-                  }
-              }
-              if (peak > 0) std.debug.print("case_peak_ns {d} {s}\n", .{ peak, tm.testName(slowest) });
-          """ + marker))
-
       - name: Run the full Native test graph
         id: native-tests
         run: npm run test:native
