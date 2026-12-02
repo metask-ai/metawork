@@ -160,7 +160,7 @@ pub fn verify(b: *std.Build, root: []const u8, expected_target_id: []const u8) B
         !std.mem.eql(u8, asset.path, executable) or
         !std.mem.eql(u8, asset.upstream, "https://github.com/BurntSushi/ripgrep") or
         !std.mem.eql(u8, asset.license, "MIT OR Unlicense") or
-        !std.mem.eql(u8, asset.role, "Glob/Grep execution dependency"))
+        !std.mem.eql(u8, asset.role, "bundled workspace search executable"))
         @panic("unsupported AgentCore runtime asset contract");
     const runtime_files = [2][]const u8{ executable, "bin/ripgrep-LICENSE-MIT" };
     for (runtime_files) |runtime_file| {

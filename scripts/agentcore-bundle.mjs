@@ -522,7 +522,7 @@ export async function validateAgentCoreBundle(bundleRoot, options = {}) {
       asset.path === (policy.os === "windows" ? "bin/rg.exe" : "bin/rg") &&
       asset.upstream === "https://github.com/BurntSushi/ripgrep" &&
       asset.license === "MIT OR Unlicense" &&
-      asset.role === "Glob/Grep execution dependency",
+      asset.role === "bundled workspace search executable",
     "unsupported AgentCore runtime asset contract",
   );
   const runtimeFiles = [asset.path, "bin/ripgrep-LICENSE-MIT"].map(

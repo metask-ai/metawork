@@ -8,6 +8,7 @@
 
 ### Changed
 
+- AgentCore 升级至 `0.17.0-fork.3`（ABI revision 29）。Bash 对工作区的文件修改可在本轮文件修改面板中查看。需要审批时，Core 识别的只读 Bash 搜索可直接执行，写入命令仍需审批。Windows 安装 Git Bash 时优先使用它。
 - 重新开放消息入口（MetaTeam 收件箱）。
 - 收件箱改用 MetaTeam `/open/v1` 接口：读取不再把消息标为已读，消息在前台看到后才标为已读；消息同步进本机镜像 `message.sqlite`；首次同步与不带 limit 的向后同步走 HTTP 引擎新增的常驻通道，按空闲而不按总时长约束。
 - 收件箱接入 MetaTeam 长连接 `GET /open/v1/events`：应用运行期间前台、后台都保持，新消息、别处的已读和回执经它提示后随即同步，后台只更新角标和列表；长连接不在时，前台每 10 秒轮询一次。
