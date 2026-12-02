@@ -24,11 +24,7 @@ pub fn probe(io: Io, connection: *Client.Connection) Outcome {
     // pulled into the ciphertext buffer, are not a clean idle connection.
     if (connection.reader().bufferedLen() != 0) return .extra_data;
     if (connection.stream_reader.interface.bufferedLen() != 0) return .extra_data;
-    return probeSocket(io, connection.stream_reader.stream.socket.handle);
-}
-
-pub fn probeSocket(io: Io, handle: Io.net.Socket.Handle) Outcome {
-    return if (builtin.os.tag == .windows) probeAfd(io, handle) else probePeek(io, handle);
+    return probeSocket(io, connection.stream_reader.stream.socket);
 }
 
 /// std sockets on Windows are `\Device\Afd` handles, so ws2_32 calls fail with
@@ -73,16 +69,17 @@ const afd = struct {
     }
 };
 
-fn probeAfd(io: Io, handle: Io.net.Socket.Handle) Outcome {
+fn probeSocket(io: Io, socket: Io.net.Socket) Outcome {
+    if (builtin.os.tag != .windows) return probePeek(io, socket);
     var info: afd.PollInfo = .{
         .timeout = 0,
         .number_of_handles = 1,
         .exclusive = 0,
-        .handles = .{.{ .handle = handle, .events = afd.idle_events, .status = .SUCCESS }},
+        .handles = .{.{ .handle = socket.handle, .events = afd.idle_events, .status = .SUCCESS }},
     };
     const bytes = std.mem.asBytes(&info);
     const result = io.operate(.{ .device_io_control = .{
-        .file = .{ .handle = handle, .flags = .{ .nonblocking = true } },
+        .file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },
         .code = std.os.windows.IOCTL.AFD.POLL,
         .in = bytes,
         .out = bytes,
@@ -91,8 +88,7 @@ fn probeAfd(io: Io, handle: Io.net.Socket.Handle) Outcome {
     return afd.classify(&info);
 }
 
-fn probePeek(io: Io, handle: Io.net.Socket.Handle) Outcome {
-    const socket: Io.net.Socket = .{ .handle = handle, .address = undefined };
+fn probePeek(io: Io, socket: Io.net.Socket) Outcome {
     var messages: [1]Io.net.IncomingMessage = .{.init};
     var byte: [1]u8 = undefined;
     const err, const count = socket.receiveManyTimeout(io, &messages, &byte, .{ .peek = true }, .{ .duration = .{ .raw = .zero, .clock = .awake } });
@@ -189,9 +185,9 @@ test "HTTP idle probe distinguishes idle FIN RST and extra data" {
             .unknown => unreachable,
         }
         Pair.settle(io);
-        try std.testing.expectEqual(expected, probeSocket(io, pair.client.socket.handle));
+        try std.testing.expectEqual(expected, probeSocket(io, pair.client.socket));
         // Probing never consumes or changes the observed state.
-        try std.testing.expectEqual(expected, probeSocket(io, pair.client.socket.handle));
+        try std.testing.expectEqual(expected, probeSocket(io, pair.client.socket));
     }
 }
 
