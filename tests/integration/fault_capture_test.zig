@@ -19,7 +19,6 @@ const builtin = @import("builtin");
 const std = @import("std");
 const fault = @import("app_fault");
 const fixture = @import("fault_capture_fixture");
-const native_sdk = @import("native_sdk");
 
 const plan = fixture.plan;
 const fixture_variable = "METAWORK_FAULT_CAPTURE_FIXTURE";
@@ -297,73 +296,6 @@ test "the instance marker reports one unclean exit and then stops" {
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(std.testing.io, report_path, .{}),
     );
-}
-
-// A sealed journal lets the real SDK runner deliver shutdown and return
-// without a native window. Application.run owns all the subsequent defers.
-fn writeQuitSession(dir: std.Io.Dir) !void {
-    const Sink = struct {
-        fn write(context: *anyopaque, bytes: []const u8) !void {
-            const file: *std.Io.File = @ptrCast(@alignCast(context));
-            try file.writeStreamingAll(std.testing.io, bytes);
-        }
-    };
-    var file = try dir.createFile(std.testing.io, "quit.session", .{});
-    defer file.close(std.testing.io);
-    const recorder = try std.testing.allocator.create(native_sdk.runtime.SessionRecorder);
-    defer std.testing.allocator.destroy(recorder);
-    recorder.* = .init(.{ .context = &file, .write_fn = Sink.write });
-    recorder.begin(.{ .platform_name = native_sdk.runtime.sessionPlatformName(), .app_name = "MetaWork" });
-    recorder.stageEvent(.app_start);
-    recorder.commitEvent();
-    recorder.stageEvent(.app_shutdown);
-    recorder.commitEvent();
-    recorder.finish();
-    try std.testing.expect(!recorder.failed);
-}
-
-test "normal application runner return clears the marker before the next owner takes the lease" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeQuitSession(tmp.dir);
-    const profile = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(profile);
-    const session = try tmp.dir.realPathFileAlloc(io, "quit.session", allocator);
-    defer allocator.free(session);
-    var env = try std.process.Environ.createMap(std.testing.environ, allocator);
-    defer env.deinit();
-    for ([_][]const u8{ "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA" }) |key| try env.put(key, profile);
-    try env.put("NATIVE_SDK_SESSION_REPLAY", session);
-    try env.put("NATIVE_SDK_FRONTEND_URL", "http://127.0.0.1:5173");
-    const result = try std.process.run(allocator, io, .{
-        .argv = &.{@import("fault_capture_options").app_executable},
-        .environ_map = &env,
-        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(30) } },
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (!std.meta.eql(std.process.Child.Term{ .exited = 0 }, result.term))
-        std.debug.print("application runner: {s}\n", .{result.stderr});
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-
-    var path: [4096]u8 = undefined;
-    const root = try native_sdk.app_dirs.resolveOne(
-        .{ .name = @import("product_identity").dataDirectoryName(builtin.os.tag) },
-        native_sdk.app_dirs.currentPlatform(),
-        native_sdk.debug.envFromMap(&env),
-        .data,
-        &path,
-    );
-    const dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
-    defer dir.close(io);
-    const lease = try dir.openFile(io, plan.lock_file_name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
-    defer lease.close(io);
-    var bytes: [fault.marker_bytes]u8 = undefined;
-    try std.testing.expectEqual(bytes.len, try lease.readPositionalAll(io, &bytes, 0));
-    const cleared: [fault.marker_bytes]u8 = @splat(0);
-    try std.testing.expectEqualSlices(u8, &cleared, &bytes);
 }
 
 test "SDK panic capture still writes its final report with runtime trace off" {

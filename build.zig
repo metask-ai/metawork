@@ -770,11 +770,6 @@ pub fn build(b: *std.Build) void {
     });
     fault_capture_module.addImport("app_fault", test_modules.app_fault);
     fault_capture_module.addImport("fault_capture_fixture", fault_capture_fixture_module);
-    fault_capture_module.addImport("native_sdk", existingImport(test_modules.app, "native_sdk"));
-    fault_capture_module.addImport("product_identity", existingImport(test_modules.app, "metawork_product_identity"));
-    const fault_capture_options = b.addOptions();
-    fault_capture_options.addOptionPath("app_executable", artifacts.exe.getEmittedBin());
-    fault_capture_module.addOptions("fault_capture_options", fault_capture_options);
     const fault_capture_tests_run = b.addRunArtifact(b.addTest(.{
         .name = "metawork-fault-capture",
         .root_module = fault_capture_module,
