@@ -393,7 +393,7 @@ STDIO 安全诊断区分未找到程序、权限拒绝、格式无效、其他�
 - 表单不重复展示运行摘要或时区说明；protocol、generation、Unix seconds 和 catalog revision 不进入产品文案；
 - 定时任务新建或明确改选从 Models ready候选选择完整目标，提交expected source/catalog generation，由Host解析protocol；已有定义的其他编辑保留固定绑定；`execution_changed`，以及 `admission` 为模型已不可用、来源已变或另一个账号的计划，编辑确认按[产品恢复语义](requirements.md#511-定时任务)提交当前目标证明，不要求切换到其他模型再切回，也不重复展示保存确认说明。保存、暂停/恢复、立即运行和删除使用Host typed result与item epoch。 Bridge 可用且定时任务存储就绪时可删除既有定义；后台唤醒能力不参与删除的可用性判断。编辑草稿固定打开时的 epoch，外部更新保留草稿并要求显式重新载入，不能采用实时 snapshot 的新 epoch 覆盖并发修改；timeout后刷新而不重放，起始偏好不参与已保存计划的执行资格。
 - 执行历史弹窗只展示有界运行历史。每个 occurrence 链接到其真实 Task，并显示完成、失败、已跳过、延迟或等待处理及 Host 提供的原因；重叠跳过时说明上一次任务仍在运行，链接明确标为“查看上次任务”，不把 blocker 当作本次新建的结果。结果历史不复制 Task timeline；
-- 删除计划不停止或删除已经创建的真实 Task；`立即运行` 也通过同一 occurrence 与 Task admission，不能建立测试/手动专用路径；上一次真实 Task 仍 non-terminal 时显示 `已跳过：上一次仍在运行`；
+- 删除计划不停止或删除已经创建的真实 Task。定时器到点、因上一次任务仍在运行而跳过时，历史显示 `已跳过：上一次仍在运行`。手动 `立即运行` 通过同一 occurrence 与 Task admission。最近一次运行已领取或已提交且任务尚未结束时，按钮置灰，悬停提示和可访问名称均说明上一次任务仍在运行。
 - 模型 authority、Workspace authority 或定义固定的非交互 PermissionProfile 不再满足时归入 `已停用`，行内显示具体原因并要求用户编辑确认；立即运行与恢复启用在确认前禁用。occurrence 不得进入同步 Agent permission wait。未覆盖操作使该次运行以 typed 原因停止，通知只定位真实 Task 和处理原因，不提供远程批准、临时升级或继续原 Run；
 - Schedule store 只使用当前 schema 1；旧 shape、未知 version 或损坏数据只进入通用持久化恢复确认面，不向 Renderer 发布迁移状态或历史 binding。确认恢复时必须明确说明原文件会保留为恢复副本；
 - 每次 default occurrence 创建新的真实 Task 与 Automatic Workspace；同一 occurrence 所属 Task 的后续 Run 复用该目录。运行历史链接 Task，不展示 automatic `workspace-key`；目录保留不等于 Host 重启后恢复 Task。
