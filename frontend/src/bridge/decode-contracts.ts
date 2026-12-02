@@ -448,7 +448,6 @@ const taskCreateReasons = [
   "handoff_changed",
   "history_unavailable",
   "project_unavailable",
-  "project_capacity",
   "execution_unavailable",
   "schedule_persistence_unavailable",
   "schedule_persistence_failed",

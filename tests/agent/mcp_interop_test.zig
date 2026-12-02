@@ -1710,7 +1710,7 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !
     defer enablement.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = if (refresh_pressure) 1 else 4, .max_tasks = 1, .max_workspaces = 1 }, .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = if (refresh_pressure) 1 else 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
@@ -2561,7 +2561,6 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
     }, .{ .mcp = .{ .preparation = &current_preparation, .activation = current } });
     current_owned = false;
     preparation_owned = false;
@@ -3924,7 +3923,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer originals.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |i| std.crypto.secureZero(u8, vault.keys[i][0..vault.lengths[i]]);
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1, .max_workspaces = 1 }, .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },

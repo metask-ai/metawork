@@ -552,8 +552,6 @@ export const enUS = {
   "workspace.selection_cancelled": "Workspace selection cancelled.",
   "workspace.selection_failed":
     "The workspace could not be opened. Choose it again.",
-  "workspace.selection_capacity":
-    "The project limit has been reached. Remove a project entry to add another.",
   "workspace.grant_confirmed": "Workspace selected.",
   "workspace.access_required":
     "This workspace is unavailable. Select the folder again.",

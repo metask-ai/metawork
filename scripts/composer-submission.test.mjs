@@ -3085,9 +3085,9 @@ test("a working directory opened outside the project list becomes a project only
     screen.getByRole("combobox", { name: "Choose working directory" }).disabled,
     true,
   );
-  await fixture.rejectCreation("project_capacity");
+  await fixture.rejectCreation("workspace_changed");
   await screen.findByText(
-    "The project limit has been reached. Remove a project entry to add another.",
+    "This workspace changed. Review its latest state and try again.",
   );
   assert.equal(document.querySelector('[data-workspace-id="2"]'), null);
   await user.click(screen.getByRole("button", { name: "Copy to input box" }));

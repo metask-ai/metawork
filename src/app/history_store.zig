@@ -134,7 +134,8 @@ pub const Store = struct {
         errdefer allocator.free(path);
         var digest_key: product.HistoryRepository.DigestKey = undefined;
         io.random(&digest_key);
-        return .{ .io = io, .allocator = allocator, .legacy = legacy, .path = path, .limits = product.persistenceLimits(.{}, (product.Limits{}).max_workspaces), .digest_key = digest_key };
+        // Recovery starts before Control has allocated any live Workspace slots.
+        return .{ .io = io, .allocator = allocator, .legacy = legacy, .path = path, .limits = product.persistenceLimits(.{}, 0), .digest_key = digest_key };
     }
 
     pub fn deinit(self: *Store) void {

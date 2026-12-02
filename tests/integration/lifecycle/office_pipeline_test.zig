@@ -329,7 +329,6 @@ fn qualify(mode: []const u8) !void {
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
         .max_runs_per_task = 3,
     }, configuration);
     defer control.deinit();
@@ -558,7 +557,6 @@ test "Skill resource context reads a managed import through tool and typed input
             .worker_count = 1,
             .queue_capacity = 4,
             .max_tasks = 1,
-            .max_workspaces = 1,
             .max_runs_per_task = 2,
         }, configuration);
         defer control.deinit();

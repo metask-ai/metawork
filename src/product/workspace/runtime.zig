@@ -145,9 +145,7 @@ pub const Storage = struct {
 pub const Error = StorageError || error{
     InvalidWorkspace,
     WorkspaceNotTrusted,
-    WorkspaceCapacity,
     WorkspaceDirectoryCapacity,
-    ProjectCapacity,
     WorkspaceIdentityExhausted,
     WorkspaceIdentityUntrusted,
     WorkspaceOrderExhausted,
@@ -298,7 +296,6 @@ pub const Runtime = struct {
     io: std.Io,
     records: []?Record,
     pending_automatic: []?automatic_root.Allocation,
-    max_manual: usize,
     max_directories: usize,
     max_automatic: usize,
     max_workspace_bytes: usize,
@@ -312,7 +309,6 @@ pub const Runtime = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
-        max_manual: usize,
         max_directories: usize,
         max_automatic: usize,
         max_workspace_bytes: usize,
@@ -352,7 +348,6 @@ pub const Runtime = struct {
             .io = io,
             .records = records,
             .pending_automatic = pending_automatic,
-            .max_manual = max_manual,
             .max_directories = max_directories,
             .max_automatic = max_automatic,
             .max_workspace_bytes = max_workspace_bytes,
@@ -607,15 +602,6 @@ pub const Runtime = struct {
         return result;
     }
 
-    fn manualCapacityAvailable(self: *const Runtime) bool {
-        var used: usize = 0;
-        for (self.records) |entry| {
-            const record = entry orelse continue;
-            if (record.kind == .manual and record.project_entry) used += 1;
-        }
-        return used < self.max_manual;
-    }
-
     fn directoryCapacityAvailable(self: *const Runtime) bool {
         var used: usize = 0;
         for (self.records) |entry| {
@@ -843,8 +829,6 @@ pub const Runtime = struct {
             if (record.authorization == .removing)
                 return error.WorkspaceRemovalInProgress;
             if (!record.visible and !self.directoryCapacityAvailable()) return error.WorkspaceDirectoryCapacity;
-            if (authority.intent == .project and !record.project_entry and !self.manualCapacityAvailable())
-                return error.WorkspaceCapacity;
             const reopening_removed = !record.visible;
             if (reopening_removed and record.epoch == std.math.maxInt(u64))
                 return error.WorkspaceEpochExhausted;
@@ -898,8 +882,6 @@ pub const Runtime = struct {
             }
         }
         if (!self.directoryCapacityAvailable()) return error.WorkspaceDirectoryCapacity;
-        if (authority.intent == .project and !self.manualCapacityAvailable())
-            return error.WorkspaceCapacity;
         if (slot == null) slot = findEmpty(self.records);
         const target = slot orelse try self.reserveSlot();
         if (!authority.allocation_allowed) return error.WorkspaceIdentityUntrusted;
@@ -1015,8 +997,6 @@ pub const Runtime = struct {
 
     /// Returns whether this operation installed a new entry.
     pub fn ensureProjectEntry(self: *Runtime, id: u64, expected_epoch: u64) Error!bool {
-        const workspace = self.facts(id) orelse return error.UnknownWorkspace;
-        if (!workspace.project_entry and !self.manualCapacityAvailable()) return error.ProjectCapacity;
         return !(try self.setProjectEntry(id, expected_epoch, true));
     }
 
@@ -1545,11 +1525,6 @@ pub const testing = if (builtin.is_test) struct {
         runtime.restoreIdentity(next_id, next_recent_order);
     }
 
-    pub fn setManualLimit(runtime: *Runtime, value: usize) void {
-        std.debug.assert(value <= runtime.records.len);
-        runtime.max_manual = value;
-    }
-
     pub fn setAuthorization(runtime: *Runtime, id: u64, value: Authorization) void {
         const index = runtime.findIndex(id) orelse unreachable;
         runtime.records[index].?.authorization = value;
@@ -1636,7 +1611,6 @@ test "automatic root candidate conflicts preserve old records and allow ancestor
         std.testing.io,
         1,
         1,
-        1,
         1024,
         .{},
     );
@@ -1705,7 +1679,6 @@ test "automatic root replacement affects only new allocations and old automatic 
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        1,
         1,
         2,
         std.Io.Dir.max_path_bytes,
@@ -1781,7 +1754,6 @@ test "automatic Workspace preparation owns capacity and settles its private allo
         std.testing.allocator,
         std.testing.io,
         0,
-        0,
         1,
         std.Io.Dir.max_path_bytes,
         .{ .testing_root = &root },
@@ -1845,7 +1817,6 @@ test "typed authorities invalidate stale Workspace consumers" {
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        1,
         1,
         1,
         1024,
