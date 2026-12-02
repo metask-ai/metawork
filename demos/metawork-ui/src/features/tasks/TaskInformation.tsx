@@ -1,19 +1,66 @@
-import type { Ref } from "react";
-import type { ModelsView, TaskView } from "../../bridge/contracts.ts";
+import type { Ref, ReactNode } from "react";
+import type {
+  InstructionUse,
+  ModelsView,
+  TaskView,
+} from "../../bridge/contracts.ts";
+import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
-import { useI18n } from "../../i18n/context.ts";
+import { useI18n, type MessageId } from "../../i18n/context.ts";
+
+/** What one instruction file contributed to the Run, as the Host said. */
+function instructionStatus(
+  use: InstructionUse,
+  source: "global" | "project",
+  t: (id: MessageId, values?: Record<string, string>) => string,
+) {
+  switch (use.state) {
+    case "applied":
+      return t(
+        use.truncated
+          ? "task.instructions.applied_truncated"
+          : "task.instructions.applied",
+      );
+    case "absent":
+      return t(
+        source === "global"
+          ? "task.instructions.global_absent"
+          : "task.instructions.project_absent",
+      );
+    case "empty":
+      return t("task.instructions.empty");
+    case "unreadable":
+      return t("task.instructions.unreadable", {
+        reason: t(`task.instructions.reason.${use.reason ?? "io_error"}`),
+      });
+    case "rejected":
+      return t("task.instructions.rejected");
+    case "update_failed":
+      return t("task.instructions.update_failed");
+    case "not_installed":
+      return t("task.instructions.not_installed");
+    case "unavailable":
+      return t("task.instructions.unavailable");
+  }
+}
 
 export function TaskInformation({
   task,
   models,
+  workspaceDirectory,
+  workspaceDiagnostic,
   permissionProfilesEnabled,
   triggerRef,
+  diagnostics,
 }: {
   task: TaskView;
   models: ModelsView;
+  workspaceDirectory?: ReactNode;
+  workspaceDiagnostic?: string;
   permissionProfilesEnabled: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
+  diagnostics?: ReactNode;
 }) {
   const { t } = useI18n();
   const activeRun = task.activeOperation?.kind === "run";
@@ -42,7 +89,16 @@ export function TaskInformation({
         <Popover.Positioner align="end">
           <Popover.Popup className="task-information">
             <Popover.Title>{t("task.information")}</Popover.Title>
+            {diagnostics}
+            {workspaceDiagnostic && (
+              <DiagnosticDisclosure label={t("workspace.diagnostics")}>
+                <pre className="feedback-notice-details">
+                  {workspaceDiagnostic}
+                </pre>
+              </DiagnosticDisclosure>
+            )}
             <dl className="task-facts">
+              {workspaceDirectory}
               <div>
                 <dt>{t("task.selected_provider")}</dt>
                 <dd>{providerLabel}</dd>
@@ -73,6 +129,51 @@ export function TaskInformation({
                       )}
                     </dd>
                   </div>
+                </>
+              )}
+              {executionRun?.instructions && (
+                <>
+                  <div>
+                    <dt>
+                      {t(
+                        activeRun
+                          ? "task.current_run_global_instructions"
+                          : "task.last_run_global_instructions",
+                      )}
+                    </dt>
+                    <dd>
+                      {instructionStatus(
+                        executionRun.instructions.global,
+                        "global",
+                        t,
+                      )}
+                    </dd>
+                  </div>
+                  {executionRun.instructions.project && (
+                    <div>
+                      <dt>
+                        {t(
+                          activeRun
+                            ? "task.current_run_project_instructions"
+                            : "task.last_run_project_instructions",
+                        )}
+                      </dt>
+                      <dd className="task-instructions-fact">
+                        {executionRun.instructions.project.path && (
+                          <code title={executionRun.instructions.project.path}>
+                            {executionRun.instructions.project.path}
+                          </code>
+                        )}
+                        <span>
+                          {instructionStatus(
+                            executionRun.instructions.project,
+                            "project",
+                            t,
+                          )}
+                        </span>
+                      </dd>
+                    </div>
+                  )}
                 </>
               )}
               <div>

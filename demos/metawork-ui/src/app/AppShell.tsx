@@ -1,4 +1,3 @@
-import { measuredWindowWidth } from "../demo/uiux-logic.ts";
 import {
   useEffect,
   useLayoutEffect,
@@ -7,15 +6,18 @@ import {
   type CSSProperties,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from "react";
 
 import { Icon } from "../components/ui/Icon.tsx";
+import { BrandLogo } from "../components/ui/BrandLogo.tsx";
 import { ResizableSeparator } from "../components/ui/ResizableSeparator.tsx";
 import { WindowControls } from "../components/ui/WindowControls.tsx";
 import { WindowTitlebar } from "../components/ui/WindowTitlebar.tsx";
 import { bindWindowTitlebar } from "../bridge/window-chrome.ts";
 import { shouldDismissSidePanelForEscape } from "./side-panel-interaction.ts";
 import { useI18n } from "../i18n/context.ts";
+import { desktopPlatform, isInputMethodKey } from "../platform/keyboard.ts";
 import {
   readLocalPreference,
   writeLocalPreference,
@@ -23,14 +25,16 @@ import {
 
 const leftPreference = "metawork.panel.workspaces";
 const leftWidthPreference = "metawork.panel.workspaces.width";
-const defaultLeftWidth = 240;
+const defaultLeftWidth = 320;
 const minimumLeftWidth = 240;
 const maximumLeftWidth = 480;
 const leftWidthStep = 16;
+const primaryNavigationWidth = 56;
+const desktopWorkbenchWidth = 820;
 const rightSharePreference = "metawork.panel.task.share";
-const defaultRightShare = 0.26;
-const defaultRightOverlayWidth = 360;
-const minimumRightWidth = 300;
+const defaultRightShare = 1 / 3;
+const defaultRightOverlayWidth = 400;
+const minimumRightWidth = 360;
 const minimumTaskStageWidth = 360;
 const minimumDockedWorkAreaWidth = minimumTaskStageWidth + minimumRightWidth;
 const rightWidthStep = 16;
@@ -45,12 +49,14 @@ export function resolveWorkbenchColumns({
   containerWidth,
   leftOpen,
   leftWidth,
+  navigationWidth = 0,
   rightOpen,
   rightShare,
 }: {
   containerWidth: number;
   leftOpen: boolean;
   leftWidth: number;
+  navigationWidth?: number;
   rightOpen: boolean;
   rightShare: number;
 }) {
@@ -58,8 +64,15 @@ export function resolveWorkbenchColumns({
     Number.isFinite(containerWidth) && containerWidth > 0
       ? Math.floor(containerWidth)
       : 0;
-  const dockedLeftWidth =
-    leftOpen && resolvedContainerWidth >= 820 ? clampLeftWidth(leftWidth) : 0;
+  const desktop = resolvedContainerWidth >= desktopWorkbenchWidth;
+  const dockedNavigationWidth = desktop ? navigationWidth : 0;
+  const leftMaximum = clampLeftWidth(
+    resolvedContainerWidth - dockedNavigationWidth - minimumTaskStageWidth,
+  );
+  const dockedListWidth =
+    desktop && leftOpen ? Math.min(clampLeftWidth(leftWidth), leftMaximum) : 0;
+  const dockedLeftWidth = dockedNavigationWidth + dockedListWidth;
+  const leftColumns = { dockedLeftWidth, dockedListWidth, leftMaximum };
   const availableWidth = Math.max(0, resolvedContainerWidth - dockedLeftWidth);
   const normalizedRightShare = normalizeRightShare(rightShare);
   const rightMinimum = minimumRightWidth;
@@ -71,6 +84,7 @@ export function resolveWorkbenchColumns({
 
   if (!docked) {
     return {
+      ...leftColumns,
       availableWidth,
       docked,
       middleWidth: availableWidth,
@@ -93,6 +107,7 @@ export function resolveWorkbenchColumns({
     ),
   );
   return {
+    ...leftColumns,
     availableWidth,
     docked,
     middleWidth: availableWidth - rightWidth,
@@ -118,7 +133,7 @@ export function isTaskStageExposed({
 }) {
   return (
     !overlayOpen &&
-    !(leftOpen && viewportWidth < 820) &&
+    !(leftOpen && viewportWidth < desktopWorkbenchWidth) &&
     !(rightPanelOpen && !rightPanelDocked)
   );
 }
@@ -141,22 +156,41 @@ function initialRightShare() {
   return normalizeRightShare(parsed);
 }
 
-function initialPanel(key: string, minimumWidth: number) {
+function preferredPanelOpen(key: string) {
+  return readLocalPreference(key) !== "closed";
+}
+
+function initialLeftPanel() {
   if (typeof window === "undefined") return true;
-  const stored = readLocalPreference(key);
-  return window.innerWidth >= minimumWidth && stored !== "closed";
+  return (
+    window.innerWidth >= desktopWorkbenchWidth &&
+    preferredPanelOpen(leftPreference)
+  );
+}
+
+// A minimized or hidden window can report an empty viewport. That is not a
+// narrow layout, so it must neither collapse panels nor replace the width.
+function hasViewport() {
+  return window.innerWidth > 0;
 }
 
 export function AppShell({
   taskTitle,
   contextVisible,
-  contextContent,
   headerActions,
   attentionNotice,
   attentionContent,
   attentionBusy = false,
+  attentionAnnouncement,
   onSearch,
+  onNewTask,
+  newTaskDisabled,
+  searchButtonRef,
+  taskStageRef,
+  taskStageLabel,
+  navigation,
   left,
+  leftPanelKind = "tasks",
   rightPanel,
   rightPanelOpen,
   onDismissRightPanel,
@@ -168,13 +202,20 @@ export function AppShell({
 }: {
   taskTitle: string;
   contextVisible: boolean;
-  contextContent?: ReactNode;
   headerActions?: ReactNode;
   attentionNotice: string | null;
   attentionContent?: ReactNode;
   attentionBusy?: boolean;
-  onSearch: () => void;
-  left: ReactNode | null;
+  attentionAnnouncement?: { key: number; text: string } | null;
+  onSearch: (opener: HTMLButtonElement) => void;
+  onNewTask?: () => void;
+  newTaskDisabled: boolean;
+  searchButtonRef?: RefObject<HTMLButtonElement | null>;
+  taskStageRef?: Ref<HTMLElement>;
+  taskStageLabel?: string;
+  navigation?: (dismissDrawer: () => void) => ReactNode;
+  left: ((dismissDrawer: () => void) => ReactNode) | null;
+  leftPanelKind?: "tasks" | "conversations";
   rightPanel: ReactNode | null;
   rightPanelOpen: boolean;
   onDismissRightPanel: (restoreFocus?: boolean) => void;
@@ -185,9 +226,8 @@ export function AppShell({
   children: ReactNode;
 }) {
   const { t } = useI18n();
-  const [leftOpen, setLeftOpen] = useState(() =>
-    initialPanel(leftPreference, 820),
-  );
+  const [leftOpen, setLeftOpen] = useState(initialLeftPanel);
+  const [conversationListOpen, setConversationListOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(initialLeftWidth);
   const [rightShare, setRightShare] = useState(initialRightShare);
   const [resizingLeft, setResizingLeft] = useState(false);
@@ -196,13 +236,32 @@ export function AppShell({
     typeof window === "undefined" ? 1440 : window.innerWidth,
   );
   const workbenchElement = useRef<HTMLElement>(null);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const wideWorkbench = workbenchWidth >= desktopWorkbenchWidth;
   const leftAvailable = left !== null;
-  const effectiveLeftOpen = leftAvailable && leftOpen;
+  const showingConversations = leftPanelKind === "conversations";
+  const effectiveLeftOpen =
+    leftAvailable &&
+    (wideWorkbench && showingConversations ? conversationListOpen : leftOpen);
+  const drawerOpen = !wideWorkbench && effectiveLeftOpen;
+  const sidebarVisible =
+    drawerOpen ||
+    (wideWorkbench && (effectiveLeftOpen || navigation !== undefined));
+  const sidebarToggleLabel = t(
+    !wideWorkbench
+      ? "app.toggle_navigation"
+      : showingConversations
+        ? "inbox.toggle_conversations"
+        : "app.toggle_sidebar",
+  );
+  const navigationWidth = navigation ? primaryNavigationWidth : 0;
+  const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
   const effectiveRightPanelOpen = rightPanelOpen;
   const columns = resolveWorkbenchColumns({
     containerWidth: workbenchWidth,
     leftOpen: effectiveLeftOpen,
     leftWidth,
+    navigationWidth,
     rightOpen: effectiveRightPanelOpen,
     rightShare,
   });
@@ -212,6 +271,7 @@ export function AppShell({
         containerWidth: workbenchWidth,
         leftOpen: effectiveLeftOpen,
         leftWidth,
+        navigationWidth,
         rightOpen: true,
         rightShare,
       });
@@ -224,26 +284,39 @@ export function AppShell({
     overlayOpen: Boolean(overlay),
   });
   const attentionDetails = useRef<HTMLDetailsElement>(null);
+  const compositionTarget = useRef<EventTarget | null>(null);
   const attentionHadFocus = useRef(false);
-  const searchButton = useRef<HTMLButtonElement>(null);
+  const attentionFocusedElement = useRef<HTMLElement | null>(null);
+  const localSearchButton = useRef<HTMLButtonElement>(null);
+  const searchButton = searchButtonRef ?? localSearchButton;
 
   useLayoutEffect(() => {
-    if (!attentionNotice && attentionHadFocus.current) {
+    const focusedControlWasRemoved =
+      attentionFocusedElement.current !== null &&
+      !attentionFocusedElement.current.isConnected &&
+      document.activeElement === document.body;
+    if (
+      (!attentionNotice && attentionHadFocus.current) ||
+      focusedControlWasRemoved
+    ) {
       attentionHadFocus.current = false;
-      searchButton.current?.focus();
+      attentionFocusedElement.current = null;
+      if (attentionNotice)
+        attentionDetails.current?.querySelector("summary")?.focus();
+      else searchButton.current?.focus();
     }
-  }, [attentionNotice]);
+  }, [attentionNotice, attentionContent]);
 
   useLayoutEffect(() => {
     onTaskStageExposureChange?.(taskStageExposed);
   }, [onTaskStageExposureChange, taskStageExposed]);
 
   useEffect(() => {
-    const narrow = window.matchMedia("(max-width: 819px)");
+    const narrow = window.matchMedia(
+      `(max-width: ${desktopWorkbenchWidth - 1}px)`,
+    );
     const closeForViewport = () => {
-      if (window.innerWidth <= 0) return;
-      if (narrow.matches) setLeftOpen(false);
-      else setLeftOpen(readLocalPreference(leftPreference) !== "closed");
+      if (narrow.matches && hasViewport()) setLeftOpen(false);
     };
     narrow.addEventListener("change", closeForViewport);
     return () => {
@@ -255,6 +328,7 @@ export function AppShell({
     const element = workbenchElement.current;
     if (!element) return;
     const measure = (observedWidth?: number) => {
+      if (!hasViewport()) return;
       const measuredWidth =
         observedWidth && observedWidth > 0
           ? observedWidth
@@ -284,8 +358,17 @@ export function AppShell({
   }, []);
 
   useEffect(() => {
-    if (effectiveRightPanelOpen && workbenchWidth < 820) setLeftOpen(false);
-  }, [effectiveRightPanelOpen, workbenchWidth]);
+    if (effectiveRightPanelOpen && !wideWorkbench) setLeftOpen(false);
+  }, [effectiveRightPanelOpen, wideWorkbench]);
+
+  // Narrow layouts collapse the sidebar without rewriting the saved choice, so
+  // regaining the desktop width restores that choice.
+  const wasWideWorkbench = useRef(wideWorkbench);
+  useEffect(() => {
+    const widened = wideWorkbench && !wasWideWorkbench.current;
+    wasWideWorkbench.current = wideWorkbench;
+    if (widened) setLeftOpen(preferredPanelOpen(leftPreference));
+  }, [wideWorkbench]);
 
   useEffect(() => {
     if (!resizingRight || (effectiveRightPanelOpen && rightPanelDocked)) return;
@@ -299,10 +382,21 @@ export function AppShell({
   }, [overlay]);
 
   function toggleLeft() {
+    if (wideWorkbench && showingConversations) {
+      setConversationListOpen((open) => !open);
+      return;
+    }
     const next = !leftOpen;
-    if (next && workbenchWidth < 820) onDismissRightPanel(false);
-    writeLocalPreference(leftPreference, next ? "open" : "closed");
+    if (wideWorkbench)
+      writeLocalPreference(leftPreference, next ? "open" : "closed");
+    else if (next && effectiveRightPanelOpen) onDismissRightPanel(false);
     setLeftOpen(next);
+  }
+
+  function dismissDrawer() {
+    if (!drawerOpen) return;
+    setLeftOpen(false);
+    sidebarToggle.current?.focus();
   }
 
   function shareForRightWidth(width: number) {
@@ -332,22 +426,61 @@ export function AppShell({
       data-resizing-right={resizingRight}
       style={
         {
-          "--left-column-width": `${leftWidth}px`,
+          "--left-column-width": `${Math.min(leftWidth, columns.leftMaximum)}px`,
+          "--left-column": `${columns.dockedLeftWidth}px`,
+          "--primary-navigation-width": `${navigationWidth}px`,
+          "--docked-navigation-width": `${wideWorkbench ? navigationWidth : 0}px`,
           "--right-panel-width": `${rightPanelPlacement.rightWidth}px`,
         } as CSSProperties
       }
-      onKeyDown={(event) => {
+      onCompositionStartCapture={(event) => {
+        compositionTarget.current = event.target;
+      }}
+      onCompositionEndCapture={(event) => {
+        if (compositionTarget.current === event.target)
+          compositionTarget.current = null;
+      }}
+      onFocusCapture={(event) => {
+        if (compositionTarget.current !== event.target)
+          compositionTarget.current = null;
+      }}
+      onBlurCapture={(event) => {
+        if (compositionTarget.current === event.target)
+          compositionTarget.current = null;
+      }}
+      onKeyDownCapture={(event) => {
+        if (
+          event.defaultPrevented ||
+          isInputMethodKey(
+            event.nativeEvent,
+            compositionTarget.current !== null,
+          )
+        )
+          return;
         if (event.key === "Escape" && attentionDetails.current?.open) {
           event.preventDefault();
           attentionDetails.current.open = false;
           attentionDetails.current.querySelector("summary")?.focus();
-          return;
         }
+      }}
+      onKeyDown={(event) => {
+        if (
+          isInputMethodKey(
+            event.nativeEvent,
+            compositionTarget.current !== null,
+          )
+        )
+          return;
         const target = event.target as HTMLElement;
         if (
           target.closest('[role="dialog"], [role="menu"], [role="alertdialog"]')
         )
           return;
+        if (drawerOpen && event.key === "Escape" && !event.defaultPrevented) {
+          event.preventDefault();
+          dismissDrawer();
+          return;
+        }
         if (
           !shouldDismissSidePanelForEscape(
             effectiveRightPanelOpen,
@@ -365,17 +498,21 @@ export function AppShell({
           className="commandbar-leading-actions"
           data-native-window-drag-exclude=""
         >
+          {navigation && <BrandLogo label={t("app.name")} markOnly />}
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
             {leftAvailable && (
               <button
+                ref={sidebarToggle}
                 className="icon-button focus-ring"
-                aria-controls="workspace-sidebar"
-                aria-expanded={leftOpen}
-                aria-label={t("app.toggle_sidebar")}
-                title={t("app.toggle_sidebar")}
+                aria-controls={
+                  wideWorkbench ? "workspace-task-list" : "workspace-sidebar"
+                }
+                aria-expanded={effectiveLeftOpen}
+                aria-label={sidebarToggleLabel}
+                title={sidebarToggleLabel}
                 onClick={toggleLeft}
               >
                 <Icon name="sidebar" />
@@ -385,10 +522,25 @@ export function AppShell({
               className="icon-button focus-ring"
               ref={searchButton}
               aria-label={t("search.open")}
-              onClick={onSearch}
+              onClick={(event) => onSearch(event.currentTarget)}
             >
               <Icon name="search" />
             </button>
+            {onNewTask &&
+              leftAvailable &&
+              !effectiveLeftOpen &&
+              !showingConversations && (
+                <button
+                  type="button"
+                  className="icon-button focus-ring"
+                  aria-label={t("task.new")}
+                  title={`${t("task.new")} (${newTaskShortcut})`}
+                  disabled={newTaskDisabled}
+                  onClick={onNewTask}
+                >
+                  <Icon name="new-task" />
+                </button>
+              )}
           </div>
         </div>
         <div
@@ -400,60 +552,77 @@ export function AppShell({
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
-            {contextVisible &&
-              (contextContent ?? (
-                <span className="commandbar-task">{taskTitle}</span>
-              ))}
+            {contextVisible && (
+              <span className="commandbar-task">{taskTitle}</span>
+            )}
           </div>
         </div>
         <div
           className="commandbar-alert-slot"
           data-native-window-drag-exclude=""
         >
+          <span
+            className="sr-only"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <span key={attentionAnnouncement?.key ?? 0}>
+              {attentionAnnouncement === undefined
+                ? (attentionNotice ?? "")
+                : (attentionAnnouncement?.text ?? "")}
+            </span>
+          </span>
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
             <div className="commandbar-context-actions">{headerActions}</div>
-            <button
-              type="button"
-              ref={rightPanelToggleRef}
-              className="icon-button commandbar-task-panel-toggle focus-ring"
-              aria-controls="task-panel"
-              aria-expanded={effectiveRightPanelOpen}
-              aria-label={t(
-                effectiveRightPanelOpen ? "task_panel.hide" : "task_panel.open",
-              )}
-              title={t(
-                effectiveRightPanelOpen ? "task_panel.hide" : "task_panel.open",
-              )}
-              onClick={(event) => onToggleRightPanel(event.currentTarget)}
-            >
-              <Icon name="sidebar-right" />
-            </button>
-            <span
-              className="sr-only"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            >
-              {attentionNotice ?? ""}
-            </span>
+            {!showingConversations && (
+              <button
+                type="button"
+                ref={rightPanelToggleRef}
+                className="icon-button commandbar-task-panel-toggle focus-ring"
+                aria-controls="task-panel"
+                aria-expanded={effectiveRightPanelOpen}
+                aria-label={t(
+                  effectiveRightPanelOpen
+                    ? "task_panel.hide"
+                    : "task_panel.open",
+                )}
+                title={t(
+                  effectiveRightPanelOpen
+                    ? "task_panel.hide"
+                    : "task_panel.open",
+                )}
+                onClick={(event) => onToggleRightPanel(event.currentTarget)}
+              >
+                <Icon name="sidebar-right" />
+              </button>
+            )}
+
             {attentionNotice && (
               <details
                 ref={attentionDetails}
                 className="commandbar-alert"
                 data-recovering={attentionBusy}
-                onFocusCapture={() => {
+                onFocusCapture={(event) => {
                   attentionHadFocus.current = true;
+                  attentionFocusedElement.current = event.target as HTMLElement;
                 }}
                 onBlurCapture={(event) => {
                   if (
                     !event.currentTarget.contains(
                       event.relatedTarget as Node | null,
                     )
-                  )
+                  ) {
                     attentionHadFocus.current = false;
+                    if (
+                      event.relatedTarget !== null ||
+                      attentionFocusedElement.current?.isConnected
+                    )
+                      attentionFocusedElement.current = null;
+                  }
                 }}
               >
                 <summary aria-label={attentionNotice}>
@@ -486,23 +655,32 @@ export function AppShell({
       </WindowTitlebar>
 
       <div className="app-columns" inert={overlay ? true : undefined}>
-        {leftAvailable && (
+        {(leftAvailable || navigation) && (
           <aside
             id="workspace-sidebar"
             className="workspace-sidebar"
-            aria-hidden={!leftOpen}
-            inert={!leftOpen}
+            aria-hidden={!sidebarVisible}
+            inert={!sidebarVisible}
           >
-            {left}
+            {navigation?.(dismissDrawer)}
+            {left && (
+              <div
+                id="workspace-task-list"
+                className="workspace-task-list"
+                hidden={!effectiveLeftOpen}
+              >
+                {left(dismissDrawer)}
+              </div>
+            )}
           </aside>
         )}
-        {effectiveLeftOpen && (
+        {effectiveLeftOpen && wideWorkbench && (
           <ResizableSeparator
             className="workspace-resize-handle"
             label={t("app.resize_sidebar")}
-            value={leftWidth}
+            value={columns.dockedListWidth}
             minimum={minimumLeftWidth}
-            maximum={maximumLeftWidth}
+            maximum={columns.leftMaximum}
             step={leftWidthStep}
             onChange={setLeftWidth}
             onCommit={(width) =>
@@ -512,7 +690,16 @@ export function AppShell({
             onResizeEnd={() => setResizingLeft(false)}
           />
         )}
-        <section className="task-stage">{children}</section>
+        <section
+          className="task-stage"
+          inert={drawerOpen}
+          ref={taskStageRef}
+          aria-label={taskStageLabel}
+          role={taskStageLabel ? "group" : undefined}
+          tabIndex={taskStageLabel ? -1 : undefined}
+        >
+          {children}
+        </section>
         {effectiveRightPanelOpen && rightPanelDocked && (
           <ResizableSeparator
             className="task-panel-resize-handle"
@@ -543,13 +730,11 @@ export function AppShell({
 
       {overlay && <div className="app-overlay-layer">{overlay}</div>}
 
-      {effectiveLeftOpen && !overlay && (
+      {drawerOpen && !overlay && (
         <button
           className="panel-scrim"
           aria-label={t("app.dismiss_panels")}
-          onClick={() => {
-            if (workbenchWidth < 820) setLeftOpen(false);
-          }}
+          onClick={dismissDrawer}
         />
       )}
     </main>

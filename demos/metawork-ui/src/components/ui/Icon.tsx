@@ -2,19 +2,32 @@ import {
   Activity,
   Archive,
   ArrowLeft,
+  ArrowDown,
+  ArrowUp,
+  Box,
   CalendarDays,
   Check,
+  CircleArrowUp,
   ChevronRight,
   ChevronDown,
   Clock3,
+  ClipboardList,
   Copy,
   Folder,
+  FolderOpen,
+  FolderMinus,
   FolderUp,
+  FolderX,
   FileText,
+  Pencil,
   FileDiff,
   Layers3,
+  LayoutGrid,
+  History,
+  ListTree,
   LoaderCircle,
   LogOut,
+  MessageSquare,
   Minus,
   PanelLeft,
   PanelRight,
@@ -22,19 +35,22 @@ import {
   Puzzle,
   Package,
   Paperclip,
+  Play,
   Plug,
   Radar,
   RefreshCw,
   Search,
   Download,
   ExternalLink,
-  Send,
+  Ellipsis,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Info,
   Square,
   SquarePen,
   Sunrise,
+  Terminal,
   TriangleAlert,
   Trash2,
   UserRound,
@@ -43,13 +59,18 @@ import {
 } from "lucide-react";
 
 type IconName =
+  | "more"
   | "sidebar"
+  | "workbench"
+  | "messages"
+  | "update-available"
   | "minimize"
   | "maximize"
   | "restore"
   | "activity"
   | "archive"
   | "sidebar-right"
+  | "file-tree"
   | "loading"
   | "logout"
   | "chevron"
@@ -57,24 +78,34 @@ type IconName =
   | "stop"
   | "send"
   | "workspace"
+  | "folder-minus"
+  | "folder-open"
+  | "folder-x"
   | "search"
   | "plus"
   | "settings"
   | "shield"
+  | "shield-alert"
   | "info"
+  | "history"
   | "arrow-left"
+  | "arrow-down"
   | "close"
   | "warning"
   | "account"
   | "model"
+  | "box"
   | "provider"
   | "refresh"
   | "check"
   | "copy"
   | "clock"
   | "new-task"
+  | "task-list"
+  | "terminal"
   | "skills"
   | "skill-file"
+  | "instructions"
   | "file-diff"
   | "upload"
   | "folder-up"
@@ -83,45 +114,63 @@ type IconName =
   | "download"
   | "external-link"
   | "trash"
+  | "test"
+  | "edit"
   | "scheduled-tasks"
   | "mcp"
   | "calendar-days"
+  | "play"
   | "radar"
   | "sunrise";
 
 const icons: Record<IconName, LucideIcon> = {
+  "folder-open": FolderOpen,
+  "folder-x": FolderX,
+  more: Ellipsis,
   sidebar: PanelLeft,
+  workbench: LayoutGrid,
+  messages: MessageSquare,
+  "update-available": CircleArrowUp,
   minimize: Minus,
   maximize: Square,
   restore: Copy,
   activity: Activity,
   archive: Archive,
   "sidebar-right": PanelRight,
+  "file-tree": ListTree,
   loading: LoaderCircle,
   logout: LogOut,
   chevron: ChevronDown,
   "chevron-right": ChevronRight,
   stop: Square,
-  send: Send,
+  send: ArrowUp,
   workspace: Folder,
+  "folder-minus": FolderMinus,
   search: Search,
   plus: Plus,
   settings: Settings,
   shield: ShieldCheck,
+  "shield-alert": ShieldAlert,
   info: Info,
+  history: History,
   "arrow-left": ArrowLeft,
+  "arrow-down": ArrowDown,
   close: X,
   warning: TriangleAlert,
   account: UserRound,
   model: Layers3,
+  box: Box,
   provider: Plug,
   refresh: RefreshCw,
   check: Check,
   copy: Copy,
   clock: Clock3,
   "new-task": SquarePen,
+  "task-list": ClipboardList,
+  terminal: Terminal,
   skills: Puzzle,
   "skill-file": FileText,
+  instructions: FileText,
   "file-diff": FileDiff,
   upload: FolderUp,
   "folder-up": FolderUp,
@@ -130,9 +179,12 @@ const icons: Record<IconName, LucideIcon> = {
   download: Download,
   "external-link": ExternalLink,
   trash: Trash2,
+  test: Plug,
+  edit: Pencil,
   "scheduled-tasks": Clock3,
   mcp: Plug,
   "calendar-days": CalendarDays,
+  play: Play,
   radar: Radar,
   sunrise: Sunrise,
 };

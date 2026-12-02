@@ -15,17 +15,45 @@ export type ShellStatus = {
   values?: Record<string, string>;
   diagnostic?: string;
   sourceId?: MessageId;
+  local?: boolean;
 };
 
-export type ShellStatusState = Readonly<Partial<Record<string, ShellStatus>>>;
-export type ShellRoute = "workbench" | "skills" | "mcp" | "scheduled-tasks";
-
-type ShellStatusContext = {
-  route: ShellRoute;
-  settingsOpen: boolean;
-  workspaceId: string | null;
-  taskId: string | null;
+export type FeedbackEntry = ShellStatus & {
+  key: string;
+  lifecycle: "condition" | "result";
+  cycle: number;
+  dismissed: boolean;
 };
+
+export type FeedbackToken = { key: string; cycle: number; epoch: number };
+export type ShellStatusState = {
+  epoch: number;
+  sequence: number;
+  entries: Readonly<Partial<Record<string, FeedbackEntry>>>;
+  announcement: { sequence: number; status: ShellStatus } | null;
+};
+
+export function createFeedbackState(epoch = 0): ShellStatusState {
+  return { epoch, sequence: 0, entries: {}, announcement: null };
+}
+
+export function resetFeedback(state: ShellStatusState): ShellStatusState {
+  return createFeedbackState(state.epoch + 1);
+}
+
+/** Projection invalidation clears diagnostics, not in-flight operation tokens. */
+export function clearSecurityFeedback(
+  state: ShellStatusState,
+): ShellStatusState {
+  const entries: Record<string, FeedbackEntry> = {};
+  for (const [key, entry] of Object.entries(state.entries)) {
+    if (entry && entry.audience.scope !== "account")
+      entries[key] = { ...entry, diagnostic: undefined };
+  }
+  return { ...state, entries, announcement: null };
+}
+export type ShellRoute =
+  "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox";
 
 type StatusDetails = Pick<ShellStatus, "values" | "diagnostic" | "sourceId">;
 
@@ -58,66 +86,136 @@ export function statusKey(audience: StatusAudience): string {
   return `task:${audience.taskId}`;
 }
 
-export function publishStatus(
+function sameStatus(left: ShellStatus, right: ShellStatus): boolean {
+  return (
+    left.id === right.id &&
+    left.tone === right.tone &&
+    statusKey(left.audience) === statusKey(right.audience) &&
+    left.diagnostic === right.diagnostic &&
+    left.sourceId === right.sourceId &&
+    left.local === right.local &&
+    JSON.stringify(left.values) === JSON.stringify(right.values)
+  );
+}
+
+function writeFeedback(
   state: ShellStatusState,
-  status: ShellStatus,
+  entry: FeedbackEntry,
+  announce: boolean,
 ): ShellStatusState {
-  const next = { ...state };
-  if (
-    status.tone === "quiet" &&
-    status.audience.scope === "workspace" &&
-    status.audience.workspaceId !== null
-  )
-    delete next["workspace:*"];
-  next[statusKey(status.audience)] = status;
-  return next;
+  const sequence = state.sequence + 1;
+  return {
+    ...state,
+    sequence,
+    entries: { ...state.entries, [entry.key]: entry },
+    announcement:
+      announce && entry.tone === "attention"
+        ? { sequence, status: entry }
+        : state.announcement,
+  };
 }
 
-export function statusVisibleInCommandBar(
-  status: ShellStatus,
-  context: ShellStatusContext,
-): boolean {
-  if (status.tone !== "attention") return false;
-  if (status.audience.scope === "connection") return true;
-  if (status.audience.scope === "account") return true;
-  if (status.audience.scope === "execution") return true;
-  if (status.audience.scope === "skills")
-    return !context.settingsOpen && context.route === "skills";
-  if (status.audience.scope === "workspace")
-    return (
-      !context.settingsOpen &&
-      (status.audience.workspaceId === null ||
-        status.audience.workspaceId === context.workspaceId)
-    );
-  return (
-    !context.settingsOpen &&
-    context.route === "workbench" &&
-    status.audience.taskId === context.taskId
-  );
-}
-
-export function selectCommandBarStatus(
+/** A source observation is not evidence of a new business occurrence. */
+export function observeFeedback(
   state: ShellStatusState,
-  context: ShellStatusContext,
-): ShellStatus | null {
-  const candidates = context.settingsOpen
-    ? [state.connection, state.execution, state.account]
-    : context.route === "skills"
-      ? [state.connection, state.skills, state.execution, state.account]
-      : [
-          state.connection,
-          context.taskId === null ? undefined : state[`task:${context.taskId}`],
-          context.workspaceId === null
-            ? undefined
-            : state[`workspace:${context.workspaceId}`],
-          state["workspace:*"],
-          state.execution,
-          state.account,
-        ];
-  return (
-    candidates.find(
-      (status): status is ShellStatus =>
-        status !== undefined && statusVisibleInCommandBar(status, context),
-    ) ?? null
+  key: string,
+  lifecycle: FeedbackEntry["lifecycle"],
+  status: ShellStatus | null,
+  announce = true,
+): ShellStatusState {
+  if (!status) {
+    if (!state.entries[key]) return state;
+    const entries = { ...state.entries };
+    delete entries[key];
+    return { ...state, entries };
+  }
+  const previous = state.entries[key];
+  if (previous && sameStatus(previous, status)) return state;
+  return writeFeedback(
+    state,
+    {
+      ...status,
+      key,
+      lifecycle,
+      cycle: previous?.cycle ?? state.sequence + 1,
+      dismissed: false,
+    },
+    announce,
   );
+}
+
+/** Local display identity; it does not correlate an asynchronous Host result. */
+export function beginFeedback(
+  state: ShellStatusState,
+  key: string,
+  status: ShellStatus,
+): { state: ShellStatusState; token: FeedbackToken } {
+  const cycle = state.sequence + 1;
+  return {
+    state: writeFeedback(
+      state,
+      { ...status, key, lifecycle: "result", cycle, dismissed: false },
+      false,
+    ),
+    token: { key, cycle, epoch: state.epoch },
+  };
+}
+
+export function feedbackTokenCurrent(
+  state: ShellStatusState,
+  token: FeedbackToken,
+): boolean {
+  return (
+    state.epoch === token.epoch &&
+    state.entries[token.key]?.cycle === token.cycle
+  );
+}
+
+export function settleFeedback(
+  state: ShellStatusState,
+  token: FeedbackToken,
+  status: ShellStatus | null,
+  announce = true,
+): ShellStatusState {
+  return feedbackTokenCurrent(state, token)
+    ? observeFeedback(state, token.key, "result", status, announce)
+    : state;
+}
+
+export function dismissFeedback(
+  state: ShellStatusState,
+  key: string,
+  cycle: number,
+): ShellStatusState {
+  const entry = state.entries[key];
+  if (!entry || entry.cycle !== cycle || entry.dismissed) return state;
+  return {
+    ...state,
+    entries: { ...state.entries, [key]: { ...entry, dismissed: true } },
+  };
+}
+
+/** Task history and local business results never enter the global collection. */
+export function statusVisibleInCommandBar(status: ShellStatus): boolean {
+  return (
+    status.tone === "attention" &&
+    !status.local &&
+    ["connection", "account", "execution"].includes(status.audience.scope)
+  );
+}
+
+export function selectCommandBarFeedback(
+  state: ShellStatusState,
+): FeedbackEntry[] {
+  const scopes = ["connection", "execution", "account"];
+  return Object.values(state.entries)
+    .filter(
+      (entry): entry is FeedbackEntry =>
+        !!entry && !entry.dismissed && statusVisibleInCommandBar(entry),
+    )
+    .sort(
+      (left, right) =>
+        scopes.indexOf(left.audience.scope) -
+        scopes.indexOf(right.audience.scope),
+    );
 }

@@ -1,4 +1,5 @@
 import {
+  draftWithoutAttachments,
   emptyComposerDraft,
   parseSlashInput,
   composerDraftWithinLimits,
@@ -12,8 +13,7 @@ import {
 // Drafts are local Composer state, never part of the Host projection.
 const legacyTaskPrefix = "metawork.task-draft.";
 const taskPrefix = "metawork.task-draft.v1.";
-const legacyNewTaskPrefix = "metawork.new-task-draft.";
-const newTaskPrefix = "metawork.new-task-draft.v1.";
+const newTaskPrefix = "metawork.new-task-project-draft.v1.";
 export const unscopedNewTaskDraftId = "unscoped";
 export { maxComposerCharacters };
 // Keep oversized text drafts editable across reloads, including JSON escaping.
@@ -21,19 +21,34 @@ const maxPersistedDraftBytes = 8 * 1024 * 1024;
 const maxPersistedDraftSemanticBytes =
   maxSkillRunInputBytes + maxSkillRunInputBytes;
 
+/** Per-message allowance; other drafts and shared resource usage do not enter it. */
+export function remainingAttachmentFiles(
+  draft: ComposerDraft,
+  maxFiles: string,
+): number {
+  const count = draft.kind === "multimodal" ? draft.attachments.length : 0;
+  const remaining = BigInt(maxFiles) - BigInt(count);
+  if (remaining <= 0n) return 0;
+  return Number(remaining > 0xffff_ffffn ? 0xffff_ffffn : remaining);
+}
+
 export function newTaskDraftStorageId(
   active: boolean,
-  workspaceId: string | null,
+  projectId: string | null,
 ) {
-  return active ? workspaceId || unscopedNewTaskDraftId : null;
+  return active ? projectId || unscopedNewTaskDraftId : null;
 }
 
 export function newTaskDraftMoveDecision(
   source: ComposerDraft,
   target: ComposerDraft,
+  sourceHasDirectory = false,
+  targetHasDirectory = false,
 ) {
-  if (!draftHasContent(source)) return "preserve_target" as const;
-  if (draftHasContent(target)) return "preserve_both" as const;
+  if (!draftHasContent(source) && !sourceHasDirectory)
+    return "preserve_target" as const;
+  if (draftHasContent(target) || targetHasDirectory)
+    return "preserve_both" as const;
   return "move" as const;
 }
 
@@ -54,9 +69,8 @@ export function prepareRetryDraft(
   };
 }
 
-// A visible, editable instruction reference in the existing Task input. This
-// does not create an attachment, locator grant or automatic model submission.
-export function prepareOutputEditDraft(
+// Preserve an Inbox message quote alongside the handoff instruction.
+export function appendHandoffQuote(
   currentDraft: ComposerDraft,
   referenceLine: string,
 ): {
@@ -68,11 +82,9 @@ export function prepareOutputEditDraft(
     (currentDraft.kind === "text" && parseSlashInput(currentDraft.text))
   )
     return { draft: currentDraft, kind: "preserved" };
-  const text =
-    currentDraft.text === referenceLine ||
-    currentDraft.text.startsWith(`${referenceLine}\n`)
-      ? currentDraft.text
-      : `${referenceLine}\n${currentDraft.text}`;
+  let text = currentDraft.text;
+  if (text !== referenceLine && !text.endsWith("\n" + referenceLine))
+    text = text ? text + "\n\n" + referenceLine : referenceLine;
   const draft = { ...currentDraft, text };
   if (!composerDraftWithinLimits(draft))
     return { draft: currentDraft, kind: "too_long" };
@@ -110,6 +122,8 @@ function boundedNonEmptyString(value: unknown): value is string {
 
 function skillDraftPersistable(draft: ComposerSkillDraft) {
   if (
+    (draft.skillPolicyKey !== undefined &&
+      !boundedNonEmptyString(draft.skillPolicyKey)) ||
     !boundedNonEmptyString(draft.skillId) ||
     !boundedNonEmptyString(draft.invocationName) ||
     !boundedNonEmptyString(draft.displayName) ||
@@ -119,7 +133,7 @@ function skillDraftPersistable(draft: ComposerSkillDraft) {
     draft.maxValues < 0 ||
     draft.maxValues > maxSkillArguments ||
     draft.argumentNames.length > draft.maxValues ||
-    draft.argumentValues.length > draft.maxValues ||
+    draft.argumentValues.length > maxSkillArguments ||
     !draft.argumentNames.every(boundedNonEmptyString) ||
     !draft.argumentValues.every(
       (value) => value.length <= maxComposerCharacters,
@@ -129,6 +143,7 @@ function skillDraftPersistable(draft: ComposerSkillDraft) {
   let semanticBytes = 0;
   for (const value of [
     draft.skillId,
+    draft.skillPolicyKey ?? "",
     draft.invocationName,
     draft.displayName,
     draft.catalogRevision,
@@ -146,6 +161,10 @@ function decodeSkillDraft(
 ): ComposerDraft | null {
   if (
     !exactKeys(draft, [
+      ...(draft.skillPolicyKey === undefined ? [] : ["skillPolicyKey"]),
+      ...(draft.attachmentsReloadRequired === undefined
+        ? []
+        : ["attachmentsReloadRequired"]),
       "kind",
       "skillId",
       "invocationName",
@@ -157,6 +176,10 @@ function decodeSkillDraft(
       "maxValues",
     ]) ||
     draft.kind !== "skill" ||
+    (draft.attachmentsReloadRequired !== undefined &&
+      draft.attachmentsReloadRequired !== true) ||
+    (draft.skillPolicyKey !== undefined &&
+      !boundedNonEmptyString(draft.skillPolicyKey)) ||
     !boundedNonEmptyString(draft.skillId) ||
     !boundedNonEmptyString(draft.invocationName) ||
     !boundedNonEmptyString(draft.displayName) ||
@@ -172,7 +195,7 @@ function decodeSkillDraft(
   const maxValues = draft.maxValues as number;
   if (
     draft.argumentNames.length > maxValues ||
-    draft.argumentValues.length > maxValues ||
+    draft.argumentValues.length > maxSkillArguments ||
     !draft.argumentNames.every(boundedNonEmptyString) ||
     !draft.argumentValues.every(
       (value) =>
@@ -183,6 +206,9 @@ function decodeSkillDraft(
   const decoded: ComposerSkillDraft = {
     kind: "skill",
     skillId: draft.skillId,
+    ...(draft.skillPolicyKey === undefined
+      ? {}
+      : { skillPolicyKey: draft.skillPolicyKey as string }),
     invocationName: draft.invocationName,
     displayName: draft.displayName,
     catalogRevision: draft.catalogRevision,
@@ -190,6 +216,9 @@ function decodeSkillDraft(
     argumentNames: draft.argumentNames,
     argumentValues: draft.argumentValues,
     maxValues,
+    ...(draft.attachmentsReloadRequired === true
+      ? { attachmentsReloadRequired: true as const }
+      : {}),
   };
   return skillDraftPersistable(decoded) ? decoded : null;
 }
@@ -240,15 +269,11 @@ function decodeLegacyTextDraft(value: string | null): ComposerDraft {
   return { kind: "text", text: value };
 }
 
-function encodeDraft(value: ComposerDraft): string | null {
-  if (value.kind === "multimodal") {
-    const encoded = JSON.stringify({
-      kind: "text",
-      text: value.text,
-      attachmentsReloadRequired: true,
-    });
-    return utf8ByteLength(encoded) <= maxPersistedDraftBytes ? encoded : null;
-  }
+function encodeDraft(draft: ComposerDraft): string | null {
+  // Attachment grants never outlive the connection: an attachment draft is
+  // kept as its text, or its Skill draft, marked for re-choosing the files.
+  const value =
+    draft.kind === "multimodal" ? draftWithoutAttachments(draft, true) : draft;
   if (value.kind === "skill" && !skillDraftPersistable(value)) return null;
   const encoded = JSON.stringify(value);
   return utf8ByteLength(encoded) <= maxPersistedDraftBytes ? encoded : null;
@@ -310,41 +335,101 @@ export function clearTaskDraft(taskId: string): void {
   writeTaskDraft(taskId, emptyComposerDraft());
 }
 
-export function readNewTaskDraft(workspaceId: string): ComposerDraft {
+export type NewTaskDirectory =
+  | { kind: "project_default" }
+  | { kind: "explicit"; workspaceId: string | null };
+export type NewTaskDraftRecord = {
+  directory: NewTaskDirectory;
+  content: ComposerDraft;
+};
+function newDraftStorage(projectKey: string) {
+  return projectKey.startsWith("handoff.")
+    ? window.localStorage
+    : composerSessionStorage();
+}
+export function readNewTaskDraftRecord(projectKey: string): NewTaskDraftRecord {
+  const empty = (): NewTaskDraftRecord => ({
+    directory: { kind: "project_default" },
+    content: emptyComposerDraft(),
+  });
   try {
-    const target = composerSessionStorage();
-    if (!target) return emptyComposerDraft();
-    const tagged = target.getItem(`${newTaskPrefix}${workspaceId}`);
-    return tagged !== null
-      ? decodeTaggedDraft(tagged)
-      : decodeLegacyTextDraft(
-          target.getItem(`${legacyNewTaskPrefix}${workspaceId}`),
-        );
+    const encoded = newDraftStorage(projectKey)?.getItem(
+      `${newTaskPrefix}${projectKey}`,
+    );
+    if (!encoded || utf8ByteLength(encoded) > maxPersistedDraftBytes)
+      return empty();
+    const value: unknown = JSON.parse(encoded);
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !exactKeys(value as Record<string, unknown>, ["directory", "content"])
+    )
+      return empty();
+    const record = value as Record<string, unknown>;
+    const directory = record.directory as Record<string, unknown> | null;
+    if (!directory || typeof directory !== "object") return empty();
+    if (directory.kind === "project_default") {
+      if (!exactKeys(directory, ["kind"])) return empty();
+    } else if (directory.kind === "explicit") {
+      if (!exactKeys(directory, ["kind", "workspaceId"])) return empty();
+      const id = directory.workspaceId;
+      if (
+        id !== null &&
+        (typeof id !== "string" ||
+          !/^[1-9][0-9]{0,19}$/.test(id) ||
+          BigInt(id) > 18446744073709551615n)
+      )
+        return empty();
+    } else return empty();
+    return {
+      directory: directory as NewTaskDirectory,
+      content: decodeTaggedDraft(JSON.stringify(record.content)),
+    };
   } catch {
-    return emptyComposerDraft();
+    return empty();
   }
 }
-
-export function writeNewTaskDraft(
-  workspaceId: string,
-  value: ComposerDraft,
+export function writeNewTaskDraftRecord(
+  projectKey: string,
+  value: NewTaskDraftRecord,
 ): void {
   try {
-    const target = composerSessionStorage();
+    const target = newDraftStorage(projectKey);
     if (!target) return;
-    writeDraftValue(
-      target,
-      `${newTaskPrefix}${workspaceId}`,
-      `${legacyNewTaskPrefix}${workspaceId}`,
-      value,
-    );
+    const key = `${newTaskPrefix}${projectKey}`;
+    if (
+      !draftHasContent(value.content) &&
+      value.directory.kind === "project_default"
+    ) {
+      target.removeItem(key);
+      return;
+    }
+    const content = encodeDraft(value.content);
+    if (content === null) return;
+    const encoded = JSON.stringify({
+      directory: value.directory,
+      content: JSON.parse(content),
+    });
+    if (utf8ByteLength(encoded) <= maxPersistedDraftBytes)
+      target.setItem(key, encoded);
   } catch {
-    // Draft persistence is helpful, but never a prerequisite for composing.
+    /* Local draft storage must not prevent composing. */
   }
 }
-
-export function clearNewTaskDraft(workspaceId: string): void {
-  writeNewTaskDraft(workspaceId, emptyComposerDraft());
+export function readNewTaskDraft(projectKey: string): ComposerDraft {
+  return readNewTaskDraftRecord(projectKey).content;
+}
+export function writeNewTaskDraft(
+  projectKey: string,
+  value: ComposerDraft,
+): void {
+  writeNewTaskDraftRecord(projectKey, {
+    directory: readNewTaskDraftRecord(projectKey).directory,
+    content: value,
+  });
+}
+export function clearNewTaskDraft(projectKey: string): void {
+  writeNewTaskDraft(projectKey, emptyComposerDraft());
 }
 
 export function pruneTaskDrafts(validTaskIds: ReadonlySet<string>): void {

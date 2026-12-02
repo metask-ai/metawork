@@ -9,7 +9,7 @@ declare module "@native-sdk/cli" {
   export type NativeSdkShortcutDetail = { id: string };
 }
 interface Window {
-  zero?: {
+  zero: {
     invoke(
       command: string,
       payload: import("@native-sdk/cli").NativeSdkJson,

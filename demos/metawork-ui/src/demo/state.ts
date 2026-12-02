@@ -9,6 +9,7 @@ import type {
   ScheduledTaskView,
   ViewScope,
   TaskSummary,
+  ToolView,
 } from "../bridge/contracts.ts";
 
 // Only synthetic demo content. This file never reads the installed app's store.
@@ -19,7 +20,12 @@ export const modelNames = [
   "Claude-Sonnet-4.5",
 ];
 const model = modelNames[0];
-export const demo: WorkbenchSnapshot = structuredClone(base);
+export type DemoRun = RunView & { tools: ToolView[] };
+export type DemoTask = Omit<TaskView, "runs"> & { runs: DemoRun[] };
+export const demo: Omit<WorkbenchSnapshot, "tasks"> & { tasks: DemoTask[] } = {
+  ...structuredClone(base),
+  tasks: [],
+};
 demo.revision = "1";
 demo.permissions.availableModes = ["manual", "auto_review", "full_access"];
 demo.permissions.defaultMode = "auto_review";
@@ -69,12 +75,12 @@ demo.models.providers[0].models = modelNames.map((id) => ({
   displayName: id,
 }));
 demo.models.defaultSelection = { sourceId: "metask", modelId: model };
-demo.models.metaskSelection = { sourceId: "metask", modelId: model };
+demo.models.defaultSelectionDisplayName = model;
 demo.newTaskAdmission = {
   ...demo.newTaskAdmission,
   available: true,
-  state: "ready",
-  activeModelRef: { sourceId: "metask", modelId: model },
+  reason: "none",
+  metask: "none",
 };
 demo.skillCatalog = {
   availability: "ready",
@@ -84,11 +90,6 @@ demo.skillCatalog = {
   skills: [],
   issues: [],
 };
-const sourceSettings = structuredClone(base.skillManagement!.sourceSettings);
-sourceSettings.entries.forEach((entry) => {
-  entry.canSetEnabled = true;
-  entry.enabled = entry.sourceId.includes("codex");
-});
 export function skillAsset(
   id: string,
   description: string,
@@ -122,7 +123,7 @@ export function skillAsset(
 demo.skillManagement = {
   availability: "ready",
   enablementAvailability: "ready",
-  sourceSettings,
+  importOperation: null,
   personalSourceDiscovery: null,
   assets: [
     skillAsset(
@@ -147,6 +148,7 @@ demo.skillManagement = {
 export function syncSkills() {
   demo.skillCatalog.skills = demo.skillManagement!.assets.map((a) => ({
     skillId: a.skillId!,
+    skillPolicyKey: a.skillPolicyKey!,
     invocationName: a.invocationName,
     displayName: a.displayName,
     description: a.description,
@@ -189,6 +191,10 @@ export function server(
     runtimeStatus: enabled ? "ready" : "disabled",
     newTaskAccess: enabled ? "available" : "unavailable",
     safeDiagnostic: "",
+    canAuthorize: false,
+    taskReferenceCount: 0,
+    applyStatus: "current",
+    authorizationFailure: null,
     connectionTest: { status: "untested", toolCount: 2, issueCount: 0 },
     tools: ["search", "read_document"].map((name) => ({
       name,
@@ -206,6 +212,10 @@ demo.mcp = {
   authorizationOperation: { kind: "idle" },
   desiredGeneration: "1",
   runtimeAlignment: "current",
+  retainedMemberCount: 0,
+  applyFailureCount: 0,
+  runtimeUncertain: false,
+  runtimeTimeoutLimitMs: 300000,
   redacted: false,
   servers: [server("docs", "文档检索"), server("files", "项目文件服务")],
 };
@@ -218,12 +228,19 @@ demo.workspaces = ["产品设计", "每周工作"].map((name, index) => ({
 }));
 const taskTemplate = structuredClone(base.taskPage!.task);
 const runTemplate = structuredClone(taskTemplate.runs[0]);
-export function makeTask(id: string, title: string, workspaceId: string) {
-  const t = structuredClone(taskTemplate);
+export function makeTask(
+  id: string,
+  title: string,
+  workspaceId: string,
+): DemoTask {
+  const t: DemoTask = { ...structuredClone(taskTemplate), runs: [] };
   Object.assign(t, {
     id,
     title,
     workspaceId,
+    projectId: workspaceId,
+    signal: null,
+    compactBlocker: null,
     recentOrder: id,
     inputReady: true,
     currentRunId: "0",
@@ -245,12 +262,12 @@ export function makeTask(id: string, title: string, workspaceId: string) {
   return t;
 }
 export function makeRun(
-  t: TaskView,
+  t: DemoTask,
   text: string,
   response: string,
   phase: RunView["phase"] = "completed",
-): RunView {
-  const r = structuredClone(runTemplate);
+): DemoRun {
+  const r: DemoRun = { ...structuredClone(runTemplate), tools: [] };
   const done = phase === "completed";
   Object.assign(r, {
     id: String(t.runs.length + 1),
@@ -270,7 +287,18 @@ export function makeRun(
     },
     activity: done ? null : { kind: "thinking" },
     terminal: done
-      ? { outcome: "completed", cause: null, diagnosticDisposition: "absent" }
+      ? {
+          outcome: "completed",
+          cause: null,
+          diagnosticDisposition: "absent",
+          recordingIncomplete: false,
+          modelError: null,
+          feedback: {
+            guidance: "none",
+            reason: null,
+            offerInputPreparation: false,
+          },
+        }
       : null,
     tools: [],
     outputs: [],
@@ -381,6 +409,7 @@ demo.scheduledTasks = ["每日工作简报", "每周项目回顾"].map(
     enabled: i === 0,
     health: i === 0 ? "ready" : "paused",
     failureReason: null,
+    admission: "runnable",
     binding: structuredClone(binding),
     input: {
       kind: "text",
@@ -406,9 +435,13 @@ export function changed() {
   demo.revision = String(BigInt(demo.revision) + 1n);
   listeners.forEach((fn) => fn(demo.revision, demo.securityEpoch));
 }
-function summary(t: TaskView): TaskSummary {
+function summary(t: DemoTask): TaskSummary {
   return {
     id: t.id,
+    signal: t.signal,
+    projectId: t.projectId,
+    archiveBlocker: t.activeOperation ? "busy" : null,
+    deleteBlocker: null,
     title: t.title,
     workspaceId: t.workspaceId,
     recentOrder: t.recentOrder,
@@ -426,9 +459,13 @@ function summary(t: TaskView): TaskSummary {
   };
 }
 const runVersions = new Map<string, { signature: string; version: number }>();
-function runContentVersion(taskId: string, run: RunView) {
+export function runContentVersion(taskId: string, run: RunView) {
   const key = `${taskId}:${run.id}`,
-    signature = JSON.stringify(run),
+    signature = JSON.stringify({
+      ...run,
+      toolLog: undefined,
+      fileReferences: undefined,
+    }),
     previous = runVersions.get(key);
   if (previous?.signature === signature) return String(previous.version);
   const version = (previous?.version ?? 0) + 1;
@@ -438,6 +475,24 @@ function runContentVersion(taskId: string, run: RunView) {
 export function snapshot(scope: ViewScope): WorkbenchSnapshot {
   const value = structuredClone(demo),
     t = value.tasks.find((t) => t.id === scope.taskId);
+  for (const task of value.tasks) {
+    task.conversationOutputs = task.runs.flatMap((run) =>
+      run.outputs.map((output) => ({ ...output, runId: run.id })),
+    );
+    for (const run of task.runs) {
+      run.toolLog = {
+        count: String(run.tools.length),
+        revision: runContentVersion(task.id, run),
+        runningName:
+          run.tools.find((tool) => tool.state === "running")?.name ?? null,
+      };
+      run.fileReferences = {
+        media: [],
+        links: run.tools.flatMap((tool) => tool.fileRefs),
+        linksComplete: true,
+      };
+    }
+  }
   value.scope = structuredClone(scope);
   value.taskIndex = value.tasks.map(summary);
   value.taskPage = t
@@ -450,6 +505,12 @@ export function snapshot(scope: ViewScope): WorkbenchSnapshot {
         task: { ...t, runs: t.runs.slice(-Math.max(1, scope.runLimit)) },
         runManifest: t.runs.map((r) => ({
           id: r.id,
+          submittedAtUnixMs: r.submittedAtUnixMs,
+          excerpt:
+            (r.input.kind === "skill"
+              ? r.input.invocationName
+              : r.input.text
+            )?.slice(0, 80) ?? null,
           contentVersion: runContentVersion(t.id, r),
           phase: r.phase,
           permissionProfile: r.permissionProfile,
@@ -470,15 +531,26 @@ export function snapshot(scope: ViewScope): WorkbenchSnapshot {
       };
     }
   }
+  const query = scope.searchQuery.trim().toLocaleLowerCase();
   value.searchIndex = scope.search
-    ? value.tasks.flatMap((t) =>
-        t.runs.map((r) => ({
-          taskId: t.id,
-          runId: r.id,
-          input: r.input,
-          output: r.output,
-        })),
-      )
+    ? {
+        stale: false,
+        results: value.tasks.flatMap((task) => {
+          const matches = task.runs.filter((run) =>
+            `${run.input.kind === "skill" ? run.input.invocationName : run.input.text} ${run.output.response}`
+              .toLocaleLowerCase()
+              .includes(query),
+          );
+          return matches.map((run) => ({
+            taskId: task.id,
+            runId: run.id,
+            part: "response",
+            kind: "completion" as const,
+            detail: run.output.response.slice(0, 180),
+          }));
+        }),
+        nextCursor: null,
+      }
     : null;
   value.receipts = scope.receipts.map((r) => ({ ...r, observed: true }));
   Object.keys(value.blockVersions).forEach((key) => {

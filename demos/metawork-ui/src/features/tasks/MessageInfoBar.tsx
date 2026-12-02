@@ -1,4 +1,6 @@
+import { Button } from "../../components/ui/button.tsx";
 import { CopyButton } from "../../components/ui/CopyButton.tsx";
+import { Icon } from "../../components/ui/Icon.tsx";
 import { Tooltip } from "../../components/ui/tooltip.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import type { RunTimestamp } from "./run-presentation.ts";
@@ -9,22 +11,53 @@ export function MessageInfoBar({
   model,
   latest = false,
   onCopy,
+  onEdit,
 }: {
   role: "user" | "assistant";
   time?: RunTimestamp | null;
   model?: string;
   latest?: boolean;
-  onCopy: () => void | Promise<unknown>;
+  onCopy?: () => void | Promise<unknown>;
+  /** Opens this message for editing, which reruns the conversation from it. */
+  onEdit?: () => void;
 }) {
   const { t } = useI18n();
+  const editLabel = t("input.edit");
   const copy = (
-    <CopyButton
-      className="message-info-copy"
-      copyLabel={t(role === "user" ? "copy.input" : "copy.response")}
-      copiedLabel={t("copy.copied")}
-      failedLabel={t("copy.failed")}
-      onCopy={onCopy}
-    />
+    <>
+      {onCopy && (
+        <CopyButton
+          className="message-info-copy"
+          copyLabel={t(role === "user" ? "copy.input" : "copy.response")}
+          copiedLabel={t("copy.copied")}
+          failedLabel={t("copy.failed")}
+          onCopy={onCopy}
+        />
+      )}
+      {onEdit && (
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="message-info-edit"
+                aria-label={editLabel}
+                onClick={onEdit}
+              />
+            }
+          >
+            <Icon name="edit" />
+          </Tooltip.Trigger>
+          <Tooltip.Portal>
+            <Tooltip.Positioner side="top">
+              <Tooltip.Popup>{editLabel}</Tooltip.Popup>
+            </Tooltip.Positioner>
+          </Tooltip.Portal>
+        </Tooltip.Root>
+      )}
+    </>
   );
   const metadata =
     time || model ? (

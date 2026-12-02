@@ -1,10 +1,11 @@
 import { defineConfig } from "vite";
+import source from "./ui-source.json" with { type: "json" };
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
   define: {
-    __METAWORK_PRODUCT_VERSION__: JSON.stringify("0.2.7 Demo"),
+    __METAWORK_PRODUCT_VERSION__: JSON.stringify(`${source.version} Demo`),
     __NATIVE_SDK_VERSION__: JSON.stringify("local-ui-demo"),
   },
   build: {

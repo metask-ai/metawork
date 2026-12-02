@@ -1,58 +1,79 @@
 import { useEffect, useRef, useState } from "react";
 
-import type { AccountView } from "../../bridge/contracts.ts";
+import { productVersion } from "../../app/product-identity.ts";
+import type { AccountView, UpdateView } from "../../bridge/contracts.ts";
+import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
-import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
+import { Tooltip } from "../../components/ui/tooltip.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import {
   accountIdentityInitial,
   accountIdentityLabel,
+  accountUnconfirmed,
 } from "../../workbench/account-identity.ts";
 import { AboutMetaWorkDialog } from "./AboutMetaWorkDialog.tsx";
+import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
+import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
 
 export function AccountIdentity({
   account,
+  metaskStopTargets,
   active,
   disabled,
   cancelDisabled,
   onOpenSettings,
   onBeginLogin,
+  onRetryRefresh,
   onCancel,
   onLogout,
+  updates,
+  updateControls,
 }: {
   account: AccountView;
+  metaskStopTargets: number;
   active: boolean;
   disabled: boolean;
   cancelDisabled: boolean;
   onOpenSettings: () => void;
   onBeginLogin: () => void;
+  onRetryRefresh: () => void;
   onCancel: () => void;
   onLogout: () => void;
+  updates: UpdateView;
+  updateControls: UpdateControls;
 }) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const aboutReturnFocus = useRef<HTMLButtonElement | null>(null);
+  const manualUpdate = useUpdateActions(updates, updateControls);
   const authenticated = account.state === "authenticated";
   const identityName = authenticated
     ? accountIdentityLabel(account, t("account.signed_in"))
     : t("account.provider");
+  const unconfirmed = accountUnconfirmed(account);
   const identityStatus =
     account.state === "checking"
-      ? t("account.checking.title")
+      ? t(unconfirmed ? "account.unconfirmed.title" : "account.checking.title")
       : account.state === "authorizing"
         ? t("account.authorizing.title")
         : account.state === "signed_out"
           ? t("account.signed_out")
           : null;
+  const pending =
+    account.state === "checking" || account.state === "authorizing";
   const initial = accountIdentityInitial(account);
+  const { actions } = account;
+  const recovery =
+    actions.retry || actions.login || actions.clear || actions.cancel;
 
   useEffect(() => {
-    if (!authenticated) setConfirmSignOut(false);
-  }, [authenticated]);
+    if (!actions.logout) setConfirmSignOut(false);
+  }, [actions.logout]);
 
   function choose(action: () => void) {
     setOpen(false);
@@ -64,32 +85,54 @@ export function AccountIdentity({
       <Menu.Root open={open} onOpenChange={setOpen}>
         <div className="account-identity">
           <Menu.Portal>
-            <Menu.Positioner side="top" align="end" sideOffset={8}>
+            <Menu.Positioner side="right" align="end" sideOffset={8}>
               <Menu.Popup
                 className="account-menu"
                 aria-label={t("app.account_and_application_menu")}
               >
-                {authenticated && (
-                  <div className="account-menu-heading">
-                    <strong title={identityName}>{identityName}</strong>
-                  </div>
+                {(authenticated || pending) && (
+                  <>
+                    <div className="account-menu-heading">
+                      <strong title={identityName}>
+                        {identityStatus ?? identityName}
+                      </strong>
+                    </div>
+                    <Menu.Separator />
+                  </>
                 )}
-                {(account.state === "signed_out" ||
-                  (authenticated &&
-                    account.errorCode !== "none" &&
-                    account.errorCode !== "refresh_schedule_failed")) && (
+                {actions.retry && (
                   <Menu.Item
-                    className="account-menu-item focus-ring"
+                    disabled={disabled}
+                    onClick={() => choose(onRetryRefresh)}
+                  >
+                    <Icon name="refresh" />
+                    {t("account.retry_now")}
+                  </Menu.Item>
+                )}
+                {actions.login && (
+                  <Menu.Item
                     disabled={disabled}
                     onClick={() => choose(onBeginLogin)}
                   >
                     <Icon name="account" />
-                    {t("account.login")}
+                    {t(
+                      account.state === "signed_out"
+                        ? "account.login"
+                        : "account.login_again",
+                    )}
                   </Menu.Item>
                 )}
-                {account.state === "authorizing" && account.canCancel && (
+                {actions.clear && (
                   <Menu.Item
-                    className="account-menu-item focus-ring"
+                    disabled={disabled}
+                    onClick={() => choose(onLogout)}
+                  >
+                    <Icon name="logout" />
+                    {t("account.clear_residue")}
+                  </Menu.Item>
+                )}
+                {actions.cancel && (
+                  <Menu.Item
                     disabled={cancelDisabled}
                     onClick={() => choose(onCancel)}
                   >
@@ -97,32 +140,25 @@ export function AccountIdentity({
                     {t("account.cancel")}
                   </Menu.Item>
                 )}
-                {(account.state === "signed_out" ||
-                  (authenticated &&
-                    account.errorCode !== "none" &&
-                    account.errorCode !== "refresh_schedule_failed") ||
-                  (account.state === "authorizing" && account.canCancel)) && (
-                  <Menu.Separator />
-                )}
-                <Menu.Item
-                  className="account-menu-item focus-ring"
-                  onClick={() => choose(onOpenSettings)}
-                >
+                {recovery && <Menu.Separator />}
+                <Menu.Item onClick={() => choose(onOpenSettings)}>
                   <Icon name="settings" />
                   {t("settings.title")}
                 </Menu.Item>
                 <Menu.Item
-                  className="account-menu-item focus-ring"
-                  onClick={() => choose(() => setAboutOpen(true))}
+                  disabled={manualUpdate.checkDisabled}
+                  onClick={() => choose(() => void manualUpdate.act("check"))}
                 >
-                  <Icon name="info" />
-                  {t("about.menu_item")}
+                  <Icon name="update-available" />
+                  {t("updates.check")}
+                  <span className="ml-auto text-(--ui-content-muted)">
+                    v{productVersion}
+                  </span>
                 </Menu.Item>
-                {authenticated && (
+                {actions.logout && (
                   <>
                     <Menu.Separator />
                     <Menu.Item
-                      className="account-menu-item focus-ring"
                       disabled={disabled}
                       onClick={() => choose(() => setConfirmSignOut(true))}
                     >
@@ -134,69 +170,87 @@ export function AccountIdentity({
               </Menu.Popup>
             </Menu.Positioner>
           </Menu.Portal>
+          {updates.updateAvailable && (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                type="button"
+                className="account-update-trigger"
+                aria-label={t("updates.open", {
+                  version: updates.latestVersion!,
+                })}
+                aria-haspopup="dialog"
+                disabled={updateControls.disabled}
+                onClick={(event) => {
+                  aboutReturnFocus.current = event.currentTarget;
+                  choose(() => setAboutOpen(true));
+                }}
+              >
+                <Icon name="update-available" />
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Positioner side="right">
+                  <Tooltip.Popup>{t("updates.available")}</Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          )}
           <Menu.Trigger
             ref={trigger}
             className="account-identity-trigger focus-ring"
             data-active={active}
-            aria-label={t("app.account_and_application_menu")}
+            aria-label={
+              account.state === "signed_out"
+                ? `${t("account.login_short")} · ${t("app.account_and_application_menu")}`
+                : t("app.account_and_application_menu")
+            }
+            aria-description={identityStatus ?? identityName}
+            title={identityStatus ?? identityName}
           >
-            <span className="account-avatar" aria-hidden="true">
-              {initial}
-            </span>
-            <span className="account-identity-copy">
-              <strong title={identityName}>{identityName}</strong>
-              {identityStatus && <small>{identityStatus}</small>}
-            </span>
-            <Icon name="chevron" />
+            {authenticated ? (
+              <span className="account-avatar" aria-hidden="true">
+                {initial}
+              </span>
+            ) : pending ? (
+              <Icon name="account" />
+            ) : (
+              t("account.login_short")
+            )}
           </Menu.Trigger>
         </div>
       </Menu.Root>
 
+      <CheckForUpdatesDialog
+        updates={updates}
+        actions={manualUpdate}
+        returnFocus={trigger}
+      />
       <AboutMetaWorkDialog
+        updates={updates}
+        updateControls={updateControls}
         open={aboutOpen}
         onOpenChange={(nextOpen) => {
           setAboutOpen(nextOpen);
-          if (!nextOpen)
-            window.requestAnimationFrame(() => trigger.current?.focus());
+          if (!nextOpen) {
+            window.requestAnimationFrame(() => {
+              const target = aboutReturnFocus.current;
+              (target?.isConnected && !target.disabled
+                ? target
+                : trigger.current
+              )?.focus();
+            });
+          }
         }}
       />
 
       <AlertDialog.Root
-        open={authenticated && confirmSignOut}
+        open={actions.logout && confirmSignOut}
         onOpenChange={setConfirmSignOut}
       >
-        <AlertDialog.Portal>
-          <AlertDialog.Backdrop />
-          <AlertDialog.Popup>
-            <AlertDialog.Title>{t("settings.signout_title")}</AlertDialog.Title>
-            <AlertDialog.Description>
-              {t("account.logout_confirm")}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <Button
-                autoFocus
-                type="button"
-                variant="secondary"
-                size="md"
-                onClick={() => setConfirmSignOut(false)}
-              >
-                {t("common.cancel")}
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                size="md"
-                disabled={disabled}
-                onClick={() => {
-                  setConfirmSignOut(false);
-                  onLogout();
-                }}
-              >
-                {t("account.logout")}
-              </Button>
-            </div>
-          </AlertDialog.Popup>
-        </AlertDialog.Portal>
+        <SignOutConfirmation
+          disabled={disabled}
+          stopTargets={metaskStopTargets}
+          onLogout={onLogout}
+        />
       </AlertDialog.Root>
     </>
   );

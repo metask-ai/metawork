@@ -3,17 +3,33 @@ import { useEffect, useId, useState, type ReactNode } from "react";
 import type {
   RunActivity,
   RunFileChanges,
+  RunToolLog,
   ToolView,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
+import {
+  useRunTools,
+  type RunToolsCache,
+  type RunToolsLoader,
+} from "./run-tools.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
+
+/** Where a Run's paged Tool records come from. */
+export type RunToolSource = {
+  loader?: RunToolsLoader;
+  taskId: string;
+  runId: string;
+  securityEpoch?: string;
+  toolLog: RunToolLog;
+  cache?: RunToolsCache;
+};
 
 const emptyExpandedToolIds: ReadonlySet<string> = new Set();
 
-function toolActivityMessage(name: string | null): MessageId {
+function toolActivityMessage(name: string | null): MessageId | null {
   switch (name) {
     case "Read":
     case "Glob":
@@ -29,7 +45,7 @@ function toolActivityMessage(name: string | null): MessageId {
     case "KillShell":
       return "run.activity.running_operation";
     default:
-      return "run.activity.executing_tools";
+      return null;
   }
 }
 
@@ -49,7 +65,14 @@ function activityMessage(
     case "writing_response":
       return "run.activity.writing_response";
     case "executing_tools":
-      return toolActivityMessage(runningToolName);
+      return (
+        (activity.inFlight === "1" && toolActivityMessage(runningToolName)) ||
+        (activity.inFlight === null
+          ? "run.activity.executing_tools"
+          : activity.inFlight === "1"
+            ? "run.activity.tool_running_one"
+            : "run.activity.tool_running_many")
+      );
     case "retrying_provider":
       return "run.activity.retrying_provider";
     case "waiting_user":
@@ -192,6 +215,7 @@ function toolSummary(tool: ToolView): string | null {
     .map((reference) => reference.displayPath)
     .join(", ");
   const summary =
+    (tool.name === "ViewImage" && tool.progress) ||
     tool.bash?.description ||
     fileNames ||
     toolPresentationSummary(tool) ||
@@ -376,7 +400,9 @@ function ProcessTool({
 
 export function RunProcess({
   presentation,
+  toolSource,
   reviewingPermission,
+  approvalHistory = null,
   fileChanges = null,
   elapsedMs = null,
   snapshotReceivedAt = null,
@@ -387,10 +413,11 @@ export function RunProcess({
   expandedToolIds = emptyExpandedToolIds,
   onToolExpandedChange = () => {},
   onReviewFileChanges,
-  children,
 }: {
   presentation: RunPresentation;
+  toolSource: RunToolSource;
   reviewingPermission: boolean;
+  approvalHistory?: ReactNode;
   fileChanges?: RunFileChanges | null;
   elapsedMs?: string | null;
   snapshotReceivedAt?: number | null;
@@ -404,11 +431,21 @@ export function RunProcess({
     displayPath: string,
     opener: HTMLButtonElement,
   ) => void;
-  children?: ReactNode;
 }) {
   const { locale, t } = useI18n();
   const bodyId = useId();
-  if (!presentation.processVisible && !children) return null;
+  // Only the open details read records, and only the pages read are shown.
+  const runTools = useRunTools(
+    toolSource.loader,
+    toolSource.taskId,
+    toolSource.runId,
+    toolSource.securityEpoch,
+    toolSource.toolLog,
+    expanded && presentation.processCanCollapse,
+    presentation.active,
+    toolSource.cache,
+  );
+  if (!presentation.processVisible && !approvalHistory) return null;
 
   const activity = presentation.activity;
   const unsynchronized = presentation.active && !synchronized;
@@ -421,14 +458,12 @@ export function RunProcess({
       : activity?.kind === "waiting_user" && reviewingPermission
         ? t("task.phase.reviewing")
         : activity
-          ? activity.kind === "executing_tools" && Number(activity.inFlight) > 0
-            ? t(
-                activity.inFlight && Number(activity.inFlight) > 1
-                  ? "run.activity.tool_running_many"
-                  : "run.activity.tool_running_one",
-                { count: activity.inFlight ?? "1" },
-              )
-            : t(activityMessage(activity, presentation.runningToolName))
+          ? t(
+              activityMessage(activity, presentation.runningToolName),
+              activity.kind === "executing_tools" && activity.inFlight !== null
+                ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
+                : undefined,
+            )
           : t("run.process.title");
   const detail =
     unsynchronized || stopPending
@@ -436,7 +471,8 @@ export function RunProcess({
       : activity
         ? activityDetail(activity, locale, t)
         : null;
-  const collapsible = presentation.processCanCollapse || Boolean(children);
+  const collapsible =
+    presentation.processCanCollapse || Boolean(approvalHistory);
   const showBody = expanded && collapsible;
 
   return (
@@ -476,10 +512,9 @@ export function RunProcess({
       />
       {showBody && (
         <div className="run-process-body" id={bodyId}>
-          {children}
-          {presentation.tools.length > 0 && (
+          {runTools.tools.length > 0 && (
             <ul className="run-process-tools">
-              {presentation.tools.map((tool) => (
+              {runTools.tools.map((tool) => (
                 <ProcessTool
                   key={`tool-${tool.id}`}
                   tool={tool}
@@ -493,6 +528,36 @@ export function RunProcess({
               ))}
             </ul>
           )}
+          {runTools.status === "loading" && runTools.tools.length === 0 && (
+            <p className="run-process-tools-status" role="status">
+              {t("run.process.tools_loading")}
+            </p>
+          )}
+          {runTools.status === "error" && (
+            <p className="run-process-tools-status" role="alert">
+              {t("run.process.tools_failed")}{" "}
+              <button
+                type="button"
+                className="run-process-tools-action"
+                onClick={runTools.retry}
+              >
+                {t("run.process.tools_retry")}
+              </button>
+            </p>
+          )}
+          {runTools.hasMore && runTools.status !== "error" && (
+            <button
+              type="button"
+              className="run-process-tools-action"
+              disabled={runTools.status === "loading"}
+              onClick={runTools.loadMore}
+            >
+              {t("run.process.tools_more", {
+                count: formatInteger(locale, runTools.remaining),
+              })}
+            </button>
+          )}
+          {approvalHistory}
         </div>
       )}
     </section>

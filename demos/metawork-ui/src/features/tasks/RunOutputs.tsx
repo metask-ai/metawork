@@ -1,264 +1,255 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Button } from "../../components/ui/button.tsx";
-import type {
-  OutputAction,
-  OutputActionHandler,
-  OutputActionState,
-  DeliveredOutputView,
-} from "../../bridge/contracts.ts";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import type { DeliveredOutputView } from "../../bridge/contracts.ts";
+import {
+  FileMenuScope,
+  useFileMenuTrigger,
+  useOpenFileMenu,
+  type MenuFile,
+} from "../../components/FileMenu.tsx";
+import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
-import { Ellipsis } from "lucide-react";
-import { Menu } from "../../components/ui/menu.tsx";
-import type { MarkdownReference } from "../../components/ai/Markdown.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
-export type OutputEditResult =
-  "edit_prepared" | "edit_draft_busy" | "edit_too_long" | "edit_unavailable";
-export type OutputEditHandler = (
+import { fileName } from "./FileCard.tsx";
+import { menuFile, type FileDescriber } from "./reply-files.ts";
+
+type OutputPreview = (
   taskId: string,
-  runId: string,
-  outputId: string,
-) => OutputEditResult;
-type RowAction = OutputAction | "edit";
+  path: string,
+  opener: HTMLButtonElement,
+) => void;
+type Output = DeliveredOutputView & { runId: string };
+
+const none: ReadonlySet<string> = new Set();
+
+/// The rows the file preview shows anything for, by what the Host says each
+/// file holds now. Until it has answered, and for a file it does not preview,
+/// a row is not a preview button, so clicking it does nothing.
+function usePreviewableOutputs(
+  root: RefObject<HTMLUListElement | null>,
+  taskId: string,
+  outputs: readonly Output[],
+  describe: FileDescriber | undefined,
+): ReadonlySet<string> {
+  const [answered, setAnswered] = useState<{
+    identity: string;
+    ids: ReadonlySet<string>;
+  } | null>(null);
+  const focused = useRef<string | null>(null);
+  const identity = JSON.stringify([
+    taskId,
+    outputs
+      .filter((output) => !output.redacted)
+      .map((output) => [
+        output.runId,
+        output.id,
+        output.displayPath,
+        output.sizeBytes,
+        output.updated ?? false,
+      ]),
+  ]);
+  useEffect(() => {
+    if (!describe) return;
+    const ask = describe;
+    const controller = new AbortController();
+    const [task, rows] = JSON.parse(identity) as [string, [string, string][]];
+    void (async () => {
+      const ids = new Set<string>();
+      for (const [runId, outputId] of rows) {
+        const result = await ask(
+          { kind: "output", taskId: task, runId, outputId },
+          { signal: controller.signal, priority: "prefetch" },
+        ).catch(() => null);
+        if (controller.signal.aborted) return;
+        if (
+          result?.state === "ready" &&
+          (result.file.kind === "image" ||
+            (result.file.kind === "file" && result.file.previewable))
+        )
+          ids.add(outputId);
+      }
+      // A row that becomes a button is a new element: keep the focus it held.
+      focused.current =
+        (root.current?.contains(document.activeElement) &&
+          document.activeElement
+            ?.closest("[data-output-id]")
+            ?.getAttribute("data-output-id")) ||
+        null;
+      setAnswered({ identity, ids });
+    })();
+    return () => controller.abort();
+  }, [root, identity, describe]);
+  useLayoutEffect(() => {
+    const id = focused.current;
+    focused.current = null;
+    if (id === null) return;
+    const row = Array.from(
+      root.current?.querySelectorAll<HTMLElement>("[data-output-id]") ?? [],
+    )
+      .find((item) => item.getAttribute("data-output-id") === id)
+      ?.querySelector<HTMLElement>(".run-output-file");
+    if (row && !row.contains(document.activeElement))
+      row.focus({ preventScroll: true });
+  }, [root, answered]);
+  return describe && answered?.identity === identity ? answered.ids : none;
+}
+
 export function RunOutputs({
   outputs,
   taskId,
-  runId,
   disabled = false,
-  onAction,
-  onPrepareEdit,
-  references,
+  onPreview,
+  describe,
 }: {
-  outputs: readonly DeliveredOutputView[];
-  taskId?: string;
-  runId?: string;
+  outputs: readonly Output[];
+  taskId: string;
   disabled?: boolean;
-  onAction?: OutputActionHandler;
-  onPrepareEdit?: OutputEditHandler;
-  references?: ReadonlyMap<string, MarkdownReference>;
+  onPreview?: OutputPreview;
+  /** Asks the Host what each file holds now; only a previewable row previews. */
+  describe?: FileDescriber;
 }) {
-  const { t } = useI18n();
-  if (outputs.length === 0) return null;
+  const root = useRef<HTMLUListElement>(null);
+  const previewable = usePreviewableOutputs(
+    root,
+    taskId,
+    outputs,
+    onPreview && !disabled ? describe : undefined,
+  );
+  if (!outputs.length) return null;
   return (
-    <section className="run-outputs" aria-label={t("outputs.title")}>
-      <h3 className="run-outputs-title">{t("outputs.title")}</h3>
-      <ul className="run-outputs-list">
-        {outputs.map((output) => (
-          <OutputRow
-            key={output.id}
-            output={output}
-            taskId={taskId}
-            runId={runId}
-            disabled={disabled}
-            onAction={onAction}
-            onPrepareEdit={onPrepareEdit}
-            reference={references?.get(output.displayPath)}
-          />
-        ))}
-      </ul>
-    </section>
+    <ul ref={root} className="run-outputs-list">
+      {outputs.map((output) => (
+        <li key={output.id} className="run-output" data-output-id={output.id}>
+          <FileMenuScope
+            resetKey={JSON.stringify([
+              taskId,
+              output.runId,
+              output.id,
+              output.displayPath,
+              output.redacted,
+              output.open,
+              output.sizeBytes,
+              disabled,
+              !!onPreview,
+            ])}
+          >
+            <OutputRow
+              output={output}
+              taskId={taskId}
+              disabled={disabled}
+              onPreview={previewable.has(output.id) ? onPreview : undefined}
+            />
+          </FileMenuScope>
+        </li>
+      ))}
+    </ul>
   );
 }
+
 function OutputRow({
   output,
   taskId,
-  runId,
   disabled,
-  onAction,
-  onPrepareEdit,
-  reference,
+  onPreview,
 }: {
-  output: DeliveredOutputView;
-  taskId?: string;
-  runId?: string;
+  output: Output;
+  taskId: string;
   disabled: boolean;
-  onAction?: OutputActionHandler;
-  onPrepareEdit?: OutputEditHandler;
-  reference?: MarkdownReference;
+  onPreview?: OutputPreview;
 }) {
-  const { locale, t } = useI18n();
-  const nameId = useId();
-  const [pending, setPending] = useState<RowAction | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [state, setState] = useState<
-    OutputActionState | "save_unknown" | OutputEditResult | null
-  >(null);
-  const active = useRef<AbortController | null>(null);
-  useEffect(() => {
-    active.current?.abort();
-    active.current = null;
-    setPending(null);
-    setState(null);
-    return () => {
-      active.current?.abort();
-      active.current = null;
-    };
-  }, [
-    taskId,
-    runId,
-    output.id,
-    output.displayPath,
-    output.redacted,
-    output.sizeBytes,
-    disabled,
-  ]);
-  const perform = async (action: RowAction) => {
-    if (
-      !onAction ||
-      !taskId ||
-      !runId ||
-      disabled ||
-      output.redacted ||
-      active.current
-    )
-      return;
-    const controller = new AbortController();
-    active.current = controller;
-    setPending(action);
-    setCancelling(false);
-    setState(null);
-    try {
-      const result = await onAction(
-        taskId,
-        runId,
-        output.id,
-        action === "edit" ? "check" : action,
-        controller.signal,
-      );
-      if (
-        action === "edit" &&
-        result === "ready" &&
-        !controller.signal.aborted &&
-        active.current === controller
-      ) {
-        setState(
-          onPrepareEdit?.(taskId, runId, output.id) ?? "edit_unavailable",
-        );
-        return;
-      }
-      if (active.current === controller)
-        setState(
-          controller.signal.aborted && action !== "save" ? "cancelled" : result,
-        );
-    } catch {
-      if (active.current === controller)
-        setState(
-          action === "save"
-            ? "save_unknown"
-            : controller.signal.aborted
-              ? "cancelled"
-              : "failed",
-        );
-    } finally {
-      if (active.current === controller) {
-        active.current = null;
-        setPending(null);
-      }
-    }
-  };
-  return (
-    <li className="run-output" data-output-id={output.id}>
-      <span className="run-output-icon" aria-hidden="true">
-        <Icon name="skill-file" />
+  const { t, locale } = useI18n();
+  const opener = useRef<HTMLButtonElement>(null);
+  const descriptionId = useId();
+  const unavailable = disabled || output.redacted;
+  const path = output.redacted ? "" : output.displayPath;
+  const name = path ? fileName(path) : t("outputs.hidden_path");
+  const dot = path ? name.lastIndexOf(".") : -1;
+  const detail = output.updated
+    ? t("outputs.updated")
+    : t("outputs.delivered_size", {
+        bytes: formatInteger(locale, BigInt(output.sizeBytes)),
+      });
+  const description = [path, detail].filter(Boolean).join(" · ");
+  function preview() {
+    if (onPreview && opener.current && !unavailable)
+      onPreview(taskId, path, opener.current);
+  }
+  const file: MenuFile | null = unavailable
+    ? null
+    : {
+        ...menuFile(
+          { kind: "output", taskId, runId: output.runId, outputId: output.id },
+          path,
+          { openable: !!output.open },
+        ),
+        delivery: {
+          opensInBrowser: output.open === "browser",
+          viewSource:
+            output.open === "browser" && onPreview ? preview : undefined,
+        },
+      };
+  const openMenu = useOpenFileMenu();
+  const trigger = useFileMenuTrigger(file);
+  const contents = (
+    <>
+      <FileTypeIcon name={path ? name : ""} />
+      <span className="run-output-name" dir="auto">
+        <span>{dot > 0 ? name.slice(0, dot) : name}</span>
+        {dot > 0 && <span>{name.slice(dot)}</span>}
       </span>
-      <div className="run-output-content">
-        <p className="run-output-name" id={nameId}>
-          {reference && !output.redacted ? (
-            <button
-              type="button"
-              className="run-output-open focus-ring"
-              aria-label={reference.label}
-              disabled={disabled || pending !== null}
-              onClick={(event) => reference.onOpen(event.currentTarget)}
-            >
-              {output.displayPath.split("/").at(-1)}
-            </button>
-          ) : output.redacted ? (
-            t("outputs.hidden_path")
-          ) : (
-            output.displayPath.split("/").at(-1)
-          )}
-        </p>
-        {!output.redacted && output.displayPath.includes("/") && (
-          <p className="run-output-path">{output.displayPath}</p>
-        )}
-        <p className="run-output-meta">
-          {t("outputs.delivered_size", {
-            bytes: formatInteger(locale, BigInt(output.sizeBytes)),
-          })}
-        </p>
-        {onAction && taskId && runId && (
-          <div className="run-output-actions">
-            {onPrepareEdit && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="run-output-edit"
-                aria-describedby={nameId}
-                disabled={disabled || pending !== null || output.redacted}
-                onClick={() => void perform("edit")}
-              >
-                {t("outputs.edit")}
-              </Button>
-            )}
-            <Menu.Root>
-              <Menu.Trigger
-                className="run-output-more"
-                aria-label={`${t("outputs.title")} · ${output.displayPath.split("/").at(-1)}`}
-                aria-describedby={nameId}
-                disabled={disabled || pending !== null || output.redacted}
-              >
-                <Ellipsis size={18} aria-hidden="true" />
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Positioner align="end" collisionPadding={12}>
-                  <Menu.Popup
-                    className="run-output-menu"
-                    aria-labelledby={nameId}
-                  >
-                    <Menu.Item onClick={() => void perform("check")}>
-                      {t("outputs.check")}
-                    </Menu.Item>
-                    <Menu.Item onClick={() => void perform("reveal")}>
-                      {t("outputs.reveal")}
-                    </Menu.Item>
-                    <Menu.Item onClick={() => void perform("save")}>
-                      {t("outputs.save")}
-                    </Menu.Item>
-                  </Menu.Popup>
-                </Menu.Positioner>
-              </Menu.Portal>
-            </Menu.Root>
-            {pending && (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={cancelling}
-                aria-describedby={nameId}
-                onClick={() => {
-                  active.current?.abort();
-                  setCancelling(true);
-                }}
-              >
-                {t("outputs.cancel")}
-              </Button>
-            )}
-          </div>
-        )}
-        {(pending || state) && (
-          <p className="run-output-status" role="status" aria-live="polite">
-            {pending
-              ? t(
-                  cancelling
-                    ? "outputs.cancelling"
-                    : pending === "save"
-                      ? "outputs.saving"
-                      : "outputs.checking",
-                )
-              : state && t(`outputs.state.${state}`)}
-          </p>
-        )}
-      </div>
-    </li>
+    </>
+  );
+  return (
+    <div className="run-output-row">
+      {onPreview && !unavailable ? (
+        <button
+          ref={opener}
+          type="button"
+          className="run-output-file focus-ring"
+          aria-label={name}
+          aria-describedby={descriptionId}
+          title={description}
+          onClick={preview}
+          {...trigger}
+        >
+          {contents}
+        </button>
+      ) : (
+        <span
+          role="group"
+          tabIndex={unavailable ? undefined : 0}
+          className="run-output-file focus-ring"
+          aria-label={name}
+          aria-describedby={descriptionId}
+          title={description}
+          {...trigger}
+        >
+          {contents}
+        </span>
+      )}
+      <span className="sr-only" id={descriptionId}>
+        {description}
+      </span>
+      {openMenu && file && (
+        <button
+          type="button"
+          className="run-output-more focus-ring"
+          aria-label={t("outputs.more")}
+          title={t("outputs.more")}
+          aria-haspopup="menu"
+          onClick={(event) => openMenu(file, event, true)}
+          {...trigger}
+        >
+          <Icon name="more" />
+        </button>
+      )}
+    </div>
   );
 }

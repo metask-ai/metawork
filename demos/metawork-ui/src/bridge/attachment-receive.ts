@@ -1,14 +1,24 @@
 import type {
+  FileTarget,
+  MediaTarget,
   AttachmentAddResult,
   AttachmentAddBeginResult,
   AttachmentAddAcceptance,
   AttachmentCancelResult,
 } from "./contracts.ts";
+export type ReferenceSource =
+  | { kind: "workspace_file"; target: FileTarget }
+  | {
+      kind: "message_file";
+      attachment: Extract<MediaTarget, { kind: "messageAttachment" }>;
+    };
 export type AddSource =
+  | ReferenceSource
   | { kind: "picker" }
   | { kind: "native_paths"; paths: string[] }
   | { kind: "file_bytes"; files: readonly File[] };
 export type AddWireSource =
+  | ReferenceSource
   | { kind: "picker" }
   | { kind: "native_paths"; paths: string[] }
   | { kind: "file_bytes"; files: { name: string; sizeBytes: string }[] };
@@ -158,7 +168,12 @@ export class AttachmentAddOperation {
             return this.failure({ status: "rejected", reason: "read_failed" });
           let binary = "";
           for (let i = 0; i < bytes.length; i += 8192)
-            binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+            // Pass the typed array directly; spreading it enumerates each byte.
+            binary += Reflect.apply(
+              String.fromCharCode,
+              null,
+              bytes.subarray(i, i + 8192),
+            );
           const appended = await this.pending(
             this.port.append(fileIndex, String(offset), btoa(binary)),
           );

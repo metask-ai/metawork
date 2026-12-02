@@ -1,3 +1,4 @@
+import { initializeDemoInbox, handleDemoInbox } from "./inbox.ts";
 import { getDemoSkillSource, requestDemoSkillImport } from "./SkillPicker.tsx";
 import {
   BridgeClient as HostBridgeClient,
@@ -12,15 +13,16 @@ import type {
   AttachmentDescriptor,
   TaskRunInput,
   ViewScope,
-  TaskView,
 } from "../bridge/contracts.ts";
 import {
   demo,
+  type DemoTask,
   demoReportContent,
   changed,
   listeners,
   makeTask,
   makeRun,
+  runContentVersion,
   server,
   skillAsset,
   snapshot,
@@ -34,6 +36,9 @@ export {
 } from "../bridge/client.ts";
 
 // Simulates UI state only. There is no model, MCP, filesystem, account or timer connection.
+initializeDemoInbox();
+let instructionsText = "";
+let instructionsRevision = "absent";
 const timers = new Map<string, ReturnType<typeof setInterval>>();
 const attachments = new Map<string, AttachmentDescriptor>();
 function describeFiles(
@@ -96,7 +101,7 @@ function reply(text: string) {
     "**\n\n我会按以下步骤推进：\n\n1. 明确目标与交付形式。\n2. 整理相关资料与行动项。\n3. 检查结果并交付。\n\n> 当前是本地交互演示，回复为模拟内容。你可以继续追问、切换模型或打开执行详情。"
   );
 }
-function start(t: TaskView, input: TaskRunInput, operationId?: string) {
+function start(t: DemoTask, input: TaskRunInput, operationId?: string) {
   const text =
     input.kind === "skill"
       ? "/" + input.skillId + " " + input.argumentValues.join(" ")
@@ -108,6 +113,7 @@ function start(t: TaskView, input: TaskRunInput, operationId?: string) {
       kind: "multimodal",
       text,
       redacted: false,
+      skill: null,
       attachments: input.attachmentTokens.flatMap((token) => {
         const f = attachments.get(token);
         return f
@@ -116,6 +122,7 @@ function start(t: TaskView, input: TaskRunInput, operationId?: string) {
                 kind: "file" as const,
                 displayName: f.displayName,
                 sizeBytes: f.sizeBytes,
+                media: false,
                 redacted: false,
               },
             ]
@@ -145,6 +152,7 @@ function start(t: TaskView, input: TaskRunInput, operationId?: string) {
       order: "1",
       redacted: false,
       kind: "permission",
+      presentation: null,
       toolNamespace: "builtin",
       tool: "Write",
       toolBinding: "Write",
@@ -183,6 +191,13 @@ function start(t: TaskView, input: TaskRunInput, operationId?: string) {
         outcome: failed ? "failed" : "completed",
         cause: failed ? "provider_failure" : null,
         diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        modelError: null,
+        feedback: {
+          guidance: "none",
+          reason: null,
+          offerInputPreparation: false,
+        },
       };
       r.elapsedMs = String(Date.now() - Number(r.submittedAtUnixMs));
       r.finishedAtUnixMs = String(Date.now());
@@ -204,6 +219,62 @@ function start(t: TaskView, input: TaskRunInput, operationId?: string) {
 const ok = { accepted: true, errorCode: "none", attemptId: null };
 async function invoke(command: string, value: unknown): Promise<unknown> {
   const p = (value ?? {}) as Record<string, any>;
+  const inbox = handleDemoInbox(command, p);
+  if (inbox !== undefined) return inbox;
+  if (command === c.registerNotificationText) return null;
+  if (command === c.readGlobalInstructions)
+    return {
+      path: "/Demo/AGENTS.md",
+      state: instructionsText ? "ready" : "absent",
+      text: instructionsText || null,
+      revision: instructionsRevision,
+      byteLength: instructionsText
+        ? String(new TextEncoder().encode(instructionsText).length)
+        : null,
+      reason: null,
+      limitBytes: 65536,
+    };
+  if (command === c.saveGlobalInstructions) {
+    if (p.expectedRevision !== instructionsRevision)
+      return { outcome: "conflict", revision: instructionsRevision };
+    instructionsText = String(p.text);
+    instructionsRevision = instructionsText
+      ? Array.from(
+          new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(instructionsText),
+            ),
+          ),
+          (byte) => byte.toString(16).padStart(2, "0"),
+        ).join("")
+      : "absent";
+    return { outcome: "saved", revision: instructionsRevision };
+  }
+  if (command === c.updatesCheck) return { outcome: "accepted" };
+  if (command === c.updatesOpenWebsite || command === c.updatesOpenDownload)
+    return { outcome: "unavailable" };
+  if (command === c.setTaskProject) {
+    const t = task(p.taskId);
+    t.projectId = p.projectId;
+    changed();
+    return {
+      taskId: t.id,
+      applied: true,
+      projectId: t.projectId,
+      reason: null,
+    };
+  }
+  if (command === c.removeProject || command === c.removeWorkspace) {
+    const workspace = demo.workspaces.find(
+      (workspace) => workspace.id === p.workspaceId,
+    );
+    if (workspace) workspace.projectEntry = false;
+    changed();
+    return { workspaceId: p.workspaceId, accepted: true, reason: null };
+  }
+  if (command === c.openWorkspace)
+    return { outcome: "unavailable", reason: "workspace_unavailable" };
   if (command === c.connect)
     return {
       accepted: true,
@@ -225,6 +296,7 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
   if (command === c.createTask) {
     const t = makeTask(String(nextTask++), "", p.workspace?.workspaceId ?? "1");
     t.approvalMode = p.approvalMode;
+    t.projectId = p.projectId ?? null;
     if (p.modelSelection?.targetModelRef) {
       t.binding.model = p.modelSelection.targetModelRef.modelId;
       t.modelIntent = {
@@ -239,6 +311,7 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
       accepted: true,
       taskId: t.id,
       bindingEpoch: "1",
+      projectId: t.projectId,
       mcpAuthority: t.mcpAuthority,
       reason: null,
     };
@@ -263,6 +336,7 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
     t.uiHistory.push({
       answeredBy: "user",
       reviewReason: null,
+      review: null,
       requestId: p.requestId,
       runId: p.runId,
       order: "1",
@@ -284,6 +358,13 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
       outcome: "completed",
       cause: null,
       diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      modelError: null,
+      feedback: {
+        guidance: "none",
+        reason: null,
+        offerInputPreparation: false,
+      },
     };
     r.output.response = allowed
       ? "已收到允许。本轮演示已完成，没有写入真实工作区。"
@@ -317,6 +398,13 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
         outcome: "stopped",
         cause: "user_cancel",
         diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        modelError: null,
+        feedback: {
+          guidance: "none",
+          reason: null,
+          offerInputPreparation: false,
+        },
       };
       r.finishedAtUnixMs = String(Date.now());
     }
@@ -375,7 +463,8 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
       reason: null,
     };
   }
-  if (command === c.chooseWorkspace) return requestDemoWorkspace();
+  if (command === c.chooseWorkspace || command === c.addProject)
+    return requestDemoWorkspace();
   if (command === c.setSkillEnabled) {
     const a = demo.skillManagement!.assets.find(
       (a) => a.skillPolicyKey === p.skillPolicyKey,
@@ -392,15 +481,6 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
       selectionRevision: demo.skillCatalog.selectionRevision,
       reason: null,
     };
-  }
-  if (command === c.setSkillSourceEnabled) {
-    demo
-      .skillManagement!.sourceSettings.entries.filter((e) =>
-        e.sourceId.includes(p.brand ?? p.sourceBrand ?? p.sourceId),
-      )
-      .forEach((e) => (e.enabled = p.enabled));
-    changed();
-    return { applied: true, revision: demo.revision, reason: null };
   }
   if (command === c.refreshSkillCatalog) {
     syncSkills();
@@ -605,7 +685,12 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
     Object.assign(s, {
       title: p.title,
       input: { ...p.input, redacted: false },
-      binding: { ...p.binding, status: "bound" },
+      binding: {
+        ...structuredClone(demo.scheduledTasks![0].binding),
+        modelRef:
+          p.modelSelection?.targetModelRef ?? demo.models.defaultSelection,
+        status: "bound",
+      },
       permissionProfile: p.permissionProfile,
       recurrence: p.recurrence,
       enabled: true,
@@ -652,15 +737,6 @@ async function invoke(command: string, value: unknown): Promise<unknown> {
     });
     changed();
     return { scheduledTaskId: s.id, taskId: t.id, accepted: true };
-  }
-  if (
-    command === c.selectModelsDefault ||
-    command === c.configureMetaskSelection
-  ) {
-    demo.models.defaultSelection = { sourceId: p.sourceId, modelId: p.modelId };
-    demo.newTaskAdmission.activeModelRef = demo.models.defaultSelection;
-    changed();
-    return ok;
   }
   if (
     command === c.customProviderCreate ||
@@ -790,21 +866,28 @@ export class BridgeClient extends HostBridgeClient {
   override fetchSnapshot(scope: ViewScope) {
     return Promise.resolve(snapshot(scope));
   }
-  override async outputAction(
-    ...args: Parameters<HostBridgeClient["outputAction"]>
+  override async fileAction(
+    target: Parameters<HostBridgeClient["fileAction"]>[0],
+    action: Parameters<HostBridgeClient["fileAction"]>[1],
+    signal: AbortSignal,
   ) {
-    const action = args[3];
+    if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+    const preview = await this.previewFile(target);
+    if (preview.state !== "ready") return "missing" as const;
     if (action === "save") {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(
-        new Blob([demoReportContent], { type: "text/markdown" }),
+      const url = URL.createObjectURL(
+        new Blob([preview.content], { type: "text/markdown" }),
       );
-      a.download = "产品设计计划-demo.md";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "产品设计计划-demo.md";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       return "saved" as const;
     }
-    return action === "reveal" ? ("unavailable" as const) : ("ready" as const);
+    return action === "check" || action === "check_current"
+      ? ("ready" as const)
+      : ("unavailable" as const);
   }
   override async fileChangeDiff(
     ..._args: Parameters<HostBridgeClient["fileChangeDiff"]>
@@ -817,7 +900,10 @@ export class BridgeClient extends HostBridgeClient {
       redacted: false,
     };
   }
-  override createAttachmentAdd(recover: () => Promise<void>) {
+  override createAttachmentAdd(
+    recover: () => Promise<void>,
+    _remainingFiles?: number,
+  ) {
     return new AttachmentAddOperation(
       {
         begin: async (source) =>
@@ -835,27 +921,109 @@ export class BridgeClient extends HostBridgeClient {
     );
   }
   override async previewFile(
-    ...args: Parameters<HostBridgeClient["previewFile"]>
+    target: Parameters<HostBridgeClient["previewFile"]>[0],
+    _options?: Parameters<HostBridgeClient["previewFile"]>[1],
   ) {
-    const run = demo.tasks
-      .find((task) => task.id === args[0])
-      ?.runs.find((candidate) => candidate.id === args[1]);
-    const reference = run?.tools
-      .flatMap((tool) => tool.fileRefs)
-      .find((candidate) => candidate.id === args[2]);
-    const deliveredReport =
-      reference?.displayPath === "产品设计计划.md" &&
-      run?.outputs.some(
-        (output) =>
-          !output.redacted && output.displayPath === reference.displayPath,
-      );
+    const task = demo.tasks.find((task) => task.id === target.taskId);
+    const run =
+      target.kind === "workspace"
+        ? undefined
+        : task?.runs.find((run) => run.id === target.runId);
+    const path =
+      target.kind === "workspace"
+        ? target.path
+        : target.kind === "output"
+          ? run?.outputs.find((output) => output.id === target.outputId)
+              ?.displayPath
+          : run?.tools
+              .flatMap((tool) => tool.fileRefs)
+              .find((ref) => ref.id === target.fileReferenceId)?.displayPath;
+    const workspaceMatches =
+      target.kind !== "workspace" ||
+      (task?.workspaceId === target.workspaceId &&
+        demo.workspaces.some(
+          (workspace) =>
+            workspace.id === target.workspaceId &&
+            workspace.epoch === target.workspaceEpoch,
+        ));
+    const available =
+      task &&
+      workspaceMatches &&
+      (path === "产品设计计划.md" || path === "需求梳理.md");
     return {
-      state: "ready" as const,
-      content: deliveredReport
-        ? demoReportContent
-        : "# 项目说明\n\n这是本地演示文件，用于预览阅读与右侧栏布局。\n\n## 任务\n- 梳理目标\n- 完成设计\n- 验证结果",
+      state: available ? ("ready" as const) : ("missing" as const),
+      content:
+        path === "产品设计计划.md"
+          ? demoReportContent
+          : available
+            ? "# 产品需求\n\n统一视觉规范，完善任务交互，验证结果交付。"
+            : "",
       truncated: false,
       redacted: false,
+    };
+  }
+  override async describeFile(
+    target: Parameters<HostBridgeClient["describeFile"]>[0],
+    _options?: Parameters<HostBridgeClient["describeFile"]>[1],
+  ) {
+    const preview = await this.previewFile(target);
+    return preview.state === "ready"
+      ? {
+          state: "ready" as const,
+          file: {
+            kind: "file" as const,
+            sizeBytes: String(new TextEncoder().encode(preview.content).length),
+            previewable: true,
+          },
+        }
+      : { state: "missing" as const, file: null };
+  }
+  override async listWorkspaceDirectory(
+    taskId: string,
+    workspaceId: string,
+    workspaceEpoch: string,
+    path: string,
+    _options?: Parameters<HostBridgeClient["listWorkspaceDirectory"]>[4],
+  ) {
+    const task = demo.tasks.find((task) => task.id === taskId);
+    const workspace = demo.workspaces.find(
+      (workspace) =>
+        workspace.id === workspaceId && workspace.epoch === workspaceEpoch,
+    );
+    const ready = task?.workspaceId === workspaceId && !!workspace;
+    return {
+      state: ready ? ("ready" as const) : ("missing" as const),
+      entries:
+        ready && path === ""
+          ? ["需求梳理.md", "产品设计计划.md"].map((name) => ({
+              name,
+              kind: "file" as const,
+            }))
+          : [],
+      truncated: false,
+      redacted: false,
+    };
+  }
+  override async readRunTools(
+    taskId: string,
+    runId: string,
+    afterOrder: string,
+  ) {
+    const run = demo.tasks
+      .find((task) => task.id === taskId)
+      ?.runs.find((run) => run.id === runId);
+    return {
+      generation: "1",
+      requestId: "1",
+      state: run ? ("ready" as const) : ("missing" as const),
+      securityEpoch: demo.securityEpoch,
+      revision: run ? runContentVersion(taskId, run) : "0",
+      total: String(run?.tools.length ?? 0),
+      tools: structuredClone(
+        run?.tools.filter((tool) => BigInt(tool.order) > BigInt(afterOrder)) ??
+          [],
+      ),
+      nextAfterOrder: null,
     };
   }
 }

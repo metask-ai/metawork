@@ -16,9 +16,8 @@ export function bindWindowTitlebar(element: HTMLElement) {
 }
 
 export function installWindowChromeBridge() {
-  const candidate = window.zero;
-  if (!candidate) return () => undefined;
-  const bridge = candidate;
+  const bridge = window.zero;
+  if (!bridge) return () => undefined;
   let disposed = false;
   let generation: string | null = null;
   let environment: WindowChromeEnvironment | null = null;

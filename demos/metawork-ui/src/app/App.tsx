@@ -1,17 +1,53 @@
-import { WorkspaceFiles } from "../demo/WorkspaceFiles.tsx";
 import {
   localReadingAnchor,
   type LocalReadingInput,
 } from "../features/tasks/assistant-output.ts";
-import { UserInputMessage } from "../features/tasks/UserInputMessage.tsx";
-import type { OutputEditResult } from "../features/tasks/RunOutputs.tsx";
-import { BrandLogo } from "../components/ui/BrandLogo.tsx";
+import {
+  workspaceConversationFile,
+  type ConversationFile,
+} from "../features/composer/conversation-files.ts";
+import {
+  conversationFileReferable,
+  conversationFiles,
+} from "./conversation-files.ts";
+import { editCustomModel } from "./edit-custom-model.ts";
+import { notificationTextRegistration } from "../features/tasks/notification-text.ts";
+import {
+  SkillMessageBody,
+  UserInputMessage,
+} from "../features/tasks/UserInputMessage.tsx";
+import {
+  FileMenuProvider,
+  type FileMenuHandler,
+  type MenuFile,
+} from "../components/FileMenu.tsx";
+import {
+  performFileMenuAction,
+  type FileReferenceResult,
+  menuFile,
+} from "../features/tasks/reply-files.ts";
 import {
   historyProgress,
   earlierHistoryGoal,
+  narrowHistoryGoals,
   type HistoryGoal,
 } from "../workbench/history.ts";
 import { Message } from "../components/ai/Message.tsx";
+import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
+import {
+  handoffDraftKey,
+  matchingDrafts,
+  newHandoffDraft,
+  readHandoffDrafts,
+  removeHandoffDraft,
+  saveHandoffDraft,
+  type HandoffDraft,
+} from "../features/inbox/handoff-drafts.ts";
+import type {
+  HandoffSource,
+  InboxMessage,
+  InboxTaskView,
+} from "../bridge/contracts.ts";
 import { newComposerOperationId } from "../features/composer/drafts.ts";
 import {
   useCallback,
@@ -21,8 +57,13 @@ import {
   useReducer,
   useRef,
   useState,
+  type SetStateAction,
 } from "react";
 import { AppShell } from "./AppShell.tsx";
+import {
+  TaskStopFeedbackController,
+  type TaskStopFeedback,
+} from "./task-stop-feedback.ts";
 import {
   documentHasAttention,
   subscribeDocumentAttention,
@@ -33,9 +74,16 @@ import {
 } from "./completion-receipt.ts";
 import {
   attentionStatus,
-  publishStatus,
+  beginFeedback,
+  createFeedbackState,
+  clearSecurityFeedback,
+  dismissFeedback,
+  observeFeedback,
   quietStatus,
-  selectCommandBarStatus,
+  resetFeedback,
+  selectCommandBarFeedback,
+  settleFeedback,
+  type FeedbackToken,
   type ShellStatus,
   type ShellRoute,
   type ShellStatusState,
@@ -46,12 +94,19 @@ import {
   connectionStatus,
 } from "./connection-status.ts";
 import { Icon } from "../components/ui/Icon.tsx";
+import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
+import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { ConfirmationNotice } from "../components/ConfirmationNotice.tsx";
 import { AlertDialog } from "../components/ui/alert-dialog.tsx";
 import { Button } from "../components/ui/button.tsx";
+import { Dialog } from "../components/ui/dialog.tsx";
+import { Input } from "../components/ui/input.tsx";
+import { Tooltip } from "../components/ui/tooltip.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
+import { AboutSettingsContent } from "../features/account/AboutSettingsContent.tsx";
+import type { UpdateControls } from "../features/account/update-actions.ts";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
-import { accountErrorMessageId } from "../i18n/account-error.ts";
+import { accountFeedback } from "../features/account/account-feedback.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import {
   SettingsPage,
@@ -61,8 +116,13 @@ import {
   TaskApprovalRequests,
   type ApprovalObservation,
 } from "../features/approvals/mode-state.ts";
-import { ApprovalModeMenu } from "../features/approvals/ApprovalModeMenu.tsx";
+import {
+  ApprovalModeMenu,
+  NewTaskApprovalModeMenu,
+} from "../features/approvals/ApprovalModeMenu.tsx";
 import { ComposerFooter } from "../features/composer/ComposerFooter.tsx";
+import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContextSelector.tsx";
+import { createTaskInputHistoryReader } from "../features/composer/input-history.ts";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
 import {
   uiRequestIdentity,
@@ -70,18 +130,23 @@ import {
 } from "../features/approvals/response-state.ts";
 import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
-import {
-  SkillsPage,
-  skillRefreshKey,
-  type SkillRefreshTarget,
-  type SkillRefreshRequests,
-} from "../features/skills/SkillsPage.tsx";
+import { SkillsPage } from "../features/skills/SkillsPage.tsx";
 import { McpPage } from "../features/mcp/McpPage.tsx";
+import {
+  InboxMain,
+  InboxSidebar,
+  MessageNavigationItem,
+  inboxUnread,
+  useInbox,
+} from "../features/inbox/MessageInbox.tsx";
+import { McpInstallationCard } from "../features/mcp/McpInstallationCard.tsx";
+import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirectoryFact.tsx";
 import { ScheduledTasksPage } from "../features/scheduled-tasks/ScheduledTasksPage.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
 import { findRunFileReference } from "../workbench/run-file-references.ts";
 import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
+import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
   FilePreviewRefreshAction,
   FilePreviewView,
@@ -97,13 +162,23 @@ import { useFilePreviewTabs } from "../features/task-panel/useFilePreviewTabs.ts
 import { useTaskPanelViewStates } from "../features/task-panel/useTaskPanelViewStates.ts";
 import {
   createTaskPanelPreviewTab,
+  createTaskPanelWorkspaceTab,
   createTaskPanelReviewTab,
+  createTaskPanelOutputsTab,
+  taskPanelFileTarget,
+  type TaskPanelTab,
 } from "../features/task-panel/task-panel-state.ts";
-import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import {
-  NewTaskApprovalModeMenu,
-  TaskWorkspace,
-} from "../features/tasks/NewTaskView.tsx";
+  WorkspaceFileTree,
+  useWorkspaceFileTree,
+} from "../features/workspaces/WorkspaceFileTree.tsx";
+import {
+  MediaLightbox,
+  type MediaViewerTarget,
+} from "../features/media/MediaLightbox.tsx";
+import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
+import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
+import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
 import {
   TaskContent,
   createTaskReadingMemory,
@@ -115,7 +190,8 @@ import {
 import {
   newTaskDraftStorageId,
   prepareRetryDraft,
-  prepareOutputEditDraft,
+  appendHandoffQuote,
+  remainingAttachmentFiles,
   unscopedNewTaskDraftId,
 } from "../features/composer/drafts.ts";
 import {
@@ -131,12 +207,17 @@ import {
   composerDraftHasContent,
   composerDraftToRunInput,
   composerDraftWithinLimits,
+  draftSkillSelection,
+  draftWithAttachments,
+  draftWithoutAttachments,
   emptyComposerDraft,
   isSkillDraftCurrent,
   maxSkillArguments,
   resolveSlashCommandStates,
-  skillCatalogRefreshTarget,
+  reconcileSkillDraft,
+  runInputSkill,
   type ComposerDraft,
+  type ComposerSkillSelection,
   type SlashCommandName,
   type SlashCommandState,
 } from "../features/composer/slash.ts";
@@ -149,6 +230,7 @@ import { WorkbenchConnection } from "../bridge/connection.ts";
 import {
   AttachmentCleanupError,
   type AttachmentAddOperation,
+  type AddSource,
   type AddView,
 } from "../bridge/attachment-receive.ts";
 import type {
@@ -156,6 +238,7 @@ import type {
   TaskCompactReason,
   TaskRestoreReason,
   RunInputView,
+  RunInputSkillView,
   McpMutationResult,
   McpRefreshResult,
   McpConfigurationApplyResult,
@@ -167,9 +250,9 @@ import type {
   TaskModelSelectionReason,
   TaskModelSelectionAvailability,
   ModelRef,
-  TaskView,
   TaskSummary,
   FileReferenceView,
+  FileTarget,
   FileChangeDiffResult,
   FileChangeView,
   RunFileChanges,
@@ -178,26 +261,35 @@ import type {
   UiResponsePayload,
 } from "../bridge/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
+import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
   searchWorkbench,
+  boundedSearchQuery,
   selectActiveTask,
+  orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
-  taskSignals,
-  workspaceDirectoryLabel,
   type SearchResult,
 } from "../workbench/selectors.ts";
-import { chooseWorkspaceAndMigrateDraft } from "../features/workspaces/chooseWorkspace.ts";
+import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMenu.tsx";
 import { initialWorkbenchState, workbenchReducer } from "../workbench/store.ts";
-import { navigableTasks } from "../workbench/task-visibility.ts";
+import {
+  navigableTasks,
+  selectableTask,
+} from "../workbench/task-visibility.ts";
 import { PendingScopes } from "../workbench/pendingScopes.ts";
 import {
   readyModelOptions,
   modelOptionId,
 } from "./new-task-model-selection.ts";
-import { taskModelSelectionPolicy } from "./task-model-selection.ts";
+import {
+  taskModelCandidates,
+  taskModelSelectionPolicy,
+} from "./task-model-selection.ts";
 import { AttachmentRemovalCoordinator } from "./attachment-removal.ts";
 import {
+  customModelsUnavailableNotice,
+  metaskAdmission,
   modelSetupNotice,
   supportsCustomProviders,
   type ModelSetupAction,
@@ -238,9 +330,9 @@ type MutationReason =
   | SendInputReason
   | TaskModelSelectionReason;
 function mutationReasonMessageId(reason: MutationReason): MessageId {
+  if (reason === "project_capacity") return "workspace.selection_capacity";
   return `mutation.reason.${reason}`;
 }
-const automaticWorkspaceOptionId = "automatic";
 type FileChangeDiffUiState =
   | {
       phase: "idle";
@@ -294,16 +386,53 @@ type LocalTaskSubmission = {
   draft: ComposerDraft;
   state: "submitting" | "accepted" | "unknown" | "failed" | "cancelled";
   reason?: MutationReason;
+  blockingTaskId?: string;
+  reusableDraft?: boolean;
 };
+import {
+  ArchiveNotice,
+  type ArchiveNoticeValue,
+} from "../features/tasks/ArchiveNotice.tsx";
+
+function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
+  const target = taskPanelFileTarget(tab);
+  return target && "displayPath" in tab
+    ? menuFile(target, tab.displayPath)
+    : null;
+}
+
+function handoffInput(draft: ComposerDraft, handoff?: HandoffDraft) {
+  if (!handoff?.originalMessage?.included) return draft;
+  const result = appendHandoffQuote(draft, handoff.originalMessage.quote);
+  return result.kind === "prepared" ? result.draft : null;
+}
+
 export default function App() {
   const { t } = useI18n();
+  const inputRetryActions = useRef(new Set<string>());
   const [workbench, dispatchWorkbench] = useReducer(
     workbenchReducer,
     initialWorkbenchState,
   );
-  const [showArchived, setShowArchived] = useState(false);
+  const [archivedQuery, setArchivedQuery] = useState("");
+  const archiveView = useRef<{ scrollTop: number; focusTaskId: string | null }>(
+    { scrollTop: 0, focusTaskId: null },
+  );
+  const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeValue | null>(
+    null,
+  );
+  const archiveNoticeId = useRef(0);
+  const deleteOpener = useRef<HTMLElement | null>(null);
+  const deleteCancel = useRef<HTMLButtonElement>(null);
+  const [taskArchiveErrors, setTaskArchiveErrors] = useState<
+    Record<string, string>
+  >({});
   const [route, setRoute] = useState<ShellRoute>("workbench");
+  const inboxAvailable = workbench.snapshot.inbox.state !== "unavailable";
+  const inboxOpen = route === "inbox";
+  if (inboxOpen && !inboxAvailable) setRoute("workbench");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelSetupOpen, setModelSetupOpen] = useState(false);
   const [modelSetupHandled, setModelSetupHandled] = useState(
@@ -315,6 +444,15 @@ export default function App() {
   const [settingsFocus, setSettingsFocus] =
     useState<SettingsFocusTarget>("title");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchSelection, setSearchSelection] = useState<string | null>(null);
+  const [searchSelectionUnavailable, setSearchSelectionUnavailable] =
+    useState(false);
+  const searchOpener = useRef<HTMLElement | null>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchFocusDestination = useRef<
+    "opener" | "external" | { taskId: string }
+  >("opener");
+  const taskStage = useRef<HTMLElement>(null);
   const [taskStageExposed, setTaskStageExposed] = useState(false);
   const [documentAttention, setDocumentAttention] = useState(() =>
     typeof document === "undefined" ? false : documentHasAttention(document),
@@ -324,11 +462,73 @@ export default function App() {
     setCompletionAcknowledgementFailure,
   ] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchHostQuery, setSearchHostQuery] = useState("");
+  const [searchCursor, setSearchCursor] = useState<
+    import("../bridge/contracts.ts").SearchCursor | null
+  >(null);
+  const openGlobalSearch = useCallback(
+    (opener?: HTMLElement) => {
+      if (searchOpen) return;
+      searchOpener.current =
+        opener ??
+        (document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null);
+      searchFocusDestination.current = "opener";
+      setSearchSelectionUnavailable(false);
+      setSearchOpen(true);
+    },
+    [searchOpen],
+  );
+  const closeGlobalSearch = useCallback(
+    (destination: "opener" | "external" | { taskId: string }) => {
+      searchFocusDestination.current = destination;
+      setSearchSelection(null);
+      setSearchOpen(false);
+      setSearchQuery("");
+      setSearchHostQuery("");
+      setSearchCursor(null);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!searchOpen || searchQuery.trim() === searchHostQuery) return;
+    const timer = setTimeout(() => {
+      setSearchHostQuery(searchQuery.trim());
+      setSearchCursor(null);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [searchHostQuery, searchOpen, searchQuery]);
+
   const [skillsQuery, setSkillsQuery] = useState("");
+  const cancelMcpInstallation = (id: string, revision: string) =>
+    commitMcpMutation(() => client.cancelMcpInstallation(id, revision));
+  const captureMcpInstallation = (
+    generation: string,
+    id: string,
+    slot: string,
+    secret: string,
+  ) =>
+    commitMcpMutation(() =>
+      client.captureMcpSecret(
+        generation,
+        id,
+        { kind: "installation_credential", name: slot },
+        secret,
+      ),
+    );
   const [mcpQuery, setMcpQuery] = useState("");
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [renameEditor, setRenameEditor] = useState<{
+    taskId: string;
+    draft: string;
+    message: MessageId | null;
+  } | null>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const renameComposing = useRef(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<MessageId | null>(null);
+  const deleteDialogRevision = useRef(0);
+  const confirmDelete = deleteTargetId !== null;
   const [fileChanges, setFileChanges] = useState<FileChangesUiState>({
     kind: "closed",
   });
@@ -336,12 +536,27 @@ export default function App() {
   const fileChangeRequestGeneration = useRef(0);
   const fileChangeFocusRequest = useRef(0);
   const fileChangeRequestsInFlight = useRef(new Set<string>());
-  const [statuses, setStatuses] = useState<ShellStatusState>(() =>
-    publishStatus(
-      {},
-      quietStatus("connection.connecting", { scope: "connection" }),
-    ),
+  const [statuses, setStatuses] =
+    useState<ShellStatusState>(createFeedbackState);
+  const feedbackRef = useRef(statuses);
+  const feedbackContext = useRef({
+    taskId: null as string | null,
+    scope: "",
+    route: "workbench" as ShellRoute,
+    settingsOpen: false,
+  });
+  const [stopFeedback, setStopFeedback] = useState<TaskStopFeedback[]>([]);
+  const stopFeedbackController = useRef(
+    new TaskStopFeedbackController(setStopFeedback),
   );
+  const accountFeedbackRequest = useRef({
+    serial: 0,
+    awaitingSync: false,
+    unknown: null as { observation: string | null } | null,
+    observed: false,
+    attemptId: null as string | null,
+    lastObservation: null as string | null,
+  });
   const [accountBusy, setAccountBusy] = useState(false);
   const [executionBusy, setExecutionBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
@@ -349,26 +564,52 @@ export default function App() {
     useState<ApprovalMode | null>(null);
   const [newTaskRequestedModel, setNewTaskRequestedModel] =
     useState<ModelRef | null>(null);
-  const [skillCatalogBusy, setSkillCatalogBusy] = useState(false);
-  const skillRefreshPending = useRef(new Set<string>());
-  const [skillRefreshRequests, setSkillRefreshRequests] =
-    useState<SkillRefreshRequests>({});
-  const sourceMutationPending = useRef(false);
-  const [sourceMutationBusy, setSourceMutationBusy] = useState(false);
-  const [sourceMutationError, setSourceMutationError] = useState<string | null>(
-    null,
-  );
+  const [handoffDrafts, setHandoffDrafts] = useState(readHandoffDrafts);
+  const [handoffId, setHandoffId] = useState<string | null>(null);
+  const [handoffNotice, setHandoffNotice] = useState<MessageId | null>(null);
+  const handoffRequest = useRef<string | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  useEffect(() => {
+    const reload = () => setHandoffDrafts(readHandoffDrafts());
+    window.addEventListener("storage", reload);
+    return () => window.removeEventListener("storage", reload);
+  }, []);
+  const composerCatalogRefreshPending = useRef(new Set<string>());
+  const skillRefreshPending = useRef(false);
+  const [skillRefreshRequest, setSkillRefreshRequest] = useState<{
+    busy: boolean;
+    error: string | null;
+  }>({ busy: false, error: null });
   const [attachmentView, setAttachmentView] = useState<AddView | null>(null);
   const [attachmentRemoving, setAttachmentRemoving] = useState(false);
   const attachmentRemoval = useRef(
     new AttachmentRemovalCoordinator(setAttachmentRemoving),
   );
   const attachmentBusy = attachmentView !== null || attachmentRemoving;
-  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const referenceCheck = useRef<AbortController | null>(null);
+  const [checkingReferences, setCheckingReferences] = useState(false);
+  const [attachmentError, setAttachmentErrorState] = useState<string | null>(
+    null,
+  );
+  /// Counts each reason the Composer was given to show, so an action that
+  /// added through it can tell whether its failure was already explained.
+  const attachmentErrorReports = useRef(0);
+  const setAttachmentError = useCallback(
+    (value: SetStateAction<string | null>) => {
+      if (typeof value === "string") attachmentErrorReports.current += 1;
+      setAttachmentErrorState(value);
+    },
+    [],
+  );
+  const [attachmentViewer, setAttachmentViewer] =
+    useState<MediaViewerTarget | null>(null);
+  const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
   const attachmentOperation = useRef<{
     cancelled: boolean;
     add: AttachmentAddOperation;
+    scope: string;
+    pendingFiles: { name: string; size?: number }[];
   } | null>(null);
   const droppedAttachmentHandlerRef = useRef<(paths: string[]) => void>(
     () => undefined,
@@ -397,6 +638,20 @@ export default function App() {
     observeSnapshot: observeUiResponseSnapshot,
   } = useUiResponseStates();
   const client = useMemo(() => new BridgeClient(), []);
+  // Stable for the life of the client, so the editor loads once per visit.
+  const globalInstructions = useMemo(
+    () => ({
+      read: () => client.readGlobalInstructions(),
+      save: (expectedRevision: string, text: string) =>
+        client.saveGlobalInstructions(expectedRevision, text),
+    }),
+    [client],
+  );
+  const [notificationTarget, setNotificationTarget] = useState<{
+    generation: string;
+    taskId: string;
+  } | null>(null);
+  const notificationRequest = useRef(0);
   const connection = useRef<WorkbenchConnection | null>(null);
   const pendingTaskSelection = useRef<string | null>(null);
   const pendingTaskDraftSource = useRef<{
@@ -407,9 +662,9 @@ export default function App() {
   const pendingTaskDraftRetention = useRef(new Set<string>());
   const taskPendingScopes = useRef(new PendingScopes());
   const cancelPendingTasks = useRef(new PendingScopes());
-  const accountBusyRef = useRef(false);
+  const accountBusyRef = useRef<object | null>(null);
   const executionBusyRef = useRef(false);
-  const accountCancelBusyRef = useRef(false);
+  const accountCancelBusyRef = useRef<object | null>(null);
   const workspaceBusyRef = useRef(false);
   const connectionBusyRef = useRef(false);
   const connectionRetryRef = useRef<{
@@ -420,8 +675,19 @@ export default function App() {
   const taskInformationTrigger = useRef<HTMLButtonElement>(null);
   const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
   const composer = useRef<HTMLTextAreaElement>(null);
+  const composerModelTrigger = useRef<HTMLButtonElement>(null);
   const submissionSessions = useRef(new Map<string, TaskSubmissionSession>());
-  const newTaskSubmissionInstance = useRef(0);
+  const newTaskSubmissionInstances = useRef(new Map<string, number>());
+  function releaseNewTaskSubmission(key: string) {
+    const [, kind, projectKey] = key.split(":");
+    if (kind !== "new-task" || !projectKey) return;
+    submissionSessions.current.delete(key);
+    newTaskSubmissionInstances.current.set(
+      projectKey,
+      (newTaskSubmissionInstances.current.get(projectKey) ?? 0) + 1,
+    );
+  }
+
   const localSubmissionSequence = useRef(0);
   const [localSubmissions, setLocalSubmissions] = useState<
     LocalTaskSubmission[]
@@ -432,7 +698,13 @@ export default function App() {
     running: boolean;
     pending: { snapshot: WorkbenchSnapshot; generation: string } | null;
     attempted: Map<string, string>;
-  }>({ running: false, pending: null, attempted: new Map() });
+    confirmed: Map<string, string>;
+  }>({
+    running: false,
+    pending: null,
+    attempted: new Map(),
+    confirmed: new Map(),
+  });
   function reconcileSubmissionProjection(
     next: WorkbenchSnapshot,
     generation: string,
@@ -467,6 +739,89 @@ export default function App() {
           for (const id of queue.attempted.keys())
             if (!pending.some((entry) => entry.taskId === id))
               queue.attempted.delete(id);
+          for (const id of queue.confirmed.keys())
+            if (!pending.some((entry) => entry.operationId === id))
+              queue.confirmed.delete(id);
+          // An unknown result owns a local record until the Host answers it,
+          // and the answer has both directions: observed proves receipt, its
+          // absence proves the submission reached neither the waiting queue
+          // nor this Task's execution history.
+          const unanswered = new Map<string, string[]>();
+          for (const entry of pending) {
+            if (
+              !entry.taskId ||
+              entry.state !== "unknown" ||
+              taskHasSubmission(
+                request.snapshot.tasks.find((task) => task.id === entry.taskId),
+                entry.operationId,
+              ) ||
+              request.snapshot.receipts.some(
+                (r) =>
+                  r.observed &&
+                  r.taskId === entry.taskId &&
+                  r.operationId === entry.operationId,
+              )
+            )
+              continue;
+            const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
+            if (queue.confirmed.get(entry.operationId) === key) continue;
+            queue.confirmed.set(entry.operationId, key);
+            const queries = unanswered.get(entry.taskId);
+            if (queries) queries.push(entry.operationId);
+            else unanswered.set(entry.taskId, [entry.operationId]);
+          }
+          for (const [taskId, operationIds] of unanswered) {
+            // One read at a time, at most one per submission/revision. The read
+            // is issued while the record already reads unknown, so the Host
+            // receives it after the submission whose reply was lost: a negative
+            // answer here can never be a reply from before that loss.
+            const answer = await client
+              .fetchSnapshot({
+                taskId,
+                beforeRunId: null,
+                runLimit: 1,
+                management: "none",
+                search: false,
+                searchQuery: "",
+                searchCursor: null,
+                receipts: operationIds.map((operationId) => ({
+                  taskId,
+                  operationId,
+                })),
+              })
+              .catch(() => null);
+            if (
+              !answer ||
+              bridgeGenerationRef.current !== request.generation ||
+              answer.securityEpoch !== request.snapshot.securityEpoch ||
+              answer.securityEpoch !==
+                latestSnapshotRef.current?.securityEpoch ||
+              answer.historyEpoch !== request.snapshot.historyEpoch ||
+              answer.historyEpoch !== latestSnapshotRef.current?.historyEpoch
+            )
+              continue;
+            const unexecuted = new Set(
+              operationIds.filter(
+                (operationId) =>
+                  !answer.receipts.some(
+                    (r) =>
+                      r.observed &&
+                      r.taskId === taskId &&
+                      r.operationId === operationId,
+                  ),
+              ),
+            );
+            if (unexecuted.size === 0) continue;
+            setLocalSubmissions((entries) =>
+              entries.map((entry) =>
+                entry.taskId === taskId &&
+                entry.state === "unknown" &&
+                unexecuted.has(entry.operationId)
+                  ? { ...entry, state: "failed" as const }
+                  : entry,
+              ),
+            );
+          }
           for (const taskId of ids) {
             const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
             if (queue.attempted.get(taskId) === key) continue;
@@ -484,6 +839,8 @@ export default function App() {
                   runLimit: 4,
                   management: "none",
                   search: false,
+                  searchQuery: "",
+                  searchCursor: null,
                   receipts: [],
                 });
                 if (
@@ -573,15 +930,195 @@ export default function App() {
       }
     })();
   }
-  function setStatus(status: ShellStatus) {
-    setStatuses((current) => publishStatus(current, status));
+  function updateFeedbackState(
+    update: (current: ShellStatusState) => ShellStatusState,
+  ) {
+    const next = update(feedbackRef.current);
+    feedbackRef.current = next;
+    setStatuses(next);
+  }
+  function beginOperationFeedback(source: string, audience: StatusAudience) {
+    const started = beginFeedback(feedbackRef.current, source, {
+      ...quietStatus("feedback.pending", audience),
+      local: true,
+    });
+    updateFeedbackState(() => started.state);
+    return started.token;
+  }
+  function settleOperationFeedback(
+    token: FeedbackToken,
+    status: ShellStatus | null,
+    diagnosticSecurityEpoch?: string,
+  ) {
+    updateFeedbackState((current) =>
+      settleFeedback(
+        current,
+        token,
+        status
+          ? {
+              ...status,
+              local: true,
+              diagnostic:
+                diagnosticSecurityEpoch &&
+                diagnosticSecurityEpoch ===
+                  latestSnapshotRef.current?.securityEpoch
+                  ? status.diagnostic
+                  : undefined,
+            }
+          : null,
+        Boolean(status && localFeedbackApplicable(token.key, status.audience)),
+      ),
+    );
+  }
+  function observeLocalFeedback(source: string, status: ShellStatus | null) {
+    updateFeedbackState((current) =>
+      observeFeedback(
+        current,
+        source,
+        "result",
+        status ? { ...status, local: true } : null,
+        Boolean(status && localFeedbackApplicable(source, status.audience)),
+      ),
+    );
+  }
+  function localFeedbackApplicable(source: string, audience: StatusAudience) {
+    const context = feedbackContext.current;
+    if (context.settingsOpen || context.route !== "workbench") return false;
+    if (audience.scope === "task") return audience.taskId === context.taskId;
+    if (audience.scope === "workspace")
+      return source.endsWith(`:${context.scope}`);
+    return audience.scope === "execution";
+  }
+  function observeAccountFeedback(
+    account: WorkbenchSnapshot["account"],
+    announce: boolean,
+    force = false,
+  ) {
+    if (accountFeedbackRequest.current.awaitingSync) return;
+    // The person's own command answers through the attempt its receipt
+    // names: nothing is its result until that attempt ends, and once it has
+    // ended its result is reported even when it is the failure shown before.
+    let shown = account;
+    const requested = accountFeedbackRequest.current.attemptId;
+    if (requested !== null) {
+      const attempt =
+        account.attempt?.id === requested ? account.attempt : null;
+      if (!attempt?.outcome) {
+        if (announce) return;
+      } else {
+        accountFeedbackRequest.current.attemptId = null;
+        shown = {
+          ...account,
+          errorCode: attempt.errorCode,
+          safeDiagnostic: attempt.safeDiagnostic,
+        };
+        force = true;
+      }
+    }
+    const observation = JSON.stringify([shown.errorCode, shown.safeDiagnostic]);
+    const unknown = accountFeedbackRequest.current.unknown;
+    if (unknown) {
+      if (unknown.observation === null) {
+        unknown.observation = observation;
+        return;
+      }
+      if (unknown.observation === observation) return;
+      // A changed recent fact is observable without attributing it to this request.
+      accountFeedbackRequest.current.unknown = null;
+      force = true;
+    }
+    if (
+      !force &&
+      accountFeedbackRequest.current.lastObservation === observation
+    )
+      return;
+    accountFeedbackRequest.current.lastObservation = observation;
+    const result = accountFeedback(shown);
+    updateFeedbackState((current) =>
+      observeFeedback(
+        current,
+        "account:operation",
+        "result",
+        result
+          ? attentionStatus(
+              result.id,
+              { scope: "account" },
+              { diagnostic: result.diagnostic },
+            )
+          : null,
+        announce,
+      ),
+    );
+  }
+  function resetFeedbackContext() {
+    stopFeedbackController.current.reset();
+    taskPendingScopes.current.clear();
+    setTaskPending({});
+    setTaskArchiveErrors({});
+    setArchiveNotice(null);
+    setRenameEditor(null);
+    deleteDialogRevision.current++;
+    setDeleteTargetId(null);
+    setDeleteError(null);
+    submissionSessions.current.clear();
+    setLocalSubmissions((entries) =>
+      entries.map((entry) =>
+        entry.state === "submitting" || entry.state === "accepted"
+          ? { ...entry, state: "unknown" }
+          : entry,
+      ),
+    );
+    cancelPendingTasks.current.clear();
+    setCancelPending({});
+    resetAccountFeedback();
+    updateFeedbackState(resetFeedback);
+    executionBusyRef.current = false;
+    setExecutionBusy(false);
+    skillRefreshPending.current = false;
+    setSkillRefreshRequest({ busy: false, error: null });
+  }
+  function resetAccountFeedback() {
+    accountFeedbackRequest.current = {
+      serial: accountFeedbackRequest.current.serial + 1,
+      awaitingSync: false,
+      unknown: null,
+      observed: false,
+      attemptId: null,
+      lastObservation: null,
+    };
+    accountBusyRef.current = null;
+    accountCancelBusyRef.current = null;
+    setAccountBusy(false);
+    setAccountCancelBusy(false);
+  }
+  function invalidateFeedbackSecurity() {
+    resetAccountFeedback();
+    stopFeedbackController.current.clearDiagnostics();
+    updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = workbench.snapshot;
+  const snapshotLoaded = workbench.snapshotReceivedAt !== null;
+  useEffect(() => {
+    stopFeedbackController.current.observe(snapshot);
+  }, [snapshot]);
+  const deleteTarget =
+    snapshot.taskIndex.find((task) => task.id === deleteTargetId) ?? null;
+  useEffect(() => {
+    if (snapshotLoaded && deleteTargetId && !deleteTarget)
+      setDeleteTargetId(null);
+  }, [snapshotLoaded, deleteTargetId, deleteTarget]);
+  const noticeTask = snapshot.taskIndex.find(
+    (task) => task.id === archiveNotice?.taskId,
+  );
   const newTaskApprovalMode =
     newTaskApprovalOverride ?? snapshot.permissions.defaultMode;
   const activeTask = useMemo(() => selectActiveTask(workbench), [workbench]);
   const [taskReadingMemory] = useState(createTaskReadingMemory);
+  const [inputHistoryReader] = useState(createTaskInputHistoryReader);
   useEffect(() => {
+    // A security epoch leaves no snapshot until the next read; reading
+    // positions are ids and offsets, kept for it, not reclaimed.
+    if (!snapshotLoaded) return;
     // Reclaim after TaskContent's unmount cleanup has saved its last position.
     taskReadingMemory.prune(
       new Set(snapshot.taskIndex.map((task) => task.id)),
@@ -592,7 +1129,12 @@ export default function App() {
           }
         : undefined,
     );
-  }, [snapshot.taskIndex, snapshot.taskPage, taskReadingMemory]);
+  }, [
+    snapshot.taskIndex,
+    snapshot.taskPage,
+    snapshotLoaded,
+    taskReadingMemory,
+  ]);
   function retainTaskHistory(taskId: string, runId: string) {
     setHistoryRequests((goals) => {
       const previous = goals[taskId];
@@ -604,6 +1146,14 @@ export default function App() {
   const [historyRequests, setHistoryRequests] = useState<
     Record<string, HistoryGoal>
   >({});
+  /** Ends an open-ended history request: keep what reaches `runId`, no more. */
+  function releaseTaskHistory(taskId: string, runId: string) {
+    setHistoryRequests((goals) =>
+      goals[taskId] && BigInt(goals[taskId].oldestRunId) < BigInt(runId)
+        ? { ...goals, [taskId]: { taskId, oldestRunId: runId } }
+        : goals,
+    );
+  }
   const history = historyProgress(
     snapshot,
     workbench.activeTaskId,
@@ -625,11 +1175,18 @@ export default function App() {
           "[data-task-panel-tab-id]",
         ),
       ].find((candidate) => candidate.dataset.taskPanelTabId === tabId);
-      (tab ?? taskPanelToggle.current)?.focus({
+      // Closing or invalidating the tab before this frame must not move
+      // focus to an unrelated control.
+      tab?.focus({
         preventScroll: true,
       });
     });
   }
+  const loadRunTools = useCallback(
+    (taskId: string, runId: string, afterOrder: string) =>
+      client.readRunTools(taskId, runId, afterOrder),
+    [client],
+  );
   function openFilePreview(
     taskId: string,
     runId: string,
@@ -639,8 +1196,9 @@ export default function App() {
     const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
     const run = task?.runs.find((candidate) => candidate.id === runId);
     if (!task || !run || activeTaskIdRef.current !== taskId) return;
-    const selected = findRunFileReference(run, reference.id);
-    if (!selected) return;
+    // The reference may come from a Tool page rather than the snapshot; the
+    // Host resolves it within this Task and Run either way.
+    const selected = findRunFileReference(run, reference.id) ?? reference;
     const tab = createTaskPanelPreviewTab(taskId, runId, selected);
     setRightPanelOpen(true);
     taskPanelOpeners.current.set(tab.tabId, opener);
@@ -651,6 +1209,15 @@ export default function App() {
   }
   function refreshFilePreview() {
     const active = taskPanel.activeTab;
+    if (active?.kind === "workspace") {
+      filePreviewTabs.refreshWorkspace(
+        active.taskId,
+        active.workspaceId,
+        active.workspaceEpoch,
+        active.path,
+      );
+      return;
+    }
     if (!active || active.kind !== "preview") return;
     filePreviewTabs.refresh(active.taskId, active.runId, {
       id: active.referenceId,
@@ -909,16 +1476,29 @@ export default function App() {
     });
   }, [snapshot.revision, snapshot.tasks, snapshot.taskIndex]);
   const panelTask = route === "workbench" ? activeTask : null;
+  const panelWorkspace =
+    snapshot.workspaces.find(
+      (workspace) => workspace.id === panelTask?.workspaceId,
+    ) ?? null;
   const taskPanel = useTaskPanelTarget(
     panelTask,
     snapshot.capabilities.typedFileChanges,
     snapshot.taskPage?.runManifest,
+    panelWorkspace,
   );
+  function showConversationOutputs(opener: HTMLButtonElement) {
+    if (!panelTask?.conversationOutputs?.length) return;
+    const tab = createTaskPanelOutputsTab(panelTask.id);
+    taskPanelOpeners.current.set(tab.tabId, opener);
+    taskPanel.selectTarget({ kind: "outputs", taskId: panelTask.id });
+    setRightPanelOpen(true);
+    focusTaskPanelTab(tab.tabId);
+  }
   const previewTabIds = useMemo(
     () =>
       new Set(
         taskPanel.session.tabs.flatMap((tab) =>
-          tab.kind === "preview" ? [tab.tabId] : [],
+          tab.kind === "preview" || tab.kind === "workspace" ? [tab.tabId] : [],
         ),
       ),
     [taskPanel.session.tabs],
@@ -927,13 +1507,38 @@ export default function App() {
     () => new Set(taskPanel.session.tabs.map((tab) => tab.tabId)),
     [taskPanel.session.tabs],
   );
+  const loadAttachmentThumbnail = useCallback(
+    (
+      target: import("../bridge/contracts.ts").MediaTarget,
+      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+    ) => client.attachmentThumbnail(target, options),
+    [client],
+  );
+  const loadAttachmentPreview = useCallback(
+    (
+      target: import("../bridge/contracts.ts").MediaTarget,
+      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+    ) => client.previewAttachment(target, options),
+    [client],
+  );
   const loadFilePreview = useCallback(
     (
-      taskId: string,
-      runId: string,
-      referenceId: string,
+      target: FileTarget,
       options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
-    ) => client.previewFile(taskId, runId, referenceId, options),
+    ) => client.previewFile(target, options),
+    [client],
+  );
+  const describeFile = useCallback(
+    (
+      target: FileTarget,
+      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+    ) => client.describeFile(target, options),
+    [client],
+  );
+  const runFileAction = useCallback<
+    import("../bridge/contracts.ts").FileActionHandler
+  >(
+    (target, action, signal) => client.fileAction(target, action, signal),
     [client],
   );
   const filePreviewTabs = useFilePreviewTabs(
@@ -941,6 +1546,93 @@ export default function App() {
     previewTabIds,
     loadFilePreview,
   );
+  const workspaceFilesAvailable = Boolean(
+    panelTask &&
+    panelTask.lifecycle === "open" &&
+    panelTask.deletionStatus === "idle" &&
+    panelWorkspace?.authorization === "available" &&
+    !panelWorkspace.redacted &&
+    bridgeReady &&
+    !viewSyncFailed,
+  );
+  const workspaceTreeScope = workspaceFilesAvailable
+    ? JSON.stringify([
+        panelTask!.id,
+        panelWorkspace!.id,
+        panelWorkspace!.epoch,
+        snapshot.securityEpoch,
+        bridgeGeneration,
+      ])
+    : null;
+  const workspaceTree = useWorkspaceFileTree(
+    workspaceTreeScope,
+    panelTask?.id ?? null,
+    panelWorkspace?.id ?? null,
+    panelWorkspace?.epoch ?? null,
+    rightPanelOpen && fileTreeOpen && !settingsOpen,
+    useCallback(
+      (
+        taskId: string,
+        workspaceId: string,
+        workspaceEpoch: string,
+        path: string,
+        options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+      ) =>
+        client.listWorkspaceDirectory(
+          taskId,
+          workspaceId,
+          workspaceEpoch,
+          path,
+          options,
+        ),
+      [client],
+    ),
+  );
+  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
+    if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return;
+    const tab = createTaskPanelWorkspaceTab(
+      panelTask.id,
+      panelWorkspace.id,
+      panelWorkspace.epoch,
+      path,
+    );
+    taskPanelOpeners.current.set(tab.tabId, opener);
+    taskPanel.openWorkspace(
+      panelTask.id,
+      panelWorkspace.id,
+      panelWorkspace.epoch,
+      path,
+    );
+    filePreviewTabs.openWorkspace(
+      panelTask.id,
+      panelWorkspace.id,
+      panelWorkspace.epoch,
+      path,
+    );
+    focusTaskPanelTab(tab.tabId);
+  }
+  function workspaceTreeFile(path: string): MenuFile | null {
+    if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return null;
+    return menuFile(
+      {
+        kind: "workspace",
+        taskId: panelTask.id,
+        workspaceId: panelWorkspace.id,
+        workspaceEpoch: panelWorkspace.epoch,
+        path,
+      },
+      path,
+    );
+  }
+  function openConversationWorkspaceFile(
+    taskId: string,
+    path: string,
+    opener: HTMLButtonElement,
+  ) {
+    if (activeTaskIdRef.current !== taskId || panelTask?.id !== taskId) return;
+    setRightPanelOpen(true);
+    openWorkspaceFile(path, opener);
+  }
   const taskPanelViews = useTaskPanelViewStates(taskPanelTabIds);
   useEffect(() => {
     for (const tabId of taskPanelOpeners.current.keys())
@@ -957,26 +1649,85 @@ export default function App() {
     )
       clearFileChanges();
   }, [reviewTab?.taskId, reviewTab?.runId]);
-  const manualWorkspaces = useMemo(
-    () =>
-      snapshot.workspaces.filter((workspace) => workspace.kind === "manual"),
+  const projects = useMemo(
+    () => orderedProjects(snapshot.workspaces),
     [snapshot.workspaces],
   );
+  const initialNewTaskProjectId =
+    route === "workbench"
+      ? (projects.find(
+          (workspace) => workspace.id === selectedTaskSummary?.projectId,
+        )?.id ?? null)
+      : null;
   const navigableTaskItems = useMemo(
     () => navigableTasks(snapshot),
     [snapshot],
   );
+  useEffect(() => {
+    setSearchCursor(null);
+  }, [snapshot.securityEpoch, bridgeGeneration]);
+  const searchQueryReady = searchOpen && searchQuery.trim() === searchHostQuery;
+  function matchesSearchPage(view: WorkbenchSnapshot) {
+    return (
+      searchQueryReady &&
+      view.scope.search &&
+      view.scope.searchQuery === searchHostQuery &&
+      JSON.stringify(view.scope.searchCursor) === JSON.stringify(searchCursor)
+    );
+  }
+  const searchCurrent = matchesSearchPage(snapshot);
+  const searchPage = searchCurrent ? snapshot.searchIndex : null;
+  const nextSearchCursor = searchPage?.stale
+    ? null
+    : (searchPage?.nextCursor ?? null);
   const searchResults = useMemo(
-    () => searchWorkbench(snapshot, searchQuery),
-    [searchQuery, snapshot],
+    () => (searchCurrent ? searchWorkbench(snapshot, searchHostQuery) : []),
+    [searchHostQuery, snapshot, searchCurrent],
   );
+  useEffect(() => {
+    if (searchPage?.stale) setSearchCursor(null);
+  }, [searchPage]);
+  useLayoutEffect(() => {
+    if (searchSelection === null) return;
+    if (
+      !searchOpen ||
+      route !== "workbench" ||
+      workbench.activeTaskId !== searchSelection ||
+      !latestSnapshotRef.current ||
+      !selectableTask(latestSnapshotRef.current, searchSelection)
+    ) {
+      setSearchSelection(null);
+      if (searchOpen) setSearchSelectionUnavailable(true);
+      return;
+    }
+    setSettingsOpen(false);
+    closeGlobalSearch({ taskId: searchSelection });
+  }, [
+    closeGlobalSearch,
+    route,
+    searchOpen,
+    searchSelection,
+    workbench.activeTaskId,
+  ]);
+  useEffect(() => {
+    if (nextSearchCursor && searchResults.length === 0)
+      setSearchCursor(nextSearchCursor);
+  }, [nextSearchCursor, searchResults.length]);
   const taskDrafts = useTaskDrafts(workbench.activeTaskId);
   const newTaskDraftActive =
     workbench.draftOpen || workbench.activeTaskId === null;
-  const newTaskDraftId = newTaskDraftStorageId(
-    newTaskDraftActive,
-    workbench.draftWorkspaceId,
-  );
+  const showingNewTaskDraft = route === "workbench" && newTaskDraftActive;
+  const handoff = newTaskDraftActive
+    ? handoffDrafts.find(
+        (d) =>
+          d.operationId === handoffId &&
+          d.source.account === snapshot.inbox.accountScope,
+      )
+    : undefined;
+  const handoffLocked = Boolean(handoff?.pendingWorkspace || handoffBusy);
+  const newTaskDraftId = handoff
+    ? handoffDraftKey(handoff.operationId)
+    : newTaskDraftStorageId(newTaskDraftActive, workbench.draftProjectId);
   const newTaskDrafts = useNewTaskDrafts(newTaskDraftId);
   const composerDraft = newTaskDraftActive
     ? newTaskDrafts.draft
@@ -987,10 +1738,39 @@ export default function App() {
   const composerDraftRef = useRef(composerDraft);
   composerDraftRef.current = composerDraft;
   const composerDraftScope = newTaskDraftActive
-    ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${newTaskSubmissionInstance.current}`
+    ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${newTaskSubmissionInstances.current.get(newTaskDraftId ?? unscopedNewTaskDraftId) ?? 0}`
     : `task:${workbench.activeTaskId ?? "missing"}`;
   const composerDraftScopeRef = useRef(composerDraftScope);
   composerDraftScopeRef.current = composerDraftScope;
+  useEffect(() => {
+    updateFeedbackState((current) => {
+      const entries = { ...current.entries };
+      let changed = false;
+      for (const [key, entry] of Object.entries(entries)) {
+        const staleDraft =
+          (key.startsWith("workspace:selection:") ||
+            key.startsWith("composer-catalog:")) &&
+          !key.endsWith(`:${composerDraftScope}`);
+        const audience = entry?.audience;
+        const removedTask =
+          snapshotLoaded &&
+          entry?.local &&
+          audience?.scope === "task" &&
+          !snapshot.taskIndex.some((task) => task.id === audience.taskId);
+        if (staleDraft || removedTask) {
+          delete entries[key];
+          changed = true;
+        }
+      }
+      return changed ? { ...current, entries } : current;
+    });
+  }, [composerDraftScope, snapshot.taskIndex, snapshotLoaded]);
+  feedbackContext.current = {
+    taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
+    scope: composerDraftScope,
+    route,
+    settingsOpen,
+  };
   const attachmentAudience = useRef({
     scope: composerDraftScope,
     generation: bridgeGeneration,
@@ -1023,6 +1803,7 @@ export default function App() {
   useEffect(() => setAttachmentError(null), [composerDraftScope]);
   useLayoutEffect(
     () => () => {
+      referenceCheck.current?.abort();
       const operation = attachmentOperation.current;
       if (!operation) return;
       operation.cancelled = true;
@@ -1048,6 +1829,12 @@ export default function App() {
     taskDrafts.invalidateAttachments,
   ]);
   const bridgeUnavailable = viewSyncFailed || !bridgeReady;
+  const inboxPage = useInbox(
+    client,
+    snapshot.inbox,
+    inboxOpen,
+    bridgeUnavailable,
+  );
   const openExternalLink = useCallback(
     async (url: string) => {
       if (viewSyncFailed || !bridgeReady) return false;
@@ -1110,6 +1897,25 @@ export default function App() {
       (activeTask.approvalChange || approvalRequests[activeTask.id]),
     );
   const taskMutationDisabled = workbenchMutationDisabled || taskMutationPending;
+  const renameTarget = renameEditor
+    ? snapshot.taskIndex.find((task) => task.id === renameEditor.taskId)
+    : null;
+  const renamePending = renameEditor
+    ? `task:${renameEditor.taskId}` in taskPending
+    : false;
+  useEffect(() => {
+    if (
+      renameEditor &&
+      (settingsOpen ||
+        route !== "workbench" ||
+        (snapshotLoaded &&
+          (!renameTarget ||
+            renameTarget.archived ||
+            renameTarget.historyReadOnly ||
+            renameTarget.deletionStatus === "deleting")))
+    )
+      setRenameEditor(null);
+  }, [renameEditor, renameTarget, settingsOpen, route, snapshotLoaded]);
   const refreshSnapshot = useCallback(() => {
     const current = connection.current;
     return current
@@ -1119,83 +1925,142 @@ export default function App() {
   const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
     newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
-  const outputEditContext = useRef({
-    task: activeTask,
-    allowed: taskCanCompose && !newTaskDraftActive && !bridgeUnavailable,
-    audience: attachmentAudience.current,
-  });
-  outputEditContext.current = {
-    task: activeTask,
-    allowed: taskCanCompose && !newTaskDraftActive && !bridgeUnavailable,
-    audience: attachmentAudience.current,
-  };
   const taskOperationInFlight = Boolean(
     activeTask?.activeOperation ||
     inputContinuation ||
     activeTask?.inputSubmissions.some((input) => input.state === "waiting"),
   );
-  const composerWorkspaceId =
-    activeTask?.workspaceId ??
-    selectedTaskSummary?.workspaceId ??
-    workbench.draftWorkspaceId;
+  const taskDraftAction = {
+    task: activeTask,
+    allowed: taskCanCompose && !newTaskDraftActive && !bridgeUnavailable,
+    prepareRunInput: !taskOperationInFlight,
+    audience: attachmentAudience.current,
+    workspaces: snapshot.workspaces,
+  };
+  const taskDraftActionContext = useRef(taskDraftAction);
+  taskDraftActionContext.current = taskDraftAction;
+  const draftDirectoryId =
+    handoff?.pendingWorkspace ??
+    (newTaskDrafts.directory.kind === "explicit"
+      ? newTaskDrafts.directory.workspaceId
+      : workbench.draftProjectId);
+  const composerWorkspaceId = newTaskDraftActive
+    ? draftDirectoryId
+    : (activeTask?.workspaceId ?? selectedTaskSummary?.workspaceId);
   const composerWorkspace = snapshot.workspaces.find(
     (workspace) => workspace.id === composerWorkspaceId,
   );
-  const newTaskWorkspaceReady = workbench.draftWorkspaceId
+  const composerWorkspaceTitle =
+    composerWorkspace?.canonicalRoot || t("workspace.select");
+  const newTaskWorkspaceReady = draftDirectoryId
     ? composerWorkspace?.authorization === "available"
     : snapshot.capabilities.automaticWorkspaces;
-  const skillCatalog = newTaskDraftActive
-    ? (composerWorkspace?.skillCatalog ?? {
-        availability: "unavailable" as const,
-        redacted: false,
-        revision: null,
-        selectionRevision: null,
-        skills: [],
-        issues: [],
-      })
-    : (activeTask?.skillCatalog ?? {
-        availability: "unavailable" as const,
-        redacted: false,
-        revision: null,
-        selectionRevision: null,
-        skills: [],
-        issues: [],
-      });
+  const personalComposerCatalog =
+    newTaskDraftActive && draftDirectoryId === null;
+  const skillCatalog = (personalComposerCatalog
+    ? snapshot.skillCatalog
+    : composerWorkspace?.skillCatalog) ?? {
+    availability: "unavailable" as const,
+    redacted: false,
+    revision: null,
+    selectionRevision: null,
+    skills: [],
+    issues: [],
+  };
+  const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
+  useEffect(() => {
+    inputHistoryReader.clear();
+  }, [
+    inputHistoryReader,
+    bridgeGeneration,
+    snapshot.securityEpoch,
+    snapshot.historyEpoch,
+    workbench.activeTaskId,
+    newTaskDraftActive,
+  ]);
+  useEffect(() => () => inputHistoryReader.clear(), [inputHistoryReader]);
+  useEffect(() => {
+    if (currentComposerDraft !== composerDraft) {
+      composerDraftRef.current = currentComposerDraft;
+      updateComposerDraft(currentComposerDraft);
+    }
+  }, [composerDraft, currentComposerDraft, updateComposerDraft]);
   const skillDraftCurrent =
-    composerDraft.kind !== "skill" ||
+    draftSkillSelection(composerDraft) === null ||
     isSkillDraftCurrent(composerDraft, skillCatalog);
-  const composerRunInput = composerDraftToRunInput(composerDraft);
+  const outgoingDraft = handoffInput(currentComposerDraft, handoff);
+  const composerRunInput =
+    outgoingDraft && composerDraftToRunInput(outgoingDraft);
   const newTaskModelState = newTaskModelSelectionState(
     snapshot.models,
-    snapshot.newTaskAdmission,
-    newTaskRequestedModel,
+    handoff?.model ?? newTaskRequestedModel,
   );
   const composerContentReady =
-    composerDraftHasContent(composerDraft) &&
+    outgoingDraft !== null &&
+    composerDraftHasContent(outgoingDraft) &&
     composerRunInput !== null &&
     composerDraftWithinLimits(composerDraft) &&
-    skillDraftCurrent &&
-    (composerDraft.kind !== "skill" || !skillCatalogBusy);
+    skillDraftCurrent;
   // Unknown results still own their local record, including in other Tasks.
   const localSubmissionCount = localSubmissions.filter(
     (entry) =>
-      entry.scope !== composerDraftScope ||
-      entry.state === "submitting" ||
-      entry.state === "accepted" ||
-      entry.state === "unknown",
+      !entry.reusableDraft &&
+      (entry.scope !== composerDraftScope ||
+        entry.state === "submitting" ||
+        entry.state === "accepted" ||
+        entry.state === "unknown"),
   ).length;
+  const draftSubmissionSession = submissionSessions.current.get(
+    `${bridgeGenerationRef.current}:${composerDraftScope}`,
+  );
   const taskIdentityPending =
     newTaskDraftActive &&
-    submissionSessions.current.has(
-      `${bridgeGenerationRef.current}:${composerDraftScope}`,
-    );
+    Boolean(draftSubmissionSession && !draftSubmissionSession.creationUnknown);
+  useEffect(() => {
+    const id = draftSubmissionSession?.targetTaskId;
+    if (
+      !newTaskDraftActive ||
+      !newTaskDraftId ||
+      !id ||
+      settingsOpen ||
+      searchOpen ||
+      route !== "workbench" ||
+      pendingTaskSelection.current === id
+    )
+      return;
+    pendingTaskSelection.current = id;
+    pendingTaskDraftSource.current = {
+      taskId: id,
+      draftId: newTaskDraftId,
+      generation: bridgeGenerationRef.current,
+    };
+    void refreshSnapshot();
+  }, [
+    draftSubmissionSession?.targetTaskId,
+    newTaskDraftActive,
+    newTaskDraftId,
+    settingsOpen,
+    searchOpen,
+    route,
+    refreshSnapshot,
+  ]);
   const canCreateTask =
-    (snapshot.newTaskAdmission.available ||
-      newTaskModelState.intent !== null) &&
+    snapshot.newTaskAdmission.available &&
     newTaskWorkspaceReady &&
-    newTaskModelState.valid;
+    newTaskModelState.valid &&
+    !metaskAdmission(
+      snapshot.newTaskAdmission,
+      newTaskModelState.intent?.targetModelRef,
+    );
+  const handoffBlocksSubmission =
+    newTaskDraftActive &&
+    handoffId !== null &&
+    !taskIdentityPending &&
+    (!handoff || !composerWorkspace || handoffLocked);
   const canSubmit =
     taskCanCompose &&
+    !handoffBlocksSubmission &&
+    !checkingReferences &&
     composerContentReady &&
     !attachmentBusy &&
     !bridgeUnavailable &&
@@ -1210,9 +2075,9 @@ export default function App() {
     (provider) => provider.id === "metask",
   );
   const taskIntent = activeTask?.modelIntent;
-  const taskModelOptions = readyModelOptions(
+  const taskModelOptions = taskModelCandidates(
     snapshot.models,
-    taskIntent?.modelRef.sourceId ?? null,
+    taskIntent?.modelRef ?? null,
   );
   const displayedTaskModelId = taskIntent
     ? modelOptionId(taskIntent.modelRef)
@@ -1253,8 +2118,8 @@ export default function App() {
           models: snapshot.models,
           admission: snapshot.newTaskAdmission,
           selected:
+            newTaskModelState.intent?.targetModelRef ??
             newTaskRequestedModel ??
-            snapshot.newTaskAdmission.activeModelRef ??
             snapshot.models.defaultSelection,
           valid: newTaskModelState.valid,
           hasReadyModels,
@@ -1263,6 +2128,12 @@ export default function App() {
             snapshot.capabilities.scheduledTasks ||
             snapshot.capabilities.scheduledTaskRecoveryAvailable,
         });
+  const customModelsNotice =
+    bridgeUnavailable ||
+    !newTaskDraftActive ||
+    setupNotice?.reason === "persistence"
+      ? null
+      : customModelsUnavailableNotice(snapshot.models);
   function rememberModelSetupIntroduction() {
     if (modelSetupHandled) return;
     setModelSetupHandled(true);
@@ -1318,6 +2189,7 @@ export default function App() {
       (snapshot.account.errorCode !== "none" &&
         snapshot.account.errorCode !== "user_cancelled") ||
       snapshot.models.customProviders.length > 0 ||
+      snapshot.capabilities.scheduledTaskRecoveryAvailable ||
       newTaskRequestedModel !== null ||
       (setupNotice?.action !== "start" && setupNotice?.action !== "login")
     )
@@ -1341,6 +2213,7 @@ export default function App() {
     snapshot.account.state,
     snapshot.account.errorCode,
     snapshot.models.customProviders.length,
+    snapshot.capabilities.scheduledTaskRecoveryAvailable,
     newTaskRequestedModel,
     setupNotice?.action,
   ]);
@@ -1356,11 +2229,30 @@ export default function App() {
       case "cancel":
         void cancelAccountOperation();
         break;
-      case "refresh":
-        void runExecutionCommand(() => client.refreshModelsCatalog());
+      case "confirm":
+        void runAccountCommand(() => client.retryAccountRefresh());
         break;
-      case "providers":
-        if (customProvidersAvailable) openSettings("providers");
+      case "refresh":
+        {
+          const token = beginOperationFeedback("models:catalog", {
+            scope: "execution",
+          });
+          void runExecutionCommand(() => client.refreshModelsCatalog()).then(
+            (accepted) =>
+              settleOperationFeedback(
+                token,
+                accepted
+                  ? null
+                  : attentionStatus("model_setup.catalog_failed", {
+                      scope: "execution",
+                    }),
+              ),
+          );
+        }
+        break;
+      case "choose_model":
+        composerModelTrigger.current?.focus();
+        composerModelTrigger.current?.click();
         break;
       case "models":
         openSettings("models");
@@ -1381,19 +2273,90 @@ export default function App() {
   async function refreshCommittedView() {
     await refreshSnapshot().catch(() => undefined);
   }
-  useEffect(() => {
-    const errorCode = snapshot.account.errorCode;
-    if (errorCode === "none" || errorCode === "user_cancelled") return;
-    setStatus(
-      attentionStatus(
-        accountErrorMessageId(errorCode),
-        { scope: "account" },
-        {
-          diagnostic: snapshot.account.safeDiagnostic || undefined,
-        },
+  function notificationUnavailable() {
+    updateFeedbackState((current) =>
+      observeFeedback(
+        current,
+        "notification:navigation",
+        "result",
+        attentionStatus("scheduled.notification_unavailable", {
+          scope: "execution",
+        }),
       ),
     );
-  }, [snapshot.account.errorCode, snapshot.account.safeDiagnostic]);
+  }
+  // Subscribe before connection bootstrap, including a queued native click.
+  useEffect(() => {
+    if (!client.available()) return;
+    return client.onTaskOpen((target) => {
+      notificationRequest.current++;
+      setNotificationTarget(target);
+    }, notificationUnavailable);
+  }, [client]);
+  // System notifications are written here and shown by the Host, which does
+  // not know the language. Register before connection bootstrap, so the first
+  // notification of the session is already in the user's language, and again
+  // on every change: `t` is a new function for each locale. A refused
+  // registration leaves the Host with no table, and it then sends the title
+  // and the task name alone rather than an English body.
+  useEffect(() => {
+    if (!client.available()) return;
+    client
+      .registerNotificationText(notificationTextRegistration(t))
+      .catch(() => undefined);
+  }, [client, t]);
+  useEffect(() => {
+    if (!notificationTarget) return;
+    if (BigInt(notificationTarget.generation) < BigInt(bridgeGeneration)) {
+      setNotificationTarget(null);
+      return;
+    }
+    if (bridgeUnavailable || notificationTarget.generation !== bridgeGeneration)
+      return;
+    const target = notificationTarget;
+    const request = notificationRequest.current;
+    setNotificationTarget(null);
+    setSettingsOpen(false);
+    setModelSetupOpen(false);
+    closeGlobalSearch("external");
+    setRoute("workbench");
+    pendingTaskSelection.current = target.taskId;
+    void refreshSnapshot()
+      .then(() => {
+        if (
+          request !== notificationRequest.current ||
+          target.generation !== bridgeGenerationRef.current
+        )
+          return;
+        if (
+          !latestSnapshotRef.current?.taskIndex.some(
+            (task) => task.id === target.taskId,
+          )
+        ) {
+          pendingTaskSelection.current = null;
+          notificationUnavailable();
+        } else {
+          updateFeedbackState((current) =>
+            observeFeedback(current, "notification:navigation", "result", null),
+          );
+        }
+      })
+      .catch(() => {
+        if (
+          request === notificationRequest.current &&
+          target.generation === bridgeGenerationRef.current
+        ) {
+          pendingTaskSelection.current = null;
+          // Failed observation belongs to the connection, not notification delivery.
+        }
+      });
+  }, [
+    notificationTarget,
+    bridgeGeneration,
+    bridgeUnavailable,
+    closeGlobalSearch,
+    refreshSnapshot,
+  ]);
   useEffect(() => {
     let cancelled = false;
     const current = new WorkbenchConnection(client, {
@@ -1404,8 +2367,21 @@ export default function App() {
             latestSnapshotRef.current &&
             latestSnapshotRef.current.securityEpoch !== next.securityEpoch
           )
-            setHistoryRequests({});
+            setHistoryRequests((goals) =>
+              narrowHistoryGoals(goals, taskReadingMemory.reading),
+            );
+          if (
+            latestSnapshotRef.current &&
+            (latestSnapshotRef.current.securityEpoch !== next.securityEpoch ||
+              latestSnapshotRef.current.historyEpoch !== next.historyEpoch)
+          )
+            inputHistoryReader.clear();
           latestSnapshotRef.current = next;
+          observeAccountFeedback(
+            next.account,
+            accountFeedbackRequest.current.observed,
+          );
+          accountFeedbackRequest.current.observed = true;
           publishApprovalObservations(
             approvalRequestsRef.current.observe(next, generation),
           );
@@ -1458,6 +2434,15 @@ export default function App() {
               .catch(() => undefined);
           for (const taskId of projectedTaskIds)
             pendingTaskDraftRetention.current.delete(taskId);
+          for (const [key, session] of submissionSessions.current) {
+            const taskId = session.targetTaskId;
+            if (
+              taskId &&
+              !selectableTask(next, taskId) &&
+              !pendingTaskDraftRetention.current.has(taskId)
+            )
+              releaseNewTaskSubmission(key);
+          }
           dispatchWorkbench({
             type: "snapshot.accepted",
             snapshot: next,
@@ -1495,7 +2480,15 @@ export default function App() {
           )
             setRootRenderBlockReason("bootstrap_failed");
           setConnectionBusy(next.kind === "recovering");
-          setStatus(connectionStatus(next));
+          const status = connectionStatus(next);
+          updateFeedbackState((current) =>
+            observeFeedback(
+              current,
+              "connection",
+              "condition",
+              next.kind === "connected" ? null : status,
+            ),
+          );
         }
       },
       onReady: (ready) => {
@@ -1503,15 +2496,16 @@ export default function App() {
       },
       onSecurityInvalidated: (securityEpoch, generation) => {
         if (cancelled) return;
+        inputHistoryReader.clear();
+        invalidateFeedbackSecurity();
         latestSnapshotRef.current = null;
-        setHistoryRequests({});
-        taskReadingMemory.reading.clear();
-        taskReadingMemory.processDisclosure.clear();
-        taskReadingMemory.toolDisclosure.clear();
+        // Where each Task was read holds no Host content: keep it, and ask
+        // again only for the history it needs.
+        setHistoryRequests((goals) =>
+          narrowHistoryGoals(goals, taskReadingMemory.reading),
+        );
         filePreviewTabs.clear();
         clearFileChanges();
-        approvalRequestsRef.current.reset(generation);
-        setApprovalRequests({});
         dispatchWorkbench({
           type: "security.invalidated",
           securityEpoch,
@@ -1520,18 +2514,12 @@ export default function App() {
       },
       onGeneration: (generation) => {
         if (!cancelled) {
+          inputHistoryReader.clear();
+          resetFeedbackContext();
           setHistoryRequests({});
           taskReadingMemory.reading.clear();
           taskReadingMemory.processDisclosure.clear();
           taskReadingMemory.toolDisclosure.clear();
-          setLocalSubmissions((entries) =>
-            entries.map((entry) =>
-              entry.state === "submitting" || entry.state === "accepted"
-                ? { ...entry, state: "unknown" }
-                : entry,
-            ),
-          );
-          submissionSessions.current.clear();
           bridgeGenerationRef.current = generation;
           approvalRequestsRef.current.reset(generation);
           latestSnapshotRef.current = null;
@@ -1581,6 +2569,8 @@ export default function App() {
         runLimit: 4,
         management,
         search: searchOpen,
+        searchQuery: searchOpen ? searchHostQuery : "",
+        searchCursor: searchOpen ? searchCursor : null,
         receipts: localSubmissions.flatMap((entry) =>
           entry.taskId &&
           (entry.state === "submitting" ||
@@ -1598,36 +2588,103 @@ export default function App() {
     searchOpen,
     localSubmissions,
     historyCursor,
+    searchHostQuery,
+    searchCursor,
   ]);
+  // A record that turns unknown owns its own reconciliation: the snapshot that
+  // reveals it may already have been read, and an idle Host publishes no other.
+  useEffect(() => {
+    const snapshot = latestSnapshotRef.current;
+    if (snapshot) reconcileSubmissionProjection(snapshot, bridgeGeneration);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localSubmissions, bridgeGeneration]);
+  const moveNewTaskDraft = newTaskDrafts.moveDraft;
+  useEffect(() => {
+    if (!workbench.activeTaskId || workbench.draftOpen) return;
+    for (const [key, session] of submissionSessions.current) {
+      if (
+        !key.includes(":new-task:") ||
+        session.targetTaskId !== workbench.activeTaskId
+      )
+        continue;
+      releaseNewTaskSubmission(key);
+    }
+  }, [workbench.activeTaskId, workbench.draftOpen]);
+  const openNewTaskDraft = useCallback(
+    (projectId: string | null) => {
+      setHandoffId(null);
+      setHandoffNotice(null);
+      pendingTaskSelection.current = null;
+      setNewTaskApprovalOverride(null);
+      setNewTaskRequestedModel(null);
+      const projectKey = projectId ?? unscopedNewTaskDraftId;
+      const instance = newTaskSubmissionInstances.current.get(projectKey) ?? 0;
+      const key = `${bridgeGenerationRef.current}:new-task:${projectKey}:${instance}`;
+      const session = submissionSessions.current.get(key);
+      if (session?.creationUnknown) {
+        releaseNewTaskSubmission(key);
+      }
+      if (
+        (!session || session.creationUnknown) &&
+        projectId !== null &&
+        newTaskDraftId === unscopedNewTaskDraftId &&
+        !submissionSessions.current.has(
+          `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
+        )
+      ) {
+        if (moveNewTaskDraft(newTaskDraftId, projectKey) === "preserve_both")
+          reportDraftPreserved(projectKey);
+      }
+      setRoute("workbench");
+      dispatchWorkbench({ type: "task.draft.opened", projectId });
+      if (session?.targetTaskId) {
+        pendingTaskSelection.current = session.targetTaskId;
+        pendingTaskDraftSource.current = {
+          taskId: session.targetTaskId,
+          draftId: projectKey,
+          generation: bridgeGenerationRef.current,
+        };
+        void refreshSnapshot();
+      }
+      window.requestAnimationFrame(() => composer.current?.focus());
+    },
+    [moveNewTaskDraft, newTaskDraftId, refreshSnapshot],
+  );
+  const beginNewTask = useCallback(
+    () => openNewTaskDraft(initialNewTaskProjectId),
+    [initialNewTaskProjectId, openNewTaskDraft],
+  );
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
       if (!event.metaKey && !event.ctrlKey) return;
       const key = event.key.toLowerCase();
       if (key !== "k" && key !== "n") return;
       event.preventDefault();
-      if (bridgeUnavailable || modelSetupOpen) return;
+      if (bridgeUnavailable || modelSetupOpen || renameEditor) return;
       if (key === "k") {
-        setSearchOpen(true);
+        openGlobalSearch();
       } else {
-        setSettingsOpen(false);
-        setRoute("workbench");
         beginNewTask();
       }
     };
     window.addEventListener("keydown", openSearch);
     return () => window.removeEventListener("keydown", openSearch);
-  }, [bridgeUnavailable, modelSetupOpen]);
+  }, [
+    beginNewTask,
+    bridgeUnavailable,
+    modelSetupOpen,
+    openGlobalSearch,
+    renameEditor,
+  ]);
   useEffect(() => {
     if (!client.available()) return;
     return client.onShortcut((detail) => {
       if (detail.id !== "settings.open") return;
-      if (bridgeUnavailable) return;
+      if (bridgeUnavailable || renameEditor) return;
       openSettings();
     });
-  }, [bridgeUnavailable, client]);
+  }, [bridgeUnavailable, client, renameEditor]);
   useEffect(() => {
-    setEditingTitle(false);
-    setConfirmDelete(false);
     taskPanelOpeners.current.clear();
   }, [workbench.activeTaskId]);
   useEffect(() => {
@@ -1639,7 +2696,7 @@ export default function App() {
       return;
     dispatchWorkbench({
       type: "task.draft.opened",
-      workspaceId: null,
+      projectId: null,
     });
     window.requestAnimationFrame(() => composer.current?.focus());
   }, [
@@ -1681,7 +2738,7 @@ export default function App() {
         )
       : null;
     taskPanelOpeners.current.delete(tabId);
-    if (tab.kind === "preview") filePreviewTabs.close(tabId);
+    if (tab.kind !== "review") filePreviewTabs.close(tabId);
     else clearFileChanges();
     taskPanel.closeTab(tabId);
     if (closingLastTab) {
@@ -1713,13 +2770,39 @@ export default function App() {
     if (taskPanel.activeTab) focusTaskPanelTab(taskPanel.activeTab.tabId);
   }
   function closeDeleteConfirmation() {
-    setConfirmDelete(false);
+    deleteDialogRevision.current++;
+    setDeleteError(null);
+    const targetId = deleteTargetId;
+    setDeleteTargetId(null);
     window.requestAnimationFrame(() => {
-      const taskRow = document.querySelector<HTMLElement>(
-        `[data-task-id="${CSS.escape(activeTaskIdRef.current ?? "")}"]`,
+      if (deleteOpener.current?.isConnected) {
+        deleteOpener.current.focus();
+        return;
+      }
+      const archivedRow = document.querySelector<HTMLElement>(
+        `[data-archived-task-id="${CSS.escape(targetId ?? "")}"] button`,
       );
-      taskRow?.focus();
+      if (archivedRow) {
+        archivedRow.focus();
+        return;
+      }
+      const taskRow = document.querySelector<HTMLElement>(
+        `[data-task-id="${CSS.escape(targetId ?? "")}"]`,
+      );
+      if (taskRow) taskRow.focus();
+      else
+        document.querySelector<HTMLElement>("#settings-archived h2")?.focus();
     });
+  }
+  function requestTaskDeletion(task: TaskSummary) {
+    if (task.deleteBlocker !== null) return;
+    deleteDialogRevision.current++;
+    setDeleteError(null);
+    deleteOpener.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    setDeleteTargetId(task.id);
   }
   function beginTaskPendingOperation(scope: string, operation: string) {
     if (taskPendingScopes.current.has(scope)) return false;
@@ -1729,7 +2812,8 @@ export default function App() {
     });
     return true;
   }
-  function endTaskPendingOperation(scope: string) {
+  function endTaskPendingOperation(scope: string, generation: string) {
+    if (generation !== bridgeGenerationRef.current) return;
     taskPendingScopes.current.end(scope);
     setTaskPending((current) => {
       if (!(scope in current)) return current;
@@ -1787,71 +2871,154 @@ export default function App() {
     }
   }
   async function runAccountCommand(
-    invoke: () => Promise<{
-      accepted: boolean;
-      errorCode: string;
-    }>,
+    invoke: () => Promise<
+      import("../bridge/contracts.ts").AccountCommandResult
+    >,
+    cancelling = false,
   ) {
-    if (bridgeUnavailable || accountBusyRef.current) return false;
-    accountBusyRef.current = true;
-    setAccountBusy(true);
+    if (
+      bridgeUnavailable ||
+      (cancelling ? accountCancelBusyRef.current : accountBusyRef.current)
+    )
+      return false;
+    const pending = {};
+    if (cancelling) {
+      accountCancelBusyRef.current = pending;
+      setAccountCancelBusy(true);
+    } else {
+      accountBusyRef.current = pending;
+      setAccountBusy(true);
+    }
+    const request = ++accountFeedbackRequest.current.serial;
+    const epoch = feedbackRef.current.epoch;
+    const current = () =>
+      request === accountFeedbackRequest.current.serial &&
+      epoch === feedbackRef.current.epoch;
+    accountFeedbackRequest.current.awaitingSync = true;
+    accountFeedbackRequest.current.unknown = null;
+    accountFeedbackRequest.current.attemptId = null;
+    let token: FeedbackToken;
+    function startCycle(id: ShellStatus["id"]) {
+      const started = beginFeedback(
+        feedbackRef.current,
+        "account:operation",
+        quietStatus(id, { scope: "account" }),
+      );
+      token = started.token;
+      updateFeedbackState(() => started.state);
+    }
+    startCycle("account.feedback.sending");
     try {
       const result = await invoke();
+      if (!current()) return false;
       if (!result.accepted) {
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus(
-            result.errorCode === "generation_mismatch"
-              ? "account.options_updated"
-              : "account.command_rejected",
-            { scope: "account" },
+        if (!current()) return false;
+        accountFeedbackRequest.current.awaitingSync = false;
+        if (latestSnapshotRef.current)
+          observeAccountFeedback(
+            latestSnapshotRef.current.account,
+            false,
+            true,
+          );
+        startCycle("account.feedback.sending");
+        updateFeedbackState((state) =>
+          settleFeedback(
+            state,
+            token,
+            attentionStatus(
+              result.errorCode === "generation_mismatch"
+                ? "account.options_updated"
+                : "account.command_rejected",
+              { scope: "account" },
+            ),
           ),
         );
         return false;
       }
-      await refreshAfterCommit("account.updated", "operation.account", {
-        scope: "account",
-      });
+      accountFeedbackRequest.current.attemptId = result.attemptId;
+      accountFeedbackRequest.current.lastObservation = null;
+      startCycle("account.feedback.received");
+      try {
+        await refreshSnapshot();
+        if (!current()) return false;
+        accountFeedbackRequest.current.awaitingSync = false;
+        if (latestSnapshotRef.current)
+          observeAccountFeedback(latestSnapshotRef.current.account, true, true);
+      } catch {
+        // Acceptance remains acceptance. The connection owns the sync failure.
+        if (current()) accountFeedbackRequest.current.awaitingSync = false;
+      }
       return true;
-    } catch (error) {
-      if (
-        await reconcileCommandTimeout(error, "operation.account", {
-          scope: "account",
-        })
-      )
-        return false;
-      await refreshSnapshot().catch(() => undefined);
-      setStatus(
-        attentionStatus("account.command_failed", { scope: "account" }),
+    } catch {
+      if (!current()) return false;
+      accountFeedbackRequest.current.awaitingSync = false;
+      const observedAccount = latestSnapshotRef.current?.account;
+      accountFeedbackRequest.current.unknown = {
+        observation: observedAccount
+          ? JSON.stringify([
+              observedAccount.errorCode,
+              observedAccount.safeDiagnostic,
+            ])
+          : accountFeedbackRequest.current.lastObservation,
+      };
+      updateFeedbackState((state) =>
+        settleFeedback(
+          state,
+          token,
+          attentionStatus("account.feedback.unknown", { scope: "account" }),
+        ),
       );
+      await refreshSnapshot().catch(() => undefined);
       return false;
     } finally {
-      accountBusyRef.current = false;
-      setAccountBusy(false);
+      if (
+        (cancelling ? accountCancelBusyRef.current : accountBusyRef.current) ===
+        pending
+      ) {
+        if (cancelling) {
+          accountCancelBusyRef.current = null;
+          setAccountCancelBusy(false);
+        } else {
+          accountBusyRef.current = null;
+          setAccountBusy(false);
+        }
+      }
     }
   }
   async function openAccountRecharge() {
     if (bridgeUnavailable || accountBusyRef.current) return;
-    accountBusyRef.current = true;
+    const pending = {};
+    accountBusyRef.current = pending;
     setAccountBusy(true);
+    const started = beginFeedback(
+      feedbackRef.current,
+      "account:recharge",
+      quietStatus("account.feedback.sending", { scope: "account" }),
+    );
+    updateFeedbackState(() => started.state);
+    const finish = (failed: boolean) =>
+      updateFeedbackState((state) =>
+        settleFeedback(
+          state,
+          started.token,
+          failed
+            ? attentionStatus("account.recharge_open_failed", {
+                scope: "account",
+              })
+            : null,
+        ),
+      );
     try {
       const result = await client.openAccountRecharge();
-      if (!result.accepted) {
-        setStatus(
-          attentionStatus("account.recharge_open_failed", {
-            scope: "account",
-          }),
-        );
-      }
+      finish(!result.accepted);
     } catch {
-      setStatus(
-        attentionStatus("account.recharge_open_failed", {
-          scope: "account",
-        }),
-      );
+      finish(true);
     } finally {
-      accountBusyRef.current = false;
-      setAccountBusy(false);
+      if (accountBusyRef.current === pending) {
+        accountBusyRef.current = null;
+        setAccountBusy(false);
+      }
     }
   }
   async function runExecutionCommand(
@@ -1863,36 +3030,21 @@ export default function App() {
     if (bridgeUnavailable || executionBusyRef.current) return false;
     executionBusyRef.current = true;
     setExecutionBusy(true);
+    const generation = bridgeGenerationRef.current;
     try {
       const result = await invoke();
-      if (!result.accepted) {
-        await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus("execution.command_rejected", {
-            scope: "execution",
-          }),
-        );
-        return false;
-      }
-      await refreshAfterCommit("execution.updated", "operation.execution", {
-        scope: "execution",
-      });
-      return true;
-    } catch (error) {
-      if (
-        await reconcileCommandTimeout(error, "operation.execution", {
-          scope: "execution",
-        })
-      )
-        return false;
-      await refreshSnapshot().catch(() => undefined);
-      setStatus(
-        attentionStatus("execution.command_failed", { scope: "execution" }),
-      );
+      if (generation !== bridgeGenerationRef.current) return false;
+      await refreshCommittedView();
+      return generation === bridgeGenerationRef.current && result.accepted;
+    } catch {
+      if (generation === bridgeGenerationRef.current)
+        await refreshCommittedView();
       return false;
     } finally {
-      executionBusyRef.current = false;
-      setExecutionBusy(false);
+      if (generation === bridgeGenerationRef.current) {
+        executionBusyRef.current = false;
+        setExecutionBusy(false);
+      }
     }
   }
   async function mutateAutomaticWorkspaceRoot(
@@ -1913,17 +3065,27 @@ export default function App() {
   function publishApprovalObservations(results: ApprovalObservation[]) {
     for (const result of results) {
       const audience = { scope: "task" as const, taskId: result.taskId };
-      if (result.outcome === "completed")
-        setStatus(quietStatus("permission.change.completed", audience));
+      if (
+        result.outcome === "completed" ||
+        (result.outcome === "failed" &&
+          latestSnapshotRef.current?.tasks.find(
+            (task) => task.id === result.taskId,
+          )?.approvalResult?.outcome === "failed")
+      )
+        observeLocalFeedback(`permission:${result.taskId}`, null);
       else if (result.outcome === "failed" && result.reason)
-        setStatus(
+        observeLocalFeedback(
+          `permission:${result.taskId}`,
           attentionStatus(
             `permission.change.failure.${result.reason}`,
             audience,
           ),
         );
       else
-        setStatus(attentionStatus("permission.change.not_confirmed", audience));
+        observeLocalFeedback(
+          `permission:${result.taskId}`,
+          attentionStatus("permission.change.not_confirmed", audience),
+        );
     }
   }
   async function setTaskApprovalMode(targetMode: ApprovalMode) {
@@ -1932,6 +3094,10 @@ export default function App() {
     const requests = approvalRequestsRef.current;
     const intent = requests.begin(task, targetMode);
     if (!intent) return;
+    const feedbackToken = beginOperationFeedback(`permission:${task.id}`, {
+      scope: "task",
+      taskId: task.id,
+    });
     setApprovalRequests(requests.view());
     try {
       const result = await client.setApprovalMode(
@@ -1944,7 +3110,8 @@ export default function App() {
       if (result.accepted) requests.accept(intent, result.approvalRevision);
       else {
         requests.reject(intent);
-        setStatus(
+        settleOperationFeedback(
+          feedbackToken,
           attentionStatus(`permission.change.rejection.${result.reason}`, {
             scope: "task",
             taskId: intent.taskId,
@@ -1976,12 +3143,7 @@ export default function App() {
         setApprovalRequests(approvalRequestsRef.current.view());
       }
     } catch {
-      setStatus(
-        attentionStatus("permission.change.sync_required", {
-          scope: "task",
-          taskId,
-        }),
-      );
+      /* The connection owns failed observation. */
     }
   }
   async function selectModelForTask(selectionId: string) {
@@ -1990,8 +3152,13 @@ export default function App() {
       (option) => option.selectionId === selectionId,
     );
     if (!task || !option || bridgeUnavailable) return;
+    const generation = bridgeGenerationRef.current;
     const scope = `task:${task.id}`;
     if (!beginTaskPendingOperation(scope, "model")) return;
+    const feedbackToken = beginOperationFeedback(`task-model:${task.id}`, {
+      scope: "task",
+      taskId: task.id,
+    });
     try {
       const result = await client.selectTaskModel(
         task.id,
@@ -2002,7 +3169,8 @@ export default function App() {
       );
       if (!result.accepted) {
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
+        settleOperationFeedback(
+          feedbackToken,
           attentionStatus(mutationReasonMessageId(result.reason), {
             scope: "task",
             taskId: task.id,
@@ -2010,146 +3178,108 @@ export default function App() {
         );
         return;
       }
-      await refreshAfterCommit("task.model.updated", "operation.account", {
-        scope: "task",
-        taskId: task.id,
-      });
+      settleOperationFeedback(feedbackToken, null);
+      await refreshCommittedView();
     } catch (error) {
       await refreshSnapshot().catch(() => undefined);
-      setStatus(
+      settleOperationFeedback(
+        feedbackToken,
         attentionStatus(
-          "mutation.reason.task_unavailable",
+          "feedback.unconfirmed",
           {
             scope: "task",
             taskId: task.id,
           },
-          { diagnostic: errorText(error) },
+          {
+            diagnostic: errorText(error),
+            values: { operation: t("operation.execution") },
+          },
         ),
+        snapshot.securityEpoch,
       );
     } finally {
-      endTaskPendingOperation(scope);
+      endTaskPendingOperation(scope, generation);
     }
-  }
-  async function selectMetaskModel(modelId: string) {
-    const provider = metaskProvider;
-    if (!provider) return;
-    const configured = await runExecutionCommand(() =>
-      client.configureMetaskSelection({
-        sourceId: "metask",
-        modelId,
-        expectedMetaskSelectionRevision:
-          snapshot.models.metaskSelectionRevision,
-        expectedCatalogGeneration: provider.catalogGeneration,
-      }),
-    );
-    if (!configured) return;
-    // The connection installs the committed view before resolving its refresh.
-    // Use that view for the second CAS through the same serialized read owner.
-    const current = latestSnapshotRef.current;
-    if (!current) return;
-    const currentProvider = current.models.providers.find(
-      (candidate) => candidate.id === "metask",
-    );
-    const currentSelection = current.models.metaskSelection;
-    if (
-      !currentProvider ||
-      !currentSelection ||
-      currentSelection.modelId !== modelId
-    )
-      return;
-    await runExecutionCommand(() =>
-      client.selectModelsDefault({
-        sourceId: currentSelection.sourceId,
-        modelId,
-        expectedSelectionRevision: current.models.selectionRevision,
-        expectedSourceGeneration: currentProvider.sourceGeneration,
-        expectedCatalogGeneration: currentProvider.catalogGeneration,
-      }),
-    );
   }
   async function cancelAccountOperation() {
     if (
       viewSyncFailed ||
       !bridgeReady ||
       accountCancelBusyRef.current ||
-      !snapshot.account.canCancel
+      !snapshot.account.actions.cancel
     )
       return;
-    accountCancelBusyRef.current = true;
-    setAccountCancelBusy(true);
-    try {
-      const result = await client.cancelAccountOperation();
-      if (!result.accepted) {
-        await refreshSnapshot().catch(() => undefined);
-        setStatus(quietStatus("account.cancel_rejected", { scope: "account" }));
-        return;
-      }
-      await refreshAfterCommit(
-        "account.cancelled",
-        "operation.account_cancel",
-        { scope: "account" },
-      );
-    } catch (error) {
-      if (
-        await reconcileCommandTimeout(error, "operation.account_cancel", {
-          scope: "account",
-        })
-      )
-        return;
-      await refreshSnapshot().catch(() => undefined);
-      setStatus(attentionStatus("account.cancel_failed", { scope: "account" }));
-    } finally {
-      accountCancelBusyRef.current = false;
-      setAccountCancelBusy(false);
+    await runAccountCommand(() => client.cancelAccountOperation(), true);
+  }
+  function beginDraftContextChange() {
+    const session = submissionSessions.current.get(
+      `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
+    );
+    return (
+      !workbenchMutationDisabled &&
+      !handoffLocked &&
+      !(session && !session.creationUnknown) &&
+      !workspaceBusyRef.current
+    );
+  }
+  function reportDraftPreserved(targetId: string) {
+    const targetScope = `new-task:${targetId}:${newTaskSubmissionInstances.current.get(targetId) ?? 0}`;
+    const audience = { scope: "workspace" as const, workspaceId: null };
+    const token = beginOperationFeedback(
+      `workspace:selection:${targetScope}`,
+      audience,
+    );
+    settleOperationFeedback(
+      token,
+      attentionStatus("task.draft_preserved", audience),
+    );
+  }
+  function retireUnknownDraftSubmission() {
+    const key = `${bridgeGenerationRef.current}:${composerDraftScope}`;
+    const session = submissionSessions.current.get(key);
+    if (session?.creationUnknown && newTaskDraftId) {
+      releaseNewTaskSubmission(key);
     }
   }
   async function chooseWorkspaceForDraft() {
-    if (workbenchMutationDisabled || workspaceBusyRef.current) return null;
+    if (!beginDraftContextChange()) return null;
+    const requestedAudience = attachmentAudience.current;
+    const scope = composerDraftScope;
+    const token = beginOperationFeedback(`workspace:selection:${scope}`, {
+      scope: "workspace",
+      workspaceId: composerWorkspaceId ?? null,
+    });
+    const current = () => attachmentAudience.current === requestedAudience;
     workspaceBusyRef.current = true;
     setWorkspaceBusy(true);
     try {
-      const outcome = await chooseWorkspaceAndMigrateDraft({
-        choose: () => client.chooseWorkspace(),
-        refresh: refreshSnapshot,
-        migratableDraftId:
-          newTaskDraftId === unscopedNewTaskDraftId ? newTaskDraftId : null,
-        moveDraft: (sourceId, targetId) =>
-          newTaskDrafts.moveDraft(sourceId, targetId),
-      });
-      if (outcome.kind === "selected") {
-        const { result } = outcome;
-        dispatchWorkbench({
-          type: "task.draft.opened",
+      const result = await client.chooseWorkspace();
+      await refreshSnapshot();
+      if (current() && result.selected) {
+        retireUnknownDraftSubmission();
+        newTaskDrafts.setDirectory({
+          kind: "explicit",
           workspaceId: result.workspaceId,
         });
-        setStatus(
-          quietStatus("workspace.grant_confirmed", {
-            scope: "workspace",
-            workspaceId: result.workspaceId,
-          }),
-        );
-        window.requestAnimationFrame(() => composer.current?.focus());
-        return result;
       }
-      setStatus(
-        quietStatus("workspace.selection_cancelled", {
-          scope: "workspace",
-          workspaceId: workbench.draftWorkspaceId,
-        }),
-      );
-      window.requestAnimationFrame(() => composer.current?.focus());
-      return null;
+      settleOperationFeedback(token, null);
+      return current() && result.selected ? result : null;
     } catch (error) {
-      setStatus(
-        attentionStatus(
-          "workspace.selection_failed",
-          { scope: "workspace", workspaceId: null },
-          {
-            diagnostic: errorText(error),
-          },
-        ),
-      );
-      window.requestAnimationFrame(() => composer.current?.focus());
+      if (current()) {
+        const diagnostic = errorText(error);
+        settleOperationFeedback(
+          token,
+          attentionStatus(
+            diagnostic === "WorkspaceDirectoryCapacity" ||
+              diagnostic === "WorkspaceCapacity"
+              ? "workspace.directory_capacity"
+              : "workspace.selection_failed",
+            { scope: "workspace", workspaceId: null },
+            { diagnostic },
+          ),
+          snapshot.securityEpoch,
+        );
+      }
       return null;
     } finally {
       workspaceBusyRef.current = false;
@@ -2157,58 +3287,110 @@ export default function App() {
     }
   }
   function setDraftWorkspaceById(workspaceId: string) {
-    if (workbenchMutationDisabled) return;
-    if (workspaceId === automaticWorkspaceOptionId) {
-      if (newTaskDraftId && newTaskDraftId !== unscopedNewTaskDraftId)
-        newTaskDrafts.moveDraft(newTaskDraftId, unscopedNewTaskDraftId);
-      dispatchWorkbench({ type: "task.draft.opened", workspaceId: null });
-      window.requestAnimationFrame(() => composer.current?.focus());
-      return;
-    }
-    const workspace = snapshot.workspaces.find(
-      (candidate) => candidate.id === workspaceId,
-    );
+    if (!beginDraftContextChange()) return;
     if (
-      !workspace ||
-      workspace.kind !== "manual" ||
-      workspace.authorization !== "available"
-    ) {
-      setStatus(
-        attentionStatus("workspace.selection_unavailable", {
-          scope: "workspace",
-          workspaceId: null,
-        }),
+      workspaceId !== automaticWorkspaceOptionId &&
+      !projects.some(
+        (workspace) =>
+          workspace.id === workspaceId &&
+          workspace.authorization === "available",
+      )
+    )
+      return;
+    retireUnknownDraftSubmission();
+    newTaskDrafts.setDirectory({
+      kind: "explicit",
+      workspaceId:
+        workspaceId === automaticWorkspaceOptionId ? null : workspaceId,
+    });
+    window.requestAnimationFrame(() => composer.current?.focus());
+  }
+  async function addProject() {
+    if (workbenchMutationDisabled || workspaceBusyRef.current) return;
+    const token = beginOperationFeedback("workspace:add-project", {
+      scope: "workspace",
+      workspaceId: null,
+    });
+    workspaceBusyRef.current = true;
+    setWorkspaceBusy(true);
+    try {
+      await client.addProject();
+      settleOperationFeedback(token, null);
+    } catch (error) {
+      settleOperationFeedback(
+        token,
+        attentionStatus(
+          errorText(error) === "WorkspaceCapacity"
+            ? "workspace.selection_capacity"
+            : errorText(error) === "WorkspaceDirectoryCapacity"
+              ? "workspace.directory_capacity"
+              : "task.add_project_failed",
+          { scope: "workspace", workspaceId: null },
+        ),
+      );
+    } finally {
+      await refreshSnapshot().catch(() => undefined);
+      workspaceBusyRef.current = false;
+      setWorkspaceBusy(false);
+    }
+  }
+  async function changeTaskProject(
+    task: TaskSummary,
+    projectId: string | null,
+  ) {
+    if (
+      workbenchMutationDisabled ||
+      task.historyReadOnly ||
+      task.lifecycle !== "open" ||
+      task.deletionStatus === "deleting"
+    )
+      return;
+    const audience = { scope: "task" as const, taskId: task.id };
+    const token = beginOperationFeedback(`task:project:${task.id}`, audience);
+    try {
+      const result = await client.setTaskProject(task.id, projectId);
+      settleOperationFeedback(
+        token,
+        result.applied
+          ? null
+          : attentionStatus("task.project_change_failed", audience, {
+              diagnostic: result.reason,
+            }),
+      );
+    } catch (error) {
+      await refreshSnapshot().catch(() => undefined);
+      const confirmed =
+        error instanceof BridgeCommandTimeoutError &&
+        latestSnapshotRef.current?.taskIndex.find(
+          (current) => current.id === task.id,
+        )?.projectId === projectId;
+      settleOperationFeedback(
+        token,
+        confirmed
+          ? null
+          : attentionStatus(
+              error instanceof BridgeCommandTimeoutError
+                ? "task.project_change_not_confirmed"
+                : "task.project_change_failed",
+              audience,
+              { diagnostic: errorText(error) },
+            ),
       );
       return;
     }
-    if (newTaskDraftId === unscopedNewTaskDraftId)
-      newTaskDrafts.moveDraft(newTaskDraftId, workspace.id);
-    dispatchWorkbench({
-      type: "task.draft.opened",
-      workspaceId: workspace.id,
-    });
-    window.requestAnimationFrame(() => composer.current?.focus());
-  }
-  function beginNewTask() {
-    pendingTaskSelection.current = null;
-    newTaskSubmissionInstance.current += 1;
-    // Retire lookup ownership; in-flight sessions still finish their own sends.
-    const prefix = `${bridgeGenerationRef.current}:new-task:`;
-    for (const key of submissionSessions.current.keys())
-      if (key.startsWith(prefix)) submissionSessions.current.delete(key);
-    setNewTaskApprovalOverride(null);
-    setNewTaskRequestedModel(null);
-    setRoute("workbench");
-    dispatchWorkbench({
-      type: "task.draft.opened",
-      workspaceId: null,
-    });
-    window.requestAnimationFrame(() => composer.current?.focus());
+    await refreshSnapshot().catch(() => undefined);
   }
   function openTask(taskId: string) {
+    setHandoffId(null);
+    setHandoffNotice(null);
     pendingTaskSelection.current = null;
     setRoute("workbench");
     dispatchWorkbench({ type: "task.selected", taskId });
+  }
+  function openWorkbenchPage(destination: ShellRoute) {
+    if (route === destination) return;
+    pendingTaskSelection.current = null;
+    setRoute(destination);
   }
   function openSettings(target: SettingsFocusTarget = "title") {
     if (modelSetupOpen) {
@@ -2232,6 +3414,161 @@ export default function App() {
       settingsRestoreFocus.current = null;
     });
   }
+  function rememberHandoff(draft: HandoffDraft) {
+    saveHandoffDraft(draft);
+    setHandoffDrafts(readHandoffDrafts());
+  }
+  const verifyDraftAliases = useCallback(
+    (source: HandoffSource, storeId: string, title: string) => {
+      try {
+        let changed = false;
+        const saved = readHandoffDrafts();
+        for (const draft of matchingDrafts(
+          saved,
+          source.account,
+          storeId,
+          source.referenced,
+          source.canonical,
+        )) {
+          if (draft.pendingWorkspace) continue;
+          const aliases = [
+            ...new Set([...draft.aliases, source.referenced, source.canonical]),
+          ];
+          if (
+            aliases.length === draft.aliases.length &&
+            draft.source.canonical === source.canonical &&
+            draft.title === title
+          )
+            continue;
+          saveHandoffDraft({
+            ...draft,
+            title,
+            aliases,
+            source: { ...draft.source, canonical: source.canonical },
+          });
+          changed = true;
+        }
+        if (changed) setHandoffDrafts(readHandoffDrafts());
+      } catch {
+        setHandoffNotice("handoff.store_failed");
+      }
+    },
+    [],
+  );
+  function showHandoffDraft(draft: HandoffDraft) {
+    pendingTaskSelection.current = null;
+    pendingTaskDraftSource.current = null;
+    inboxPage.closeTask();
+    setHandoffNotice(null);
+    setHandoffId(draft.operationId);
+    setNewTaskApprovalOverride(null);
+    setNewTaskRequestedModel(draft.model);
+    dispatchWorkbench({ type: "task.draft.opened", projectId: null });
+    setRoute("workbench");
+  }
+  function startHandoffDraft(
+    source: HandoffSource,
+    storeId: string,
+    task: InboxTaskView,
+    message?: InboxMessage,
+  ) {
+    const draft = newHandoffDraft(
+      newComposerOperationId(),
+      source,
+      storeId,
+      task.name,
+      message,
+    );
+    try {
+      const initial = {
+        kind: "text" as const,
+        text: t("handoff.task_prompt", { id: source.canonical }),
+      };
+      if (!composerDraftWithinLimits(initial)) {
+        setHandoffNotice("handoff.prompt_too_long");
+        return;
+      }
+      rememberHandoff(draft);
+      newTaskDrafts.setDraft(handoffDraftKey(draft.operationId), initial);
+      showHandoffDraft(draft);
+    } catch {
+      setHandoffNotice("handoff.store_failed");
+    }
+  }
+  function openLinkedSession(id: string) {
+    inboxPage.closeTask();
+    openTask(id);
+  }
+  function finishDraftCreation(
+    draft: HandoffDraft,
+    id: string,
+    recovered: boolean,
+  ) {
+    const key = handoffDraftKey(draft.operationId);
+    // A recovery transfers the unsent input only to an empty composer.
+    // If both drafts have edits, leave the source available for explicit use.
+    const recoveredInput = recovered
+      ? handoffInput(newTaskDrafts.getDraft(key), draft)
+      : null;
+    const keepSource =
+      recovered &&
+      (!recoveredInput || composerDraftHasContent(taskDrafts.getDraft(id)));
+    if (!keepSource) {
+      if (recoveredInput) taskDrafts.setDraft(id, recoveredInput);
+      removeHandoffDraft(draft.operationId);
+      newTaskDrafts.discardDraft(key);
+      setHandoffDrafts(readHandoffDrafts());
+    }
+    setHandoffId(null);
+    setHandoffNotice(
+      recovered && !recoveredInput
+        ? "handoff.quote_failed"
+        : keepSource
+          ? "handoff.both_drafts"
+          : recovered
+            ? "handoff.recovered"
+            : null,
+    );
+    pendingTaskDraftRetention.current.add(id);
+    pendingTaskDraftSource.current = null;
+    pendingTaskSelection.current = id;
+    setRoute("workbench");
+    void refreshSnapshot();
+  }
+  async function reconcileDraft() {
+    if (!handoff || !handoff.pendingWorkspace || handoffRequest.current) return;
+    const draft = handoff;
+    const generation = bridgeGenerationRef.current;
+    const scope = composerDraftScope;
+    const binding = snapshot.inbox.binding;
+    handoffRequest.current = draft.operationId;
+    setHandoffBusy(true);
+    try {
+      const id = await client.reconcileHandoff({
+        operationId: draft.operationId,
+        storeId: draft.storeId,
+        source: { ...draft.source, binding },
+      });
+      if (
+        generation !== bridgeGenerationRef.current ||
+        latestSnapshotRef.current?.inbox.accountScope !==
+          draft.source.account ||
+        composerDraftScopeRef.current !== scope ||
+        attachmentAudience.current.route !== "workbench"
+      )
+        return;
+      if (id) finishDraftCreation(draft, id, true);
+      else {
+        rememberHandoff({ ...draft, pendingWorkspace: null });
+        setHandoffNotice("handoff.not_created");
+      }
+    } catch {
+      setHandoffNotice("handoff.pending");
+    } finally {
+      handoffRequest.current = null;
+      setHandoffBusy(false);
+    }
+  }
   async function submitRun() {
     if (
       !canSubmit ||
@@ -2239,18 +3576,147 @@ export default function App() {
       attachmentRemoval.current.busy
     )
       return;
-    const submitted = composerDraftRef.current;
+    const drafted = composerDraftRef.current;
+    const submitted = handoffInput(
+      reconcileSkillDraft(drafted, skillCatalog),
+      handoff,
+    );
+    if (!submitted) return;
     const input = composerDraftToRunInput(submitted);
-    if (!input) return;
+    if (!input || referenceCheck.current) return;
+    if (submitted.kind === "multimodal") {
+      const targets = submitted.attachments.flatMap((a) =>
+        a.reference?.target ? [a.reference.target] : [],
+      );
+      if (targets.length) {
+        const controller = new AbortController();
+        const audience = attachmentAudience.current;
+        const current = () =>
+          !controller.signal.aborted &&
+          audience === attachmentAudience.current &&
+          taskDraftActionContext.current.allowed &&
+          composerDraftRef.current === drafted &&
+          !attachmentBusyRef.current &&
+          !attachmentRemoval.current.busy;
+        referenceCheck.current = controller;
+        setCheckingReferences(true);
+        try {
+          for (const target of targets) {
+            const result = await runFileAction(
+              target,
+              "check_current",
+              controller.signal,
+            );
+            if (!current()) return;
+            if (result !== "ready") {
+              setAttachmentError(
+                result === "changed" ? "file_changed" : "reference_unavailable",
+              );
+              return;
+            }
+          }
+        } catch {
+          if (current()) setAttachmentError("reference_unavailable");
+          return;
+        } finally {
+          referenceCheck.current = null;
+          setCheckingReferences(false);
+        }
+      }
+    }
     const scope = composerDraftScope;
     const generation = bridgeGenerationRef.current;
     const operationId = newComposerOperationId();
     const draftId = newTaskDraftId;
-    const taskId = !newTaskDraftActive ? (activeTask?.id ?? null) : null;
+    let taskId = !newTaskDraftActive ? (activeTask?.id ?? null) : null;
+    if (handoff) {
+      if (
+        !composerWorkspace ||
+        !newTaskModelState.intent ||
+        handoff.pendingWorkspace ||
+        handoffRequest.current
+      )
+        return;
+      handoffRequest.current = handoff.operationId;
+      setHandoffBusy(true);
+      let issued = false;
+      const binding = snapshot.inbox.binding;
+      const current = () =>
+        bridgeGenerationRef.current === generation &&
+        composerDraftScopeRef.current === scope &&
+        latestSnapshotRef.current?.inbox.binding === binding &&
+        latestSnapshotRef.current.inbox.accountScope ===
+          handoff.source.account &&
+        attachmentAudience.current.route === "workbench";
+      try {
+        const detail = await client.readInboxTask(
+          binding,
+          handoff.source.referenced,
+        );
+        if (!current()) return;
+        if (
+          detail.state !== "ready" ||
+          !detail.task?.canLink ||
+          detail.task.id !== handoff.source.canonical
+        ) {
+          setHandoffNotice("handoff.stale");
+          return;
+        }
+        const source = {
+          ...handoff.source,
+          binding,
+          canonical: detail.task.id,
+        };
+        const pending = {
+          ...handoff,
+          source,
+          aliases: [...new Set([...handoff.aliases, source.canonical])],
+          model: newTaskModelState.intent.targetModelRef,
+          pendingWorkspace: composerWorkspace.id,
+        };
+        rememberHandoff(pending);
+        issued = true;
+        const created = await client.createTask(
+          {
+            kind: "manual",
+            workspaceId: composerWorkspace.id,
+            expectedWorkspaceEpoch: composerWorkspace.epoch,
+          },
+          newTaskModelState.intent,
+          runInputSkill(input)?.catalogRevision ?? null,
+          runInputSkill(input)?.selectionRevision ?? null,
+          newTaskApprovalMode,
+          composerWorkspace.projectEntry ? composerWorkspace.id : null,
+          {
+            source,
+            storeId: pending.storeId,
+            operationId: pending.operationId,
+          },
+        );
+        if (!created.accepted) {
+          rememberHandoff({ ...pending, pendingWorkspace: null });
+          if (current())
+            setHandoffNotice(mutationReasonMessageId(created.reason));
+          return;
+        }
+        if (!current()) return;
+        taskId = created.taskId;
+        finishDraftCreation(pending, taskId, Boolean(created.existing));
+        if (created.existing) return;
+      } catch {
+        if (current())
+          setHandoffNotice(issued ? "handoff.pending" : "handoff.unavailable");
+        return;
+      } finally {
+        handoffRequest.current = null;
+        setHandoffBusy(false);
+      }
+    }
     const key = `${generation}:${scope}`;
     const audience = attachmentAudience.current;
     let session = submissionSessions.current.get(key);
     if (!session) {
+      if (!taskId && !newTaskModelState.intent) return;
       session = new TaskSubmissionSession({
         taskId,
         current: () => bridgeGenerationRef.current === generation,
@@ -2263,20 +3729,22 @@ export default function App() {
                   kind: "manual",
                   workspaceId: composerWorkspace.id,
                   expectedWorkspaceEpoch: composerWorkspace.epoch,
+                  ensureProjectEntry: true,
                 }
               : { kind: "automatic" },
-            snapshot.newTaskAdmission.activeGeneration,
-            snapshot.newTaskAdmission.activeSelectionRevision,
-            newTaskModelState.intent,
-            input.kind === "skill" ? input.catalogRevision : null,
-            input.kind === "skill" ? input.selectionRevision : null,
+            newTaskModelState.intent!,
+            runInputSkill(input)?.catalogRevision ?? null,
+            runInputSkill(input)?.selectionRevision ?? null,
             newTaskApprovalMode,
+            null,
           ),
         onCreated: (id) => {
           pendingTaskDraftRetention.current.add(id);
           if (
             composerDraftScopeRef.current !== scope ||
-            attachmentAudience.current !== audience ||
+            attachmentAudience.current.route !== audience.route ||
+            attachmentAudience.current.settingsOpen !== audience.settingsOpen ||
+            attachmentAudience.current.searchOpen !== audience.searchOpen ||
             submissionSessions.current.get(key) !== session
           )
             return;
@@ -2302,13 +3770,23 @@ export default function App() {
         null,
       ++localSubmissionSequence.current,
     );
+    const retained = localSubmissionsRef.current.filter(
+      (entry) => entry.reusableDraft,
+    );
+    const retired = retained.slice(
+      0,
+      Math.max(0, retained.length - maxLocalTaskSubmissions + 1),
+    );
+    const retiredIds = new Set(retired.map((entry) => entry.operationId));
     setLocalSubmissions((entries) => [
       ...entries.filter(
         (entry) =>
-          entry.scope !== scope ||
-          entry.state === "submitting" ||
-          entry.state === "accepted" ||
-          entry.state === "unknown",
+          !retiredIds.has(entry.operationId) &&
+          (entry.scope !== scope ||
+            entry.reusableDraft ||
+            entry.state === "submitting" ||
+            entry.state === "accepted" ||
+            entry.state === "unknown"),
       ),
       {
         operationId,
@@ -2320,6 +3798,7 @@ export default function App() {
         state: "submitting",
       },
     ]);
+    void releaseRejectedDraftAttachments(retired, generation);
     const result = await session.submit(
       operationId,
       input,
@@ -2343,6 +3822,14 @@ export default function App() {
       },
     );
     if (bridgeGenerationRef.current !== generation) return;
+    const reusableDraft =
+      result.kind === "create_rejected" || result.kind === "rejected";
+    if (
+      result.kind === "create_rejected" &&
+      session.canReleaseAfterCreationRejection &&
+      submissionSessions.current.get(key) === session
+    )
+      submissionSessions.current.delete(key);
     const state =
       result.kind === "accepted"
         ? "accepted"
@@ -2357,22 +3844,199 @@ export default function App() {
           ? {
               ...entry,
               state,
+              reusableDraft,
               reason: "reason" in result ? result.reason : undefined,
+              blockingTaskId:
+                "blockingTaskId" in result ? result.blockingTaskId : undefined,
             }
           : entry,
       ),
     );
     await refreshSnapshot().catch(() => undefined);
   }
-  async function addAttachments(
-    input?:
-      | {
-          paths: string[];
-        }
-      | {
-          files: File[];
-        },
+
+  async function actOnFailedInput(
+    taskId: string,
+    original: string,
+    discard: boolean,
   ) {
+    const key = `${taskId}:${original}`;
+    if (bridgeUnavailable || inputRetryActions.current.has(key)) return;
+    inputRetryActions.current.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const feedback = beginOperationFeedback(`input-retry:${key}`, audience);
+    const operationId = newComposerOperationId();
+    try {
+      if (discard) {
+        await client.discardInputRetry(taskId, original);
+        settleOperationFeedback(feedback, null);
+      } else {
+        const result = await client.retryInput(taskId, original, operationId);
+        settleOperationFeedback(
+          feedback,
+          result.outcome === "accepted"
+            ? null
+            : attentionStatus(mutationReasonMessageId(result.reason), audience),
+        );
+      }
+    } catch {
+      const observed = discard
+        ? false
+        : await client
+            .fetchSnapshot({
+              taskId,
+              beforeRunId: null,
+              runLimit: 1,
+              management: "none",
+              search: false,
+              searchQuery: "",
+              searchCursor: null,
+              receipts: [{ taskId, operationId }],
+            })
+            .then(
+              (snapshot) =>
+                snapshot.receipts.some(
+                  (receipt) =>
+                    receipt.taskId === taskId &&
+                    receipt.operationId === operationId &&
+                    receipt.observed,
+                ),
+              () => false,
+            );
+      settleOperationFeedback(
+        feedback,
+        observed ? null : attentionStatus("feedback.unconfirmed", audience),
+      );
+    } finally {
+      inputRetryActions.current.delete(key);
+      await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  /**
+   * Replaces one earlier message and reruns the conversation from it. The
+   * text is that run's own recorded input as the user edited it; Product
+   * knows which conversation position it belongs to, so nothing is sent from
+   * here but the run it replaces.
+   */
+  // The messages the user had queued behind the turns an edit replaces never
+  // ran, and the Host drops them along with those turns. Their text comes back
+  // to the composer instead of disappearing: it is read before the command and
+  // applied only once the edit is accepted, so a rejected edit leaves the
+  // queue and the draft exactly as they were.
+  function queuedDraftText(taskId: string): readonly string[] {
+    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
+    return (task?.inputSubmissions ?? [])
+      .filter((record) => record.state === "waiting")
+      .map((record) =>
+        record.input.kind === "text" && !record.input.redacted
+          ? record.input.text
+          : "",
+      )
+      .filter((part) => part.trim().length !== 0);
+  }
+
+  function restoreQueuedDraftText(taskId: string, queued: readonly string[]) {
+    if (queued.length === 0) return;
+    const draft = taskDrafts.getDraft(taskId);
+    // An attachment or Skill draft is the user's own composition, so recovered
+    // text never replaces it.
+    if (draft.kind !== "text") return;
+    const parts = [...queued, draft.text].filter(
+      (part) => part.trim().length !== 0,
+    );
+    // The composer holds a bounded draft, so the oldest recovered messages
+    // give way to the newest instead of the draft refusing to hold anything.
+    for (let start = 0; start < parts.length; start++) {
+      const candidate: ComposerDraft = {
+        kind: "text",
+        text: parts.slice(start).join("\n\n"),
+      };
+      if (!composerDraftWithinLimits(candidate)) continue;
+      if (candidate.text !== draft.text) taskDrafts.setDraft(taskId, candidate);
+      return;
+    }
+  }
+
+  async function editRunInput(taskId: string, runId: string, text: string) {
+    const key = `input-edit:${taskId}:${runId}`;
+    if (bridgeUnavailable || inputRetryActions.current.has(key)) return false;
+    inputRetryActions.current.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const feedback = beginOperationFeedback(key, audience);
+    const operationId = newComposerOperationId();
+    const queued = queuedDraftText(taskId);
+    try {
+      const result = await client.editInput(operationId, taskId, runId, {
+        kind: "text",
+        text,
+      });
+      if (result.outcome === "accepted") restoreQueuedDraftText(taskId, queued);
+      settleOperationFeedback(
+        feedback,
+        result.outcome === "accepted"
+          ? null
+          : attentionStatus(mutationReasonMessageId(result.reason), audience),
+      );
+      return result.outcome === "accepted";
+    } catch {
+      settleOperationFeedback(
+        feedback,
+        attentionStatus("feedback.unconfirmed", audience),
+      );
+      return false;
+    } finally {
+      inputRetryActions.current.delete(key);
+      await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  async function retryFailedSessionClose(taskId: string, bindingEpoch: string) {
+    const key = `session-close:${taskId}`;
+    if (bridgeUnavailable || inputRetryActions.current.has(key)) return;
+    inputRetryActions.current.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const feedback = beginOperationFeedback(key, audience);
+    try {
+      const accepted = await client.retrySessionClose(taskId, bindingEpoch);
+      settleOperationFeedback(
+        feedback,
+        accepted
+          ? null
+          : attentionStatus("input.session_close_failed", audience),
+      );
+    } catch {
+      settleOperationFeedback(
+        feedback,
+        attentionStatus("feedback.unconfirmed", audience),
+      );
+    } finally {
+      await refreshSnapshot().catch(() => undefined);
+      inputRetryActions.current.delete(key);
+    }
+  }
+
+  async function releaseRejectedDraftAttachments(
+    entries: readonly LocalTaskSubmission[],
+    generation: string,
+  ) {
+    const attachments = entries.flatMap((entry) =>
+      entry.generation === generation && entry.draft.kind === "multimodal"
+        ? entry.draft.attachments
+        : [],
+    );
+    await Promise.all(
+      attachments.map((attachment) =>
+        client.releaseAttachment(attachment.token).catch(() => undefined),
+      ),
+    );
+  }
+
+  async function addAttachments(
+    source: AddSource = { kind: "picker" },
+    reference?: { file: ConversationFile; detail: string },
+    signal?: AbortSignal,
+  ) {
+    if (signal?.aborted) return;
+    const requestedAudience = attachmentAudience.current;
     if (attachmentBusyRef.current || attachmentRemoval.current.busy) {
       setAttachmentError("input_busy");
       return;
@@ -2380,8 +4044,7 @@ export default function App() {
     if (
       bridgeUnavailable ||
       !snapshot.capabilities.attachments.enabled ||
-      !taskCanCompose ||
-      composerDraftRef.current.kind === "skill"
+      !taskCanCompose
     ) {
       setAttachmentError("input_unavailable");
       return;
@@ -2392,7 +4055,31 @@ export default function App() {
     const targetId = newTaskDraftActive
       ? newTaskDraftId
       : (activeTask?.id ?? null);
-    if (!target.currentDraft(targetId)) return;
+    const requestedDraft = target.currentDraft(targetId);
+    if (!requestedDraft) return;
+    if (
+      reference &&
+      requestedDraft.kind === "multimodal" &&
+      requestedDraft.attachments.some(
+        (item) => item.reference?.key === reference.file.key,
+      )
+    )
+      return true;
+    const maxFiles = snapshot.capabilities.attachments.maxFiles;
+    const remainingFiles = remainingAttachmentFiles(requestedDraft, maxFiles);
+    const selectedCount =
+      source.kind === "file_bytes"
+        ? source.files.length
+        : source.kind === "native_paths"
+          ? source.paths.length
+          : null;
+    if (
+      remainingFiles === 0 ||
+      (selectedCount !== null && selectedCount > remainingFiles)
+    ) {
+      setAttachmentError("too_many_files");
+      return;
+    }
     let add: AttachmentAddOperation;
     try {
       add = client.createAttachmentAdd(async () => {
@@ -2400,12 +4087,30 @@ export default function App() {
         taskDrafts.invalidateAttachments();
         newTaskDrafts.invalidateAttachments();
         await retryViewSynchronization(true, requestedGeneration);
-      });
+      }, remainingFiles);
     } catch (error) {
       setAttachmentError(errorText(error));
       return;
     }
-    const operation = { cancelled: false, add };
+    const pendingFiles =
+      source.kind === "file_bytes"
+        ? source.files.map(({ name, size }) => ({ name, size }))
+        : source.kind === "native_paths"
+          ? source.paths.map((path) => ({
+              name: path.split(/[\\/]/).pop() ?? "",
+            }))
+          : [];
+    const operation = {
+      cancelled: false,
+      add,
+      scope: requestedScope,
+      pendingFiles,
+    };
+    const abort = () => {
+      operation.cancelled = true;
+      void add.cancel().catch(() => {});
+    };
+    signal?.addEventListener("abort", abort, { once: true });
     attachmentOperation.current = operation;
     attachmentBusyRef.current = true;
     setAttachmentView("adding");
@@ -2414,13 +4119,34 @@ export default function App() {
       attachmentOperation.current === operation &&
       composerDraftScopeRef.current === requestedScope &&
       bridgeGenerationRef.current === requestedGeneration &&
-      !operation.cancelled;
+      !operation.cancelled &&
+      requestedAudience === attachmentAudience.current;
     try {
-      const source = input
-        ? "files" in input
-          ? { kind: "file_bytes" as const, files: input.files }
-          : { kind: "native_paths" as const, paths: input.paths }
-        : { kind: "picker" as const };
+      // Ready grants from rejected sends yield when the user adds new files.
+      const rejectedDrafts = localSubmissionsRef.current.filter(
+        (entry) =>
+          entry.reusableDraft &&
+          entry.generation === requestedGeneration &&
+          entry.draft.kind === "multimodal",
+      );
+      if (rejectedDrafts.length > 0) {
+        const ids = new Set(rejectedDrafts.map((entry) => entry.operationId));
+        setLocalSubmissions((entries) =>
+          entries.map((entry) =>
+            ids.has(entry.operationId) && entry.draft.kind === "multimodal"
+              ? {
+                  ...entry,
+                  draft: draftWithoutAttachments(entry.draft, true),
+                }
+              : entry,
+          ),
+        );
+        await releaseRejectedDraftAttachments(
+          rejectedDrafts,
+          requestedGeneration,
+        );
+        if (!currentOperation()) return;
+      }
       const result = await add.run(source, (view) => {
         if (attachmentOperation.current === operation) setAttachmentView(view);
       });
@@ -2435,7 +4161,7 @@ export default function App() {
         return;
       }
       const current = target.currentDraft(targetId);
-      if (!currentOperation() || !current || current.kind === "skill") {
+      if (!currentOperation() || !current) {
         const cleanup = await add.cancel();
         if (
           cleanup.status === "cleanup_failed" &&
@@ -2444,14 +4170,32 @@ export default function App() {
           setAttachmentError("cleanup_failed");
         return;
       }
-      const next: ComposerDraft = {
-        kind: "multimodal",
-        text: current.text,
-        attachments: [
-          ...(current.kind === "multimodal" ? current.attachments : []),
-          ...result.attachments,
-        ],
-      };
+      if (
+        result.attachments.length > remainingAttachmentFiles(current, maxFiles)
+      ) {
+        const cleanup = await add.cancel();
+        if (currentOperation())
+          setAttachmentError(
+            cleanup.status === "cleanup_failed"
+              ? "cleanup_failed"
+              : "too_many_files",
+          );
+        return;
+      }
+      const next: ComposerDraft = draftWithAttachments(
+        current,
+        reference
+          ? result.attachments.map((item) => ({
+              ...item,
+              reference: {
+                key: reference.file.key,
+                detail: reference.detail,
+                target:
+                  source.kind === "workspace_file" ? source.target : undefined,
+              },
+            }))
+          : result.attachments,
+      );
       const handedOff = add.handoff(() => {
         if (!currentOperation() || !target.commitDraft(targetId, next))
           return false;
@@ -2466,10 +4210,12 @@ export default function App() {
         )
           setAttachmentError("cleanup_failed");
       }
+      return handedOff;
     } catch (error) {
       if (!(error instanceof AttachmentCleanupError) && currentOperation())
         setAttachmentError(errorText(error));
     } finally {
+      signal?.removeEventListener("abort", abort);
       if (attachmentOperation.current === operation) {
         attachmentOperation.current = null;
         attachmentBusyRef.current = false;
@@ -2488,7 +4234,7 @@ export default function App() {
       searchOpen
     )
       return;
-    void addAttachments({ paths });
+    void addAttachments({ kind: "native_paths", paths });
   };
   useEffect(() => {
     if (!client.available()) return;
@@ -2538,97 +4284,85 @@ export default function App() {
   async function cancelRun() {
     if (bridgeUnavailable) return;
     const taskId = !newTaskDraftActive ? activeTask?.id : undefined;
-    const session = submissionSessions.current.get(
-      `${bridgeGenerationRef.current}:${composerDraftScope}`,
-    );
+    const scope = composerDraftScope;
+    const generation = bridgeGenerationRef.current;
+    const diagnosticSecurityEpoch = snapshot.securityEpoch;
+    const controller = stopFeedbackController.current;
+    if (controller.pending(scope, taskId ? activeTask : null)) return;
+    const session = submissionSessions.current.get(`${generation}:${scope}`);
     if (!taskId && !session) return;
     if (taskId && cancelPendingTasks.current.has(taskId)) return;
     if (taskId) setCancelPendingForTask(taskId, true);
-    try {
-      try {
-        if (session) await session.stop();
-        else if (taskId) await client.stopTask(taskId);
-      } catch (error) {
-        const audience = taskId
-          ? { scope: "task" as const, taskId }
-          : { scope: "workspace" as const, workspaceId: composerWorkspaceId };
-        if (
-          await reconcileCommandTimeout(error, "operation.run_stop", audience)
+    const token = controller.begin(
+      scope,
+      taskId
+        ? (latestSnapshotRef.current?.tasks.find(
+            (task) => task.id === taskId,
+          ) ?? null)
+        : null,
+      localSubmissionsRef.current
+        .filter(
+          (entry) =>
+            entry.scope === scope &&
+            entry.generation === generation &&
+            ["submitting", "accepted", "unknown"].includes(entry.state),
         )
-          return;
-        await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus("run.stop_failed", audience, {
-            diagnostic: errorText(error),
-          }),
+        .map((entry) => entry.operationId),
+    );
+    const current = () => bridgeGenerationRef.current === generation;
+    const target = (id: string) => {
+      if (current()) controller.target(token, id);
+    };
+    try {
+      let localOnly = false;
+      try {
+        if (session) ({ localOnly } = await session.stop(target));
+        else if (taskId) {
+          await client.stopTask(taskId);
+        }
+      } catch (error) {
+        if (!current()) return;
+        controller.settle(
+          token,
+          error instanceof BridgeCommandTimeoutError ? "unknown" : "failed",
+          diagnosticSecurityEpoch === latestSnapshotRef.current?.securityEpoch
+            ? errorText(error)
+            : undefined,
         );
+        await refreshSnapshot().catch(() => undefined);
         return;
       }
-      if (taskId)
-        await refreshAfterCommit("run.stop_requested", "operation.run_stop", {
-          scope: "task",
-          taskId,
-        });
-      else await refreshSnapshot().catch(() => undefined);
+      if (!current()) return;
+      if (token.taskId && !localOnly) controller.settle(token, "awaiting");
+      else controller.retire(token);
+      await refreshSnapshot().catch(() => undefined);
     } finally {
-      if (taskId) setCancelPendingForTask(taskId, false);
+      if (current() && taskId) setCancelPendingForTask(taskId, false);
     }
   }
-  useEffect(() => {
-    function stopForEscape(event: KeyboardEvent) {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        route !== "workbench" ||
-        newTaskDraftActive ||
-        !activeTask ||
-        activeTask.activeOperation?.kind !== "run" ||
-        cancelPendingTasks.current.has(activeTask.id)
-      )
-        return;
-      const target = event.target;
-      if (
-        target instanceof HTMLElement &&
-        target.closest(
-          'input, textarea, [contenteditable="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="combobox"]',
-        )
-      )
-        return;
-      if (
-        document.querySelector(
-          '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
-        )
-      )
-        return;
-      event.preventDefault();
-      void cancelRun();
-    }
-    window.addEventListener("keydown", stopForEscape);
-    return () => window.removeEventListener("keydown", stopForEscape);
-  });
-
   async function compactTask() {
     if (
       viewSyncFailed ||
       !bridgeReady ||
       !activeTask ||
-      activeTask.lifecycle !== "open" ||
-      !activeTask.continuationAvailable ||
-      activeTask.archived ||
-      activeTask.activeOperation !== null ||
-      activeTask.runs.length === 0
+      activeTask.compactBlocker !== null
     )
       return;
     const taskId = activeTask.id;
+    const generation = bridgeGenerationRef.current;
     const scope = `task:${taskId}`;
     if (!beginTaskPendingOperation(scope, "compact")) return;
+    const feedbackToken = beginOperationFeedback(`compact:${taskId}`, {
+      scope: "task",
+      taskId,
+    });
     try {
       try {
         const result = await client.compact(taskId, activeTask.binding.epoch);
         if (!result.accepted) {
           await refreshSnapshot().catch(() => undefined);
-          setStatus(
+          settleOperationFeedback(
+            feedbackToken,
             attentionStatus(mutationReasonMessageId(result.reason), {
               scope: "task",
               taskId,
@@ -2637,29 +4371,38 @@ export default function App() {
           return;
         }
       } catch (error) {
-        if (
-          await reconcileCommandTimeout(error, "operation.compact", {
-            scope: "task",
-            taskId,
-          })
-        )
+        if (error instanceof BridgeCommandTimeoutError) {
+          settleOperationFeedback(
+            feedbackToken,
+            attentionStatus(
+              "feedback.unconfirmed",
+              { scope: "task", taskId },
+              {
+                values: { operation: t("operation.compact") },
+                diagnostic: errorText(error),
+              },
+            ),
+            snapshot.securityEpoch,
+          );
+          await refreshCommittedView();
           return;
+        }
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
+        settleOperationFeedback(
+          feedbackToken,
           attentionStatus(
             "compact.start_failed",
             { scope: "task", taskId },
             { diagnostic: errorText(error) },
           ),
+          snapshot.securityEpoch,
         );
         return;
       }
-      await refreshAfterCommit("compact.started", "operation.compact", {
-        scope: "task",
-        taskId,
-      });
+      settleOperationFeedback(feedbackToken, null);
+      await refreshCommittedView();
     } finally {
-      endTaskPendingOperation(scope);
+      endTaskPendingOperation(scope, generation);
     }
   }
   function composerDraftFromRunInput(
@@ -2667,173 +4410,129 @@ export default function App() {
   ): ComposerDraft | null {
     if (input.redacted) return null;
     if (input.kind === "text") return { kind: "text", text: input.text };
+    // The attachments were consumed by the Run: their files are chosen again,
+    // and a selected Skill comes back as a Skill draft holding the text.
     if (input.kind === "multimodal")
-      return {
-        kind: "text",
-        text: input.text ?? "",
-        attachmentsReloadRequired: true,
-      };
+      return input.skill
+        ? {
+            kind: "skill",
+            ...skillSelectionFromRunInput(input.skill),
+            argumentValues: input.text ? [input.text] : [],
+            attachmentsReloadRequired: true,
+          }
+        : {
+            kind: "text",
+            text: input.text ?? "",
+            attachmentsReloadRequired: true,
+          };
+    return {
+      kind: "skill",
+      ...skillSelectionFromRunInput(input),
+      argumentValues: input.argumentValues,
+    };
+  }
+  function skillSelectionFromRunInput(
+    input: RunInputSkillView,
+  ): ComposerSkillSelection {
     const descriptor = skillCatalog.skills.find(
       (skill) => skill.skillId === input.skillId,
     );
-    if (
-      !descriptor ||
-      !descriptor.enabled ||
-      skillCatalog.revision !== input.catalogRevision ||
-      skillCatalog.selectionRevision === null
-    )
-      return null;
+    const confirmed =
+      descriptor && skillCatalog.revision === input.catalogRevision;
     return {
-      kind: "skill",
       skillId: input.skillId,
+      ...(confirmed ? { skillPolicyKey: descriptor.skillPolicyKey } : {}),
       invocationName: input.invocationName,
       displayName: input.displayName,
       catalogRevision: input.catalogRevision,
-      selectionRevision: skillCatalog.selectionRevision,
-      argumentNames: descriptor.argumentNames,
-      argumentValues: input.argumentValues,
-      maxValues: Math.min(descriptor.maxValues, maxSkillArguments),
+      selectionRevision: skillCatalog.selectionRevision ?? "0",
+      argumentNames: confirmed ? descriptor.argumentNames : [],
+      maxValues: confirmed
+        ? Math.min(descriptor.maxValues, maxSkillArguments)
+        : maxSkillArguments,
     };
   }
   async function refreshComposerSkillCatalog() {
-    if (
-      skillCatalogBusy ||
-      bridgeUnavailable ||
-      !composerWorkspace ||
-      !composerWorkspaceId
-    )
-      return;
-    setSkillCatalogBusy(true);
+    if (bridgeUnavailable) return;
+    const workspace = personalComposerCatalog ? null : composerWorkspace;
+    if (!personalComposerCatalog && !workspace) return;
+    const key = `${bridgeGenerationRef.current}:${workspace ? `${workspace.id}:${workspace.epoch}` : "personal"}`;
+    if (composerCatalogRefreshPending.current.has(key)) return;
+    composerCatalogRefreshPending.current.add(key);
+    const audience: StatusAudience = {
+      scope: "workspace",
+      workspaceId: workspace?.id ?? null,
+    };
+    const feedbackToken = beginOperationFeedback(
+      `composer-catalog:${composerDraftScope}`,
+      audience,
+    );
     try {
-      const refreshTarget = skillCatalogRefreshTarget(
-        Boolean(activeTask) && !newTaskDraftActive,
-        composerWorkspace.skillCatalog,
-      );
-      const audience: StatusAudience =
-        refreshTarget === "workspace"
-          ? { scope: "workspace", workspaceId: composerWorkspaceId }
-          : { scope: "task", taskId: activeTask!.id };
-      const result =
-        refreshTarget === "workspace"
-          ? await client.refreshWorkspaceSkillCatalog(
-              composerWorkspaceId,
-              composerWorkspace.epoch,
-            )
-          : await client.refreshTaskSkillCatalog(
-              activeTask!.id,
-              activeTask!.binding.epoch,
-            );
-      if (!result.accepted) {
-        setStatus(
+      const result = workspace
+        ? await client.refreshWorkspaceSkillCatalog(
+            workspace.id,
+            workspace.epoch,
+          )
+        : await client.refreshSkillCatalog();
+      if (!result.accepted && result.reason !== "catalog_loading") {
+        settleOperationFeedback(
+          feedbackToken,
           attentionStatus(mutationReasonMessageId(result.reason!), audience),
         );
         return;
       }
-      await refreshAfterCommit(
-        "slash.catalog_refresh_started",
-        "operation.skill_catalog_refresh",
-        audience,
-      );
+      settleOperationFeedback(feedbackToken, null);
+      await refreshCommittedView();
     } catch (error) {
       await refreshSnapshot().catch(() => undefined);
-      setStatus(
-        attentionStatus(
-          "slash.catalog_refresh_failed",
-          skillCatalogRefreshTarget(
-            Boolean(activeTask) && !newTaskDraftActive,
-            composerWorkspace.skillCatalog,
-          ) === "task"
-            ? { scope: "task", taskId: activeTask!.id }
-            : { scope: "workspace", workspaceId: composerWorkspaceId },
-          { diagnostic: errorText(error) },
-        ),
+      settleOperationFeedback(
+        feedbackToken,
+        attentionStatus("slash.catalog_refresh_failed", audience, {
+          diagnostic: errorText(error),
+        }),
+        snapshot.securityEpoch,
       );
     } finally {
-      setSkillCatalogBusy(false);
+      composerCatalogRefreshPending.current.delete(key);
     }
   }
-  async function refreshSkillsPageCatalog(target: SkillRefreshTarget) {
-    const key = skillRefreshKey(target);
-    if (skillRefreshPending.current.has(key) || bridgeUnavailable) return;
-    skillRefreshPending.current.add(key);
-    setSkillRefreshRequests((requests) => ({
-      ...requests,
-      [key]: { busy: true, error: null },
-    }));
+  async function refreshSkillsPageCatalog() {
+    const generation = bridgeGenerationRef.current;
+    if (skillRefreshPending.current || bridgeUnavailable) return;
+    skillRefreshPending.current = true;
+    setSkillRefreshRequest({ busy: true, error: null });
     let failure: string | null = null;
     try {
-      const result =
-        target.scope === "personal"
-          ? await client.refreshSkillCatalog()
-          : await client.refreshWorkspaceSkillCatalog(
-              target.workspaceId,
-              target.expectedWorkspaceEpoch,
-            );
+      const result = await client.refreshSkillCatalog();
       if (!result.accepted) failure = t("skills.catalog_refresh_failed");
-      await refreshSnapshot();
+      await refreshCommittedView();
     } catch {
       await refreshSnapshot().catch(() => undefined);
       failure = t("skills.catalog_refresh_failed");
     } finally {
-      skillRefreshPending.current.delete(key);
-      setSkillRefreshRequests((requests) => ({
-        ...requests,
-        [key]: { busy: false, error: failure },
-      }));
-    }
-  }
-  async function commitSkillSourceMutation(
-    mutation: () => Promise<
-      import("../bridge/contracts.ts").SkillSourceSettingsResult
-    >,
-  ) {
-    // This window owns the latch: navigating away does not cancel a Host write.
-    if (sourceMutationPending.current || bridgeUnavailable) return;
-    sourceMutationPending.current = true;
-    setSourceMutationBusy(true);
-    setSourceMutationError(null);
-    let applied = false;
-    try {
-      const result = await mutation();
-      applied = result.applied;
-      if (!result.applied)
-        setSourceMutationError(t(`skills.sources.failure.${result.reason}`));
-      // Failed commands can also change health and recovery capabilities.
-      await refreshSnapshot();
-    } catch {
-      await refreshSnapshot().catch(() => undefined);
-      setSourceMutationError(
-        t(applied ? "skills.sources.saved_resync" : "skills.sources.uncertain"),
-      );
-    } finally {
-      sourceMutationPending.current = false;
-      setSourceMutationBusy(false);
+      if (generation === bridgeGenerationRef.current) {
+        skillRefreshPending.current = false;
+        setSkillRefreshRequest({ busy: false, error: failure });
+      }
     }
   }
   async function commitSkillMutation(
     mutation: () => Promise<SkillMutationResult>,
   ): Promise<SkillMutationResult> {
-    const result = await mutation();
-    if (result.accepted) await refreshCommittedView();
-    return result;
+    try {
+      return await mutation();
+    } finally {
+      await refreshCommittedView();
+    }
   }
-  async function setSkillEnabled(
-    target:
-      | {
-          scope: "personal";
-        }
-      | {
-          scope: "project";
-          workspaceId: string;
-          expectedWorkspaceEpoch: string;
-        },
+  async function setPersonalSkillEnabled(
     skillPolicyKey: string,
-    state: "inherit" | "enabled" | "disabled",
+    state: "enabled" | "disabled",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ): Promise<SkillEnablementResult> {
     const result = await client.setSkillEnabled(
-      target,
+      { scope: "personal" },
       skillPolicyKey,
       state,
       expectedCatalogRevision,
@@ -2842,12 +4541,26 @@ export default function App() {
     await refreshCommittedView();
     return result;
   }
-  async function commitMcpMutation(
-    mutation: () => Promise<McpMutationResult>,
-  ): Promise<McpMutationResult> {
+  async function commitScheduleMutation<T>(
+    mutation: () => Promise<T>,
+  ): Promise<T> {
     try {
       const result = await mutation();
-      if (result.outcome !== "unchanged") await refreshCommittedView();
+      await refreshCommittedView();
+      return result;
+    } catch (error) {
+      await refreshCommittedView();
+      throw error;
+    }
+  }
+  async function commitMcpMutation<
+    T extends
+      McpMutationResult | { outcome: "failed" | "busy" | "unavailable" },
+  >(mutation: () => Promise<T>): Promise<T> {
+    try {
+      const result = await mutation();
+      if ("desiredGeneration" in result && result.outcome !== "unchanged")
+        await refreshCommittedView();
       return result;
     } catch (error) {
       await refreshSnapshot().catch(() => undefined);
@@ -2864,9 +4577,11 @@ export default function App() {
       throw error;
     }
   }
-  async function applyMcpConfiguration(): Promise<McpConfigurationApplyResult> {
+  async function applyMcpConfiguration(
+    serverId?: string,
+  ): Promise<McpConfigurationApplyResult> {
     try {
-      const result = await client.applyMcpConfiguration();
+      const result = await client.applyMcpConfiguration(serverId);
       await refreshCommittedView();
       return result;
     } catch (error) {
@@ -2900,163 +4615,293 @@ export default function App() {
         return;
     }
   }
-  async function renameTask(task = activeTask) {
+  function closeRenameDialog() {
     if (
+      renameEditor &&
+      !taskPendingScopes.current.has(`task:${renameEditor.taskId}`)
+    ) {
+      setRenameEditor(null);
+    }
+  }
+  async function renameTask() {
+    const editor = renameEditor;
+    const task = editor
+      ? latestSnapshotRef.current?.taskIndex.find(
+          (task) => task.id === editor.taskId,
+        )
+      : null;
+    if (
+      !editor ||
       !task ||
+      task.archived ||
+      task.historyReadOnly ||
+      task.deletionStatus === "deleting" ||
       workbenchMutationDisabled ||
-      task.id in taskPending ||
-      !titleDraft.trim()
+      `task:${task.id}` in taskPending ||
+      renameComposing.current ||
+      !editor.draft.trim()
     )
       return;
     const taskId = task.id;
     const scope = `task:${taskId}`;
     if (!beginTaskPendingOperation(scope, "rename")) return;
+    const generation = bridgeGenerationRef.current;
     try {
       try {
-        await client.renameTask(task.id, titleDraft.trim());
+        await client.renameTask(taskId, editor.draft.trim());
       } catch (error) {
-        if (
-          await reconcileCommandTimeout(error, "operation.task_rename", {
-            scope: "task",
-            taskId,
-          })
-        )
+        if (await refreshAfterTimeout(error)) {
+          const confirmed =
+            latestSnapshotRef.current?.taskIndex.find(
+              (entry) => entry.id === taskId,
+            )?.title === editor.draft.trim();
+          setRenameEditor((current) =>
+            current !== editor
+              ? current
+              : confirmed
+                ? null
+                : { ...editor, message: "task.rename_unconfirmed" },
+          );
           return;
+        }
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus(
-            "task.rename_failed",
-            { scope: "task", taskId },
-            { diagnostic: errorText(error) },
-          ),
+        setRenameEditor((current) =>
+          current === editor
+            ? { ...editor, message: "task.rename_failed" }
+            : current,
         );
         return;
       }
-      setEditingTitle(false);
-      await refreshAfterCommit("task.renamed", "operation.task_rename", {
-        scope: "task",
-        taskId,
-      });
+      setRenameEditor((current) => (current === editor ? null : current));
+      await refreshCommittedView();
     } finally {
-      endTaskPendingOperation(scope);
+      endTaskPendingOperation(scope, generation);
     }
   }
-  async function setArchived(
-    archived: boolean,
-    task: TaskSummary | TaskView | null = activeTask,
-  ) {
+  function publishArchiveResult(taskId: string, archived: boolean) {
+    const task = latestSnapshotRef.current?.taskIndex.find(
+      (entry) => entry.id === taskId,
+    );
+    if (!task || task.archived !== archived) return;
+    if (archived)
+      setArchiveNotice({
+        id: ++archiveNoticeId.current,
+        taskId,
+        kind: "archived",
+      });
+    else
+      setArchiveNotice((current) =>
+        current?.taskId === taskId ? null : current,
+      );
+  }
+  async function setArchived(archived: boolean, task: TaskSummary) {
     if (
-      !task ||
       workbenchMutationDisabled ||
-      task.id in taskPending ||
-      task.activeOperation !== null
+      `task:${task.id}` in taskPending ||
+      task.archiveBlocker !== null
     )
       return;
     const taskId = task.id;
+    const generation = bridgeGenerationRef.current;
     const scope = `task:${taskId}`;
     if (!beginTaskPendingOperation(scope, "archive")) return;
+    const feedbackToken = beginOperationFeedback(`task-archive:${taskId}`, {
+      scope: "task",
+      taskId,
+    });
+    const current = () => generation === bridgeGenerationRef.current;
+    setTaskArchiveErrors((current) => ({ ...current, [taskId]: "" }));
     try {
       try {
         await client.setTaskArchived(task.id, archived);
+        if (!current()) return;
       } catch (error) {
-        if (
-          await reconcileCommandTimeout(
-            error,
-            archived ? "operation.task_archive" : "operation.task_restore",
-            { scope: "task", taskId },
-          )
-        )
+        if (!current()) return;
+        if (await refreshAfterTimeout(error)) {
+          if (!current()) return;
+          publishArchiveResult(taskId, archived);
+          if (
+            latestSnapshotRef.current?.taskIndex.find(
+              (item) => item.id === taskId,
+            )?.archived !== archived
+          ) {
+            setTaskArchiveErrors((current) => ({
+              ...current,
+              [taskId]: t("task.archive_unconfirmed"),
+            }));
+            if (archived)
+              setArchiveNotice({
+                id: ++archiveNoticeId.current,
+                taskId,
+                kind: "unconfirmed",
+              });
+          }
+          settleOperationFeedback(
+            feedbackToken,
+            quietStatus(
+              "task.archive_unconfirmed",
+              { scope: "task", taskId },
+              { diagnostic: errorText(error) },
+            ),
+            snapshot.securityEpoch,
+          );
           return;
+        }
+        if (archived)
+          setArchiveNotice({
+            id: ++archiveNoticeId.current,
+            taskId,
+            kind: "failed",
+          });
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus(
+        if (!current()) return;
+        setTaskArchiveErrors((current) => ({
+          ...current,
+          [taskId]: t(archived ? "task.archive_failed" : "task.restore_failed"),
+        }));
+        settleOperationFeedback(
+          feedbackToken,
+          quietStatus(
             archived ? "task.archive_failed" : "task.restore_failed",
             { scope: "task", taskId },
             { diagnostic: errorText(error) },
           ),
+          snapshot.securityEpoch,
         );
         return;
       }
-      if (archived) setShowArchived(true);
-      await refreshAfterCommit(
-        archived ? "task.archived_status" : "task.restored",
-        archived ? "operation.task_archive" : "operation.task_restore",
-        { scope: "task", taskId },
-      );
+      await refreshCommittedView();
+      if (!current()) return;
+      publishArchiveResult(taskId, archived);
+      settleOperationFeedback(feedbackToken, null);
     } finally {
-      endTaskPendingOperation(scope);
+      endTaskPendingOperation(scope, generation);
     }
   }
-  async function deleteTask(task = activeTask) {
+  async function deleteTask(task = deleteTarget) {
     if (
       !task ||
       workbenchMutationDisabled ||
-      task.id in taskPending ||
-      task.activeOperation !== null ||
-      task.deletionStatus === "deleting" ||
-      (task.lifecycle === "closing" && task.deletionStatus !== "failed")
+      `task:${task.id}` in taskPending ||
+      task.deleteBlocker !== null
     )
       return;
     const taskId = task.id;
     const scope = `task:${taskId}`;
     if (!beginTaskPendingOperation(scope, "delete")) return;
+    const feedbackToken = beginOperationFeedback(`task-delete:${taskId}`, {
+      scope: "task",
+      taskId,
+    });
+    const dialogRevision = deleteDialogRevision.current;
+    const generation = bridgeGenerationRef.current;
+    const current = () =>
+      generation === bridgeGenerationRef.current &&
+      dialogRevision === deleteDialogRevision.current;
+    setDeleteError(null);
     try {
       try {
         await client.deleteTask(task.id);
       } catch (error) {
-        if (
-          await reconcileCommandTimeout(error, "operation.task_delete", {
-            scope: "task",
-            taskId,
-          })
-        )
+        if (await refreshAfterTimeout(error)) {
+          if (current()) setDeleteError("task.delete_unconfirmed");
+          settleOperationFeedback(
+            feedbackToken,
+            quietStatus(
+              "task.delete_unconfirmed",
+              { scope: "task", taskId },
+              { diagnostic: errorText(error) },
+            ),
+            snapshot.securityEpoch,
+          );
           return;
+        }
         await refreshSnapshot().catch(() => undefined);
-        setStatus(
-          attentionStatus(
+        if (current()) setDeleteError("task.delete_failed");
+        settleOperationFeedback(
+          feedbackToken,
+          quietStatus(
             "task.delete_failed",
             { scope: "task", taskId },
             { diagnostic: errorText(error) },
           ),
+          snapshot.securityEpoch,
         );
         return;
       }
-      setConfirmDelete(false);
-      await refreshAfterCommit(
-        "task.delete_requested",
-        "operation.task_delete",
-        {
-          scope: "task",
-          taskId,
-        },
-      );
+      if (current()) setDeleteTargetId(null);
+      settleOperationFeedback(feedbackToken, null);
+      await refreshCommittedView();
     } finally {
-      endTaskPendingOperation(scope);
+      endTaskPendingOperation(scope, generation);
     }
   }
   function selectSearchResult(result: SearchResult) {
+    if (!searchOpen || searchSelection !== null) return;
+    const latest = latestSnapshotRef.current;
+    if (
+      !latest ||
+      !matchesSearchPage(latest) ||
+      !searchWorkbench(latest, searchHostQuery).some(
+        (candidate) => candidate.key === result.key,
+      )
+    ) {
+      setSearchSelectionUnavailable(true);
+      return;
+    }
+    setSearchSelection(result.taskId);
     openTask(result.taskId);
-    setSearchOpen(false);
-    setSearchQuery("");
+  }
+  function searchFocusTarget(...targets: (HTMLElement | null)[]) {
+    return targets.find(
+      (target) =>
+        target?.isConnected &&
+        target !== document.body &&
+        !target.closest("[inert], [hidden]") &&
+        !target.matches(":disabled") &&
+        target.checkVisibility?.({ visibilityProperty: true }) !== false,
+    );
+  }
+  function restoreSearchFocus() {
+    const destination = searchFocusDestination.current;
+    const focused = document.activeElement;
+    if (
+      searchOpen ||
+      destination === "external" ||
+      (focused &&
+        focused !== document.body &&
+        !focused.closest(".search-dialog"))
+    )
+      return;
+    if (destination === "opener") {
+      searchFocusTarget(searchOpener.current, searchButton.current)?.focus({
+        preventScroll: true,
+      });
+    } else if (
+      route === "workbench" &&
+      !settingsOpen &&
+      workbench.activeTaskId === destination.taskId
+    ) {
+      searchFocusTarget(taskStage.current)?.focus({ preventScroll: true });
+    }
   }
   function handleTaskAction(task: TaskSummary, action: TaskMenuAction) {
-    openTask(task.id);
     if (action === "rename") {
-      setTitleDraft(task.title);
-      window.requestAnimationFrame(() => setEditingTitle(true));
+      renameComposing.current = false;
+      openTask(task.id);
+      setRenameEditor({ taskId: task.id, draft: task.title, message: null });
       return;
     }
     if (action === "archive") {
       void setArchived(!task.archived, task);
       return;
     }
-    window.requestAnimationFrame(() => setConfirmDelete(true));
+    requestTaskDeletion(task);
   }
   async function respondUi(payload: UiResponsePayload) {
     const pending = activeTask?.pendingUi;
     if (viewSyncFailed || !bridgeReady || !activeTask || !pending) return;
     const identity = uiRequestIdentity(activeTask.id, pending);
-    const taskId = activeTask.id;
     if (!beginUiResponse(identity)) return;
     try {
       await client.respondUi(
@@ -3065,197 +4910,209 @@ export default function App() {
         pending.requestId,
         payload,
       );
-    } catch (error) {
+    } catch {
       failUiResponse(identity);
-      if (
-        await reconcileCommandTimeout(error, "operation.ui_response", {
-          scope: "task",
-          taskId,
-        })
-      )
-        return;
-      setStatus(
-        attentionStatus(
-          "approval.response_failed",
-          { scope: "task", taskId },
-          { diagnostic: errorText(error) },
-        ),
-      );
       await refreshSnapshot().catch(() => undefined);
       return;
     }
     acceptUiResponse(identity);
-    await refreshAfterCommit(
-      "approval.response_sent",
-      "operation.ui_response",
-      { scope: "task", taskId },
-    );
+    await refreshCommittedView();
   }
-  const outputEditAudience = attachmentAudience.current;
-  function prepareOutputEdit(
-    taskId: string,
-    runId: string,
-    outputId: string,
-  ): OutputEditResult {
-    const current = outputEditContext.current;
+  const fileReferenceAudience = attachmentAudience.current;
+  const fileReferenceAllowed =
+    taskCanCompose &&
+    !newTaskDraftActive &&
+    snapshot.capabilities.attachments.enabled;
+  const filesInConversation = useCallback(
+    () =>
+      activeTask
+        ? conversationFiles(
+            activeTask,
+            workspaceFilesAvailable ? panelWorkspace : null,
+          )
+        : [],
+    [activeTask, workspaceFilesAvailable, panelWorkspace],
+  );
+
+  async function chooseConversationFile(
+    file: ConversationFile,
+    detail: string,
+    signal?: AbortSignal,
+  ): Promise<FileReferenceResult> {
+    const current = taskDraftActionContext.current;
     if (
-      current.audience !== outputEditAudience ||
-      !current.allowed ||
-      current.task?.id !== taskId ||
-      composerDraftScopeRef.current !== `task:${taskId}`
+      signal?.aborted ||
+      !conversationFileReferable(file, {
+        allowed: current.allowed,
+        task: current.task,
+        workspaces: current.workspaces,
+        current: current.audience === fileReferenceAudience,
+        scope: composerDraftScopeRef.current,
+      })
     )
       return "edit_unavailable";
-    const output = current.task.runs
-      .find((run) => run.id === runId)
-      ?.outputs.find((record) => record.id === outputId);
-    if (!output || output.redacted) return "edit_unavailable";
-    const draft = taskDrafts.currentDraft(taskId);
-    if (!draft) return "edit_unavailable";
-    const prepared = prepareOutputEditDraft(
-      draft,
-      t("outputs.edit_reference", { path: JSON.stringify(output.displayPath) }),
-    );
-    if (prepared.kind === "preserved") return "edit_draft_busy";
-    if (prepared.kind === "too_long") return "edit_too_long";
-    if (!taskDrafts.commitDraft(taskId, prepared.draft))
-      return "edit_unavailable";
-    composerDraftRef.current = prepared.draft;
+    const reports = attachmentErrorReports.current;
+    if (!(await addAttachments(file.source, { file, detail }, signal)))
+      // One place says why: the Composer, when it has already shown the
+      // reason the attachment could not be added.
+      return signal?.aborted
+        ? "cancelled"
+        : attachmentErrorReports.current !== reports
+          ? "edit_reported"
+          : "edit_unavailable";
     window.requestAnimationFrame(() => {
-      const latest = outputEditContext.current;
       if (
-        latest.audience === outputEditAudience &&
-        latest.allowed &&
-        latest.task?.id === taskId
-      ) {
-        const input = composer.current;
-        input?.focus();
-        input?.setSelectionRange(input.value.length, input.value.length);
-      }
+        taskDraftActionContext.current.audience === fileReferenceAudience &&
+        taskDraftActionContext.current.allowed
+      )
+        composer.current?.focus();
     });
     return "edit_prepared";
   }
-  function prepareRetry(input: RunInputView) {
-    if (!activeTask || !taskCanCompose) return;
+  function prepareFileReference(
+    target: FileTarget,
+    path: string,
+    signal?: AbortSignal,
+  ) {
+    return chooseConversationFile(
+      workspaceConversationFile(target, path),
+      path,
+      signal,
+    );
+  }
+  const prepareFileReferenceRef = useRef(prepareFileReference);
+  prepareFileReferenceRef.current = prepareFileReference;
+  const fileMenuHandler = useMemo<FileMenuHandler>(
+    () => ({
+      connected: !bridgeUnavailable,
+      canReference: fileReferenceAllowed,
+      perform: (file, action, signal) =>
+        performFileMenuAction(
+          file,
+          action,
+          signal,
+          runFileAction,
+          prepareFileReferenceRef.current,
+        ),
+    }),
+    [bridgeUnavailable, fileReferenceAllowed, runFileAction],
+  );
+  function prepareRetry(input: RunInputView, taskId: string, runId: string) {
+    const current = taskDraftActionContext.current;
+    const task = current.task;
+    const run = task?.runs.at(-1);
+    if (
+      !current.allowed ||
+      !current.prepareRunInput ||
+      task?.id !== taskId ||
+      composerDraftScopeRef.current !== `task:${taskId}` ||
+      run?.id !== runId ||
+      run.input !== input ||
+      !run.terminal?.feedback.offerInputPreparation ||
+      input.redacted
+    )
+      return;
+    const draft = composerDraftRef.current;
+    const audience = current.audience;
+    const focusPreparedInput = () =>
+      window.requestAnimationFrame(() => {
+        if (attachmentAudience.current === audience) composer.current?.focus();
+      });
     if (input.kind === "skill") {
-      if (composerDraftHasContent(composerDraft)) {
-        setStatus(
+      if (composerDraftHasContent(draft)) {
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           quietStatus("run.draft_preserved", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
       } else {
         const reusable = composerDraftFromRunInput(input);
         if (reusable) {
           updateComposerDraft(reusable);
-          setStatus(
+          observeLocalFeedback(
+            `prepare-retry:${taskId}`,
             quietStatus("run.retry_prepared", {
               scope: "task",
-              taskId: activeTask.id,
+              taskId,
             }),
           );
         } else {
-          setStatus(
+          observeLocalFeedback(
+            `prepare-retry:${taskId}`,
             attentionStatus("mutation.reason.stale_catalog", {
               scope: "task",
-              taskId: activeTask.id,
+              taskId,
             }),
           );
         }
       }
+      focusPreparedInput();
       return;
     }
     if (input.kind === "multimodal") {
-      if (composerDraftHasContent(composerDraft)) {
-        setStatus(
+      if (composerDraftHasContent(draft)) {
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           quietStatus("run.draft_preserved", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
       } else {
         const reusable = composerDraftFromRunInput(input);
         if (reusable) updateComposerDraft(reusable);
-        setStatus(
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           quietStatus("run.retry_prepared", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
       }
-      window.requestAnimationFrame(() => composer.current?.focus());
+      focusPreparedInput();
       return;
     }
-    const prepared = prepareRetryDraft(composerDraft, input.text);
+    const prepared = prepareRetryDraft(draft, input.text);
     switch (prepared.kind) {
       case "prepared":
         updateComposerDraft(prepared.draft);
-        setStatus(
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           quietStatus("run.retry_prepared", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
         break;
       case "preserved":
-        setStatus(
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           quietStatus("run.draft_preserved", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
         break;
       case "too_long":
-        setStatus(
+        observeLocalFeedback(
+          `prepare-retry:${taskId}`,
           attentionStatus("run.retry_too_long", {
             scope: "task",
-            taskId: activeTask.id,
+            taskId,
           }),
         );
         break;
     }
-    window.requestAnimationFrame(() => composer.current?.focus());
+    focusPreparedInput();
   }
-  async function refreshAfterCommit(
-    success: MessageId,
-    operation: MessageId,
-    audience: StatusAudience,
-  ) {
-    try {
-      await refreshSnapshot();
-      setStatus(quietStatus(success, audience));
-    } catch (error) {
-      setStatus(
-        attentionStatus("view.refresh_after_commit_failed", audience, {
-          values: { operation: t(operation) },
-          diagnostic: errorText(error),
-        }),
-      );
-    }
-  }
-  async function reconcileCommandTimeout(
-    error: unknown,
-    operation: MessageId,
-    audience: StatusAudience,
-  ) {
+  async function refreshAfterTimeout(error: unknown) {
     if (!(error instanceof BridgeCommandTimeoutError)) return false;
-    try {
-      await refreshSnapshot();
-      setStatus(
-        quietStatus("command.timeout_reconciled", audience, {
-          values: { operation: t(operation) },
-        }),
-      );
-    } catch {
-      setStatus(
-        attentionStatus("command.timeout_sync_failed", audience, {
-          values: { operation: t(operation) },
-        }),
-      );
-    }
+    await refreshCommittedView();
     return true;
   }
-  const connectionShellStatus = statuses.connection;
+  const connectionShellStatus = statuses.entries.connection;
   const connectionFailure = connectionFailurePresentation(
     connectionShellStatus,
   );
@@ -3298,22 +5155,22 @@ export default function App() {
     newTaskDraftActive,
     bridgeUnavailable,
     taskMutationDisabled,
-    task: activeTask
-      ? {
-          lifecycleOpen: activeTask.lifecycle === "open",
-          continuationAvailable: activeTask.continuationAvailable,
-          archived: activeTask.archived,
-          activeOperation: taskOperationInFlight,
-          hasFinalizedRun: activeTask.runs.length > 0,
-        }
-      : null,
+    task: activeTask,
   });
-  const commandBarStatus = selectCommandBarStatus(statuses, {
-    route,
-    settingsOpen,
-    workspaceId: composerWorkspaceId ?? null,
-    taskId: activeTask?.id ?? null,
-  });
+  const commandBarFeedback = selectCommandBarFeedback(statuses);
+  if (
+    connectionBusy &&
+    connectionShellStatus &&
+    !commandBarFeedback.includes(connectionShellStatus)
+  )
+    commandBarFeedback.unshift(connectionShellStatus);
+  const commandBarStatus = commandBarFeedback[0] ?? null;
+  const accountFeedbackEntries = Object.values(statuses.entries).flatMap(
+    (entry) =>
+      entry && entry.audience.scope === "account" && !entry.dismissed
+        ? [entry]
+        : [],
+  );
   const visibleSubmissions = localSubmissions.filter(
     (entry) =>
       (newTaskDraftActive
@@ -3346,27 +5203,35 @@ export default function App() {
             </p>
             {entry.reason && (
               <p className="projection-note">
-                {t(mutationReasonMessageId(entry.reason))}
+                {t(mutationReasonMessageId(entry.reason), {
+                  task:
+                    snapshot.taskIndex.find(
+                      (task) => task.id === entry.blockingTaskId,
+                    )?.title ||
+                    entry.blockingTaskId ||
+                    "",
+                })}
               </p>
             )}
-            {(entry.state === "failed" ||
-              entry.state === "unknown" ||
-              entry.state === "cancelled") && (
+            {(entry.state === "failed" || entry.state === "cancelled") && (
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  if (!composerDraftHasContent(composerDraftRef.current))
+                  if (!composerDraftHasContent(composerDraftRef.current)) {
                     updateComposerDraft(
-                      entry.draft.kind === "multimodal"
-                        ? {
-                            kind: "text",
-                            text: entry.draft.text,
-                            attachmentsReloadRequired: true,
-                          }
+                      entry.draft.kind === "multimodal" && !entry.reusableDraft
+                        ? draftWithoutAttachments(entry.draft, true)
                         : entry.draft,
                     );
+                    if (entry.reusableDraft)
+                      setLocalSubmissions((items) =>
+                        items.filter(
+                          (item) => item.operationId !== entry.operationId,
+                        ),
+                      );
+                  }
                 }}
               >
                 {t("run.prepare_retry")}
@@ -3375,11 +5240,18 @@ export default function App() {
           </>
         }
       >
-        <div className="task-input-copy">
-          {entry.draft.kind === "skill"
-            ? `/${entry.draft.invocationName} ${entry.draft.argumentValues.join(" ")}`
-            : entry.draft.text}
-        </div>
+        {entry.draft.kind === "skill" ? (
+          <SkillMessageBody skill={entry.draft} />
+        ) : entry.draft.kind === "multimodal" && entry.draft.skill ? (
+          <SkillMessageBody
+            skill={{
+              ...entry.draft.skill,
+              argumentValues: entry.draft.text ? [entry.draft.text] : [],
+            }}
+          />
+        ) : (
+          <div className="task-input-copy">{entry.draft.text}</div>
+        )}
         {entry.draft.kind === "multimodal" &&
           entry.draft.attachments.map((attachment) => (
             <p key={attachment.token}>{attachment.displayName}</p>
@@ -3390,12 +5262,244 @@ export default function App() {
   const pendingMessages = localReadingInputs.length ? (
     <>{localReadingInputs.map((item) => item.content)}</>
   ) : null;
+  const currentStopFeedback = stopFeedback.find((entry) =>
+    newTaskDraftActive
+      ? entry.scope === composerDraftScope
+      : entry.taskId === activeTask?.id,
+  );
+  const stopRequestPending = stopFeedbackController.current.pending(
+    composerDraftScope,
+    newTaskDraftActive ? null : activeTask,
+  );
+  const workspaceSelectionFeedback =
+    statuses.entries[`workspace:selection:${composerDraftScope}`];
+  const addProjectFeedback = statuses.entries["workspace:add-project"];
+  const taskOperationFeedback = Object.values(statuses.entries).filter(
+    (entry) =>
+      entry?.local &&
+      !entry.key.startsWith("task:project:") &&
+      entry.audience.scope === "task" &&
+      entry.audience.taskId === activeTask?.id,
+  );
+  const composerCatalogFeedback =
+    statuses.entries[`composer-catalog:${composerDraftScope}`];
+  const modelsCatalogFeedback = statuses.entries["models:catalog"];
+  function renderProjectFeedback(task: TaskSummary) {
+    const entry = statuses.entries[`task:project:${task.id}`];
+    return entry?.tone === "attention" && !entry.dismissed ? (
+      <p role="status" className="task-list-empty">
+        {t(entry.id, entry.values)}
+      </p>
+    ) : null;
+  }
+  const historyTaskId = newTaskDraftActive ? null : activeTask?.id;
+  function composerHistoryIsCurrent() {
+    const latest = latestSnapshotRef.current;
+    return Boolean(
+      historyTaskId &&
+      composerDraftScopeRef.current === composerDraftScope &&
+      bridgeGenerationRef.current === bridgeGeneration &&
+      latest?.securityEpoch === snapshot.securityEpoch &&
+      latest?.historyEpoch === snapshot.historyEpoch &&
+      latest?.taskIndex.some(
+        (task) =>
+          task.id === historyTaskId &&
+          !task.archived &&
+          task.lifecycle === "open" &&
+          task.deletionStatus !== "deleting",
+      ),
+    );
+  }
+  const composerInputHistory =
+    historyTaskId && !bridgeUnavailable
+      ? {
+          currentDraft: () =>
+            composerHistoryIsCurrent()
+              ? taskDrafts.currentDraft(historyTaskId)
+              : null,
+          commitDraft: (draft: ComposerDraft) =>
+            composerHistoryIsCurrent() &&
+            taskDrafts.commitDraft(historyTaskId, draft),
+          load: () => {
+            const initial = latestSnapshotRef.current;
+            const draft = taskDrafts.currentDraft(historyTaskId);
+            if (!initial || !draft)
+              return Promise.reject(new Error("Input history unavailable"));
+            return inputHistoryReader.load(
+              initial,
+              historyTaskId,
+              (scope) => client.fetchSnapshot(scope),
+              () =>
+                composerHistoryIsCurrent() &&
+                taskDrafts.currentDraft(historyTaskId) === draft,
+            );
+          },
+        }
+      : undefined;
+  const handoffStatus =
+    handoffNotice ??
+    (handoff?.pendingWorkspace
+      ? "handoff.pending"
+      : !outgoingDraft
+        ? "handoff.quote_failed"
+        : handoff && !composerWorkspace
+          ? "handoff.workdir"
+          : null);
+  const originalMessage = handoff?.originalMessage;
+  const composerLocked = Boolean(
+    handoffLocked ||
+    (selectedTaskSummary &&
+      (selectedTaskSummary.archived ||
+        selectedTaskSummary.deletionStatus === "deleting" ||
+        selectedTaskSummary.lifecycle === "closing")),
+  );
   const composerFooter = (
     <>
+      {activeTask?.sessionCloseRetryAvailable && (
+        <div>
+          <p className="projection-note" role="status">
+            {t("input.session_close_failed")}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={bridgeUnavailable}
+            onClick={() =>
+              void retryFailedSessionClose(
+                activeTask.id,
+                activeTask.binding.epoch,
+              )
+            }
+          >
+            {t("input.retry_session_close")}
+          </Button>
+        </div>
+      )}
+      {activeTask?.lifecycle === "open" && activeTask.modelInputBlocker && (
+        <div>
+          <p className="projection-note" role="status">
+            {t(mutationReasonMessageId(activeTask.modelInputBlocker))}
+          </p>
+          {activeTask.modelInputBlocker === "models_catalog_failed" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={bridgeUnavailable}
+              onClick={() => runModelSetupAction("refresh")}
+            >
+              {t("input.retry_models_catalog")}
+            </Button>
+          )}
+        </div>
+      )}
+      {[
+        ...taskOperationFeedback,
+        composerCatalogFeedback,
+        modelsCatalogFeedback,
+      ].map((entry) =>
+        entry && entry.tone === "attention" && !entry.dismissed ? (
+          <FeedbackNotice
+            key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
+            title={t(entry.id, entry.values)}
+            detailsLabel={t("feedback.details")}
+            dismissLabel={t("feedback.dismiss")}
+            onDismiss={() => {
+              updateFeedbackState((current) =>
+                dismissFeedback(current, entry.key, entry.cycle),
+              );
+              window.requestAnimationFrame(() => composer.current?.focus());
+            }}
+          />
+        ) : null,
+      )}
+      {currentStopFeedback &&
+        !(
+          stopRequestPending &&
+          currentStopFeedback.runId === activeTask?.currentRunId &&
+          activeTask?.currentRunPhase
+        ) && (
+          <p className="projection-note task-stop-feedback" role="status">
+            {t(
+              currentStopFeedback.phase === "requesting" ||
+                currentStopFeedback.phase === "awaiting"
+                ? "run.activity.requesting_stop"
+                : currentStopFeedback.phase === "failed"
+                  ? "run.stop_failed"
+                  : "run.stop_unconfirmed",
+            )}
+          </p>
+        )}
       {activeTask && (
         <ConversationContext key={activeTask.id} context={activeTask.context} />
       )}
+      {handoffStatus && (
+        <div className="inbox-handoff-row" role="status">
+          {t(handoffStatus)}
+          {handoff?.pendingWorkspace && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={handoffBusy || bridgeUnavailable}
+              onClick={() => void reconcileDraft()}
+            >
+              {t("handoff.check")}
+            </Button>
+          )}
+        </div>
+      )}
       <ComposerFooter
+        contextHeader={
+          handoff && (
+            <>
+              <div className="composer-task-source">
+                <span>{t("handoff.source_task")}</span>
+                {handoff.title && (
+                  <span
+                    className="composer-task-source-title"
+                    title={handoff.title}
+                  >
+                    {handoff.title}
+                  </span>
+                )}
+                <span>
+                  {t("inbox.item_number", { id: handoff.source.canonical })}
+                </span>
+                {originalMessage && (
+                  <label className="composer-source-quote">
+                    <input
+                      type="checkbox"
+                      checked={originalMessage.included}
+                      disabled={handoffLocked || !taskCanCompose}
+                      onChange={(event) => {
+                        try {
+                          rememberHandoff({
+                            ...handoff,
+                            originalMessage: {
+                              ...originalMessage,
+                              included: event.currentTarget.checked,
+                            },
+                          });
+                          setHandoffNotice(null);
+                        } catch {
+                          setHandoffNotice("handoff.store_failed");
+                        }
+                      }}
+                    />
+                    {t("handoff.quote")}
+                  </label>
+                )}
+              </div>
+              {originalMessage?.included && (
+                <blockquote className="composer-source-preview">
+                  {originalMessage.quote}
+                </blockquote>
+              )}
+            </>
+          )
+        }
+        modelTriggerRef={composerModelTrigger}
         textareaRef={composer}
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={
@@ -3425,25 +5529,50 @@ export default function App() {
         unavailable={Boolean(
           activeTask &&
           activeTask.lifecycle === "open" &&
-          !activeTask.continuationAvailable,
+          !activeTask.modelInputBlocker &&
+          !activeTask.continuationAvailable &&
+          (activeTask.continuationUnavailableReason !== "runtime_unavailable" ||
+            !activeTask.inputAcceptance.available),
         )}
         unavailableReason={activeTask?.continuationUnavailableReason ?? null}
-        draft={composerDraft}
-        draftScope={`${bridgeGeneration}:${composerDraftScope}`}
+        draft={currentComposerDraft}
+        draftScope={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}:${composerDraftScope}`}
+        inputHistory={composerInputHistory}
+        referenceFiles={fileReferenceAllowed ? filesInConversation : undefined}
+        onChooseReference={(file, detail) =>
+          void chooseConversationFile(file, detail)
+        }
+        onLoadEarlierFiles={
+          nextHistoryCursor && !historyLoading
+            ? () => {
+                if (activeTask) {
+                  const goal = earlierHistoryGoal(
+                    snapshot,
+                    activeTask.id,
+                    nextHistoryCursor,
+                  );
+                  if (goal) retainTaskHistory(goal.taskId, goal.oldestRunId);
+                }
+              }
+            : undefined
+        }
+        loadingEarlierFiles={historyLoading}
         attachmentsEnabled={snapshot.capabilities.attachments.enabled}
         attachmentMaxFileBytes={snapshot.capabilities.attachments.maxFileBytes}
         attachmentBusy={attachmentBusy}
+        pendingFiles={
+          attachmentView === "adding" &&
+          attachmentOperation.current?.scope === composerDraftScope
+            ? attachmentOperation.current.pendingFiles
+            : undefined
+        }
         attachmentCancelling={attachmentView === "cancelling"}
         attachmentRemoving={attachmentRemoving}
         attachmentError={attachmentError}
         attachmentModelWarning={attachmentModelWarning}
         skillCatalog={skillCatalog}
         slashCommands={slashCommands}
-        composeDisabled={Boolean(
-          selectedTaskSummary &&
-          (selectedTaskSummary.archived ||
-            selectedTaskSummary.deletionStatus !== "idle"),
-        )}
+        composeDisabled={composerLocked}
         attachmentActionsDisabled={bridgeUnavailable}
         canSubmit={canSubmit}
         runInFlight={Boolean(taskCanCompose && taskOperationInFlight)}
@@ -3452,47 +5581,59 @@ export default function App() {
           composerWorkspace &&
           composerWorkspace.authorization !== "available",
         )}
-        workspaceMissing={Boolean(!newTaskDraftActive && !composerWorkspace)}
         workspaceLabel={
-          newTaskDraftActive && !composerWorkspace
-            ? t("workspace.default_directory")
-            : composerWorkspace
-              ? workspaceDirectoryLabel(
-                  composerWorkspace,
-                  t("workspace.default_directory"),
-                )
-              : t("workspace.none")
+          composerWorkspace?.displayName || composerWorkspaceTitle
         }
-        workspaceTitle={
-          newTaskDraftActive && !composerWorkspace
-            ? t("workspace.default_directory")
-            : composerWorkspace
-              ? workspaceDirectoryLabel(
-                  composerWorkspace,
-                  t("workspace.default_directory"),
-                )
-              : t("workspace.none")
+        workspaceTitle={composerWorkspaceTitle}
+        workspaceDiagnostic={composerCatalogFeedback?.diagnostic}
+        workspaceNotice={
+          workspaceSelectionFeedback?.tone === "attention" &&
+          !workspaceSelectionFeedback.dismissed ? (
+            <div
+              className="composer-workspace-notice"
+              key={workspaceSelectionFeedback.cycle}
+            >
+              <p>
+                {t(
+                  workspaceSelectionFeedback.id,
+                  workspaceSelectionFeedback.values,
+                )}
+              </p>
+              {workspaceSelectionFeedback.id !==
+                "workspace.selection_capacity" &&
+                workspaceSelectionFeedback.id !==
+                  "workspace.directory_capacity" &&
+                workspaceSelectionFeedback.diagnostic && (
+                  <details>
+                    <summary>{t("feedback.details")}</summary>
+                    <pre>{workspaceSelectionFeedback.diagnostic}</pre>
+                  </details>
+                )}
+            </div>
+          ) : undefined
         }
         workspaceOptions={[
           {
             id: automaticWorkspaceOptionId,
-            label: t("workspace.default_directory"),
+            label: t("workspace.automatic_directory"),
+            triggerLabel: t("workspace.select"),
             authorization: "available" as const,
-            disabled: !snapshot.capabilities.automaticWorkspaces,
+            disabled:
+              Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
-          ...manualWorkspaces.map((workspace) => ({
+          ...projects.map((workspace) => ({
             id: workspace.id,
-            label: workspace.canonicalRoot,
-            description: workspace.displayName || undefined,
+            label: workspace.displayName || workspace.canonicalRoot,
             authorization: workspace.authorization,
           })),
         ]}
         selectedWorkspaceOptionId={
           newTaskDraftActive
-            ? (composerWorkspace?.id ?? automaticWorkspaceOptionId)
+            ? (draftDirectoryId ?? automaticWorkspaceOptionId)
             : ""
         }
-        workspaceEditable={newTaskDraftActive && !taskIdentityPending}
+        workspaceEditable={newTaskDraftActive}
+        workspaceSelectionPending={taskIdentityPending || handoffLocked}
         modelLabel={
           newTaskDraftActive
             ? setupNotice?.action === "start" &&
@@ -3515,10 +5656,13 @@ export default function App() {
         }
         modelEditable={
           newTaskDraftActive
-            ? newTaskModelState.editable && !taskIdentityPending
+            ? newTaskModelState.editable &&
+              !taskIdentityPending &&
+              !handoffLocked
             : taskModelPolicy.showsSelector
         }
         modelSelectionDisabled={
+          handoffLocked ||
           bridgeUnavailable ||
           (newTaskDraftActive
             ? newTaskModelState.options.length === 0
@@ -3540,7 +5684,7 @@ export default function App() {
               : activeTask?.modelIntent?.state === "outcome_unknown"
                 ? t("mutation.reason.persistence_outcome_unknown")
                 : newTaskDraftActive
-                  ? t("settings.new_task_model_help")
+                  ? undefined
                   : t(
                       taskModelPolicy.selectable &&
                         taskModelOptions.length === 0
@@ -3551,23 +5695,34 @@ export default function App() {
                     )
         }
         modelNotice={
-          setupNotice && (
-            <ModelSetupNotice
-              notice={setupNotice}
-              disabled={
-                bridgeUnavailable ||
-                accountBusy ||
-                executionBusy ||
-                accountCancelBusy
-              }
-              onAction={runModelSetupAction}
-              onChooseSetup={
-                setupNotice.action === "login" && customProvidersAvailable
-                  ? openModelSetup
-                  : undefined
-              }
-            />
-          )
+          <>
+            {setupNotice && (
+              <ModelSetupNotice
+                notice={setupNotice}
+                disabled={
+                  bridgeUnavailable ||
+                  accountBusy ||
+                  executionBusy ||
+                  accountCancelBusy ||
+                  (setupNotice.action === "confirm" &&
+                    !snapshot.account.actions.retry)
+                }
+                onAction={runModelSetupAction}
+                onChooseSetup={
+                  setupNotice.action === "login" && customProvidersAvailable
+                    ? openModelSetup
+                    : undefined
+                }
+              />
+            )}
+            {customModelsNotice && (
+              <ModelSetupNotice
+                notice={customModelsNotice}
+                disabled={bridgeUnavailable || executionBusy}
+                onAction={runModelSetupAction}
+              />
+            )}
+          </>
         }
         actionDisabled={workbenchMutationDisabled || workspaceBusy}
         stopAction={
@@ -3575,6 +5730,7 @@ export default function App() {
         }
         stopDisabled={
           bridgeUnavailable ||
+          stopRequestPending ||
           Boolean(activeTask && activeTask.id in cancelPending) ||
           Boolean(
             activeTask?.currentRunPhase === "stopping" &&
@@ -3593,11 +5749,11 @@ export default function App() {
             !settingsOpen &&
             !searchOpen
           )
-            void addAttachments({ files });
+            void addAttachments({ kind: "file_bytes", files });
         }}
         onPasteImages={(files) => {
           if (route === "workbench" && !settingsOpen && !searchOpen)
-            void addAttachments({ files });
+            void addAttachments({ kind: "file_bytes", files });
         }}
         onCancelAttachments={
           attachmentOperation.current && attachmentView === "adding"
@@ -3610,6 +5766,15 @@ export default function App() {
             : undefined
         }
         onRemoveAttachment={(token) => void removeAttachment(token)}
+        loadAttachmentThumbnail={loadAttachmentThumbnail}
+        securityEpoch={snapshot.securityEpoch}
+        onOpenAttachment={(attachment, opener) => {
+          attachmentViewerOpener.current = opener;
+          setAttachmentViewer({
+            media: { kind: "draftAttachment", token: attachment.token },
+            name: attachment.displayName,
+          });
+        }}
         onSubmit={() => void submitRun()}
         onStop={() => void cancelRun()}
         onSlashCommand={runSlashCommand}
@@ -3621,7 +5786,18 @@ export default function App() {
             const option = newTaskModelState.options.find(
               (candidate) => candidate.selectionId === id,
             );
-            if (option) setNewTaskRequestedModel(option.modelRef);
+            if (option && beginDraftContextChange()) {
+              retireUnknownDraftSubmission();
+              if (handoff) {
+                try {
+                  rememberHandoff({ ...handoff, model: option.modelRef });
+                } catch {
+                  setHandoffNotice("handoff.store_failed");
+                  return;
+                }
+              }
+              setNewTaskRequestedModel(option.modelRef);
+            }
             return;
           }
           void selectModelForTask(id);
@@ -3630,7 +5806,7 @@ export default function App() {
     </>
   );
   const activePreview =
-    taskPanel.activeTab?.kind === "preview"
+    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
       ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
       : undefined;
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
@@ -3644,19 +5820,27 @@ export default function App() {
   const activePanelView = taskPanel.activeTab
     ? taskPanelViews.stateFor(taskPanel.activeTab.tabId)
     : null;
+  const previewTarget = activePreview?.target;
   const previewMatchesTarget =
-    panelTarget.kind === "preview" &&
-    activePreview !== undefined &&
-    panelTarget.taskId === activePreview.taskId &&
-    panelTarget.runId === activePreview.runId &&
-    panelTarget.referenceId === activePreview.reference.id;
+    panelTarget.kind !== "empty" &&
+    previewTarget !== undefined &&
+    panelTarget.taskId === previewTarget.taskId &&
+    ((panelTarget.kind === "preview" &&
+      previewTarget.kind === "reference" &&
+      panelTarget.runId === previewTarget.runId &&
+      panelTarget.referenceId === previewTarget.fileReferenceId) ||
+      (panelTarget.kind === "workspace" &&
+        previewTarget.kind === "workspace" &&
+        panelTarget.workspaceId === previewTarget.workspaceId &&
+        panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
+        panelTarget.path === previewTarget.path));
   const reviewMatchesTarget =
     panelTarget.kind === "review" &&
     fileChanges.kind !== "closed" &&
     panelTarget.taskId === fileChanges.taskId &&
     panelTarget.runId === fileChanges.runId;
   const pendingLocator =
-    panelTask?.pendingUi && taskSignals(panelTask).attention ? (
+    panelTask?.pendingUi && panelTask.signal === "attention" ? (
       <button
         type="button"
         className="task-attention-locator focus-ring"
@@ -3673,10 +5857,28 @@ export default function App() {
       ? t("task_panel.title")
       : panelTarget.kind === "review"
         ? t("file_changes.review")
-        : previewMatchesTarget && filePreviewViewState
-          ? filePreviewViewState.selected.displayPath
-          : t("file_preview.title");
-  return (
+        : panelTarget.kind === "outputs"
+          ? t("outputs.title")
+          : previewMatchesTarget && filePreviewViewState
+            ? filePreviewViewState.selected.displayPath
+            : t("file_preview.title");
+  const updateControls: UpdateControls = {
+    disabled: bridgeUnavailable,
+    generation: bridgeGeneration,
+    check: async () => {
+      const result = await client.checkUpdates();
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
+    download: async (version) => {
+      const result = await client.openUpdateDownload(version);
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
+    website: async () =>
+      (await client.openUpdateWebsite()).outcome === "opened",
+  };
+  const shell = (
     <AppShell
       taskTitle={
         settingsOpen
@@ -3692,46 +5894,6 @@ export default function App() {
       contextVisible={
         !settingsOpen && route === "workbench" && activeTask !== null
       }
-      contextContent={
-        !settingsOpen && route === "workbench" && activeTask && editingTitle ? (
-          <form
-            className="commandbar-task-editor"
-            data-native-window-drag-exclude=""
-            onSubmit={(event) => {
-              event.preventDefault();
-              void renameTask();
-            }}
-          >
-            <input
-              autoFocus
-              maxLength={120}
-              value={titleDraft}
-              aria-label={t("task.rename")}
-              placeholder={t("task.item", { id: activeTask.id })}
-              onChange={(event) => setTitleDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Escape") return;
-                event.preventDefault();
-                setEditingTitle(false);
-              }}
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!titleDraft.trim() || taskMutationDisabled}
-            >
-              {t("common.save")}
-            </Button>
-            <button
-              type="button"
-              className="text-button focus-ring"
-              onClick={() => setEditingTitle(false)}
-            >
-              {t("common.cancel")}
-            </button>
-          </form>
-        ) : undefined
-      }
       headerActions={
         !settingsOpen && route === "workbench" ? (
           <>
@@ -3741,126 +5903,245 @@ export default function App() {
                 key={activeTask.id}
                 task={activeTask}
                 models={snapshot.models}
+                workspaceDirectory={
+                  <WorkspaceDirectoryFact
+                    workspace={composerWorkspace}
+                    disabled={workbenchMutationDisabled}
+                    onOpen={
+                      composerWorkspace
+                        ? () =>
+                            client.openWorkspace(
+                              composerWorkspace.id,
+                              composerWorkspace.epoch,
+                            )
+                        : undefined
+                    }
+                  />
+                }
+                workspaceDiagnostic={composerCatalogFeedback?.diagnostic}
                 permissionProfilesEnabled={
                   snapshot.capabilities.permissionProfiles
                 }
                 triggerRef={taskInformationTrigger}
+                diagnostics={
+                  taskOperationFeedback.some((entry) => entry?.diagnostic) ||
+                  currentStopFeedback?.diagnostic ? (
+                    <DiagnosticDisclosure
+                      label={t("task.operation_diagnostics")}
+                    >
+                      {currentStopFeedback?.diagnostic && (
+                        <pre className="feedback-notice-details">
+                          {currentStopFeedback.diagnostic}
+                        </pre>
+                      )}
+                      {taskOperationFeedback.map((entry) =>
+                        entry?.diagnostic ? (
+                          <pre
+                            className="feedback-notice-details"
+                            key={entry.key}
+                          >
+                            {entry.diagnostic}
+                          </pre>
+                        ) : null,
+                      )}
+                    </DiagnosticDisclosure>
+                  ) : null
+                }
               />
             )}
           </>
         ) : null
       }
-      onSearch={() => setSearchOpen(true)}
+      onSearch={openGlobalSearch}
+      onNewTask={showingNewTaskDraft ? undefined : beginNewTask}
+      newTaskDisabled={bridgeUnavailable}
+      searchButtonRef={searchButton}
+      taskStageRef={taskStage}
+      taskStageLabel={
+        route === "workbench" && selectedTaskSummary
+          ? activeTaskTitle
+          : undefined
+      }
       attentionNotice={
-        connectionBusy
-          ? t("connection.sync_retrying")
-          : commandBarStatus
-            ? t(commandBarStatus.id, commandBarStatus.values)
-            : null
+        commandBarFeedback.length > 1
+          ? t("feedback.open", { count: String(commandBarFeedback.length) })
+          : connectionBusy
+            ? t("connection.sync_retrying")
+            : commandBarStatus
+              ? commandBarStatus.audience.scope === "account"
+                ? t("feedback.account")
+                : t(commandBarStatus.id, commandBarStatus.values)
+              : null
+      }
+      attentionAnnouncement={
+        statuses.announcement
+          ? {
+              key: statuses.announcement.sequence,
+              text: t(
+                statuses.announcement.status.id,
+                statuses.announcement.status.values,
+              ),
+            }
+          : null
       }
       attentionBusy={connectionBusy}
       attentionContent={
-        connectionBusy ? (
-          <p>{t("connection.sync_retrying")}</p>
-        ) : commandBarStatus?.audience.scope === "connection" ? (
-          <>
-            <p>{t(connectionFailure.helpId)}</p>
-            {connectionRetryable && (
+        <div className="feedback-list">
+          {commandBarFeedback.map((entry) =>
+            entry.audience.scope === "account" ? (
               <Button
+                key={entry.key}
                 type="button"
                 variant="secondary"
                 size="sm"
-                onClick={() => void retryViewSynchronization()}
+                onClick={() => openSettings("account")}
               >
-                {t("connection.retry_sync")}
+                {t("feedback.account")}
               </Button>
-            )}
-            {connectionShellStatus?.diagnostic && (
-              <details className="connection-diagnostic">
-                <summary className="focus-ring">
-                  {t("connection.details")}
-                </summary>
-                <p>
-                  {connectionShellStatus.sourceId
-                    ? `${t(connectionShellStatus.sourceId)}: `
-                    : ""}
-                  {connectionShellStatus.diagnostic}
-                </p>
-              </details>
-            )}
-          </>
-        ) : undefined
+            ) : (
+              <FeedbackNotice
+                key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
+                title={t(entry.id, entry.values)}
+                message={
+                  entry.audience.scope === "connection" && !connectionBusy
+                    ? t(connectionFailurePresentation(entry).helpId)
+                    : undefined
+                }
+                diagnostic={
+                  entry.diagnostic
+                    ? `${entry.sourceId ? `${t(entry.sourceId)}: ` : ""}${entry.diagnostic}`
+                    : undefined
+                }
+                detailsLabel={t("feedback.details")}
+                pending={
+                  entry.audience.scope === "connection" && connectionBusy
+                }
+                actions={
+                  entry.audience.scope === "connection" &&
+                  connectionFailurePresentation(entry).retryable ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={connectionBusy}
+                      onClick={() => void retryViewSynchronization()}
+                    >
+                      {t("connection.retry_sync")}
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ),
+          )}
+        </div>
       }
-      left={
-        <div className="sidebar-frame">
+      navigation={(dismissDrawer) => (
+        <div className="primary-sidebar">
+          <nav className="primary-navigation" aria-label={t("app.navigation")}>
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                type="button"
+                className="primary-navigation-item focus-ring"
+                aria-label={t("app.workbench")}
+                aria-current={inboxOpen ? undefined : "page"}
+                onClick={() => {
+                  openWorkbenchPage("workbench");
+                  dismissDrawer();
+                }}
+              >
+                <Icon name="workbench" />
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Positioner side="right">
+                  <Tooltip.Popup>{t("app.workbench")}</Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+            {inboxAvailable && (
+              <MessageNavigationItem
+                active={inboxOpen}
+                unread={inboxUnread(snapshot.inbox)}
+                onOpen={() => openWorkbenchPage("inbox")}
+              />
+            )}
+          </nav>
+          <AccountIdentity
+            account={snapshot.account}
+            metaskStopTargets={snapshot.metaskStopTargets}
+            updates={snapshot.updates}
+            updateControls={updateControls}
+            active={settingsOpen}
+            disabled={bridgeUnavailable || accountBusy}
+            cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
+            onOpenSettings={openSettings}
+            onBeginLogin={() =>
+              void runAccountCommand(() => client.beginLogin())
+            }
+            onRetryRefresh={() =>
+              void runAccountCommand(() => client.retryAccountRefresh())
+            }
+            onCancel={() => void cancelAccountOperation()}
+            onLogout={() => void runAccountCommand(() => client.logout())}
+          />
+        </div>
+      )}
+      leftPanelKind={inboxOpen ? "conversations" : "tasks"}
+      left={(dismissDrawer) =>
+        inboxOpen ? (
+          <InboxSidebar
+            inbox={snapshot.inbox}
+            controller={inboxPage}
+            onSelected={dismissDrawer}
+          />
+        ) : (
           <div className="sidebar-primary">
-            <p className="brand-name">
-              <BrandLogo label={t("app.name")} showMark={false} />
-            </p>
-            <nav
-              className="sidebar-capabilities"
-              aria-label={t("skills.navigation_label")}
+            <button
+              type="button"
+              className="sidebar-action sidebar-new-task focus-ring"
+              data-active={showingNewTaskDraft}
+              disabled={bridgeUnavailable}
+              onClick={() => {
+                dismissDrawer();
+                beginNewTask();
+              }}
             >
-              <button
-                className="sidebar-capability focus-ring"
-                data-active={route === "workbench" && newTaskDraftActive}
-                disabled={viewSyncFailed || !bridgeReady}
-                onClick={beginNewTask}
-              >
-                <span className="sidebar-capability-mark" aria-hidden="true">
-                  <Icon name="new-task" />
-                </span>
-                <span>{t("task.new")}</span>
-              </button>
-              <button
-                className="sidebar-capability focus-ring"
-                data-active={route === "skills"}
-                aria-current={route === "skills" ? "page" : undefined}
-                onClick={() => {
-                  pendingTaskSelection.current = null;
-                  setRoute("skills");
-                }}
-              >
-                <span className="sidebar-capability-mark" aria-hidden="true">
-                  <Icon name="skills" />
-                </span>
-                <span>{t("skills.title")}</span>
-              </button>
-              <button
-                className="sidebar-capability focus-ring"
-                data-active={route === "mcp"}
-                aria-current={route === "mcp" ? "page" : undefined}
-                onClick={() => {
-                  pendingTaskSelection.current = null;
-                  setRoute("mcp");
-                }}
-              >
-                <span className="sidebar-capability-mark" aria-hidden="true">
-                  <Icon name="mcp" />
-                </span>
-                <span>{t("mcp.title")}</span>
-              </button>
-              {snapshot.capabilities.scheduledTaskPersistenceHealth !==
-                "unavailable" && (
-                <button
-                  className="sidebar-capability focus-ring"
-                  data-active={route === "scheduled-tasks"}
-                  aria-current={
-                    route === "scheduled-tasks" ? "page" : undefined
-                  }
-                  onClick={() => {
-                    pendingTaskSelection.current = null;
-                    setRoute("scheduled-tasks");
-                  }}
-                >
-                  <span className="sidebar-capability-mark" aria-hidden="true">
-                    <Icon name="scheduled-tasks" />
-                  </span>
-                  <span>{t("scheduled.title")}</span>
-                </button>
-              )}
+              <Icon name="new-task" />
+              <span>{t("task.new")}</span>
+            </button>
+            <nav
+              className="workbench-tools"
+              aria-label={t("app.workbench_tools")}
+            >
+              {(
+                [
+                  ["skills", "skills.title", "skills"],
+                  ["mcp", "mcp.title", "mcp"],
+                  ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
+                ] as const
+              ).map(([destination, label, icon]) => {
+                if (
+                  destination === "scheduled-tasks" &&
+                  snapshot.capabilities.scheduledTaskPersistenceHealth ===
+                    "unavailable"
+                )
+                  return null;
+                return (
+                  <button
+                    key={destination}
+                    type="button"
+                    className="sidebar-action focus-ring"
+                    aria-current={route === destination ? "page" : undefined}
+                    onClick={() => {
+                      openWorkbenchPage(destination);
+                      dismissDrawer();
+                    }}
+                  >
+                    <Icon name={icon} />
+                    <span>{t(label)}</span>
+                  </button>
+                );
+              })}
             </nav>
-
             <div className="sidebar-navigation">
               {snapshot.capabilities.taskHistoryPersistenceHealth !== "ready" &&
                 snapshot.capabilities.taskHistoryPersistenceHealth !==
@@ -3895,16 +6176,54 @@ export default function App() {
                   />
                 )}
               <TaskList
+                key={bridgeGeneration}
                 tasks={navigableTaskItems}
                 workspaces={snapshot.workspaces}
                 activeTaskId={
                   route === "workbench" ? workbench.activeTaskId : null
                 }
                 suppressedCompletionTaskId={suppressedCompletionTaskId}
-                showArchived={showArchived}
-                onSelectTask={openTask}
-                onToggleArchived={() => setShowArchived((shown) => !shown)}
+                onSelectTask={(id) => {
+                  openTask(id);
+                  dismissDrawer();
+                }}
                 onTaskAction={handleTaskAction}
+                onSetProject={changeTaskProject}
+                renderProjectFeedback={renderProjectFeedback}
+                onAddProject={() => void addProject()}
+                addProjectNotice={
+                  addProjectFeedback?.tone === "attention" ? (
+                    <p className="task-list-empty" role="status">
+                      {t(addProjectFeedback.id, addProjectFeedback.values)}
+                    </p>
+                  ) : undefined
+                }
+                renderWorkspaceHeading={(workspace, heading) => (
+                  <WorkspaceRemovalMenu
+                    workspace={workspace}
+                    openDisabled={workbenchMutationDisabled}
+                    onNewTask={() => {
+                      dismissDrawer();
+                      openNewTaskDraft(workspace.id);
+                    }}
+                    onOpen={() =>
+                      client.openWorkspace(workspace.id, workspace.epoch)
+                    }
+                    onRemove={async () => {
+                      try {
+                        const result = await client.removeProject(
+                          workspace.id,
+                          workspace.epoch,
+                        );
+                        return result.accepted;
+                      } finally {
+                        await refreshSnapshot();
+                      }
+                    }}
+                  >
+                    {heading}
+                  </WorkspaceRemovalMenu>
+                )}
                 taskMutationDisabled={workbenchMutationDisabled}
                 synchronized={!bridgeUnavailable}
                 retainedTaskCount={Number(
@@ -3913,39 +6232,41 @@ export default function App() {
               />
             </div>
           </div>
-
-          <AccountIdentity
-            account={snapshot.account}
-            active={settingsOpen}
-            disabled={bridgeUnavailable || accountBusy}
-            cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
-            onOpenSettings={openSettings}
-            onBeginLogin={() =>
-              void runAccountCommand(() => client.beginLogin())
-            }
-            onCancel={() => void cancelAccountOperation()}
-            onLogout={() => void runAccountCommand(() => client.logout())}
-          />
-        </div>
+        )
       }
-      rightPanelOpen={rightPanelOpen && !settingsOpen}
+      rightPanelOpen={rightPanelOpen && !settingsOpen && !inboxOpen}
       rightPanelToggleRef={taskPanelToggle}
       onTaskStageExposureChange={setTaskStageExposed}
       onToggleRightPanel={toggleRightPanel}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
-        !settingsOpen && rightPanelOpen ? (
+        !settingsOpen && !inboxOpen && rightPanelOpen ? (
           <TaskPanel
-            fileBrowser={
-              <WorkspaceFiles task={activeTask} onPreview={openFilePreview} />
-            }
             title={panelTitle}
+            fileTreeOpen={fileTreeOpen}
+            onToggleFileTree={() => setFileTreeOpen((open) => !open)}
+            fileTree={
+              <WorkspaceFileTree
+                key={workspaceTreeScope}
+                tree={workspaceTree}
+                available={workspaceFilesAvailable}
+                selectedPath={
+                  taskPanel.activeTab && "displayPath" in taskPanel.activeTab
+                    ? taskPanel.activeTab.displayPath
+                    : null
+                }
+                onOpen={openWorkspaceFile}
+                fileOf={workspaceTreeFile}
+              />
+            }
+            fileOf={taskPanelFile}
             tabs={taskPanel.session.tabs}
             activeTabId={taskPanel.session.activeTabId}
             attention={pendingLocator}
             actions={
               !taskPanel.waitingForRun &&
-              panelTarget.kind === "preview" &&
+              (panelTarget.kind === "preview" ||
+                panelTarget.kind === "workspace") &&
               previewMatchesTarget &&
               filePreviewViewState ? (
                 <FilePreviewRefreshAction
@@ -3964,11 +6285,17 @@ export default function App() {
               </p>
             ) : panelTarget.kind === "empty" ? (
               <p className="task-panel-empty">{t("task_panel.empty")}</p>
-            ) : panelTarget.kind === "preview" &&
+            ) : (panelTarget.kind === "preview" ||
+                panelTarget.kind === "workspace") &&
               previewMatchesTarget &&
               filePreviewViewState ? (
               <FilePreviewView
                 state={filePreviewViewState}
+                file={
+                  taskPanel.activeTab
+                    ? taskPanelFile(taskPanel.activeTab)
+                    : null
+                }
                 webLink={markdownWebLink}
                 mode={activePanelView?.previewMode ?? "preview"}
                 scrollTop={activePanelView?.scrollTop ?? 0}
@@ -3988,8 +6315,24 @@ export default function App() {
                 }}
                 onRetry={refreshFilePreview}
               />
+            ) : panelTarget.kind === "outputs" &&
+              panelTask?.conversationOutputs ? (
+              <div className="task-panel-review">
+                <RunOutputs
+                  outputs={panelTask.conversationOutputs}
+                  taskId={panelTask.id}
+                  disabled={bridgeUnavailable}
+                  onPreview={
+                    workspaceFilesAvailable
+                      ? openConversationWorkspaceFile
+                      : undefined
+                  }
+                  describe={describeFile}
+                />
+              </div>
             ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
               <FileChangesView
+                key={`${fileChanges.taskId}:${fileChanges.runId}`}
                 observation={fileChanges.observation}
                 changes={fileChanges.changes}
                 diffs={fileChanges.diffs}
@@ -4020,6 +6363,17 @@ export default function App() {
                     );
                 }}
                 onLoad={loadFileChangeDiff}
+                onRegister={
+                  client
+                    ? (changeId, signal) =>
+                        client.registerOutput(
+                          fileChanges.taskId,
+                          fileChanges.runId,
+                          changeId,
+                          signal,
+                        )
+                    : undefined
+                }
               />
             ) : null}
           </TaskPanel>
@@ -4028,7 +6382,108 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
+            aboutContent={
+              <AboutSettingsContent
+                updates={snapshot.updates}
+                updateControls={updateControls}
+                onOpenExternalLink={openExternalLink}
+              />
+            }
+            globalInstructions={globalInstructions}
+            // The model settings hold only what the person typed; a security
+            // epoch replaces the Host facts they are shown with, not the form.
+            modelContext={bridgeGeneration}
+            archiveManagement={{
+              tasks: snapshot.taskIndex,
+              workspaces: snapshot.workspaces,
+              renderProject: (task, disabled) => (
+                <>
+                  <ProjectSelector
+                    projectId={task.projectId}
+                    workspaces={snapshot.workspaces}
+                    disabled={disabled}
+                    onSelect={(projectId) =>
+                      void changeTaskProject(task, projectId)
+                    }
+                  />
+                  {renderProjectFeedback(task)}
+                </>
+              ),
+              query: archivedQuery,
+              pending: taskPending,
+              errors: taskArchiveErrors,
+              diagnostics: Object.fromEntries(
+                snapshot.taskIndex
+                  .map((task) => [
+                    task.id,
+                    Object.values(statuses.entries)
+                      .filter(
+                        (entry) =>
+                          entry?.local &&
+                          entry.audience.scope === "task" &&
+                          entry.audience.taskId === task.id &&
+                          entry.diagnostic,
+                      )
+                      .map((entry) => entry?.diagnostic)
+                      .join("\n\n"),
+                  ])
+                  .filter(([, diagnostic]) => diagnostic),
+              ),
+              synchronized: !bridgeUnavailable,
+              onQuery: setArchivedQuery,
+              scrollTop: archiveView.current.scrollTop,
+              focusTaskId: archiveView.current.focusTaskId,
+              onScroll: (scrollTop) => {
+                archiveView.current.scrollTop = scrollTop;
+              },
+              onOpen: (task) => {
+                archiveView.current.focusTaskId = task.id;
+                setSettingsOpen(false);
+                openTask(task.id);
+              },
+              onRestore: (task) => void setArchived(false, task),
+              onDelete: requestTaskDeletion,
+            }}
             account={snapshot.account}
+            metaskStopTargets={snapshot.metaskStopTargets}
+            accountFeedback={accountFeedbackEntries.map((entry) => (
+              <FeedbackNotice
+                key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
+                title={t(entry.id, entry.values)}
+                detailsLabel={t("feedback.details")}
+                dismissLabel={t("feedback.dismiss")}
+                pending={entry.tone === "quiet"}
+                onDismiss={() => {
+                  updateFeedbackState((current) =>
+                    dismissFeedback(current, entry.key, entry.cycle),
+                  );
+                  window.requestAnimationFrame(() =>
+                    document
+                      .querySelector<HTMLElement>("#settings-account h2")
+                      ?.focus(),
+                  );
+                }}
+              />
+            ))}
+            accountDiagnostics={
+              Object.values(statuses.entries).some(
+                (entry) =>
+                  entry?.audience.scope === "account" && entry.diagnostic,
+              ) ? (
+                <DiagnosticDisclosure
+                  label={t("account.diagnostics")}
+                  key={`${statuses.epoch}:${snapshot.account.accountId}`}
+                >
+                  {Object.values(statuses.entries).map((entry) =>
+                    entry?.audience.scope === "account" && entry.diagnostic ? (
+                      <pre className="feedback-notice-details" key={entry.key}>
+                        {entry.diagnostic}
+                      </pre>
+                    ) : null,
+                  )}
+                </DiagnosticDisclosure>
+              ) : null
+            }
             models={snapshot.models}
             automaticWorkspaceRoot={snapshot.automaticWorkspaceRoot}
             customProviderCapabilities={{
@@ -4042,9 +6497,6 @@ export default function App() {
             executionDisabled={executionBusy}
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
             onBack={closeSettings}
-            onRefresh={() =>
-              void runExecutionCommand(() => client.refreshModelsCatalog())
-            }
             onResetModels={() =>
               runExecutionCommand(() =>
                 client.resetModelsStore(snapshot.revision),
@@ -4066,53 +6518,37 @@ export default function App() {
               )
             }
             onCancel={() => void cancelAccountOperation()}
-            onSelectModel={(id) => void selectMetaskModel(id)}
             onCreateCustomProvider={(input) =>
               runExecutionCommand(() => client.createCustomProvider(input))
             }
             onCreateBuiltinProvider={(input) =>
               runExecutionCommand(() => client.createBuiltinProvider(input))
             }
-            onUpdateBuiltinProviderBaseUrl={(input) =>
-              runExecutionCommand(() =>
-                client.updateBuiltinProviderBaseUrl(input),
-              )
-            }
-            onUpdateCustomProvider={(input) =>
-              runExecutionCommand(() =>
-                client.updateCustomProvider({
-                  providerId: input.providerId,
-                  expectedProviderRevision: input.expectedProviderRevision,
-                  displayName: input.displayName,
-                  protocol: input.protocol,
-                  normalizedBaseUrl: input.normalizedBaseUrl,
-                }),
-              )
-            }
-            onReplaceCustomProviderCredential={(providerId, revision, apiKey) =>
-              runExecutionCommand(() =>
-                client.replaceCustomProviderCredential(
-                  providerId,
-                  revision,
-                  apiKey,
-                ),
-              )
-            }
-            onAddCustomModel={(
-              providerId,
-              providerRevision,
-              catalogGeneration,
-              modelId,
-            ) =>
-              runExecutionCommand(() =>
-                client.addCustomModel({
-                  providerId,
-                  expectedProviderRevision: providerRevision,
-                  expectedCatalogGeneration: catalogGeneration,
-                  model: { id: modelId },
-                }),
-              )
-            }
+            onSaveCustomModel={async (input) => {
+              let outcome: Awaited<ReturnType<typeof editCustomModel>> = {
+                accepted: false,
+                applied: [],
+                source: null,
+                modelId: input.modelId,
+                reviewRequired: true,
+              };
+              await runExecutionCommand(async () => {
+                outcome = await editCustomModel(
+                  client,
+                  snapshot.models,
+                  async () => {
+                    await refreshSnapshot();
+                    return latestSnapshotRef.current?.models ?? null;
+                  },
+                  input,
+                );
+                return {
+                  accepted: outcome.accepted,
+                  errorCode: outcome.accepted ? "none" : "invalid_provider",
+                };
+              });
+              return outcome;
+            }}
             onRemoveCustomModel={(
               providerId,
               providerRevision,
@@ -4127,11 +6563,6 @@ export default function App() {
                 }),
               )
             }
-            onRemoveCustomProvider={(providerId, generation) =>
-              runExecutionCommand(() =>
-                client.removeCustomProvider(providerId, generation),
-              )
-            }
             onTestCustomModel={(
               providerId,
               revision,
@@ -4139,7 +6570,7 @@ export default function App() {
               sourceGeneration,
               catalogGeneration,
             ) =>
-              void runExecutionCommand(() =>
+              runExecutionCommand(() =>
                 client.testCustomModel(
                   providerId,
                   revision,
@@ -4147,23 +6578,6 @@ export default function App() {
                   sourceGeneration,
                   catalogGeneration,
                 ),
-              )
-            }
-            onSelectCustomModel={(providerId, generation, modelId) =>
-              void runExecutionCommand(() =>
-                client.selectModelsDefault({
-                  sourceId: providerId,
-                  modelId,
-                  expectedSelectionRevision: snapshot.models.selectionRevision,
-                  expectedSourceGeneration:
-                    snapshot.models.customProviders.find(
-                      (connection) => connection.id === providerId,
-                    )?.sourceGeneration ?? "0",
-                  expectedCatalogGeneration:
-                    snapshot.models.customProviders.find(
-                      (connection) => connection.id === providerId,
-                    )?.catalogGeneration ?? "0",
-                }),
               )
             }
             onBeginLogin={() =>
@@ -4181,39 +6595,62 @@ export default function App() {
         ) : null
       }
     >
-      {route === "skills" ? (
+      {inboxOpen ? (
+        <InboxHandoffProvider
+          client={client}
+          account={snapshot.inbox.accountScope}
+          binding={snapshot.inbox.binding}
+          tasks={snapshot.taskIndex}
+          workspaces={snapshot.workspaces}
+          drafts={handoffDrafts}
+          ids={[
+            ...(inboxPage.conversation?.messages.flatMap((m) => m.taskIds) ??
+              []),
+            ...(inboxPage.task ? [inboxPage.task.taskId] : []),
+          ]}
+          revision={[
+            bridgeGeneration,
+            snapshot.historyEpoch,
+            snapshot.blockVersions.taskIndex,
+            inboxPage.task?.detail?.requestId,
+          ].join("/")}
+          onVerify={verifyDraftAliases}
+          onOpen={openLinkedSession}
+          onCreate={startHandoffDraft}
+          onResume={showHandoffDraft}
+        >
+          {handoffNotice && <p role="status">{t(handoffNotice)}</p>}
+          <InboxMain
+            inbox={snapshot.inbox}
+            controller={inboxPage}
+            onOpenConnectors={() => openWorkbenchPage("mcp")}
+          />
+        </InboxHandoffProvider>
+      ) : route === "skills" ? (
         snapshot.skillManagement ? (
           <SkillsPage
             management={snapshot.skillManagement}
             personalCatalog={snapshot.skillCatalog}
-            workspaces={snapshot.workspaces}
             query={skillsQuery}
-            refreshRequests={skillRefreshRequests}
-            sourceBusy={sourceMutationBusy}
-            sourceError={sourceMutationError}
-            onSetSourceEnabled={(id, enabled, revision) =>
-              void commitSkillSourceMutation(() =>
-                client.setSkillSourceEnabled(id, enabled, revision),
-              )
-            }
-            onRecoverSources={(action, token) =>
-              void commitSkillSourceMutation(() =>
-                client.recoverSkillSourceSettings(action, token),
-              )
-            }
+            refreshRequest={skillRefreshRequest}
             disabled={bridgeUnavailable}
             onQuery={setSkillsQuery}
-            onRefresh={(target) => void refreshSkillsPageCatalog(target)}
-            onSetEnabled={setSkillEnabled}
-            onChooseImport={(kind) => client.chooseSkillImport(kind)}
-            onInstall={(previewId, scope, allowReplace) =>
+            onRefresh={() => void refreshSkillsPageCatalog()}
+            onSetEnabled={setPersonalSkillEnabled}
+            onChooseImport={(kind, target) =>
+              client.chooseSkillImport(kind, target)
+            }
+            onDiscardImport={(previewId, revision) =>
+              client.prepareSkillImport(previewId, revision, null)
+            }
+            onInstall={(previewId, revision, confirmation) =>
               commitSkillMutation(() =>
-                client.installSkill(previewId, scope, allowReplace),
+                client.installSkill(previewId, revision, confirmation),
               )
             }
-            onReimport={(installId, previewId) =>
+            onReimport={(previewId, revision, confirmation) =>
               commitSkillMutation(() =>
-                client.reimportSkill(installId, previewId),
+                client.reimportSkill(previewId, revision, confirmation),
               )
             }
             onUninstall={(installId) =>
@@ -4236,6 +6673,9 @@ export default function App() {
         snapshot.mcp ? (
           <McpPage
             management={snapshot.mcp}
+            installationOperations={snapshot.mcpInstallation.operations}
+            onCancelInstallation={cancelMcpInstallation}
+            onCaptureInstallation={captureMcpInstallation}
             capabilities={{
               connectionApproval: snapshot.capabilities.mcpConnectionApproval,
               secretCapture: snapshot.capabilities.mcpSecretCapture,
@@ -4245,12 +6685,25 @@ export default function App() {
             query={mcpQuery}
             disabled={bridgeUnavailable || !snapshot.capabilities.mcpManagement}
             onQuery={setMcpQuery}
-            onCreateStdio={(generation, input) =>
+            onProbeHttpDraft={(generation, displayName, endpoint) =>
+              client.probeMcpHttpDraft(generation, displayName, endpoint)
+            }
+            onVerifyAndAddHttpDraft={(
+              generation,
+              displayName,
+              endpoint,
+              headers,
+            ) =>
               commitMcpMutation(() =>
-                client.createMcpStdioServer(generation, input),
+                client.verifyAndAddMcpHttpDraft(
+                  generation,
+                  displayName,
+                  endpoint,
+                  headers,
+                ),
               )
             }
-            onCreateHttp={(generation, input) =>
+            onCreateOAuthHttp={(generation, input) =>
               commitMcpMutation(() =>
                 client.createMcpHttpServer(generation, input),
               )
@@ -4313,22 +6766,41 @@ export default function App() {
       ) : route === "scheduled-tasks" ? (
         snapshot.scheduledTasks ? (
           <ScheduledTasksPage
-            snapshot={{ ...snapshot, scheduledTasks: snapshot.scheduledTasks }}
+            snapshot={{
+              ...snapshot,
+              scheduledTasks: snapshot.scheduledTasks,
+            }}
             disabled={
               bridgeUnavailable || !snapshot.capabilities.scheduledTasks
             }
-            recoveryDisabled={bridgeUnavailable}
-            onCreate={(input) => client.createScheduledTask(input)}
+            bridgeUnavailable={bridgeUnavailable}
+            onCreate={(input) =>
+              commitScheduleMutation(() => client.createScheduledTask(input))
+            }
             onUpdate={(id, epoch, input) =>
-              client.updateScheduledTask(id, epoch, input)
+              commitScheduleMutation(() =>
+                client.updateScheduledTask(id, epoch, input),
+              )
             }
             onSetEnabled={(id, epoch, enabled) =>
-              client.setScheduledTaskEnabled(id, epoch, enabled)
+              commitScheduleMutation(() =>
+                client.setScheduledTaskEnabled(id, epoch, enabled),
+              )
             }
-            onRunNow={(id, epoch) => client.runScheduledTaskNow(id, epoch)}
-            onDelete={(id, epoch) => client.deleteScheduledTask(id, epoch)}
+            onRunNow={(id, epoch) =>
+              commitScheduleMutation(() =>
+                client.runScheduledTaskNow(id, epoch),
+              )
+            }
+            onDelete={(id, epoch) =>
+              commitScheduleMutation(() =>
+                client.deleteScheduledTask(id, epoch),
+              )
+            }
             onRecover={() =>
-              client.recoverScheduledTaskStore(snapshot.revision)
+              commitScheduleMutation(() =>
+                client.recoverScheduledTaskStore(snapshot.revision),
+              )
             }
             onOpenTask={(taskId) => {
               const task = snapshot.taskIndex.find(
@@ -4348,52 +6820,79 @@ export default function App() {
           className="workbench-view"
           data-view={newTaskDraftActive ? "new-task" : "task"}
         >
-          {activeTask && (
-            <AlertDialog.Root
-              open={confirmDelete}
-              onOpenChange={(open) => !open && closeDeleteConfirmation()}
-            >
-              <AlertDialog.Portal>
-                <AlertDialog.Backdrop />
-                <AlertDialog.Popup>
-                  <AlertDialog.Title id="task-delete-title">
-                    {t("task.delete_confirm_title")}
-                  </AlertDialog.Title>
-                  <AlertDialog.Description id="task-delete-description">
-                    {t("task.delete_confirm_body")}
-                  </AlertDialog.Description>
-                  <div className="delete-confirmation-actions">
-                    <Button
-                      autoFocus
-                      type="button"
-                      variant="secondary"
-                      size="md"
-                      onClick={closeDeleteConfirmation}
-                    >
-                      {t("common.cancel")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="danger"
-                      size="md"
-                      disabled={taskMutationDisabled}
-                      onClick={() => void deleteTask()}
-                    >
-                      {t("task.delete")}
-                    </Button>
-                  </div>
-                </AlertDialog.Popup>
-              </AlertDialog.Portal>
-            </AlertDialog.Root>
-          )}
-
           <TaskWorkspace
             newTask={newTaskDraftActive}
-            composer={composerFooter}
+            composer={
+              activeTask?.archived ? (
+                <div className="archived-task-banner">
+                  <p>{t("archive.reading")}</p>
+                  <div className="archived-task-actions">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openSettings("archived")}
+                    >
+                      {t("archive.back")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={
+                        taskMutationDisabled ||
+                        selectedTaskSummary?.archiveBlocker !== null
+                      }
+                      title={
+                        selectedTaskSummary?.archiveBlocker
+                          ? t(
+                              taskActionBlockerMessageId(
+                                selectedTaskSummary.archiveBlocker,
+                              ),
+                            )
+                          : undefined
+                      }
+                      onClick={() => {
+                        if (selectedTaskSummary)
+                          void setArchived(false, selectedTaskSummary);
+                      }}
+                    >
+                      {t("archive.restore")}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                composerFooter
+              )
+            }
             pendingContent={pendingMessages}
             taskContent={
               <TaskContent
+                key={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
                 task={activeTask}
+                renderRunSupplement={({ taskId, runId, disabled }) => (
+                  <>
+                    {snapshot.mcpInstallation.operations
+                      .filter(
+                        (operation) =>
+                          operation.taskId === taskId &&
+                          operation.runId === runId,
+                      )
+                      .map((operation) => (
+                        <McpInstallationCard
+                          key={operation.serverId}
+                          operation={operation}
+                          disabled={disabled}
+                          secretMaxBytes={
+                            snapshot.capabilities.mcpSecretMaxBytes
+                          }
+                          onCancelInstallation={cancelMcpInstallation}
+                          onCaptureInstallation={captureMcpInstallation}
+                        />
+                      ))}
+                    {snapshot.mcpInstallation.notice?.taskId === taskId &&
+                      snapshot.mcpInstallation.notice.runId === runId && (
+                        <p role="status">{t("mcp.install.rejected")}</p>
+                      )}
+                  </>
+                )}
                 memory={taskReadingMemory}
                 history={{
                   available: Boolean(nextHistoryCursor),
@@ -4412,31 +6911,76 @@ export default function App() {
                         }));
                     }
                   },
+                  onRequest: (runId) => {
+                    if (workbench.activeTaskId)
+                      retainTaskHistory(workbench.activeTaskId, runId);
+                  },
+                  onRelease: releaseTaskHistory,
                 }}
+                runManifest={
+                  snapshot.taskPage?.task.id === workbench.activeTaskId
+                    ? snapshot.taskPage.runManifest
+                    : undefined
+                }
                 localSubmissions={localReadingInputs}
                 webLink={markdownWebLink}
                 snapshotReceivedAt={workbench.snapshotReceivedAt}
                 synchronized={!bridgeUnavailable}
                 requestingStop={Boolean(
-                  activeTask && activeTask.id in cancelPending,
+                  stopRequestPending &&
+                  currentStopFeedback?.runId === activeTask?.currentRunId,
                 )}
                 revision={snapshot.revision}
                 composerHasDraft={composerDraftHasContent(composerDraft)}
-                retryAvailable={taskCanCompose && !taskOperationInFlight}
+                retryAvailable={
+                  taskDraftAction.allowed && taskDraftAction.prepareRunInput
+                }
                 responseDisabled={bridgeUnavailable}
                 fileChangesEnabled={snapshot.capabilities.typedFileChanges}
                 outputsEnabled={snapshot.capabilities.typedOutputs}
-                onOutputAction={(taskId, runId, outputId, action, signal) =>
-                  client.outputAction(taskId, runId, outputId, action, signal)
+                onShowOutputs={showConversationOutputs}
+                onPrepareRetry={prepareRetry}
+                onRetryInput={(taskId, operationId) =>
+                  void actOnFailedInput(taskId, operationId, false)
                 }
-                onPrepareOutputEdit={
-                  taskCanCompose && !newTaskDraftActive
-                    ? prepareOutputEdit
+                onDiscardInputRetry={(taskId, operationId) =>
+                  void actOnFailedInput(taskId, operationId, true)
+                }
+                onEditInput={editRunInput}
+                onOpenSettings={openSettings}
+                recharge={{
+                  available: snapshot.account.state === "authenticated",
+                  busy: accountBusy,
+                  onOpen: () => void openAccountRecharge(),
+                }}
+                onPreviewFile={openFilePreview}
+                loadRunTools={loadRunTools}
+                securityEpoch={snapshot.securityEpoch}
+                workspaceRoot={
+                  panelWorkspace && !panelWorkspace.redacted
+                    ? panelWorkspace.canonicalRoot || null
+                    : null
+                }
+                workspaceIdentity={
+                  workspaceFilesAvailable && panelWorkspace
+                    ? {
+                        workspaceId: panelWorkspace.id,
+                        workspaceEpoch: panelWorkspace.epoch,
+                      }
+                    : null
+                }
+                onPreviewWorkspaceFile={
+                  workspaceFilesAvailable
+                    ? openConversationWorkspaceFile
                     : undefined
                 }
-                onPrepareRetry={prepareRetry}
-                onPreviewFile={openFilePreview}
                 loadFilePreview={loadFilePreview}
+                describeFile={describeFile}
+                loadAttachmentThumbnail={loadAttachmentThumbnail}
+                onOpenSentAttachment={(target, name, opener) => {
+                  attachmentViewerOpener.current = opener;
+                  setAttachmentViewer({ media: target, name });
+                }}
                 onReviewFileChanges={openFileChanges}
                 onRespond={(payload) => void respondUi(payload)}
                 renderPendingUi={(props) => {
@@ -4459,13 +7003,30 @@ export default function App() {
       )}
       <GlobalSearch
         open={searchOpen}
+        onClosed={restoreSearchFocus}
+        selectionUnavailable={searchSelectionUnavailable}
         query={searchQuery}
         results={searchResults}
-        onQuery={setSearchQuery}
-        onClose={() => {
-          setSearchOpen(false);
-          setSearchQuery("");
+        loading={
+          Boolean(searchQuery.trim()) &&
+          (!searchPage ||
+            searchPage.stale ||
+            (searchResults.length === 0 && nextSearchCursor !== null))
+        }
+        hasMore={searchResults.length > 0 && nextSearchCursor !== null}
+        onMore={
+          nextSearchCursor ? () => setSearchCursor(nextSearchCursor) : undefined
+        }
+        onFirst={
+          searchQueryReady && searchCursor
+            ? () => setSearchCursor(null)
+            : undefined
+        }
+        onQuery={(query) => {
+          setSearchSelectionUnavailable(false);
+          setSearchQuery(boundedSearchQuery(query));
         }}
+        onClose={() => closeGlobalSearch("opener")}
         onSelect={selectSearchResult}
       />
       <ModelSetupDialog
@@ -4482,8 +7043,209 @@ export default function App() {
         disabled={accountBusy || executionBusy}
         onClose={finishModelSetupIntroduction}
         onLogin={() => runModelSetupAction("login")}
-        onConfigure={() => openSettings("providers")}
+        onConfigure={() => openSettings("models")}
+      />
+
+      {archiveNotice && (
+        <ArchiveNotice
+          key={archiveNotice.id}
+          notice={archiveNotice}
+          disabled={
+            bridgeUnavailable ||
+            !noticeTask ||
+            !noticeTask.archived ||
+            noticeTask.archiveBlocker !== null ||
+            `task:${noticeTask.id}` in taskPending
+          }
+          onDismiss={() => setArchiveNotice(null)}
+          onView={() => {
+            setArchiveNotice(null);
+            openSettings("archived");
+          }}
+          onUndo={() => {
+            const taskId = archiveNotice.taskId;
+            const task = latestSnapshotRef.current?.taskIndex.find(
+              (entry) => entry.id === taskId,
+            );
+            if (!task?.archived) return;
+            void setArchived(false, task).then(() =>
+              window.requestAnimationFrame(() => {
+                if (activeTaskIdRef.current === taskId)
+                  composer.current?.focus();
+                else
+                  document
+                    .querySelector<HTMLElement>(
+                      `[data-task-id="${CSS.escape(taskId)}"]`,
+                    )
+                    ?.focus();
+              }),
+            );
+          }}
+        />
+      )}
+      <Dialog.Root
+        open={renameEditor !== null}
+        onOpenChange={(open) => !open && closeRenameDialog()}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop />
+          <Dialog.Popup
+            initialFocus={() => {
+              renameInput.current?.select();
+              return renameInput.current ?? false;
+            }}
+          >
+            <Dialog.Title>{t("task.rename_title")}</Dialog.Title>
+            <form
+              className="grid gap-4"
+              aria-busy={renamePending}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void renameTask();
+              }}
+            >
+              <div className="grid gap-2">
+                <label htmlFor="task-rename-name" className="text-sm">
+                  {t("task.rename_name")}
+                </label>
+                <Input
+                  id="task-rename-name"
+                  ref={renameInput}
+                  maxLength={120}
+                  value={renameEditor?.draft ?? ""}
+                  disabled={renamePending}
+                  aria-describedby={
+                    renameEditor?.message ? "task-rename-error" : undefined
+                  }
+                  onChange={(event) => {
+                    const draft = event.target.value;
+                    setRenameEditor((current) =>
+                      current ? { ...current, draft, message: null } : current,
+                    );
+                  }}
+                  onCompositionStart={() => {
+                    renameComposing.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    renameComposing.current = false;
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.key === "Enter" || event.key === "Escape") &&
+                      (renameComposing.current || event.nativeEvent.isComposing)
+                    ) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }
+                  }}
+                />
+              </div>
+              {renameEditor?.message && (
+                <p
+                  id="task-rename-error"
+                  role="alert"
+                  className="text-sm text-(--ui-content-error)"
+                >
+                  {t(renameEditor.message)}
+                </p>
+              )}
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={renamePending}
+                  onClick={closeRenameDialog}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={
+                    renamePending ||
+                    workbenchMutationDisabled ||
+                    !renameEditor?.draft.trim()
+                  }
+                >
+                  {t(renamePending ? "common.saving" : "common.save")}
+                </Button>
+              </div>
+            </form>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+      {deleteTarget && (
+        <AlertDialog.Root
+          open={confirmDelete}
+          onOpenChange={(open) => !open && closeDeleteConfirmation()}
+        >
+          <AlertDialog.Portal>
+            <AlertDialog.Backdrop />
+            <AlertDialog.Popup
+              initialFocus={() => deleteCancel.current ?? false}
+            >
+              <AlertDialog.Title id="task-delete-title">
+                {t("task.delete_confirm_title", { title: deleteTarget.title })}
+              </AlertDialog.Title>
+              <AlertDialog.Description id="task-delete-description">
+                {t("task.delete_confirm_body")}
+              </AlertDialog.Description>
+              {deleteError && <p role="alert">{t(deleteError)}</p>}
+              <div className="delete-confirmation-actions">
+                <Button
+                  autoFocus
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  ref={deleteCancel}
+                  onClick={closeDeleteConfirmation}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="md"
+                  disabled={
+                    workbenchMutationDisabled ||
+                    `task:${deleteTarget.id}` in taskPending ||
+                    deleteTarget.deleteBlocker !== null
+                  }
+                  title={
+                    deleteTarget.deleteBlocker
+                      ? t(
+                          taskActionBlockerMessageId(
+                            deleteTarget.deleteBlocker,
+                          ),
+                        )
+                      : undefined
+                  }
+                  onClick={() => void deleteTask()}
+                >
+                  {t(
+                    deleteTarget.activeOperation
+                      ? "task.stop_and_delete"
+                      : "task.delete",
+                  )}
+                </Button>
+              </div>
+            </AlertDialog.Popup>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
+      )}
+      <MediaLightbox
+        target={attachmentViewer}
+        load={loadAttachmentPreview}
+        securityEpoch={snapshot.securityEpoch}
+        onClose={() => {
+          setAttachmentViewer(null);
+          const opener = attachmentViewerOpener.current;
+          attachmentViewerOpener.current = null;
+          // The draft and its attachments are untouched; focus returns to the
+          // chip the viewer was opened from.
+          if (opener?.isConnected) opener.focus();
+        }}
       />
     </AppShell>
   );
+  return <FileMenuProvider value={fileMenuHandler}>{shell}</FileMenuProvider>;
 }

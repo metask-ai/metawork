@@ -1,10 +1,13 @@
+import type { SkillImportTarget, SkillImportEffect } from "./contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "./wire-codec.ts";
 import {
-  decodeOutputActionResult,
-  decodeOutputActionCancel,
+  decodeRunToolsPage,
+  decodeFileActionResult,
+  decodeFileActionCancel,
   decodeSendInputResult,
+  decodeTaskProjectResult,
 } from "./decode-contracts.ts";
 import {
   commands,
@@ -15,10 +18,12 @@ import {
 import type { NativeSdkJson, NativeSdkShortcutDetail } from "@native-sdk/cli";
 import type {
   HostSignal,
-  OutputAction,
-  OutputActionState,
+  FileAction,
+  FileActionState,
+  RunToolsPage,
   ViewScope,
   McpHttpConnectionInput,
+  McpHttpDraftHeader,
   McpSecretSlot,
   McpStdioConnectionInput,
   ApprovalMode,
@@ -29,11 +34,22 @@ import type {
   TaskWorkspaceIntent,
   UiResponsePayload,
   WorkspaceChoice,
+  AttachmentThumbnailResult,
+  FileDescriptionResult,
   FilePreview,
+  FileTarget,
   FilePreviewLoadOptions,
+  MediaTarget,
   FileChangeDiffResult,
   ModelMetadata,
-  SkillSourceBrand,
+  NotificationTextRegistration,
+  InboxConversationPage,
+  InboxTaskDetail,
+  HandoffSource,
+  HandoffCreate,
+  InboxFileOpen,
+  InboxSendResult,
+  InboxPeople,
 } from "./contracts.ts";
 import {
   assertCancelAccepted,
@@ -44,10 +60,23 @@ import {
   assertTaskFlag,
   assertUiResponseAccepted,
   decodeAccountCommandResult,
+  decodeUpdateCommandResult,
+  decodeUpdateWebsiteResult,
+  decodeInboxCommandResult,
+  decodeInboxConversationPage,
+  decodeInboxTaskDetail,
+  decodeHandoffSessions,
+  decodeHandoffReceipt,
+  assertHandoffSaved,
+  decodeInboxFileOpen,
+  decodeInboxSendResult,
+  decodeInboxPeople,
   decodeExecutionCommandResult,
   decodeCatalogRefreshResult,
+  decodeWorkspaceRemovalResult,
   decodeSkillCatalogRefreshResult,
   decodeHostSignalEvent,
+  decodeTaskOpenEvent,
   decodePingResponse,
   decodeRendererBridgeConnect,
   decodeRevisionNotification,
@@ -67,13 +96,15 @@ import {
   decodeSkillImportPreview,
   decodeSkillMutationResult,
   decodeSkillEnablementResult,
-  decodeSkillSourceSettingsResult,
   decodeSkillExportResult,
   decodeSkillDetailResult,
   decodeMcpMutationResult,
+  decodeMcpCreateResult,
   decodeMcpRefreshResult,
   decodeMcpConfigurationApplyResult,
   decodeMcpConnectionTestResult,
+  decodeMcpHttpDraftProbeResult,
+  decodeMcpHttpDraftAddResult,
   decodeMcpAuthorizationResult,
   decodeMcpAuthorizationCancelResult,
   decodeFileChangeDiff,
@@ -83,7 +114,10 @@ import {
   decodeAttachmentAddResult,
   decodeAttachmentCancelResult,
   decodeAutomaticWorkspaceRootMutationResult,
+  decodeGlobalInstructions,
+  decodeGlobalInstructionsSaveResult,
   decodeExternalLinkOpenResult,
+  decodeWorkspaceOpenResult,
 } from "./decode-contracts.ts";
 import { RendererBridgeContractError } from "./contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
@@ -95,6 +129,23 @@ export {
 } from "./contract-error.ts";
 export type NativeBridge = NonNullable<typeof window.zero>;
 const defaultCommandTimeoutMs = 10000;
+// The state that says a file operation did what it was asked. Every other
+// state is a refusal or a failure, which any operation may report.
+const completedFileState: Record<FileAction | "register", FileActionState> = {
+  open: "opened",
+  reveal: "revealed",
+  copy_path: "path_copied",
+  check_current: "ready",
+  save: "saved",
+  check: "ready",
+  register: "registered",
+};
+const completedFileStates = new Set(Object.values(completedFileState));
+const saveOnlyFileStates = new Set<FileActionState>([
+  "save_failed",
+  "target_changed",
+  "cleanup_failed",
+]);
 export class BridgeCommandTimeoutError extends Error {
   readonly command: string;
   readonly timeoutMs: number;
@@ -121,7 +172,9 @@ export class BridgeClient {
       }
     | undefined;
   private nextReceiveBatch = 1n;
-  private nextOutputOperation = 1n;
+  private nextFileOperation = 1n;
+  private nextRunToolsRequest = 1n;
+  private nextInboxRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
   private readonly previews = new FilePreviewLoader(
     (command, payload) => this.invoke(command, payload),
@@ -197,6 +250,18 @@ export class BridgeClient {
       }
     });
   }
+  onTaskOpen(
+    consume: (target: ReturnType<typeof decodeTaskOpenEvent>) => void,
+    reject: (error: unknown) => void,
+  ) {
+    return this.bridge().on<unknown>(events.openTask, (value) => {
+      try {
+        consume(decodeTaskOpenEvent(value));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
   async connect() {
     this.previews.reset();
     this.viewCache.clear();
@@ -231,7 +296,8 @@ export class BridgeClient {
       ...result.attachmentInput,
     };
     this.nextReceiveBatch = 1n;
-    this.nextOutputOperation = 1n;
+    this.nextFileOperation = 1n;
+    this.nextRunToolsRequest = 1n;
     return result.generation;
   }
   async disconnect(generation: string) {
@@ -252,27 +318,232 @@ export class BridgeClient {
       this.viewCache,
     );
   }
+  async checkUpdates() {
+    return decodeUpdateCommandResult(
+      await this.invoke(commands.updatesCheck, {}),
+    );
+  }
+  async openUpdateDownload(expectedVersion: string) {
+    return decodeUpdateCommandResult(
+      await this.invoke(commands.updatesOpenDownload, { expectedVersion }),
+    );
+  }
+  async openUpdateWebsite() {
+    return decodeUpdateWebsiteResult(
+      await this.invoke(commands.updatesOpenWebsite, {}),
+    );
+  }
+  /** The user's retry: every delay goes and MetaTeam is asked at once. */
+  async retryInbox(binding: string) {
+    return decodeInboxCommandResult(
+      await this.invoke(commands.inboxRetry, { binding }),
+    );
+  }
+  /**
+   * The user saw this conversation through `upToId`. The Host decides
+   * whether and when MetaTeam marks it read.
+   */
+  async markInboxRead(binding: string, peerId: string, upToId: string) {
+    return decodeInboxCommandResult(
+      await this.invoke(commands.inboxMarkRead, { binding, peerId, upToId }),
+    );
+  }
+  /** Extends the conversation list with earlier conversations. */
+  async loadEarlierInbox(binding: string) {
+    return decodeInboxCommandResult(
+      await this.invoke(commands.inboxLoadEarlier, { binding }),
+    );
+  }
+  private inboxRequest() {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextInboxRequest > 18446744073709551615n)
+      throw new Error("Inbox request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextInboxRequest++),
+    };
+  }
+  /**
+   * One page of a conversation from the Host's mirror: the newest messages,
+   * the ones before `anchorId`, or what changed since `sinceRevision`.
+   */
+  async readInboxConversation(
+    binding: string,
+    peerId: string,
+    page:
+      | { kind: "latest" }
+      | { kind: "before"; anchorId: string }
+      | { kind: "changes"; sinceRevision: string },
+  ): Promise<InboxConversationPage> {
+    const { generation, requestId } = this.inboxRequest();
+    const result = decodeInboxConversationPage(
+      await this.invoke(commands.inboxReadConversation, {
+        generation,
+        binding,
+        requestId,
+        peerId,
+        page: page.kind,
+        anchorId: page.kind === "before" ? page.anchorId : null,
+        sinceRevision: page.kind === "changes" ? page.sinceRevision : null,
+      }),
+    );
+    if (
+      result.binding !== binding ||
+      result.requestId !== requestId ||
+      result.peerId !== peerId
+    )
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Inbox page identity mismatch",
+      );
+    return result;
+  }
+  /** The details of a task a message links to. */
+  async readInboxTask(
+    binding: string,
+    taskId: string,
+  ): Promise<InboxTaskDetail> {
+    const { generation, requestId } = this.inboxRequest();
+    const result = decodeInboxTaskDetail(
+      await this.invoke(commands.inboxReadTask, {
+        generation,
+        binding,
+        requestId,
+        taskId,
+      }),
+    );
+    if (result.binding !== binding || result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Inbox task identity mismatch",
+      );
+    return result;
+  }
+  /**
+   * Sends one message to a conversation: one in the list, a member of the
+   * directory, or `me`. `requestKey` identifies the message to MetaTeam: a
+   * retry of the same message passes the same key, so MetaTeam takes it at
+   * most once.
+   */
+  async sendInboxMessage(
+    binding: string,
+    peerId: string,
+    text: string,
+    requestKey: string,
+  ): Promise<InboxSendResult> {
+    const { generation, requestId } = this.inboxRequest();
+    const result = decodeInboxSendResult(
+      await this.invoke(commands.inboxSend, {
+        generation,
+        binding,
+        requestId,
+        peerId,
+        text,
+        requestKey,
+      }),
+    );
+    if (result.binding !== binding || result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Inbox send identity mismatch",
+      );
+    return result;
+  }
+  /** The members a new conversation can start with; read on request only. */
+  async listInboxPeople(binding: string): Promise<InboxPeople> {
+    const { generation, requestId } = this.inboxRequest();
+    const result = decodeInboxPeople(
+      await this.invoke(commands.inboxListPeople, {
+        generation,
+        binding,
+        requestId,
+      }),
+    );
+    if (result.binding !== binding || result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Inbox members identity mismatch",
+      );
+    return result;
+  }
+  /**
+   * Opens a shared file's download in the system browser. The Host reads a
+   * fresh download address and keeps it; only the outcome comes back.
+   */
+  async openInboxFile(binding: string, fileId: string): Promise<InboxFileOpen> {
+    const { generation, requestId } = this.inboxRequest();
+    const result = decodeInboxFileOpen(
+      await this.invoke(commands.inboxOpenFile, {
+        generation,
+        binding,
+        requestId,
+        fileId,
+      }),
+    );
+    if (result.binding !== binding || result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Inbox file identity mismatch",
+      );
+    return result;
+  }
   async openExternalLink(url: string) {
     return decodeExternalLinkOpenResult(
       await this.invoke(commands.openExternalLink, { url }),
     );
   }
-  async outputAction(
+  /**
+   * Hands the Host the notification strings in the current language. Called
+   * again on every language change; the Host replaces the whole table, and
+   * refuses one that is missing a slot rather than showing a wordless banner.
+   */
+  async registerNotificationText(
+    registration: NotificationTextRegistration,
+  ): Promise<void> {
+    await this.invoke(commands.registerNotificationText, { ...registration });
+  }
+  fileAction(
+    target: FileTarget,
+    action: FileAction,
+    signal: AbortSignal,
+  ): Promise<FileActionState> {
+    return this.fileOperation(
+      commands.fileAction,
+      { target, action },
+      action,
+      signal,
+    );
+  }
+  /** Records one applied change of a finished Run as an output. */
+  registerOutput(
     taskId: string,
     runId: string,
-    outputId: string,
-    action: OutputAction,
+    changeId: string,
     signal: AbortSignal,
-  ): Promise<OutputActionState> {
+  ): Promise<FileActionState> {
+    return this.fileOperation(
+      commands.registerOutput,
+      { taskId, runId, changeId },
+      "register",
+      signal,
+    );
+  }
+  private async fileOperation(
+    command: string,
+    request: Record<string, NativeSdkJson>,
+    operation: FileAction | "register",
+    signal: AbortSignal,
+  ): Promise<FileActionState> {
     const connection = this.attachmentConnection;
     if (!connection) throw new Error("Host connection is unavailable");
     if (signal.aborted)
-      throw new DOMException("Output action cancelled", "AbortError");
-    if (this.nextOutputOperation > 18446744073709551615n)
-      throw new Error("Output operation identity exhausted");
+      throw new DOMException("File action cancelled", "AbortError");
+    if (this.nextFileOperation > 18446744073709551615n)
+      throw new Error("File operation identity exhausted");
     const key = {
       generation: connection.generation,
-      operationId: String(this.nextOutputOperation++),
+      operationId: String(this.nextFileOperation++),
     };
     const matches = (result: { generation: string; operationId: string }) => {
       if (
@@ -281,7 +552,7 @@ export class BridgeClient {
       )
         throw new RendererBridgeContractError(
           "invalid_response",
-          "Output operation identity mismatch",
+          "File operation identity mismatch",
         );
     };
     let cancelled = false;
@@ -289,41 +560,36 @@ export class BridgeClient {
       if (cancelled) return;
       cancelled = true;
       if (this.attachmentConnection?.generation !== key.generation) return;
-      void this.invoke(commands.cancelOutputAction, key)
-        .then(decodeOutputActionCancel)
+      void this.invoke(commands.cancelFileAction, key)
+        .then(decodeFileActionCancel)
         .then(matches)
         .catch(() => undefined);
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      const result = decodeOutputActionResult(
+      const result = decodeFileActionResult(
         await this.invoke(
-          commands.outputAction,
-          { ...key, taskId, runId, outputId, action },
-          action === "save" || this.commandTimeoutMs <= 0
+          command,
+          { ...key, ...request },
+          operation === "save" || this.commandTimeoutMs <= 0
             ? 0
             : Math.max(35000, this.commandTimeoutMs),
         ),
       );
       matches(result);
       if (
-        (signal.aborted && action !== "save") ||
+        (signal.aborted && operation !== "save") ||
         this.attachmentConnection?.generation !== key.generation
       )
-        throw new DOMException("Output action cancelled", "AbortError");
+        throw new DOMException("File action cancelled", "AbortError");
       if (
-        (action === "check" && result.state === "revealed") ||
-        (action === "reveal" && result.state === "ready") ||
-        (action === "save" &&
-          (result.state === "ready" || result.state === "revealed")) ||
-        (action !== "save" &&
-          ["saved", "save_failed", "target_changed", "cleanup_failed"].includes(
-            result.state,
-          ))
+        (completedFileStates.has(result.state) &&
+          result.state !== completedFileState[operation]) ||
+        (saveOnlyFileStates.has(result.state) && operation !== "save")
       )
         throw new RendererBridgeContractError(
           "invalid_response",
-          "Output action result mismatch",
+          "File action result mismatch",
         );
       return result.state;
     } catch (error) {
@@ -333,13 +599,64 @@ export class BridgeClient {
       signal.removeEventListener("abort", cancel);
     }
   }
-  previewFile(
+  /**
+   * One page of a Run's Tool records after `afterOrder`. The response must
+   * answer this connection and request; the caller compares its security epoch.
+   */
+  async readRunTools(
     taskId: string,
     runId: string,
-    fileReferenceId: string,
+    afterOrder: string,
+  ): Promise<RunToolsPage> {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextRunToolsRequest > 18446744073709551615n)
+      throw new Error("Tool page request identity exhausted");
+    const key = {
+      generation: connection.generation,
+      requestId: String(this.nextRunToolsRequest++),
+    };
+    const page = decodeRunToolsPage(
+      await this.invoke(commands.readRunTools, {
+        ...key,
+        taskId,
+        runId,
+        afterOrder,
+      }),
+      afterOrder,
+    );
+    if (page.generation !== key.generation || page.requestId !== key.requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Tool page identity mismatch",
+      );
+    return page;
+  }
+  previewFile(
+    target: FileTarget,
     options?: FilePreviewLoadOptions,
   ): Promise<FilePreview> {
-    return this.previews.load(taskId, runId, fileReferenceId, options);
+    return this.previews.load(target, options);
+  }
+  describeFile(
+    target: FileTarget,
+    options?: FilePreviewLoadOptions,
+  ): Promise<FileDescriptionResult> {
+    return this.previews.describe(target, options);
+  }
+  /// The viewer tier for a registered image, draft or sent.
+  previewAttachment(
+    target: MediaTarget,
+    options?: FilePreviewLoadOptions,
+  ): Promise<FilePreview> {
+    return this.previews.loadAttachment(target, options);
+  }
+  /// The thumbnail tier for a registered image, draft or sent.
+  attachmentThumbnail(
+    target: MediaTarget,
+    options?: FilePreviewLoadOptions,
+  ): Promise<AttachmentThumbnailResult> {
+    return this.previews.loadThumbnail(target, options);
   }
   async fileChangeDiff(
     taskId: string,
@@ -352,6 +669,21 @@ export class BridgeClient {
         runId,
         fileChangeId,
       }),
+    );
+  }
+  listWorkspaceDirectory(
+    taskId: string,
+    workspaceId: string,
+    workspaceEpoch: string,
+    path: string,
+    options?: FilePreviewLoadOptions,
+  ) {
+    return this.previews.listDirectory(
+      taskId,
+      workspaceId,
+      workspaceEpoch,
+      path,
+      options,
     );
   }
   async ping() {
@@ -372,6 +704,43 @@ export class BridgeClient {
     // Host work. Their lifetime must not be confused with a wedged command.
     return decodeWorkspaceChoice(
       await this.bridge().invoke(commands.chooseWorkspace, {}),
+    );
+  }
+  async addProject(): Promise<WorkspaceChoice> {
+    return decodeWorkspaceChoice(
+      await this.bridge().invoke(commands.addProject, {}),
+    );
+  }
+  async setTaskProject(taskId: string, projectId: string | null) {
+    return decodeTaskProjectResult(
+      await this.invoke(commands.setTaskProject, { taskId, projectId }),
+      taskId,
+    );
+  }
+  async openWorkspace(workspaceId: string, expectedWorkspaceEpoch: string) {
+    return decodeWorkspaceOpenResult(
+      await this.invoke(commands.openWorkspace, {
+        workspaceId,
+        expectedWorkspaceEpoch,
+      }),
+    );
+  }
+  async removeWorkspace(workspaceId: string, expectedWorkspaceEpoch: string) {
+    return decodeWorkspaceRemovalResult(
+      await this.invoke(commands.removeWorkspace, {
+        workspaceId,
+        expectedWorkspaceEpoch,
+      }),
+      workspaceId,
+    );
+  }
+  async removeProject(workspaceId: string, expectedWorkspaceEpoch: string) {
+    return decodeWorkspaceRemovalResult(
+      await this.invoke(commands.removeProject, {
+        workspaceId,
+        expectedWorkspaceEpoch,
+      }),
+      workspaceId,
     );
   }
   async chooseAutomaticWorkspaceRoot(expectedGeneration: string) {
@@ -397,38 +766,78 @@ export class BridgeClient {
       }),
     );
   }
-  async chooseSkillImport(kind: "package" | "directory") {
+  async readGlobalInstructions() {
+    return decodeGlobalInstructions(
+      await this.invoke(commands.readGlobalInstructions, {}),
+    );
+  }
+  /** Replaces the global instructions file when it still has the revision
+   * the editor loaded; an outside change answers `conflict`. */
+  async saveGlobalInstructions(expectedRevision: string, text: string) {
+    return decodeGlobalInstructionsSaveResult(
+      await this.invoke(commands.saveGlobalInstructions, {
+        expectedRevision,
+        text,
+      }),
+    );
+  }
+  private skillImportTarget(target: SkillImportTarget) {
+    return {
+      kind: target.kind,
+      workspaceId: target.kind === "project" ? target.workspaceId : null,
+      expectedWorkspaceEpoch:
+        target.kind === "project" ? target.workspaceEpoch : null,
+      installId: target.kind === "reimport" ? target.installId : null,
+    };
+  }
+  async chooseSkillImport(
+    kind: "package" | "directory",
+    target: SkillImportTarget,
+  ) {
     return decodeSkillImportPreview(
-      await this.bridge().invoke(commands.chooseSkillImport, { kind }),
+      await this.bridge().invoke(commands.chooseSkillImport, {
+        kind,
+        target: this.skillImportTarget(target),
+      }),
+    );
+  }
+  async prepareSkillImport(
+    previewId: string,
+    preparationRevision: string,
+    target: SkillImportTarget | null,
+  ) {
+    return decodeSkillImportPreview(
+      await this.invoke(commands.prepareSkillImport, {
+        previewId,
+        preparationRevision,
+        target: target === null ? null : this.skillImportTarget(target),
+      }),
     );
   }
   async installSkill(
     previewId: string,
-    scope:
-      | {
-          kind: "personal";
-        }
-      | {
-          kind: "project";
-          workspaceId: string;
-          workspaceEpoch: string;
-        },
-    allowReplace: boolean,
+    preparationRevision: string,
+    confirmation: SkillImportEffect,
   ) {
     return decodeSkillMutationResult(
       await this.invoke(commands.installSkill, {
         previewId,
-        scope: scope.kind,
-        workspaceId: scope.kind === "project" ? scope.workspaceId : null,
-        expectedWorkspaceEpoch:
-          scope.kind === "project" ? scope.workspaceEpoch : null,
-        allowReplace,
+        preparationRevision,
+        confirmation,
       }),
     );
   }
-  async reimportSkill(installId: string, previewId: string) {
+  async reimportSkill(
+    previewId: string,
+    preparationRevision: string,
+    confirmation: SkillImportEffect,
+  ) {
     return decodeSkillMutationResult(
-      await this.invoke(commands.reimportSkill, { installId, previewId }),
+      await this.invoke(commands.reimportSkill, {
+        previewId,
+        preparationRevision,
+        confirmation,
+      }),
     );
   }
   async uninstallSkill(installId: string) {
@@ -479,46 +888,64 @@ export class BridgeClient {
       }),
     );
   }
-  async setSkillSourceEnabled(
-    sourceId: SkillSourceBrand,
-    enabled: boolean,
-    expectedRevision: string,
-  ) {
-    return decodeSkillSourceSettingsResult(
-      await this.invoke(commands.setSkillSourceEnabled, {
-        sourceId,
-        enabled,
-        expectedRevision,
+  async cancelMcpInstallation(serverId: string, installationRevision: string) {
+    return decodeMcpMutationResult(
+      await this.invoke(commands.mcpCancelInstallation, {
+        serverId,
+        installationRevision,
       }),
     );
   }
-  async recoverSkillSourceSettings(
-    action: "reread" | "reset",
-    expectedRecoveryToken: string,
-  ) {
-    return decodeSkillSourceSettingsResult(
-      await this.invoke(commands.recoverSkillSourceSettings, {
-        action,
-        expectedRecoveryToken,
-      }),
-    );
-  }
+
   async createMcpStdioServer(
     expectedDesiredGeneration: string,
     input: McpStdioConnectionInput,
   ) {
-    return decodeMcpMutationResult(
+    return decodeMcpCreateResult(
       await this.invoke(commands.mcpCreateStdioServer, {
         expectedDesiredGeneration,
         ...input,
       }),
     );
   }
+  async probeMcpHttpDraft(
+    expectedDesiredGeneration: string,
+    displayName: string,
+    endpoint: string,
+  ) {
+    return decodeMcpHttpDraftProbeResult(
+      await this.invoke(
+        commands.mcpProbeHttpDraft,
+        {
+          expectedDesiredGeneration,
+          displayName,
+          endpoint,
+        },
+        0,
+      ),
+    );
+  }
+
+  async verifyAndAddMcpHttpDraft(
+    expectedDesiredGeneration: string,
+    displayName: string,
+    endpoint: string,
+    headers: McpHttpDraftHeader[],
+  ) {
+    return decodeMcpHttpDraftAddResult(
+      await this.invoke(
+        commands.mcpVerifyAndAddHttpDraft,
+        { expectedDesiredGeneration, displayName, endpoint, headers },
+        0,
+      ),
+    );
+  }
+
   async createMcpHttpServer(
     expectedDesiredGeneration: string,
     input: McpHttpConnectionInput,
   ) {
-    return decodeMcpMutationResult(
+    return decodeMcpCreateResult(
       await this.invoke(commands.mcpCreateHttpServer, {
         expectedDesiredGeneration,
         ...input,
@@ -582,7 +1009,7 @@ export class BridgeClient {
     serverId: string,
   ) {
     return decodeMcpMutationResult(
-      await this.invoke(commands.mcpApproveConnection, {
+      await this.bridge().invoke(commands.mcpApproveConnection, {
         expectedDesiredGeneration,
         serverId,
       }),
@@ -642,9 +1069,12 @@ export class BridgeClient {
       await this.invoke(commands.mcpRefreshCatalog, {}),
     );
   }
-  async applyMcpConfiguration() {
+  async applyMcpConfiguration(serverId?: string) {
     return decodeMcpConfigurationApplyResult(
-      await this.invoke(commands.mcpApplyConfiguration, {}),
+      await this.invoke(
+        commands.mcpApplyConfiguration,
+        serverId === undefined ? {} : { serverId },
+      ),
     );
   }
   async testMcpConnection(expectedDesiredGeneration: string, serverId: string) {
@@ -690,32 +1120,12 @@ export class BridgeClient {
       await this.invoke(commands.modelsResetStore, { expectedRevision }),
     );
   }
-  async configureMetaskSelection(input: {
-    sourceId: string;
-    modelId: string;
-    expectedMetaskSelectionRevision: string;
-    expectedCatalogGeneration: string;
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.configureMetaskSelection, input),
-    );
-  }
-  async selectModelsDefault(input: {
-    sourceId: string;
-    modelId: string;
-    expectedSelectionRevision: string;
-    expectedSourceGeneration: string;
-    expectedCatalogGeneration: string;
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.selectModelsDefault, input),
-    );
-  }
   async createCustomProvider(input: {
     displayName: string;
     protocol: Protocol;
     normalizedBaseUrl: string;
     apiKey: string;
+    model?: { id: string; displayName?: string; metadata?: ModelMetadata };
   }) {
     return decodeExecutionCommandResult(
       await this.invoke(commands.customProviderCreate, {
@@ -723,6 +1133,7 @@ export class BridgeClient {
         protocol: input.protocol,
         normalizedBaseUrl: input.normalizedBaseUrl,
         apiKey: input.apiKey,
+        ...(input.model ? { model: input.model } : {}),
       }),
     );
   }
@@ -730,6 +1141,7 @@ export class BridgeClient {
     providerId: string;
     baseUrl: string;
     apiKey: string;
+    model?: { id: string; displayName?: string; metadata?: ModelMetadata };
   }) {
     return decodeExecutionCommandResult(
       await this.invoke(commands.builtinProviderCreate, input),
@@ -843,20 +1255,59 @@ export class BridgeClient {
       await this.invoke(commands.accountLogout, {}),
     );
   }
+  async handoffSessions(binding: string, account: string, referenced: string) {
+    return decodeHandoffSessions(
+      await this.invoke(commands.taskHandoff, {
+        action: "list",
+        binding,
+        account,
+        referenced,
+      }),
+    );
+  }
+  async reconcileHandoff({ source, operationId, storeId }: HandoffCreate) {
+    const { binding, account, referenced } = source;
+    return decodeHandoffReceipt(
+      await this.invoke(commands.taskHandoff, {
+        action: "reconcile",
+        binding,
+        account,
+        referenced,
+        operationId,
+        storeId,
+      }),
+    );
+  }
+  async changeHandoff(
+    source: HandoffSource,
+    storeId: string,
+    action: "link" | "prefer" | "unlink",
+    taskId: string,
+  ) {
+    assertHandoffSaved(
+      await this.invoke(commands.taskHandoff, {
+        ...source,
+        storeId,
+        action,
+        taskId,
+      }),
+    );
+  }
+
   async createTask(
     workspace: TaskWorkspaceIntent,
-    expectedExecutionGeneration: string,
-    expectedSelectionRevision: string,
-    modelSelection: NewTaskModelSelectionIntent | null,
+    modelSelection: NewTaskModelSelectionIntent,
     expectedSkillCatalogRevision: string | null,
     expectedSkillSelectionRevision: string | null,
     approvalMode: ApprovalMode,
+    projectId: string | null,
+    handoff?: HandoffCreate,
   ) {
     return decodeTaskCreateResult(
       await this.invoke(commands.createTask, {
+        ...(handoff ? { handoff } : {}),
         workspace,
-        expectedExecutionGeneration,
-        expectedSelectionRevision,
+        projectId,
         modelSelection,
         expectedSkillCatalogRevision,
         expectedSkillSelectionRevision,
@@ -877,6 +1328,76 @@ export class BridgeClient {
       operationId,
     );
   }
+  /**
+   * Replaces one earlier message and reruns the conversation from it. The
+   * text is Product's own record of that input as the user edited it: Core
+   * stores a user message wrapped in the Host context block, so the message
+   * at a conversation position is not what MetaWork sent, and the Renderer
+   * never reads it back.
+   */
+  async editInput(
+    operationId: string,
+    taskId: string,
+    runId: string,
+    input: TaskRunInput,
+  ) {
+    return decodeSendInputResult(
+      await this.invoke(commands.editInput, {
+        operationId,
+        taskId,
+        runId,
+        input,
+      }),
+      taskId,
+      operationId,
+    );
+  }
+  async retryInput(
+    taskId: string,
+    originalOperationId: string,
+    operationId: string,
+  ) {
+    return decodeSendInputResult(
+      await this.invoke(commands.retryInput, {
+        taskId,
+        originalOperationId,
+        operationId,
+      }),
+      taskId,
+    );
+  }
+  async discardInputRetry(taskId: string, originalOperationId: string) {
+    const item = object(
+      await this.invoke(commands.discardInputRetry, {
+        taskId,
+        originalOperationId,
+      }),
+      "$",
+      ["discarded"],
+    );
+    if (typeof item.discarded !== "boolean")
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Invalid input discard result",
+      );
+    return item.discarded;
+  }
+  async retrySessionClose(taskId: string, expectedBindingEpoch: string) {
+    const item = object(
+      await this.invoke(commands.retrySessionClose, {
+        taskId,
+        expectedBindingEpoch,
+      }),
+      "$",
+      ["accepted"],
+    );
+    if (typeof item.accepted !== "boolean")
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Invalid Session close retry result",
+      );
+    return item.accepted;
+  }
   async stopTask(taskId: string) {
     const item = object(await this.invoke(commands.stop, { taskId }), "$", [
       "taskId",
@@ -888,7 +1409,7 @@ export class BridgeClient {
         "Invalid task stop result",
       );
   }
-  createAttachmentAdd(recover: () => Promise<void>) {
+  createAttachmentAdd(recover: () => Promise<void>, remainingFiles?: number) {
     const connection = this.attachmentConnection;
     if (!connection) throw new Error("Attachment input is unavailable");
     if (this.nextReceiveBatch > 18446744073709551615n)
@@ -908,6 +1429,7 @@ export class BridgeClient {
           return decodeAttachmentAddBegin(
             await this.bridge().invoke(commands.beginAttachmentAdd, {
               ...key,
+              ...(remainingFiles === undefined ? {} : { remainingFiles }),
               source,
             }),
           );
@@ -1115,7 +1637,6 @@ export class BridgeClient {
         enabled,
       }),
       scheduledTaskId,
-      enabled,
     );
   }
   async runScheduledTaskNow(scheduledTaskId: string, expectedEpoch: string) {

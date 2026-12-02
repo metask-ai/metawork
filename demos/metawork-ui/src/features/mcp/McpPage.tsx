@@ -1,10 +1,15 @@
 import {
+  McpInstallationCard,
+  type McpInstallationActions,
+} from "./McpInstallationCard.tsx";
+import {
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import type {
@@ -12,9 +17,14 @@ import type {
   McpAuthorizationCancelResult,
   McpAuthorizationResult,
   McpConnectionTestResult,
+  McpCreateResult,
+  McpHttpDraftProbeResult,
+  McpHttpDraftAddResult,
+  McpHttpDraftHeader,
   McpConfigurationApplyResult,
   McpHttpConnectionInput,
   McpMutationResult,
+  McpInstallationOperation,
   McpRefreshResult,
   McpSecretSlot,
   McpStdioConnectionInput,
@@ -24,23 +34,43 @@ import { Alert } from "../../components/ui/alert.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
-import { Drawer } from "../../components/ui/drawer.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
+import { HeaderSearch } from "../../components/ui/HeaderSearch.tsx";
 import { Input } from "../../components/ui/input.tsx";
-import { SearchField } from "../../components/ui/search-field.tsx";
 import { SelectField } from "../../components/ui/select.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
-
+import { McpAuthorizationFailureDetail } from "./McpAuthorizationFailure.tsx";
+import {
+  commandLineToken,
+  parseMcpCommandLine,
+  validMcpArgv,
+  validMcpHttpEndpoint,
+} from "./configuration-input.ts";
 type McpServer = McpManagementView["servers"][number];
 type PaneState =
   | { kind: "add" }
-  | { kind: "replace"; id: string }
+  | { kind: "replace"; id: string; sensitiveEndpoint: boolean }
   | { kind: "server"; id: string }
   | null;
 type ConfirmAction = "enable" | "delete" | "allow_all";
 type Confirmation = { action: ConfirmAction; serverId: string } | null;
 type McpMutationSuccessNotice =
   "mcp.mutation.enabled" | "mcp.mutation.disabled";
+type ConnectionTestRequest = {
+  serverId: string;
+  generation: string;
+  outcome: "pending" | Exclude<McpConnectionTestResult["outcome"], "started">;
+};
+
+const draftAuthModes = ["oauth", "none"] as const;
+const draftOAuthClients = ["automatic", "existing"] as const;
+type DraftAuthMode = (typeof draftAuthModes)[number];
+type DraftOAuthClient = (typeof draftOAuthClients)[number];
+type DraftDetection = Exclude<
+  McpHttpDraftProbeResult["outcome"],
+  "failed" | "busy" | "rejected" | "unavailable" | "redirected"
+>;
 
 const attentionStatuses = new Set<McpServer["runtimeStatus"]>([
   "not_loaded",
@@ -63,158 +93,6 @@ export function filterMcpServers(
       ...server.tools.map((tool) => tool.name),
     ].some((value) => value.toLocaleLowerCase().includes(needle)),
   );
-}
-
-function validRawAuthorityPort(value: string): boolean {
-  if (!/^:[0-9]+$/.test(value)) return false;
-  const port = Number(value.slice(1));
-  return Number.isInteger(port) && port > 0 && port <= 65535;
-}
-
-function validRawHostName(value: string): boolean {
-  const host = value.endsWith(".") ? value.slice(0, -1) : value;
-  if (host.length === 0 || host.length > 255) return false;
-  return host
-    .split(".")
-    .every(
-      (label) =>
-        label.length > 0 &&
-        label.length <= 63 &&
-        /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
-    );
-}
-
-function rawAuthorityHost(authority: string): string | null {
-  if (
-    authority.length === 0 ||
-    authority.includes("@") ||
-    authority.includes("%") ||
-    /[^\x00-\x7f]/.test(authority)
-  )
-    return null;
-
-  let host: string;
-  let port = "";
-  if (authority.startsWith("[")) {
-    const closingBracket = authority.indexOf("]");
-    if (closingBracket < 0) return null;
-    host = authority.slice(0, closingBracket + 1);
-    port = authority.slice(closingBracket + 1);
-  } else {
-    const separator = authority.indexOf(":");
-    if (separator < 0) {
-      host = authority;
-    } else {
-      if (authority.indexOf(":", separator + 1) >= 0) return null;
-      host = authority.slice(0, separator);
-      port = authority.slice(separator);
-    }
-  }
-
-  if (
-    !host ||
-    (port && !validRawAuthorityPort(port)) ||
-    (!host.startsWith("[") && !validRawHostName(host))
-  )
-    return null;
-  return host;
-}
-
-export function validMcpHttpEndpoint(value: string): boolean {
-  if (
-    !/^https?:\/\//i.test(value) ||
-    /[\u0000-\u0020\u007f\\?#]/.test(value) ||
-    new TextEncoder().encode(value).length > 4096
-  )
-    return false;
-  const authority = value.slice(value.indexOf("://") + 3).split("/", 1)[0];
-  const host = rawAuthorityHost(authority);
-  if (host === null) return false;
-  try {
-    const endpoint = new URL(value);
-    if (
-      endpoint.username ||
-      endpoint.password ||
-      endpoint.search ||
-      endpoint.hash
-    )
-      return false;
-    if (endpoint.protocol === "https:") return true;
-    return (
-      endpoint.protocol === "http:" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(host.toLowerCase())
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function parseMcpCommandLine(value: string): string[] | null {
-  const tokens: string[] = [];
-  let token = "";
-  let quote: "single" | "double" | null = null;
-  let escaped = false;
-  let started = false;
-
-  for (const character of value.trim()) {
-    if (escaped) {
-      token += character;
-      escaped = false;
-      started = true;
-      continue;
-    }
-    if (quote === "single") {
-      if (character === "'") quote = null;
-      else token += character;
-      started = true;
-      continue;
-    }
-    if (quote === "double") {
-      if (character === '"') quote = null;
-      else if (character === "\\") escaped = true;
-      else if (character === "`" || character === "$") return null;
-      else token += character;
-      started = true;
-      continue;
-    }
-    if (/\s/.test(character)) {
-      if (started) {
-        tokens.push(token);
-        token = "";
-        started = false;
-      }
-      continue;
-    }
-    if (character === "'") {
-      quote = "single";
-      started = true;
-      continue;
-    }
-    if (character === '"') {
-      quote = "double";
-      started = true;
-      continue;
-    }
-    if (character === "\\") {
-      escaped = true;
-      started = true;
-      continue;
-    }
-    if (/[|&;<>`$]/.test(character)) return null;
-    token += character;
-    started = true;
-  }
-  if (quote !== null || escaped) return null;
-  if (started) tokens.push(token);
-  return tokens.length > 0 && tokens.every((entry) => validMcpPublicText(entry))
-    ? tokens
-    : null;
-}
-
-function commandLineToken(value: string): string {
-  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)
-    ? value
-    : `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
 function validMcpDisplayName(value: string): boolean {
@@ -242,13 +120,23 @@ function validMcpNames(values: string[]): boolean {
   );
 }
 
+function recoveringAuthorization(server: McpServer) {
+  return (
+    server.applyStatus === "waiting_auth" ||
+    server.authorizationStatus === "refreshing"
+  );
+}
+
 function serverNeedsAttention(server: McpServer, applying: boolean) {
+  if (!server.desiredEnabled) return false;
   if (server.connection === null) return true;
   if (server.approvalStatus === "unapproved") return true;
-  if (!server.desiredEnabled) return false;
-  if (applying) return false;
+  if (applying || recoveringAuthorization(server)) return false;
   return (
     !["not_required", "ready"].includes(server.authorizationStatus) ||
+    ["pending", "rejected", "failed", "capacity", "unknown"].includes(
+      server.applyStatus,
+    ) ||
     attentionStatuses.has(server.runtimeStatus) ||
     server.newTaskAccess === "unavailable"
   );
@@ -259,31 +147,32 @@ function serverStateKey(server: McpServer, applying: boolean) {
     return "mcp.detail.connection_unavailable" as const;
   if (server.approvalStatus === "unapproved")
     return "mcp.approval.required" as const;
-  if (!server.desiredEnabled) return "mcp.desired.disabled" as const;
+  if (!server.desiredEnabled) return null;
   if (!["not_required", "ready"].includes(server.authorizationStatus))
     return `mcp.authorization_status.${server.authorizationStatus}` as const;
+  if (server.applyStatus === "waiting_auth")
+    return "mcp.apply_status.waiting_auth" as const;
   if (applying) return "mcp.status.connecting" as const;
+  if (
+    ["pending", "rejected", "failed", "capacity", "unknown"].includes(
+      server.applyStatus,
+    )
+  )
+    return `mcp.apply_status.${server.applyStatus}` as const;
   if (server.runtimeStatus !== "ready")
     return `mcp.status.${server.runtimeStatus}` as const;
-  return `mcp.access.${server.newTaskAccess}` as const;
+  return server.newTaskAccess === "available"
+    ? null
+    : (`mcp.access.${server.newTaskAccess}` as const);
 }
 
 function serverVisualStatus(server: McpServer, applying: boolean) {
   if (server.connection === null) return "invalid_catalog" as const;
   if (server.approvalStatus === "unapproved") return "not_loaded" as const;
   if (!server.desiredEnabled) return "disabled" as const;
-  if (applying) return "connecting" as const;
+  if (applying || recoveringAuthorization(server)) return "connecting" as const;
   if (serverNeedsAttention(server, false)) return "attention" as const;
   return server.runtimeStatus;
-}
-
-function serverCanApply(server: McpServer) {
-  return (
-    server.connection !== null &&
-    server.approvalStatus === "approved" &&
-    server.desiredEnabled &&
-    ["not_required", "ready"].includes(server.authorizationStatus)
-  );
 }
 
 function serverStateIcon(server: McpServer, applying: boolean) {
@@ -297,22 +186,25 @@ function McpServerRow({
   server,
   applying,
   selected,
-  toggleDisabled,
+  controlsDisabled,
   onOpen,
   onToggle,
+  onEdit,
+  onRequestDelete,
 }: {
   server: McpServer;
   applying: boolean;
   selected: boolean;
-  toggleDisabled: boolean;
+  controlsDisabled: boolean;
   onOpen: (server: McpServer, trigger: HTMLElement) => void;
   onToggle: (server: McpServer, enabled: boolean, trigger: HTMLElement) => void;
+  onEdit: (server: McpServer, trigger: HTMLElement) => void;
+  onRequestDelete: (server: McpServer, trigger: HTMLElement) => void;
 }) {
   const { t } = useI18n();
   const enablementDescriptionId = useId();
-  const available = server.tools.filter(
-    (tool) => tool.availableToNewTasks,
-  ).length;
+  const stateKey = serverStateKey(server, applying);
+  const showState = stateKey !== null;
   const enablementUnavailable =
     server.connection === null ||
     (!server.desiredEnabled && server.approvalStatus !== "approved");
@@ -326,12 +218,10 @@ function McpServerRow({
     <li
       className="mcp-server-row"
       data-status={serverVisualStatus(server, applying)}
-      data-selected={selected}
     >
       <span className="mcp-status-rail" aria-hidden="true" />
       <button
         className="mcp-server-open focus-ring"
-        aria-current={selected ? "true" : undefined}
         aria-haspopup="dialog"
         aria-expanded={selected}
         onClick={(event) => onOpen(server, event.currentTarget)}
@@ -346,80 +236,116 @@ function McpServerRow({
             {t(`mcp.auth.${server.authMode}`)}
           </span>
         </span>
-        <span className="mcp-server-tools">
-          {t("mcp.tool_access_summary", {
-            available,
-            total: server.tools.length,
-          })}
-        </span>
-        <span className="mcp-server-state">
-          <strong>{t(serverStateKey(server, applying))}</strong>
-        </span>
-        <Icon name="chevron-right" />
-      </button>
-      <span
-        className="mcp-server-enablement"
-        data-enabled={server.desiredEnabled}
-      >
-        <span className="mcp-server-enablement-label" aria-hidden="true">
-          {server.desiredEnabled
-            ? t("mcp.desired.enabled")
-            : t("mcp.desired.disabled")}
-        </span>
-        <Switch.Root
-          checked={server.desiredEnabled}
-          disabled={toggleDisabled || enablementUnavailable}
-          aria-label={t("mcp.enablement.label", {
-            server: server.displayName,
-          })}
-          aria-describedby={
-            enablementDescription ? enablementDescriptionId : undefined
-          }
-          title={t(
-            server.desiredEnabled ? "mcp.disable.action" : "mcp.enable.action",
-          )}
-          onClick={(event) =>
-            onToggle(server, !server.desiredEnabled, event.currentTarget)
-          }
-        >
-          <Switch.Thumb />
-        </Switch.Root>
-        {enablementDescription && (
-          <span id={enablementDescriptionId} className="sr-only">
-            {enablementDescription}
+        {(showState || server.taskReferenceCount > 0) && (
+          <span className="mcp-server-state">
+            {showState && <strong>{t(stateKey)}</strong>}
+            {server.taskReferenceCount > 0 && (
+              <small>
+                {t("mcp.tasks.count", { count: server.taskReferenceCount })}
+              </small>
+            )}
           </span>
         )}
-      </span>
+      </button>
+      <div
+        className="mcp-row-actions"
+        role="group"
+        aria-label={server.displayName}
+      >
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 text-base text-(--ui-content-muted) disabled:opacity-50"
+          aria-label={t("mcp.edit.action")}
+          title={t("mcp.edit.action")}
+          disabled={controlsDisabled || server.connection === null}
+          onClick={(event) => onEdit(server, event.currentTarget)}
+        >
+          <Icon name="edit" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 text-base text-(--ui-content-muted) hover:text-(--ui-content-error) disabled:opacity-50"
+          aria-label={t("mcp.delete.action")}
+          title={t("mcp.delete.action")}
+          disabled={controlsDisabled}
+          onClick={(event) => onRequestDelete(server, event.currentTarget)}
+        >
+          <Icon name="trash" />
+        </Button>
+        <span
+          className="mcp-server-enablement"
+          data-enabled={server.desiredEnabled}
+        >
+          <span className="mcp-server-enablement-label" aria-hidden="true">
+            {server.desiredEnabled
+              ? t("mcp.desired.enabled")
+              : t("mcp.desired.disabled")}
+          </span>
+          <Switch.Root
+            className="h-4 w-7 data-checked:bg-(--metask-state-complete)"
+            checked={server.desiredEnabled}
+            disabled={controlsDisabled || enablementUnavailable}
+            aria-label={t("mcp.enablement.label", {
+              server: server.displayName,
+            })}
+            aria-describedby={
+              enablementDescription ? enablementDescriptionId : undefined
+            }
+            title={t(
+              server.desiredEnabled
+                ? "mcp.disable.action"
+                : "mcp.enable.action",
+            )}
+            onClick={(event) =>
+              onToggle(server, !server.desiredEnabled, event.currentTarget)
+            }
+          >
+            <Switch.Thumb className="size-3 data-checked:translate-x-3" />
+          </Switch.Root>
+          {enablementDescription && (
+            <span id={enablementDescriptionId} className="sr-only">
+              {enablementDescription}
+            </span>
+          )}
+        </span>
+      </div>
     </li>
   );
 }
 
-function McpDetailDrawer({
+function McpServiceDialog({
+  form,
   closeLocked,
+  headingRef,
   onClose,
   children,
 }: {
+  form: boolean;
   closeLocked: boolean;
+  headingRef: RefObject<HTMLHeadingElement | null>;
   onClose: () => void;
   children: ReactNode;
 }) {
   return (
-    <Drawer.Root
+    <Dialog.Root
       open
       onOpenChange={(open) => {
         if (!open && !closeLocked) onClose();
       }}
     >
-      <Drawer.Portal>
-        <Drawer.Backdrop />
-        <Drawer.Popup
-          className="mcp-detail-pane w-[min(620px,calc(100vw-28px))] max-[620px]:w-full bg-(--ui-surface-canvas) shadow-[-18px_0_54px_rgba(37,34,45,0.13)]"
-          aria-labelledby="mcp-detail-title"
+      <Dialog.Portal>
+        <Dialog.Backdrop />
+        <Dialog.Popup
+          className="mcp-service-dialog w-[min(640px,calc(100vw-32px))] gap-0 overflow-hidden p-0"
+          data-form={form || undefined}
+          initialFocus={() => headingRef.current}
         >
           {children}
-        </Drawer.Popup>
-      </Drawer.Portal>
-    </Drawer.Root>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -564,12 +490,16 @@ function McpSecretInput({
 
 export function McpPage({
   management,
+  installationOperations = [],
+  onCancelInstallation,
+  onCaptureInstallation,
   query,
   disabled,
   onQuery,
   capabilities,
-  onCreateStdio,
-  onCreateHttp,
+  onProbeHttpDraft,
+  onVerifyAndAddHttpDraft,
+  onCreateOAuthHttp,
   onUpdateStdio,
   onUpdateHttp,
   onRename,
@@ -585,6 +515,10 @@ export function McpPage({
   onRefresh,
 }: {
   management: McpManagementView;
+  installationOperations?: McpInstallationOperation[];
+  onCancelInstallation?: McpInstallationActions["onCancelInstallation"];
+  onCaptureInstallation?: McpInstallationActions["onCaptureInstallation"];
+
   capabilities: {
     connectionApproval: boolean;
     secretCapture: boolean;
@@ -594,14 +528,21 @@ export function McpPage({
   query: string;
   disabled: boolean;
   onQuery: (query: string) => void;
-  onCreateStdio: (
+  onProbeHttpDraft: (
     expectedGeneration: string,
-    input: McpStdioConnectionInput,
-  ) => Promise<McpMutationResult>;
-  onCreateHttp: (
+    displayName: string,
+    endpoint: string,
+  ) => Promise<McpHttpDraftProbeResult>;
+  onVerifyAndAddHttpDraft: (
+    expectedGeneration: string,
+    displayName: string,
+    endpoint: string,
+    headers: McpHttpDraftHeader[],
+  ) => Promise<McpHttpDraftAddResult>;
+  onCreateOAuthHttp: (
     expectedGeneration: string,
     input: McpHttpConnectionInput,
-  ) => Promise<McpMutationResult>;
+  ) => Promise<McpCreateResult>;
   onUpdateStdio: (
     expectedGeneration: string,
     serverId: string,
@@ -652,7 +593,7 @@ export function McpPage({
     expectedGeneration: string,
     serverId: string,
   ) => Promise<McpConnectionTestResult>;
-  onApply: () => Promise<McpConfigurationApplyResult>;
+  onApply: (serverId?: string) => Promise<McpConfigurationApplyResult>;
   onRefresh: () => Promise<McpRefreshResult>;
 }) {
   const { t } = useI18n();
@@ -662,22 +603,38 @@ export function McpPage({
   const paneTrigger = useRef<HTMLElement | null>(null);
   const connectionSection = useRef<HTMLElement>(null);
   const toolSection = useRef<HTMLElement>(null);
+  const toolPermissionsId = useId();
   const [paneState, setPaneState] = useState<PaneState>(null);
   const [confirmation, setConfirmation] = useState<Confirmation>(null);
-  const [pendingServerId, setPendingServerId] = useState<string | null>(null);
-  const [createPending, setCreatePending] = useState(false);
+  const [serverActionPending, setServerActionPending] = useState(false);
+  const [connectionTestRequest, setConnectionTestRequest] =
+    useState<ConnectionTestRequest | null>(null);
+  const [savePending, setSavePending] = useState(false);
+  const [draftProbePending, setDraftProbePending] = useState(false);
+  const [verifiedDraft, setVerifiedDraft] = useState<{
+    generation: string;
+    name: string;
+    address: string;
+    detection: DraftDetection;
+  } | null>(null);
+  const [draftAuth, setDraftAuth] = useState<DraftAuthMode | null>(null);
+  const [draftOAuthClient, setDraftOAuthClient] =
+    useState<DraftOAuthClient | null>(null);
+  const [draftHeaders, setDraftHeaders] = useState<McpHttpDraftHeader[]>([]);
   const [refreshPending, setRefreshPending] = useState(false);
   const [applyPending, setApplyPending] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [displayName, setDisplayName] = useState("");
-  const [transport, setTransport] = useState<"stdio" | "streamable_http">(
-    "stdio",
-  );
-  const [negotiation, setNegotiation] = useState<
-    "automatic" | "modern_only" | "compat_only"
-  >("automatic");
-  const [timeoutMs, setTimeoutMs] = useState("30000");
   const [commandLine, setCommandLine] = useState("");
+  const [structuredArgv, setStructuredArgv] = useState<string[] | null>(null);
+  const saveOperation = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      saveOperation.current = null;
+    },
+    [],
+  );
+  const previousGeneration = useRef(management.desiredGeneration);
   const [cwd, setCwd] = useState("");
   const [environmentNames, setEnvironmentNames] = useState<string[]>([]);
   const [stdioAuthMode, setStdioAuthMode] = useState<"none" | "static">("none");
@@ -712,20 +669,19 @@ export function McpPage({
       ) ?? null)
     : null;
   const isServerApplying = (server: McpServer) =>
-    management.configurationApply === "applying" && serverCanApply(server);
-  const attention = visibleServers.filter((server) =>
-    serverNeedsAttention(server, isServerApplying(server)),
-  );
-  const available = visibleServers.filter(
-    (server) =>
-      !serverNeedsAttention(server, isServerApplying(server)) &&
-      server.desiredEnabled,
-  );
-  const disabledServers = visibleServers.filter(
-    (server) =>
-      !serverNeedsAttention(server, isServerApplying(server)) &&
-      !server.desiredEnabled,
-  );
+    server.applyStatus === "applying";
+  const attention: McpServer[] = [];
+  const available: McpServer[] = [];
+  const disabledServers: McpServer[] = [];
+  for (const server of visibleServers) {
+    if (serverNeedsAttention(server, isServerApplying(server))) {
+      attention.push(server);
+    } else if (server.desiredEnabled) {
+      available.push(server);
+    } else {
+      disabledServers.push(server);
+    }
+  }
   const managementReady = management.managementHealth === "ready";
   const mutationLocked =
     disabled ||
@@ -735,39 +691,137 @@ export function McpPage({
     management.desiredGeneration === null ||
     management.runtimeAlignment === "unknown" ||
     refreshPending;
+  const serverActionsLocked = mutationLocked || serverActionPending;
   const refreshLocked =
     disabled ||
+    management.runtimeUncertain ||
     !managementReady ||
     management.operation !== "idle" ||
     management.configurationApply === "applying" ||
-    management.availability === "unavailable" ||
     refreshPending ||
-    createPending ||
-    pendingServerId !== null ||
+    savePending ||
+    draftProbePending ||
+    serverActionPending ||
     management.authorizationOperation.kind !== "idle";
+  const testRequestOutcome =
+    connectionTestRequest &&
+    connectionTestRequest.serverId === selected?.id &&
+    connectionTestRequest.generation === management.desiredGeneration
+      ? connectionTestRequest.outcome
+      : null;
+  const connectionTest = selected?.connectionTest;
+  const testInProgress =
+    testRequestOutcome === "pending" || connectionTest?.status === "testing";
+  const authorizationTarget =
+    management.authorizationOperation.kind === "idle"
+      ? null
+      : management.authorizationOperation.serverId;
   const selectedOperationBusy =
     selected !== null &&
-    ((management.authorizationOperation.kind !== "idle" &&
-      management.authorizationOperation.serverId === selected.id) ||
-      selected.connectionTest.status === "testing");
+    (authorizationTarget === selected.id || testInProgress);
+  const selectedActionsLocked = serverActionsLocked || selectedOperationBusy;
+  let testFeedback: {
+    icon: "refresh" | "check" | "warning";
+    text: string;
+  } | null = null;
+  if (testInProgress) {
+    testFeedback = { icon: "refresh", text: t("mcp.test.summary.testing") };
+  } else if (testRequestOutcome !== null) {
+    testFeedback = {
+      icon: "warning",
+      text: t(`mcp.test.${testRequestOutcome}`),
+    };
+  } else if (connectionTest?.status === "connected") {
+    testFeedback = {
+      icon: "check",
+      text: t("mcp.test.summary.connected", {
+        tools: connectionTest.toolCount,
+      }),
+    };
+  } else if (connectionTest?.status === "failed") {
+    testFeedback = {
+      icon: "warning",
+      text: t("mcp.test.summary.failed", { issues: connectionTest.issueCount }),
+    };
+  }
   const paneCloseLocked =
-    createPending || pendingServerId !== null || selectedOperationBusy;
+    savePending || serverActionPending || selectedOperationBusy;
+  const adding = paneState?.kind === "add";
+  const replacing = paneState?.kind === "replace";
+  const editConnection = replacing ? selected?.connection : null;
+  const editingStdio = editConnection?.kind === "stdio";
+  // Keep the input masked for this edit if the saved connection changes.
+  const sensitiveEndpoint = replacing && paneState.sensitiveEndpoint;
   const existingOAuthClientAuthMethod =
-    paneState?.kind === "replace" &&
-    selected?.authMode === "oauth" &&
-    selected.connection?.kind === "streamable_http"
-      ? selected.connection.tokenEndpointAuthMethod
+    editConnection?.kind === "streamable_http" && selected?.authMode === "oauth"
+      ? editConnection.tokenEndpointAuthMethod
       : null;
-  const addValid =
-    validMcpDisplayName(displayName) &&
-    /^(?:[1-9][0-9]{0,8})$/.test(timeoutMs) &&
-    (transport === "stdio"
-      ? parseMcpCommandLine(commandLine) !== null &&
+  const staticAuthLocked =
+    !capabilities.secretCapture && selected?.authMode !== "static";
+  const editArgv = editingStdio
+    ? (structuredArgv ?? parseMcpCommandLine(commandLine))
+    : null;
+  const address = endpoint.trim();
+  const addressValid = validMcpHttpEndpoint(address);
+  const serviceName = displayName.trim();
+  const draftVerified =
+    verifiedDraft !== null &&
+    verifiedDraft.generation === management.desiredGeneration &&
+    verifiedDraft.name === serviceName &&
+    verifiedDraft.address === address;
+  const reviewingDraft = adding && (draftVerified || savePending);
+  const draftDetection = verifiedDraft?.detection;
+  const detectedAuth =
+    draftDetection === "connected"
+      ? "none"
+      : draftDetection?.startsWith("oauth_")
+        ? "oauth"
+        : null;
+  const draftOAuthAvailable = capabilities.oauth && detectedAuth === "oauth";
+  const finalDraftValid =
+    draftAuth === "oauth"
+      ? draftOAuthAvailable &&
+        (draftOAuthClient === "automatic"
+          ? draftDetection === "oauth_automatic"
+          : draftOAuthClient === "existing" &&
+            validMcpPublicText(clientId.trim()) &&
+            (tokenEndpointAuthMethod === "none" || capabilities.secretCapture))
+      : draftAuth === "none" &&
+        (draftHeaders.length === 0 || capabilities.secretCapture) &&
+        validMcpNames(draftHeaders.map(({ name }) => name)) &&
+        draftHeaders.every(
+          ({ value }) =>
+            value.length > 0 &&
+            !/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value) &&
+            new TextEncoder().encode(value).length <=
+              capabilities.secretMaxBytes,
+        );
+  const displayNameField = (
+    <label>
+      <span>{t("mcp.add.name")}</span>
+      <Input
+        autoComplete="off"
+        value={displayName}
+        required
+        maxLength={256}
+        disabled={savePending || draftProbePending}
+        onChange={(event) => setDisplayName(event.target.value)}
+      />
+    </label>
+  );
+  const nameValid = validMcpDisplayName(serviceName);
+  const addDetailsValid = nameValid && addressValid;
+  const replacementValid =
+    !!editConnection &&
+    nameValid &&
+    (editingStdio
+      ? editArgv !== null &&
+        validMcpArgv(editArgv) &&
         validMcpPublicText(cwd, false) &&
         validMcpNames(environmentNames) &&
         ((stdioAuthMode === "none" && environmentNames.length === 0) ||
           (stdioAuthMode === "static" && environmentNames.length > 0))
-      : validMcpHttpEndpoint(endpoint.trim()) &&
+      : addressValid &&
         validMcpNames(headerNames) &&
         ((authMode === "none" && headerNames.length === 0) ||
           (authMode === "static" && headerNames.length > 0) ||
@@ -775,6 +829,28 @@ export function McpPage({
             headerNames.length === 0 &&
             (registrationKind === "automatic" ||
               validMcpPublicText(clientId.trim())))));
+
+  useEffect(() => {
+    const generationChanged =
+      previousGeneration.current !== management.desiredGeneration;
+    previousGeneration.current = management.desiredGeneration;
+    const unavailable = management.managementHealth !== "ready" || disabled;
+    if (generationChanged || unavailable) {
+      if (sensitiveEndpoint) setEndpoint("");
+      setDraftHeaders([]);
+    }
+    if (unavailable) {
+      saveOperation.current = null;
+      setSavePending(false);
+      setDraftProbePending(false);
+      setVerifiedDraft(null);
+    }
+  }, [
+    management.desiredGeneration,
+    management.managementHealth,
+    disabled,
+    sensitiveEndpoint,
+  ]);
 
   useEffect(() => title.current?.focus(), []);
 
@@ -784,7 +860,7 @@ export function McpPage({
       paneHeading.current?.focus(),
     );
     return () => window.cancelAnimationFrame(frame);
-  }, [paneState?.kind, selected?.id]);
+  }, [paneState?.kind, selected?.id, reviewingDraft]);
 
   useEffect(() => {
     if (paneState && paneState.kind !== "add" && !selected) closePane();
@@ -801,103 +877,84 @@ export function McpPage({
     paneTrigger.current = trigger;
     setConfirmation(null);
     setNotice(null);
+    setConnectionTestRequest(null);
     setPaneState({ kind: "server", id: server.id });
   }
 
   function openAdd(trigger: HTMLElement) {
     paneTrigger.current = trigger;
     setDisplayName("");
-    setTransport("stdio");
-    setNegotiation("automatic");
-    setTimeoutMs("30000");
-    setCommandLine("");
-    setCwd("");
-    setEnvironmentNames([]);
-    setStdioAuthMode("none");
+    setVerifiedDraft(null);
+    setDraftHeaders([]);
+    setDraftAuth(null);
+    setDraftOAuthClient(null);
     setEndpoint("");
-    setAuthMode("none");
-    setHeaderNames([]);
-    setRegistrationKind("automatic");
     setClientId("");
     setTokenEndpointAuthMethod("none");
     setNotice(null);
     setPaneState({ kind: "add" });
   }
 
-  function openReplacement(server: McpServer) {
+  function openReplacement(server: McpServer, trigger?: HTMLElement) {
     const connection = server.connection;
     if (connection === null) return;
+    if (trigger) paneTrigger.current = trigger;
+    setConnectionTestRequest(null);
     setDisplayName(server.displayName);
-    setTransport(server.transport);
-    setNegotiation(server.negotiation);
-    setTimeoutMs(String(server.timeoutMs));
-    setCommandLine(
-      connection.kind === "stdio"
-        ? [connection.command, ...connection.arguments]
-            .map(commandLineToken)
-            .join(" ")
-        : "",
-    );
-    setCwd(connection.kind === "stdio" ? (connection.cwd ?? "") : "");
-    setEnvironmentNames(
-      connection.kind === "stdio"
-        ? connection.environment.map((slot) => slot.name)
-        : [],
-    );
-    setStdioAuthMode(
-      connection.kind === "stdio" && connection.environment.length > 0
-        ? "static"
-        : "none",
-    );
+    const sensitiveEndpoint =
+      connection.kind === "streamable_http" &&
+      connection.sensitiveEndpoint === true;
     setEndpoint(
-      connection.kind === "streamable_http" ? connection.endpoint : "",
-    );
-    setAuthMode(server.authMode);
-    setHeaderNames(
-      connection.kind === "streamable_http"
-        ? connection.headers.map((slot) => slot.name)
-        : [],
-    );
-    setRegistrationKind(
-      connection.kind === "streamable_http" &&
-        connection.registrationKind === "pre_registered"
-        ? "pre_registered"
-        : "automatic",
-    );
-    setClientId(
-      connection.kind === "streamable_http" && connection.clientId !== null
-        ? connection.clientId
+      connection.kind === "streamable_http" && !sensitiveEndpoint
+        ? connection.endpoint
         : "",
     );
-    setTokenEndpointAuthMethod(
-      connection.kind === "streamable_http" &&
-        connection.tokenEndpointAuthMethod !== null
-        ? connection.tokenEndpointAuthMethod
-        : "none",
-    );
+    if (connection.kind === "stdio") {
+      setCommandLine("");
+      setStructuredArgv([connection.command, ...connection.arguments]);
+      setCwd(connection.cwd ?? "");
+      setEnvironmentNames(connection.environment.map((slot) => slot.name));
+      setStdioAuthMode(connection.environment.length ? "static" : "none");
+    } else {
+      setAuthMode(server.authMode);
+      setHeaderNames(connection.headers.map((slot) => slot.name));
+      setRegistrationKind(
+        connection.registrationKind === "pre_registered"
+          ? "pre_registered"
+          : "automatic",
+      );
+      setClientId(connection.clientId ?? "");
+      setTokenEndpointAuthMethod(connection.tokenEndpointAuthMethod ?? "none");
+    }
     setNotice(null);
-    setPaneState({ kind: "replace", id: server.id });
+    setPaneState({
+      kind: "replace",
+      id: server.id,
+      sensitiveEndpoint,
+    });
   }
 
-  const savedServer = useRef<{ id: string } | { ids: Set<string> } | null>(
-    null,
-  );
+  const savedServer = useRef<{ id: string } | null>(null);
 
   useEffect(() => {
     // After the canonical projection includes a saved server, move from the
     // form to its detail. Testing remains an explicit next action.
     const pending = savedServer.current;
     if (!pending || !management.desiredGeneration) return;
-    const server =
-      "id" in pending
-        ? management.servers.find((entry) => entry.id === pending.id)
-        : management.servers.find((entry) => !pending.ids.has(entry.id));
+    const server = management.servers.find((entry) => entry.id === pending.id);
     if (!server) return;
     savedServer.current = null;
     setPaneState({ kind: "server", id: server.id });
   });
 
   function closePane() {
+    setEndpoint("");
+    saveOperation.current = null;
+    setSavePending(false);
+    setDraftProbePending(false);
+    setVerifiedDraft(null);
+    setDraftHeaders([]);
+    setConnectionTestRequest(null);
     const trigger = paneTrigger.current;
     setPaneState(null);
     setConfirmation(null);
@@ -963,87 +1020,199 @@ export function McpPage({
     });
   }
 
-  async function createServer() {
+  async function verifyDraft() {
     const generation = management.desiredGeneration;
-    if (!generation || mutationLocked || !addValid || createPending) return;
-    setCreatePending(true);
+    if (
+      !generation ||
+      mutationLocked ||
+      !addDetailsValid ||
+      saveOperation.current
+    )
+      return;
+    const operation = Symbol();
+    saveOperation.current = operation;
+    setDraftProbePending(true);
+    setNotice(null);
+    try {
+      let detectedAddress = address;
+      let probe = await onProbeHttpDraft(generation, serviceName, address);
+      if (saveOperation.current !== operation) return;
+      if (probe.outcome === "redirected") {
+        detectedAddress = probe.endpoint;
+        probe = await onProbeHttpDraft(
+          generation,
+          serviceName,
+          detectedAddress,
+        );
+        if (saveOperation.current !== operation) return;
+      }
+      const detection = probe.outcome;
+      if (
+        detection === "failed" ||
+        detection === "redirected" ||
+        detection === "busy" ||
+        detection === "rejected" ||
+        detection === "unavailable"
+      ) {
+        const reason = detection === "redirected" ? "failed" : detection;
+        setNotice({ tone: "attention", text: t(`mcp.add.probe.${reason}`) });
+        return;
+      }
+      if (detectedAddress !== address) setEndpoint(detectedAddress);
+      setVerifiedDraft({
+        generation,
+        name: serviceName,
+        address: detectedAddress,
+        detection,
+      });
+      setDraftAuth(
+        detection === "connected"
+          ? "none"
+          : detection.startsWith("oauth_")
+            ? "oauth"
+            : null,
+      );
+      setDraftOAuthClient(
+        detection === "oauth_automatic"
+          ? "automatic"
+          : detection === "oauth_existing"
+            ? "existing"
+            : null,
+      );
+    } catch {
+      if (saveOperation.current !== operation) return;
+      setNotice({ tone: "attention", text: t("mcp.add.probe.unavailable") });
+    } finally {
+      if (saveOperation.current === operation) {
+        saveOperation.current = null;
+        setDraftProbePending(false);
+      }
+    }
+  }
+
+  async function saveConnection() {
+    const generation = management.desiredGeneration;
+    if (
+      !generation ||
+      mutationLocked ||
+      saveOperation.current ||
+      (adding
+        ? !addDetailsValid || !draftVerified || !finalDraftValid
+        : !replacementValid || !selected)
+    )
+      return;
+    const operation = Symbol();
+    saveOperation.current = operation;
+    setSavePending(true);
     setNotice(null);
     try {
       const shared = {
-        displayName: displayName.trim(),
-        negotiation,
-        timeoutMs: Number(timeoutMs),
+        displayName: serviceName,
+        negotiation: selected?.negotiation ?? "automatic",
+        timeoutMs: selected?.timeoutMs ?? 30_000,
       };
-      const input =
-        transport === "stdio"
-          ? (() => {
-              const parsedCommand = parseMcpCommandLine(commandLine);
-              if (parsedCommand === null) throw new Error("invalid command");
-              return {
-                ...shared,
-                command: parsedCommand[0],
-                arguments: parsedCommand.slice(1),
-                cwd: cwd.trim() || null,
-                environmentNames:
-                  stdioAuthMode === "static"
-                    ? environmentNames.map((value) => value.trim())
-                    : [],
-              } satisfies McpStdioConnectionInput;
-            })()
-          : ({
+      const existingClient = {
+        kind: "pre_registered" as const,
+        clientId: clientId.trim(),
+        tokenEndpointAuthMethod,
+      };
+      let result: McpMutationResult;
+      let savedId: string | null;
+      if (adding) {
+        let creation: McpHttpDraftAddResult;
+        if (draftAuth === "oauth") {
+          setDraftHeaders([]);
+          creation = await onCreateOAuthHttp(generation, {
+            ...shared,
+            endpoint: address,
+            authMode: "oauth",
+            headerNames: [],
+            registration:
+              draftOAuthClient === "automatic"
+                ? { kind: "automatic" }
+                : existingClient,
+          });
+        } else {
+          const headers = draftHeaders.map(({ name, value }) => ({
+            name: name.trim(),
+            value,
+          }));
+          setDraftHeaders(
+            draftHeaders.map(({ name }) => ({ name, value: "" })),
+          );
+          creation = await onVerifyAndAddHttpDraft(
+            generation,
+            serviceName,
+            address,
+            headers,
+          );
+        }
+        if (saveOperation.current !== operation) return;
+        if (!("desiredGeneration" in creation)) {
+          setNotice({
+            tone: "attention",
+            text: t(`mcp.add.final.${creation.outcome}`),
+          });
+          return;
+        }
+        result = creation;
+        savedId = creation.serverId;
+      } else if (selected) {
+        if (sensitiveEndpoint) setEndpoint("");
+        result = editArgv
+          ? await onUpdateStdio(generation, selected.id, {
               ...shared,
-              endpoint: endpoint.trim(),
+              command: editArgv[0],
+              arguments: editArgv.slice(1),
+              cwd: cwd.trim() || null,
+              environmentNames: environmentNames.map((name) => name.trim()),
+            })
+          : await onUpdateHttp(generation, selected.id, {
+              ...shared,
+              endpoint: address,
+              ...(sensitiveEndpoint ? { sensitiveEndpoint: true } : {}),
               authMode,
-              headerNames: headerNames.map((value) => value.trim()),
+              headerNames: headerNames.map((name) => name.trim()),
               registration:
                 authMode !== "oauth"
                   ? null
                   : registrationKind === "automatic"
                     ? { kind: "automatic" }
-                    : {
-                        kind: "pre_registered",
-                        clientId: clientId.trim(),
-                        tokenEndpointAuthMethod,
-                      },
-            } satisfies McpHttpConnectionInput);
-      const result =
-        paneState?.kind === "replace" && selected
-          ? transport === "stdio"
-            ? await onUpdateStdio(
-                generation,
-                selected.id,
-                input as McpStdioConnectionInput,
-              )
-            : await onUpdateHttp(
-                generation,
-                selected.id,
-                input as McpHttpConnectionInput,
-              )
-          : transport === "stdio"
-            ? await onCreateStdio(generation, input as McpStdioConnectionInput)
-            : await onCreateHttp(generation, input as McpHttpConnectionInput);
+                    : existingClient,
+            });
+        savedId = selected.id;
+      } else {
+        return;
+      }
+
+      if (saveOperation.current !== operation) return;
       mutationNotice(result);
-      if (result.outcome === "saved") {
-        savedServer.current =
-          paneState?.kind === "replace" && selected
-            ? { id: selected.id }
-            : { ids: new Set(management.servers.map((server) => server.id)) };
-      } else if (result.outcome === "saved_recovery_required") closePane();
+      if (result.outcome === "saved" && savedId) {
+        savedServer.current = { id: savedId };
+      } else if (result.outcome === "saved_recovery_required") {
+        closePane();
+      }
     } catch {
-      setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
+      if (saveOperation.current !== operation) return;
+      setNotice({
+        tone: "attention",
+        text: t("mcp.mutation.failed"),
+      });
     } finally {
-      setCreatePending(false);
+      if (saveOperation.current === operation) {
+        saveOperation.current = null;
+        setSavePending(false);
+      }
     }
   }
 
   async function mutateServer(
-    server: McpServer,
     mutation: (generation: string) => Promise<McpMutationResult>,
     successNotice?: McpMutationSuccessNotice,
   ) {
     const generation = management.desiredGeneration;
-    if (!generation || mutationLocked || pendingServerId !== null) return;
-    setPendingServerId(server.id);
+    if (!generation || serverActionsLocked) return;
+    setServerActionPending(true);
     setNotice(null);
     try {
       const result = await mutation(generation);
@@ -1053,7 +1222,7 @@ export function McpPage({
       setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
       return null;
     } finally {
-      setPendingServerId(null);
+      setServerActionPending(false);
     }
   }
 
@@ -1069,7 +1238,6 @@ export function McpPage({
       return;
     }
     void mutateServer(
-      server,
       (generation) => onSetEnabled(generation, server.id, enabled),
       enabled ? "mcp.mutation.enabled" : "mcp.mutation.disabled",
     );
@@ -1077,8 +1245,8 @@ export function McpPage({
 
   async function authorizeServer(server: McpServer) {
     const generation = management.desiredGeneration;
-    if (!generation || mutationLocked || pendingServerId !== null) return;
-    setPendingServerId(server.id);
+    if (!generation || serverActionsLocked) return;
+    setServerActionPending(true);
     try {
       const result = await onAuthorize(generation, server.id);
       setNotice({
@@ -1088,25 +1256,28 @@ export function McpPage({
     } catch {
       setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
     } finally {
-      setPendingServerId(null);
+      setServerActionPending(false);
     }
   }
 
   async function testConnection(server: McpServer) {
     const generation = management.desiredGeneration;
-    if (!generation || mutationLocked || pendingServerId !== null) return;
-    setPendingServerId(server.id);
+    if (!generation || serverActionsLocked || testInProgress) return;
+    const request = { serverId: server.id, generation };
+    setServerActionPending(true);
+    setConnectionTestRequest({ ...request, outcome: "pending" });
     setNotice(null);
     try {
       const result = await onTest(generation, server.id);
-      setNotice({
-        tone: result.outcome === "started" ? "quiet" : "attention",
-        text: t(`mcp.test.${result.outcome}`),
-      });
+      setConnectionTestRequest(
+        result.outcome === "started"
+          ? null
+          : { ...request, outcome: result.outcome },
+      );
     } catch {
-      setNotice({ tone: "attention", text: t("mcp.test.failed") });
+      setConnectionTestRequest({ ...request, outcome: "unavailable" });
     } finally {
-      setPendingServerId(null);
+      setServerActionPending(false);
     }
   }
 
@@ -1144,16 +1315,22 @@ export function McpPage({
     }
   }
 
-  async function applyConfiguration() {
-    if (applyPending || management.configurationApply === "applying") return;
+  async function applyConfiguration(serverId?: string) {
+    if (
+      applyPending ||
+      management.runtimeUncertain ||
+      management.configurationApply === "applying"
+    )
+      return;
     setApplyPending(true);
     setNotice(null);
     try {
-      const result = await onApply();
-      setNotice({
-        tone: result.outcome === "started" ? "quiet" : "attention",
-        text: t(`mcp.apply.${result.outcome}`),
-      });
+      const result = await onApply(serverId);
+      if (!serverId || result.outcome !== "started")
+        setNotice({
+          tone: result.outcome === "started" ? "quiet" : "attention",
+          text: t(`mcp.apply.${result.outcome}`),
+        });
     } catch {
       setNotice({ tone: "attention", text: t("mcp.apply.unavailable") });
     } finally {
@@ -1176,15 +1353,17 @@ export function McpPage({
               server={server}
               applying={isServerApplying(server)}
               selected={selected?.id === server.id}
-              toggleDisabled={
-                mutationLocked ||
-                pendingServerId !== null ||
-                (management.authorizationOperation.kind !== "idle" &&
-                  management.authorizationOperation.serverId === server.id) ||
+              controlsDisabled={
+                serverActionsLocked ||
+                authorizationTarget === server.id ||
                 server.connectionTest.status === "testing"
               }
               onOpen={openServer}
               onToggle={requestServerEnablement}
+              onEdit={openReplacement}
+              onRequestDelete={(server, trigger) =>
+                openConfirmation("delete", server, trigger)
+              }
             />
           ))}
         </ul>
@@ -1200,6 +1379,16 @@ export function McpPage({
           <div>
             <strong>{t("mcp.banner.outcome_unknown.title")}</strong>
             <p>{t("mcp.banner.outcome_unknown.body")}</p>
+          </div>
+        </Alert>
+      );
+    if (management.runtimeUncertain)
+      return (
+        <Alert variant="warning" className="mcp-state-banner">
+          <Icon name="warning" />
+          <div>
+            <strong>{t("mcp.banner.runtime_unknown.title")}</strong>
+            <p>{t("mcp.banner.runtime_unknown.body")}</p>
           </div>
         </Alert>
       );
@@ -1223,7 +1412,28 @@ export function McpPage({
           </div>
         </Alert>
       );
-    if (management.configurationApply === "failed")
+    if (management.authorizationOperation.kind !== "idle")
+      return (
+        <Alert variant="neutral" className="mcp-state-banner">
+          <Icon name="refresh" />
+          <div>
+            <strong>
+              {t(
+                management.servers.some(
+                  (server) => server.authorizationStatus === "refreshing",
+                )
+                  ? "mcp.authorization_status.refreshing"
+                  : "mcp.banner.authorization.title",
+              )}
+            </strong>
+            <p>{t("mcp.banner.authorization.body")}</p>
+          </div>
+        </Alert>
+      );
+    if (
+      management.configurationApply === "failed" ||
+      management.applyFailureCount > 0
+    )
       return (
         <Alert variant="warning" className="mcp-state-banner">
           <Icon name="warning" />
@@ -1286,6 +1496,7 @@ export function McpPage({
     titleText: string,
     bodyText: string,
     action?: ReactNode,
+    detail?: ReactNode,
   ) {
     return (
       <section className="mcp-next-action" aria-labelledby="mcp-next-action">
@@ -1294,6 +1505,7 @@ export function McpPage({
           <span>
             <strong id="mcp-next-action">{titleText}</strong>
             <p>{bodyText}</p>
+            {detail}
           </span>
         </div>
         {action}
@@ -1302,15 +1514,14 @@ export function McpPage({
   }
 
   function renderNextAction(server: McpServer) {
-    const serverBusy =
-      mutationLocked || pendingServerId !== null || selectedOperationBusy;
+    const serverBusy = selectedActionsLocked;
     if (server.connection === null)
       return nextActionCard(
         t("mcp.detail.connection_unavailable"),
         t("mcp.detail.connection_unavailable_help"),
       );
 
-    if (management.configurationApply === "applying")
+    if (isServerApplying(server))
       return nextActionCard(
         t("mcp.banner.applying.title"),
         t("mcp.banner.applying.body"),
@@ -1326,7 +1537,7 @@ export function McpPage({
             size="sm"
             disabled={serverBusy}
             onClick={() =>
-              void mutateServer(server, (generation) =>
+              void mutateServer((generation) =>
                 onApprove(generation, server.id),
               )
             }
@@ -1337,6 +1548,19 @@ export function McpPage({
       );
 
     if (!server.desiredEnabled) return null;
+
+    if (
+      server.authorizationStatus === "refreshing" ||
+      server.applyStatus === "waiting_auth"
+    )
+      return nextActionCard(
+        t(
+          server.authorizationStatus === "refreshing"
+            ? "mcp.authorization_status.refreshing"
+            : "mcp.apply_status.waiting_auth",
+        ),
+        t("mcp.next.authorization_recovery.body"),
+      );
 
     if (!["not_required", "ready"].includes(server.authorizationStatus)) {
       const operation = management.authorizationOperation;
@@ -1370,6 +1594,7 @@ export function McpPage({
               : t("mcp.next.authorization.body"),
           operation.kind === "idle" &&
             capabilities.oauth &&
+            server.canAuthorize &&
             server.authorizationStatus !== "capability_unavailable" &&
             !clientSecretMissing ? (
             <Button
@@ -1395,6 +1620,11 @@ export function McpPage({
               {t("mcp.next.configure_credentials")}
             </Button>
           ) : undefined,
+          operation.kind === "idle" && server.authorizationFailure ? (
+            <McpAuthorizationFailureDetail
+              failure={server.authorizationFailure}
+            />
+          ) : undefined,
         );
       }
 
@@ -1417,31 +1647,66 @@ export function McpPage({
       );
     }
 
-    if (server.runtimeStatus !== "ready")
+    if (server.applyStatus === "capacity")
+      return nextActionCard(
+        t("mcp.apply_status.capacity"),
+        t("mcp.next.capacity.body"),
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={applyPending || mutationLocked}
+          onClick={() => void applyConfiguration(server.id)}
+        >
+          {t("mcp.next.retry_connection.action")}
+        </Button>,
+      );
+
+    if (server.runtimeStatus !== "ready") {
+      const needsApply =
+        server.runtimeStatus === "not_loaded" &&
+        ["pending", "rejected", "failed"].includes(server.applyStatus);
+      const diagnostic =
+        server.safeDiagnostic ===
+        "Configuration changes were not applied. Retry the connection."
+          ? t("mcp.next.apply_failed.body")
+          : server.safeDiagnostic;
       return nextActionCard(
         t(`mcp.status.${server.runtimeStatus}`),
         server.runtimeStatus === "invalid_catalog"
           ? t("mcp.next.invalid_catalog.body")
-          : t("mcp.next.retry_connection.body"),
+          : diagnostic || t("mcp.next.retry_connection.body"),
         server.runtimeStatus === "invalid_catalog" ? undefined : (
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={
-              server.runtimeStatus === "not_loaded"
-                ? applyPending || mutationLocked
-                : refreshLocked
-            }
-            onClick={() =>
-              void (server.runtimeStatus === "not_loaded"
-                ? applyConfiguration()
-                : refreshCatalog())
-            }
-          >
-            {t("mcp.next.retry_connection.action")}
-          </Button>
+          <>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={
+                needsApply ? applyPending || mutationLocked : refreshLocked
+              }
+              onClick={() =>
+                void (needsApply
+                  ? applyConfiguration(server.id)
+                  : refreshCatalog())
+              }
+            >
+              {t("mcp.next.retry_connection.action")}
+            </Button>
+            {server.authMode === "oauth" &&
+              capabilities.oauth &&
+              server.canAuthorize && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={serverBusy}
+                  onClick={() => void authorizeServer(server)}
+                >
+                  {t("mcp.authorization.again")}
+                </Button>
+              )}
+          </>
         ),
       );
+    }
 
     const discoveredTools = server.tools.filter((tool) => tool.discovered);
     if (discoveredTools.length > 0 && server.newTaskAccess === "not_allowed")
@@ -1468,6 +1733,178 @@ export function McpPage({
   const unavailable = management.managementHealth === "unavailable";
   const frozenWithoutDesired =
     management.desiredGeneration === null && !unavailable;
+  const refreshing = refreshPending || management.operation === "refreshing";
+  const refreshLabel = t(
+    refreshing ? "mcp.refresh.refreshing" : "mcp.refresh.action",
+  );
+  const showAddressHelp =
+    sensitiveEndpoint || (endpoint.length > 0 && !addressValid);
+  const connectionSourceChanged =
+    editConnection &&
+    (editConnection.kind === "streamable_http"
+      ? address !== editConnection.endpoint
+      : editArgv?.[0] !== editConnection.command);
+  const nextAction =
+    paneState?.kind === "server" && selected
+      ? renderNextAction(selected)
+      : null;
+  const oauthClientFields = (
+    <>
+      <label>
+        <span>{t("mcp.add.client_id")}</span>
+        <Input
+          autoComplete="off"
+          value={clientId}
+          onChange={(event) => setClientId(event.target.value)}
+        />
+      </label>
+      <label>
+        <span>{t("mcp.add.client_auth_method")}</span>
+        <SelectField
+          value={tokenEndpointAuthMethod}
+          onValueChange={(value) =>
+            setTokenEndpointAuthMethod(value as typeof tokenEndpointAuthMethod)
+          }
+          options={[
+            {
+              value: "none",
+              label: t("mcp.client_auth.none"),
+            },
+            {
+              value: "client_secret_basic",
+              label: t("mcp.client_auth.client_secret_basic"),
+              disabled:
+                !capabilities.secretCapture &&
+                existingOAuthClientAuthMethod !== "client_secret_basic",
+            },
+            {
+              value: "client_secret_post",
+              label: t("mcp.client_auth.client_secret_post"),
+              disabled:
+                !capabilities.secretCapture &&
+                existingOAuthClientAuthMethod !== "client_secret_post",
+            },
+          ]}
+          aria-label={t("mcp.add.client_auth_method")}
+        />
+        {!capabilities.secretCapture && (
+          <small>{t("mcp.auth.oauth_secret_locked")}</small>
+        )}
+      </label>
+    </>
+  );
+  const authenticationFields = editingStdio ? (
+    <>
+      <fieldset className="mcp-draft-options" disabled={savePending}>
+        <legend>{t("mcp.add.authentication")}</legend>
+        {(["none", "static"] as const).map((mode) => (
+          <label className="mcp-draft-option" key={mode}>
+            <input
+              type="radio"
+              name="mcp-stdio-auth-mode"
+              checked={stdioAuthMode === mode}
+              disabled={mode === "static" && staticAuthLocked}
+              onChange={() => {
+                setStdioAuthMode(mode);
+                if (mode === "none") setEnvironmentNames([]);
+                else if (environmentNames.length === 0)
+                  setEnvironmentNames([""]);
+              }}
+            />
+            <span>
+              {t(`mcp.auth.${mode}`)}
+              {mode === "static" && staticAuthLocked && (
+                <small>{t("mcp.auth.static_locked")}</small>
+              )}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      {stdioAuthMode === "static" && (
+        <>
+          <McpTextRows
+            label={t("mcp.add.environment")}
+            addLabel={t("mcp.add.environment_name")}
+            values={environmentNames}
+            onChange={setEnvironmentNames}
+          />
+          <p className="mcp-form-intro">{t("mcp.edit.secret_help")}</p>
+        </>
+      )}
+    </>
+  ) : (
+    <>
+      <fieldset className="mcp-draft-options" disabled={savePending}>
+        <legend>{t("mcp.add.authentication")}</legend>
+        {(["none", "static", "oauth"] as const).map((mode) => (
+          <label className="mcp-draft-option" key={mode}>
+            <input
+              type="radio"
+              name="mcp-auth-mode"
+              checked={authMode === mode}
+              disabled={
+                (mode === "oauth" && !capabilities.oauth) ||
+                (mode === "static" && staticAuthLocked)
+              }
+              onChange={() => {
+                setAuthMode(mode);
+                if (mode !== "static") setHeaderNames([]);
+              }}
+            />
+            <span>
+              {t(`mcp.auth.${mode}`)}
+              {mode === "static" && staticAuthLocked && (
+                <small>{t("mcp.auth.static_locked")}</small>
+              )}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      {authMode === "static" && (
+        <>
+          <McpTextRows
+            label={t("mcp.add.headers")}
+            addLabel={t("mcp.add.header_name")}
+            values={headerNames}
+            onChange={setHeaderNames}
+          />
+          <p className="mcp-form-intro">{t("mcp.edit.secret_help")}</p>
+        </>
+      )}
+      {authMode === "oauth" && (
+        <fieldset className="mcp-draft-options" disabled={savePending}>
+          <legend>{t("mcp.add.oauth_client")}</legend>
+          {(["automatic", "pre_registered"] as const).map((kind) => (
+            <label className="mcp-draft-option" key={kind}>
+              <input
+                type="radio"
+                name="mcp-edit-oauth-client"
+                checked={registrationKind === kind}
+                onChange={() => setRegistrationKind(kind)}
+              />
+              <span>
+                {t(
+                  kind === "automatic"
+                    ? "mcp.add.oauth_client.automatic"
+                    : "mcp.add.oauth_client.existing",
+                )}
+              </span>
+            </label>
+          ))}
+          {registrationKind === "pre_registered" && oauthClientFields}
+        </fieldset>
+      )}
+    </>
+  );
+  const operationNotice = notice && (
+    <p
+      className="mcp-operation-notice"
+      data-tone={notice.tone}
+      aria-live="polite"
+    >
+      {notice.text}
+    </p>
+  );
 
   return (
     <section className="mcp-page" aria-labelledby="mcp-title">
@@ -1480,60 +1917,73 @@ export function McpPage({
               </h1>
               <p>{t("mcp.subtitle")}</p>
             </div>
-            <div className="mcp-header-actions">
-              {!empty && (
-                <>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={refreshLocked}
-                    onClick={() => void refreshCatalog()}
-                  >
-                    <Icon name="refresh" />
-                    {refreshPending || management.operation === "refreshing"
-                      ? t("mcp.refresh.refreshing")
-                      : t("mcp.refresh.action")}
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={mutationLocked}
-                    onClick={(event) => openAdd(event.currentTarget)}
-                  >
-                    <Icon name="plus" />
-                    {t("mcp.add.action")}
-                  </Button>
-                </>
-              )}
-            </div>
+            {!unavailable && !frozenWithoutDesired && (
+              <div className="mcp-header-actions">
+                {!empty && (
+                  <>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="mcp-refresh-button aria-busy:[&_svg]:animate-spin motion-reduce:[&_svg]:animate-none"
+                      aria-label={refreshLabel}
+                      aria-busy={refreshing}
+                      title={refreshLabel}
+                      disabled={refreshLocked}
+                      onClick={() => void refreshCatalog()}
+                    >
+                      <Icon name="refresh" />
+                    </Button>
+                    <HeaderSearch
+                      label={t("mcp.search_placeholder")}
+                      clearLabel={t("mcp.clear_search")}
+                      value={query}
+                      onChange={onQuery}
+                    />
+                  </>
+                )}
+                <Button
+                  className="mcp-create-button"
+                  variant="primary"
+                  size="sm"
+                  aria-haspopup="dialog"
+                  disabled={mutationLocked}
+                  onClick={(event) => openAdd(event.currentTarget)}
+                >
+                  <Icon name="plus" />
+                  {t("mcp.add.action")}
+                </Button>
+              </div>
+            )}
           </header>
 
+          {installationOperations
+            .filter(
+              (operation) =>
+                operation.phase !== "ready" && operation.phase !== "cancelled",
+            )
+            .map((operation) => (
+              <McpInstallationCard
+                key={operation.serverId}
+                operation={operation}
+                disabled={disabled}
+                secretMaxBytes={capabilities.secretMaxBytes}
+                onCancelInstallation={onCancelInstallation}
+                onCaptureInstallation={onCaptureInstallation}
+              />
+            ))}
           {renderBanner()}
-
-          {notice && (
-            <p
-              className="mcp-operation-notice"
-              data-tone={notice.tone}
-              aria-live="polite"
-            >
-              {notice.text}
+          {management.retainedMemberCount > 0 && (
+            <p className="mcp-operation-notice" aria-live="polite">
+              {t("mcp.retained.summary", {
+                count: management.retainedMemberCount,
+              })}
             </p>
           )}
 
-          {!unavailable && !frozenWithoutDesired && !empty && (
-            <div className="mcp-toolbar">
-              <SearchField
-                className="w-[min(100%,420px)]"
-                label={t("mcp.search_label")}
-                value={query}
-                placeholder={t("mcp.search_placeholder")}
-                onChange={(event) => onQuery(event.target.value)}
-              />
-            </div>
-          )}
+          {paneState === null && operationNotice}
 
           {unavailable ? (
-            <div className="mcp-empty-state">
+            <div className="mcp-placeholder">
               <span>
                 <Icon name="warning" />
               </span>
@@ -1542,23 +1992,11 @@ export function McpPage({
             </div>
           ) : frozenWithoutDesired ? null : empty ? (
             <div className="mcp-empty-state">
-              <span>
-                <Icon name="mcp" />
-              </span>
-              <h2>{t("mcp.empty_title")}</h2>
-              <p>{t("mcp.empty_body")}</p>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={mutationLocked}
-                onClick={(event) => openAdd(event.currentTarget)}
-              >
-                <Icon name="plus" />
-                {t("mcp.add.action")}
-              </Button>
+              <p>{t("mcp.empty_title")}</p>
+              <p>{t("mcp.empty_agent_hint")}</p>
             </div>
           ) : noResults ? (
-            <div className="mcp-empty-state mcp-empty-state-compact">
+            <div className="mcp-placeholder">
               <span>
                 <Icon name="search" />
               </span>
@@ -1575,114 +2013,369 @@ export function McpPage({
         </div>
 
         {paneState !== null && (
-          <McpDetailDrawer closeLocked={paneCloseLocked} onClose={closePane}>
+          <McpServiceDialog
+            form={adding || paneState.kind === "replace"}
+            closeLocked={paneCloseLocked}
+            headingRef={paneHeading}
+            onClose={closePane}
+          >
             <header>
               <div>
-                <small>
-                  {paneState?.kind === "add"
-                    ? t("mcp.add.eyebrow")
-                    : paneState?.kind === "replace"
-                      ? t("mcp.edit.eyebrow")
-                      : t("mcp.detail.eyebrow")}
-                </small>
-                <h2 id="mcp-detail-title" ref={paneHeading} tabIndex={-1}>
-                  {paneState?.kind === "add"
-                    ? t("mcp.add.title")
-                    : paneState?.kind === "replace"
+                <Dialog.Title ref={paneHeading} tabIndex={-1}>
+                  {paneState.kind === "add"
+                    ? t(
+                        reviewingDraft
+                          ? "mcp.add.confirm_title"
+                          : "mcp.add.title",
+                      )
+                    : paneState.kind === "replace"
                       ? t("mcp.edit.title")
                       : selected?.displayName}
-                </h2>
-                {selected && <p>{selected.namespace}</p>}
-              </div>
-              <div className="mcp-detail-header-actions">
-                {selected && paneState?.kind === "server" && (
-                  <span
-                    className="mcp-enabled-badge"
-                    data-enabled={selected.desiredEnabled}
+                </Dialog.Title>
+                {selected && !nextAction && (
+                  <Dialog.Description
+                    className={
+                      paneState.kind === "replace" ? "sr-only" : undefined
+                    }
                   >
-                    {selected.desiredEnabled
-                      ? t("mcp.desired.enabled")
-                      : t("mcp.desired.disabled")}
-                  </span>
+                    {paneState.kind === "replace"
+                      ? selected.displayName
+                      : t(
+                          selected.desiredEnabled
+                            ? "mcp.desired.enabled"
+                            : "mcp.desired.disabled",
+                        )}
+                  </Dialog.Description>
                 )}
-                <button
-                  className="icon-button focus-ring"
-                  aria-label={t("common.close")}
-                  disabled={paneCloseLocked}
-                  onClick={closePane}
-                >
-                  <Icon name="close" />
-                </button>
               </div>
+              <button
+                type="button"
+                className="icon-button focus-ring"
+                aria-label={t("common.close")}
+                disabled={paneCloseLocked}
+                onClick={closePane}
+              >
+                <Icon name="close" />
+              </button>
             </header>
 
-            {paneState?.kind === "add" || paneState?.kind === "replace" ? (
+            {reviewingDraft ? (
               <form
+                key="confirm-draft"
                 className="mcp-add-form"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  void createServer();
+                  void saveConnection();
                 }}
               >
                 <div className="mcp-add-fields">
-                  <p className="mcp-form-intro">
-                    {t(
-                      paneState?.kind === "replace"
-                        ? "mcp.edit.intro"
-                        : "mcp.add.intro",
-                    )}
-                  </p>
-                  <fieldset className="mcp-transport-choice">
-                    <legend>{t("mcp.add.transport")}</legend>
-                    <button
-                      type="button"
-                      data-selected={transport === "stdio"}
-                      disabled={paneState?.kind === "replace"}
-                      onClick={() => setTransport("stdio")}
-                    >
-                      <Icon name="mcp" />
-                      <span>
-                        <strong>{t("mcp.transport.stdio")}</strong>
-                        <small>{t("mcp.add.stdio_help")}</small>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      data-selected={transport === "streamable_http"}
-                      disabled={paneState?.kind === "replace"}
-                      onClick={() => setTransport("streamable_http")}
-                    >
-                      <Icon name="mcp" />
-                      <span>
-                        <strong>{t("mcp.transport.streamable_http")}</strong>
-                        <small>{t("mcp.add.http_help")}</small>
-                      </span>
-                    </button>
-                  </fieldset>
-                  <label>
-                    <span>{t("mcp.add.name")}</span>
-                    <Input
-                      autoComplete="off"
-                      value={displayName}
-                      maxLength={256}
-                      disabled={createPending}
-                      onChange={(event) => setDisplayName(event.target.value)}
-                    />
-                  </label>
-                  {transport === "stdio" ? (
-                    <>
-                      <label>
-                        <span>{t("mcp.add.command")}</span>
-                        <Input
-                          autoComplete="off"
-                          value={commandLine}
-                          placeholder="npx -y @modelcontextprotocol/server-filesystem /workspace"
-                          onChange={(event) =>
-                            setCommandLine(event.target.value)
-                          }
+                  {operationNotice}
+                  <Dialog.Description className="mcp-form-intro">
+                    {draftDetection && t(`mcp.add.detected.${draftDetection}`)}
+                  </Dialog.Description>
+                  <dl className="mcp-connection-summary">
+                    <div>
+                      <dt>{t("mcp.add.name")}</dt>
+                      <dd>{serviceName}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("mcp.add.endpoint")}</dt>
+                      <dd>
+                        <code>{address}</code>
+                      </dd>
+                    </div>
+                  </dl>
+                  <fieldset
+                    className="mcp-draft-options"
+                    disabled={savePending}
+                  >
+                    <legend>{t("mcp.add.authentication")}</legend>
+                    {draftAuthModes.map((mode) => (
+                      <label className="mcp-draft-option" key={mode}>
+                        <input
+                          type="radio"
+                          name="mcp-draft-auth"
+                          checked={draftAuth === mode}
+                          disabled={mode === "oauth" && !draftOAuthAvailable}
+                          onChange={() => setDraftAuth(mode)}
                         />
-                        <small>{t("mcp.add.command_help")}</small>
+                        <span>
+                          {t(`mcp.add.auth_mode.${mode}`)}{" "}
+                          {detectedAuth === mode && (
+                            <small>{t("mcp.add.detected_label")}</small>
+                          )}
+                        </span>
                       </label>
+                    ))}
+                  </fieldset>
+                  {draftAuth === "oauth" ? (
+                    <>
+                      <fieldset
+                        className="mcp-draft-options"
+                        disabled={savePending || !draftOAuthAvailable}
+                      >
+                        <legend>{t("mcp.add.oauth_client")}</legend>
+                        {draftOAuthClients.map((client) => (
+                          <label className="mcp-draft-option" key={client}>
+                            <input
+                              type="radio"
+                              name="mcp-draft-oauth"
+                              checked={draftOAuthClient === client}
+                              disabled={
+                                client === "automatic" &&
+                                draftDetection !== "oauth_automatic"
+                              }
+                              onChange={() => setDraftOAuthClient(client)}
+                            />
+                            <span>
+                              {t(`mcp.add.oauth_client.${client}`)}{" "}
+                              {client === "automatic" &&
+                                draftDetection === "oauth_automatic" && (
+                                  <small>{t("mcp.add.detected_label")}</small>
+                                )}
+                            </span>
+                          </label>
+                        ))}
+                      </fieldset>
+                      {draftOAuthClient === "existing" && (
+                        <fieldset
+                          className="mcp-draft-options"
+                          disabled={savePending || !draftOAuthAvailable}
+                        >
+                          {oauthClientFields}
+                        </fieldset>
+                      )}
+                      <p className="mcp-form-intro">
+                        {t(
+                          draftOAuthAvailable
+                            ? "mcp.add.oauth_after_save"
+                            : "mcp.add.oauth_unavailable",
+                        )}
+                      </p>
+                    </>
+                  ) : (
+                    <details className="mcp-advanced mcp-form-advanced">
+                      <summary>
+                        <span>{t("mcp.add.request_headers")}</span>
+                        <Icon name="chevron" />
+                      </summary>
+                      <fieldset
+                        className="mcp-draft-headers"
+                        disabled={savePending || !capabilities.secretCapture}
+                      >
+                        {draftHeaders.map((header, index) => (
+                          <div className="mcp-draft-header" key={index}>
+                            <label>
+                              <span>{t("mcp.add.request_header_name")}</span>
+                              <Input
+                                value={header.name}
+                                autoComplete="off"
+                                onChange={(event) => {
+                                  const name = event.target.value;
+                                  setDraftHeaders(
+                                    draftHeaders.map((row, i) =>
+                                      i === index ? { ...row, name } : row,
+                                    ),
+                                  );
+                                }}
+                              />
+                            </label>
+                            <label>
+                              <span>{t("mcp.add.request_header_value")}</span>
+                              <Input
+                                type="password"
+                                value={header.value}
+                                autoComplete="off"
+                                onChange={(event) => {
+                                  const value = event.target.value;
+                                  setDraftHeaders(
+                                    draftHeaders.map((row, i) =>
+                                      i === index ? { ...row, value } : row,
+                                    ),
+                                  );
+                                }}
+                              />
+                            </label>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              aria-label={t("mcp.add.remove_row")}
+                              onClick={() =>
+                                setDraftHeaders(
+                                  draftHeaders.filter((_, i) => i !== index),
+                                )
+                              }
+                            >
+                              <Icon name="close" />
+                            </Button>
+                          </div>
+                        ))}
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={draftHeaders.length >= 4}
+                          onClick={() =>
+                            setDraftHeaders([
+                              ...draftHeaders,
+                              { name: "", value: "" },
+                            ])
+                          }
+                        >
+                          {t("mcp.add.request_header_add")}
+                        </Button>
+                      </fieldset>
+                    </details>
+                  )}
+                </div>
+                <footer>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="min-w-24"
+                    disabled={paneCloseLocked}
+                    onClick={() => {
+                      setVerifiedDraft(null);
+                      setDraftHeaders([]);
+                      setClientId("");
+                      setTokenEndpointAuthMethod("none");
+                      setNotice(null);
+                    }}
+                  >
+                    {t("mcp.add.back")}
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    className="min-w-24"
+                    disabled={
+                      !draftVerified ||
+                      !finalDraftValid ||
+                      mutationLocked ||
+                      savePending
+                    }
+                  >
+                    {t(savePending ? "mcp.add.adding" : "mcp.add.submit")}
+                  </Button>
+                </footer>
+              </form>
+            ) : paneState?.kind === "add" || paneState?.kind === "replace" ? (
+              <form
+                key="connection-fields"
+                className="mcp-add-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void (adding ? verifyDraft() : saveConnection());
+                }}
+              >
+                <div className="mcp-add-fields">
+                  {operationNotice}
+                  {displayNameField}
+                  {editingStdio ? (
+                    <>
+                      {structuredArgv === null ? (
+                        <label>
+                          <span>{t("mcp.add.command")}</span>
+                          <Input
+                            autoComplete="off"
+                            value={commandLine}
+                            placeholder="npx -y @modelcontextprotocol/server-filesystem /workspace"
+                            onChange={(event) =>
+                              setCommandLine(event.target.value)
+                            }
+                          />
+                          <small>{t("mcp.add.command_help")}</small>
+                        </label>
+                      ) : (
+                        <fieldset className="mcp-structured-command">
+                          <legend>{t("mcp.add.structured_command")}</legend>
+                          <label>
+                            <span>{t("mcp.add.executable")}</span>
+                            <Input
+                              autoComplete="off"
+                              value={structuredArgv[0]}
+                              onChange={(event) =>
+                                setStructuredArgv([
+                                  event.target.value,
+                                  ...structuredArgv.slice(1),
+                                ])
+                              }
+                            />
+                          </label>
+                          {structuredArgv.slice(1).map((argument, index) => (
+                            <div className="mcp-argument-row" key={index}>
+                              <label>
+                                <span>
+                                  {t("mcp.add.argument")} {index + 1}
+                                </span>
+                                <Input
+                                  autoComplete="off"
+                                  value={argument}
+                                  onChange={(event) =>
+                                    setStructuredArgv(
+                                      structuredArgv.map((value, position) =>
+                                        position === index + 1
+                                          ? event.target.value
+                                          : value,
+                                      ),
+                                    )
+                                  }
+                                />
+                              </label>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                aria-label={t("mcp.add.remove_argument", {
+                                  index: index + 1,
+                                })}
+                                title={t("mcp.add.remove_argument", {
+                                  index: index + 1,
+                                })}
+                                disabled={savePending}
+                                onClick={() =>
+                                  setStructuredArgv(
+                                    structuredArgv.filter(
+                                      (_, position) => position !== index + 1,
+                                    ),
+                                  )
+                                }
+                              >
+                                <Icon name="trash" />
+                              </Button>
+                            </div>
+                          ))}
+                          <button
+                            type="button"
+                            className="mcp-add-row focus-ring"
+                            disabled={
+                              savePending || structuredArgv.length > 128
+                            }
+                            onClick={() =>
+                              setStructuredArgv([...structuredArgv, ""])
+                            }
+                          >
+                            <Icon name="plus" /> {t("mcp.add.add_argument")}
+                          </button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            onClick={() => {
+                              setCommandLine(
+                                structuredArgv
+                                  .map((value) => commandLineToken(value))
+                                  .join(" "),
+                              );
+                              setStructuredArgv(null);
+                            }}
+                          >
+                            {t("mcp.add.edit_command_line")}
+                          </Button>
+                        </fieldset>
+                      )}
                       <label>
                         <span>{t("mcp.add.cwd")}</span>
                         <Input
@@ -1691,256 +2384,52 @@ export function McpPage({
                           onChange={(event) => setCwd(event.target.value)}
                         />
                       </label>
-                      <fieldset className="mcp-auth-choice">
-                        <legend>{t("mcp.add.authentication")}</legend>
-                        {(["none", "static"] as const).map((mode) => (
-                          <label key={mode}>
-                            <Input
-                              type="radio"
-                              name="mcp-stdio-auth-mode"
-                              checked={stdioAuthMode === mode}
-                              disabled={
-                                mode === "static" &&
-                                !capabilities.secretCapture &&
-                                !(
-                                  paneState?.kind === "replace" &&
-                                  selected?.authMode === "static"
-                                )
-                              }
-                              onChange={() => {
-                                setStdioAuthMode(mode);
-                                if (mode === "none") setEnvironmentNames([]);
-                                else if (environmentNames.length === 0)
-                                  setEnvironmentNames([""]);
-                              }}
-                            />
-                            <span>
-                              {t(`mcp.auth.${mode}`)}
-                              {mode === "static" &&
-                                !capabilities.secretCapture &&
-                                !(
-                                  paneState?.kind === "replace" &&
-                                  selected?.authMode === "static"
-                                ) && (
-                                  <small>{t("mcp.auth.static_locked")}</small>
-                                )}
-                            </span>
-                          </label>
-                        ))}
-                      </fieldset>
-                      {stdioAuthMode === "static" && (
-                        <McpTextRows
-                          label={t("mcp.add.environment")}
-                          addLabel={t("mcp.add.environment_name")}
-                          values={environmentNames}
-                          onChange={setEnvironmentNames}
-                        />
-                      )}
                     </>
                   ) : (
-                    <>
-                      <label>
-                        <span id="mcp-add-endpoint-label">
-                          {t("mcp.add.endpoint")}
-                        </span>
-                        <Input
-                          autoComplete="off"
-                          inputMode="url"
-                          placeholder="https://mcp.example.com"
-                          value={endpoint}
-                          maxLength={4096}
-                          disabled={createPending}
-                          aria-labelledby="mcp-add-endpoint-label"
-                          aria-describedby="mcp-add-endpoint-help"
-                          aria-invalid={
-                            endpoint.length > 0 &&
-                            !validMcpHttpEndpoint(endpoint)
-                          }
-                          onChange={(event) => setEndpoint(event.target.value)}
-                        />
+                    <label>
+                      <span id="mcp-add-endpoint-label">
+                        {t("mcp.add.endpoint")}
+                      </span>
+                      <Input
+                        autoComplete="off"
+                        type={sensitiveEndpoint ? "password" : "text"}
+                        inputMode="url"
+                        placeholder="https://mcp.example.com"
+                        value={endpoint}
+                        maxLength={4096}
+                        disabled={savePending || draftProbePending}
+                        aria-labelledby="mcp-add-endpoint-label"
+                        aria-describedby={
+                          showAddressHelp ? "mcp-add-endpoint-help" : undefined
+                        }
+                        aria-invalid={endpoint.length > 0 && !addressValid}
+                        onChange={(event) => setEndpoint(event.target.value)}
+                      />
+                      {showAddressHelp && (
                         <small id="mcp-add-endpoint-help">
-                          {t("mcp.add.endpoint_help")}
+                          {sensitiveEndpoint
+                            ? t("mcp.add.sensitive_endpoint_replace")
+                            : t("mcp.add.endpoint_help")}
                         </small>
-                      </label>
-                      <fieldset className="mcp-auth-choice">
-                        <legend>{t("mcp.add.authentication")}</legend>
-                        {(["none", "static", "oauth"] as const).map((mode) => (
-                          <label key={mode}>
-                            <Input
-                              type="radio"
-                              name="mcp-auth-mode"
-                              checked={authMode === mode}
-                              disabled={
-                                (mode === "oauth" && !capabilities.oauth) ||
-                                (mode === "static" &&
-                                  !capabilities.secretCapture &&
-                                  !(
-                                    paneState?.kind === "replace" &&
-                                    selected?.authMode === "static"
-                                  ))
-                              }
-                              onChange={() => {
-                                setAuthMode(mode);
-                                if (mode !== "static") setHeaderNames([]);
-                              }}
-                            />
-                            <span>
-                              {t(`mcp.auth.${mode}`)}
-                              {mode === "static" &&
-                                !capabilities.secretCapture &&
-                                !(
-                                  paneState?.kind === "replace" &&
-                                  selected?.authMode === "static"
-                                ) && (
-                                  <small>{t("mcp.auth.static_locked")}</small>
-                                )}
-                            </span>
-                          </label>
-                        ))}
-                      </fieldset>
-                      {authMode === "static" && (
-                        <McpTextRows
-                          label={t("mcp.add.headers")}
-                          addLabel={t("mcp.add.header_name")}
-                          values={headerNames}
-                          onChange={setHeaderNames}
-                        />
                       )}
-                      {authMode === "oauth" && (
-                        <div className="mcp-oauth-fields">
-                          <label>
-                            <span>{t("mcp.add.registration")}</span>
-                            <SelectField
-                              value={registrationKind}
-                              onValueChange={(value) =>
-                                setRegistrationKind(
-                                  value as typeof registrationKind,
-                                )
-                              }
-                              options={[
-                                {
-                                  value: "automatic",
-                                  label: t("mcp.add.registration.automatic"),
-                                },
-                                {
-                                  value: "pre_registered",
-                                  label: t("mcp.add.registration.existing"),
-                                },
-                              ]}
-                              aria-label={t("mcp.add.registration")}
-                            />
-                          </label>
-                          {registrationKind === "pre_registered" && (
-                            <>
-                              <label>
-                                <span>{t("mcp.add.client_id")}</span>
-                                <Input
-                                  autoComplete="off"
-                                  value={clientId}
-                                  onChange={(event) =>
-                                    setClientId(event.target.value)
-                                  }
-                                />
-                              </label>
-                              <label>
-                                <span>{t("mcp.add.client_auth_method")}</span>
-                                <SelectField
-                                  value={tokenEndpointAuthMethod}
-                                  onValueChange={(value) =>
-                                    setTokenEndpointAuthMethod(
-                                      value as typeof tokenEndpointAuthMethod,
-                                    )
-                                  }
-                                  options={[
-                                    {
-                                      value: "none",
-                                      label: t("mcp.client_auth.none"),
-                                    },
-                                    {
-                                      value: "client_secret_basic",
-                                      label: t(
-                                        "mcp.client_auth.client_secret_basic",
-                                      ),
-                                      disabled:
-                                        !capabilities.secretCapture &&
-                                        existingOAuthClientAuthMethod !==
-                                          "client_secret_basic",
-                                    },
-                                    {
-                                      value: "client_secret_post",
-                                      label: t(
-                                        "mcp.client_auth.client_secret_post",
-                                      ),
-                                      disabled:
-                                        !capabilities.secretCapture &&
-                                        existingOAuthClientAuthMethod !==
-                                          "client_secret_post",
-                                    },
-                                  ]}
-                                  aria-label={t("mcp.add.client_auth_method")}
-                                />
-                                {!capabilities.secretCapture && (
-                                  <small>
-                                    {t("mcp.auth.oauth_secret_locked")}
-                                  </small>
-                                )}
-                              </label>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </>
+                    </label>
                   )}
-                  <details className="mcp-advanced mcp-form-advanced">
-                    <summary>
-                      <span>{t("mcp.detail.advanced")}</span>
-                      <Icon name="chevron" />
-                    </summary>
-                    <div className="mcp-form-pair">
-                      <label>
-                        <span>{t("mcp.add.protocol")}</span>
-                        <SelectField
-                          value={negotiation}
-                          onValueChange={(value) =>
-                            setNegotiation(value as typeof negotiation)
-                          }
-                          options={[
-                            {
-                              value: "automatic",
-                              label: t("mcp.negotiation.automatic"),
-                            },
-                            {
-                              value: "modern_only",
-                              label: t("mcp.negotiation.modern_only"),
-                            },
-                            {
-                              value: "compat_only",
-                              label: t("mcp.negotiation.compat_only"),
-                            },
-                          ]}
-                          aria-label={t("mcp.add.protocol")}
-                        />
-                      </label>
-                      <label>
-                        <span>{t("mcp.add.timeout")}</span>
-                        <Input
-                          inputMode="numeric"
-                          value={timeoutMs}
-                          onChange={(event) => setTimeoutMs(event.target.value)}
-                        />
-                      </label>
-                    </div>
-                  </details>
-                  <div className="mcp-add-defaults">
-                    <Icon name="check" />
-                    <p>{t("mcp.add.defaults")}</p>
-                  </div>
+                  {!adding && authenticationFields}
+                  {!adding &&
+                    connectionSourceChanged &&
+                    selected?.authMode !== "none" && (
+                      <p className="mcp-form-intro">
+                        {t("mcp.edit.reauthenticate")}
+                      </p>
+                    )}
                 </div>
                 <footer>
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
+                    className="min-w-24"
+                    disabled={paneCloseLocked}
                     onClick={closePane}
                   >
                     {t("common.cancel")}
@@ -1949,77 +2438,36 @@ export function McpPage({
                     type="submit"
                     variant="primary"
                     size="sm"
-                    disabled={!addValid || mutationLocked || createPending}
+                    className="min-w-24"
+                    disabled={
+                      !(adding ? addDetailsValid : replacementValid) ||
+                      mutationLocked ||
+                      savePending ||
+                      draftProbePending
+                    }
                   >
-                    {createPending
-                      ? t("mcp.add.adding")
-                      : paneState?.kind === "replace"
-                        ? t("mcp.edit.submit")
-                        : t("mcp.add.submit")}
+                    {draftProbePending
+                      ? t("mcp.add.probing")
+                      : savePending
+                        ? t("mcp.add.adding")
+                        : paneState?.kind === "replace"
+                          ? t("mcp.edit.submit")
+                          : t("mcp.add.continue")}
                   </Button>
                 </footer>
               </form>
             ) : selected ? (
               <div className="mcp-detail-body">
-                <section
-                  className="mcp-connection-trace"
-                  aria-label={t("mcp.trace.label")}
-                >
-                  {(
-                    [
-                      [
-                        "connection",
-                        selected.transport === "stdio"
-                          ? selected.connection?.kind === "stdio"
-                            ? selected.connection.command
-                            : t("mcp.detail.connection_unavailable")
-                          : selected.connection?.kind === "streamable_http"
-                            ? selected.connection.endpoint
-                            : t("mcp.detail.connection_unavailable"),
-                        serverCanApply(selected) ? "complete" : "attention",
-                      ],
-                      [
-                        "handshake",
-                        t(`mcp.status.${selected.runtimeStatus}`),
-                        selected.runtimeStatus === "ready"
-                          ? "complete"
-                          : management.configurationApply === "applying" &&
-                              serverCanApply(selected)
-                            ? "active"
-                            : serverCanApply(selected)
-                              ? "attention"
-                              : "pending",
-                      ],
-                      [
-                        "tools",
-                        t("mcp.detail.allowed_count", {
-                          allowed: selected.tools.filter(
-                            (tool) => tool.desiredAllowed,
-                          ).length,
-                          total: selected.tools.length,
-                        }),
-                        selected.newTaskAccess === "available"
-                          ? "complete"
-                          : selected.runtimeStatus === "ready" &&
-                              selected.tools.some((tool) => tool.discovered)
-                            ? "active"
-                            : "pending",
-                      ],
-                    ] as const
-                  ).map(([step, summary, state], index) => (
-                    <div key={step} data-state={state}>
-                      <span aria-hidden="true">
-                        {state === "complete" ? "✓" : index + 1}
-                      </span>
-                      <strong>{t(`mcp.trace.${step}`)}</strong>
-                      <small>{summary}</small>
-                    </div>
-                  ))}
-                </section>
+                {operationNotice}
+                {nextAction}
+                {!selected.desiredEnabled &&
+                  selected.taskReferenceCount > 0 && (
+                    <p className="mcp-operation-notice">
+                      {t("mcp.retained.disabled_body")}
+                    </p>
+                  )}
 
-                {renderNextAction(selected)}
-
-                {selected.safeDiagnostic && (
+                {!nextAction && selected.safeDiagnostic && (
                   <section className="mcp-diagnostic">
                     <h3>{t("mcp.detail.diagnostic")}</h3>
                     <p>{selected.safeDiagnostic}</p>
@@ -2032,105 +2480,122 @@ export function McpPage({
                   </p>
                 )}
 
-                <section className="mcp-tool-catalog" ref={toolSection}>
-                  <header>
-                    <div>
-                      <h3>{t("mcp.detail.tool_permissions")}</h3>
-                      <p>{t("mcp.detail.tool_help")}</p>
-                    </div>
-                    <span>
-                      {
-                        selected.tools.filter((tool) => tool.desiredAllowed)
-                          .length
-                      }
-                      /{selected.tools.length}
-                    </span>
-                  </header>
-                  {selected.tools.length === 0 ? (
-                    <p className="mcp-no-tools">{t("mcp.detail.no_tools")}</p>
-                  ) : (
-                    <ul>
-                      {selected.tools.map((tool) => (
-                        <li key={tool.name}>
-                          <div>
-                            <code>{tool.name}</code>
-                            <p>
-                              {!tool.discovered
-                                ? t("mcp.tool.not_discovered")
-                                : tool.availableToNewTasks
-                                  ? t("mcp.tool.available_to_new_tasks")
-                                  : tool.desiredAllowed
-                                    ? t("mcp.tool.allowed_not_available")
-                                    : t("mcp.tool.not_allowed")}
-                            </p>
-                          </div>
-                          <label className="mcp-tool-toggle">
-                            <span className="sr-only">
-                              {t("mcp.tool.toggle", { name: tool.name })}
-                            </span>
-                            <Checkbox.Root
-                              className="size-[18px] rounded-[5px]"
-                              checked={tool.desiredAllowed}
-                              disabled={
-                                mutationLocked ||
-                                pendingServerId !== null ||
-                                selectedOperationBusy ||
-                                selected.connection === null
-                              }
-                              onCheckedChange={() => {
-                                const names = selected.tools
-                                  .filter((candidate) =>
-                                    candidate.name === tool.name
-                                      ? !tool.desiredAllowed
-                                      : candidate.desiredAllowed,
-                                  )
-                                  .map((candidate) => candidate.name);
-                                void mutateServer(selected, (generation) =>
-                                  onSetAllowedTools(
-                                    generation,
-                                    selected.id,
-                                    names,
-                                  ),
-                                );
-                              }}
-                            >
-                              <Checkbox.Indicator>✓</Checkbox.Indicator>
-                            </Checkbox.Root>
-                          </label>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {selected.tools.some(
-                    (tool) => tool.discovered && !tool.desiredAllowed,
-                  ) && (
-                    <div className="mcp-tool-actions">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={
-                          mutationLocked ||
-                          pendingServerId !== null ||
-                          selectedOperationBusy ||
-                          selected.connection === null
-                        }
-                        onClick={(event) =>
-                          openConfirmation(
-                            "allow_all",
-                            selected,
-                            event.currentTarget,
-                          )
-                        }
-                      >
-                        {t("mcp.detail.allow_all", {
-                          count: selected.tools.filter(
-                            (tool) => tool.discovered && !tool.desiredAllowed,
+                {(selected.tools.length > 0 ||
+                  selected.runtimeStatus === "ready") && (
+                  <section className="mcp-tool-catalog" ref={toolSection}>
+                    <header>
+                      <div>
+                        <h3 id={toolPermissionsId}>
+                          {t("mcp.detail.tool_permissions")}
+                        </h3>
+                        <p>{t("mcp.detail.tool_help")}</p>
+                      </div>
+                      <span>
+                        {t("mcp.detail.allowed_count", {
+                          allowed: selected.tools.filter(
+                            (tool) => tool.desiredAllowed,
                           ).length,
+                          total: selected.tools.length,
                         })}
-                      </Button>
-                    </div>
-                  )}
-                </section>
+                      </span>
+                    </header>
+                    {selected.tools.length === 0 ? (
+                      <p className="mcp-no-tools">{t("mcp.detail.no_tools")}</p>
+                    ) : (
+                      <ul
+                        className="mcp-tool-list"
+                        aria-labelledby={toolPermissionsId}
+                        role="list"
+                        tabIndex={0}
+                      >
+                        {selected.tools.map((tool, index) => {
+                          const status = !tool.discovered
+                            ? "mcp.tool.not_discovered"
+                            : tool.desiredAllowed && !tool.availableToNewTasks
+                              ? "mcp.tool.allowed_not_available"
+                              : null;
+                          const statusId = `${toolPermissionsId}-${index}`;
+                          return (
+                            <li key={tool.name}>
+                              <div className="mcp-tool-info">
+                                <code>{tool.name}</code>
+                                {status && (
+                                  <span
+                                    className="mcp-tool-status"
+                                    id={statusId}
+                                  >
+                                    {t(status)}
+                                  </span>
+                                )}
+                              </div>
+                              <label className="mcp-tool-toggle">
+                                <span className="sr-only">
+                                  {t("mcp.tool.toggle", { name: tool.name })}
+                                </span>
+                                <Checkbox.Root
+                                  className="size-[18px] rounded-[5px]"
+                                  aria-describedby={
+                                    status ? statusId : undefined
+                                  }
+                                  checked={tool.desiredAllowed}
+                                  disabled={
+                                    selectedActionsLocked ||
+                                    selected.connection === null
+                                  }
+                                  onCheckedChange={() => {
+                                    const names = selected.tools
+                                      .filter((candidate) =>
+                                        candidate.name === tool.name
+                                          ? !tool.desiredAllowed
+                                          : candidate.desiredAllowed,
+                                      )
+                                      .map((candidate) => candidate.name);
+                                    void mutateServer((generation) =>
+                                      onSetAllowedTools(
+                                        generation,
+                                        selected.id,
+                                        names,
+                                      ),
+                                    );
+                                  }}
+                                >
+                                  <Checkbox.Indicator>✓</Checkbox.Indicator>
+                                </Checkbox.Root>
+                              </label>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                    {selected.tools.some(
+                      (tool) => tool.discovered && !tool.desiredAllowed,
+                    ) && (
+                      <div className="mcp-tool-actions">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={
+                            selectedActionsLocked ||
+                            selected.connection === null
+                          }
+                          onClick={(event) =>
+                            openConfirmation(
+                              "allow_all",
+                              selected,
+                              event.currentTarget,
+                            )
+                          }
+                        >
+                          {t("mcp.detail.allow_all", {
+                            count: selected.tools.filter(
+                              (tool) => tool.discovered && !tool.desiredAllowed,
+                            ).length,
+                          })}
+                        </Button>
+                      </div>
+                    )}
+                  </section>
+                )}
 
                 <section className="mcp-detail-section" ref={connectionSection}>
                   <header>
@@ -2138,40 +2603,40 @@ export function McpPage({
                       <h3>{t("mcp.detail.connection_and_auth")}</h3>
                       <p>
                         {t(`mcp.transport.${selected.transport}`)} ·{" "}
-                        {t(`mcp.auth.${selected.authMode}`)}
+                        {selected.authMode === "none"
+                          ? t("mcp.authorization_status.not_required")
+                          : t(`mcp.auth.${selected.authMode}`)}
                       </p>
                     </div>
                     <div className="mcp-connection-actions">
                       {selected.connection !== null &&
                         ["not_required", "ready"].includes(
                           selected.authorizationStatus,
-                        ) &&
-                        selected.connectionTest.status !== "testing" && (
+                        ) && (
                           <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={
-                              mutationLocked ||
-                              pendingServerId !== null ||
-                              selectedOperationBusy
-                            }
+                            variant="ghost"
+                            size="icon"
+                            className="size-8 text-base text-(--ui-content-muted) disabled:opacity-50"
+                            aria-label={t("mcp.test.action")}
+                            title={t("mcp.test.action")}
+                            disabled={selectedActionsLocked}
                             onClick={() => void testConnection(selected)}
                           >
-                            {t("mcp.test.action")}
+                            <Icon name="test" />
                           </Button>
                         )}
                       <Button
-                        variant="secondary"
-                        size="sm"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-base text-(--ui-content-muted) disabled:opacity-50"
+                        aria-label={t("mcp.edit.action")}
+                        title={t("mcp.edit.action")}
                         disabled={
-                          mutationLocked ||
-                          pendingServerId !== null ||
-                          selectedOperationBusy ||
-                          selected.connection === null
+                          selectedActionsLocked || selected.connection === null
                         }
                         onClick={() => openReplacement(selected)}
                       >
-                        {t("mcp.edit.action")}
+                        <Icon name="edit" />
                       </Button>
                     </div>
                   </header>
@@ -2193,78 +2658,52 @@ export function McpPage({
                           <code>{selected.connection.endpoint}</code>
                         </span>
                       </div>
-                    ) : (
-                      <div data-tone="attention">
-                        <Icon name="warning" />
-                        <span>
-                          <strong>
-                            {t("mcp.detail.connection_unavailable")}
-                          </strong>
-                          <small>
-                            {t("mcp.detail.connection_unavailable_help")}
-                          </small>
-                        </span>
-                      </div>
-                    )}
-                    <div
-                      data-tone={
-                        ["not_required", "ready"].includes(
-                          selected.authorizationStatus,
-                        )
-                          ? "ready"
-                          : "attention"
-                      }
-                    >
-                      <Icon
-                        name={
-                          ["not_required", "ready"].includes(
-                            selected.authorizationStatus,
-                          )
-                            ? "check"
-                            : "warning"
-                        }
-                      />
-                      <span>
-                        <strong>{t("mcp.detail.authorization")}</strong>
-                        <small>
-                          {t(
-                            `mcp.authorization_status.${selected.authorizationStatus}`,
-                          )}
-                        </small>
-                      </span>
-                    </div>
-                    {selected.connectionTest.status !== "untested" && (
+                    ) : null}
+                    {selected.connection !== null &&
+                      selected.authMode !== "none" && (
+                        <div
+                          data-tone={
+                            ["not_required", "ready"].includes(
+                              selected.authorizationStatus,
+                            )
+                              ? "ready"
+                              : "attention"
+                          }
+                        >
+                          <Icon
+                            name={
+                              ["not_required", "ready"].includes(
+                                selected.authorizationStatus,
+                              )
+                                ? "check"
+                                : "warning"
+                            }
+                          />
+                          <span>
+                            <strong>{t("mcp.detail.authorization")}</strong>
+                            <small>
+                              {t(
+                                `mcp.authorization_status.${selected.authorizationStatus}`,
+                              )}
+                            </small>
+                          </span>
+                        </div>
+                      )}
+                    {testFeedback && (
                       <div
                         data-tone={
-                          selected.connectionTest.status === "connected"
+                          testFeedback.icon === "check"
                             ? "ready"
-                            : selected.connectionTest.status === "failed"
+                            : testFeedback.icon === "warning"
                               ? "attention"
                               : undefined
                         }
+                        role="status"
                       >
-                        <Icon
-                          name={
-                            selected.connectionTest.status === "connected"
-                              ? "check"
-                              : selected.connectionTest.status === "failed"
-                                ? "warning"
-                                : "refresh"
-                          }
-                        />
+                        <Icon name={testFeedback.icon} />
                         <span>
                           <strong>{t("mcp.detail.connection_test")}</strong>
-                          <small>
-                            {selected.connectionTest.status === "connected"
-                              ? t("mcp.test.summary.connected", {
-                                  tools: selected.connectionTest.toolCount,
-                                })
-                              : selected.connectionTest.status === "failed"
-                                ? t("mcp.test.summary.failed", {
-                                    issues: selected.connectionTest.issueCount,
-                                  })
-                                : t("mcp.test.summary.testing")}
-                          </small>
+                          <small>{testFeedback.text}</small>
                         </span>
                       </div>
                     )}
@@ -2290,13 +2729,11 @@ export function McpPage({
                             maxBytes={capabilities.secretMaxBytes}
                             disabled={
                               !capabilities.secretCapture ||
-                              mutationLocked ||
-                              pendingServerId !== null ||
-                              selectedOperationBusy ||
+                              selectedActionsLocked ||
                               selected.approvalStatus !== "approved"
                             }
                             onSave={(secret) =>
-                              mutateServer(selected, (generation) =>
+                              mutateServer((generation) =>
                                 onCaptureSecret(
                                   generation,
                                   selected.id,
@@ -2333,13 +2770,11 @@ export function McpPage({
                         maxBytes={capabilities.secretMaxBytes}
                         disabled={
                           !capabilities.secretCapture ||
-                          mutationLocked ||
-                          pendingServerId !== null ||
-                          selectedOperationBusy ||
+                          selectedActionsLocked ||
                           selected.approvalStatus !== "approved"
                         }
                         onSave={(secret) =>
-                          mutateServer(selected, (generation) =>
+                          mutateServer((generation) =>
                             onCaptureSecret(
                               generation,
                               selected.id,
@@ -2366,7 +2801,7 @@ export function McpPage({
                             renameDraft.trim() === selected.displayName
                           )
                             return;
-                          void mutateServer(selected, (generation) =>
+                          void mutateServer((generation) =>
                             onRename(
                               generation,
                               selected.id,
@@ -2381,9 +2816,7 @@ export function McpPage({
                             value={renameDraft}
                             maxLength={256}
                             disabled={
-                              mutationLocked ||
-                              pendingServerId !== null ||
-                              selectedOperationBusy ||
+                              selectedActionsLocked ||
                               selected.connection === null
                             }
                             onChange={(event) =>
@@ -2396,9 +2829,7 @@ export function McpPage({
                           variant="secondary"
                           size="sm"
                           disabled={
-                            mutationLocked ||
-                            pendingServerId !== null ||
-                            selectedOperationBusy ||
+                            selectedActionsLocked ||
                             selected.connection === null ||
                             !validMcpDisplayName(renameDraft) ||
                             renameDraft.trim() === selected.displayName
@@ -2416,7 +2847,17 @@ export function McpPage({
                         </div>
                         <div>
                           <dt>{t("mcp.add.timeout")}</dt>
-                          <dd>{selected.timeoutMs}</dd>
+                          <dd>
+                            {selected.timeoutMs}
+                            {selected.timeoutMs >
+                              management.runtimeTimeoutLimitMs && (
+                              <small>
+                                {t("mcp.add.timeoutHelp", {
+                                  limit: management.runtimeTimeoutLimitMs,
+                                })}
+                              </small>
+                            )}
+                          </dd>
                         </div>
                         <div>
                           <dt>{t("mcp.detail.authentication")}</dt>
@@ -2493,12 +2934,11 @@ export function McpPage({
                           </>
                         ) : null}
                       </dl>
+                      <p className="mcp-existing-task-note">
+                        {t("mcp.existing_tasks_note")}
+                      </p>
                     </div>
                   </details>
-
-                  <p className="mcp-existing-task-note">
-                    {t("mcp.existing_tasks_note")}
-                  </p>
                 </section>
 
                 <section className="mcp-server-controls">
@@ -2508,11 +2948,7 @@ export function McpPage({
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={
-                          mutationLocked ||
-                          pendingServerId !== null ||
-                          selectedOperationBusy
-                        }
+                        disabled={selectedActionsLocked}
                         onClick={(event) =>
                           requestServerEnablement(
                             selected,
@@ -2528,11 +2964,7 @@ export function McpPage({
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={
-                        mutationLocked ||
-                        pendingServerId !== null ||
-                        selectedOperationBusy
-                      }
+                      disabled={selectedActionsLocked}
                       onClick={(event) =>
                         requestServerEnablement(
                           selected,
@@ -2547,11 +2979,7 @@ export function McpPage({
                   <Button
                     variant="danger"
                     size="sm"
-                    disabled={
-                      mutationLocked ||
-                      pendingServerId !== null ||
-                      selectedOperationBusy
-                    }
+                    disabled={selectedActionsLocked}
                     onClick={(event) =>
                       openConfirmation("delete", selected, event.currentTarget)
                     }
@@ -2562,7 +2990,7 @@ export function McpPage({
                 </section>
               </div>
             ) : null}
-          </McpDetailDrawer>
+          </McpServiceDialog>
         )}
       </>
       {confirmationServer && confirmation && (
@@ -2586,6 +3014,10 @@ export function McpPage({
                       ).length,
                     })
                   : t(`mcp.confirm.${confirmation.action}.body`)}
+                {confirmation.action === "delete" &&
+                  confirmationServer.authMode === "oauth" && (
+                    <> {t("mcp.confirm.delete.oauth_body")}</>
+                  )}
               </AlertDialog.Description>
               <div className="mcp-confirm-actions">
                 <Button
@@ -2606,7 +3038,6 @@ export function McpPage({
                     const target = confirmationServer;
                     acceptConfirmation(target.id);
                     void mutateServer(
-                      target,
                       (generation) =>
                         action === "delete"
                           ? onRemove(generation, target.id)
@@ -2626,11 +3057,15 @@ export function McpPage({
                     ).then((result) => {
                       if (
                         action === "delete" &&
-                        selected?.id === target.id &&
                         (result?.outcome === "saved" ||
                           result?.outcome === "saved_recovery_required")
-                      )
-                        closePane();
+                      ) {
+                        if (selected?.id === target.id) closePane();
+                        else
+                          window.requestAnimationFrame(() =>
+                            title.current?.focus(),
+                          );
+                      }
                     });
                   }}
                 >

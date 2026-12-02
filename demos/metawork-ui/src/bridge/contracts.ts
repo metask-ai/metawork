@@ -1,41 +1,72 @@
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
+  type UpdateViewWire,
+  type InboxViewWire,
+  type InboxConversationPageWire,
+  type InboxTaskDetailWire,
+  type InboxFileOpenWire,
+  type InboxSendResultWire,
+  type InboxPeopleWire,
 } from "./generated-wire.ts";
+export type UpdateView = UpdateViewWire;
+/** The MetaTeam inbox: connection state, unread facts and conversations. */
+export type InboxView = InboxViewWire;
+export type InboxConversation = InboxView["conversations"][number];
+export type InboxConversationPage = InboxConversationPageWire;
+export type InboxMessage = InboxConversationPage["messages"][number];
+export type InboxTaskDetail = InboxTaskDetailWire;
+export type InboxTaskView = NonNullable<InboxTaskDetail["task"]>;
+export type InboxFileView = NonNullable<InboxTaskDetail["file"]>;
+export type InboxProjectView = NonNullable<InboxTaskDetail["project"]>;
+export type InboxFileOpen = InboxFileOpenWire;
+export type InboxSendResult = InboxSendResultWire;
+export type InboxPeople = InboxPeopleWire;
+export type InboxMember = InboxPeople["people"][number];
+/** A message goes to an open conversation or to a member picked by username. */
+export type InboxCommandOutcome = "accepted" | "rejected" | "unavailable";
+/**
+ * The system-notification strings the Host holds on our behalf. It raises the
+ * banners but does not know the application language, so it keeps no copy of
+ * this text: we hand it one already-translated string per slot and register
+ * again whenever the language changes.
+ *
+ * The keys mirror `Slot` in `src/bridge/notification_text.zig` exactly, and
+ * every one is required: the Host refuses a partial table rather than showing
+ * a banner with no words, so a slot the Host adds without a message here is a
+ * type error at the call site instead.
+ */
+export type NotificationTextRegistration = {
+  scheduleCompleted: string;
+  scheduleFailed: string;
+  scheduleSkipped: string;
+  scheduleModelUnavailable: string;
+  scheduleNeedsAttention: string;
+  runCompleted: string;
+  runFailed: string;
+  runNeedsApproval: string;
+};
 export { approvalFailureReasons };
 export type AccountState =
   "checking" | "signed_out" | "authorizing" | "authenticated";
 export type ModelsCatalogState =
-  | "needs_authentication"
-  | "loading"
-  | "choosing"
-  | "ready"
-  | "failed"
-  | "unavailable";
-export type NewTaskAdmissionState = "unavailable" | "ready" | "replacing";
+  "needs_authentication" | "loading" | "ready" | "failed" | "unavailable";
 export type NewTaskAdmissionReason =
-  | "none"
-  | "custom_provider_persistence_unavailable"
-  | "credential_unavailable"
-  | "invalid_candidate"
-  | "resource_exhausted"
-  | "schedule_persistence_unavailable"
-  | "schedule_persistence_failed"
-  | "schedule_persistence_outcome_unknown";
+  "none" | "shutting_down" | "workspace_unavailable";
+export type NewTaskMetaskAdmission = "none" | "recovering" | "unreachable";
 export type AccountErrorCode =
   | "none"
-  | "invalid_command"
   | "invalid_state"
   | "operation_in_progress"
   | "oauth_bind_failed"
   | "oauth_browser_open_failed"
   | "oauth_callback_rejected"
-  | "oauth_state_mismatch"
   | "oauth_exchange_failed"
   | "user_cancelled"
   | "deadline_exceeded"
   | "token_refresh_failed"
   | "metask_unauthorized"
+  | "metask_token_invalid"
   | "metask_rate_limited"
   | "metask_service_unavailable"
   | "metask_protocol_invalid"
@@ -71,6 +102,7 @@ export const builtinProviderIds = [
   "kimi",
   "minimax",
   "glm",
+  "hunyuan",
 ] as const;
 export type BuiltinProviderId = (typeof builtinProviderIds)[number];
 export type BuiltinProviderPresetView = {
@@ -80,6 +112,7 @@ export type BuiltinProviderPresetView = {
   defaultBaseUrl: string;
   apiKeyUrl: string;
   documentationUrl: string;
+  modelIds: string[];
 };
 export const permissionProfiles = ["approval_required", "full_access"] as const;
 export type PermissionProfile = (typeof permissionProfiles)[number];
@@ -159,44 +192,49 @@ export type ModelMetadata = {
     };
   };
 };
+export const accountAttemptActions = [
+  "begin_login",
+  "cancel_operation",
+  "retry_refresh",
+  "refresh_summary",
+  "logout",
+] as const;
+export const accountAttemptOutcomes = [
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+/** The person's own latest command, under the receipt its acceptance gave. */
+export type AccountAttempt = {
+  id: string;
+  action: (typeof accountAttemptActions)[number];
+  /** Null while what it began is underway. */
+  outcome: (typeof accountAttemptOutcomes)[number] | null;
+  errorCode: AccountErrorCode;
+  safeDiagnostic: string;
+};
 export type AccountView = {
   state: AccountState;
-  canCancel: boolean;
+  /** What the person may do now; the interface offers nothing else. */
+  actions: {
+    cancel: boolean;
+    retry: boolean;
+    login: boolean;
+    logout: boolean;
+    clear: boolean;
+  };
+  /** A held or verified login waits out a failure to reach Metask. */
+  unreachable: boolean;
+  attempt: AccountAttempt | null;
   accountId: string;
   displayName: string;
   emailHint: string;
   phoneHint: string;
-  concurrencyLimit: number | null;
   errorCode: AccountErrorCode;
   safeDiagnostic: string;
   summary: {
     operation: "idle" | "refreshing";
     usageEligibility: "unknown" | "disabled" | "enabled";
-    wallet: {
-      availability: "unavailable" | "loading" | "ready" | "stale";
-      balanceU: string | null;
-      syncedAt: string | null;
-      errorCode: AccountErrorCode;
-      safeDiagnostic: string;
-    };
-    usage: {
-      availability: "unavailable" | "loading" | "ready" | "stale";
-      today: {
-        inputTokens: string;
-        outputTokens: string;
-        cacheCreationTokens: string;
-        cacheReadTokens: string;
-        totalTokens: string;
-        actualCostU: string;
-      } | null;
-      total: {
-        totalTokens: string;
-        actualCostU: string;
-      } | null;
-      syncedAt: string | null;
-      errorCode: AccountErrorCode;
-      safeDiagnostic: string;
-    };
     history: {
       availability: "unavailable" | "loading" | "ready" | "stale";
       startDate: string | null;
@@ -221,11 +259,13 @@ export type ModelsErrorCode =
   | "authorization_unavailable"
   | "persistence_unavailable"
   | "catalog_unavailable"
+  | "account_suspended"
   | "catalog_invalid"
   | "catalog_too_large"
   | "no_models"
   | "operation_in_progress"
-  | "local_resource_exhausted";
+  | "local_resource_exhausted"
+  | "credentials_retained";
 export type CatalogModelView = {
   id: string;
   displayName: string;
@@ -247,9 +287,8 @@ export type ModelsView = {
     errorCode: ModelsErrorCode;
     safeDiagnostic: string;
   }[];
-  metaskSelection: ModelRef | null;
-  metaskSelectionRevision: string;
   defaultSelection: ModelRef | null;
+  defaultSelectionDisplayName: string | null;
   selectionRevision: string;
   operation: "idle" | "refreshing_catalog";
   errorCode: ModelsErrorCode;
@@ -259,10 +298,7 @@ export type ModelsView = {
 export type NewTaskAdmissionView = {
   available: boolean;
   reason: NewTaskAdmissionReason;
-  activeModelRef: ModelRef | null;
-  activeGeneration: string;
-  activeSelectionRevision: string;
-  state: NewTaskAdmissionState;
+  metask: NewTaskMetaskAdmission;
 };
 export type AccountCommandResult = {
   accepted: boolean;
@@ -281,11 +317,19 @@ export type PresentationAnchor = {
 export type FileReferenceView = {
   presentationAnchor?: PresentationAnchor | null;
   generatedImage?: true;
+  generatedVideo?: true;
   id: string;
   title: string;
   displayPath: string;
 };
 export type PreviewMediaType = "image/png" | "image/jpeg" | "image/webp";
+export type WorkspaceDirectory = {
+  state: "ready" | "busy" | "missing" | "restricted" | "error";
+  entries: { name: string; kind: "file" | "directory" }[];
+  truncated: boolean;
+  redacted: boolean;
+};
+
 export type FilePreviewImage = {
   readonly id: string;
   readonly mediaType: PreviewMediaType;
@@ -294,11 +338,26 @@ export type FilePreviewImage = {
   readonly src: string;
   readonly securityEpoch: string;
   valid: () => boolean;
+  /** Whether what it was checked under still holds, released or not. */
+  current: () => boolean;
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
+export type FilePreviewVideo = {
+  readonly src: string;
+  valid: () => boolean;
+  subscribe: (changed: () => void) => () => void;
+};
+export const maxPreviewVideoBytes = 64 * 1024 * 1024;
+// Host ceilings for the two media tiers. The viewer tier refuses an original
+// above its own limit, so a chip whose original is larger offers no viewer
+// entry at all instead of an entry that is certain to fail.
+export const maxPreviewImageBytes = 10 * 1024 * 1024;
+export const maxAttachmentThumbnailBytes = 160 * 1024;
+export const maxAttachmentThumbnailSide = 256;
 export type FilePreview = {
   image?: FilePreviewImage;
+  video?: FilePreviewVideo;
   state:
     "ready" | "missing" | "restricted" | "unsupported" | "changing" | "error";
   content: string;
@@ -309,7 +368,7 @@ export type FilePreview = {
 };
 export type FilePreviewResponse = Omit<
   FilePreview,
-  "image" | "state" | "reason" | "release"
+  "image" | "video" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
   reason?: "image_limit" | "animated_image";
@@ -322,7 +381,87 @@ export type FilePreviewResponse = Omit<
     chunkBytes: number;
     securityEpoch: string;
   };
+  video?: {
+    token: string;
+    mediaType: "video/mp4";
+    sizeBytes: number;
+    chunkBytes: number;
+    securityEpoch: string;
+  };
 };
+/// One Workspace file, in the shape its kind declares: a file a Run already
+/// refers to, a delivered output, or a path in the Task's Workspace. The Host
+/// alone decides which file that is; no kind carries an absolute path.
+export type FileTarget =
+  | {
+      kind: "reference";
+      taskId: string;
+      runId: string;
+      fileReferenceId: string;
+    }
+  | { kind: "output"; taskId: string; runId: string; outputId: string }
+  | {
+      kind: "workspace";
+      taskId: string;
+      workspaceId: string;
+      workspaceEpoch: string;
+      path: string;
+    };
+/// What one file is right now, by its content. `previewable` is whether the
+/// Workspace preview of it shows anything; an image always does, and a video is
+/// played where it is.
+export type FileDescription =
+  | { kind: "image"; sizeBytes: string; width: number; height: number }
+  | { kind: "video"; sizeBytes: string }
+  | { kind: "file"; sizeBytes: string; previewable: boolean };
+export type FileDescriptionResult =
+  | { state: "ready"; file: FileDescription }
+  | {
+      state: "missing" | "restricted" | "changing" | "error";
+      file: null;
+    };
+/// The one identity a sent message has from acceptance through its Run: the
+/// submission it was accepted with, or its Run when it had none.
+export type MessageIdentity =
+  { kind: "submission"; operationId: string } | { kind: "run"; runId: string };
+/// A registered media target, in the shape its kind declares. A draft is owned
+/// by the staged grant that issued its token; a sent image is owned by the
+/// message it was accepted with, which is addressed by the Task, the message
+/// and the position the transcript already shows.
+export type MediaTarget =
+  | { kind: "draftAttachment"; token: string }
+  | {
+      kind: "messageAttachment";
+      taskId: string;
+      message: MessageIdentity;
+      index: number;
+    };
+/// One synchronous answer per chip: the derived PNG arrives inline, so this
+/// tier has no grant, no chunk reader and nothing held between calls.
+export type AttachmentThumbnailResponse =
+  | {
+      state: "ready";
+      thumbnail: {
+        mediaType: PreviewMediaType;
+        sizeBytes: number;
+        width: number;
+        height: number;
+        securityEpoch: string;
+        dataBase64: string;
+      };
+    }
+  | {
+      state: "missing" | "restricted" | "unsupported" | "error";
+    };
+export type AttachmentThumbnailResult =
+  | {
+      state: "ready";
+      image: FilePreviewImage;
+      release: () => void;
+    }
+  | {
+      state: "missing" | "restricted" | "unsupported" | "error" | "capacity";
+    };
 export type FilePreviewLoadOptions = {
   signal?: AbortSignal;
   priority?: "interactive" | "prefetch";
@@ -339,6 +478,7 @@ export type FileChangeView = {
   diffAvailable: boolean;
   diffComplete: boolean;
   redacted: boolean;
+  outputRegistrationAdmitted?: true;
 };
 export type RunFileChanges = {
   observation: "collecting" | "complete" | "incomplete";
@@ -434,7 +574,35 @@ export type ToolView = {
   progressTruncated: boolean;
   contentTruncated: boolean;
   redacted: boolean;
+  /** Only on paged reads: this entry's text was left out to fit one response. */
+  transportTruncated?: true;
   fileRefs: FileReferenceView[];
+};
+/** The task page's summary of a Run's Tool records; records are paged. */
+export type RunToolLog = {
+  count: string;
+  revision: string;
+  runningName: string | null;
+};
+/**
+ * Range pages only. `media` holds every Host-generated image and video;
+ * `links` holds one reference per display path, newest first, and
+ * `linksComplete` is false when some paths were left out.
+ */
+export type RunFileReferences = {
+  media: FileReferenceView[];
+  links: FileReferenceView[];
+  linksComplete: boolean;
+};
+export type RunToolsPage = {
+  generation: string;
+  requestId: string;
+  state: "ready" | "missing";
+  securityEpoch: string;
+  revision: string;
+  total: string;
+  tools: ToolView[];
+  nextAfterOrder: string | null;
 };
 export type RunPhase =
   | "queued"
@@ -466,7 +634,15 @@ export type TaskRunInput =
       kind: "multimodal";
       text: string;
       attachmentTokens: string[];
+      /** The Skill the user selected for this message (#201). */
+      skill: TaskRunSkillSelection | null;
     };
+/** An exact Skill selection without arguments; the message text is the user's. */
+export type TaskRunSkillSelection = {
+  skillId: string;
+  catalogRevision: string;
+  selectionRevision: string;
+};
 export type AttachmentDescriptor =
   | {
       token: string;
@@ -494,7 +670,6 @@ export type AttachmentChooseResult =
       reason:
         | "unsupported_type"
         | "file_too_large"
-        | "text_file_too_large"
         | "too_many_files"
         | "staging_capacity"
         | "read_failed"
@@ -537,7 +712,16 @@ export type AttachmentReceiveResult =
       status: "rejected";
       reason: "invalid_transfer" | "stale_transfer";
     };
+export type ScheduledTaskCalendarFrequency =
+  "hourly" | "daily" | "weekly" | "monthly" | "yearly";
 export type ScheduledTaskRecurrence =
+  | {
+      kind: "calendar";
+      startAtUnixSeconds: string;
+      timezone: string;
+      frequency: ScheduledTaskCalendarFrequency;
+      days?: number[];
+    }
   | {
       kind: "once";
       atUnixSeconds: string;
@@ -547,15 +731,33 @@ export type ScheduledTaskRecurrence =
       startAtUnixSeconds: string;
       everySeconds: string;
     };
+type ScheduledTaskCalendar = Extract<
+  ScheduledTaskRecurrence,
+  { kind: "calendar" }
+>;
+type ScheduledTaskRecurrenceView =
+  | (ScheduledTaskCalendar & { localTime: string })
+  | Exclude<ScheduledTaskRecurrence, { kind: "calendar" }>;
+type ScheduledTaskLocalRecurrence = Omit<
+  ScheduledTaskCalendar,
+  "startAtUnixSeconds"
+> & { localTime: string };
 export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
-  selectionRevision: string;
   protocol: Protocol;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
 } & ScheduledTaskBinding;
+/** What the Host judges the binding allows now; published, never stored. */
+export type ScheduledTaskAdmission =
+  | "runnable"
+  | "waiting"
+  | "signed_out"
+  | "other_account"
+  | "model_unavailable"
+  | "source_changed";
 export type ScheduledTaskView = {
   id: string;
   epoch: string;
@@ -576,13 +778,14 @@ export type ScheduledTaskView = {
     | "host_interrupted"
     | "permission_required"
     | null;
+  admission: ScheduledTaskAdmission;
   binding: ScheduledTaskStoredBinding;
   input: {
     kind: "text";
     text: string;
     redacted: boolean;
   };
-  recurrence: ScheduledTaskRecurrence;
+  recurrence: ScheduledTaskRecurrenceView;
   nextRunAtUnixSeconds: string | null;
   occurrences: Array<{
     plannedAtUnixSeconds: string;
@@ -604,7 +807,7 @@ export type ScheduledTaskView = {
 };
 export type ScheduledTaskMutation = {
   title: string;
-  binding: ScheduledTaskBinding;
+  modelSelection: NewTaskModelSelectionIntent | null;
   permissionProfile: PermissionProfile;
   input: Extract<
     TaskRunInput,
@@ -612,7 +815,7 @@ export type ScheduledTaskMutation = {
       kind: "text";
     }
   >;
-  recurrence: ScheduledTaskRecurrence;
+  recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
 };
 export type RunInputView =
   | {
@@ -637,20 +840,39 @@ export type RunInputView =
             kind: "image";
             format: "png" | "jpeg" | "webp";
             displayName: string;
+            canReference?: true;
+            referenced?: true;
             sizeBytes: string;
+            /// Whether the Host still has media to serve for this chip. False
+            /// for an image sent before its identity was recorded, so that
+            /// chip keeps the metadata form it has always had.
+            media: boolean;
             redacted: boolean;
           }
         | {
             kind: "file";
             displayName: string;
+            canReference?: true;
+            referenced?: true;
             sizeBytes: string;
             redacted: boolean;
           }
       >;
+      /** The Skill selected for this message, as it executed. */
+      skill: RunInputSkillView | null;
       redacted: boolean;
     };
+export type RunInputSkillView = {
+  skillId: string;
+  catalogRevision: string;
+  invocationName: string;
+  displayName: string;
+};
 export const runCauses = [
   "user_cancel",
+  "approval_mode_change",
+  "account_logout",
+  "edit_and_rerun",
   "timeout",
   "session_close",
   "app_shutdown",
@@ -679,10 +901,67 @@ export type RunOutcome =
   | "interrupted"
   | "failed"
   | "dependency_contract_failure";
+export const modelErrorCategories = [
+  "authentication",
+  "permission",
+  "payment_required",
+  "not_found",
+  "invalid_request",
+  "context_window",
+  "rate_limited",
+  "overloaded",
+  "server_error",
+  "timeout",
+  "connection",
+  "stream_interrupted",
+  "output_limit",
+  "unknown",
+] as const;
+export const runGuidances = [
+  "account_settings",
+  "model_settings",
+  "recharge",
+  "review_context",
+  "revise_instruction",
+  "wait",
+  "prepare_retry",
+  "review_changes",
+  "review_permissions",
+  "review_image_input",
+  "none",
+] as const;
+export const runProviderReasons = [
+  "metask_insufficient_balance",
+  "metask_account_suspended",
+] as const;
+export type RunFeedback = {
+  guidance: (typeof runGuidances)[number];
+  reason: (typeof runProviderReasons)[number] | null;
+  offerInputPreparation: boolean;
+};
+export type RunModelError = {
+  agentRunId: string;
+  category: (typeof modelErrorCategories)[number];
+  message: string;
+  code: string | null;
+  type: string | null;
+  requestId: string | null;
+  httpStatus: number | null;
+  retry: "retryable" | "not_retryable" | "unknown";
+  retryAfterMs: string | null;
+  attempts: string;
+  truncated: boolean;
+  hostRedacted: boolean;
+  hostTruncated: boolean;
+  source: "metask" | "custom_provider" | null;
+};
 export type RunTerminal = {
+  recordingIncomplete: boolean;
   outcome: RunOutcome;
   cause: RunCause | null;
   diagnosticDisposition: "absent" | "withheld";
+  modelError: RunModelError | null;
+  feedback: RunFeedback;
 };
 export type RunOutput = {
   commentary: string[];
@@ -731,10 +1010,16 @@ export type RunActivity =
       kind: "stopping";
     };
 export type ConversationCoverage = "included" | "excluded";
-export const outputActionStates = [
+export const fileActionStates = [
   "ready",
   "revealed",
   "saved",
+  "registered",
+  "opened",
+  "open_unsupported",
+  "open_failed",
+  "path_copied",
+  "copy_failed",
   "save_failed",
   "target_changed",
   "cleanup_failed",
@@ -749,28 +1034,68 @@ export const outputActionStates = [
   "unavailable",
   "failed",
 ] as const;
-export type OutputActionState = (typeof outputActionStates)[number];
-export type OutputAction = "check" | "reveal" | "save";
-export type OutputActionHandler = (
-  taskId: string,
-  runId: string,
-  outputId: string,
-  action: OutputAction,
+export type FileActionState = (typeof fileActionStates)[number];
+export type FileAction =
+  "open" | "reveal" | "copy_path" | "check_current" | "save" | "check";
+export type FileActionHandler = (
+  target: FileTarget,
+  action: FileAction,
   signal: AbortSignal,
-) => Promise<OutputActionState>;
+) => Promise<FileActionState>;
+export const fileOpenKinds = ["browser", "default_app"] as const;
+export type FileOpenKind = (typeof fileOpenKinds)[number];
 export type DeliveredOutputView = {
+  updated?: true;
+  // Where the Host opens this file; absent when it does not.
+  open?: FileOpenKind;
   id: string;
   displayPath: string;
   sizeBytes: string;
   redacted: boolean;
+};
+export type InstructionUseState =
+  | "applied"
+  | "absent"
+  | "empty"
+  | "unreadable"
+  | "rejected"
+  | "update_failed"
+  | "unavailable"
+  | "not_installed";
+export type InstructionUnreadableReason =
+  | "access_denied"
+  | "not_regular_file"
+  | "outside_workspace"
+  | "not_utf8"
+  | "invalid_path"
+  | "io_error";
+/** What one instruction file contributed to a Run. */
+export type InstructionUse = {
+  state: InstructionUseState;
+  truncated: boolean;
+  /** Present exactly when `state` is `unreadable`. */
+  reason: InstructionUnreadableReason | null;
+};
+/**
+ * The user instructions a Run carried. Runtime-only: history from before the
+ * current Host process, and Runs started without a Session to install into,
+ * report null rather than a reconstructed answer.
+ */
+export type RunInstructions = {
+  global: InstructionUse;
+  /** Null where the working directory admits no project file. */
+  project: (InstructionUse & { path: string | null }) | null;
 };
 export type RunView = {
   submission: InputSubmission | null;
   elapsedMs: string | null;
   submittedAtUnixMs: string | null;
   finishedAtUnixMs: string | null;
+  instructions: RunInstructions | null;
   id: string;
   conversationCoverage: ConversationCoverage;
+  /** Whether this run's own message can still be edited and rerun from. */
+  editAdmitted: boolean;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;
@@ -790,7 +1115,8 @@ export type RunView = {
     cacheRead: string;
     cacheCreation: string;
   };
-  tools: ToolView[];
+  toolLog: RunToolLog;
+  fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
   outputs: DeliveredOutputView[];
 };
@@ -825,6 +1151,7 @@ export const compactPhases = [
 export type CompactPhase = (typeof compactPhases)[number];
 export const compactCauses = [
   "user_cancel",
+  "account_logout",
   "session_close",
   "app_shutdown",
   "resource_limit",
@@ -870,6 +1197,10 @@ export type PendingUi = {
   tool: string;
   toolBinding: string;
   args: string;
+  presentation:
+    | { kind: "command"; command: string; description: string | null }
+    | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
+    | null;
   availableChoices: PermissionChoice[];
   policyGeneration: string;
   canonicalArgumentsDigest: string;
@@ -887,7 +1218,24 @@ export type PendingUi = {
 };
 export type PermissionChoice =
   "deny_once" | "deny_session" | "allow_once" | "allow_session";
+export type PermissionReviewCause =
+  | "unavailable"
+  | "reviewer_concern"
+  | "rejection_limit"
+  | "context_incomplete"
+  | "timeout"
+  | "call_failed"
+  | "invalid_response"
+  | "capacity"
+  | "input_changed"
+  | "state_changed";
+export type PermissionReview = {
+  outcome: "allow_once" | "deny" | "needs_user" | "failed" | "not_started";
+  cause: PermissionReviewCause | null;
+  reason: string | null;
+};
 export type UiRecord = {
+  review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | null;
   reviewReason: string | null;
   requestId: string;
@@ -960,8 +1308,19 @@ export type TaskApprovalResult = TaskApprovalResultWire &
       }
   );
 export const sendInputReasons = [
+  "session_releasing",
+  "session_capacity",
+  "session_close_failed",
   "binding_changed",
   "binding_unavailable",
+  "models_catalog_loading",
+  "models_catalog_failed",
+  "metask_authorization_required",
+  "metask_authorization_recovering",
+  "metask_connection_unavailable",
+  "session_poisoned",
+  "checkpoint_unavailable",
+  "execution_rebind_required",
   "task_unavailable",
   "task_busy",
   "workspace_unavailable",
@@ -987,6 +1346,11 @@ export const sendInputReasons = [
   "checkpoint_budget_required",
   "admission_failed",
   "continuation_cancelled",
+  "approval_mode_change",
+  "edit_and_rerun",
+  "rewind_compacted",
+  "rewind_position_rejected",
+  "rewind_failed",
   "combined_input_too_large",
   "checkpoint_failed",
   "schedule_failed",
@@ -1017,6 +1381,8 @@ export type WaitingInputView = {
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
+  blockingTaskId?: string;
+  retryAvailable?: true;
 };
 export type AdditionalInputView = {
   submission: InputSubmission | null;
@@ -1037,8 +1403,39 @@ export type AdditionalInputView = {
     | "transferred";
   transferredToRunId: string | null;
   continuationReason: SendInputReason | null;
+  retryAvailable?: true;
 };
+export const taskNavigationSignals = [
+  "attention",
+  "running",
+  "failed",
+  "interrupted",
+] as const;
+export const taskActionBlockers = [
+  "busy",
+  "closing",
+  "deleting",
+  "history_read_only",
+  "no_history",
+  "unavailable",
+] as const;
+export type TaskActionBlocker = (typeof taskActionBlockers)[number];
+
+export const modelInputBlockers = [
+  "binding_unavailable",
+  "models_catalog_loading",
+  "models_catalog_failed",
+  "metask_authorization_required",
+  "metask_authorization_recovering",
+  "metask_connection_unavailable",
+] as const;
+
 export type TaskView = {
+  conversationOutputs?: (DeliveredOutputView & { runId: string })[];
+  modelInputBlocker?: (typeof modelInputBlockers)[number];
+  sessionCloseRetryAvailable?: true;
+  signal: (typeof taskNavigationSignals)[number] | null;
+  compactBlocker: TaskActionBlocker | null;
   inputReady: boolean;
   inputAcceptance: {
     available: boolean;
@@ -1051,9 +1448,14 @@ export type TaskView = {
   approvalChange: TaskApprovalChange | null;
   approvalResult: TaskApprovalResult | null;
   permissionReviewState: "idle" | "reviewing" | "needs_user";
+  permissionReviewExplanation: {
+    cause: PermissionReviewCause;
+    reason: string | null;
+  } | null;
   id: string;
   recentOrder: string;
   title: string;
+  projectId: string | null;
   workspaceId: string;
   permissionProfile: PermissionProfile;
   binding: {
@@ -1106,12 +1508,34 @@ export type TaskView = {
   pendingUi: PendingUi | null;
   uiHistory: UiRecord[];
 };
+export type SearchCursor = {
+  revision: string;
+  securityEpoch: string;
+  task: string;
+  run: string;
+  part: string;
+  offset: string;
+};
+export type SearchHit = {
+  taskId: string;
+  runId: string | null;
+  part: string;
+  kind: "task" | "instruction" | "completion";
+  detail: string;
+};
+export type SearchPage = {
+  stale: boolean;
+  results: SearchHit[];
+  nextCursor: SearchCursor | null;
+};
 export type ViewScope = {
   taskId: string | null;
   beforeRunId: string | null;
   runLimit: number;
   management: "none" | "skills" | "mcp" | "schedules";
   search: boolean;
+  searchQuery: string;
+  searchCursor: SearchCursor | null;
   receipts: {
     taskId: string;
     operationId: string;
@@ -1123,6 +1547,8 @@ export const initialViewScope: ViewScope = {
   runLimit: 4,
   management: "none",
   search: false,
+  searchQuery: "",
+  searchCursor: null,
   receipts: [],
 };
 export function sameViewPageScope(a: ViewScope, b: ViewScope): boolean {
@@ -1131,7 +1557,9 @@ export function sameViewPageScope(a: ViewScope, b: ViewScope): boolean {
     a.beforeRunId === b.beforeRunId &&
     a.runLimit === b.runLimit &&
     a.management === b.management &&
-    a.search === b.search
+    a.search === b.search &&
+    a.searchQuery === b.searchQuery &&
+    JSON.stringify(a.searchCursor) === JSON.stringify(b.searchCursor)
   );
 }
 export function sameViewScope(a: ViewScope, b: ViewScope): boolean {
@@ -1146,20 +1574,39 @@ export function sameViewScope(a: ViewScope, b: ViewScope): boolean {
   );
 }
 export function cloneViewScope(scope: ViewScope): ViewScope {
-  return { ...scope, receipts: scope.receipts.map((query) => ({ ...query })) };
+  return {
+    ...scope,
+    searchCursor: scope.searchCursor ? { ...scope.searchCursor } : null,
+    receipts: scope.receipts.map((query) => ({ ...query })),
+  };
 }
+/** Upper bound of a Run manifest excerpt in UTF-8 bytes, shared with Product. */
+export const runExcerptMaxBytes = 180;
 export type RunManifest = Pick<
   RunView,
-  "id" | "phase" | "permissionProfile" | "permissionInteraction" | "terminal"
+  | "id"
+  | "phase"
+  | "permissionProfile"
+  | "permissionInteraction"
+  | "submittedAtUnixMs"
+  | "terminal"
 > & {
   contentVersion: string;
+  /**
+   * Start of the Run's own input in its readable form (text, `/skill args`,
+   * or text then attachment names), whitespace folded. Null when Product
+   * withholds it: a redacted input or one holding a known credential.
+   */
+  excerpt: string | null;
 };
 export type TaskSummary = Pick<
   TaskView,
   | "id"
+  | "signal"
   | "recentOrder"
   | "title"
   | "workspaceId"
+  | "projectId"
   | "archived"
   | "lifecycle"
   | "deletionStatus"
@@ -1168,6 +1615,8 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  archiveBlocker: TaskActionBlocker | null;
+  deleteBlocker: TaskActionBlocker | null;
   historyReadOnly: boolean;
   activeCompactPhase: CompactView["phase"] | null;
   lastCompactPhase: CompactView["phase"] | null;
@@ -1197,6 +1646,8 @@ export const emptyViewVersions: ViewVersions = {
   searchIndex: "0",
 };
 export type WorkbenchSnapshot = {
+  updates: UpdateView;
+  inbox: InboxView;
   revision: string;
   blockVersions: ViewVersions;
   securityEpoch: string;
@@ -1208,14 +1659,7 @@ export type WorkbenchSnapshot = {
     operationId: string;
     observed: boolean;
   }[];
-  searchIndex:
-    | {
-        taskId: string;
-        runId: string;
-        input: RunInputView;
-        output: RunView["output"] | null;
-      }[]
-    | null;
+  searchIndex: SearchPage | null;
   taskPage: {
     beforeRunId: string | null;
     nextBeforeRunId: string | null;
@@ -1309,16 +1753,63 @@ export type WorkbenchSnapshot = {
   account: AccountView;
   models: ModelsView;
   newTaskAdmission: NewTaskAdmissionView;
+  /** Tasks whose Metask Run or compaction signing out would stop now. */
+  metaskStopTargets: number;
   skillCatalog: SkillCatalogView;
   skillManagement: SkillManagementView | null;
   mcp: McpManagementView | null;
+  mcpInstallation: McpInstallation;
   workspaces: WorkspaceView[];
   scheduledTasks: ScheduledTaskView[] | null;
   tasks: TaskView[];
 };
+export type GlobalInstructionsState =
+  | "ready"
+  | "absent"
+  | "too_large"
+  | "unreadable"
+  | "contains_credential"
+  | "unavailable";
+/** The global instructions file as the Settings editor loads it. */
+export type GlobalInstructionsView = {
+  /** Null exactly when there is no trusted home (`unavailable`). */
+  path: string | null;
+  state: GlobalInstructionsState;
+  /** The file's text, present exactly when `ready`. */
+  text: string | null;
+  /** What a save must name: the loaded bytes' digest, or `absent`. Null
+   * where the editor may not replace the file. */
+  revision: string | null;
+  byteLength: string | null;
+  reason: InstructionUnreadableReason | null;
+  /** The most UTF-8 bytes a save may carry. */
+  limitBytes: number;
+};
+export type GlobalInstructionsSaveOutcome =
+  | "saved"
+  | "conflict"
+  | "too_large"
+  | "invalid_text"
+  | "contains_credential"
+  | "write_failed"
+  | "unavailable";
+export type GlobalInstructionsSaveResult = {
+  outcome: GlobalInstructionsSaveOutcome;
+  /** The file's revision now: the saved text, or the outside change. */
+  revision: string | null;
+};
 export type AutomaticWorkspaceRootMutationResult = {
   outcome: "applied" | "cancelled";
 };
+export const workspaceOpenFailureReasons = [
+  "workspace_unavailable",
+  "directory_unavailable",
+  "system_open_failed",
+] as const;
+export type WorkspaceOpenFailureReason =
+  (typeof workspaceOpenFailureReasons)[number];
+export type WorkspaceOpenResult =
+  { opened: true } | { opened: false; reason: WorkspaceOpenFailureReason };
 export type PersistenceRecoveryOutcome =
   | "recovered"
   | "stale_revision"
@@ -1331,6 +1822,7 @@ export type WorkspaceView = {
   id: string;
   epoch: string;
   kind: "manual" | "automatic";
+  projectEntry: boolean;
   displayName: string;
   canonicalRoot: string;
   redacted: boolean;
@@ -1354,6 +1846,7 @@ export type SkillCatalogView = {
   selectionRevision: string | null;
   skills: {
     skillId: string;
+    skillPolicyKey: string;
     invocationName: string;
     displayName: string;
     description: string;
@@ -1370,28 +1863,7 @@ export type SkillCatalogView = {
     invocationName: string | null;
   }[];
 };
-export const skillSourceBrands = ["claude", "codex"] as const;
-export type SkillSourceBrand = (typeof skillSourceBrands)[number];
-export const skillSourceIds = [
-  "compat.claude.user",
-  "compat.claude.workspace",
-  "compat.codex.user",
-  "compat.codex.workspace",
-] as const;
-export type SkillSourceId = (typeof skillSourceIds)[number];
-export const skillSourceHealthStates = [
-  "unavailable",
-  "ready",
-  "read_failed",
-  "corrupt",
-  "missing",
-  "unsupported_schema",
-  "too_large",
-  "write_failed",
-  "outcome_unknown",
-] as const;
 export const skillSourceCheckStates = [
-  "disabled",
   "checking",
   "missing",
   "checked",
@@ -1402,22 +1874,10 @@ export const skillSourceCheckReasons = [
   "unsupported_entry",
   "changed",
 ] as const;
-export const skillSourceSettingsReasons = [
-  "stale_revision",
-  "busy",
-  "source_settings_unavailable",
-  "write_failed",
-  "persistence_outcome_unknown",
-  "stale_recovery_token",
-  "recovery_not_allowed",
-  "read_failed",
-  "revision_exhausted",
-  "shutting_down",
-] as const;
 export const skillOriginEcosystems = ["agents", "claude", "codex"] as const;
 export const skillOriginScopes = ["personal", "project"] as const;
 export type SkillSourceRootId =
-  SkillSourceId | "agents.user.default" | "agents.workspace.default";
+  "agents.user.default" | "agents.workspace.default";
 export type SkillSourceDiscovery =
   | {
       sourceId: SkillSourceRootId;
@@ -1425,41 +1885,14 @@ export type SkillSourceDiscovery =
       reason: (typeof skillSourceCheckReasons)[number] | null;
     }[]
   | null;
-export type SkillSourceSettings = {
-  revision: string | null;
-  health: (typeof skillSourceHealthStates)[number];
-  entries: {
-    sourceId: SkillSourceId;
-    enabled: boolean | null;
-    canSetEnabled: boolean;
-  }[];
-  recovery: {
-    canReread: boolean;
-    canReset: boolean;
-    token: string | null;
-  };
-};
-export type SkillSourceSettingsReason =
-  (typeof skillSourceSettingsReasons)[number];
-export type SkillSourceSettingsResult =
-  | {
-      applied: true;
-      revision: string;
-      reason: null;
-    }
-  | {
-      applied: false;
-      revision: null;
-      reason: SkillSourceSettingsReason;
-    };
 export type SkillManagementView = {
+  importOperation: SkillImportOperation | null;
   availability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
   enablementAvailability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
-  sourceSettings: SkillSourceSettings;
   personalSourceDiscovery: SkillSourceDiscovery;
   assets: {
     installId: string | null;
-    sourceKind: "local_package" | "local_directory" | "external";
+    sourceKind: "local_package" | "local_directory" | "builtin" | "external";
     origin: {
       ecosystem: (typeof skillOriginEcosystems)[number];
       scope: (typeof skillOriginScopes)[number];
@@ -1512,6 +1945,16 @@ export const mcpRuntimeAlignmentValues = [
   "restart_required",
   "unknown",
 ] as const;
+export const mcpApplyStatusValues = [
+  "current",
+  "pending",
+  "waiting_auth",
+  "applying",
+  "rejected",
+  "failed",
+  "capacity",
+  "unknown",
+] as const;
 export const mcpConfigurationApplyValues = [
   "idle",
   "applying",
@@ -1538,6 +1981,7 @@ export const mcpAuthorizationStatusValues = [
   "client_registration_required",
   "consent_required",
   "authorizing",
+  "refreshing",
   "ready",
   "reauth_required",
   "capability_unavailable",
@@ -1551,9 +1995,37 @@ export const mcpAuthorizationPhaseValues = [
   "refreshing",
   "cancelling",
 ] as const;
+export const mcpAuthorizationFailureSteps = [
+  "discovery",
+  "registration",
+  "authorization",
+  "token_exchange",
+] as const;
+export const mcpAuthorizationFailureReasons = [
+  "network",
+  "timed_out",
+  "http_status",
+  "oauth_error",
+  "invalid_response",
+  "resource_mismatch",
+  "unsupported_server",
+  "browser_unavailable",
+  "invalid_callback",
+  "internal",
+] as const;
+/** Latest failed OAuth authorization of one server; process-local Host fact. */
+export type McpAuthorizationFailure = {
+  step: (typeof mcpAuthorizationFailureSteps)[number];
+  reason: (typeof mcpAuthorizationFailureReasons)[number];
+  httpStatus: number | null;
+  /** RFC 6749 `error` returned by the remote server. */
+  error: string | null;
+  /** Remote `error_description`, bounded and free of control characters. */
+  errorDescription: string | null;
+};
 export type McpSecretSlot =
   | {
-      kind: "stdio_environment" | "http_header";
+      kind: "stdio_environment" | "http_header" | "installation_credential";
       name: string;
     }
   | {
@@ -1573,6 +2045,7 @@ export type McpHttpConnectionInput = {
   negotiation: "automatic" | "modern_only" | "compat_only";
   timeoutMs: number;
   endpoint: string;
+  sensitiveEndpoint?: boolean;
   authMode: "none" | "static" | "oauth";
   headerNames: string[];
   registration:
@@ -1604,6 +2077,10 @@ export type McpManagementView = {
   desiredGeneration: string | null;
   runtimeAlignment: (typeof mcpRuntimeAlignmentValues)[number];
   redacted: boolean;
+  retainedMemberCount: number;
+  applyFailureCount: number;
+  runtimeUncertain: boolean;
+  runtimeTimeoutLimitMs: number;
   servers: {
     id: string;
     displayName: string;
@@ -1627,6 +2104,7 @@ export type McpManagementView = {
       | {
           kind: "streamable_http";
           endpoint: string;
+          sensitiveEndpoint?: boolean;
           headers: {
             name: string;
             status: "missing" | "set";
@@ -1639,6 +2117,9 @@ export type McpManagementView = {
         };
     approvalStatus: "unapproved" | "approved";
     authorizationStatus: (typeof mcpAuthorizationStatusValues)[number];
+    canAuthorize: boolean;
+    taskReferenceCount: number;
+    applyStatus: (typeof mcpApplyStatusValues)[number];
     desiredEnabled: boolean;
     runtimeStatus: (typeof mcpRuntimeStatusValues)[number];
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
@@ -1648,6 +2129,7 @@ export type McpManagementView = {
       toolCount: number;
       issueCount: number;
     };
+    authorizationFailure: McpAuthorizationFailure | null;
     tools: {
       name: string;
       discovered: boolean;
@@ -1668,6 +2150,50 @@ export type McpMutationResult = {
     | "cancelled"
     | "capability_unavailable";
   desiredGeneration: string | null;
+};
+export type McpCreateResult = McpMutationResult & { serverId: string | null };
+export const mcpInstallationPhases = [
+  "preparing",
+  "needs_authorization",
+  "acquiring_credentials",
+  "needs_credentials",
+  "needs_oauth",
+  "connecting",
+  "ready",
+  "no_tools",
+  "failed",
+  "cancelled",
+  "cancelling",
+] as const;
+export const mcpInstallationFailures = [
+  "invalid_request",
+  "credential_request_failed",
+  "credential_request_interrupted",
+  "configuration_changed",
+  "connection_failed",
+  "authorization_failed",
+  "storage_failed",
+  "timeout",
+] as const;
+export type McpInstallationOperation = {
+  serverId: string;
+  taskId: string;
+  runId: string;
+  revision: string;
+  desiredGeneration: string;
+  displayName: string;
+  phase: (typeof mcpInstallationPhases)[number];
+  failure: (typeof mcpInstallationFailures)[number] | null;
+  /** Present only when `failure` is `authorization_failed`. */
+  authorizationFailure: McpAuthorizationFailure | null;
+  sourceOrigin: string;
+  targetOrigin: string | null;
+  canCancel: boolean;
+  missingCredentials: string[];
+};
+export type McpInstallation = {
+  operations: McpInstallationOperation[];
+  notice: { taskId: string; runId: string } | null;
 };
 export type McpAuthorizationResult = {
   outcome:
@@ -1693,6 +2219,25 @@ export type McpRefreshResult = {
 export type McpConfigurationApplyResult = {
   outcome: "started" | "busy" | "unavailable" | "rejected";
 };
+export type McpHttpDraftProbeResult =
+  | { outcome: "redirected"; endpoint: string }
+  | {
+      outcome:
+        | "connected"
+        | "failed"
+        | "authentication_required"
+        | "access_denied"
+        | "oauth_automatic"
+        | "oauth_existing"
+        | "busy"
+        | "rejected"
+        | "unavailable";
+    };
+
+export type McpHttpDraftHeader = { name: string; value: string };
+export type McpHttpDraftAddResult =
+  McpCreateResult | { outcome: "failed" | "busy" | "unavailable" };
+
 export type McpConnectionTestResult = {
   outcome:
     | "started"
@@ -1702,9 +2247,44 @@ export type McpConnectionTestResult = {
     | "rejected"
     | "unavailable";
 };
+export type TaskProjectResult =
+  | { applied: true; taskId: string; projectId: string | null; reason: null }
+  | {
+      applied: false;
+      taskId: string;
+      projectId: null;
+      reason:
+        | "task_missing"
+        | "task_unavailable"
+        | "project_unavailable"
+        | "shutting_down";
+    };
+
+export type HandoffSource = {
+  binding: string;
+  account: string;
+  referenced: string;
+  canonical: string;
+};
+export type HandoffCreate = {
+  source: HandoffSource;
+  storeId: string;
+  operationId: string;
+};
+export type HandoffSessions = {
+  storeId: string;
+  sessions: { taskId: string; preferred: boolean }[];
+};
+
 export type TaskCreateReason =
-  | "execution_changed"
+  | "handoff_changed"
+  | "history_unavailable"
+  | "project_unavailable"
+  | "project_capacity"
   | "execution_unavailable"
+  | "schedule_persistence_unavailable"
+  | "schedule_persistence_failed"
+  | "schedule_persistence_outcome_unknown"
   | "workspace_changed"
   | "workspace_unavailable"
   | "workspace_removing"
@@ -1713,10 +2293,15 @@ export type TaskCreateReason =
   | "model_selection_changed"
   | "stale_catalog"
   | "capacity_reached"
+  | "session_releasing"
+  | "session_capacity"
+  | "session_close_failed"
   | "shutting_down";
 export type TaskCreateResult =
   | {
       accepted: true;
+      existing?: true;
+      projectId: string | null;
       taskId: string;
       bindingEpoch: string;
       mcpAuthority: TaskMcpAuthority;
@@ -1724,10 +2309,12 @@ export type TaskCreateResult =
     }
   | {
       accepted: false;
+      projectId: null;
       taskId: null;
       bindingEpoch: null;
       mcpAuthority: null;
       reason: TaskCreateReason;
+      blockingTaskId?: string;
     };
 export type TaskWorkspaceIntent =
   | {
@@ -1737,6 +2324,7 @@ export type TaskWorkspaceIntent =
       kind: "manual";
       workspaceId: string;
       expectedWorkspaceEpoch: string;
+      ensureProjectEntry?: boolean;
     };
 export type NewTaskModelSelectionIntent = {
   targetModelRef: ModelRef;
@@ -1810,7 +2398,7 @@ export type TaskModelSelectionReason =
   | "persistence_failed"
   | "persistence_outcome_unknown"
   | "model_changed"
-  | "stale_catalog"
+  | "model_selection_changed"
   | "task_unavailable"
   | "task_busy"
   | "shutting_down"
@@ -1854,6 +2442,9 @@ export type TaskRestoreReason =
   | "task_unavailable"
   | "recovery_unavailable"
   | "capacity_reached"
+  | "session_releasing"
+  | "session_capacity"
+  | "session_close_failed"
   | "shutting_down";
 export type TaskRestoreResult =
   | {
@@ -1867,6 +2458,7 @@ export type TaskRestoreResult =
       taskId: string;
       attemptId: null;
       reason: TaskRestoreReason;
+      blockingTaskId?: string;
     };
 export type CatalogRefreshReason =
   | "workspace_changed"
@@ -1898,34 +2490,89 @@ export type WorkspaceChoice =
       selected: true;
       workspaceId: string;
     };
+export type SkillImportScope =
+  | { kind: "personal"; workspaceId: null; workspaceEpoch: null }
+  | { kind: "project"; workspaceId: string; workspaceEpoch: string };
+export type SkillImportTarget =
+  | { kind: "personal" }
+  | { kind: "project"; workspaceId: string; workspaceEpoch: string }
+  | { kind: "reimport"; installId: string };
+export const skillImportEffects = [
+  "create",
+  "update",
+  "replace_directory",
+] as const;
+export type SkillImportEffect = (typeof skillImportEffects)[number];
+export const skillMutationReasons = [
+  "invalid_scope",
+  "invalid_preview",
+  "source_unavailable",
+  "definition_missing",
+  "multiple_definitions",
+  "invalid_layout",
+  "invalid_definition",
+  "invalid_path",
+  "unsupported_entry",
+  "archive_corrupt",
+  "too_large",
+  "source_changed",
+  "target_changed",
+  "asset_unavailable",
+  "state_changed",
+  "target_exists",
+  "busy",
+  "catalog_loading",
+  "workspace_changed",
+  "workspace_unavailable",
+  "capacity_reached",
+  "shutting_down",
+  "local_storage_failed",
+  "outcome_unknown",
+] as const;
+export type SkillMutationReason = (typeof skillMutationReasons)[number];
 export type SkillImportPreview =
+  | { status: "cancelled" }
+  | { status: "rejected"; reason: SkillMutationReason }
   | {
-      selected: false;
-    }
-  | {
-      selected: true;
+      status: "prepared";
       previewId: string;
+      operationId: string;
+      preparationRevision: string;
       sourceKind: "local_package" | "local_directory";
+      scope: SkillImportScope;
+      effect: SkillImportEffect;
+      installId: string | null;
       invocationName: string;
       displayName: string;
       description: string;
+      definition: string;
       fileCount: number;
       totalBytes: number;
+      blocker: SkillMutationReason | null;
     };
-export type SkillMutationReason =
-  | "invalid_scope"
-  | "invalid_preview"
-  | "source_changed"
-  | "asset_unavailable"
-  | "state_changed"
-  | "target_exists"
-  | "busy"
-  | "catalog_loading"
-  | "workspace_changed"
-  | "workspace_unavailable"
-  | "capacity_reached"
-  | "shutting_down"
-  | "local_storage_failed";
+export const skillImportPhases = [
+  "prepared",
+  "pending_verification",
+  "ready",
+  "rolled_back",
+  "recovery_required",
+  "rejected",
+  "cancelled",
+  "outcome_unknown",
+] as const;
+export type SkillImportOperation = {
+  id: string;
+  preparationRevision: string;
+  effect: SkillImportEffect;
+  phase: (typeof skillImportPhases)[number];
+  scope: SkillImportScope;
+  installId: string | null;
+  invocationName: string;
+  reason: SkillMutationReason | null;
+  canConfirm: boolean;
+  canDiscard: boolean;
+  blocker: SkillMutationReason | null;
+};
 export type SkillMutationResult =
   | {
       accepted: true;

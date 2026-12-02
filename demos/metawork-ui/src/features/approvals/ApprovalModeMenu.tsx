@@ -9,6 +9,51 @@ import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
+const approvalModeIcons = {
+  manual: "account",
+  auto_review: "shield",
+  full_access: "shield-alert",
+} as const;
+
+function ApprovalModeIcon({ mode }: { mode: ApprovalMode }) {
+  return <Icon name={approvalModeIcons[mode]} />;
+}
+
+export function NewTaskApprovalModeMenu({
+  approvalModes,
+  approvalMode,
+  disabled,
+  onApprovalModeChange,
+}: {
+  approvalModes: ApprovalMode[];
+  approvalMode: ApprovalMode;
+  disabled: boolean;
+  onApprovalModeChange: (mode: ApprovalMode) => void;
+}) {
+  const { t } = useI18n();
+  if (approvalModes.length === 0) return null;
+  return (
+    <SelectionMenu
+      triggerId="new-task-permission-profile"
+      value={approvalMode}
+      options={approvalModes.map((mode) => ({
+        value: mode,
+        label: t(`permission.mode.${mode}`),
+        leading: <ApprovalModeIcon mode={mode} />,
+        description: t(`permission.mode.${mode}.help`),
+        descriptionKind: "text",
+      }))}
+      placeholder={t("permission.new_task.label")}
+      ariaLabel={t("permission.new_task.label")}
+      disabled={disabled}
+      leading={<ApprovalModeIcon mode={approvalMode} />}
+      triggerClassName="task-approval-trigger w-auto"
+      contentClassName="task-approval-menu w-72 max-w-[calc(100vw-32px)]"
+      onValueChange={(value) => onApprovalModeChange(value as ApprovalMode)}
+    />
+  );
+}
+
 export function ApprovalModeMenu({
   task,
   request,
@@ -37,16 +82,15 @@ export function ApprovalModeMenu({
         options={approvalModes.map((mode) => ({
           value: mode,
           label: t(`permission.mode.${mode}`),
+          leading: <ApprovalModeIcon mode={mode} />,
           description:
             t(`permission.mode.${mode}.help`) +
             (task.activeOperation?.kind === "run" &&
             (mode === "full_access") !== (task.approvalMode === "full_access")
-              ? ` ${t("permission.change.stop_help")}`
+              ? ` · ${t("permission.change.stop_help")}`
               : ""),
           descriptionKind: "text",
           disabled: !task.availableApprovalModes.includes(mode),
-          trailing:
-            mode === "full_access" ? <Icon name="warning" /> : undefined,
         }))}
         placeholder={t("permission.task.label")}
         ariaLabel={t("permission.task.label")}
@@ -59,6 +103,7 @@ export function ApprovalModeMenu({
           )
         }
         busy={busy}
+        leading={<ApprovalModeIcon mode={task.approvalMode} />}
         triggerClassName="task-approval-trigger"
         contentClassName="permission-profile-menu task-approval-menu"
         onValueChange={(mode) => onSelect(mode as ApprovalMode)}

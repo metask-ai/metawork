@@ -1,14 +1,25 @@
+import {
+  useFileMenuTrigger,
+  type MenuFile,
+} from "../../components/FileMenu.tsx";
+import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
-import { useLayoutEffect, useRef } from "react";
-import type { FilePreview, FileReferenceView } from "../../bridge/contracts.ts";
+import { useLayoutEffect, useRef, useState } from "react";
+import type {
+  FilePreview,
+  FilePreviewImage,
+  FileReferenceView,
+} from "../../bridge/contracts.ts";
 import {
   Markdown,
   type MarkdownWebLink,
 } from "../../components/ai/Markdown.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
 import { Tabs } from "../../components/ui/tabs.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { ImageLightboxPopup } from "../../components/ImageLightboxPopup.tsx";
 import { HighlightedSource } from "./HighlightedSource.tsx";
 import type { FilePreviewMode } from "./useTaskPanelViewStates.ts";
 export type FilePreviewViewState = {
@@ -16,8 +27,63 @@ export type FilePreviewViewState = {
   phase: "loading" | "settled";
   preview: FilePreview | null;
 };
+function PreviewedImage({
+  image,
+  displayPath,
+  file,
+  onFailure,
+}: {
+  image: FilePreviewImage;
+  displayPath: string;
+  file: MenuFile | null;
+  onFailure: () => void;
+}) {
+  const { t } = useI18n();
+  const [decoded, setDecoded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const trigger = useFileMenuTrigger(
+    file && {
+      ...file,
+      copyImage: previewImageCopy(image, decoded),
+    },
+  );
+  return (
+    <Dialog.Root
+      open={expanded}
+      onOpenChange={(open) => {
+        if (!open || (decoded && image.valid() && image.current()))
+          setExpanded(open);
+      }}
+    >
+      <div className="task-panel-preview-image">
+        <Dialog.Trigger
+          className="task-panel-preview-image-open"
+          aria-label={t("file_preview.enlarge_image", { name: displayPath })}
+          aria-disabled={!decoded || undefined}
+          {...trigger}
+        >
+          <PreviewImageView
+            image={image}
+            alt={displayPath}
+            onReady={() => setDecoded(true)}
+            onFailure={() => {
+              setDecoded(false);
+              setExpanded(false);
+              onFailure();
+            }}
+          />
+        </Dialog.Trigger>
+      </div>
+      <ImageLightboxPopup name={displayPath.split("/").at(-1) || displayPath}>
+        <PreviewImageView image={image} alt={displayPath} />
+      </ImageLightboxPopup>
+    </Dialog.Root>
+  );
+}
+
 export function FilePreviewView({
   state,
+  file = null,
   mode,
   scrollTop,
   onModeChange,
@@ -26,6 +92,7 @@ export function FilePreviewView({
   webLink,
 }: {
   state: FilePreviewViewState;
+  file?: MenuFile | null;
   mode: FilePreviewMode;
   scrollTop: number;
   onModeChange: (mode: FilePreviewMode) => void;
@@ -91,13 +158,16 @@ export function FilePreviewView({
               </div>
             )}
             {state.preview.image ? (
-              <div className="task-panel-preview-image">
-                <PreviewImageView
-                  image={state.preview.image}
-                  alt={state.selected.displayPath}
-                  onFailure={() => state.preview?.release?.()}
-                />
-              </div>
+              <PreviewedImage
+                key={JSON.stringify([
+                  state.selected.id,
+                  state.preview.image.id,
+                ])}
+                image={state.preview.image}
+                displayPath={state.selected.displayPath}
+                file={file}
+                onFailure={() => state.preview?.release?.()}
+              />
             ) : markdown ? (
               <>
                 <Tabs.Panel

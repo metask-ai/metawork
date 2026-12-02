@@ -2,9 +2,9 @@ import type {
   ModelMetadata,
   ModelRef,
   ModelsView,
-  NewTaskAdmissionView,
   NewTaskModelSelectionIntent,
 } from "../bridge/contracts.ts";
+import type { Brand } from "../components/ui/BrandIcon.tsx";
 
 export type NewTaskModelOption = {
   selectionId: string;
@@ -12,6 +12,9 @@ export type NewTaskModelOption = {
   sourceGeneration: string;
   catalogGeneration: string;
   displayName: string;
+  menuLabel?: string;
+  vendor: Brand;
+  group?: "custom";
   metadata: ModelMetadata | null;
 };
 
@@ -25,47 +28,78 @@ export type NewTaskModelSelectionState = {
   intent: NewTaskModelSelectionIntent | null;
 };
 
+/** Presentation only, for the official catalog; never infer a custom source's vendor. */
+function catalogModelVendor(modelId: string): Brand {
+  const family = modelId.toLowerCase().split("-", 1)[0];
+  if (/^qwen(?:\d+(?:\.\d+)*)?$/.test(family)) return "qwen";
+
+  switch (family) {
+    case "deepseek":
+    case "glm":
+    case "kimi":
+    case "minimax":
+    case "hunyuan":
+      return family;
+    case "hy3":
+    case "hy4":
+      return "hunyuan";
+    default:
+      return "custom";
+  }
+}
+
 export function newTaskModelSelectionState(
   models: ModelsView,
-  admission: NewTaskAdmissionView,
   requested: ModelRef | null,
 ): NewTaskModelSelectionState {
-  const selected =
-    requested ?? admission.activeModelRef ?? models.defaultSelection;
-  const options = readyModelOptions(models, selected?.sourceId ?? null);
-  const requestedOption = requested
-    ? options.find(
-        (option) =>
-          option.modelRef.sourceId === requested.sourceId &&
-          option.modelRef.modelId === requested.modelId,
-      )
+  const selected = requested ?? models.defaultSelection;
+  const options = [...models.providers, ...models.customProviders].flatMap(
+    (provider) =>
+      readyModelOptions(models, provider.id).map((option) => ({
+        ...option,
+        group: provider.id === "metask" ? undefined : ("custom" as const),
+      })),
+  );
+  const metask = models.providers.find((provider) => provider.id === "metask");
+  const restoringMetaskPreference =
+    requested === null && selected?.sourceId === "metask";
+  const preferredName = restoringMetaskPreference
+    ? models.defaultSelectionDisplayName
     : null;
-  const selectedOption =
-    requestedOption ??
-    (requested === null
-      ? options.find(
-          (option) =>
-            option.modelRef.sourceId === selected?.sourceId &&
-            option.modelRef.modelId === selected?.modelId,
-        )
-      : undefined);
-  const valid = requested
-    ? requestedOption != null
-    : admission.available && selectedOption != null;
-  const intent =
-    requestedOption && requested
-      ? {
-          targetModelRef: requested,
-          expectedSourceGeneration: requestedOption.sourceGeneration,
-          expectedCatalogGeneration: requestedOption.catalogGeneration,
-        }
+  const preferredModels =
+    preferredName === null
+      ? []
+      : (metask?.models.filter(
+          (model) => model.displayName === preferredName,
+        ) ?? []);
+  const target = !restoringMetaskPreference
+    ? selected
+    : preferredModels.length === 1
+      ? { sourceId: "metask", modelId: preferredModels[0].id }
       : null;
+  const selectedOption = options.find(
+    (option) =>
+      option.modelRef.sourceId === target?.sourceId &&
+      option.modelRef.modelId === target?.modelId,
+  );
+  const valid = selectedOption != null;
+  const intent = selectedOption
+    ? {
+        targetModelRef: selectedOption.modelRef,
+        expectedSourceGeneration: selectedOption.sourceGeneration,
+        expectedCatalogGeneration: selectedOption.catalogGeneration,
+      }
+    : null;
   return {
     editable: options.length !== 0,
     valid,
     options,
-    selectedModelId: selected ? modelOptionId(selected) : "",
-    selectedModelLabel: selected ? modelDisplayLabel(models, selected) : "",
+    selectedModelId: target ? modelOptionId(target) : "",
+    selectedModelLabel: restoringMetaskPreference
+      ? (preferredName ?? selected.modelId)
+      : selected
+        ? modelDisplayLabel(models, selected)
+        : "",
     selectedMetadata: selectedOption?.metadata ?? null,
     intent,
   };
@@ -89,13 +123,26 @@ export function readyModelOptions(
   models: ModelsView,
   sourceId: string | null,
 ): NewTaskModelOption[] {
-  if (models.availability !== "ready" || sourceId === null) return [];
+  if (sourceId === null) return [];
+  // Only a Custom Provider stands on the Models store; Metask answers by its
+  // own catalog alone.
+  if (sourceId !== "metask" && models.persistenceHealth !== "ready") return [];
   const authority = resolveAuthority(models, sourceId);
   if (!authority) return [];
+  const labelCounts = new Map<string, number>();
+  if (sourceId === "metask") {
+    for (const { displayName } of authority.options) {
+      labelCounts.set(displayName, (labelCounts.get(displayName) ?? 0) + 1);
+    }
+  }
   return authority.options.map((option) => {
     const modelRef = { sourceId, modelId: option.selectionId };
     return {
       ...option,
+      menuLabel:
+        (labelCounts.get(option.displayName) ?? 0) > 1
+          ? `${option.displayName} (${modelRef.modelId})`
+          : undefined,
       modelRef,
       selectionId: modelOptionId(modelRef),
       sourceGeneration: authority.sourceGeneration,
@@ -124,6 +171,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         selectionId: model.id,
         displayName: model.displayName || model.id,
         metadata: model.metadata,
+        vendor: catalogModelVendor(model.id),
       })),
     };
   }
@@ -150,6 +198,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         selectionId: model.id,
         displayName: model.displayName || model.id,
         metadata: model.metadata,
+        vendor: provider.builtinProviderId ?? ("custom" as const),
       })),
   };
 }

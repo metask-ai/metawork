@@ -30,7 +30,7 @@ const publish = () => subscribers.forEach((fn) => fn());
 export function requestDemoSkillImport(
   kind: "package" | "directory",
 ): Promise<SkillImportPreview> {
-  if (pending) return Promise.resolve({ selected: false });
+  if (pending) return Promise.resolve({ status: "cancelled" });
   return new Promise((resolve, reject) => {
     pending = { request: { id: ++sequence, kind }, resolve, reject };
     publish();
@@ -40,7 +40,7 @@ function cancel() {
   const current = pending;
   pending = null;
   publish();
-  current?.resolve({ selected: false });
+  current?.resolve({ status: "cancelled" });
 }
 export function DemoSkillPicker() {
   const request = useSyncExternalStore(subscribe, getRequest);
@@ -82,7 +82,15 @@ function SkillPickerDialog({ request }: { request: Request }) {
       pending = null;
       publish();
       current.resolve({
-        selected: true,
+        status: "prepared",
+        operationId: previewId,
+        preparationRevision: "1",
+        scope: { kind: "personal", workspaceId: null, workspaceEpoch: null },
+        effect: "create",
+        installId: null,
+        definition:
+          "---\nname: design-review\ndescription: 检查界面层级、交互反馈与视觉一致性。\n---",
+        blocker: null,
         previewId,
         sourceKind:
           request.kind === "directory" ? "local_directory" : "local_package",
@@ -126,11 +134,13 @@ function SkillPickerDialog({ request }: { request: Request }) {
             </Dialog.Close>
           </div>
           <Dialog.Description>当前 demo 仅模拟界面交互。</Dialog.Description>
-          <p className="demo-skill-formats">{t("demo.import_formats")}</p>
+          <p className="demo-skill-formats">
+            技能导入使用内置演示样本，不读取本机目录。
+          </p>
           <div
             className="demo-skill-fixtures"
             role="group"
-            aria-label={t("demo.skill_fixture_label")}
+            aria-label={"演示技能样本"}
           >
             {files.map((file, index) => (
               <button
@@ -150,7 +160,7 @@ function SkillPickerDialog({ request }: { request: Request }) {
           </div>
           {nested && (
             <p className="skill-import-hint" role="status">
-              {t("demo.import_nested")} · download/design-review/SKILL.md
+              已识别嵌套技能目录 · download/design-review/SKILL.md
             </p>
           )}
           <div className="demo-workspace-picker-actions">

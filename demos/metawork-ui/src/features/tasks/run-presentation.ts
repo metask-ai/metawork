@@ -1,8 +1,8 @@
 import type {
   RunActivity,
+  RunModelError,
   RunPhase,
   RunView,
-  ToolView,
 } from "../../bridge/contracts.ts";
 import { translate, type Locale } from "../../i18n/runtime.ts";
 
@@ -20,9 +20,16 @@ export type RunPresentation = {
   processVisible: boolean;
   processCanCollapse: boolean;
   showTerminalNotice: boolean;
-  tools: ToolView[];
   runningToolName: string | null;
 };
+
+/** Host-cleaned model error text is shown unless it is empty or fully masked. */
+export function modelErrorMessageVisible(modelError: RunModelError): boolean {
+  return (
+    modelError.message !== "" &&
+    !(modelError.hostRedacted && /^[*?\s]+$/.test(modelError.message))
+  );
+}
 
 /** A display estimate since a Host sample, never a liveness observation. */
 export function runElapsedSeconds(
@@ -116,23 +123,17 @@ function fallbackActivity(phase: RunPhase): RunActivity | null {
   }
 }
 
-function orderedTools(tools: ToolView[]): ToolView[] {
-  return [...tools].sort((left, right) => {
-    const leftOrder = BigInt(left.order);
-    const rightOrder = BigInt(right.order);
-    return leftOrder < rightOrder ? -1 : leftOrder > rightOrder ? 1 : 0;
-  });
-}
-
 export function deriveRunPresentation(run: RunView): RunPresentation {
   const active = nonTerminalPhases.has(run.phase);
   const activity = active
     ? (run.activity ?? fallbackActivity(run.phase))
     : null;
-  const tools = orderedTools(run.tools);
-  const runningTools = tools.filter((tool) => tool.state === "running");
   const responseVisible = run.output.response.length > 0;
-  const processCanCollapse = tools.length > 0;
+  const generatedVideoVisible = (run.fileReferences?.media ?? []).some(
+    (reference) => reference.generatedVideo,
+  );
+  // Tool records are read in pages; the summary says whether there are any.
+  const processCanCollapse = run.toolLog.count !== "0";
 
   return {
     active,
@@ -142,13 +143,13 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
     processCanCollapse,
     showTerminalNotice:
       run.terminal !== null &&
-      (run.output.responseKind === "partial" ||
+      (run.terminal.recordingIncomplete ||
+        run.output.responseKind === "partial" ||
         run.terminal.outcome !== "completed" ||
-        !responseVisible),
-    tools,
+        (!responseVisible && !generatedVideoVisible)),
     runningToolName:
-      activity?.kind === "executing_tools" && runningTools.length === 1
-        ? runningTools[0]!.name
+      activity?.kind === "executing_tools" && activity.inFlight === "1"
+        ? run.toolLog.runningName
         : null,
   };
 }

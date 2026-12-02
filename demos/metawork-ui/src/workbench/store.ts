@@ -1,6 +1,6 @@
 import type { WorkbenchSnapshot } from "../bridge/contracts.ts";
 import { emptyViewVersions, initialViewScope } from "../bridge/contracts.ts";
-import { navigableTasks } from "./task-visibility.ts";
+import { selectableTask } from "./task-visibility.ts";
 export type WorkbenchState = {
   snapshot: WorkbenchSnapshot;
   snapshotReceivedAt: number | null;
@@ -8,7 +8,7 @@ export type WorkbenchState = {
   snapshotGeneration: string | null;
   activeTaskId: string | null;
   draftOpen: boolean;
-  draftWorkspaceId: string | null;
+  draftProjectId: string | null;
 };
 export type WorkbenchAction =
   | {
@@ -32,7 +32,7 @@ export type WorkbenchAction =
     }
   | {
       type: "task.draft.opened";
-      workspaceId: string | null;
+      projectId: string | null;
     }
   | {
       type: "task.draft.closed";
@@ -41,6 +41,31 @@ export const initialWorkbenchState: WorkbenchState = {
   snapshotReceivedAt: null,
   snapshot: {
     revision: "0",
+    mcpInstallation: { operations: [], notice: null },
+    updates: {
+      checkState: "unavailable",
+      checkError: "none",
+      checkDiagnostic: null,
+      latestVersion: null,
+      updateAvailable: false,
+      downloadAvailable: false,
+      downloadState: "idle",
+      downloadError: "none",
+    },
+    inbox: {
+      accountScope: null,
+      binding: "0",
+      state: "unavailable",
+      storage: "persistent",
+      foreground: false,
+      unreadTotal: null,
+      syncedAtMs: null,
+      conversations: [],
+      conversationsLoaded: false,
+      loadingConversations: false,
+      hasEarlier: false,
+      diagnostic: null,
+    },
     blockVersions: emptyViewVersions,
     securityEpoch: "1",
     historyEpoch: "1",
@@ -104,32 +129,24 @@ export const initialWorkbenchState: WorkbenchState = {
     },
     account: {
       state: "checking",
-      canCancel: false,
+      actions: {
+        cancel: false,
+        retry: false,
+        login: false,
+        logout: false,
+        clear: false,
+      },
+      unreachable: false,
+      attempt: null,
       accountId: "",
       displayName: "",
       emailHint: "",
       phoneHint: "",
-      concurrencyLimit: null,
       errorCode: "none",
       safeDiagnostic: "",
       summary: {
         operation: "idle",
         usageEligibility: "unknown",
-        wallet: {
-          availability: "unavailable",
-          balanceU: null,
-          syncedAt: null,
-          errorCode: "none",
-          safeDiagnostic: "",
-        },
-        usage: {
-          availability: "unavailable",
-          today: null,
-          total: null,
-          syncedAt: null,
-          errorCode: "none",
-          safeDiagnostic: "",
-        },
         history: {
           availability: "unavailable",
           startDate: null,
@@ -145,9 +162,8 @@ export const initialWorkbenchState: WorkbenchState = {
       availability: "needs_authentication",
       persistenceHealth: "unavailable",
       providers: [],
-      metaskSelection: null,
-      metaskSelectionRevision: "0",
       defaultSelection: null,
+      defaultSelectionDisplayName: null,
       selectionRevision: "0",
       operation: "idle",
       errorCode: "none",
@@ -156,12 +172,10 @@ export const initialWorkbenchState: WorkbenchState = {
     },
     newTaskAdmission: {
       available: false,
-      reason: "none",
-      activeModelRef: null,
-      activeGeneration: "0",
-      activeSelectionRevision: "0",
-      state: "unavailable",
+      reason: "workspace_unavailable",
+      metask: "none",
     },
+    metaskStopTargets: 0,
     skillCatalog: {
       availability: "uninitialized",
       redacted: false,
@@ -180,22 +194,19 @@ export const initialWorkbenchState: WorkbenchState = {
   snapshotGeneration: null,
   activeTaskId: null,
   draftOpen: false,
-  draftWorkspaceId: null,
+  draftProjectId: null,
 };
 export function workbenchReducer(
   state: WorkbenchState,
   action: WorkbenchAction,
 ): WorkbenchState {
   if (action.type === "task.selected") {
-    const task = navigableTasks(state.snapshot).find(
-      (candidate) => candidate.id === action.taskId,
-    );
-    if (!task) return state;
+    if (!selectableTask(state.snapshot, action.taskId)) return state;
     return {
       ...state,
       activeTaskId: action.taskId,
       draftOpen: false,
-      draftWorkspaceId: null,
+      draftProjectId: null,
     };
   }
   if (action.type === "task.draft.opened")
@@ -203,14 +214,14 @@ export function workbenchReducer(
       ...state,
       activeTaskId: null,
       draftOpen: true,
-      draftWorkspaceId: action.workspaceId,
+      draftProjectId: action.projectId,
     };
   if (action.type === "task.draft.closed")
     return {
       ...state,
       activeTaskId: null,
       draftOpen: false,
-      draftWorkspaceId: null,
+      draftProjectId: null,
     };
   if (action.type === "security.invalidated") {
     if (action.generation !== state.connectionGeneration) return state;
@@ -233,7 +244,7 @@ export function workbenchReducer(
       snapshotReceivedAt: null,
       activeTaskId: null,
       draftOpen: false,
-      draftWorkspaceId: null,
+      draftProjectId: null,
     };
   }
   const generation = action.generation ?? state.connectionGeneration;
@@ -285,19 +296,18 @@ export function workbenchReducer(
       snapshotReceivedAt: action.receivedAt,
       snapshotGeneration: generation,
       activeTaskId: null,
-      // A removed Workspace loses authorization, but its local draft identity
-      // must survive so reauthorization can restore the same text.
-      draftWorkspaceId: state.draftWorkspaceId,
+      // A removed project keeps its local draft identity, which
+      // survives so adding the project again restores the same draft.
+      draftProjectId: state.draftProjectId,
     };
-  const availableTasks = navigableTasks(snapshot);
-  const activeTaskStillExists = availableTasks.some(
-    (task) => task.id === state.activeTaskId,
-  );
   // Snapshot hydration restores the history list, not the current
   // conversation route. A Task becomes active only after an explicit user
   // selection; if that selection disappears, return to New task instead of
   // silently opening another historical conversation.
-  const activeTaskId = activeTaskStillExists ? state.activeTaskId : null;
+  const activeTaskId =
+    state.activeTaskId && selectableTask(snapshot, state.activeTaskId)
+      ? state.activeTaskId
+      : null;
   return {
     snapshot,
     snapshotReceivedAt: action.receivedAt,
@@ -305,6 +315,6 @@ export function workbenchReducer(
     snapshotGeneration: generation,
     activeTaskId,
     draftOpen: false,
-    draftWorkspaceId: null,
+    draftProjectId: null,
   };
 }

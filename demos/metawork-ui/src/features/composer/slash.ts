@@ -1,6 +1,8 @@
 import type {
   AttachmentDescriptor,
+  FileTarget,
   SkillCatalogView,
+  TaskActionBlocker,
   TaskRunInput,
 } from "../../bridge/contracts.ts";
 
@@ -10,25 +12,36 @@ export type ComposerTextDraft = {
   attachmentsReloadRequired?: true;
 };
 
-export type ComposerAttachment = AttachmentDescriptor;
-
-export type ComposerMultimodalDraft = {
-  kind: "multimodal";
-  text: string;
-  attachments: ComposerAttachment[];
+export type ComposerAttachment = AttachmentDescriptor & {
+  reference?: { key: string; detail: string; target?: FileTarget };
 };
 
-export type ComposerSkillDraft = {
-  kind: "skill";
+/** One exact Skill selection, as a Skill draft and an attachment draft hold it. */
+export type ComposerSkillSelection = {
+  // Older session drafts acquire this only from an exact valid selection.
+  skillPolicyKey?: string;
   skillId: string;
   invocationName: string;
   displayName: string;
   catalogRevision: string;
   selectionRevision: string;
   argumentNames: string[];
-  argumentValues: string[];
   maxValues: number;
 };
+
+export type ComposerMultimodalDraft = {
+  kind: "multimodal";
+  text: string;
+  attachments: ComposerAttachment[];
+  /** The Skill selected for this message, sent with the attachments (#201). */
+  skill: ComposerSkillSelection | null;
+};
+
+export type ComposerSkillDraft = { kind: "skill" } & ComposerSkillSelection & {
+    argumentValues: string[];
+    /** The attachments sent with this Skill were lost and must be re-chosen. */
+    attachmentsReloadRequired?: true;
+  };
 
 export type ComposerDraft =
   ComposerTextDraft | ComposerSkillDraft | ComposerMultimodalDraft;
@@ -91,7 +104,7 @@ export function composerDraftToRunInput(
     return draft.attachments.length === 0 ||
       (draft.attachments.some((attachment) => attachment.kind === "file") &&
         draft.text.trim().length === 0) ||
-      parseSlashInput(draft.text)
+      (draft.skill === null && parseSlashInput(draft.text))
       ? null
       : {
           kind: "multimodal",
@@ -99,6 +112,11 @@ export function composerDraftToRunInput(
           attachmentTokens: draft.attachments.map(
             (attachment) => attachment.token,
           ),
+          skill: draft.skill && {
+            skillId: draft.skill.skillId,
+            catalogRevision: draft.skill.catalogRevision,
+            selectionRevision: draft.skill.selectionRevision,
+          },
         };
   return {
     kind: "skill",
@@ -109,44 +127,217 @@ export function composerDraftToRunInput(
   };
 }
 
+/** The exact Skill selection a Run input makes, if any. */
+export function runInputSkill(
+  input: TaskRunInput,
+): { catalogRevision: string; selectionRevision: string } | null {
+  if (input.kind === "skill") return input;
+  return input.kind === "multimodal" ? input.skill : null;
+}
+
+/** The Skill a draft has selected, with or without attachments. */
+export function draftSkillSelection(
+  draft: ComposerDraft,
+): ComposerSkillSelection | null {
+  if (draft.kind === "multimodal") return draft.skill;
+  if (draft.kind !== "skill") return null;
+  return {
+    ...(draft.skillPolicyKey === undefined
+      ? {}
+      : { skillPolicyKey: draft.skillPolicyKey }),
+    skillId: draft.skillId,
+    invocationName: draft.invocationName,
+    displayName: draft.displayName,
+    catalogRevision: draft.catalogRevision,
+    selectionRevision: draft.selectionRevision,
+    argumentNames: draft.argumentNames,
+    maxValues: draft.maxValues,
+  };
+}
+
+/** The body the Composer shows: a Skill draft's values read as one text. */
+export function composerDraftText(draft: ComposerDraft) {
+  return draft.kind === "skill" ? draft.argumentValues.join("\n") : draft.text;
+}
+
+/**
+ * Adds attachments to any draft. A Skill draft keeps its selection and its
+ * body becomes the message text exactly as the Composer shows it; with
+ * attachments the text is the user's message, not Skill arguments.
+ */
+export function draftWithAttachments(
+  draft: ComposerDraft,
+  attachments: ComposerAttachment[],
+): ComposerMultimodalDraft {
+  if (draft.kind === "multimodal")
+    return { ...draft, attachments: [...draft.attachments, ...attachments] };
+  return {
+    kind: "multimodal",
+    text: composerDraftText(draft),
+    attachments,
+    skill: draftSkillSelection(draft),
+  };
+}
+
+/**
+ * The draft once its attachments are gone: removed by the user, or lost to a
+ * reload or reconnect, which `reloadRequired` records so the Composer can say
+ * so. A selected Skill becomes a Skill draft again, its text one value.
+ */
+export function draftWithoutAttachments(
+  draft: ComposerMultimodalDraft,
+  reloadRequired: boolean,
+): ComposerDraft {
+  const marker = reloadRequired
+    ? { attachmentsReloadRequired: true as const }
+    : {};
+  return draft.skill
+    ? {
+        kind: "skill",
+        ...draft.skill,
+        argumentValues: draft.text ? [draft.text] : [],
+        ...marker,
+      }
+    : { kind: "text", text: draft.text, ...marker };
+}
+
+/** Removes the selected Skill and keeps the text and any attachments. */
+export function draftWithoutSkill(draft: ComposerDraft): ComposerDraft {
+  if (draft.kind === "multimodal") return { ...draft, skill: null };
+  return { kind: "text", text: composerDraftText(draft) };
+}
+
+function selectedSkill(
+  draft: ComposerSkillSelection,
+  catalog: SkillCatalogView,
+) {
+  if (catalog.availability !== "ready" && catalog.availability !== "degraded")
+    return undefined;
+  return draft.skillPolicyKey
+    ? catalog.skills.find(
+        (skill) => skill.skillPolicyKey === draft.skillPolicyKey,
+      )
+    : catalog.revision === draft.catalogRevision &&
+        catalog.selectionRevision === draft.selectionRevision
+      ? catalog.skills.find((skill) => skill.skillId === draft.skillId)
+      : undefined;
+}
+
+function sameArguments(
+  draft: ComposerSkillSelection,
+  skill: SkillCatalogView["skills"][number],
+) {
+  return (
+    draft.maxValues === Math.min(skill.maxValues, maxSkillArguments) &&
+    draft.argumentNames.length === skill.argumentNames.length &&
+    draft.argumentNames.every(
+      (name, index) => name === skill.argumentNames[index],
+    )
+  );
+}
+
+function bindSkillDraft<Selection extends ComposerSkillSelection>(
+  draft: Selection,
+  skill: SkillCatalogView["skills"][number],
+  catalog: SkillCatalogView,
+): Selection {
+  if (
+    draft.skillId === skill.skillId &&
+    draft.skillPolicyKey === skill.skillPolicyKey &&
+    draft.catalogRevision === catalog.revision &&
+    draft.selectionRevision === catalog.selectionRevision &&
+    draft.displayName === skill.displayName &&
+    draft.invocationName === skill.invocationName &&
+    sameArguments(draft, skill)
+  )
+    return draft;
+  return {
+    ...draft,
+    skillId: skill.skillId,
+    skillPolicyKey: skill.skillPolicyKey,
+    invocationName: skill.invocationName,
+    displayName: skill.displayName,
+    catalogRevision: catalog.revision!,
+    selectionRevision: catalog.selectionRevision!,
+    argumentNames: [...skill.argumentNames],
+    maxValues: Math.min(skill.maxValues, maxSkillArguments),
+  };
+}
+
+export function reconcileSkillDraft(
+  draft: ComposerDraft,
+  catalog: SkillCatalogView,
+): ComposerDraft {
+  if (draft.kind === "multimodal") {
+    if (!draft.skill) return draft;
+    // No arguments travel with attachments, so their definition never
+    // holds a selection back.
+    const skill = selectedSkill(draft.skill, catalog);
+    if (!skill?.enabled) return draft;
+    const bound = bindSkillDraft(draft.skill, skill, catalog);
+    return bound === draft.skill ? draft : { ...draft, skill: bound };
+  }
+  if (draft.kind !== "skill") return draft;
+  const skill = selectedSkill(draft, catalog);
+  return skill?.enabled && sameArguments(draft, skill)
+    ? bindSkillDraft(draft, skill, catalog)
+    : draft;
+}
+
+export function skillDraftProblem(
+  draft: ComposerSkillDraft,
+  catalog: SkillCatalogView,
+) {
+  return skillSelectionProblem(draft, catalog, true);
+}
+
+/**
+ * Why a selection cannot be sent. Argument definitions matter only to a
+ * Skill draft, whose text is the Skill's arguments.
+ */
+export function skillSelectionProblem(
+  selection: ComposerSkillSelection,
+  catalog: SkillCatalogView,
+  checkArguments: boolean,
+) {
+  if (catalog.availability !== "ready" && catalog.availability !== "degraded")
+    return "catalog" as const;
+  const skill = selectedSkill(selection, catalog);
+  if (!skill) return "missing" as const;
+  if (!skill.enabled) return "disabled" as const;
+  return !checkArguments || sameArguments(selection, skill)
+    ? null
+    : ("arguments" as const);
+}
+
+/** The draft's Skill problem, if it selects one. */
+export function draftSkillProblem(
+  draft: ComposerDraft,
+  catalog: SkillCatalogView,
+) {
+  if (draft.kind === "skill") return skillDraftProblem(draft, catalog);
+  if (draft.kind === "multimodal" && draft.skill)
+    return skillSelectionProblem(draft.skill, catalog, false);
+  return null;
+}
+
+// Explicitly open the new parameter definition for review, retaining all text.
+// Surplus values stay visible and must be removed before sending.
+export function reviewSkillDraft(
+  draft: ComposerSkillDraft,
+  catalog: SkillCatalogView,
+): ComposerSkillDraft {
+  const skill = selectedSkill(draft, catalog);
+  return skill?.enabled ? bindSkillDraft(draft, skill, catalog) : draft;
+}
+
 export function isSkillDraftCurrent(
   draft: ComposerDraft,
   catalog: SkillCatalogView,
 ) {
-  const descriptor =
-    draft.kind === "skill"
-      ? catalog.skills.find((skill) => skill.skillId === draft.skillId)
-      : null;
   return (
-    draft.kind === "skill" &&
-    (catalog.availability === "ready" || catalog.availability === "degraded") &&
-    catalog.revision === draft.catalogRevision &&
-    catalog.selectionRevision === draft.selectionRevision &&
-    descriptor != null &&
-    descriptor.enabled &&
-    Math.min(descriptor.maxValues, maxSkillArguments) === draft.maxValues
-  );
-}
-
-export function skillCatalogRefreshTarget(
-  hasTask: boolean,
-  workspaceCatalog: SkillCatalogView,
-) {
-  return hasTask &&
-    (workspaceCatalog.availability === "ready" ||
-      workspaceCatalog.availability === "degraded")
-    ? ("task" as const)
-    : ("workspace" as const);
-}
-
-export function skillDraftVisibleArgumentCount(draft: ComposerSkillDraft) {
-  return Math.min(
-    draft.maxValues,
-    Math.max(
-      draft.argumentNames.length,
-      draft.argumentValues.length,
-      draft.argumentNames.length === 0 && draft.maxValues > 0 ? 1 : 0,
-    ),
+    draftSkillSelection(draft) !== null &&
+    draftSkillProblem(draft, catalog) === null
   );
 }
 
@@ -167,13 +358,7 @@ export type SlashCommandContext = {
   newTaskDraftActive: boolean;
   bridgeUnavailable: boolean;
   taskMutationDisabled: boolean;
-  task: {
-    lifecycleOpen: boolean;
-    continuationAvailable: boolean;
-    archived: boolean;
-    activeOperation: boolean;
-    hasFinalizedRun: boolean;
-  } | null;
+  task: { compactBlocker: TaskActionBlocker | null } | null;
 };
 
 export function resolveSlashCommandStates({
@@ -188,11 +373,7 @@ export function resolveSlashCommandStates({
     !newTaskDraftActive &&
     !bridgeUnavailable &&
     !taskMutationDisabled &&
-    task.lifecycleOpen &&
-    task.continuationAvailable &&
-    !task.archived &&
-    !task.activeOperation &&
-    task.hasFinalizedRun,
+    task.compactBlocker === null,
   );
 
   return slashCommandNames.map((name) => {
@@ -211,13 +392,11 @@ export function resolveSlashCommandStates({
       enabled: compactEnabled,
       disabledReason: compactEnabled
         ? null
-        : newTaskDraftActive
+        : newTaskDraftActive || !task || task.compactBlocker === "no_history"
           ? "no_history"
-          : task?.activeOperation
+          : task.compactBlocker === "busy"
             ? "task_busy"
-            : !task?.hasFinalizedRun
-              ? "no_history"
-              : "unavailable",
+            : "unavailable",
     };
   });
 }
@@ -235,6 +414,7 @@ export type SlashCandidate =
       kind: "skill";
       key: string;
       skillId: string;
+      skillPolicyKey: string;
       invocationName: string;
       displayName: string;
       description: string;
@@ -326,6 +506,7 @@ export function resolveSlashCandidates({
       kind: "skill",
       key: `skill:${skill.skillId}`,
       skillId: skill.skillId,
+      skillPolicyKey: skill.skillPolicyKey,
       invocationName: skill.invocationName,
       displayName: skill.displayName,
       description: skill.description,
@@ -342,25 +523,45 @@ export function resolveSlashCandidates({
   return candidates;
 }
 
-export function skillDraftFromCandidate(
+function skillSelectionFromCandidate(
   candidate: Extract<SlashCandidate, { kind: "skill" }>,
-): ComposerSkillDraft {
+): ComposerSkillSelection {
   const maxValues = Math.min(candidate.maxValues, maxSkillArguments);
-  const valueCount = Math.max(
-    Math.min(candidate.argumentNames.length, maxValues),
-    candidate.tail && maxValues > 0 ? 1 : 0,
-  );
   return {
-    kind: "skill",
     skillId: candidate.skillId,
+    skillPolicyKey: candidate.skillPolicyKey,
     invocationName: candidate.invocationName,
     displayName: candidate.displayName,
     catalogRevision: candidate.catalogRevision,
     selectionRevision: candidate.selectionRevision,
     argumentNames: candidate.argumentNames.slice(0, maxValues),
-    argumentValues: Array.from({ length: valueCount }, (_, index) =>
-      index === 0 ? candidate.tail : "",
-    ),
     maxValues,
   };
+}
+
+export function skillDraftFromCandidate(
+  candidate: Extract<SlashCandidate, { kind: "skill" }>,
+): ComposerSkillDraft {
+  return {
+    kind: "skill",
+    ...skillSelectionFromCandidate(candidate),
+    argumentValues: candidate.tail ? [candidate.tail] : [],
+  };
+}
+
+/**
+ * Selects a Skill in the current draft. Attachments stay and the candidate's
+ * tail becomes the message text; without attachments it is a Skill draft.
+ */
+export function draftWithSkillCandidate(
+  draft: ComposerDraft,
+  candidate: Extract<SlashCandidate, { kind: "skill" }>,
+): ComposerDraft {
+  return draft.kind === "multimodal"
+    ? {
+        ...draft,
+        text: candidate.tail,
+        skill: skillSelectionFromCandidate(candidate),
+      }
+    : skillDraftFromCandidate(candidate);
 }

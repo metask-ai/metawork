@@ -13,7 +13,11 @@ export type TaskSubmissionResult =
   | { kind: "accepted"; taskId: string }
   | { kind: "rejected"; taskId: string; reason: SendInputReason }
   | { kind: "unknown"; taskId: string | null }
-  | { kind: "create_rejected"; reason: TaskCreateReason }
+  | {
+      kind: "create_rejected";
+      reason: TaskCreateReason;
+      blockingTaskId?: string;
+    }
   | { kind: "cancelled"; taskId: string | null };
 
 type SessionOptions = {
@@ -46,6 +50,22 @@ export class TaskSubmissionSession {
     this.taskId = options.taskId;
   }
 
+  get targetTaskId(): string | null {
+    return this.taskId;
+  }
+  get creationUnknown(): boolean {
+    return (
+      this.taskId === null && this.creation !== null && this.pending.size === 0
+    );
+  }
+
+  /** Call after create_rejected; capacity rejection may leave creation in flight. */
+  get canReleaseAfterCreationRejection(): boolean {
+    return (
+      this.taskId === null && this.creation === null && this.pending.size === 0
+    );
+  }
+
   private identity(): Promise<TaskCreateResult> {
     if (!this.creation) {
       try {
@@ -53,6 +73,10 @@ export class TaskSubmissionSession {
           if (result.accepted) {
             this.taskId = result.taskId;
             if (this.options.current()) this.options.onCreated(result.taskId);
+          } else {
+            // A later explicit click may try again after a definite rejection.
+            // A lost/unknown creation remains cached and is never replayed.
+            this.creation = null;
           }
           return result;
         });
@@ -78,7 +102,13 @@ export class TaskSubmissionSession {
       if (!taskId) {
         const created = await this.identity();
         if (!created.accepted)
-          return { kind: "create_rejected", reason: created.reason };
+          return {
+            kind: "create_rejected",
+            reason: created.reason,
+            ...(created.blockingTaskId
+              ? { blockingTaskId: created.blockingTaskId }
+              : {}),
+          };
         taskId = created.taskId;
       }
       if (entry.cancelled) return { kind: "cancelled", taskId };
@@ -99,21 +129,29 @@ export class TaskSubmissionSession {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(
+    onTarget: (taskId: string) => void = () => undefined,
+  ): Promise<{ localOnly: boolean }> {
+    // Before creation resolves none of these submissions has reached the Host.
+    const localOnly = this.taskId === null;
     for (const entry of this.pending)
       if (!entry.delivered && !entry.cancelled) {
         entry.cancelled = true;
         entry.onCancelled();
       }
     if (this.taskId) {
+      onTarget(this.taskId);
       await this.options.stop(this.taskId);
-      return;
+      return { localOnly };
     }
-    if (!this.creation) return;
+    if (!this.creation) return { localOnly };
     // This callback precedes sends clicked after stop while creation is pending.
     const created = await this.creation;
-    if (created.accepted && this.options.current())
+    if (created.accepted && this.options.current()) {
+      onTarget(created.taskId);
       await this.options.stop(created.taskId);
+    }
+    return { localOnly };
   }
 }
 

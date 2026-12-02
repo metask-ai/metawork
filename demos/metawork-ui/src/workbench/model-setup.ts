@@ -1,10 +1,10 @@
 import type {
   AccountView,
-  AccountErrorCode,
   ModelsView,
   NewTaskAdmissionView,
   ModelRef,
 } from "../bridge/contracts.ts";
+import { accountUnconfirmed } from "./account-identity.ts";
 
 export function supportsCustomProviders(capabilities: {
   management: boolean;
@@ -23,19 +23,23 @@ export type ModelSetupAction =
   | "login"
   | "cancel"
   | "models"
-  | "providers"
+  | "choose_model"
   | "refresh"
-  | "schedules";
+  | "schedules"
+  | "confirm";
 export type ModelSetupReason =
   | "persistence"
   | "preparing"
   | "execution_unavailable"
   | "checking"
+  | "unconfirmed"
   | "authorizing"
   | "loading"
-  | "account_error"
+  | "recovering"
+  | "unreachable"
   | "sign_in"
   | "no_models"
+  | "account_suspended"
   | "catalog_failed"
   | "model_unavailable"
   | "choose"
@@ -44,12 +48,34 @@ export type ModelSetupReason =
   | "schedule_failed"
   | "schedule_unknown"
   | "resources_unavailable"
+  | "custom_models_unavailable"
   | "required";
 export type ModelSetupNotice = {
   reason: ModelSetupReason;
-  errorCode?: AccountErrorCode;
   action: ModelSetupAction | null;
 };
+
+/**
+ * A note that never holds a choice back: while the Models store cannot be
+ * read, Custom models wait for it and every other source works on.
+ */
+export function customModelsUnavailableNotice(
+  models: ModelsView,
+): ModelSetupNotice | null {
+  return models.persistenceHealth === "recovery_required"
+    ? { reason: "custom_models_unavailable", action: "models" }
+    : null;
+}
+
+/** Why Metask's connection holds this model back; other sources ignore it. */
+export function metaskAdmission(
+  admission: NewTaskAdmissionView,
+  model: ModelRef | null | undefined,
+): "recovering" | "unreachable" | null {
+  return model?.sourceId === "metask" && admission.metask !== "none"
+    ? admission.metask
+    : null;
+}
 
 // Presentation only. Task admission and source-qualified selection stay with
 // their existing owners; discovering another source never selects it.
@@ -72,48 +98,32 @@ export function modelSetupNotice({
   customProvidersAvailable: boolean;
   schedulesAvailable: boolean;
 }): ModelSetupNotice | null {
-  if (valid) return null;
-  if (models.persistenceHealth !== "ready")
-    return { reason: "persistence", action: "models" };
-  if (admission.state === "replacing")
-    return { reason: "preparing", action: null };
-  // Admission failures stay with their actual owner, not with Account/Models.
-  switch (admission.reason) {
-    case "schedule_persistence_unavailable":
-      return {
-        reason: "schedule_unavailable",
-        action: schedulesAvailable ? "schedules" : null,
-      };
-    case "schedule_persistence_failed":
-      return {
-        reason: "schedule_failed",
-        action: schedulesAvailable ? "schedules" : null,
-      };
-    case "schedule_persistence_outcome_unknown":
-      return {
-        reason: "schedule_unknown",
-        action: schedulesAvailable ? "schedules" : null,
-      };
-    case "resource_exhausted":
-      return { reason: "resources_unavailable", action: null };
-    case "custom_provider_persistence_unavailable":
-      return { reason: "persistence", action: "models" };
-    case "none":
-    case "credential_unavailable":
-    case "invalid_candidate":
-      break;
+  if (valid) {
+    const reason = metaskAdmission(admission, selected);
+    return reason && { reason, action: null };
   }
+  // Only a Custom Provider stands on the Models store.
+  if (
+    models.persistenceHealth !== "ready" &&
+    selected &&
+    selected.sourceId !== "metask"
+  )
+    return { reason: "persistence", action: "models" };
+  if (admission.reason === "shutting_down")
+    return { reason: "preparing", action: null };
 
   const metask = models.providers.find((provider) => provider.id === "metask");
   const needsMetask =
     selected?.sourceId === "metask" ||
     (!selected && !hasReadyModels && models.customProviders.length === 0);
+  if (needsMetask && accountUnconfirmed(account))
+    return { reason: "unconfirmed", action: "confirm" };
   if (needsMetask && account.state === "checking")
     return { reason: "checking", action: null };
   if (needsMetask && account.state === "authorizing")
     return {
       reason: "authorizing",
-      action: account.canCancel ? "cancel" : null,
+      action: account.actions.cancel ? "cancel" : null,
     };
   if (
     models.availability === "loading" ||
@@ -124,8 +134,7 @@ export function modelSetupNotice({
   if (needsMetask && account.state === "signed_out") {
     if (account.errorCode !== "none" && account.errorCode !== "user_cancelled")
       return {
-        reason: "account_error",
-        errorCode: account.errorCode,
+        reason: "sign_in",
         action: "login",
       };
     if (selected) return { reason: "sign_in", action: "login" };
@@ -133,6 +142,9 @@ export function modelSetupNotice({
   if (needsMetask && account.state === "authenticated") {
     if (metask?.errorCode === "no_models")
       return { reason: "no_models", action: "refresh" };
+    // Asking again changes nothing: the Metask website says why.
+    if (metask?.errorCode === "account_suspended")
+      return { reason: "account_suspended", action: null };
     if (
       metask?.catalogState === "failed" ||
       metask?.catalogState === "unavailable"
@@ -141,10 +153,6 @@ export function modelSetupNotice({
     if (metask?.catalogState === "needs_authentication")
       return { reason: "execution_unavailable", action: "models" };
   }
-  // Logout can leave a retained Metask intent with no resolvable execution
-  // candidate. Explain its authorization state before the generic failure.
-  if (admission.reason === "invalid_candidate")
-    return { reason: "execution_unavailable", action: "models" };
   if (selected) {
     const customProvider = models.customProviders.find(
       (provider) => provider.id === selected.sourceId,
@@ -155,25 +163,22 @@ export function modelSetupNotice({
     )
       return {
         reason: "provider_unavailable",
-        action: customProvidersAvailable ? "providers" : "models",
+        action: customProvidersAvailable ? "models" : null,
       };
-    if (admission.reason === "credential_unavailable")
-      return { reason: "execution_unavailable", action: "models" };
-    return { reason: "model_unavailable", action: "models" };
+    return {
+      reason: "model_unavailable",
+      action: hasReadyModels ? "choose_model" : "models",
+    };
   }
-  if (hasReadyModels || models.availability === "choosing")
-    return { reason: "choose", action: "models" };
+  if (hasReadyModels)
+    return {
+      reason: "choose",
+      action: hasReadyModels ? "choose_model" : "models",
+    };
   if (models.customProviders.length > 0)
     return {
       reason: "provider_unavailable",
-      action:
-        customProvidersAvailable &&
-        !models.customProviders.some(
-          (provider) =>
-            provider.enabled && provider.credentialStatus === "ready",
-        )
-          ? "providers"
-          : "models",
+      action: customProvidersAvailable ? "models" : null,
     };
   if (account.state === "authenticated")
     return { reason: "no_models", action: "refresh" };

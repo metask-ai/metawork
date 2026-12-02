@@ -3,7 +3,6 @@ import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
-import { accountErrorMessageId } from "../../i18n/account-error.ts";
 import type {
   ModelSetupReason,
   ModelSetupAction,
@@ -14,10 +13,11 @@ const actionLabels: Record<ModelSetupAction, MessageId> = {
   start: "model_setup.start",
   login: "account.login",
   cancel: "model_setup.cancel_login",
-  models: "model_setup.choose_action",
-  providers: "model_setup.configure",
+  models: "settings.models",
+  choose_model: "account.choose_model",
   refresh: "model_setup.retry",
   schedules: "model_setup.view_schedules",
+  confirm: "account.retry_now",
 };
 
 const reasonMessages: Record<ModelSetupReason, MessageId> = {
@@ -25,11 +25,14 @@ const reasonMessages: Record<ModelSetupReason, MessageId> = {
   preparing: "model_setup.preparing",
   execution_unavailable: "model_setup.execution_unavailable",
   checking: "account.checking.title",
+  unconfirmed: "model_setup.unconfirmed",
   authorizing: "model_setup.authorizing",
   loading: "model_setup.loading",
-  account_error: "account.error.generic",
+  recovering: "model_setup.recovering",
+  unreachable: "model_setup.unreachable",
   sign_in: "model_setup.sign_in",
   no_models: "model_setup.no_models",
+  account_suspended: "model_setup.account_suspended",
   catalog_failed: "model_setup.catalog_failed",
   model_unavailable: "model_setup.model_unavailable",
   choose: "model_setup.choose",
@@ -39,12 +42,11 @@ const reasonMessages: Record<ModelSetupReason, MessageId> = {
   schedule_failed: "model_setup.schedule_failed",
   schedule_unknown: "model_setup.schedule_unknown",
   resources_unavailable: "model_setup.resources_unavailable",
+  custom_models_unavailable: "model_setup.custom_models_unavailable",
 };
 
 export function modelSetupMessage(notice: Notice): MessageId {
-  return notice.errorCode
-    ? accountErrorMessageId(notice.errorCode)
-    : reasonMessages[notice.reason];
+  return reasonMessages[notice.reason];
 }
 
 export function ModelSetupNotice({

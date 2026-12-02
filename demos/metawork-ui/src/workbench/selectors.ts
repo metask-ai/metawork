@@ -5,9 +5,8 @@ import type {
   WorkbenchSnapshot,
   WorkspaceView,
 } from "../bridge/contracts.ts";
-import { runInputDisplay } from "./run-input.ts";
 import type { WorkbenchState } from "./store.ts";
-import { navigableTasks } from "./task-visibility.ts";
+import { selectableTask } from "./task-visibility.ts";
 
 type TaskNavigation = TaskView | TaskSummary;
 
@@ -42,12 +41,6 @@ function activeCompact(task: TaskNavigation) {
     : null;
 }
 
-export type TaskSignals = {
-  running: boolean;
-  attention: boolean;
-  failed: boolean;
-};
-
 function permissionReviewInProgress(task: TaskNavigation): boolean {
   return (
     task.currentRunPhase === "waiting_ui" &&
@@ -55,17 +48,28 @@ function permissionReviewInProgress(task: TaskNavigation): boolean {
   );
 }
 
-export function orderedTasks<T extends TaskNavigation>(
-  tasks: T[],
-  showArchived: boolean,
-): T[] {
+export function orderedProjects(workspaces: readonly WorkspaceView[]) {
+  return workspaces
+    .filter(
+      (workspace) => workspace.kind === "manual" && workspace.projectEntry,
+    )
+    .sort((left, right) => {
+      const leftOrder = BigInt(left.recentOrder);
+      const rightOrder = BigInt(right.recentOrder);
+      return rightOrder > leftOrder ? 1 : rightOrder < leftOrder ? -1 : 0;
+    });
+}
+
+export function orderedTasks<T extends TaskNavigation>(tasks: T[]): T[] {
   const byRecent = (left: T, right: T) => {
     const leftOrder = BigInt(left.recentOrder);
     const rightOrder = BigInt(right.recentOrder);
-    return rightOrder > leftOrder ? 1 : rightOrder < leftOrder ? -1 : 0;
+    if (rightOrder !== leftOrder) return rightOrder > leftOrder ? 1 : -1;
+    const leftId = BigInt(left.id);
+    const rightId = BigInt(right.id);
+    return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   };
   const priority = (task: T) => {
-    if (task.archived) return 4;
     if (
       task.currentRunPhase === "waiting_ui" &&
       !permissionReviewInProgress(task)
@@ -87,7 +91,7 @@ export function orderedTasks<T extends TaskNavigation>(
   };
 
   return tasks
-    .filter((task) => showArchived || !task.archived)
+    .filter((task) => !task.archived)
     .sort(
       (left, right) =>
         priority(left) - priority(right) || byRecent(left, right),
@@ -139,55 +143,10 @@ export function taskDisplayState(task: TaskNavigation): TaskDisplayState {
   return { kind: "ready" };
 }
 
-export function taskSignals(task: TaskNavigation): TaskSignals {
-  const compact = activeCompact(task);
-  const lastCompact =
-    "compacts" in task
-      ? task.compacts.at(-1)
-      : task.lastCompactPhase === null
-        ? null
-        : { phase: task.lastCompactPhase };
-  const terminal =
-    "runs" in task
-      ? (lastTerminalRun(task)?.terminal ?? null)
-      : task.latestTerminal;
-  return {
-    running:
-      task.currentRunPhase === "queued" ||
-      task.currentRunPhase === "running" ||
-      task.currentRunPhase === "stopping" ||
-      permissionReviewInProgress(task) ||
-      compact?.phase === "queued" ||
-      compact?.phase === "compacting" ||
-      compact?.phase === "stopping" ||
-      task.activeOperation?.kind === "restore",
-    attention:
-      task.currentRunPhase === "waiting_ui" &&
-      !permissionReviewInProgress(task),
-    failed:
-      task.deletionStatus === "failed" ||
-      terminal?.outcome === "failed" ||
-      terminal?.outcome === "dependency_contract_failure" ||
-      terminal?.outcome === "interrupted" ||
-      (terminal?.cause != null &&
-        terminal.cause !== "user_cancel" &&
-        terminal.cause !== "session_close") ||
-      lastCompact?.phase === "failed",
-  };
-}
-
-export function workspaceDirectoryLabel(
-  workspace: Pick<WorkspaceView, "kind" | "canonicalRoot">,
-  defaultLabel: string,
-): string {
-  return workspace.kind === "automatic"
-    ? defaultLabel
-    : workspace.canonicalRoot;
-}
-
 export type SearchResult = {
   key: string;
   kind: "task" | "instruction" | "completion";
+  archived: boolean;
   taskId: string;
   title: string;
   detail: string;
@@ -197,52 +156,38 @@ export function searchWorkbench(
   snapshot: WorkbenchSnapshot,
   query: string,
 ): SearchResult[] {
-  const needle = query.trim().toLocaleLowerCase();
-  if (!needle) return [];
-  const results: SearchResult[] = [];
-  const matches = (value: string) => value.toLocaleLowerCase().includes(needle);
-  const workspaces = new Map(
-    snapshot.workspaces.map((workspace) => [workspace.id, workspace]),
-  );
-  for (const task of navigableTasks(snapshot)) {
-    const workspace = workspaces.get(task.workspaceId);
-    if (!workspace) continue;
-    const title = task.title;
-    if (title && matches(title))
-      results.push({
-        key: `task:${task.id}`,
-        kind: "task",
-        taskId: task.id,
-        title,
-        detail:
-          workspace.kind === "automatic"
-            ? workspace.displayName
-            : workspace.canonicalRoot,
-      });
-    for (const run of snapshot.searchIndex?.filter(
-      (run) => run.taskId === task.id,
-    ) ?? []) {
-      const input = runInputDisplay(run.input);
-      const output = run.output
-        ? `${run.output.commentary.join("\n\n")}\n\n${run.output.response}`
-        : "";
-      if (matches(input))
-        results.push({
-          key: `instruction:${task.id}:${run.runId}`,
-          kind: "instruction",
-          taskId: task.id,
-          title,
-          detail: input,
-        });
-      if (run.output !== null && output && matches(output))
-        results.push({
-          key: `completion:${task.id}:${run.runId}`,
-          kind: "completion",
-          taskId: task.id,
-          title,
-          detail: output,
-        });
-    }
+  if (
+    !query.trim() ||
+    !snapshot.scope.search ||
+    snapshot.scope.searchQuery !== query.trim() ||
+    snapshot.searchIndex?.stale
+  )
+    return [];
+  return (snapshot.searchIndex?.results ?? []).flatMap((hit) => {
+    const task = selectableTask(snapshot, hit.taskId);
+    if (!task) return [];
+    return [
+      {
+        key: `${hit.kind}:${hit.taskId}:${hit.runId ?? "title"}:${hit.part}`,
+        kind: hit.kind,
+        taskId: hit.taskId,
+        archived: task.archived,
+        title: task.title,
+        detail: hit.detail,
+      },
+    ];
+  });
+}
+
+export function boundedSearchQuery(query: string): string {
+  let result = "";
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for (const codepoint of query) {
+    const size = encoder.encode(codepoint).length;
+    if (bytes + size > 256) break;
+    result += codepoint;
+    bytes += size;
   }
-  return results.slice(0, 50);
+  return result;
 }
