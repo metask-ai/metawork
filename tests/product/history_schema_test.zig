@@ -1302,6 +1302,9 @@ fn setPhase(task: *history.wire.TaskWire, phase: []const u8) void {
 }
 
 test "history schema accepts every owner relational enum in a valid Product aggregate" {
+    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    defer if (@import("builtin").os.tag == .windows)
+        std.debug.print("case_ns {d} history schema accepts every owner relational enum in a valid Product aggregate\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     inline for (history.wire.testing.relational_enums) |binding| {
         for (std.meta.tags(binding[2])) |tag| {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

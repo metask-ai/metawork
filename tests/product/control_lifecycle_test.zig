@@ -294,6 +294,9 @@ test "history capacity executes more than sixteen Runs through worker retirement
 }
 
 test "history capacity grows past the initial Task slots with one live Session" {
+    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
+    defer if (@import("builtin").os.tag == .windows)
+        std.debug.print("case_ns {d} history capacity grows past the initial Task slots with one live Session\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     const task_count = 5;
     for ([_]bool{ false, true }) |automatic| {
         fake_core.reset();
