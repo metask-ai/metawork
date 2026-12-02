@@ -9091,6 +9091,7 @@ test "fresh attach preserves Product Run and UI request allocation floors" {
     try std.testing.expect(attached.durable.checkpoint == null);
     // The attachment is published only after the new binding is canonical.
     var canonical = try product_task.history.decode(std.testing.allocator, persistence_storage[0..persistence.len], .{
+        .max_workspaces = 1,
         .max_tasks = 1,
         .max_runs_per_task = 2,
         .max_compacts_per_task = 8,
@@ -9614,6 +9615,7 @@ test "approval mutation workers retain the same Session and historical Run permi
             var verified = try checkpoint_store.openVerified(checkpoint.blob, &cancel);
             verified.deinit();
             var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
+                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -10854,6 +10856,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             const self: *@This() = @ptrCast(@alignCast(context.?));
             if (std.Thread.getCurrentId() == self.main_thread) self.main_writes += 1;
             var parsed = product_task.history.decode(std.testing.allocator, bytes, .{
+                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -11158,6 +11161,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             // Its immutable file needs the same retirement owner as an old
             // checkpoint after a successful mode commit.
             var rejected = try product_task.history.decode(std.testing.allocator, candidate[0..history.candidate_len], .{
+                .max_workspaces = 1,
                 .max_tasks = 1,
                 .max_runs_per_task = 8,
                 .max_compacts_per_task = 8,
@@ -11972,6 +11976,7 @@ test "a stop for an approval mode change is distinguishable from a user stop in 
         // The reason survives a restart: history keeps the Product cause, not
         // the cancellation Core observed.
         var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
+            .max_workspaces = 1,
             .max_tasks = 1,
             .max_runs_per_task = 8,
             .max_compacts_per_task = 8,
