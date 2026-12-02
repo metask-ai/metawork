@@ -342,7 +342,8 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         var listener = try address.listen(std.testing.io, .{});
         defer listener.deinit(std.testing.io);
         var server: Server = .{ .listener = &listener, .mode = .complete };
-        const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+        var serving = try std.testing.io.concurrent(Server.run, .{&server});
+        defer serving.cancel(std.testing.io);
         const url = try std.fmt.allocPrint(std.testing.allocator, "http://fixture.test:{d}/post", .{listener.socket.address.getPort()});
         defer std.testing.allocator.free(url);
         var output: [8]u8 = undefined;
@@ -350,9 +351,15 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         const started: Io.Clock.Timestamp = .now(io, .awake);
         const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = budget }, fetch, .{ url, "body", &output });
         const elapsed = started.untilNow(io).raw.toMilliseconds();
-        thread.join();
+        // A reply proves the fixture accepted the connection. If the client
+        // gave up earlier, cancel the pending accept before leaving.
+        const reply = switch (result.outcome) {
+            .completed => |value| try value,
+            .failed => |err| return err,
+        };
+        serving.await(std.testing.io);
         try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-        try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
+        try std.testing.expectEqual(@as(u16, 200), reply.status);
         try std.testing.expectEqual(@as(usize, 1), Faults.attempts.load(.acquire));
         // The fixture's own 3500 ms connect is not a clock contract. What this
         // case holds is that an only address is never cut down to a share of the

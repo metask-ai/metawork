@@ -1318,6 +1318,7 @@ fn addMcpConfigurationTests(
         .optimize = modules.app.optimize,
         .link_libc = link_libc,
     });
+    quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
     quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
     quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
     const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
@@ -2170,11 +2171,17 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     account_credentials_runtime.addImport("account_oauth", account_oauth);
+    const no_follow_file = b.createModule(.{
+        .root_source_file = b.path("src/product/no_follow_file.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_providers.addImport("no_follow_file", no_follow_file);
     models_providers.addImport(
         "metawork_product_models_contract",
         models_contract,
@@ -2184,6 +2191,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_runtime.addImport("no_follow_file", no_follow_file);
     models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
@@ -2271,6 +2279,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_attachment.addImport("no_follow_file", no_follow_file);
     const image_png = b.createModule(.{ .root_source_file = b.path("src/image/png.zig"), .target = target, .optimize = root_module.optimize });
     image_png.addImport("image_container", image_container);
     product_attachment.addImport("image_png", image_png);
@@ -2288,6 +2297,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("image_container", image_container);
     const file_target = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_target.zig"),
@@ -2311,6 +2321,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_workspace_configuration.addImport("no_follow_file", no_follow_file);
     product_workspace_configuration.addImport(
         "product_workspace_automatic_root",
         product_workspace_automatic_root,
@@ -2350,6 +2361,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_schedule_persistence.addImport("no_follow_file", no_follow_file);
     product_schedule_persistence.addImport(
         "product_schedule_state",
         product_schedule_state,
@@ -2365,6 +2377,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_schedule_runtime.addImport("no_follow_file", no_follow_file);
     product_schedule_runtime.addImport("product_schedule_state", product_schedule_state);
     product_schedule_runtime.addImport("product_schedule_persistence", product_schedule_persistence);
     product_schedule_runtime.addImport("product_schedule_view", product_schedule_view);
@@ -2380,32 +2393,38 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_package.addImport("no_follow_file", no_follow_file);
     const skill_management = b.createModule(.{
         .root_source_file = b.path("src/product/skill/management.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_management.addImport("no_follow_file", no_follow_file);
     skill_management.addImport("product_skill_package", skill_package);
     const skill_enablement = b.createModule(.{
         .root_source_file = b.path("src/product/skill/enablement.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_enablement.addImport("no_follow_file", no_follow_file);
     const task_persistence = b.createModule(.{
         .root_source_file = b.path("src/product/task/persistence.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    task_persistence.addImport("no_follow_file", no_follow_file);
     const checkpoint_store = b.createModule(.{
         .root_source_file = b.path("src/product/task/checkpoint_store.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    checkpoint_store.addImport("no_follow_file", no_follow_file);
     const file_change_store = b.createModule(.{
         .root_source_file = b.path("src/product/task/file_change_store.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    file_change_store.addImport("no_follow_file", no_follow_file);
     const file_change_io = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_change_io.zig"),
         .target = target,
@@ -2456,6 +2475,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_skill_management_runtime.addImport("no_follow_file", no_follow_file);
     product_skill_management_runtime.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_management_runtime.addImport("product_skill_management", skill_management);
     product_skill_management_runtime.addImport("product_skill_package", skill_package);
@@ -2708,6 +2728,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_configuration.addImport("no_follow_file", no_follow_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
@@ -2838,6 +2859,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    output_file.addImport("no_follow_file", no_follow_file);
     const video_output = b.createModule(.{
         .root_source_file = b.path("src/app/video_output.zig"),
         .target = target,
@@ -2855,6 +2877,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_control_runtime.addImport("no_follow_file", no_follow_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_product_update", product_update);
@@ -3067,6 +3090,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    app.addImport("no_follow_file", no_follow_file);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);

@@ -175,10 +175,14 @@ jobs:
         run: npm run check:sdk
 
       - name: Run the full Native test graph
+        id: native-tests
         run: npm run test:native
 
       - name: Save Native compilation cache on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-cache.outputs.cache-hit != 'true'
+        if: >-
+          !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' &&
+          (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure')
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: *native-cache-path

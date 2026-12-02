@@ -110,6 +110,103 @@ function filesWithExtensions(directory, extensions) {
 
 const zigFiles = (directory) => filesWithExtensions(directory, [".zig"]);
 
+test("nonblocking file flags come from matching open handles", () => {
+  // Each exception identifies both the value being flagged and where that
+  // same value came from. Check the opening evidence in the enclosing Zig
+  // declaration before exempting a single assignment from the general ban.
+  const allowed = new Map([
+    [
+      "src/app/mcp_platform.zig",
+      {
+        assignment:
+          "connection.stderr = .{ .handle = pipe[0], .flags = .{ .nonblocking = true } };",
+        // windowsCreatePipe returns { server, client }. Only pipe[0] is async.
+        opened:
+          /^    const pipe = try threaded\.windowsCreatePipe\(\.\{\s*\.server = \.\{ \.attributes = \.\{[^{}]*\}, \.mode = \.\{ \.IO = \.ASYNCHRONOUS \} \},/m,
+        requirement:
+          "pipe[0] requires windowsCreatePipe to open the server end with .IO = .ASYNCHRONOUS",
+      },
+    ],
+    [
+      "src/product/instructions/handle.zig",
+      {
+        assignment:
+          "return .{ .handle = fd, .flags = .{ .nonblocking = true } };",
+        opened:
+          /\n    flags\.NONBLOCK = true;\s*const fd = posix\.openat\(posix\.AT\.FDCWD, path, flags, 0\) catch \|err\| return switch \(err\) \{[^{}]*\};\s*$/,
+        requirement: "fd requires openat to receive O_NONBLOCK",
+      },
+    ],
+    [
+      "src/foundation/http/idle_probe.zig",
+      {
+        assignment:
+          ".file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },",
+        // std.Io opens Windows net.Socket endpoints with asynchronous AFD I/O.
+        opened:
+          /^fn probeSocket\(io: Io, socket: Io\.net\.Socket\) Outcome \{\s*if \(builtin\.os\.tag != \.windows\) return probePeek\(io, socket\);/m,
+        checkCallers(source) {
+          // This private probe borrows the HTTP connection's socket or the
+          // client returned by the loopback fixture's connect operation.
+          let otherCalls = source.replaceAll(
+            "probeSocket(io, connection.stream_reader.stream.socket)",
+            "",
+          );
+          if (
+            /const client = try listener\.socket\.address\.connect\(io, \.\{ \.mode = \.stream \}\);\s*errdefer client\.close\(io\);\s*return \.\{ \.listener = listener, \.client = client,/.test(
+              source,
+            )
+          ) {
+            otherCalls = otherCalls.replaceAll(
+              "probeSocket(io, pair.client.socket)",
+              "",
+            );
+          }
+          assert.ok(
+            !/(?<!fn )\bprobeSocket\b/.test(otherCalls),
+            "AFD polling requires a socket from the HTTP connection or the loopback connect",
+          );
+        },
+        requirement:
+          "AFD polling requires the handle of the supplied std.Io.net.Socket",
+      },
+    ],
+    [
+      "src/product/no_follow_file.zig",
+      {
+        assignment:
+          "if (builtin.os.tag == .windows) file.flags.nonblocking = true;",
+        opened:
+          /if \(options\.follow_symlinks\) @compileError\("[^"]*"\);\s*var file = try dir\.openFile\(io, path, options\);\s*$/,
+        requirement:
+          "file requires openFile with the checked no-follow options",
+      },
+    ],
+  ]);
+  const files = [
+    "build.zig",
+    ...["src/", "tests/", "build_support/", "scripts/"].flatMap(zigFiles),
+  ];
+  for (const file of files) {
+    const source = read(file).replace(/^[ \t]*\/\/.*$/gm, "");
+    const rule = allowed.get(file);
+    const remaining = rule
+      ? source.replace(rule.assignment, (_, index) => {
+          // zig fmt puts the closing brace of a top-level declaration in column 1.
+          const start = source.lastIndexOf("\n}", index);
+          const before = source.slice(start < 0 ? 0 : start + 2, index);
+          assert.ok(rule.opened.test(before), `${file}: ${rule.requirement}`);
+          rule.checkCallers?.(source);
+          return "";
+        })
+      : source;
+    assert.ok(
+      !/\.\s*nonblocking\s*=(?!=)(?!\s*false\s*[,;}])/.test(remaining),
+      `${file}: open the file through no_follow_file before using nonblocking I/O`,
+    );
+  }
+});
+
 function assertNoImports(files, forbidden) {
   for (const file of files) {
     const source = read(file);
@@ -663,7 +760,7 @@ test("the root test entry discovers Node tests and reaches the Native graph", ()
   assert.equal(packageJson.scripts.test, "node scripts/run-tests.mjs");
   assert.doesNotMatch(JSON.stringify(packageJson.scripts), /\.test\.mjs/);
   assert.match(runner, /name\.endsWith\("\.test\.mjs"\)/);
-  assert.match(runner, /nativeCli, "test", "\."/);
+  assert.match(runner, /runChild\(\s*"zig",\s*\[\s*"build",\s*"test",/);
 });
 
 test("Product Models contract has one protocol axis and no ProviderKind", () => {

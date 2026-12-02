@@ -4,6 +4,7 @@
 //! only logical identities; physical paths never cross the Product boundary.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub const digest_bytes = std.crypto.hash.sha2.Sha256.digest_length;
@@ -158,14 +159,13 @@ pub const FileStore = struct {
         defer task_dir.close(self.io);
         var name_storage: [160]u8 = undefined;
         const name = try blobName(identity, &name_storage);
-        var file = task_dir.openFile(self.io, name, .{
+        const file = no_follow_file.open(task_dir, self.io, name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return error.BlobMissing,
             else => return error.WriteFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.WriteFailed;
         if (length != identity.byte_size) return error.BlobMismatch;

@@ -34,12 +34,17 @@ function catalogModelVendor(modelId: string): Brand {
   if (/^qwen(?:\d+(?:\.\d+)*)?$/.test(family)) return "qwen";
 
   switch (family) {
+    case "claude":
+    case "gemini":
+    case "mimo":
     case "deepseek":
     case "glm":
     case "kimi":
     case "minimax":
     case "hunyuan":
       return family;
+    case "gpt":
+      return "openai";
     case "hy3":
     case "hy4":
       return "hunyuan";

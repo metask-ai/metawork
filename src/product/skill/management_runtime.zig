@@ -3,6 +3,7 @@
 //! The aggregate Runtime retains catalog scheduling and the public owner boundary.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const catalog = @import("product_skill_catalog");
 const management = @import("product_skill_management");
@@ -68,13 +69,12 @@ pub fn previewArchive(
         !std.unicode.utf8ValidateSlice(absolute_path) or
         !hasArchiveExtension(absolute_path))
         return error.InvalidAsset;
-    var archive = std.Io.Dir.openFileAbsolute(
+    const archive = no_follow_file.openAbsolute(
         context.io,
         absolute_path,
         .{ .follow_symlinks = false },
     ) catch return error.SourceUnavailable;
     defer archive.close(context.io);
-    if (builtin.os.tag == .windows) archive.flags.nonblocking = true;
     const inspection = try package.inspectArchive(
         context.io,
         context.allocator,
@@ -252,11 +252,10 @@ pub fn installArchive(
         !std.unicode.utf8ValidateSlice(absolute_path) or
         !hasArchiveExtension(absolute_path))
         return error.InvalidAsset;
-    var archive = std.Io.Dir.openFileAbsolute(context.io, absolute_path, .{
+    const archive = no_follow_file.openAbsolute(context.io, absolute_path, .{
         .follow_symlinks = false,
     }) catch return error.InvalidAsset;
     defer archive.close(context.io);
-    if (builtin.os.tag == .windows) archive.flags.nonblocking = true;
     const inspection = try package.inspectArchive(
         context.io,
         context.allocator,
@@ -326,11 +325,10 @@ pub fn reimportArchive(
         !std.unicode.utf8ValidateSlice(absolute_path) or
         !hasArchiveExtension(absolute_path))
         return error.InvalidAsset;
-    var archive = std.Io.Dir.openFileAbsolute(context.io, absolute_path, .{
+    const archive = no_follow_file.openAbsolute(context.io, absolute_path, .{
         .follow_symlinks = false,
     }) catch return error.InvalidAsset;
     defer archive.close(context.io);
-    if (builtin.os.tag == .windows) archive.flags.nonblocking = true;
     const inspection = try package.inspectArchive(
         context.io,
         context.allocator,

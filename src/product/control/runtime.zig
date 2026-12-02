@@ -1,4 +1,5 @@
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
 const update = @import("metawork_product_update");
@@ -2365,9 +2366,8 @@ pub const Runtime = struct {
         defer parent.close(io);
         const name = std.fs.path.basename(relative);
         if ((try parent.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.UnsupportedType;
-        var file = try parent.openFile(io, name, .{ .follow_symlinks = false, .resolve_beneath = true });
+        const file = try no_follow_file.open(parent, io, name, .{ .follow_symlinks = false, .resolve_beneath = true });
         errdefer file.close(io);
-        if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
         const stat = try file.stat(io);
         if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
         return .{ .handle = file, .before = stat };

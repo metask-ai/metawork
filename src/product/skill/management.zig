@@ -1,4 +1,5 @@
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const skill_package = @import("product_skill_package");
 
@@ -975,14 +976,13 @@ pub const FileStore = struct {
     }
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
-        var file = self.dir.openFile(self.io, file_name, .{
+        const file = no_follow_file.open(self.dir, self.io, file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;
@@ -1787,12 +1787,11 @@ test "candidate rejection restores an existing external directory" {
 }
 
 fn expectFileContents(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
-    var file = try dir.openFile(std.testing.io, path, .{
+    const file = try no_follow_file.open(dir, std.testing.io, path, .{
         .allow_directory = false,
         .follow_symlinks = false,
         .resolve_beneath = true,
     });
-    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     defer file.close(std.testing.io);
     var storage: [512]u8 = undefined;
     const read = try file.readPositionalAll(std.testing.io, storage[0..expected.len], 0);
