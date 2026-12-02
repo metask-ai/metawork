@@ -173,6 +173,7 @@ const Files = struct {
     size: u64 = 0,
     seq: u64 = 0,
     started: bool = false,
+    opened_once: bool = false,
     next_archive: usize = 0,
 
     fn name(self: *const Files) []const u8 {
@@ -197,8 +198,19 @@ const Files = struct {
             clean(e.io, self.dir.?, retain_bytes, self.name()) catch {};
         }
         if (self.file == null) {
-            const file = try self.dir.?.createFile(e.io, self.name(), .{ .read = true, .truncate = false, .resolve_beneath = true });
+            const dir = self.dir.?;
+            // A PID identifies only a live process. Claim a fresh file on
+            // first open; subsequent I/O retries reopen this writer's file.
+            const fresh = e.process == .execution and !self.opened_once;
+            const options: std.Io.Dir.CreateFileOptions = .{ .read = true, .truncate = false, .exclusive = fresh, .resolve_beneath = true };
+            const file = dir.createFile(e.io, self.name(), options) catch |err| claim: {
+                if (!fresh or err != error.PathAlreadyExists) return err;
+                if ((try dir.statFile(e.io, self.name(), .{ .follow_symlinks = false })).kind != .file) return error.UnexpectedFileType;
+                try self.archiveCurrent();
+                break :claim try dir.createFile(e.io, self.name(), options);
+            };
             self.file = file;
+            self.opened_once = true;
             self.size = (try file.stat(e.io)).size;
             // A process may have died midway through its last write.
             var tail: [log.max_line]u8 = undefined;
@@ -215,14 +227,26 @@ const Files = struct {
         }
     }
 
+    fn archiveCurrent(self: *Files) !void {
+        const io = self.engine.io;
+        const timestamp = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        var buffer: [96]u8 = undefined;
+        while (true) {
+            const archive = try std.fmt.bufPrint(&buffer, "{s}.{d}.{d}.{d}.log", .{ @tagName(self.engine.process), timestamp, pid(), self.next_archive });
+            self.next_archive += 1;
+            self.dir.?.renamePreserve(self.name(), self.dir.?, archive, io) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+            return;
+        }
+    }
+
     fn rotate(self: *Files) !bool {
         const io = self.engine.io;
-        var buffer: [96]u8 = undefined;
-        const archive = try std.fmt.bufPrint(&buffer, "{s}.{d}.{d}.{d}.log", .{ @tagName(self.engine.process), std.Io.Timestamp.now(io, .real).toMilliseconds(), pid(), self.next_archive });
-        self.next_archive += 1;
         // Keep the current handle until the rename succeeds, including when
         // an external reader temporarily denies rename sharing on Windows.
-        self.dir.?.renamePreserve(self.name(), self.dir.?, archive, io) catch return false;
+        self.archiveCurrent() catch return false;
         self.file.?.close(io);
         self.file = null;
         self.started = false;
@@ -510,6 +534,114 @@ test "rotation only across the boundary starts an archive successor with a heade
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "\"event\":\"log.header\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "\"seq\":4") != null);
+}
+
+test "reused execution PID preserves the former instance in the same session" {
+    try expectReusedExecutionPid(@splat(1));
+}
+
+test "reused execution PID preserves the former instance across sessions" {
+    try expectReusedExecutionPid(@splat(2));
+}
+
+fn expectReusedExecutionPid(second_session: log.Session) !void {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    const engine = try allocator.create(Engine);
+    defer allocator.destroy(engine);
+    var name_buffer: [32]u8 = undefined;
+    const name = try currentFilename(.execution, &name_buffer);
+
+    // Two independently initialized writers in one OS process get exactly
+    // the same PID. Distinct header fields identify them even within a session.
+    var snapshots: [2][2 * log.max_line + 1]u8 = undefined;
+    var old_bytes: []const u8 = undefined;
+    for ([_]log.Session{ @splat(1), second_session }, 1..) |session, instance| {
+        try engine.init(io, path, .execution, session, log.Fields.init(.{ .instance = instance }));
+        try engine.start();
+        engine.sink().record(.info, .@"app.started", .{});
+        try std.testing.expect(engine.finish(testDeadline(io, 5000)));
+        const bytes = try tmp.dir.readFile(io, name, &snapshots[instance - 1]);
+        if (instance == 1) old_bytes = bytes;
+
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        for ([_][]const u8{ "log.header", "app.started" }, 1..) |event, seq| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, lines.next() orelse return error.MissingRecord, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            try std.testing.expectEqualStrings(event, row.get("event").?.string);
+            try std.testing.expectEqual(@as(i64, @intCast(seq)), row.get("seq").?.integer);
+            try std.testing.expectEqual(pid(), row.get("pid").?.integer);
+            if (seq == 1) try std.testing.expectEqual(@as(i64, @intCast(instance)), row.get("fields").?.object.get("instance").?.integer);
+            try std.testing.expectEqualStrings(&std.fmt.bytesToHex(session, .lower), row.get("session").?.string);
+        }
+        try std.testing.expectEqualStrings("", lines.next() orelse return error.MissingNewline);
+        try std.testing.expect(lines.next() == null);
+    }
+
+    var archives: usize = 0;
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) continue;
+        try std.testing.expect(isArchive(entry.name));
+        const bytes = try tmp.dir.readFileAlloc(io, entry.name, allocator, .limited(4 * log.max_line));
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, old_bytes, bytes);
+        archives += 1;
+    }
+    try std.testing.expectEqual(1, archives);
+}
+
+test "execution file claim preserves an interrupted tail through rename failure and retry" {
+    const DenyOnce = struct {
+        var denied: bool = false;
+        fn rename(ctx: ?*anyopaque, src: std.Io.Dir, old: []const u8, dst: std.Io.Dir, new: []const u8) std.Io.Dir.RenamePreserveError!void {
+            if (!denied) {
+                denied = true;
+                return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirRenamePreserve(ctx, src, old, dst, new);
+        }
+    };
+    var table = std.testing.io.vtable.*;
+    table.dirRenamePreserve = DenyOnce.rename;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    try engine.init(io, path, .execution, @splat(1), log.Fields.init(.{}));
+    var files: Files = .{ .engine = engine };
+    defer files.close();
+    const old_bytes = "{\"seq\":1}\n{\"seq\":";
+    try tmp.dir.writeFile(io, .{ .sub_path = files.name(), .data = old_bytes });
+    var loss: Loss = .{};
+    try std.testing.expectError(error.AccessDenied, files.pump(&loss, null));
+    var buf: [log.max_line]u8 = undefined;
+    try std.testing.expectEqualStrings(old_bytes, try tmp.dir.readFile(io, files.name(), &buf));
+
+    files.close();
+    try files.pump(&loss, null);
+    const header = try std.testing.allocator.dupe(u8, try tmp.dir.readFile(io, files.name(), &buf));
+    defer std.testing.allocator.free(header);
+    // Reopening after a subsequent I/O failure is still the same instance.
+    files.close();
+    try files.pump(&loss, null);
+    try std.testing.expectEqualStrings(header, try tmp.dir.readFile(io, files.name(), &buf));
+    var archives: usize = 0;
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!isArchive(entry.name)) continue;
+        try std.testing.expectEqualStrings(old_bytes, try tmp.dir.readFile(io, entry.name, &buf));
+        archives += 1;
+    }
+    try std.testing.expectEqual(1, archives);
 }
 
 test "denied archive rename keeps appending and retries on the next record" {
