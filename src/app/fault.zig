@@ -856,9 +856,8 @@ const Posix = struct {
 // The marker lives in the single-instance lease file rather than a file of its
 // own: the lease is the only authority for "this data root has one owner", and
 // this machine shares a data root between the installed build and the
-// development build. Holding the exclusive lease is what makes a leftover
-// marker conclusive -- no live process can own it -- and the pid and version
-// it carries say which build failed to clear it.
+// development build. A marker read under the exclusive lease belongs to a
+// previous owner. Its phase says how far shutdown got before that owner left.
 // ---------------------------------------------------------------------------
 
 pub const marker_magic = "MWMARK01".*;
@@ -873,15 +872,19 @@ pub const markerLayout = struct {
     pub const started_at_unix_ms: usize = 16; // i64
     pub const role: usize = 24; // u8
     pub const artifact_kind: usize = 25; // u8
-    // 26..32 reserved.
+    pub const phase: usize = 26; // u8
+    // 27..32 reserved.
     pub const version: usize = 32; // [32]u8, zero padded
 };
+
+pub const MarkerPhase = enum(u8) { running = 0, shutdown_complete = 1 };
 
 pub const Marker = struct {
     pid: u32,
     started_at_unix_ms: i64,
     role: Role,
     artifact_kind: ArtifactKind,
+    phase: MarkerPhase = .running,
     version_storage: [version_bytes]u8,
 
     pub fn version(self: *const Marker) []const u8 {
@@ -898,6 +901,7 @@ pub fn encodeMarker(output: *[marker_bytes]u8, options: Options, started_at_unix
     std.mem.writeInt(i64, output[markerLayout.started_at_unix_ms..][0..8], started_at_unix_ms, .little);
     output[markerLayout.role] = @intFromEnum(options.role);
     output[markerLayout.artifact_kind] = @intFromEnum(options.identity.artifact_kind);
+    output[markerLayout.phase] = @intFromEnum(MarkerPhase.running);
     const version_len = @min(options.identity.version.len, version_bytes);
     @memcpy(output[markerLayout.version..][0..version_len], options.identity.version[0..version_len]);
 }
@@ -912,6 +916,7 @@ pub fn decodeMarker(bytes: []const u8) ?Marker {
         .started_at_unix_ms = std.mem.readInt(i64, bytes[markerLayout.started_at_unix_ms..][0..8], .little),
         .role = std.enums.fromInt(Role, bytes[markerLayout.role]) orelse return null,
         .artifact_kind = artifactKind(bytes[markerLayout.artifact_kind]),
+        .phase = std.enums.fromInt(MarkerPhase, bytes[markerLayout.phase]) orelse .running,
         .version_storage = undefined,
     };
     @memcpy(&result.version_storage, bytes[markerLayout.version..][0..version_bytes]);
@@ -919,9 +924,7 @@ pub fn decodeMarker(bytes: []const u8) ?Marker {
 }
 
 /// Reads any marker the previous owner left behind and publishes this
-/// process's own, in that order. Only the lease holder may call it: the
-/// exclusive lease is what makes a leftover marker mean "the last exit was not
-/// clean" instead of "someone else is running".
+/// process's running marker, in that order. Only the lease holder may call it.
 pub fn adoptInstanceMarker(lease: std.Io.File, options: Options) ?Marker {
     var storage: [marker_bytes]u8 = @splat(0);
     const read = readAt(lease.handle, &storage, 0);
@@ -936,8 +939,12 @@ pub fn adoptInstanceMarker(lease: std.Io.File, options: Options) ?Marker {
     return previous;
 }
 
-/// Clears the marker on a clean exit. Everything that is not this is an
-/// unclean exit by definition.
+/// Keep the process identity for faults during teardown after the SDK stops.
+pub fn markShutdownComplete(lease: std.Io.File) void {
+    writeAt(lease.handle, &.{@intFromEnum(MarkerPhase.shutdown_complete)}, markerLayout.phase);
+}
+
+/// Clears the marker once the runner has returned and teardown has finished.
 pub fn clearInstanceMarker(lease: std.Io.File) void {
     const zeroes: [marker_bytes]u8 = @splat(0);
     writeAt(lease.handle, &zeroes, 0);
@@ -1169,10 +1176,14 @@ pub fn readRoleRecord(io: std.Io, data_root: []const u8, role: Role, storage: *[
 }
 
 pub const PreviousRun = struct {
-    /// The marker the previous owner of the lease failed to clear. Present
-    /// means the last exit was not clean.
+    /// The marker the previous owner left on the lease.
     marker: ?Marker,
     record: ?Record,
+
+    fn isUnclean(self: *const PreviousRun) bool {
+        const marker = self.marker orelse return false;
+        return marker.phase == .running or self.faultOfLastExit() != null;
+    }
 
     /// A record only describes this marker's process when both agree on who
     /// wrote them. The data root is shared between builds, and a record
@@ -1197,7 +1208,7 @@ pub fn reportPreviousRun(
     previous: PreviousRun,
     storage: []u8,
 ) []const u8 {
-    if (previous.marker == null) return "";
+    if (!previous.isUnclean()) return "";
     const summary = describePreviousRun(previous, storage);
     writeReport(io, data_root, .ui, summary);
     return summary;
@@ -1245,10 +1256,11 @@ fn writeReport(io: std.Io, data_root: []const u8, role: Role, summary: []const u
 /// Formats what the previous process left into `storage`, newest fact first.
 pub fn describePreviousRun(previous: PreviousRun, storage: []u8) []const u8 {
     var writer = std.Io.Writer.fixed(storage);
-    const marker = previous.marker orelse {
+    if (!previous.isUnclean()) {
         writer.writeAll("The previous exit was clean.\n") catch {};
         return writer.buffered();
-    };
+    }
+    const marker = previous.marker.?;
     writer.print(
         "The previous run did not exit cleanly.\n" ++
             "  build: {s} {s} (pid {d}, started at unix ms {d})\n",
@@ -1717,7 +1729,7 @@ test "record decoding refuses foreign and short records" {
     try std.testing.expectError(error.Malformed, decodeRecord(&bytes));
 }
 
-test "a leftover marker on a held lease is the unclean exit, and clearing it is the clean one" {
+test "a running marker with no fault still writes an unclean exit report" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -1725,6 +1737,7 @@ test "a leftover marker on a held lease is the unclean exit, and clearing it is 
     const lease = try tmp.dir.createFile(std.testing.io, "lease", .{ .read = true, .truncate = false });
     defer lease.close(std.testing.io);
     const options: Options = .{ .role = .ui, .data_root = root, .identity = test_identity };
+    try tmp.dir.createDir(std.testing.io, directory_name, .default_dir);
 
     fillIdentity(options);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
@@ -1733,11 +1746,27 @@ test "a leftover marker on a held lease is the unclean exit, and clearing it is 
     try std.testing.expectEqual(currentProcessId(), leftover.pid);
     try std.testing.expectEqualStrings("0.2.13", leftover.version());
     try std.testing.expectEqual(ArtifactKind.development, leftover.artifact_kind);
-    clearInstanceMarker(lease);
-    try std.testing.expect(adoptInstanceMarker(lease, options) == null);
+    var report_storage: [4096]u8 = undefined;
+    const summary = reportPreviousRun(std.testing.io, root, .{ .marker = leftover, .record = null }, &report_storage);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "no fault record for this exit") != null);
+    var written: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(summary, try tmp.dir.readFile(std.testing.io, directory_name ++ "/" ++ report_file_name, &written));
 }
 
-test "the marker survives the asynchronous handle the real lease is opened with" {
+test "format 1 markers with zero reserved bytes still mean running" {
+    // The original on-disk layout, independent of the current encoder.
+    var bytes: [64]u8 = @splat(0);
+    @memcpy(bytes[0..8], "MWMARK01");
+    bytes[8] = 1; // format
+    bytes[10] = 64; // total bytes
+    bytes[24] = 1; // UI
+    const marker = decodeMarker(&bytes) orelse return error.MissingLegacyMarker;
+    try std.testing.expectEqual(MarkerPhase.running, marker.phase);
+    const previous: PreviousRun = .{ .marker = marker, .record = null };
+    try std.testing.expect(previous.isUnclean());
+}
+
+test "normal runner teardown clears the completed marker on the asynchronous lease handle" {
     // `app_single_instance.openOrCreateLock` opens an existing lock file with
     // `follow_symlinks = false`, and on Windows `std.Io.Threaded` turns that
     // into an ASYNCHRONOUS handle whose positional and streaming paths in std
@@ -1761,8 +1790,11 @@ test "the marker survives the asynchronous handle the real lease is opened with"
     const options: Options = .{ .role = .ui, .data_root = root, .identity = test_identity };
     fillIdentity(options);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
-    const leftover = adoptInstanceMarker(lease, options) orelse return error.MissingMarker;
-    try std.testing.expectEqual(currentProcessId(), leftover.pid);
+    markShutdownComplete(lease);
+    var bytes: [marker_bytes]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, readAt(lease.handle, &bytes, 0));
+    try std.testing.expectEqual(@as(u8, 1), bytes[26]);
+    try std.testing.expectEqual(currentProcessId(), (decodeMarker(&bytes) orelse return error.MissingMarker).pid);
     clearInstanceMarker(lease);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
 }
@@ -1798,6 +1830,9 @@ test "a fault record is only attributed to the exit that wrote it" {
     const unknown = describePreviousRun(stale, &report_storage);
     try std.testing.expect(std.mem.indexOf(u8, unknown, "no fault record for this exit") != null);
 
+    stale.marker.?.phase = .shutdown_complete;
+    try std.testing.expect(!stale.isUnclean());
+
     const clean: PreviousRun = .{ .marker = null, .record = record };
     try std.testing.expect(clean.faultOfLastExit() == null);
     try std.testing.expect(std.mem.indexOf(
@@ -1807,7 +1842,7 @@ test "a fault record is only attributed to the exit that wrote it" {
     ) != null);
 }
 
-test "install opens one record file, keeps the previous record, and reports it" {
+test "a teardown fault after shutdown completes is attributed and reported on the next start" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -1823,6 +1858,10 @@ test "install opens one record file, keeps the previous record, and reports it" 
     resetBreadcrumbs();
     capture_attempts.store(0, .monotonic);
     fillIdentity(options);
+    const lease = try tmp.dir.createFile(std.testing.io, "lease", .{ .read = true, .lock = .exclusive });
+    defer lease.close(std.testing.io);
+    try std.testing.expect(adoptInstanceMarker(lease, options) == null);
+    markShutdownComplete(lease);
     var directory_storage: [4096]u8 = undefined;
     const dir = try std.Io.Dir.cwd().createDirPathOpen(std.testing.io, try std.fmt.bufPrint(
         &directory_storage,
@@ -1841,13 +1880,7 @@ test "install opens one record file, keeps the previous record, and reports it" 
     try std.testing.expectEqual(@as(u32, 0xc0000005), previous.fault.?.code);
     var report_storage: [4096]u8 = undefined;
     const summary = reportPreviousRun(std.testing.io, root, .{
-        .marker = .{
-            .pid = previous.pid,
-            .started_at_unix_ms = previous.process_started_at_unix_ms,
-            .role = .ui,
-            .artifact_kind = .development,
-            .version_storage = @splat(0),
-        },
+        .marker = adoptInstanceMarker(lease, options),
         .record = previous,
     }, &report_storage);
     try std.testing.expect(std.mem.indexOf(u8, summary, "Task 11 Run 3") != null);

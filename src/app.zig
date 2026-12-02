@@ -557,6 +557,7 @@ const App = struct {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
             logging.flush(self.log_deadline.?);
+            if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
         }
         self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
@@ -1074,11 +1075,9 @@ pub fn run(init: std.process.Init) !void {
     // Fault capture belongs to the instance that owns the data root, and only
     // this one does: a forwarding launch exits in milliseconds and would
     // otherwise share the record file with the live instance. Holding the
-    // lease exclusively is also what makes a leftover marker mean "the last
-    // exit was not clean" rather than "another instance is running", which
-    // matters on a machine where the installed build and the development
-    // build share a data root. The previous process's record is read before
-    // installing: installing keeps it, a fault here overwrites it in place.
+    // lease exclusively identifies a leftover marker as the previous owner's,
+    // even when the installed and development builds share a data root.
+    // Read its record before installing capture: a new fault overwrites it.
     const fault_options: fault.Options = .{
         .role = .ui,
         .data_root = paths_state.dataDir(),
@@ -1099,16 +1098,15 @@ pub fn run(init: std.process.Init) !void {
     // Registered after the marker is published and before the Coordinator's
     // own teardown, so a clean exit always clears it with the lease still open.
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
-    if (previous_run.marker != null) {
-        var summary_storage: [8 * 1024]u8 = undefined;
-        const summary = fault.reportPreviousRun(
-            init.io,
-            paths_state.dataDir(),
-            previous_run,
-            &summary_storage,
-        );
+    var summary_storage: [8 * 1024]u8 = undefined;
+    const summary = fault.reportPreviousRun(
+        init.io,
+        paths_state.dataDir(),
+        previous_run,
+        &summary_storage,
+    );
+    if (summary.len != 0)
         std.log.scoped(.metawork).warn("previous unclean exit fault={} report_bytes={d}", .{ previous_run.faultOfLastExit() != null, summary.len });
-    }
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
@@ -1973,12 +1971,18 @@ test "SDK consumption writes both startup logs before a Renderer or peer exists"
     }
 }
 
-test "SDK consumption records a tray quit before the shutdown callback returns" {
+test "SDK consumption flushes tray quit and leaves no unclean exit report when the runner never returns" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
+    try tmp.dir.createDir(io, fault.directory_name, .default_dir);
+    var coordinator: app_single_instance.Coordinator = undefined;
+    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
+    defer coordinator.deinit();
+    const options: fault.Options = .{ .role = .ui, .data_root = path, .identity = fault_identity };
+    try std.testing.expect(fault.adoptInstanceMarker(coordinator.leaseFile(), options) == null);
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
@@ -1989,6 +1993,7 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
         .main_thread_id = std.Thread.getCurrentId(),
         .automation = undefined,
         .platform = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
+        .single_instance = &coordinator,
         .completion_transport = undefined,
     };
     // Model a slow final write. Reading immediately after stop distinguishes
@@ -2022,4 +2027,14 @@ test "SDK consumption records a tray quit before the shutdown callback returns" 
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"user_quit\"") != null);
+
+    // End the session before run() can clear the marker. The next owner
+    // still needs its identity in case a teardown fault was captured.
+    coordinator.deinit();
+    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
+    const marker = fault.adoptInstanceMarker(coordinator.leaseFile(), options) orelse return error.MissingMarkerAfterStop;
+    var summary_storage: [4096]u8 = undefined;
+    const summary = fault.reportPreviousRun(io, path, .{ .marker = marker, .record = null }, &summary_storage);
+    try std.testing.expectEqualStrings("", summary);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
 }
