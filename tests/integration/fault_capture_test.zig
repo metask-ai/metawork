@@ -57,17 +57,21 @@ fn runFixture(root: []const u8, class: plan.Class, nonce: []const u8) !std.proce
     try environment.put(plan.nonce_variable, nonce);
     try environment.put(plan.class_variable, @tagName(class));
     const arguments = [_][]const u8{path};
-    var child = try std.process.spawn(std.testing.io, .{
+    // Bound a fixture that faults while another thread is live. The runner
+    // kills and reaps it on timeout; the class identifies the failing path.
+    const result = std.process.run(std.testing.allocator, std.testing.io, .{
         .argv = &arguments,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        // A deliberate fault prints the standard library's own crash text on
-        // the way out. Keep it out of the test log: the record is the evidence.
-        .stderr = .ignore,
         .environ_map = &environment,
-        .create_no_window = true,
-    });
-    return child.wait(std.testing.io);
+        .timeout = .{ .deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(30) }) },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch |err| {
+        std.debug.print("fault fixture {s}: {t}\n", .{ @tagName(class), err });
+        return err;
+    };
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    return result.term;
 }
 
 /// The child must not have exited cleanly. Any other exit passes this gate on

@@ -912,7 +912,10 @@ test "a Task idle when its process dies is given up, and its next message starts
     }
     const script = try std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_LOG_SCAN");
     defer allocator.free(script);
-    const scan = try std.process.run(allocator, io, .{ .argv = &.{ "node", script, directory } });
+    const scan = try std.process.run(allocator, io, .{
+        .argv = &.{ "node", script, directory },
+        .timeout = .{ .deadline = logging.deadline(io, 30_000) },
+    });
     defer allocator.free(scan.stdout);
     defer allocator.free(scan.stderr);
     if (scan.term != .exited or scan.term.exited != 0) {

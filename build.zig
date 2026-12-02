@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
     const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
-    const engine_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(logging, "metawork_log_engine") }));
+    const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     log_step.dependOn(&engine_tests.step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
