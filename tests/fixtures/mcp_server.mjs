@@ -52,6 +52,7 @@ function startHttp() {
   const pendingPings = new Map();
   const sessions = new Set();
   let selectedMcpToolName;
+  let unavailableCallId;
   let reducedMcpAuthority = false;
   const server = createServer((request, response) => {
     const chunks = [];
@@ -297,6 +298,26 @@ function startHttp() {
                 "MCP image payload serialization changed; review visual-input support",
               );
           }
+          if (unavailableCallId) {
+            const result = payload.messages
+              .at(-1)
+              ?.content?.find(
+                (part) =>
+                  part.type === "tool_result" &&
+                  part.tool_use_id === unavailableCallId,
+              );
+            const error =
+              result?.is_error === true && JSON.parse(result.content).error;
+            if (error?.code !== "unknown_tool" || error.recoverable !== true)
+              throw new Error(
+                "expected a recoverable unknown_tool for the withdrawn MCP tool",
+              );
+            trace({
+              direction: "withdrawn-tool-result",
+              id: unavailableCallId,
+            });
+            unavailableCallId = undefined;
+          }
           const restoredCall = payload.messages
             ?.at(-1)
             ?.content?.some(
@@ -343,6 +364,8 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
+          const toolCallId = `mcp-call-${providerCalls + 1}`;
+          if (expiredCall) unavailableCallId = toolCallId;
           const providerBody =
             providerCalls === 0 ||
             restoredCall ||
@@ -352,7 +375,7 @@ function startHttp() {
             writeCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
-                  `mcp-call-${providerCalls + 1}`,
+                  toolCallId,
                   writeCall
                     ? "Write"
                     : revokedCall || expiredCall

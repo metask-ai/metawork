@@ -1939,7 +1939,8 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
     const narrowed = timing == .expired or timing == .schema_changed or timing == .refreshed_deny or timing == .source_replaced;
     try std.testing.expectEqual(@as(usize, if (narrowed) 1 else 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
     if (timing == .expired or timing == .schema_changed)
-        try std.testing.expect(std.mem.indexOf(u8, trace, "permission_denied") != null);
+        // Both later Runs call a name absent from the effective tool set.
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"direction\":\"withdrawn-tool-result\""));
     if (timing == .source_replaced) {
         const replacement_calls = try tmp.dir.readFileAlloc(std.testing.io, "replacement-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(replacement_calls);
