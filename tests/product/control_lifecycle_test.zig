@@ -260,9 +260,6 @@ test "recording gaps continue execution while later retention or Host failures r
 }
 
 test "history capacity executes more than sixteen Runs through worker retirement" {
-    const sample_start = std.Io.Timestamp.now(std.testing.io, .awake);
-    defer if (@import("builtin").os.tag == .windows)
-        std.debug.print("case_ns {d} history capacity executes more than sixteen Runs through worker retirement\n", .{std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - sample_start.nanoseconds});
     const scenario = try ReviewScenario.initForInput(.controlled);
     defer scenario.deinit();
     defer fake_core.releaseControlled();
