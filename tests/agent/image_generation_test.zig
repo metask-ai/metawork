@@ -2204,7 +2204,10 @@ fn expectVideoPollRecovery(mode: []const u8, polls: usize, fail_first_poll_tls: 
     var gateway: VideoGateway = .{ .harness = &h, .fail_next_poll_tls = fail_first_poll_tls };
     var output = try initVideoOutput(&h);
     defer output.deinit();
-    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, gateway.input(output.port())));
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    input.max_poll_backoff_ms = 4;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
     defer run.deinit();
     var terminal = run.execute();
     defer terminal.deinit();

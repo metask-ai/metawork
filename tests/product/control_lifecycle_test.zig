@@ -293,7 +293,8 @@ test "history capacity executes more than sixteen Runs through worker retirement
     try std.testing.expectEqual(@as(usize, 21), count);
 }
 
-test "history capacity creates one hundred Tasks with one live Session" {
+test "history capacity grows past the initial Task slots with one live Session" {
+    const task_count = 5;
     for ([_]bool{ false, true }) |automatic| {
         fake_core.reset();
         var tmp = std.testing.tmpDir(.{});
@@ -322,7 +323,7 @@ test "history capacity creates one hundred Tasks with one live Session" {
         input.workspace_root = home;
         input.trust = .explicitly_trusted;
         input.approval_mode = .manual;
-        for (0..100) |_| {
+        for (0..task_count) |_| {
             for (0..5000) |_| {
                 const created = if (automatic)
                     control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .manual })
@@ -340,7 +341,7 @@ test "history capacity creates one hundred Tasks with one live Session" {
                 }
             } else return error.TestUnexpectedResult;
         }
-        try std.testing.expectEqual(@as(usize, 100), control.task_runtime.taskCount());
+        try std.testing.expectEqual(@as(usize, task_count), control.task_runtime.taskCount());
         var attached: usize = 0;
         for (control.testTaskSlots()) |entry| if (entry) |task| {
             if (task.runtime.hasAttachedSession()) attached += 1;

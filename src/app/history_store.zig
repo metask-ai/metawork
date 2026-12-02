@@ -1180,7 +1180,7 @@ test "SQLite history credential cleanup covers readonly retained memory and SQL 
     }
 }
 
-test "SQLite history 100 Tasks and 256 Runs exceed old store size and survive restart" {
+test "SQLite history exceeding the old store size commits and survives restart" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -1188,38 +1188,42 @@ test "SQLite history 100 Tasks and 256 Runs exceed old store size and survive re
     defer a.free(directory);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const body = "history capacity " ** 2;
-    try std.testing.expect(100 * 256 * 2 * body.len > 1536 * 1024);
-    var state = try testHistory(arena.allocator(), 100, 256, body);
+    const run_count = 32;
+    var candidate: wire.Candidate = .{ .value = try testHistory(arena.allocator(), 1, run_count, "seed") };
+    const task = &candidate.value.tasks[0];
     {
         var store = try Store.init(std.testing.io, a, directory);
         defer store.deinit();
         if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
-        var prepared = try store.repository.?.prepare(state, .{}, @splat(1));
+        var prepared = try store.repository.?.prepare(candidate.value, .{}, @splat(1));
         defer prepared.deinit();
         try std.testing.expectEqual(sql.MutationOutcome.committed, store.repository.?.commit(&prepared));
-        try std.testing.expectEqual(@as(usize, 25_702), prepared.changed_rows);
-        // Exercise the real Application commit entry with a frozen candidate
-        // larger than the entire former 16MiB canonical store limit.
-        state.tasks[0].completion_seen_run_id = 256;
-        const bytes = try wire.encodeAlloc(a, state, .{}, store.limits);
-        defer a.free(bytes);
-        try std.testing.expect(bytes.len > wire.max_store_bytes);
-        try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+        // One state row, one workspace, one task and a row per run.
+        try std.testing.expectEqual(@as(usize, 3 + run_count), prepared.changed_rows);
+
+        for (task.runs, 0..) |*run, i| {
+            const prompt = try arena.allocator().alloc(u8, store.limits.max_user_message_bytes);
+            @memset(prompt, 'p');
+            prompt[0] = 'A' + @as(u8, @intCast(i));
+            run.input.text = prompt;
+            const answer = try arena.allocator().alloc(u8, store.limits.max_assistant_message_bytes);
+            @memset(answer, 'a');
+            answer[0] = prompt[0];
+            run.assistant = answer;
+        }
+        task.completion_seen_run_id = run_count;
+        const encoded = try wire.encodeAlloc(a, candidate.value, .{}, store.limits);
+        defer a.free(encoded);
+        try std.testing.expect(encoded.len > wire.max_store_bytes);
+        try std.testing.expectEqual(wire.Commit.committed, store.commit(&candidate, true));
         try std.testing.expectEqual(sql.QueryOutcome.ok, store.database.?.capability().maintain(.purge));
     }
-    {
-        var store = try Store.init(std.testing.io, a, directory);
-        defer store.deinit();
-        const bytes = (try store.loadFixtureAlloc(a)).?;
-        defer a.free(bytes);
-        var recovered = try wire.decodeRecovering(a, bytes, store.limits);
-        defer recovered.deinit();
-        try std.testing.expectEqual(@as(usize, 100), recovered.value.tasks.len);
-        for (recovered.value.tasks) |task| try std.testing.expectEqual(@as(usize, 256), task.runs.len);
-        try std.testing.expectEqual(@as(?u64, 256), recovered.value.tasks[0].completion_seen_run_id);
-        try std.testing.expect(!recovered.degraded);
-    }
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    var restored = (try store.load(a)).?;
+    defer restored.deinit();
+    try std.testing.expect(!restored.degraded);
+    try std.testing.expectEqualDeep(candidate.value, restored.value);
 }
 
 test "SQLite history projects all legacy directories above the registration quota" {

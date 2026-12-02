@@ -602,12 +602,19 @@ pub fn build(b: *std.Build) void {
     review_eval_module.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_evaluation", review_eval_module);
-    const review_eval_main = b.createModule(.{ .root_source_file = b.path("tests/permission_review_eval_main.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
-    review_eval_main.addImport("metawork_agent", modules.agent);
-    review_eval_main.addImport("completion_http_backend", review_http_backend);
-    review_eval_main.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    review_eval_main.addImport("permission_review_evaluation", review_eval_module);
-    review_eval_main.addImport("permission_review_network_trace", review_network_trace);
+    const review_eval_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = bundle.link_libc,
+        .imports = &.{
+            .{ .name = "metawork_agent", .module = modules.agent },
+            .{ .name = "completion_http_backend", .module = review_http_backend },
+            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
+            .{ .name = "permission_review_evaluation", .module = review_eval_module },
+            .{ .name = "permission_review_network_trace", .module = review_network_trace },
+        },
+    };
     modules.app.addImport("permission_review_evaluation", review_eval_module);
     modules.app.addImport("permission_review_network_trace", review_network_trace);
     const schema_probe = b.createModule(.{ .root_source_file = b.path("tests/permission_schema_probe.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
@@ -623,9 +630,12 @@ pub fn build(b: *std.Build) void {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
         artifacts.exe.root_module.root_source_file = b.path("tests/permission_review_account_main.zig");
     }
-    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = review_eval_main });
+    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
-    review_eval_failure_check.addArtifactArg(review_eval);
+    var failfast_options = review_eval_options;
+    failfast_options.optimize = test_modules.agent.optimize;
+    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = b.createModule(failfast_options) });
+    review_eval_failure_check.addArtifactArg(failfast_eval);
     review_eval_test_step.dependOn(&review_eval_failure_check.step);
     artifacts.tests.step.dependOn(&review_eval_failure_check.step);
     b.step("check-permission-review-eval", "Compile the opt-in live-model permission evaluation")
@@ -1676,7 +1686,11 @@ fn wireAgentCore(
     metawork_storage_sqlite.addIncludePath(sqlite.path("."));
     metawork_storage_sqlite.addCSourceFile(.{
         .file = sqlite.path("sqlite3.c"),
+        // Keep the owner and its tests in their selected mode. Only optimize
+        // the pinned third-party amalgamation and omit its C instrumentation.
         .flags = &.{
+            "-O2",
+            "-fno-sanitize=all",
             "-DSQLITE_THREADSAFE=2",
             "-DSQLITE_OMIT_LOAD_EXTENSION",
             "-DSQLITE_DQS=0",
