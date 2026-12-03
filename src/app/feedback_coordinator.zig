@@ -191,12 +191,15 @@ pub const Coordinator = struct {
     }
 
     /// Appends one part of a report's transcript at `offset`, which must be
-    /// where the staged bytes end. A new key replaces the oldest staging.
-    /// Null when the part does not continue it or the session is too large.
+    /// where the staged bytes end; offset 0 starts the transcript over, so a
+    /// retry or an export of the same report stages it again whole. A new key
+    /// replaces the oldest staging. Null when the part does not continue it
+    /// or the session is too large.
     pub fn stage(self: *Coordinator, key: []const u8, offset: u64, text: []const u8) ?u64 {
         self.assertMain();
         if (!feedback.validKey(key)) return null;
         const staged = self.staging(key) orelse return null;
+        if (offset == 0) staged.bytes.clearRetainingCapacity();
         if (offset != staged.bytes.items.len or text.len > feedback.Limits.transcript_bytes - staged.bytes.items.len) return null;
         staged.bytes.appendSlice(self.allocator, text) catch return null;
         return staged.bytes.items.len;
@@ -495,7 +498,7 @@ test "feedback uploads a staged transcript as the only session file" {
     const first = "{\"role\":\"user\",\"blocks\":[]}\n";
     const second = "{\"role\":\"assistant\",\"blocks\":[]}\n";
     try std.testing.expectEqual(@as(?u64, first.len), coordinator.stage(key, 0, first));
-    try std.testing.expectEqual(@as(?u64, null), coordinator.stage(key, 0, second));
+    try std.testing.expectEqual(@as(?u64, null), coordinator.stage(key, 1, second));
     try std.testing.expectEqual(@as(?u64, first.len + second.len), coordinator.stage(key, first.len, second));
     var request: feedback.Submission = .{
         .delivery = .upload,
@@ -510,6 +513,12 @@ test "feedback uploads a staged transcript as the only session file" {
     request.transcript_bytes = first.len + second.len;
     try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
     request.key = key;
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
+    settle(&coordinator);
+    // The same report staged again for a retry or an export replaces, never
+    // appends to, what it staged before.
+    try std.testing.expectEqual(@as(?u64, first.len), coordinator.stage(key, 0, first));
+    try std.testing.expectEqual(@as(?u64, first.len + second.len), coordinator.stage(key, first.len, second));
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     settle(&coordinator);
     const body = harness.body[0..harness.body_len];

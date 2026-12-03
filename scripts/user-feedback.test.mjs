@@ -150,3 +150,51 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
   );
   assert.deepEqual(scopes, [null, "5"]);
 });
+
+test("a report the service refused as too large is exported with the same key and whole session", async () => {
+  // Host staging rules: a part must continue the staged bytes; offset 0
+  // starts the transcript over.
+  const staging = new Map();
+  const submitted = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      if (command === "metawork.events.connect") return connected;
+      if (command === "metawork.feedback.stage") {
+        const current =
+          payload.offset === "0" ? "" : (staging.get(payload.key) ?? "");
+        if (Number(payload.offset) !== Buffer.byteLength(current))
+          throw new Error("staging offset rejected");
+        staging.set(payload.key, current + payload.text);
+        return {
+          stagedBytes: String(Buffer.byteLength(staging.get(payload.key))),
+        };
+      }
+      assert.equal(
+        payload.transcriptBytes,
+        String(Buffer.byteLength(staging.get(payload.key))),
+      );
+      submitted.push({ ...payload, staged: staging.get(payload.key) });
+      return payload.delivery === "upload"
+        ? { requestId: payload.requestId, state: "too_large", reportId: null }
+        : { requestId: payload.requestId, state: "saved", reportId: null };
+    }),
+  });
+  await client.connect();
+  const transcript = "x".repeat(1_126_400);
+  const report = { kind: "bug", description: "long", key, transcript };
+  assert.equal((await client.submitFeedback(report)).state, "too_large");
+  assert.equal((await client.submitFeedback(report, "archive")).state, "saved");
+  assert.equal((await client.submitFeedback(report)).state, "too_large");
+  assert.deepEqual(
+    submitted.map((item) => [
+      item.delivery,
+      item.key,
+      item.staged === transcript,
+    ]),
+    [
+      ["upload", key, true],
+      ["archive", key, true],
+      ["upload", key, true],
+    ],
+  );
+});
