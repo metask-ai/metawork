@@ -161,6 +161,21 @@ await verifyAgentCoreRuntimeAssets(
   path.dirname(binary),
   runtimeAssetOptions,
 );
+if (process.env.METAWORK_STREAMING_TIMING_ONLY === "1") {
+  const { runStreamingTimingVertical } =
+    await import("./streaming-timing-vertical.mjs");
+  await runStreamingTimingVertical({
+    root,
+    binary,
+    bundle,
+    native,
+    createProvider,
+    textSse,
+    textSseFromChunks,
+  });
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(0);
+}
 // Exercise the shipped rg beside the Host, not an ambient development install.
 const appEnvironment = { ...process.env };
 for (const key of Object.keys(appEnvironment)) {
@@ -4781,6 +4796,7 @@ function createProvider(
           fixture?.initialDelayMs ?? initialDelayMs,
           fixture?.frameDelayMs ?? frameDelayMs,
           fixture?.beforeFrame,
+          fixture?.onFrameWritten,
         );
       } catch (error) {
         providerError ??= error;
@@ -4864,6 +4880,7 @@ async function streamProviderResponse(
   initialDelayMs,
   frameDelayMs,
   beforeFrame,
+  onFrameWritten,
 ) {
   if (initialDelayMs > 0)
     await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
@@ -4872,7 +4889,9 @@ async function streamProviderResponse(
     throw new Error("provider fixture produced an invalid SSE body");
   for (const frame of frames) {
     await beforeFrame?.(frame);
+    if (response.destroyed) return;
     response.write(frame);
+    onFrameWritten?.(frame);
     if (frameDelayMs > 0)
       await new Promise((resolve) => setTimeout(resolve, frameDelayMs));
   }
@@ -5113,6 +5132,10 @@ function textSseChunks(messageId, text, targetChunkBytes) {
     chunkBytes += characterBytes;
   }
   if (chunk) chunks.push(chunk);
+  return textSseFromChunks(messageId, chunks);
+}
+
+function textSseFromChunks(messageId, chunks) {
   return sse([
     {
       type: "message_start",
