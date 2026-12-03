@@ -2,9 +2,9 @@
   "schema_version": 1,
   "vendor": "metask",
   "name": "agentcore",
-  "version": "0.17.0-fork.3",
+  "version": "0.18.0-fork.1",
   "source": {
-    "commit": "9a6cef84ee1a139fdd2da48ea78d52952c86b5e1",
+    "commit": "0c6125886f29132419348b1e9d51eadac9dce9d7",
     "dirty": false
   },
   "toolchain": {
@@ -30,7 +30,7 @@
   "contract": {
     "binary_abi_status": "experimental",
     "binary_abi_version": 1,
-    "binary_abi_revision": 29,
+    "binary_abi_revision": 30,
     "binary_abi_table_size": 80
   },
   "shared_library": {
@@ -55,11 +55,11 @@
   "files": [
     {
       "path": "lib/libmetask_agentcore.a",
-      "sha256": "36756c033f3848f85e243e0f72b1fac83b9982baa9a9da5cec2cf6581685c4f6"
+      "sha256": "c9b07b33f53362ffeaf874b55cf8072c93dda698cc561f44a6e9c3c7eb6189a4"
     },
     {
       "path": "lib/libmetask_agentcore.dylib",
-      "sha256": "17f32ee44fc87d37b4813535b972cd8371091dac645e197a915a04f9a723a0fb"
+      "sha256": "ee239213c8930b5bc5974a2d8427acbf11497c96b84da465449b453884a41b62"
     },
     {
       "path": "bin/rg",
@@ -67,7 +67,7 @@
     },
     {
       "path": "bin/metacodes-fs-helper",
-      "sha256": "593409155a77e8850b2d66f95d4f73dcffa01b945d4b76d34d838423ea0969ac"
+      "sha256": "ad74f1cdafe11692b61b0301885567afc083956d4533bb52f8f6f8cea0e450d7"
     },
     {
       "path": "bin/ripgrep-LICENSE-MIT",
@@ -79,7 +79,7 @@
     },
     {
       "path": "include/metask/agentcore.h",
-      "sha256": "4a35d3694a0885bbba0e90c6aa241b11189e5bd61afb7c874476cf6275c0c3dd"
+      "sha256": "6789d33b3167dbab134b612b087238765923e8d1af9dfce32a60e296c5d8bc07"
     },
     {
       "path": "bindings/zig/build.zig",
@@ -87,7 +87,7 @@
     },
     {
       "path": "bindings/zig/build.zig.zon",
-      "sha256": "4d950467d7f5a7d3b5b93fc8212517d10ebee48acf9cfe409f5a66c05bf14c0e"
+      "sha256": "422df292c9fcf149a060264b7f82eca25d887a66b9ea22206cc5af7e248628da"
     },
     {
       "path": "bindings/zig/src/root.zig",
@@ -99,15 +99,15 @@
     },
     {
       "path": "bindings/zig/src/types.zig",
-      "sha256": "db39a90d186b9df1d1e54d70df5016e54940aeb347ffa976cffe17ea5c07b630"
+      "sha256": "0b42feb0ebb5ca0cd8363e9f0dc7bd134ef7292c8229ed8fefae6316448196c9"
     },
     {
       "path": "bindings/rust/Cargo.toml",
-      "sha256": "462a7d8280fd016c65f8c60a09c70c5a50285c300d5b7f85f0c950fd8d75c95c"
+      "sha256": "e6887317c959649c0e6b79b10de6d7976b9a00d74b2612bc373a7cbec337a3fb"
     },
     {
       "path": "bindings/rust/Cargo.lock",
-      "sha256": "66df70afc1411b21a6c4bcc0856894f39fba3db9727ab969737e3665bfe269d3"
+      "sha256": "06965f9131d4175d455d50b409bddd0793a713536056a32bae21222558bff945"
     },
     {
       "path": "bindings/rust/link.cfg",
@@ -119,11 +119,11 @@
     },
     {
       "path": "bindings/rust/src/lib.rs",
-      "sha256": "22e09c5a2e7abfec8bb3d0c24e453d3079474403d90cab85951bf9999486f2bf"
+      "sha256": "5411a8aaec62c60938807db5adcb5897a455e211d9f58e807b66f74fb6edf302"
     },
     {
       "path": "bindings/rust/src/raw.rs",
-      "sha256": "28cd0d0634e73e4016e5290bcf7309a2ae93e0385a3dca184f60f7e7cf06fbee"
+      "sha256": "27a3169da5dd98cfe388eff88e1b86ef33227e8ee8e2e92350b8ffb5c2027f53"
     },
     {
       "path": "bindings/rust/examples/link_probe.rs",
@@ -131,7 +131,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "e1d8509db6d40cf869b31ec5d16c8da976f54c01debfa48f332e39439cfb75f7"
+      "sha256": "6b6ed0dc8d66ab6e9a799a44b8c805786424659924a6c1d298b72709f0cfa489"
     }
   ]
 }
