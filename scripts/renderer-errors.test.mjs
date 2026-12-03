@@ -74,6 +74,34 @@ test("bootstrap captures module evaluation and flushes both errors when the nati
   assert.doesNotMatch(JSON.stringify(seen), /private-log-sentinel|zero:\/\//);
 });
 
+test("a Host refusal consumes only the rejected report", async () => {
+  const reports = [];
+  window.zero = {
+    invoke: async (_, report) => {
+      reports.push(report);
+      if (reports.length === 1)
+        throw Object.assign(new Error("InvalidBridgePayload"), {
+          code: "handler_failed",
+        });
+    },
+  };
+  for (const line of [1, 2])
+    window.dispatchEvent(
+      new ErrorEvent("error", {
+        error: new TypeError(),
+        filename: "zero://app/assets/main-AbCd0123.js",
+        lineno: line,
+        colno: 1,
+      }),
+    );
+  await waitFor(() =>
+    assert.deepEqual(
+      reports.map((report) => report.location.line),
+      [1, 2],
+    ),
+  );
+});
+
 test("the top-level boundary catches a first-render exception", async () => {
   const { RendererErrorBoundary } = await vite.ssrLoadModule(
     "/src/app/RendererErrorBoundary.tsx",

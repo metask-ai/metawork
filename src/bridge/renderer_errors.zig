@@ -48,30 +48,8 @@ pub const Report = struct {
 
 const Entry = struct {
     kind: Kind,
-    name: Name,
     location: ?log.RendererLocation,
-    message_bytes: u32,
-    prefix: [512]u8 = undefined,
-    prefix_len: ?usize = null,
     repeats: u32 = 0,
-
-    fn record(self: *const Entry, sink: log.Sink, overflow: u32) void {
-        const message: ?log.RendererText = if (self.prefix_len) |len| blk: {
-            var text = log.RendererText.init(self.prefix[0..len]).?;
-            text.truncated = len < self.message_bytes;
-            break :blk text;
-        } else null;
-        sink.record(.@"error", .@"renderer.error", .{
-            .origin = log.Origin.internal,
-            .kind = self.kind,
-            .name = self.name,
-            .location = self.location,
-            .message = message,
-            .message_bytes = self.message_bytes,
-            .repeat_count = self.repeats,
-            .overflow_count = overflow,
-        });
-    }
 };
 
 pub const Window = struct {
@@ -80,7 +58,7 @@ pub const Window = struct {
     overflow: u32 = 0,
     deadline_ns: u64 = 0,
 
-    pub fn add(self: *Window, value: Report) void {
+    pub fn add(self: *Window, sink: log.Sink, value: Report) void {
         for (self.entries[0..self.len]) |*entry| {
             if (value.kind == entry.kind and std.meta.eql(value.location, entry.location)) {
                 entry.repeats +|= 1;
@@ -91,17 +69,38 @@ pub const Window = struct {
             self.overflow +|= 1;
             return;
         }
-        const entry = &self.entries[self.len];
-        entry.* = .{ .kind = value.kind, .name = value.name, .location = value.location, .message_bytes = value.messageBytes };
-        if (value.message) |text| {
-            @memcpy(entry.prefix[0..text.len], text);
-            entry.prefix_len = text.len;
-        }
+        self.entries[self.len] = .{ .kind = value.kind, .location = value.location };
         self.len += 1;
+        const message: ?log.RendererText = if (value.message) |prefix| blk: {
+            var text = log.RendererText.init(prefix).?;
+            text.truncated = prefix.len < value.messageBytes;
+            break :blk text;
+        } else null;
+        sink.record(.@"error", .@"renderer.error", .{
+            .origin = log.Origin.internal,
+            .kind = value.kind,
+            .name = value.name,
+            .location = value.location,
+            .message = message,
+            .message_bytes = value.messageBytes,
+            .repeat_count = 0,
+            .overflow_count = 0,
+        });
     }
 
     pub fn flush(self: *Window, sink: log.Sink) void {
-        for (self.entries[0..self.len], 0..) |*entry, i| entry.record(sink, if (i == 0) self.overflow else 0);
+        for (self.entries[0..self.len]) |entry| {
+            if (entry.repeats != 0) sink.record(.@"error", .@"renderer.error", .{
+                .origin = log.Origin.internal,
+                .kind = entry.kind,
+                .location = entry.location,
+                .repeat_count = entry.repeats,
+            });
+        }
+        if (self.overflow != 0) sink.record(.@"error", .@"renderer.error", .{
+            .origin = log.Origin.internal,
+            .overflow_count = self.overflow,
+        });
         self.len = 0;
         self.overflow = 0;
     }

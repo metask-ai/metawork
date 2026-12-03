@@ -646,7 +646,7 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 - `kind` 为 `error | unhandledrejection | render | module`。错误名称使用封闭集合，其他名称归为 `Unknown`。
 - `location` 为 `null` 或 `{ file, line, column }`。文件标识取自同源的已知包内脚本，构建文件省略内容哈希。行、列为非负整数，未知坐标为零。
 - `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`。
-- Renderer 在原生传输可用时交付缓冲的报告。Host 在一分钟窗口结束或应用正常退出时写入每组的首条报告，`repeat_count` 统计后续重复次数。窗口容纳 20 组，首条记录的 `overflow_count` 汇总其余未收录位置的上报次数。隐私与日志格式见[日志合同 §10](logging.md#10-renderer-错误)。
+- Renderer 在原生传输可用时交付缓冲的报告。传输尚未就绪时保留队首，Host 明确拒收时丢弃该条并继续交付。Host 立即记录每组首条报告。一分钟窗口结束或正常退出时，有重复的组各补记一条 `repeat_count`。超过 20 组后的额外报告合计为一条 `overflow_count`。隐私与日志格式见[日志合同 §10](logging.md#10-renderer-错误)。
 
 ## 用户反馈
 

@@ -1001,6 +1001,9 @@ fn addRendererWireGenerator(b: *std.Build) void {
     const update = b.createModule(.{ .root_source_file = b.path("src/product/update.zig"), .target = b.graph.host });
     update.addImport("metawork_http_contract", b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host }));
     module.addImport("product_update", update);
+    const metawork_log_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/log/contract.zig"), .target = b.graph.host });
+    metawork_log_contract.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    module.addImport("metawork_log_contract", metawork_log_contract);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
     inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));

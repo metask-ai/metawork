@@ -224,7 +224,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 - Renderer 在主 bundle 加载前安装全局 `error` 和 `unhandledrejection` 监听器，并用顶层错误边界捕获渲染错误。专用上报命令允许在 Bridge 连接前调用，早期报告先缓冲，连接后交付。wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
 - 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
-- Bridge 按 `(kind, location)` 去重，每组每分钟最多一条，附重复次数。总量仍为每分钟最多 20 条，超出部分只计数。
+- Bridge 按 `(kind, location)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
 - 错误边界之后的界面呈现由 [UI 设计规范](ui-design.md) 定义。
 
 ## 11. Native SDK 运行时轨迹
@@ -262,7 +262,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 | 隐私 | 编译期测试证明有类型接口拒绝运行时字符串；扫描测试运行代表性集成场景并扫描所产生的日志，不得出现 URL、主机名、IP、路径、邮箱、手机号、token 形态的文本，以及测试中注入的哨兵用户内容 |
 | 关联 | 一次完整 Run 在 `ui.log` 与 `execution.<pid>.log` 中产生 §4.3 规定的事件，会话标识一致，`seq` 连续 |
 | 格式 | 每行都是合法 JSON 且含 §3 的全部字段；文件首条是 `log.header`；单条记录不超过上限 |
-| Renderer | 错误边界与全局监听把错误经 Bridge 写入日志；限流生效 |
+| Renderer | 错误边界与全局监听把错误经 Bridge 写入日志；首屏失败后在一分钟内强制退出仍有首条记录；限流生效 |
 
 测试归属与入口以[验证规范](validation.md)为准。
 

@@ -882,7 +882,7 @@ pub const Dispatcher = struct {
                 // window if the platform cannot schedule its one-shot timer.
                 self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
             }
-            window.add(parsed.value);
+            window.add(sink, parsed.value);
         }
         return "{}";
     }

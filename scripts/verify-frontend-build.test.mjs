@@ -35,3 +35,15 @@ test("the retired 1100px query cannot replace the 619px contract", async (t) => 
   );
   await assert.rejects(verifyFrontendBuild(root), /missing the 619px/u);
 });
+
+test("a new production chunk needs a Host-recognized error location", async (t) => {
+  const root = await frontendBuildFixture(t, "");
+  await writeFile(
+    path.join(root, "frontend/dist/assets/new-main-ABCdef12.js"),
+    "",
+  );
+  await assert.rejects(
+    verifyFrontendBuild(root),
+    /Unregistered Renderer chunk: new-main/,
+  );
+});

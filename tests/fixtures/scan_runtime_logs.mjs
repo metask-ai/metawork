@@ -55,13 +55,18 @@ async function records(role, filename) {
 const ui = await records("ui", "ui.log");
 if (process.argv[4] === "--renderer") {
   const errors = ui.filter((row) => row.event === "renderer.error");
-  assert.equal(errors.length, 21);
+  assert.equal(errors.length, 23);
   for (const row of errors) {
     assert.equal(row.level, "error");
     assert.equal(row.fields.origin, "internal");
   }
-  assert.equal(errors[0].fields.repeat_count, 99);
-  assert.equal(errors[0].fields.overflow_count, 3);
+  assert.equal(errors[0].fields.repeat_count, 0);
+  assert.equal(errors[20].fields.repeat_count, 99);
+  assert.deepEqual(errors[20].fields.location, errors[0].fields.location);
+  assert.deepEqual(errors[21].fields, {
+    origin: "internal",
+    overflow_count: 3,
+  });
   assert.deepEqual(errors[0].fields.location, {
     file: "main",
     line: 12,

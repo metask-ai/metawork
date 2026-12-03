@@ -2142,6 +2142,12 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
         const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}}}}}}", .{ prefix, line });
         try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &response), "\"ok\":true") != null);
     }
+    // The worker can already write every first occurrence while the Bridge
+    // window is open. No timer or orderly shutdown has happened.
+    logging.flush(logging.deadline(io, 2000));
+    var early: [16 * 1024]u8 = undefined;
+    const early_log = try tmp.dir.readFile(io, "ui.log", &early);
+    try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
     Host.now_ns += std.time.ns_per_min;
     try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
     const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";

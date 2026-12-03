@@ -1,3 +1,4 @@
+import { rendererLocationFiles } from "./generated-wire.ts";
 import { commands } from "./commands.ts";
 import { MetaWorkError, type OwnedErrorName } from "./metawork-error.ts";
 
@@ -35,6 +36,11 @@ function coordinate(value: number) {
     : 0;
 }
 
+export function rendererChunkFile(path: string) {
+  const match = /^\/assets\/([^/]+)-[\w-]{8}\.js$/.exec(path);
+  return rendererLocationFiles.find((name) => name === match?.[1]);
+}
+
 function position(
   filename: string,
   line: number,
@@ -53,12 +59,8 @@ function position(
     url.host !== window.location.host
   )
     return null;
-  const asset =
-    /^\/assets\/(main|index|index\.dom|react-dom|syntax-highlight|server\.browser)-[\w-]+\.js$/.exec(
-      url.pathname,
-    );
   const file =
-    asset?.[1] ??
+    rendererChunkFile(url.pathname) ??
     (
       {
         "/src/bootstrap.ts": "bootstrap.ts",
@@ -133,11 +135,20 @@ async function deliver() {
   sending = true;
   try {
     while (pending.length && window.zero) {
-      await window.zero.invoke(commands.reportRendererError, pending[0]);
+      try {
+        await window.zero.invoke(commands.reportRendererError, pending[0]);
+      } catch (error) {
+        // SDK post() can run before its native transport is installed. Host
+        // refusals have a wire code and are final for this particular report.
+        if (
+          error instanceof Error &&
+          !("code" in error) &&
+          error.message === "native-sdk bridge transport is unavailable"
+        )
+          break;
+      }
       pending.shift();
     }
-  } catch {
-    // A bootstrap invocation may race Host readiness.
   } finally {
     sending = false;
     if (pending.length)

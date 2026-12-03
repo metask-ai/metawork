@@ -22,6 +22,13 @@ pub const Event = enum {
     @"app.window_created",
     @"app.window_closed",
     @"execution.catalog_release_failed",
+
+    pub fn producer(self: Event, writer: Process) Process {
+        return switch (self) {
+            .@"renderer.error" => .renderer,
+            else => writer,
+        };
+    }
 };
 
 fn validWord(word: []const u8) bool {
