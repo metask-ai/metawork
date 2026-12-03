@@ -2090,3 +2090,73 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
 }
+
+test "Renderer error reports before connect reach ui.log with bounded repeats and private fields" {
+    const Host = struct {
+        var now_ns: u64 = 0;
+        var timer_id: u64 = 0;
+        fn now(_: ?*anyopaque) u64 {
+            return now_ns;
+        }
+        fn timer(_: ?*anyopaque, id: u64, interval: u64, repeats: bool) !void {
+            try std.testing.expectEqual(std.time.ns_per_min, interval);
+            try std.testing.expect(!repeats);
+            timer_id = id;
+        }
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 2000));
+    var platform = app_platform.Adapter.init(io, std.Thread.getCurrentId());
+    var port = platform.dispatcherPlatform();
+    port.now_fn = Host.now;
+    port.start_timer_fn = Host.timer;
+    port.cancel_timer_fn = Host.cancel;
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.maximumSmallFixture(control);
+    defer control.deinit();
+    var dispatcher = try bridge_api.Dispatcher.init(std.testing.allocator, control, undefined, undefined, port, .{}, 1);
+    defer dispatcher.deinit();
+    dispatcher.log_sink = logging.sink();
+    const native = dispatcher.register(bridge_api.policy.product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 1 };
+    var response: [4096]u8 = undefined;
+    const prefix = "{\"id\":\"1\",\"command\":\"metawork.renderer.reportError\",\"payload\":";
+    const first = prefix ++ @embedFile("bridge/renderer_error.fixture") ++ "}";
+    for (0..100) |_| {
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, source, &response), "\"ok\":true") != null);
+    }
+    var bad_window = source;
+    bad_window.window_id += 1;
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, bad_window, &response), "handler_failed") != null);
+    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unsafe, source, &response), "handler_failed") != null);
+    for (0..22) |line| {
+        var buf: [512]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}}}}}}", .{ prefix, line });
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &response), "\"ok\":true") != null);
+    }
+    Host.now_ns += std.time.ns_per_min;
+    try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
+    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    dispatcher.stopIngress();
+    logging.flush(logging.deadline(io, 2000));
+    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const scan = try std.process.run(std.testing.allocator, io, .{
+        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, logging.systemLanguage(&language_buffer).bytes(), "--renderer" },
+        .timeout = .{ .deadline = logging.deadline(io, 30_000) },
+    });
+    defer std.testing.allocator.free(scan.stdout);
+    defer std.testing.allocator.free(scan.stderr);
+    if (scan.term != .exited or scan.term.exited != 0) {
+        std.debug.print("{s}", .{scan.stderr});
+        return error.RendererLogScanFailed;
+    }
+}

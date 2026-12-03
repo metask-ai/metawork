@@ -11,13 +11,16 @@ async function records(role, filename) {
     .map((line) => {
       assert(Buffer.byteLength(line) + 1 <= 4096);
       const row = JSON.parse(line);
-      assert.equal(row.proc, role);
+      const renderer = row.event === "renderer.error";
+      if (renderer) assert.equal(role, "ui");
+      assert.equal(row.proc, renderer ? "renderer" : role);
       if (role === "execution")
         assert.equal(filename, `execution.${row.pid}.log`);
       assert.equal(new Date(row.ts).toISOString(), row.ts);
       assert.match(row.session, /^[0-9a-f]{32}$/);
       assert(Number.isInteger(row.pid) && row.pid > 0);
-      assert(Number.isInteger(row.tid) && row.tid > 0);
+      if (renderer) assert.equal(row.tid, 0);
+      else assert(Number.isInteger(row.tid) && row.tid > 0);
       assert(["info", "warn", "error"].includes(row.level));
       let privacyInput = line;
       if (row.event === "log.header") {
@@ -50,6 +53,26 @@ async function records(role, filename) {
 }
 
 const ui = await records("ui", "ui.log");
+if (process.argv[4] === "--renderer") {
+  const errors = ui.filter((row) => row.event === "renderer.error");
+  assert.equal(errors.length, 21);
+  for (const row of errors) {
+    assert.equal(row.level, "error");
+    assert.equal(row.fields.origin, "internal");
+  }
+  assert.equal(errors[0].fields.repeat_count, 99);
+  assert.equal(errors[0].fields.overflow_count, 3);
+  assert.deepEqual(errors[0].fields.location, {
+    file: "main",
+    line: 12,
+    column: 4,
+  });
+  assert(errors.slice(0, 20).every((row) => row.fields.message === null));
+  assert.equal(errors.at(-1).fields.message, "a".repeat(511));
+  assert.equal(errors.at(-1).fields.message_bytes, 514);
+  assert.equal(errors.at(-1).fields.truncated, true);
+  process.exit(0);
+}
 const executionFiles = (await readdir(process.argv[2])).filter((name) =>
   /^execution\.\d+\.log$/.test(name),
 );
