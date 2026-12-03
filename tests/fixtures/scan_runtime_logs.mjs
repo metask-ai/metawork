@@ -38,7 +38,7 @@ async function records(role, filename) {
       }
       assert.doesNotMatch(
         privacyInput,
-        /private-log-sentinel|typed event|Say something else|https?:[/][/]|[\w.-]+@[\w.-]+|(?:[a-z0-9-]+\.)+(?:invalid|test|com|net|org)\b|(?:\b\d{1,3}\.){3}\d{1,3}\b|(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private)\/)|\+?\b1\d{10}\b|\bBearer\s+|\bsk-[\w-]+/i,
+        /private-log-sentinel|maximum-task-|typed event|Say something else|https?:[/][/]|[\w.-]+@[\w.-]+|(?:[a-z0-9-]+\.)+(?:invalid|test|com|net|org)\b|(?:\b\d{1,3}\.){3}\d{1,3}\b|(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private)\/)|\+?\b1\d{10}\b|\bBearer\s+|\bsk-[\w-]+/i,
       );
       return row;
     });
@@ -76,6 +76,56 @@ if (process.argv[4] === "--renderer") {
   assert.equal(errors.at(-1).fields.message, "a".repeat(511));
   assert.equal(errors.at(-1).fields.message_bytes, 514);
   assert.equal(errors.at(-1).fields.truncated, true);
+  process.exit(0);
+}
+if (process.argv[4] === "--bridge") {
+  const actual = ui
+    .slice(1)
+    .map(({ event, level, fields }) => [event, level, fields]);
+  const connection = (outcome, generation) => [
+    outcome === "disconnected" ? "bridge.disconnected" : "bridge.connected",
+    generation === null ? "error" : "info",
+    {
+      ...(generation === null && { origin: "internal" }),
+      window_id: 1,
+      generation,
+      outcome,
+    },
+  ];
+  const failed = (command, error) => [
+    "bridge.command_failed",
+    "error",
+    { origin: "internal", command, error },
+  ];
+  const workspace = (reason, path) => [
+    "workspace.open_failed",
+    "error",
+    { origin: "environment", reason, path },
+  ];
+  assert.deepEqual(actual, [
+    ["app.started", "info", {}],
+    connection("identity_mismatch", null),
+    connection("revision_mismatch", null),
+    connection("connected", 1),
+    connection("disconnected", 1),
+    connection("connected", 2),
+    failed("metawork.workspaces.open", "InvalidBridgeId"),
+    workspace("workspace_unavailable", null),
+    workspace("system_open_failed", {
+      bytes: Buffer.byteLength("/maximum-task-1"),
+      non_ascii: false,
+      spaces: false,
+      location: "workspace",
+      over_limit: false,
+    }),
+    failed("metawork.feedback.submit", "InvalidBridgePayload"),
+    [
+      "bridge.wake_schedule_failed",
+      "error",
+      { origin: "internal", error: "InjectedWakeFailure" },
+    ],
+    connection("disconnected", 2),
+  ]);
   process.exit(0);
 }
 const executionFiles = (await readdir(process.argv[2])).filter((name) =>

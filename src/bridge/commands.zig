@@ -1,5 +1,7 @@
 //! Exact Renderer Bridge command identities.
 
+const std = @import("std");
+
 pub const contract_id = "metawork.renderer-bridge";
 pub const contract_revision: u32 = 1;
 
@@ -280,3 +282,6 @@ pub const product = [_][]const u8{
     delete_scheduled_task,
     recover_scheduled_task_store,
 };
+
+/// A command identity safe to retain beyond a request's lifetime and log.
+pub const Name = @Enum(u8, .exhaustive, &product, &std.simd.iota(u8, product.len));

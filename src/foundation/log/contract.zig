@@ -14,6 +14,11 @@ pub const Event = enum {
     @"log.dropped",
     @"renderer.error",
     @"bridge.display_language",
+    @"bridge.connected",
+    @"bridge.disconnected",
+    @"bridge.command_failed",
+    @"bridge.wake_schedule_failed",
+    @"workspace.open_failed",
     @"app.started",
     @"app.exited",
     @"app.shutdown_received",
@@ -38,6 +43,7 @@ fn validWord(word: []const u8) bool {
 }
 
 comptime {
+    @setEvalBranchQuota(128 * std.enums.values(Event).len);
     for (std.enums.values(Event)) |event| {
         var parts = std.mem.splitScalar(u8, @tagName(event), '.');
         if (!validWord(parts.next().?) or !validWord(parts.next() orelse "") or parts.next() != null)

@@ -58,14 +58,18 @@ test("bootstrap captures module evaluation and flushes both errors when the nati
   window.addEventListener("error", listener, { once: true });
   await vite.ssrLoadModule("/src/bootstrap.ts");
   await waitFor(() => assert(moduleRaisedError));
+  let attempts = 0;
   window.zero = {
     invoke: async (command, payload) => {
       assert.equal(command, "metawork.renderer.reportError");
+      if (++attempts === 1)
+        throw new Error("native-sdk bridge transport is unavailable");
       seen.push(payload);
       return {};
     },
   };
   await waitFor(() => assert.equal(seen.length, 2));
+  assert.equal(attempts, 3);
   assert.deepEqual(seen[0], fixture);
   assert.equal(seen[1].kind, "module");
   assert.equal(seen[1].name, "SyntaxError");
