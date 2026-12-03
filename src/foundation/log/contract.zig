@@ -2,6 +2,7 @@ const std = @import("std");
 const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
+pub const Origin = enum { internal, external_service, environment, user, unknown };
 pub const Process = enum { ui, execution, renderer };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -136,6 +137,47 @@ pub const LanguageTag = struct {
     }
 };
 
+fn lowerHex(value: []const u8) bool {
+    for (value) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+pub const OpaqueId = struct {
+    value: CheckedText,
+
+    pub fn mcpServer(id: []const u8) ?OpaqueId {
+        const prefix = "mcp-";
+        if (id.len != prefix.len + 20 or !std.mem.startsWith(u8, id, prefix) or
+            !lowerHex(id[prefix.len..])) return null;
+        return .{ .value = .init(id) };
+    }
+};
+
+pub const BuildCommit = struct {
+    value: CheckedText,
+
+    pub fn init(value: []const u8) ?BuildCommit {
+        if (value.len < 7 or value.len > 40 or !lowerHex(value)) return null;
+        return .{ .value = .init(value) };
+    }
+};
+
+pub const RendererText = struct {
+    value: CheckedText,
+    truncated: bool,
+
+    pub fn init(message: []const u8) ?RendererText {
+        const view = std.unicode.Utf8View.init(message) catch return null;
+        var it = view.iterator();
+        var end: usize = 0;
+        while (it.nextCodepoint()) |codepoint| {
+            if (codepoint < 0x20 or (codepoint >= 0x7f and codepoint <= 0x9f)) return null;
+            if (it.i <= 512) end = it.i;
+        }
+        return .{ .value = .init(message[0..end]), .truncated = end < message.len };
+    }
+};
+
 pub const Model = struct {
     id: CheckedText,
     protocol: CheckedText,
@@ -156,17 +198,30 @@ fn validId(value: []const u8, model: bool) bool {
     if (value.len == 0 or value.len > 256) return false;
     for ([_][]const u8{ "sk-", "ghp_", "github_pat_", "xoxb-" }) |prefix|
         if (std.mem.startsWith(u8, value, prefix)) return false;
-    var dotted = false;
-    for (value, 0..) |c, i| {
+    for (value) |c| {
         if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') continue;
-        // Dotted model versions (e.g. gpt-4.1) are common. A hostname
-        // or literal IPv4 address has no place in either identifier.
-        if (!model or c != '.' or i == 0 or i + 1 == value.len or
-            !std.ascii.isDigit(value[i - 1]) or !std.ascii.isDigit(value[i + 1])) return false;
-        dotted = true;
+        if (!model or (c != '.' and c != ':' and c != '/')) return false;
     }
-    if (dotted) {
-        if (std.Io.net.IpAddress.parseIp4(value, 0)) |_| return false else |_| {}
+    if (!model) return true;
+    if (value[0] == '/') return false;
+    // A model tag follows the qualified name. A slash after the colon
+    // would also admit scheme:/path or host:port/path as model IDs.
+    if (std.mem.indexOfScalar(u8, value, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, value[colon + 1 ..], '/') != null) return false;
+    }
+    const authority = value[0 .. std.mem.indexOfScalar(u8, value, '/') orelse value.len];
+    if (std.Io.net.IpAddress.parseIp6(authority, 0)) |_| return false else |_| {}
+
+    // Check the possible host before a path or port as well as a bare host.
+    const host = authority[0 .. std.mem.indexOfScalar(u8, authority, ':') orelse authority.len];
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return false;
+    if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| {
+        if (std.Io.net.IpAddress.parseIp4(host, 0)) |_| return false else |_| {}
+        const suffix = host[dot + 1 ..];
+        if (suffix.len == 0) return false;
+        for (suffix) |c| {
+            if (!std.ascii.isAlphabetic(c)) break;
+        } else return false;
     }
     return true;
 }
@@ -240,12 +295,13 @@ pub const Fields = struct {
         stream.beginObject() catch return false;
         const members = @typeInfo(@TypeOf(values)).@"struct".fields;
         if (members.len > 20) @compileError("too many log fields");
+        var truncated = marked;
         inline for (members) |field| {
             if (comptime field.name.len > 48 or std.mem.eql(u8, field.name, "truncated")) @compileError("invalid log field name");
             stream.objectField(field.name) catch return false;
-            writeValue(&stream, @field(values, field.name), cap) catch return false;
+            writeValue(&stream, @field(values, field.name), cap, &truncated) catch return false;
         }
-        if (marked) {
+        if (truncated) {
             stream.objectField("truncated") catch return false;
             stream.write(true) catch return false;
         }
@@ -254,22 +310,26 @@ pub const Fields = struct {
         return true;
     }
 
-    fn writeValue(stream: *std.json.Stringify, value: anytype, cap: usize) std.Io.Writer.Error!void {
+    fn writeValue(stream: *std.json.Stringify, value: anytype, cap: usize, truncated: *bool) std.Io.Writer.Error!void {
         const T = @TypeOf(value);
         switch (@typeInfo(T)) {
             .int, .comptime_int, .bool => try stream.write(value),
             .@"enum", .enum_literal => try writeText(stream, @tagName(value), cap),
             .error_set => try writeText(stream, @errorName(value), cap),
-            .optional => if (value) |present| try writeValue(stream, present, cap) else try stream.write(null),
+            .optional => if (value) |present| try writeValue(stream, present, cap, truncated) else try stream.write(null),
             .@"struct" => {
                 if (T == Legacy) return writeText(stream, value.value, cap);
-                if (T == Version or T == LanguageTag or T == RequestId) return writeText(stream, value.value.bytes(), cap);
+                if (T == RendererText) {
+                    truncated.* = truncated.* or value.truncated;
+                    return writeText(stream, value.value.bytes(), cap);
+                }
+                if (T == Version or T == LanguageTag or T == RequestId or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
                 if (T == PathFeatures or T == HttpSummary or T == Model) {
                     try stream.beginObject();
                     inline for (@typeInfo(T).@"struct".fields) |field| {
                         try stream.objectField(field.name);
-                        try writeValue(stream, @field(value, field.name), cap);
+                        try writeValue(stream, @field(value, field.name), cap, truncated);
                     }
                     return stream.endObject();
                 }
@@ -302,3 +362,72 @@ pub const Sink = struct {
         if (level != .debug) self.emit_log_fn(self.context, level, event, &Fields.init(values));
     }
 };
+
+test "failure origin is a closed set of JSON enum names" {
+    const names = [_][]const u8{ "internal", "external_service", "environment", "user", "unknown" };
+    try std.testing.expectEqual(names.len, std.enums.values(Origin).len);
+    for (names) |name| {
+        const origin = std.meta.stringToEnum(Origin, name).?;
+        const fields = Fields.init(.{ .origin = origin });
+        const parsed = try std.json.parseFromSlice(struct { origin: []const u8 }, std.testing.allocator, fields.json(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(name, parsed.value.origin);
+    }
+    try std.testing.expect(std.meta.stringToEnum(Origin, "other") == null);
+}
+
+test "MCP server IDs require the owner prefix and twenty lowercase hex digits" {
+    const id = "mcp-0123456789abcdefabcd";
+    try std.testing.expectEqualStrings("{\"server\":\"" ++ id ++ "\"}", Fields.init(.{ .server = OpaqueId.mcpServer(id) }).json());
+    for ([_][]const u8{ id[0 .. id.len - 1], id ++ "0", "mcp_0123456789abcdefabcd", "mcp-0123456789ABCDEFabcd", "mcp-0123456789abcdefabcg", "" }) |bad| {
+        try std.testing.expect(OpaqueId.mcpServer(bad) == null);
+    }
+}
+
+test "build commits encode abbreviated and full lowercase hex hashes" {
+    inline for (.{ "012abcd", "0123456789abcdef" ** 2 ++ "abcdef01" }) |hash| {
+        try std.testing.expectEqualStrings("{\"commit\":\"" ++ hash ++ "\"}", Fields.init(.{ .commit = BuildCommit.init(hash) }).json());
+    }
+    for ([_][]const u8{ "", "a" ** 6, "a" ** 41, "012abcD", "123456g" }) |bad| {
+        try std.testing.expect(BuildCommit.init(bad) == null);
+    }
+}
+
+test "model identifiers accept provider syntax while request IDs keep their original alphabet" {
+    for ([_][]const u8{ "openai/gpt-4.1", "qwen2.5:7b", "anthropic.claude-3-5-sonnet-20241022-v2:0", "meta-llama/llama-3.3-70b-instruct:free" }) |id| {
+        const fields = Fields.init(.{ .model = Model.init(id, .responses) });
+        const parsed = try std.json.parseFromSlice(struct { model: struct { id: []const u8, protocol: []const u8 } }, std.testing.allocator, fields.json(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(id, parsed.value.model.id);
+        try std.testing.expectEqualStrings("responses", parsed.value.model.protocol);
+        try std.testing.expect(RequestId.init(id) == null);
+    }
+    try std.testing.expect(Model.init("a" ** 256, .responses) != null);
+    for ([_][]const u8{
+        "",                   "a" ** 257,          "https://host/path", "/model", "//host/model",  "host.test:80/model",
+        "C:/Users/private",   "2001:db8::1/model", "127.0.0.1/model",   "::1",    "me@host/model", "m?query",
+        "m#frag",             "a b",               "a\tb",              "a\x00b", "sk-test",       "ghp_private",
+        "github_pat_private", "xoxb-test",
+    }) |bad| try std.testing.expect(Model.init(bad, .responses) == null);
+}
+
+test "model identifiers reject local service endpoints" {
+    try std.testing.expect(Model.init("localhost:11434/v1", .responses) == null);
+    try std.testing.expect(Model.init("build-host:8080/models", .responses) == null);
+    try std.testing.expect(Model.init("LOCALHOST:11434", .responses) == null);
+}
+
+test "model identifiers reject file URLs with a single slash" {
+    try std.testing.expect(Model.init("file:/logs/sample.log", .responses) == null);
+}
+
+test "renderer text validates the whole message and marks truncation at a UTF-8 boundary" {
+    const exact = "a" ** 509 ++ "错";
+    try std.testing.expectEqualStrings("{\"message\":\"" ++ exact ++ "\"}", Fields.init(.{ .message = RendererText.init(exact) }).json());
+    const prefix = "a" ** 511;
+    try std.testing.expectEqualStrings("{\"message\":\"" ++ prefix ++ "\",\"truncated\":true}", Fields.init(.{ .message = RendererText.init(prefix ++ "错") }).json());
+    try std.testing.expectEqualStrings("{\"message\":\"" ++ exact ++ "\",\"truncated\":true}", Fields.init(.{ .message = RendererText.init(exact ++ "a") }).json());
+    for ([_][]const u8{ "\xff", "a\xc0\x80", "\t", "\n", "\x00", "\x7f", "\u{0085}", exact ++ "\xff", exact ++ "\n" }) |bad| {
+        try std.testing.expect(RendererText.init(bad) == null);
+    }
+}
