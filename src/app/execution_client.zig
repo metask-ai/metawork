@@ -119,7 +119,7 @@ const Allocating = Error || std.mem.Allocator.Error;
 
 /// Each process's Session ids start at its generation times this, so ids a
 /// dead process handed out are never handed out again.
-pub const generation_span: u64 = 1 << 32;
+pub const generation_span = execution_host.generation_span;
 
 /// The UI pump's limits: the in-process defaults, with each Session allowed
 /// the whole pump, because the credit is granted for the pump as a whole.
@@ -432,17 +432,18 @@ pub const Owner = struct {
         }
         const complete = members.items.len == self.mcp_applied.memberList().len;
         self.mcp_mutex.unlock(self.io);
-        if (registry_generation == 0 or members.items.len == 0) return;
+        if (registry_generation == 0) return;
         if (!complete) {
-            std.log.scoped(.metawork).warn("execution process started without its MCP servers: OutOfMemory", .{});
+            generation.recordMcpReplayFailure(error.OutOfMemory);
             return;
         }
+        if (members.items.len == 0) return;
         const outcome = applyMembership(generation, registry_generation, members.items) catch |err| {
-            std.log.scoped(.metawork).warn("execution process started without its MCP servers: {s}", .{@errorName(err)});
+            generation.recordMcpReplayFailure(err);
             return;
         };
         if (outcome != .applied)
-            std.log.scoped(.metawork).warn("execution process refused its MCP servers: {s}", .{@tagName(outcome)});
+            generation.recordMcpReplayFailure(outcome);
     }
 
     /// The running process, without starting one.
@@ -468,7 +469,11 @@ pub const Owner = struct {
         const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
         const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
         self.starts_held_until_ms = now(self.io) + hold_ms;
-        std.log.scoped(.metawork).warn("execution process ended soon after starting {d} times in a row; the next start waits {d} ms", .{ self.quick_losses, hold_ms });
+        if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
+            .origin = .unknown,
+            .quick_losses = self.quick_losses,
+            .hold_ms = hold_ms,
+        });
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {
@@ -539,6 +544,41 @@ const Generation = struct {
     spawned_unix_ms: i64 = 0,
 
     fn start(owner: *Owner, number: u32) ?*Generation {
+        const start_ms = now(owner.io);
+        var failure: execution_host.StartFailure = .resource_unavailable;
+        const generation = startProcess(owner, number, &failure) orelse {
+            if (owner.options.log_sink) |sink| {
+                const origin: log.Origin = switch (failure) {
+                    .link_unavailable, .resource_unavailable => .internal,
+                    .executable_unknown, .spawn_failed, .unresponsive => .unknown,
+                    .refused => |why| switch (why) {
+                        .refused => |mismatch| switch (mismatch) {
+                            .role => .internal,
+                            .product_version, .link_revision, .core_manifest, .core_abi_revision => .environment,
+                        },
+                        .malformed_identity, .not_a_link, .violation => .internal,
+                        .peer_closed_during_handshake, .transport_failed => .unknown,
+                    },
+                };
+                sink.record(.@"error", .@"execution.start_failed", .{
+                    .process_number = number,
+                    .kind = std.meta.activeTag(failure),
+                    .refused_reason = if (failure == .refused and failure.refused == .refused) @as(?agent_link.handshake.Refusal, failure.refused.refused) else null,
+                    .link_failure = if (failure == .refused) @as(?std.meta.Tag(agent_link.Failure), std.meta.activeTag(failure.refused)) else null,
+                    .origin = origin,
+                });
+            }
+            return null;
+        };
+        if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
+            .process_number = number,
+            .pid = generation.host.pid,
+            .startup_ms = now(owner.io) - start_ms,
+        });
+        return generation;
+    }
+
+    fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
@@ -601,7 +641,7 @@ const Generation = struct {
             return null;
         };
         if (failure) |value| {
-            std.log.scoped(.metawork).warn("execution process did not start: {any}", .{value});
+            start_failure.* = value;
             self.pending.deinit();
             owner.allocator.destroy(self);
             return null;
@@ -620,7 +660,7 @@ const Generation = struct {
             owner.allocator.destroy(self);
             return null;
         };
-        self.answered_ms.store(now(owner.io), .release);
+        self.answered_ms.store(heartbeatNow(owner.io), .release);
         // A process nobody can watch is one nobody can give up on.
         self.watch = std.Thread.spawn(
             .{ .stack_size = channel.io_thread_stack_bytes },
@@ -631,6 +671,14 @@ const Generation = struct {
             return self;
         };
         return self;
+    }
+
+    fn recordMcpReplayFailure(self: *Generation, reason: anytype) void {
+        if (self.owner.options.log_sink) |sink| sink.record(.warn, .@"execution.mcp_replay_failed", .{
+            .origin = .unknown,
+            .process_number = self.number,
+            .reason = reason,
+        });
     }
 
     /// The process is gone, or is about to be: say so once.
@@ -685,6 +733,12 @@ const Generation = struct {
         // The settle hook joined the reader; anything left waiting is told
         // the link is gone.
         self.lose(.link_closed);
+        if (self.owner.options.log_sink) |sink| sink.record(.info, .@"execution.reaped", .{
+            .process_number = self.number,
+            .exit_kind = if (self.host.term) |term| @as(?std.meta.Tag(std.process.Child.Term), std.meta.activeTag(term)) else null,
+            .exit_status = self.host.exitStatus(),
+            .terminated_by_us = self.host.terminatedByUs(),
+        });
     }
 
     fn collectable(self: *Generation) bool {
@@ -828,14 +882,25 @@ fn now(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
+// This clock advances during system sleep. Keep the restart policy and wait
+// deadlines on their original awake clock.
+fn heartbeatNow(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .boot).toMilliseconds();
+}
+
 const Heartbeat = struct {
     window: execution_host.ObservationWindow,
     number: u64 = 0,
 
     const Action = union(enum) { ping: u64, lost: i64 };
 
-    fn check(self: *Heartbeat, now_ms: i64, answered_ms: i64) Action {
-        const observed_ms = self.window.elapsed(now_ms);
+    fn check(self: *Heartbeat, now_ms: i64, answered_ms: i64, log_sink: ?log.Sink) Action {
+        const observation = self.window.observe(now_ms);
+        if (observation.gap_ms) |gap| if (log_sink) |sink| sink.record(.info, .@"app.timer_gap", .{
+            .observer = .execution_heartbeat,
+            .gap_ms = gap,
+        });
+        const observed_ms = observation.elapsed_ms;
         const silent_ms = @min(observed_ms, now_ms - answered_ms);
         if (silent_ms > self.window.bound_ms) return .{ .lost = silent_ms };
         self.number += 1;
@@ -855,7 +920,7 @@ fn watchMain(self: *Generation) void {
             .clock = .awake,
         } }) catch {};
         if (self.lost.load(.acquire)) return;
-        switch (heartbeat.check(now(io), self.answered_ms.load(.acquire))) {
+        switch (heartbeat.check(heartbeatNow(io), self.answered_ms.load(.acquire), options.log_sink)) {
             .lost => |silent_ms| return self.lose(.{ .heartbeat_timeout = silent_ms }),
             .ping => |number| {
                 var bytes: [32]u8 = undefined;
@@ -909,7 +974,7 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
             var fixed = std.heap.FixedBufferAllocator.init(&storage);
             const value = try payload.decodeExact(rpc.Control, fixed.allocator(), bytes);
             switch (value) {
-                .pong => self.answered_ms.store(now(owner.io), .release),
+                .pong => self.answered_ms.store(heartbeatNow(owner.io), .release),
                 .cancel => |target| {
                     self.calls_mutex.lockUncancelable(owner.io);
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
@@ -2118,7 +2183,7 @@ fn releaseNamed(owner: *Owner, number: u32, name: u64) void {
         var value = reply;
         defer value.deinit();
         if (value.answer == .err)
-            std.log.scoped(.metawork).warn("execution process refused to release a skill catalog: {s}", .{@errorName(value.answer.err)});
+            if (owner.options.log_sink) |sink| sink.record(.warn, .@"execution.catalog_release_failed", .{ .process_number = number, .origin = .internal, .reason = value.answer.err });
     }
 }
 
@@ -2814,7 +2879,7 @@ pub const TestSupport = struct {
     pub fn killCurrent(owner: *Owner) void {
         owner.mutex.lockUncancelable(owner.io);
         defer owner.mutex.unlock(owner.io);
-        if (owner.current) |generation| _ = generation.host.terminate();
+        if (owner.current) |generation| generation.host.simulateExternalKill();
     }
 };
 
@@ -2824,26 +2889,26 @@ pub const TestSupport = struct {
 
 test "the first heartbeat after suspension pings and a subsequent pong renews the deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(1_000, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(1_000, 0, null));
     const resumed_ms = 1_000 + 2 * std.time.ms_per_hour;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms, 0, null));
     const pong_ms = resumed_ms + 2_000;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 3 }, heartbeat.check(pong_ms, pong_ms));
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 4 }, heartbeat.check(pong_ms + 5_000, pong_ms));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 3 }, heartbeat.check(pong_ms, pong_ms, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 4 }, heartbeat.check(pong_ms + 5_000, pong_ms, null));
 }
 
 test "an unanswered heartbeat after suspension costs the process one fresh deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
     const resumed_ms = 2 * std.time.ms_per_hour;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(resumed_ms, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms + 5_000, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(resumed_ms + 5_001, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(resumed_ms, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms + 5_000, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(resumed_ms + 5_001, 0, null));
 }
 
 test "continuous observation gives up an unanswered heartbeat just past the deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(5_000, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(5_001, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(5_000, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(5_001, 0, null));
 }
 
 test "the thread that takes events is the one a terminal method may not run on" {

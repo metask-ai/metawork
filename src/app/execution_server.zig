@@ -84,10 +84,6 @@ pub const cancellation_poll_ms: i64 = 50;
 /// so this bounds those threads' concurrency, never the link.
 const callback_slots: usize = 64;
 
-/// Written once when the server takes the link. The acceptance checks look
-/// for it in the executable to tell whether a build contains this file.
-pub const serving_marker = "execution half serving an Agent Runtime";
-
 /// What the composition root hands over: a Runtime made with the notifier
 /// this server supplies, and how to shut it down.
 pub const Runtime = struct {
@@ -103,6 +99,7 @@ pub const Factory = struct {
 
 pub const Options = struct {
     factory: Factory,
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     exit_deadline_ms: u64 = default_exit_deadline_ms,
     /// Tests only: wait this long before sending each event, so that a
     /// terminal not held behind its events would observably overtake them.
@@ -149,6 +146,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .allocator = link.allocator,
         .outbound = undefined,
         .callbacks = undefined,
+        .log_sink = options.log_sink,
         .registry = .{ .allocator = link.allocator, .io = link.io },
         .runtime = undefined,
         .event_delay_ms = options.event_delay_ms,
@@ -161,7 +159,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .context = self,
         .notify_fn = notifyEvents,
     }) orelse return .resource_unavailable;
-    std.log.scoped(.metawork).info(serving_marker, .{});
+    if (self.log_sink) |sink| sink.record(.info, .@"execution.serving", .{});
 
     const forwarder = std.Thread.spawn(
         .{ .stack_size = channel.io_thread_stack_bytes },
@@ -180,7 +178,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     // The link is over. From here every path ends the process, and the
     // watchdog is what bounds the one that does not end by itself. Nothing
     // will answer a callback now, so none waits for one.
-    armWatchdog(link.io, options.exit_deadline_ms);
+    armWatchdog(self, options.exit_deadline_ms);
     self.callbacks.close();
     self.leases.close(self);
     self.runtime.shutdown_fn(self.runtime.context);
@@ -192,19 +190,21 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     };
 }
 
-fn armWatchdog(io: std.Io, deadline_ms: u64) void {
+fn armWatchdog(server_state: *Server, deadline_ms: u64) void {
     const Watchdog = struct {
-        fn run(watch_io: std.Io, milliseconds: u64) void {
-            std.Io.sleep(watch_io, .fromMilliseconds(@intCast(milliseconds)), .awake) catch {};
-            hardExit(@intFromEnum(Exit.exit_deadline));
+        fn run(half: *Server, milliseconds: u64) void {
+            std.Io.sleep(half.io, .fromMilliseconds(@intCast(milliseconds)), .awake) catch {};
+            half.fail(.exit_deadline);
         }
     };
-    const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Watchdog.run, .{ io, deadline_ms }) catch
-        hardExit(@intFromEnum(Exit.exit_deadline));
+    const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Watchdog.run, .{ server_state, deadline_ms }) catch
+        server_state.fail(.exit_deadline);
     thread.detach();
 }
 
 const Server = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
+    exiting: std.atomic.Value(bool) = .init(false),
     io: std.Io,
     allocator: std.mem.Allocator,
     outbound: channel.Outbound,
@@ -237,7 +237,13 @@ const Server = struct {
     /// Ends the process for a fault on this side. The UI half reads the end
     /// of the stream, which is the one failure it handles.
     fn fail(self: *Server, exit: Exit) noreturn {
-        _ = self;
+        if (!self.exiting.swap(true, .acq_rel)) {
+            if (self.log_sink) |sink| {
+                const until = logging.deadline(self.io, 50);
+                sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
+                logging.flush(until);
+            }
+        }
         hardExit(@intFromEnum(exit));
     }
 
@@ -464,8 +470,9 @@ const Leases = struct {
 
         var leases = self.entries.valueIterator();
         while (leases.next()) |lease| {
-            half.runtime.port.releaseSkillCatalog(lease.*) catch |err|
-                logging.warn(.@"execution.catalog_release_failed", .{ .reason = err });
+            half.runtime.port.releaseSkillCatalog(lease.*) catch |err| {
+                if (half.log_sink) |sink| sink.record(.warn, .@"execution.catalog_release_failed", .{ .reason = err, .origin = .internal });
+            };
         }
         self.entries.deinit(half.allocator);
     }

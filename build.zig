@@ -811,6 +811,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app_execution_mode.optimize,
         .link_libc = bundle.link_libc,
     });
+    execution_link_fixture_module.addImport("app_execution_host", test_modules.app_execution_host);
     execution_link_fixture_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_fixture_module.addImport("app_execution_server", test_modules.app_execution_server);
     execution_link_fixture_module.addImport("metawork_agent_link", test_modules.agent_link);
@@ -1912,6 +1913,10 @@ fn wireAgentCore(
     });
     app_execution_host.addImport("metawork_agent_link", agent_link);
     app_execution_host.addImport("app_process_spawn", app_process_spawn);
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| app_execution_host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
+        app_execution_host.addCSourceFile(.{ .file = b.path("src/app/execution_host_macos.c") });
+    }
     // The execution half's server. Only a build that carries the development
     // switch imports it into the application; every other build's
     // `--execution-host` keeps answering the handshake and dropping frames.
@@ -2096,6 +2101,7 @@ fn wireAgentCore(
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     session.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
+    app_execution_server.addImport("metawork_log_contract", metawork_log_contract);
     const metawork_log_engine = b.createModule(.{
         .root_source_file = b.path("src/foundation/log/engine.zig"),
         .target = target,

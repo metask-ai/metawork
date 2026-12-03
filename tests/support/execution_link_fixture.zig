@@ -510,7 +510,7 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
 
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
-    logging.installExecution(init);
+    logging.installExecution(init, @import("app_execution_host").processNumber(flags.session_id_floor));
     if (flags.log_http_failure) try exerciseFailedHttp(init.io);
     if (flags.linger) {
         std.Io.sleep(init.io, .fromSeconds(60), .awake) catch {};
@@ -538,6 +538,7 @@ pub fn main(init: std.process.Init) !void {
     var fake: FakeRuntime = .{ .flags = flags, .io = init.io };
     const server_options: execution_server.Options = .{
         .factory = fake.factory(),
+        .log_sink = logging.sink(),
         .event_delay_ms = if (flags.slow_events) 200 else 0,
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
     };

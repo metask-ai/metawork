@@ -366,20 +366,51 @@ test "tidying up that does not finish costs the execution half its deadline, not
     const fixture = try fixturePath();
     defer allocator.free(fixture);
 
-    var host: execution_host.Host = undefined;
-    const failure = try host.start(io, allocator, matching_identity, .{}, .{
-        .explicit = &.{ fixture, "--with-runtime", "--hang-shutdown" },
-    }, test_handshake_deadline_ms);
-    if (failure) |value| {
-        std.debug.print("start failed: {any}\n", .{value});
-        return error.StartFailed;
-    }
-    defer host.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-a-directory", .data = "" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const logging = @import("app_logging");
+    const session_arg = logging.session_flag.* ++ std.fmt.bytesToHex(logging.newSession(io), .lower);
+    for ([_]bool{ true, false }) |writable| {
+        const dir_arg = try std.mem.concat(allocator, u8, &.{ logging.directory_flag, directory, if (writable) "" else "/not-a-directory" });
+        defer allocator.free(dir_arg);
+        var host: execution_host.Host = undefined;
+        const failure = try host.start(io, allocator, matching_identity, .{}, .{
+            .explicit = &.{ fixture, "--with-runtime", "--hang-shutdown", dir_arg, &session_arg },
+        }, test_handshake_deadline_ms);
+        if (failure) |value| {
+            std.debug.print("start failed: {any}\n", .{value});
+            return error.StartFailed;
+        }
+        defer host.deinit();
 
-    try std.testing.expectEqual(
-        execution_host.Stopped{ .exited = @intFromEnum(execution_mode.Exit.exit_deadline) },
-        host.stop(),
-    );
+        try std.testing.expectEqual(
+            execution_host.Stopped{ .exited = @intFromEnum(execution_mode.Exit.exit_deadline) },
+            host.stop(),
+        );
+        if (writable) {
+            var name_buf: [32]u8 = undefined;
+            const filename = try std.fmt.bufPrint(&name_buf, "execution.{d}.log", .{host.pid});
+            const contents = try tmp.dir.readFileAlloc(io, filename, allocator, .limited(64 * 1024));
+            defer allocator.free(contents);
+            var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+            var count: usize = 0;
+            while (lines.next()) |line| {
+                const row = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+                defer row.deinit();
+                const obj = row.value.object;
+                if (!std.mem.eql(u8, obj.get("event").?.string, "execution.exiting")) continue;
+                count += 1;
+                try std.testing.expectEqualStrings("error", obj.get("level").?.string);
+                const fields = obj.get("fields").?.object;
+                try std.testing.expectEqualStrings("internal", fields.get("origin").?.string);
+                try std.testing.expectEqualStrings("exit_deadline", fields.get("reason").?.string);
+            }
+            try std.testing.expectEqual(1, count);
+        }
+    }
 }
 
 test "a child that ignores end of stream is ended, and the stop returns" {
@@ -410,6 +441,8 @@ test "a child that ignores end of stream is ended, and the stop returns" {
     try std.testing.expectEqual(execution_host.Stopped.killed, host.stop());
     // The reaper has collected it: the stop joined the thread that waits.
     try std.testing.expect(host.term != null);
+    try std.testing.expect(host.terminatedByUs());
+    try std.testing.expectEqual(@as(?u32, if (builtin.os.tag == .windows) 1 else 9), host.exitStatus());
 }
 
 test "a child that stops reading with its pipe full is ended within the grace, and the stop returns" {
@@ -519,6 +552,32 @@ test "a peer built from other sources is refused, and does not keep running" {
         test_handshake_deadline_ms,
     );
     try std.testing.expect(again != null);
+}
+
+test "the execution owner records the identity mismatch of a replaced binary" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var capture: log.TestCapture = .{ .event = .@"execution.start_failed" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{fixture}, fixture_message_limits, null);
+    defer owner.deinit();
+    owner.options.identity.version = "replaced";
+    owner.options.log_sink = capture.sink();
+    try std.testing.expectError(error.DependencyUnreachable, owner.runtimePort().querySkillCatalog(.{
+        .canonical_user_home = ".",
+        .target = .management,
+    }));
+    const record = capture.snapshot();
+    try std.testing.expectEqual(1, record.count);
+    try std.testing.expectEqual(.@"error", record.level);
+    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
+    defer row.deinit();
+    const fields = row.value.object;
+    try std.testing.expectEqual(1, fields.get("process_number").?.integer);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqualStrings("refused", fields.get("kind").?.string);
+    try std.testing.expectEqualStrings("product_version", fields.get("refused_reason").?.string);
 }
 
 test "an executable that is not there is a start failure, not a hang" {
@@ -1299,7 +1358,7 @@ test "a responsive execution process survives a two-hour jump before its next he
 
         fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
             const value = io.vtable.now(context, clock);
-            if (clock == .awake and resumed.load(.acquire)) return value.addDuration(.fromSeconds(7200));
+            if (clock == .boot and resumed.load(.acquire)) return value.addDuration(.fromSeconds(7200));
             return value;
         }
 
@@ -1307,6 +1366,7 @@ test "a responsive execution process survives a two-hour jump before its next he
             resumed.store(true, .release);
         }
     };
+    var gaps: log.TestCapture = .{ .event = .@"app.timer_gap" };
     var vtable = io.vtable.*;
     vtable.now = Clock.now;
     const fixture = try fixturePath();
@@ -1319,11 +1379,13 @@ test "a responsive execution process survives a two-hour jump before its next he
         .queue_limits = .{},
         .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
         .wake = wake.notifier(),
+        .log_sink = gaps.sink(),
         .after_start = .{ .context = null, .call_fn = Clock.jump },
     });
     defer owner.deinit();
     var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
     defer control.deinit();
+    const before_start_ms = std.Io.Timestamp.now(io, .boot).toMilliseconds();
     _ = try createRunningTask(&control, "Say something short");
     // Wait for the reader to receive a pong stamped on the resumed clock.
     // The watchdog may get scheduled arbitrarily late on a busy runner.
@@ -1332,7 +1394,7 @@ test "a responsive execution process survives a two-hour jump before its next he
         defer owner.mutex.unlock(owner.io);
         break :first owner.current orelse return error.NoProcess;
     };
-    const resumed_ms = generation.started_ms + 2 * std.time.ms_per_hour;
+    const resumed_ms = before_start_ms + 2 * std.time.ms_per_hour;
     var waited: u64 = 0;
     while (generation.answered_ms.load(.acquire) < resumed_ms) : (waited += wait_tick_ms) {
         try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
@@ -1341,6 +1403,13 @@ test "a responsive execution process survives a two-hour jump before its next he
     }
     try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
     try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    const record = gaps.snapshot();
+    try std.testing.expectEqual(1, record.count);
+    try std.testing.expectEqual(.info, record.level);
+    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
+    defer row.deinit();
+    try std.testing.expect(row.value.object.get("gap_ms").?.integer >= 2 * std.time.ms_per_hour);
+    try std.testing.expectEqualStrings("execution_heartbeat", row.value.object.get("observer").?.string);
 }
 
 test "a process that stops answering is given up within the deadline, and a call waiting on it returns" {
@@ -1561,6 +1630,8 @@ test "a process that dies on every start is not started again on every ask" {
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--no-runtime" }, fixture_message_limits, null);
+    var holds: log.TestCapture = .{ .event = .@"execution.start_held" };
+    owner.options.log_sink = holds.sink();
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1599,6 +1670,14 @@ test "a process that dies on every start is not started again on every ask" {
     try std.testing.expect(owner.started >= 3);
     try std.testing.expect(owner.started <= 5);
     try std.testing.expect(asks > 50);
+    const record = holds.snapshot();
+    try std.testing.expect(record.count > 0 and record.count <= owner.started);
+    try std.testing.expectEqual(.warn, record.level);
+    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
+    defer row.deinit();
+    try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
+    try std.testing.expect(row.value.object.get("quick_losses").?.integer >= 3);
+    try std.testing.expect(row.value.object.get("hold_ms").?.integer >= 2000);
 }
 
 // ---------------------------------------------------------------------------
@@ -2288,7 +2367,5 @@ test "a child the reaper has collected is not signalled: its pid may already nam
         if (waited >= wait_limit_ms) return error.NeverReaped;
         try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
     }
-    // On Windows the host ends the child through its own duplicate of the
-    // process handle, which no other process can come to name.
-    try std.testing.expectEqual(builtin.os.tag == .windows, host.terminate());
+    try std.testing.expect(!host.terminate());
 }
