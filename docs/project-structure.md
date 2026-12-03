@@ -64,11 +64,11 @@ React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、
 | `tests/support/`                 | test-only fake 与 fixture，不形成产品 owner                   |
 | `tests/fixtures/`                | 由测试或 probe 启动的外部进程与协议 fixture，不形成产品 owner |
 | `scripts/`                       | 工程编排、回归和 artifact 工具，不形成产品协议                |
-| `build_support/`                 | 正式 build graph helper、AgentCore verifier 与 target lock    |
+| `build_support/`                 | 正式 build graph helper 与 AgentCore 链接配置    |
 | `packaging/`                     | 平台分发输入；具体合同归平台分发文档                          |
 | `assets/`                        | 品牌与平台用途源资产；语义归 UI 与平台分发文档                |
 
-生成目录、缓存、stage、candidate consumer 和临时 probe 不是源码 root，也不得成为依赖真源。canonical `.agentcore/bundles/<target-id>` 是已验证的外部依赖 stage；正式产品只有 Agent module 可以消费其中的官方 SDK。
+生成目录、缓存和临时 probe 不是源码 root。正式产品只有 Agent module 可以消费 npm 平台包内的官方 SDK。
 
 ## 3. Native 依赖方向
 

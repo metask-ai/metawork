@@ -24,6 +24,8 @@ Agent 按官方 SDK 的 borrowed/owned memory、callback、status/result 和 rel
 
 升级必须保留既有产品历史与 checkpoint。使用上一版 Core 导出的非空原始 checkpoint，交给新版官方 restore，核对 Session identity、运行及 checkpoint 元数据，再实际执行一轮证明旧 Conversation 被消费。不能以空 Session 恢复替代；失败时保留原始 bytes 并明确报错，不解析、改写 checkpoint 或静默创建空 Conversation。
 
-跨版本验收使用同一套恢复探针，分别按旧版和新版的 lock stage 本机 bundle。先在旧版设置 `METAWORK_CHECKPOINT_EXPORT` 为绝对路径，运行 `node scripts/run-agentcore-restore-probe.mjs --staged`。再在新版设置 `METAWORK_CHECKPOINT_RESTORE` 为同一路径，运行同一命令。保留原始 checkpoint 及同名的 `.json` 身份记录。探针用本地 Provider 触发 Glob、Grep，核对恢复后的下一次请求包含旧工具调用、对应结果和新输入。
+跨版本验收使用同一套恢复探针，在旧、新 checkout 中分别执行 `npm ci` 安装对应的 Core。先在旧版设置 `METAWORK_CHECKPOINT_EXPORT` 为绝对路径，运行 `node scripts/run-agentcore-restore-probe.mjs`。再在新版设置 `METAWORK_CHECKPOINT_RESTORE` 为同一路径，运行同一命令。若旧 checkout 的探针参数不同，导出时遵循该版本的验收命令。保留原始 checkpoint 及同名的 `.json` 身份记录。探针用本地 Provider 触发 Glob、Grep，核对恢复后的下一次请求包含旧工具调用、对应结果和新输入。
+
+未发布的 Core 构建在 AgentCore 仓库中验证。MetaWork 探针使用本机已安装的 npm 平台包。
 
 接受产物须验证官方 SDK 的 discovery/link/run、required table/entry/layout/reserved fields、callback identity 与 ownership，以及 operation-specific status/result 的拒绝路径；probe 前后产物内容保持不变。具体用例、命令和平台矩阵由[验证规范](validation.md)维护；没有对应 exact artifact 或跳过真实 AgentCore 调用不能报告通过。

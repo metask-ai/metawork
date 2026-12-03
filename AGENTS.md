@@ -19,7 +19,7 @@
 | module root、目录 owner 与代码依赖映射 | [工程结构与所有权](docs/project-structure.md) |
 | MetaWork 对 AgentCore Session、工具、Skill、Permission 与生命周期的产品消费 | [AgentCore 集成契约](docs/agentcore-integration.md) |
 | AgentCore binary ABI 与 bundle 接受语义 | [AgentCore ABI v1 合同](docs/agentcore-abi-v1.md) |
-| AgentCore target-specific exact artifact identity | `build_support/agentcore-bundle.*.lock.json` |
+| AgentCore target-specific exact artifact identity | `package-lock.json` |
 | Agent-owned Completion、Provider codec、Transport 与取消 | [Completion 架构](docs/completion-architecture.md) |
 | Storage SQL contract、backend、limits、migration 与 lifecycle | [Storage 架构](docs/storage-architecture.md) |
 | 跨平台发布顺序、正式产物交付与更新清单发布 | [发布流程](docs/release.md) |
@@ -72,4 +72,4 @@
 - lifecycle、真实 ProductDelivery 或 AgentCore 调用链：运行对应 lifecycle/vertical；只有存在独立平台失败模式时才追加平台验证。
 - 不因修改 `build.zig`、脚本名或 lock 路径机械扩大平台矩阵；若错误会在下一次 build/test 中平台无差异地 fail closed，当前平台验证即可。
 
-标准命令、平台矩阵和长期证据规则以 [验证规范](docs/validation.md) 为准。缺少 canonical staged bundle 时必须明确失败，不能跳过 AgentCore 用例后报告成功。
+标准命令、平台矩阵和长期证据规则以 [验证规范](docs/validation.md) 为准。缺少目标的 AgentCore npm 平台包 时必须明确失败，不能跳过 AgentCore 用例后报告成功。

@@ -13,13 +13,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
-import {
-  defaultAgentCoreTargetId,
-  loadLockedAgentCoreManifest,
-  readAgentCoreBundleTargetId,
-  stagedAgentCoreBundleRoot,
-  validateAgentCoreBundle,
-} from "./agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
   protocolTextSse,
   protocolToolSse,
@@ -30,24 +24,10 @@ const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-const [mode] = process.argv.slice(2);
-if (process.argv.length > 3 || (mode !== undefined && mode !== "--staged"))
-  throw new Error(
-    "usage: node scripts/run-agentcore-restore-probe.mjs [--staged]",
-  );
-const bundleRoot =
-  mode === "--staged"
-    ? stagedAgentCoreBundleRoot(repositoryRoot, defaultAgentCoreTargetId())
-    : process.env.AGENTCORE_BUNDLE_ROOT;
-if (!bundleRoot)
-  throw new Error("AGENTCORE_BUNDLE_ROOT is required for the candidate probe");
+if (process.argv.length !== 2)
+  throw new Error("usage: node scripts/run-agentcore-restore-probe.mjs");
+const bundle = await resolveAgentCorePackage(repositoryRoot);
 
-const targetId = await readAgentCoreBundleTargetId(bundleRoot);
-const lock = await loadLockedAgentCoreManifest(repositoryRoot, targetId);
-const bundle = await validateAgentCoreBundle(bundleRoot, {
-  expectedManifest: lock.manifest,
-  expectedManifestBytes: lock.bytes,
-});
 console.log(
   `verified AgentCore ${bundle.manifest.version} ABI ${bundle.manifest.contract.binary_abi_version} revision ${bundle.manifest.contract.binary_abi_revision}`,
 );
@@ -215,10 +195,6 @@ pub fn build(b: *std.Build) void {
       env: { ...process.env, METAWORK_RESTORE_WORKSPACE: workspace },
     },
   );
-  await validateAgentCoreBundle(bundle.root, {
-    expectedManifest: lock.manifest,
-    expectedManifestBytes: lock.bytes,
-  });
   if (requestError) throw requestError;
   assert.equal(
     requestCount,

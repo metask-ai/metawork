@@ -76,10 +76,10 @@ npm run package:windows
 
 宿主平台包随 `npm ci` 安装。交叉构建前另执行 `npm run deps:target -- <target-id>`，例如在 Apple Silicon 上构建 Intel 版本时指定 `x86_64-macos`。旧版留下的 AgentCore 隐藏暂存目录可以手动删除。升级流程见[官方发布来源与手动更新](docs/agentcore-abi-v1.md#11-官方发布来源与手动更新)。
 
-需要验证尚未 stage 的 candidate 时运行：
+运行本机恢复探针：
 
 ```bash
-AGENTCORE_BUNDLE_ROOT=/absolute/path/to/bundle node scripts/run-agentcore-restore-probe.mjs
+node scripts/run-agentcore-restore-probe.mjs
 ```
 
 产品集成规则见 [AgentCore 集成契约](docs/agentcore-integration.md)。

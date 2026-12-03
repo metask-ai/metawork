@@ -14,64 +14,23 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
-import {
-  defaultAgentCoreTargetId,
-  loadLockedAgentCoreManifest,
-  readAgentCoreBundleTargetId,
-  stagedAgentCoreBundleRoot,
-  validateAgentCoreBundle,
-} from "./agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { runChild } from "./run-child-process.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-const [mode] = process.argv.slice(2);
-if (process.argv.length > 3 || (mode !== undefined && mode !== "--staged"))
-  throw new Error(
-    "usage: node scripts/run-agentcore-permission-probe.mjs [--staged]",
-  );
-
-const bundleRoot =
-  mode === "--staged"
-    ? stagedAgentCoreBundleRoot(repositoryRoot, defaultAgentCoreTargetId())
-    : process.env.AGENTCORE_BUNDLE_ROOT;
-if (!bundleRoot)
-  throw new Error("AGENTCORE_BUNDLE_ROOT is required for the candidate probe");
-
-const targetId = await readAgentCoreBundleTargetId(bundleRoot);
-const lock = await loadLockedAgentCoreManifest(repositoryRoot, targetId);
-const bundle = await validateAgentCoreBundle(bundleRoot, {
-  expectedManifest: lock.manifest,
-  expectedManifestBytes: lock.bytes,
-});
-const supportedTargetIds =
-  process.platform === "win32"
-    ? process.arch === "arm64"
-      ? ["aarch64-windows-msvc", "x86_64-windows-msvc"]
-      : process.arch === "x64"
-        ? ["x86_64-windows-msvc"]
-        : []
-    : process.platform === "darwin"
-      ? process.arch === "arm64"
-        ? ["aarch64-macos", "x86_64-macos"]
-        : process.arch === "x64"
-          ? ["x86_64-macos"]
-          : []
-      : [];
-if (!supportedTargetIds.includes(targetId))
-  throw new Error(
-    `permission probe cannot execute ${bundle.target} on ${process.platform}/${process.arch}`,
-  );
-
+if (process.argv.length !== 2)
+  throw new Error("usage: node scripts/run-agentcore-permission-probe.mjs");
+const bundle = await resolveAgentCorePackage(repositoryRoot);
 const scratch = await realpath(
   await mkdtemp(path.join(tmpdir(), "metawork-agentcore-permission-probe-")),
 );
 const workspace = path.join(scratch, "workspace");
 const outside = await realpath(
   await mkdtemp(
-    path.join(repositoryRoot, ".agentcore-permission-probe-outside-"),
+    path.join(repositoryRoot, ".metawork-permission-probe-outside-"),
   ),
 );
 await mkdir(path.join(workspace, ".git"), { recursive: true });
@@ -742,10 +701,6 @@ pub fn build(b: *std.Build) void {
     throw new Error(
       `accept_edits did not apply the in-workspace Edit effect: ${JSON.stringify(edited)}`,
     );
-  await validateAgentCoreBundle(bundle.root, {
-    expectedManifest: lock.manifest,
-    expectedManifestBytes: lock.bytes,
-  });
   console.log(
     `AgentCore permission probe passed: ${bundle.manifest.version} ABI ${bundle.manifest.contract.binary_abi_version} revision ${bundle.manifest.contract.binary_abi_revision}, provider_requests=${requestCount}`,
   );

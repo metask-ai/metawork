@@ -15,42 +15,20 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
-import {
-  defaultAgentCoreTargetId,
-  loadLockedAgentCoreManifest,
-  readAgentCoreBundleTargetId,
-  stagedAgentCoreBundleRoot,
-  validateAgentCoreBundle,
-} from "./agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { runChild } from "./run-child-process.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-const [mode, hostFlag] = process.argv.slice(2);
-const hostMode = hostFlag === "--host";
-if (
-  process.argv.length > 4 ||
-  (mode !== undefined && mode !== "--staged") ||
-  (hostFlag !== undefined && (!hostMode || mode !== "--staged"))
-)
+const [flag] = process.argv.slice(2);
+if (process.argv.length > 3 || (flag !== undefined && flag !== "--host"))
   throw new Error(
-    "usage: node scripts/run-agentcore-provider-test.mjs [--staged [--host]]",
+    "usage: node scripts/run-agentcore-provider-test.mjs [--host]",
   );
-const bundleRoot =
-  mode === "--staged"
-    ? stagedAgentCoreBundleRoot(repositoryRoot, defaultAgentCoreTargetId())
-    : process.env.AGENTCORE_BUNDLE_ROOT;
-if (!bundleRoot)
-  throw new Error("AGENTCORE_BUNDLE_ROOT is required for the candidate bundle");
-
-const targetId = await readAgentCoreBundleTargetId(bundleRoot);
-const lock = await loadLockedAgentCoreManifest(repositoryRoot, targetId);
-const bundle = await validateAgentCoreBundle(bundleRoot, {
-  expectedManifest: lock.manifest,
-  expectedManifestBytes: lock.bytes,
-});
+const hostMode = flag === "--host";
+const bundle = await resolveAgentCorePackage(repositoryRoot);
 
 const providers = [
   {
