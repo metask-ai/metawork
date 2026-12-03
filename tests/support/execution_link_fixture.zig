@@ -28,6 +28,9 @@
 //!   * `--large-messages` -- request and response limits of 4 MiB.
 //!   * `--hang-shutdown` -- the Runtime's shutdown never returns, so only the
 //!     exit deadline can end the process.
+//!   * `--expect-core-destroy` -- require successful shutdown and one fake
+//!     Core Runtime destroy before reporting a clean exit.
+//!   * `--fail-catalog-release` -- the fake Core fails its first catalog release.
 //!   * `--session-id-floor=<n>` -- as the application passes it.
 //!   * `--exercise-effects` -- when a Run prepared with file delivery, image
 //!     or video effects is cancelled, use each the way the tools do first,
@@ -104,6 +107,8 @@ const Flags = struct {
     checkpoint_bytes: ?usize = null,
     large_messages: bool = false,
     hang_shutdown: bool = false,
+    expect_core_destroy: bool = false,
+    fail_catalog_release: bool = false,
     exercise_mcp: bool = false,
     no_runtime: bool = false,
     exercise_effects: bool = false,
@@ -132,6 +137,8 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
         if (std.mem.eql(u8, argument, large_messages_flag)) flags.large_messages = true;
         if (std.mem.eql(u8, argument, hang_shutdown_flag)) flags.hang_shutdown = true;
+        if (std.mem.eql(u8, argument, "--expect-core-destroy")) flags.expect_core_destroy = true;
+        if (std.mem.eql(u8, argument, "--fail-catalog-release")) flags.fail_catalog_release = true;
         if (std.mem.eql(u8, argument, exercise_mcp_flag)) flags.exercise_mcp = true;
         if (std.mem.eql(u8, argument, no_runtime_flag)) flags.no_runtime = true;
         if (std.mem.eql(u8, argument, exercise_effects_flag)) flags.exercise_effects = true;
@@ -173,6 +180,7 @@ const FakeRuntime = struct {
     flags: Flags,
     io: std.Io,
     runtime: ?*agent.Runtime = null,
+    shutdown_error: ?agent.Error = null,
 
     fn factory(self: *FakeRuntime) execution_server.Factory {
         return .{ .context = self, .create_fn = create };
@@ -213,6 +221,7 @@ const FakeRuntime = struct {
         else
             lifecycle_fixture.createTestRuntime(limits) catch return null;
         self.runtime = runtime;
+        if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
         if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
             exercising_vtable = runtime_port.vtable.*;
@@ -460,7 +469,9 @@ const FakeRuntime = struct {
             var never: std.Io.Event = .unset;
             never.waitUncancelable(lifecycle_fixture.fixtureIo());
         }
-        self.runtime.?.shutdown() catch {};
+        self.runtime.?.shutdown() catch |err| {
+            self.shutdown_error = err;
+        };
     }
 };
 
@@ -549,6 +560,14 @@ pub fn main(init: std.process.Init) !void {
         std.Io.sleep(init.io, .fromSeconds(1), .awake) catch {};
     };
     logging.finish(exit, logging.deadline(init.io, 50));
+    if (flags.expect_core_destroy) {
+        const destroys = lifecycle_fixture.fake_core.runtime_destroyed;
+        if (fake.shutdown_error) |err| {
+            std.debug.print("Runtime.shutdown: {s}, Core destroys: {d}\n", .{ @errorName(err), destroys });
+            return err;
+        }
+        if (destroys != 1) return error.ExpectedOneCoreDestroy;
+    }
     if (flags.with_runtime) execution_server.hardExit(@intFromEnum(exit));
     std.process.exit(@intFromEnum(exit));
 }

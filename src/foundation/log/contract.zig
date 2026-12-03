@@ -19,6 +19,7 @@ pub const Event = enum {
     @"app.tray_command",
     @"app.window_created",
     @"app.window_closed",
+    @"execution.catalog_release_failed",
 };
 
 fn validWord(word: []const u8) bool {

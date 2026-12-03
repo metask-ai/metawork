@@ -141,6 +141,10 @@ pub fn record(comptime event: log.Event, values: anytype) void {
     if (installed.load(.acquire)) engine.sink().record(.info, event, values);
 }
 
+pub fn warn(comptime event: log.Event, values: anytype) void {
+    if (installed.load(.acquire)) engine.sink().record(.warn, event, values);
+}
+
 pub fn deadline(io: std.Io, ms: u64) std.Io.Clock.Timestamp {
     return .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) });
 }

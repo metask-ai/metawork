@@ -285,6 +285,77 @@ test "the execution half answers a call from its own Runtime" {
     );
 }
 
+test "ending the link releases outstanding skill catalog leases before Core destroy" {
+    try expectCatalogShutdown(false);
+}
+
+test "a catalog release failure is logged and the remaining leases are returned" {
+    try expectCatalogShutdown(true);
+}
+
+fn expectCatalogShutdown(fail_release: bool) !void {
+    const logging = @import("app_logging");
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    const dir_arg = try std.mem.concat(allocator, u8, &.{ logging.directory_flag, root });
+    defer allocator.free(dir_arg);
+    const session_arg = logging.session_flag.* ++ std.fmt.bytesToHex(logging.newSession(io), .lower);
+    const args = [_][]const u8{ fixture, "--with-runtime", "--expect-core-destroy", dir_arg, &session_arg, "--fail-catalog-release" };
+    const spawn_args = if (fail_release) &args else args[0 .. args.len - 1];
+    var host: execution_host.Host = undefined;
+    if (try host.start(io, allocator, matching_identity, .{}, .{ .explicit = spawn_args }, test_handshake_deadline_ms) != null)
+        return error.StartFailed;
+    defer host.deinit();
+
+    const request = try agent_link.rpc.encodeRequest(.query_skill_catalog, allocator, 0, .{
+        .canonical_user_home = root,
+        .target = .management,
+        .additional_sources = &.{},
+        .default_source_priority = 0,
+    });
+    defer allocator.free(request);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var leases: [2]u64 = undefined;
+    for (&leases, 1..) |*lease, correlation| {
+        try std.testing.expectEqual(.queued, try host.outbound.submitWaiting(.request, correlation, request));
+        var buffer: [4096]u8 = undefined;
+        const frame = try readFrame(&host, &buffer);
+        try std.testing.expectEqual(.response, frame.kind);
+        try std.testing.expectEqual(correlation, frame.correlation);
+        const answer = try agent_link.rpc.decodeResponse(.query_skill_catalog, arena.allocator(), frame.payload);
+        lease.* = switch (answer) {
+            .ok => |value| value.lease,
+            .err => |err| return err,
+        };
+    }
+    try std.testing.expect(leases[0] != leases[1]);
+    try std.testing.expectEqual(
+        execution_host.Stopped{ .exited = @intFromEnum(execution_mode.Exit.link_closed) },
+        host.stop(),
+    );
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "execution.{d}.log", .{host.pid});
+    const contents = try tmp.dir.readFileAlloc(io, name, allocator, .limited(64 * 1024));
+    defer allocator.free(contents);
+    var warnings: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSlice(std.json.Value, arena.allocator(), line, .{});
+        const fields = row.value.object;
+        if (!std.mem.eql(u8, fields.get("event").?.string, "execution.catalog_release_failed")) continue;
+        try std.testing.expectEqualStrings("warn", fields.get("level").?.string);
+        try std.testing.expectEqualStrings("CatalogReleaseFailed", fields.get("fields").?.object.get("reason").?.string);
+        warnings += 1;
+    }
+    try std.testing.expectEqual(@intFromBool(fail_release), warnings);
+}
+
 test "tidying up that does not finish costs the execution half its deadline, not its exit" {
     // Nothing the UI half holds can keep this process alive once the link
     // has ended: a Runtime whose shutdown never returns is the stand-in for
