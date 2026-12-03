@@ -10,6 +10,7 @@ import {
 } from "../../components/FileMenu.tsx";
 import { contextMenuProps } from "../../components/ui/context-menu-anchor.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
 type DirectoryState = { state: "loading" } | WorkspaceDirectory;
@@ -245,7 +246,11 @@ function FileTree({
                 <span className="task-panel-tree-chevron" data-expanded={open}>
                   {folder && <Icon name="chevron-right" />}
                 </span>
-                <Icon name={folder ? "workspace" : "skill-file"} />
+                {folder ? (
+                  <Icon name={open ? "folder-open" : "workspace"} />
+                ) : (
+                  <FileTypeIcon name={entry.name} />
+                )}
                 <span className="task-panel-tree-name">{entry.name}</span>
               </button>
               {folder && open && (

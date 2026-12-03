@@ -1404,6 +1404,7 @@ export const zhCN: Record<MessageId, string> = {
   "task_panel.empty": "从对话中打开文件或审查更改。",
   "task_panel.tabs": "已打开的内容",
   "task_panel.file_tree": "工作区文件",
+  "task_panel.resize_file_tree": "调整文件树宽度",
   "task_panel.directory_unavailable": "选择工作区可用的任务以浏览文件。",
   "task_panel.directory_empty": "没有可浏览的文件。",
   "task_panel.directory_truncated": "此文件夹超过浏览上限，部分条目未显示。",

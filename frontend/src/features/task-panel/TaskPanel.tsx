@@ -3,10 +3,13 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Tooltip } from "../../components/ui/tooltip.tsx";
+import { ResizableSeparator } from "../../components/ui/ResizableSeparator.tsx";
+import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import {
   FileMenuScope,
@@ -123,6 +126,37 @@ function TaskPanelFrame({
   const [focusedTabId, setFocusedTabId] = useState(activeTabId);
   const tabList = useRef<HTMLDivElement | null>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
+  const body = useRef<HTMLDivElement>(null);
+  const [bodyWidth, setBodyWidth] = useState(600);
+  const [fileTreeWidth, setFileTreeWidth] = useState(200);
+  const [resizingTree, setResizingTree] = useState(false);
+  const treeMaximum = Math.min(480, Math.floor(bodyWidth * 0.6));
+  const treeMinimum = Math.min(132, treeMaximum);
+  const treeWidth = Math.min(treeMaximum, Math.max(treeMinimum, fileTreeWidth));
+
+  useEffect(() => {
+    if (!fileTreeOpen) setResizingTree(false);
+  }, [fileTreeOpen]);
+
+  useLayoutEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.getBoundingClientRect().width;
+      if (width > 0) setBodyWidth(width);
+    };
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    observer?.observe(element);
+    window.addEventListener("resize", measure);
+    measure();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
 
   function revealTab(tabId: string) {
     const list = tabList.current;
@@ -230,9 +264,15 @@ function TaskPanelFrame({
                       moveTabFocus(tab.tabId, event.key);
                     }}
                   >
-                    <Icon
-                      name={tab.kind === "review" ? "file-diff" : "skill-file"}
-                    />
+                    {"displayPath" in tab ? (
+                      <FileTypeIcon name={tab.displayPath} />
+                    ) : (
+                      <Icon
+                        name={
+                          tab.kind === "review" ? "file-diff" : "skill-file"
+                        }
+                      />
+                    )}
                     <span>{label}</span>
                   </button>
                   <button
@@ -288,7 +328,12 @@ function TaskPanelFrame({
           )}
         </div>
       </header>
-      <div className="task-panel-body">
+      <div
+        ref={body}
+        className="task-panel-body"
+        data-resizing-tree={resizingTree}
+        style={{ "--file-tree-width": `${treeWidth}px` } as CSSProperties}
+      >
         {activeTabId ? (
           <div
             id="task-panel-tabpanel"
@@ -301,7 +346,27 @@ function TaskPanelFrame({
         ) : (
           <div className="task-panel-content">{children}</div>
         )}
-        {fileTreeOpen && (
+        <div
+          className="task-panel-file-tree-slot"
+          data-open={fileTreeOpen}
+          aria-hidden={!fileTreeOpen}
+          inert={!fileTreeOpen}
+        >
+          {fileTreeOpen && (
+            <ResizableSeparator
+              className="task-panel-tree-resize-handle"
+              label={t("task_panel.resize_file_tree")}
+              value={treeWidth}
+              minimum={treeMinimum}
+              maximum={treeMaximum}
+              step={16}
+              reverse
+              onChange={setFileTreeWidth}
+              onCommit={setFileTreeWidth}
+              onResizeStart={() => setResizingTree(true)}
+              onResizeEnd={() => setResizingTree(false)}
+            />
+          )}
           <aside
             id="task-panel-file-tree"
             className="task-panel-file-tree"
@@ -313,7 +378,7 @@ function TaskPanelFrame({
             </h3>
             {fileTree}
           </aside>
-        )}
+        </div>
       </div>
     </div>
   );
