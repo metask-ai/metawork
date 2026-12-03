@@ -174,7 +174,7 @@ export function AccountIdentity({
             <Tooltip.Root>
               <Tooltip.Trigger
                 type="button"
-                className="account-update-trigger"
+                className="account-update-trigger focus-ring"
                 aria-label={t("updates.open", {
                   version: updates.latestVersion!,
                 })}
@@ -185,7 +185,8 @@ export function AccountIdentity({
                   choose(() => setAboutOpen(true));
                 }}
               >
-                <Icon name="update-available" />
+                <Icon name="download" />
+                <span>{t("updates.badge")}</span>
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Positioner side="right">

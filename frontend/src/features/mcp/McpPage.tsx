@@ -1,3 +1,8 @@
+import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
+import {
+  PluginNavigation,
+  type PluginNavigationState,
+} from "../plugins/PluginNavigation.tsx";
 import {
   McpInstallationCard,
   type McpInstallationActions,
@@ -230,7 +235,7 @@ function McpServerRow({
           <Icon name={serverStateIcon(server, applying)} />
         </span>
         <span className="mcp-server-identity">
-          <strong>{server.displayName}</strong>
+          <strong title={server.displayName}>{server.displayName}</strong>
           <span>
             {t(`mcp.transport.${server.transport}`)} ·{" "}
             {t(`mcp.auth.${server.authMode}`)}
@@ -490,6 +495,7 @@ function McpSecretInput({
 
 export function McpPage({
   management,
+  pluginNavigation,
   installationOperations = [],
   onCancelInstallation,
   onCaptureInstallation,
@@ -515,6 +521,7 @@ export function McpPage({
   onRefresh,
 }: {
   management: McpManagementView;
+  pluginNavigation?: PluginNavigationState;
   installationOperations?: McpInstallationOperation[];
   onCancelInstallation?: McpInstallationActions["onCancelInstallation"];
   onCaptureInstallation?: McpInstallationActions["onCaptureInstallation"];
@@ -1338,14 +1345,23 @@ export function McpPage({
     }
   }
 
-  function renderGroup(label: string, servers: McpServer[]) {
+  function renderGroup(
+    label: string,
+    servers: McpServer[],
+    showHeading = true,
+  ) {
     if (servers.length === 0) return null;
     return (
-      <section className="mcp-group">
-        <header>
-          <h2>{label}</h2>
-          <span>{servers.length}</span>
-        </header>
+      <section
+        className={showHeading ? "mcp-group" : "mcp-group mcp-group-unlabelled"}
+        aria-label={label}
+      >
+        {showHeading && (
+          <header>
+            <h2>{label}</h2>
+            <span>{servers.length}</span>
+          </header>
+        )}
         <ul className="mcp-server-list">
           {servers.map((server) => (
             <McpServerRow
@@ -1907,18 +1923,31 @@ export function McpPage({
   );
 
   return (
-    <section className="mcp-page" aria-labelledby="mcp-title">
+    <section
+      className="mcp-page"
+      data-plugins={pluginNavigation ? "true" : undefined}
+      aria-labelledby="mcp-title"
+    >
       <>
         <div className="mcp-page-inner">
           <header className="mcp-header">
             <div>
               <h1 id="mcp-title" ref={title} tabIndex={-1}>
-                {t("mcp.title")}
+                {t(pluginNavigation ? "plugins.title" : "mcp.title")}
               </h1>
-              <p>{t("mcp.subtitle")}</p>
+              <p>{t(pluginNavigation ? "plugins.subtitle" : "mcp.subtitle")}</p>
             </div>
             {!unavailable && !frozenWithoutDesired && (
               <div className="mcp-header-actions">
+                {pluginNavigation && (
+                  <HeaderSearchInput
+                    label={t("plugins.search")}
+                    clearLabel={t("mcp.clear_search")}
+                    value={query}
+                    onChange={onQuery}
+                  />
+                )}
+
                 {!empty && (
                   <>
                     <Button
@@ -1933,12 +1962,14 @@ export function McpPage({
                     >
                       <Icon name="refresh" />
                     </Button>
-                    <HeaderSearch
-                      label={t("mcp.search_placeholder")}
-                      clearLabel={t("mcp.clear_search")}
-                      value={query}
-                      onChange={onQuery}
-                    />
+                    {!pluginNavigation && (
+                      <HeaderSearch
+                        label={t("mcp.search_placeholder")}
+                        clearLabel={t("mcp.clear_search")}
+                        value={query}
+                        onChange={onQuery}
+                      />
+                    )}
                   </>
                 )}
                 <Button
@@ -1950,11 +1981,12 @@ export function McpPage({
                   onClick={(event) => openAdd(event.currentTarget)}
                 >
                   <Icon name="plus" />
-                  {t("mcp.add.action")}
+                  {t(pluginNavigation ? "plugins.add" : "mcp.add.action")}
                 </Button>
               </div>
             )}
           </header>
+          {pluginNavigation && <PluginNavigation {...pluginNavigation} />}
 
           {installationOperations
             .filter(
@@ -2006,8 +2038,8 @@ export function McpPage({
           ) : (
             <div className="mcp-groups">
               {renderGroup(t("mcp.section.attention"), attention)}
-              {renderGroup(t("mcp.section.available"), available)}
-              {renderGroup(t("mcp.section.disabled"), disabledServers)}
+              {renderGroup(t("mcp.section.available"), available, false)}
+              {renderGroup(t("mcp.section.disabled"), disabledServers, false)}
             </div>
           )}
         </div>

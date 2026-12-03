@@ -85,6 +85,12 @@ export function TaskList({
 }) {
   const { locale, t } = useI18n();
   const projectListId = useId();
+  const recentListId = useId();
+  const [recentCollapsed, setRecentCollapsed] = useState(
+    () =>
+      readLocalPreference("metawork.panel.workspaces.recentCollapsed") ===
+      "true",
+  );
   const draggedTask = useRef<string | null>(null);
   const menuSourceTask = useRef<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null | undefined>(
@@ -364,7 +370,7 @@ export function TaskList({
         </section>
       )}
       <div
-        className="task-list-heading"
+        className="task-list-heading task-recent-heading"
         data-drop-target={dropTarget === null}
         onDragOver={(event) => dragOver(event, null)}
         onDrop={(event) => dropProject(event, null)}
@@ -375,18 +381,42 @@ export function TaskList({
             count: visibleTaskCount,
           })}
         </span>
+        <button
+          type="button"
+          className="icon-button focus-ring"
+          aria-label={t(
+            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
+          )}
+          title={t(
+            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
+          )}
+          aria-expanded={!recentCollapsed}
+          aria-controls={recentListId}
+          onClick={() => {
+            const collapsed = !recentCollapsed;
+            setRecentCollapsed(collapsed);
+            writeLocalPreference(
+              "metawork.panel.workspaces.recentCollapsed",
+              String(collapsed),
+            );
+          }}
+        >
+          <Icon name="chevron" />
+        </button>
       </div>
-      {visibleTasks.map((task) => renderTask(task, true))}
-      {visibleTaskCount === 0 && (
-        <p className="task-list-empty">
-          {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}
-        </p>
-      )}
-      {retainedTaskCount > 0 && (
-        <p className="task-list-empty">
-          {t("task.history_retained", { count: retainedTaskCount })}
-        </p>
-      )}
+      <div id={recentListId} hidden={recentCollapsed}>
+        {visibleTasks.map((task) => renderTask(task, true))}
+        {visibleTaskCount === 0 && (
+          <p className="task-list-empty">
+            {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}
+          </p>
+        )}
+        {retainedTaskCount > 0 && (
+          <p className="task-list-empty">
+            {t("task.history_retained", { count: retainedTaskCount })}
+          </p>
+        )}
+      </div>
       {onSetProject && (
         <Dialog.Root
           open={Boolean(projectTask && projectTarget?.open)}

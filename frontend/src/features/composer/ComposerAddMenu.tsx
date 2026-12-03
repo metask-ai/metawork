@@ -1,3 +1,4 @@
+import { SkillOptionContent } from "./SkillOptionContent.tsx";
 import type { RefObject } from "react";
 
 import type { SkillCatalogView } from "../../bridge/contracts.ts";
@@ -97,20 +98,20 @@ export function ComposerAddMenu({
                 <Menu.Positioner side="right" align="start">
                   <Menu.Popup
                     aria-label={t("composer.add_skill")}
-                    className="max-h-[min(320px,var(--available-height))] max-w-[min(280px,calc(100vw-32px))] overflow-y-auto"
+                    className="composer-skill-menu"
                   >
                     {skills.length > 0 ? (
                       skills.map((skill) => (
                         <Menu.Item
                           key={skill.key}
+                          className="composer-skill-menu-option"
                           onClick={() => onChooseSkill(skill)}
                         >
-                          <span
-                            className="min-w-0 truncate"
-                            title={skill.displayName || skill.invocationName}
-                          >
-                            {skill.displayName || skill.invocationName}
-                          </span>
+                          <SkillOptionContent
+                            displayName={skill.displayName}
+                            invocationName={skill.invocationName}
+                            description={skill.description}
+                          />
                         </Menu.Item>
                       ))
                     ) : (

@@ -5884,9 +5884,9 @@ export default function App() {
         settingsOpen
           ? t("settings.title")
           : route === "skills"
-            ? t("skills.title")
+            ? t("plugins.title")
             : route === "mcp"
-              ? t("mcp.title")
+              ? t("plugins.title")
               : route === "scheduled-tasks"
                 ? t("scheduled.title")
                 : activeTaskTitle
@@ -6043,7 +6043,7 @@ export default function App() {
                 type="button"
                 className="primary-navigation-item focus-ring"
                 aria-label={t("app.workbench")}
-                aria-current={inboxOpen ? undefined : "page"}
+                aria-current={route === "workbench" ? "page" : undefined}
                 onClick={() => {
                   openWorkbenchPage("workbench");
                   dismissDrawer();
@@ -6064,6 +6064,49 @@ export default function App() {
                 onOpen={() => openWorkbenchPage("inbox")}
               />
             )}
+            {(
+              [
+                ["skills", "plugins.title", "skills"],
+                ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
+              ] as const
+            ).map(([destination, label, icon]) => {
+              if (
+                destination === "scheduled-tasks" &&
+                snapshot.capabilities.scheduledTaskPersistenceHealth ===
+                  "unavailable"
+              )
+                return null;
+              return (
+                <Tooltip.Root key={destination}>
+                  <Tooltip.Trigger
+                    type="button"
+                    className="primary-navigation-item focus-ring"
+                    aria-label={t(label)}
+                    aria-current={
+                      route === destination ||
+                      (destination === "skills" && route === "mcp")
+                        ? "page"
+                        : undefined
+                    }
+                    onClick={() => {
+                      openWorkbenchPage(
+                        destination === "skills" && route === "mcp"
+                          ? "mcp"
+                          : destination,
+                      );
+                      dismissDrawer();
+                    }}
+                  >
+                    <Icon name={icon} />
+                  </Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Positioner side="right">
+                      <Tooltip.Popup>{t(label)}</Tooltip.Popup>
+                    </Tooltip.Positioner>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              );
+            })}
           </nav>
           <AccountIdentity
             account={snapshot.account}
@@ -6086,153 +6129,144 @@ export default function App() {
         </div>
       )}
       leftPanelKind={inboxOpen ? "conversations" : "tasks"}
-      left={(dismissDrawer) =>
-        inboxOpen ? (
-          <InboxSidebar
-            inbox={snapshot.inbox}
-            controller={inboxPage}
-            onSelected={dismissDrawer}
-          />
-        ) : (
-          <div className="sidebar-primary">
-            <button
-              type="button"
-              className="sidebar-action sidebar-new-task focus-ring"
-              data-active={showingNewTaskDraft}
-              disabled={bridgeUnavailable}
-              onClick={() => {
-                dismissDrawer();
-                beginNewTask();
-              }}
-            >
-              <Icon name="new-task" />
-              <span>{t("task.new")}</span>
-            </button>
-            <nav
-              className="workbench-tools"
-              aria-label={t("app.workbench_tools")}
-            >
-              {(
-                [
-                  ["skills", "skills.title", "skills"],
-                  ["mcp", "mcp.title", "mcp"],
-                  ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
-                ] as const
-              ).map(([destination, label, icon]) => {
-                if (
-                  destination === "scheduled-tasks" &&
-                  snapshot.capabilities.scheduledTaskPersistenceHealth ===
-                    "unavailable"
-                )
-                  return null;
-                return (
-                  <button
-                    key={destination}
-                    type="button"
-                    className="sidebar-action focus-ring"
-                    aria-current={route === destination ? "page" : undefined}
-                    onClick={() => {
-                      openWorkbenchPage(destination);
-                      dismissDrawer();
-                    }}
-                  >
-                    <Icon name={icon} />
-                    <span>{t(label)}</span>
-                  </button>
-                );
-              })}
-            </nav>
-            <div className="sidebar-navigation">
-              {snapshot.capabilities.taskHistoryPersistenceHealth !== "ready" &&
-                snapshot.capabilities.taskHistoryPersistenceHealth !==
-                  "degraded" &&
-                snapshot.capabilities.taskHistoryPersistenceHealth !==
-                  "unavailable" && (
-                  <ConfirmationNotice
-                    className="task-persistence-error"
-                    message={t(
-                      `task.persistence.${snapshot.capabilities.taskHistoryPersistenceHealth}`,
-                    )}
-                    detail={t("persistence.recovery.original_retained")}
-                    actionLabel={t("persistence.recovery.action")}
-                    dialogTitle={t("persistence.recovery.task.title")}
-                    dialogDescription={t("persistence.recovery.task.body")}
-                    cancelLabel={t("persistence.recovery.cancel")}
-                    confirmLabel={t("persistence.recovery.confirm")}
-                    pendingLabel={t("persistence.recovery.running")}
-                    failureMessage={t("persistence.recovery.failed")}
-                    actionAvailable={
-                      snapshot.capabilities.taskHistoryRecoveryAvailable
-                    }
-                    disabled={bridgeUnavailable}
-                    onConfirm={async () => {
-                      const result = await client.recoverTaskHistory(
-                        snapshot.revision,
-                      );
-                      return result.outcome === "recovered"
-                        ? null
-                        : t(persistenceRecoveryErrorMessageId(result.outcome));
-                    }}
-                  />
-                )}
-              <TaskList
-                key={bridgeGeneration}
-                tasks={navigableTaskItems}
-                workspaces={snapshot.workspaces}
-                activeTaskId={
-                  route === "workbench" ? workbench.activeTaskId : null
-                }
-                suppressedCompletionTaskId={suppressedCompletionTaskId}
-                onSelectTask={(id) => {
-                  openTask(id);
-                  dismissDrawer();
-                }}
-                onTaskAction={handleTaskAction}
-                onSetProject={changeTaskProject}
-                renderProjectFeedback={renderProjectFeedback}
-                onAddProject={() => void addProject()}
-                addProjectNotice={
-                  addProjectFeedback?.tone === "attention" ? (
-                    <p className="task-list-empty" role="status">
-                      {t(addProjectFeedback.id, addProjectFeedback.values)}
-                    </p>
-                  ) : undefined
-                }
-                renderWorkspaceHeading={(workspace, heading) => (
-                  <WorkspaceRemovalMenu
-                    workspace={workspace}
-                    openDisabled={workbenchMutationDisabled}
-                    onNewTask={() => {
-                      dismissDrawer();
-                      openNewTaskDraft(workspace.id);
-                    }}
-                    onOpen={() =>
-                      client.openWorkspace(workspace.id, workspace.epoch)
-                    }
-                    onRemove={async () => {
-                      try {
-                        const result = await client.removeProject(
-                          workspace.id,
-                          workspace.epoch,
-                        );
-                        return result.accepted;
-                      } finally {
-                        await refreshSnapshot();
-                      }
-                    }}
-                  >
-                    {heading}
-                  </WorkspaceRemovalMenu>
-                )}
-                taskMutationDisabled={workbenchMutationDisabled}
-                synchronized={!bridgeUnavailable}
-                retainedTaskCount={Number(
-                  snapshot.capabilities.retainedTaskHistoryCount,
-                )}
-              />
-            </div>
-          </div>
-        )
+      left={
+        route === "skills" || route === "mcp" || route === "scheduled-tasks"
+          ? null
+          : (dismissDrawer) => (
+              <div className="sidebar-primary">
+                <button
+                  type="button"
+                  className="sidebar-action sidebar-new-task focus-ring"
+                  data-active={showingNewTaskDraft}
+                  disabled={bridgeUnavailable}
+                  onClick={() => {
+                    dismissDrawer();
+                    beginNewTask();
+                  }}
+                >
+                  <Icon name="new-task" />
+                  <span>{t("task.new")}</span>
+                </button>
+                <div
+                  className={
+                    inboxOpen
+                      ? "sidebar-navigation sidebar-inbox-navigation"
+                      : "sidebar-navigation"
+                  }
+                >
+                  {inboxOpen ? (
+                    <InboxSidebar
+                      inbox={snapshot.inbox}
+                      controller={inboxPage}
+                      onSelected={dismissDrawer}
+                    />
+                  ) : (
+                    <>
+                      {snapshot.capabilities.taskHistoryPersistenceHealth !==
+                        "ready" &&
+                        snapshot.capabilities.taskHistoryPersistenceHealth !==
+                          "degraded" &&
+                        snapshot.capabilities.taskHistoryPersistenceHealth !==
+                          "unavailable" && (
+                          <ConfirmationNotice
+                            className="task-persistence-error"
+                            message={t(
+                              `task.persistence.${snapshot.capabilities.taskHistoryPersistenceHealth}`,
+                            )}
+                            detail={t("persistence.recovery.original_retained")}
+                            actionLabel={t("persistence.recovery.action")}
+                            dialogTitle={t("persistence.recovery.task.title")}
+                            dialogDescription={t(
+                              "persistence.recovery.task.body",
+                            )}
+                            cancelLabel={t("persistence.recovery.cancel")}
+                            confirmLabel={t("persistence.recovery.confirm")}
+                            pendingLabel={t("persistence.recovery.running")}
+                            failureMessage={t("persistence.recovery.failed")}
+                            actionAvailable={
+                              snapshot.capabilities.taskHistoryRecoveryAvailable
+                            }
+                            disabled={bridgeUnavailable}
+                            onConfirm={async () => {
+                              const result = await client.recoverTaskHistory(
+                                snapshot.revision,
+                              );
+                              return result.outcome === "recovered"
+                                ? null
+                                : t(
+                                    persistenceRecoveryErrorMessageId(
+                                      result.outcome,
+                                    ),
+                                  );
+                            }}
+                          />
+                        )}
+                      <TaskList
+                        key={bridgeGeneration}
+                        tasks={navigableTaskItems}
+                        workspaces={snapshot.workspaces}
+                        activeTaskId={
+                          route === "workbench" ? workbench.activeTaskId : null
+                        }
+                        suppressedCompletionTaskId={suppressedCompletionTaskId}
+                        onSelectTask={(id) => {
+                          openTask(id);
+                          dismissDrawer();
+                        }}
+                        onTaskAction={handleTaskAction}
+                        onSetProject={changeTaskProject}
+                        renderProjectFeedback={renderProjectFeedback}
+                        onAddProject={() => void addProject()}
+                        addProjectNotice={
+                          addProjectFeedback?.tone === "attention" ? (
+                            <p className="task-list-empty" role="status">
+                              {t(
+                                addProjectFeedback.id,
+                                addProjectFeedback.values,
+                              )}
+                            </p>
+                          ) : undefined
+                        }
+                        renderWorkspaceHeading={(workspace, heading) => (
+                          <WorkspaceRemovalMenu
+                            workspace={workspace}
+                            openDisabled={workbenchMutationDisabled}
+                            onNewTask={() => {
+                              dismissDrawer();
+                              openNewTaskDraft(workspace.id);
+                            }}
+                            onOpen={() =>
+                              client.openWorkspace(
+                                workspace.id,
+                                workspace.epoch,
+                              )
+                            }
+                            onRemove={async () => {
+                              try {
+                                const result = await client.removeProject(
+                                  workspace.id,
+                                  workspace.epoch,
+                                );
+                                return result.accepted;
+                              } finally {
+                                await refreshSnapshot();
+                              }
+                            }}
+                          >
+                            {heading}
+                          </WorkspaceRemovalMenu>
+                        )}
+                        taskMutationDisabled={workbenchMutationDisabled}
+                        synchronized={!bridgeUnavailable}
+                        retainedTaskCount={Number(
+                          snapshot.capabilities.retainedTaskHistoryCount,
+                        )}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            )
       }
       rightPanelOpen={rightPanelOpen && !settingsOpen && !inboxOpen}
       rightPanelToggleRef={taskPanelToggle}
@@ -6629,12 +6663,16 @@ export default function App() {
       ) : route === "skills" ? (
         snapshot.skillManagement ? (
           <SkillsPage
+            pluginNavigation={{ active: "skills", onChange: openWorkbenchPage }}
             management={snapshot.skillManagement}
             personalCatalog={snapshot.skillCatalog}
             query={skillsQuery}
             refreshRequest={skillRefreshRequest}
             disabled={bridgeUnavailable}
-            onQuery={setSkillsQuery}
+            onQuery={(query) => {
+              setSkillsQuery(query);
+              setMcpQuery(query);
+            }}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setPersonalSkillEnabled}
             onChooseImport={(kind, target) =>
@@ -6672,6 +6710,7 @@ export default function App() {
       ) : route === "mcp" ? (
         snapshot.mcp ? (
           <McpPage
+            pluginNavigation={{ active: "mcp", onChange: openWorkbenchPage }}
             management={snapshot.mcp}
             installationOperations={snapshot.mcpInstallation.operations}
             onCancelInstallation={cancelMcpInstallation}
@@ -6684,7 +6723,10 @@ export default function App() {
             }}
             query={mcpQuery}
             disabled={bridgeUnavailable || !snapshot.capabilities.mcpManagement}
-            onQuery={setMcpQuery}
+            onQuery={(query) => {
+              setSkillsQuery(query);
+              setMcpQuery(query);
+            }}
             onProbeHttpDraft={(generation, displayName, endpoint) =>
               client.probeMcpHttpDraft(generation, displayName, endpoint)
             }

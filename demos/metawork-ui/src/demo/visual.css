@@ -1,0 +1,38 @@
+/* Share product typography; no preview font download. */
+:root {
+  --ui-action-selected-surface: #f0eef3;
+  --ui-action-hover-surface: #f4f3f6;
+}
+.app-columns {
+  overflow: clip;
+}
+.demo-workspace-picker-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.demo-workspace-picker-list {
+  display: grid;
+  gap: 6px;
+  margin-block: 12px;
+}
+.demo-workspace-picker-option {
+  justify-content: flex-start;
+  gap: 10px;
+}
+.demo-workspace-picker-option span {
+  display: grid;
+  text-align: start;
+}
+.demo-workspace-picker-option small,
+.demo-workspace-picker-path {
+  color: var(--ui-content-muted);
+  font-size: 12px;
+}
+.demo-workspace-picker form {
+  display: grid;
+  gap: 8px;
+}
+.demo-workspace-picker-close {
+  padding: 4px;
+}

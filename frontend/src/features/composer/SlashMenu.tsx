@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 
 import type { SkillCatalogView } from "../../bridge/contracts.ts";
+import { SkillOptionContent } from "./SkillOptionContent.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 import {
@@ -102,6 +103,7 @@ export function SlashMenu({
         id={`slash-option-${candidate.key.replaceAll(":", "-")}`}
         key={candidate.key}
         className="slash-option focus-ring"
+        data-kind={candidate.kind}
         type="button"
         role="option"
         tabIndex={-1}
@@ -119,18 +121,30 @@ export function SlashMenu({
           if (candidate.enabled) onChoose(candidate);
         }}
       >
-        <span className="slash-option-identity">
-          <Icon name={candidate.kind === "command" ? "terminal" : "skills"} />
-          <span className="slash-option-invocation">
-            {candidate.invocation.slice(1)}
-          </span>
-          {label && <span className="slash-option-label">{label}</span>}
-        </span>
-        <span className="slash-option-description">
-          {candidate.kind === "command" && candidate.disabledReason
-            ? t(disabledReasonMessageIds[candidate.disabledReason])
-            : description || t("slash.no_description")}
-        </span>
+        {candidate.kind === "skill" ? (
+          <SkillOptionContent
+            displayName={candidate.displayName}
+            invocationName={candidate.invocationName}
+            description={candidate.description}
+          />
+        ) : (
+          <>
+            <span className="slash-option-identity">
+              <Icon
+                name={candidate.kind === "command" ? "terminal" : "skills"}
+              />
+              <span className="slash-option-invocation">
+                {candidate.invocation.slice(1)}
+              </span>
+              {label && <span className="slash-option-label">{label}</span>}
+            </span>
+            <span className="slash-option-description">
+              {candidate.kind === "command" && candidate.disabledReason
+                ? t(disabledReasonMessageIds[candidate.disabledReason])
+                : description || t("slash.no_description")}
+            </span>
+          </>
+        )}
       </button>
     );
   }
