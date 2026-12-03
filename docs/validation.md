@@ -53,15 +53,15 @@ npm test
 
 [CI](../.github/workflows/ci.yml) 在 PR 更新和 `main` 收到新提交时并行运行。Ubuntu 执行格式与 Renderer TypeScript 检查。Windows x64 和 macOS arm64 各自独立运行 `npm run test:node`（含 Bridge 生成一致性）以及 `npm run check:sdk` 和 `npm run test:native`（完整 Native 测试图）。同一批次并行运行无签名打包作业，覆盖 Windows x64 与 macOS arm64。
 
-无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 Inno Setup 7，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 staged AgentCore bundle 校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。该作业只证明打包路径在当次提交上可以执行到无签名产物为止，不证明签名、公证、DMG、交互安装、安装后启动或更新；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
+无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 Inno Setup 7，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。该作业只证明打包路径在当次提交上可以执行到无签名产物为止，不证明签名、公证、DMG、交互安装、安装后启动或更新；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 
-Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-abi-v1.md#11-官方发布来源与手动更新)，每次校验后经现有 stager 安装 bundle。校验或安装失败使对应作业失败。
+Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-abi-v1.md#11-官方发布来源与手动更新)，按 resolved target 检查已安装版本。校验或安装失败使对应作业失败。
 
 Node、Native 与打包作业共用 Zig 依赖包缓存。Native 编译缓存按平台、工具链和依赖区分。推送到 `main` 时，若缓存恢复步骤成功且主键未命中，Native 测试图成功或失败（含单测超时）后均保存编译缓存。作业取消或测试步骤跳过时跳过保存。PR 的 Native 作业只读恢复。打包作业每次从零编译。缓存未命中时由正常验证入口准备依赖并编译。四个作业还共用按平台与 lock 区分的 node_modules 缓存：命中时跳过 `npm ci`（该命令会先删除已安装目录再安装，跳过才能用上恢复结果），未命中或没有该缓存步骤时照常安装。
 
 `npm run dev` 先验证 canonical AgentCore bundle 与平台前置条件，在独立目录构建 Renderer 资源和 Debug Host，完成所需签名，再启动自有 Vite server 与新 primary Host。Host 通过 Native SDK 加载本次 Vite 地址，前端 UI 使用 HMR；Zig、Bridge wire/语义或构建配置变化后必须退出并重新运行该入口，不承诺运行中 Host 与已修改合同的 Renderer 兼容。Vite 仅使用已有的本机开发 origin；端口占用、构建、依赖、签名或服务启动失败必须明确失败，不连接其他实例或启动旧产物。Host 退出或启动失败后关闭本次 Vite server；正常退出清理自有运行目录，异常退出无法证明后代停止时保留资源。开发脚本的 Node 回归负责真实 HMR 消息、服务清理、端口冲突与开发/发布 CSP 隔离；真实 WebView 中的更新、Bridge 可达性和平台退出行为仍须由对应平台实测。
 
-`npm test` 必须校验 canonical staged AgentCore bundle、执行 Renderer typecheck，并运行自动发现的 Node tests 与正式 Native test graph。Node 和 Native 阶段都必须得到结果；一侧失败不得遮蔽另一侧。bundle 缺失或不匹配时必须明确失败，不能跳过 AgentCore 用例后报告成功。
+`npm test` 必须校验 npm 安装的 AgentCore bundle、执行 Renderer typecheck，并运行自动发现的 Node tests 与正式 Native test graph。Node 和 Native 阶段都必须得到结果；一侧失败不得遮蔽另一侧。bundle 缺失或不匹配时必须明确失败，不能跳过 AgentCore 用例后报告成功。
 
 Renderer `check/test` 必须确定性验证由 Host wire 类型生成的源码没有过期；`dev/build` 在构建 Renderer 前更新生成结果。生成器只消费纯合同，在构建机运行，不加载 Product Runtime 或 AgentCore Session。结构派生的验收同时覆盖实际 Host 编码、实际 Renderer 解码、独立的字段/nullable/enum/整数拒绝用例；不能只验证生成器与自己的输出相符，也不能用同一生成器制造全部 fixture 预期。
 
@@ -161,7 +161,7 @@ Native SDK binding 的定向入口为 `zig build test-sdk-consumption`，复用�
 
 AgentCore runtime assets 的验证必须覆盖 manifest declaration、执行文件和许可证缺失/篡改、构建和 runtime package 部署，以及不依赖开发机外部 rg 的真实 Glob/Grep。source-free probe 显式绑定候选 bundle 自带的 rg；桌面 vertical 验证 Host 同目录部署，不能让环境中的 rg 掩盖漏包。
 
-artifact refresh、checksum 或 lock 更新本身不要求修改本文。精确 target identity 以 `build_support/agentcore-bundle.*.lock.json` 为准，ABI 接受语义以 [AgentCore ABI v1 合同](agentcore-abi-v1.md)为准；verifier 必须报告它实际读取的 identity，文档和脚本不得硬编码一份“当前值”。替换 artifact 后，旧 artifact 的行为证据、checkpoint 样本和平台通过结论不自动继承；必须对新 artifact 重新运行相关 verifier、probe 或 platform vertical。ABI hard cut 后，尚未取得当前 revision artifact 的 target 即使仍保留旧 lock，也必须由 verifier 和 build 明确 fail closed，不能把旧平台证据解释为当前 target 仍可构建或运行。
+各平台的依赖身份以根 `package-lock.json` 为准，ABI 接受语义见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。更新 Core 后须以新安装的包重新运行相关探针和目标平台 vertical，记录实际版本；各目标的证据独立取得。
 
 当前 AgentCore 系统时钟异常路径尚未完整满足“读取失败时明确报告日期未知”：POSIX 时钟读取失败可能以零 Unix time 继续生成日期。该上游缺口暂不阻塞 Core 日期上下文消费，不通过 Host 时钟、日期 fallback 或平行注入补齐；修复与异常路径回归归 AgentCore 发布方，正常请求、恢复和 Host 传参验证仍必须通过。
 
@@ -205,7 +205,7 @@ Task 接收与执行必须分别验收：Task owner 覆盖 FIFO、容量、owned
 
 Bridge 与 Renderer 共同消费 active_input fixture，固定 Task 目标、accepted/rejected 回执、submission metadata 与严格 decoder。真实注册 Bridge 命令路径覆盖同窗口同 generation A/B/C 不等回执仍 FIFO 接收、首条响应丢失后后条继续及逐条 operation 对账；平台 transport 的真实路径不得以 Renderer 数组顺序替代。前端覆盖连续点击、一次创建、未知创建不重试、创建期间停止、新输入保留、generation 更换和切页不重定向，旧回执不得清除新草稿。IME、Shift+Enter、文本/Skill/附件和普通气泡去重、接收时间及锚点延续均须验证。
 
-当前平台 desktop vertical 必须消费 canonical staged AgentCore 和真实 Application→Bridge→Product→Agent 路径，验证同步插话与边界采纳、非就绪/Skill/收尾期间接收后执行、正常未采纳一次接续、Stop 后的新意图、失败不重试、断连与重启不重放。SDK 的未就绪/过期/停止/Skill 拒绝仍约束执行，不能据此限制 Task 接收。保留既有 receipt/event 竞争与调用静止 barrier 回归，不增加独立提交 Executor 或卡住 SDK 的产品承诺。视觉覆盖桌面及约 390px、深浅主题、减少动效、重复气泡与横向溢出。平台缺失或未运行的证据必须明确登记，不能以 typecheck 或按钮放开替代。bundle 缺失或 verifier 拒绝必须明确失败。
+当前平台 desktop vertical 必须消费 npm 安装的 AgentCore 和真实 Application→Bridge→Product→Agent 路径，验证同步插话与边界采纳、非就绪/Skill/收尾期间接收后执行、正常未采纳一次接续、Stop 后的新意图、失败不重试、断连与重启不重放。SDK 的未就绪/过期/停止/Skill 拒绝仍约束执行，不能据此限制 Task 接收。保留既有 receipt/event 竞争与调用静止 barrier 回归，不增加独立提交 Executor 或卡住 SDK 的产品承诺。视觉覆盖桌面及约 390px、深浅主题、减少动效、重复气泡与横向溢出。平台缺失或未运行的证据必须明确登记，不能以 typecheck 或按钮放开替代。bundle 缺失或 verifier 拒绝必须明确失败。
 
 ### 附件、文件与回复呈现
 
@@ -233,7 +233,7 @@ Schedule 执行正确性的回归还必须覆盖：连续跳过超过有界历�
 
 Schedule 日历引擎的证据必须覆盖显式 IANA identity 与创建时区不变、持久化 round trip、所有支持时区的边界和单调游标、DST gap/fold、南半球半小时变化、日期变更线跳日及 TZif 最后 transition 以后的规则。初始 Run 结果关联、同秒多次手动运行、claim 前内存失败、全部中断 claim 恢复、未知提交是否实际落盘、恢复 rollback 与重试失败必须各有回归。消费边界必须覆盖同秒编辑、时钟回拨后的暂停恢复、规则变更、单次完成、历史淘汰后的暂停重启，以及旧记录边界恢复时不丢定义。日历投影必须以 Host/Renderer 共用 fixture 验证，覆盖 mixed recurrence 列表、严格频率/时区/时间解码与同一 id/epoch mutation；月末缺日、闰日及世纪非闰年必须覆盖前后查找和持久化。Renderer 验证四种新建频率均只显示重复与时间两个控件，单次时间弹层的宽窗并排与窄窗页签，以及日期跨午夜预填与编辑回填、分别改动日期或时分、原时间保留、日期弹层翻月与键盘选择及焦点恢复、无效与确认时过期的拒绝，以及周/月二级多选默认今天、最后一项不能取消、排序展示、提交与回填一致；Host 验证多星期/日期前后查找、跨月缺日、迟到只接纳最新到期点与重启后的游标边界。跨语言合同必须拒绝空集合、重复、乱序、越界以及不适用频率的日期集合。非时间编辑保留原规则，旧 calendar/interval 定义不重解释。日历开放边界以[Bridge 合同](renderer-bridge-contract.md)为准。
 
-真实桌面组合入口复用 `scripts/test-agentcore-vertical-macos.mjs`，以 `METAWORK_SCHEDULE_ONLY=1` 选择 Schedule 场景；它使用隔离 HOME、现有进程内测试 vault 与合成 Provider 回复，执行真实 Product、canonical staged AgentCore、OS timer、权限停止与重启恢复。SDK notification action → Application command → Bridge 和 Renderer 定位分别验证；这些自动化证据不替代系统通知中心的真实点击、关闭窗口后的后台运行、其他原生平台或日历/DST 时间语义验收。
+真实桌面组合入口复用 `scripts/test-agentcore-vertical-macos.mjs`，以 `METAWORK_SCHEDULE_ONLY=1` 选择 Schedule 场景；它使用隔离 HOME、现有进程内测试 vault 与合成 Provider 回复，执行真实 Product、npm 安装的 AgentCore、OS timer、权限停止与重启恢复。SDK notification action → Application command → Bridge 和 Renderer 定位分别验证；这些自动化证据不替代系统通知中心的真实点击、关闭窗口后的后台运行、其他原生平台或日历/DST 时间语义验收。
 
 ### MCP 服务接入与 Task 授权
 
@@ -339,7 +339,7 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 
 `python -X utf8 scripts/check-office-preparation-failures.py --download` 采用相同目标规则，覆盖缺失环境、无效目标、损坏正式目录保留、目标被占用、下载失败及摘要拒绝后的清理；Windows 保留原生负退出码用例，macOS 追加缺 Python 前置条件、空目录/普通文件/符号链接拒绝。还验证精确目录恢复指引，以及调用方在确认无人使用的隔离 fixture 中明确清理单个目录后重新准备、离线复用和兄弟目录保留。准备的外层预算覆盖生产下载、安装、发布后检查和有界收尾，文档执行仍保留独立短预算。`python3 scripts/check-office-publication.py` 在 macOS 覆盖 ctypes 排他发布的占位保留、并发唯一赢家及取消后子进程 join；Host seam 的对应回归接入正式 Native graph。
 
-真实 Core 的临时物化与 Shell 入口先用 `zig build build-office-skill-shell -Doptimize=Debug -p .zig-cache/office-core-qualification` 构建当前原生目标，跨构建显式传 `-Dtarget` 时仍须匹配 canonical target lock 并在对应机器执行。然后运行 `python -X utf8 scripts/check-office-skill-shell.py --profile <上述隔离测试profile>`，macOS 使用 `python3`；`--target` 遵守相同原生目标规则。该入口使用 canonical Core 和 loopback Provider fixture，验证三个 Skill 的临时物化绝对入口、相对脚本路径新建（Node 含嵌套目录）、原件保护、工作副本修改、重新读取与私有环境内容不变；XLSX 同时检查公式字符串、空缓存和真实 Read 工具读取报告尾部身份及必要检查状态，不请求远端模型。Read 场景显式声明对应工具及三步有限交互，权限探针仍保留原 Bash-only 输入。`python3 scripts/check-office-validators.py <展开的docx/scripts/office> --entry <对应run入口>` 须由准备好的私有 Python 经 run 入口调用，不为测试全局安装库。
+真实 Core 的临时物化与 Shell 入口先用 `zig build build-office-skill-shell -Doptimize=Debug -p .zig-cache/office-core-qualification` 构建当前原生目标，跨构建显式传 `-Dtarget` 时仍须安装与目标匹配的 npm 平台包 并在对应机器执行。然后运行 `python -X utf8 scripts/check-office-skill-shell.py --profile <上述隔离测试profile>`，macOS 使用 `python3`；`--target` 遵守相同原生目标规则。该入口使用 canonical Core 和 loopback Provider fixture，验证三个 Skill 的临时物化绝对入口、相对脚本路径新建（Node 含嵌套目录）、原件保护、工作副本修改、重新读取与私有环境内容不变；XLSX 同时检查公式字符串、空缓存和真实 Read 工具读取报告尾部身份及必要检查状态，不请求远端模型。Read 场景显式声明对应工具及三步有限交互，权限探针仍保留原 Bash-only 输入。`python3 scripts/check-office-validators.py <展开的docx/scripts/office> --entry <对应run入口>` 须由准备好的私有 Python 经 run 入口调用，不为测试全局安装库。
 
 XLSX 质量资格使用 `<对应run入口> python scripts/check-office-xlsx.py --entry <对应run入口>`；macOS 在入口前加 `/bin/sh`。合成输入与独立数值、合计定位和样式 oracle 由测试持有，读取正文成功不能替代样式检查；私有环境资格入口在准备后调用同一 suite。该入口须使用已准备的固定私有 Python，不安装全局库。整包内容更新还运行 `zig build test-office-resources`，验证 Application 资源发布、三格式入口完整性及来源损坏拒绝；catalog 和临时物化另由真实 Core 入口验证，不以资源存在代替执行。
 
@@ -411,7 +411,7 @@ Account 凭据操作的返回与恢复语义由 [Account 架构](account-archite
 
 ## 平台与 artifact 状态
 
-各平台结果互不替代；跨平台确定性回归通过只证明共享逻辑。artifact kind、产品 identity 与 target lock 是机器真源，macOS/Windows 的构建、签名和分发流程分别由平台分发文档拥有。
+各平台结果互不替代；跨平台确定性回归通过只证明共享逻辑。artifact kind、产品 identity 与 npm lockfile 是机器真源，macOS/Windows 的构建、签名和分发流程分别由平台分发文档拥有。
 
 | 目标                | 状态                                                                                                                                                                                              | 未闭合证据                                                                                                |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |

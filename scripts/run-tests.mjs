@@ -4,7 +4,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { repositoryRoot } from "./build.mjs";
 import { runChild } from "./run-child-process.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { generateRendererWire } from "./generate-renderer-wire.mjs";
 
 const typescriptCli = path.join(
@@ -85,7 +85,7 @@ export async function runTestPhases(phases) {
 }
 
 export async function runRepositoryTests(root = repositoryRoot) {
-  const bundle = await verifyStagedAgentCoreBundle(root);
+  const bundle = await resolveAgentCorePackage(root);
   await typecheckRenderer(root);
   await runTestPhases([
     () => runNodeTests(root),
@@ -101,7 +101,7 @@ if (isMain) {
   if (args.length === 0) await runRepositoryTests();
   else if (args.length === 1 && args[0] === "--node") await runNodeTests();
   else if (args.length === 1 && args[0] === "--native") {
-    const bundle = await verifyStagedAgentCoreBundle(repositoryRoot);
+    const bundle = await resolveAgentCorePackage(repositoryRoot);
     await runNativeTests(repositoryRoot, bundle);
   } else throw new Error("usage: run-tests.mjs [--node | --native]");
 }

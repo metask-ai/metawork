@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { crc32 as pngCrc32, deflateSync } from "node:zlib";
 import { buildAutomationDebugArtifact } from "./build.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { verifyAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
 import {
   allocateWebViewTestPort,
@@ -144,7 +144,7 @@ const attachmentBaseline =
     : null;
 if (!process.env.METAWORK_VERTICAL_PREBUILT)
   await buildAutomationDebugArtifact(root, bundleOptions);
-const bundle = await verifyStagedAgentCoreBundle(root, bundleOptions);
+const bundle = await resolveAgentCorePackage(root, bundleOptions);
 const runtimeAssetOptions =
   process.platform === "darwin" &&
   path.basename(path.dirname(binary)) === "MacOS"

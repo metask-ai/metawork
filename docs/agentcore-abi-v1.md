@@ -4,30 +4,19 @@ Metask AgentCore 是外部依赖，官方 bundle 的 header、typed SDK 和 mani
 
 ## 1. 范围与机器真源
 
-MetaWork 通过官方 `bindings/zig` package 静态链接 AgentCore ABI v1。各平台的完整 artifact identity 由 target lock 固定，精确 revision、table layout、toolchain、link inputs 和 payload checksum 由 lock、官方 SDK 与 verifier 校验：
-
-- [Windows x86_64 MSVC lock](../build_support/agentcore-bundle.windows-x86_64.lock.json)
-- [Windows arm64 MSVC lock](../build_support/agentcore-bundle.windows-aarch64.lock.json)
-- [macOS arm64 lock](../build_support/agentcore-bundle.macos-aarch64.lock.json)
-- [macOS x86_64 lock](../build_support/agentcore-bundle.macos-x86_64.lock.json)
-
-Host、SDK 和 bundle 必须使用相同 architecture、OS 与 ABI；Windows 使用 MSVC 及对应的 Visual C++/Windows SDK 工具链。各 target 独立锁定和验收，不复用其他 target 的产物或通过结论。
+MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/zig` 和静态库。支持 macOS 与 Windows MSVC 的 arm64、x64 目标。仓库根 `package.json` 指定 SDK 精确版本，`package-lock.json` 固定各平台包的版本和完整性。
 
 ### 1.1 官方发布来源与手动更新
 
-AgentCore 取自 npm 包 `@zogien/agent-sdk`，由 `package.json` 精确指定版本，`npm ci` 把本机 target 的平台包装入 `node_modules`。升级记录见 [CHANGELOG](../CHANGELOG.md)。更新由用户明确发起并确定版本；开发环境准备沿用当前 lock。版本只接受 `major.minor.patch-fork.N`，不接受其他预发布标识或 build metadata，源码身份由独立的 `source.commit` 固定。
-
-`stage-agentcore-bundle.mjs [target-id]` 按 target 从 `node_modules` 取平台包；交叉 target 的平台包不在其中时，先用 `npm install --no-save --force` 按 `package.json` 的版本装入同一个 `node_modules`。平台包根目录在 bundle 之外只容许 `package.json`、`LICENSE` 与平台包自带的 Node 绑定 `node/metacodes.node`；它们都不在 manifest 中，不校验、不 stage，MetaWork 不使用 Node 绑定。npm 的安装不替代包内 manifest、repository lock 或 verifier。
-
-升级在同一变更中收口 `package.json` 的版本、`package-lock.json`、所需 target 的 lock、必要的集成适配与[恢复验收](#3-调用与恢复验收)。ABI revision、required surface、symbol 或稳定外部格式的变化仍须用户显式批准。回退须整体回退 MetaWork 变更与对应产物，运行时不保留旧 ABI 分流或 fallback。
+升级由用户指定版本，在同一变更中修改 `package.json` 的精确版本、更新 `package-lock.json`、完成集成适配和[恢复验收](#3-调用与恢复验收)。版本只接受 `major.minor.patch-fork.N`。ABI revision、required surface、symbol 或稳定外部格式变化须用户显式批准。回退时整体回退 MetaWork 变更与对应产物。
 
 ## 2. 安装与构建
 
-`stage-agentcore-bundle.mjs` 是进入 `.agentcore/bundles/<target-id>` 的唯一入口；candidate 只用于 probe 和 stage。stager 校验 lock 并只复制 manifest whitelist；复制或 rename 失败须保留或恢复原 canonical bundle，中断残留由再次 stage 恢复，不承诺跨进程 crash transaction 或并发 build/stage。
+在根目录执行 `npm ci` 安装宿主工具及本机平台包。交叉构建前执行 `npm run deps:target -- <target-id>`，npm 按同一份 lockfile 将依赖安装到 `node_modules/.metawork-targets/<os>-<cpu>`。再次执行根目录的 `npm ci` 后须重新准备交叉目标。
 
-正式 dev/check/test/build/package 先执行 staged preflight，Zig build 再校验实际输入；只消费 resolved target 的 staged bundle。manifest bytes 必须与 target lock 精确一致，schema、target、toolchain、build/link、ABI、required surface、唯一 discovery symbol、payload whitelist 与 checksum 必须通过现有验证。缺包、dirty source、未知 target、额外文件、symlink 或任一不匹配均明确失败，不以源码、archive 直链、`latest`、可变版本或其他 target 替代。
+dev、check、测试、构建及打包按 resolved target 选取平台包，检查安装版本和所需目标，缺失或过期时输出对应的 npm 修复命令。Node 绑定不参与构建。Agent Session 链接静态库，开发构建和正式包均部署包内 ripgrep 及其许可证。真实 Glob/Grep 验收须不依赖外部 rg。
 
-SDK 是 ABI types、typed protocol、decoder 和 module/link graph 的唯一来源，MetaWork 不复制或 patch 上游实现。发布包里的共享库作为锁定 payload 校验，不建立动态加载路径。开发构建和正式包均须部署 manifest 声明的 ripgrep 与许可证；resolver 仍归 AgentCore，Host 不改写全局环境或声称已强制锁定实际执行路径。真实 Glob/Grep 验收须不依赖外部 rg。
+官方 SDK 在 `Api.discover()` 时检查 ABI 版本、revision、表结构与所需入口。MetaWork 在编译时断言已接受的 ABI revision。进程握手使用实际 manifest 的摘要识别构建。
 
 ## 3. 调用与恢复验收
 

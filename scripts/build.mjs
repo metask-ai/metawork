@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runChild } from "./run-child-process.mjs";
 import { verifyFrontendBuild } from "./verify-frontend-build.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { generateRendererWire } from "./generate-renderer-wire.mjs";
 
 export const repositoryRoot = path.resolve(
@@ -89,7 +89,7 @@ export async function buildAutomationDebugArtifact(
   root = repositoryRoot,
   { targetId } = {},
 ) {
-  const bundle = await verifyStagedAgentCoreBundle(
+  const bundle = await resolveAgentCorePackage(
     root,
     targetId ? { targetId } : undefined,
   );
@@ -126,7 +126,7 @@ if (isMain) {
     process.argv.slice(2),
   );
 
-  const bundle = await verifyStagedAgentCoreBundle(
+  const bundle = await resolveAgentCorePackage(
     repositoryRoot,
     targetId ? { targetId } : undefined,
   );

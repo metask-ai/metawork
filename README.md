@@ -14,7 +14,7 @@ MetaWork 是一款面向本地工作区的桌面 Agent 应用。用户可以围�
 
 ## 快速开始
 
-需要 Node.js 24+、Zig 0.16.0，以及按下文 [AgentCore bundle](#agentcore-bundle) 准备的对应平台依赖包。
+需要 Node.js 24+、Zig 0.16.0。
 
 桌面框架使用 [zogien/native](https://github.com/zogien/native) 发布的 [`@zogien/native-sdk`](https://www.npmjs.com/package/@zogien/native-sdk)，由依赖清单和 lockfile 固定版本。`npm ci` 同时安装 SDK，并通过其安装脚本下载、校验 SDK 固定的 ScriptC 工具链，无需另行全局安装 ScriptC；首次准备工具链需要访问 npm registry 和 GitHub Releases。依赖来源与接受规则见[高层架构](docs/architecture.md#35-native-sdk)。
 
@@ -25,7 +25,6 @@ MetaWork 是一款面向本地工作区的桌面 Agent 应用。用户可以围�
 ```bash
 npm ci
 node scripts/setup-macos-local-signing.mjs setup
-node scripts/stage-agentcore-bundle.mjs
 npm run dev
 ```
 
@@ -35,7 +34,6 @@ npm run dev
 
 ```powershell
 npm ci
-node scripts/stage-agentcore-bundle.mjs
 npm run dev
 ```
 
@@ -76,7 +74,7 @@ npm run package:windows
 
 ## AgentCore bundle
 
-`npm ci` 已把本机 target 的 AgentCore 平台包装入 `node_modules`；上述 `stage-agentcore-bundle.mjs` 命令按[官方发布来源与手动更新流程](docs/agentcore-abi-v1.md#11-官方发布来源与手动更新)校验后把它安装到 `.agentcore/bundles/<target-id>`。省略参数时取本机 target，交叉构建时传入 target id。
+宿主平台包随 `npm ci` 安装。交叉构建前另执行 `npm run deps:target -- <target-id>`，例如在 Apple Silicon 上构建 Intel 版本时指定 `x86_64-macos`。旧版留下的 AgentCore 隐藏暂存目录可以手动删除。升级流程见[官方发布来源与手动更新](docs/agentcore-abi-v1.md#11-官方发布来源与手动更新)。
 
 需要验证尚未 stage 的 candidate 时运行：
 

@@ -18,7 +18,7 @@
 
 正式主路径不采用 Tauri + Rust，不建立第二套 Renderer，不以 PTY、xterm、终端字节流或 Provider SSE 作为 Agent UI 协议，不复制 AgentCore ABI 或实现源码，也不建立 Native SDK Adapter、通用 Desktop Interface、可替换框架 facade 或平行系统能力协议。
 
-Metask AgentCore 与 Native SDK 是两个并列外部依赖。AgentCore 只通过 target-specific canonical bundle、官方 typed SDK 和 binary ABI 消费；缺失、identity、checksum、target、ABI 或 symbol 验证失败必须明确失败，不允许旧 revision、`latest`、可变 tag、implementation source fallback 或静默降级。精确 artifact identity 由 target lock 定义，接受规则由 ABI 合同和 verifier 拥有。
+Metask AgentCore 与 Native SDK 是两个并列外部依赖。AgentCore 的官方 npm 平台包由 `package-lock.json` 锁定，构建按目标消费官方 typed SDK 与静态库。缺包、版本或 ABI 不匹配时明确失败。接受规则见 [AgentCore ABI 合同](agentcore-abi-v1.md)。
 
 Agent 提供的独立 Completion 不属于 AgentCore Runtime、Session 或 AgentLoop，也不形成第二套 Agent 协议。它只消费调用方已冻结的 ExecutionConfig；provider codec、transport 和取消合同由[Completion 架构](completion-architecture.md)定义。
 

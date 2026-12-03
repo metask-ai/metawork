@@ -277,11 +277,9 @@ jobs:
           - architecture: x64
             runner: windows-2022
             target: x86_64-windows-msvc
-            lock: build_support/agentcore-bundle.windows-x86_64.lock.json
           - architecture: arm64
             runner: windows-2022
             target: aarch64-windows-msvc
-            lock: build_support/agentcore-bundle.windows-aarch64.lock.json
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -309,7 +307,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache/global/p
-          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', matrix.lock, 'package-lock.json') }}
+          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
 
       - name: Prepare Zig cache
         shell: pwsh
@@ -321,12 +319,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      # An explicit target, including the one that is not the runner's own
-      # architecture. `npm ci` installed only this runner's platform package;
-      # the stage entry installs the named target's by name when it is missing,
-      # which is what makes ARM64 packaging possible here at all.
-      - name: Stage locked AgentCore bundle
-        run: node scripts/stage-agentcore-bundle.mjs ${{ matrix.target }}
+      - name: Install cross-target dependencies
+        if: matrix.architecture == 'arm64'
+        run: npm run deps:target -- ${{ matrix.target }}
 
       - name: Install the pinned Inno Setup compiler
         shell: pwsh
@@ -434,11 +429,9 @@ jobs:
           - architecture: arm64
             runner: macos-26
             target: aarch64-macos
-            lock: build_support/agentcore-bundle.macos-aarch64.lock.json
           - architecture: x64
             runner: macos-26
             target: x86_64-macos
-            lock: build_support/agentcore-bundle.macos-x86_64.lock.json
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -463,7 +456,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache/global/p
-          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', matrix.lock, 'package-lock.json') }}
+          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
 
       - name: Prepare Zig cache
         shell: bash
@@ -475,8 +468,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Stage locked AgentCore bundle
-        run: node scripts/stage-agentcore-bundle.mjs ${{ matrix.target }}
+      - name: Install cross-target dependencies
+        if: matrix.architecture == 'x64'
+        run: npm run deps:target -- ${{ matrix.target }}
 
       # Unlike Windows, macOS packaging defaults to --signing required, so the
       # unsigned mode is asked for explicitly. Everything up to the disk image

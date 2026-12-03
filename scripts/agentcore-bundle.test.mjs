@@ -25,10 +25,6 @@ import {
   stageAgentCorePackage,
 } from "./stage-agentcore-bundle.mjs";
 import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
-import {
-  stageAgentCoreRuntimeAssets,
-  verifyAgentCoreRuntimeAssets,
-} from "./agentcore-runtime-assets.mjs";
 
 const fixtureFiles = [
   "lib/metask_agentcore.lib",
@@ -390,56 +386,6 @@ test("requires the exact runtime asset declaration and checksum-pinned license",
       /manifest contract|runtime.asset|checksum-pinned/,
     );
   }
-});
-
-test("deploys only pinned runtime assets and rejects missing or tampered deployment", async (t) => {
-  const candidate = await fixture(t);
-  const bundle = await validateAgentCoreBundle(candidate.root, injectedChecks);
-  const destination = await mkdtemp(
-    path.join(tmpdir(), "metawork-runtime-assets-"),
-  );
-  t.after(() => rm(destination, { recursive: true, force: true }));
-  await stageAgentCoreRuntimeAssets(bundle, destination);
-  assert.deepEqual((await readdir(destination)).sort(), [
-    "rg.exe",
-    "ripgrep-LICENSE-MIT",
-  ]);
-  await writeFile(path.join(destination, "rg.exe"), "tampered");
-  await assert.rejects(
-    verifyAgentCoreRuntimeAssets(bundle, destination),
-    /checksum mismatch/,
-  );
-  await stageAgentCoreRuntimeAssets(bundle, destination);
-  await rm(path.join(destination, "ripgrep-LICENSE-MIT"));
-  await assert.rejects(
-    verifyAgentCoreRuntimeAssets(bundle, destination),
-    /ENOENT/,
-  );
-  await writeFile(
-    path.join(candidate.root, "bin/rg.exe"),
-    "source changed after verification",
-  );
-  await assert.rejects(
-    stageAgentCoreRuntimeAssets(bundle, destination),
-    /checksum mismatch/,
-  );
-});
-
-test("supports packaging the runtime license outside the executable directory", async (t) => {
-  const candidate = await fixture(t);
-  const bundle = await validateAgentCoreBundle(candidate.root, injectedChecks);
-  const destination = await mkdtemp(
-    path.join(tmpdir(), "metawork-runtime-layout-"),
-  );
-  t.after(() => rm(destination, { recursive: true, force: true }));
-  const executableDirectory = path.join(destination, "bin");
-  const licenseDirectory = path.join(destination, "resources", "licenses");
-  const options = { licenseDirectory };
-
-  await stageAgentCoreRuntimeAssets(bundle, executableDirectory, options);
-  assert.deepEqual(await readdir(executableDirectory), ["rg.exe"]);
-  assert.deepEqual(await readdir(licenseDirectory), ["ripgrep-LICENSE-MIT"]);
-  await verifyAgentCoreRuntimeAssets(bundle, executableDirectory, options);
 });
 
 test("staged preflight refuses a retired revision lock", async (t) => {
