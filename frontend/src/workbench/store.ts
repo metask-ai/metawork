@@ -1,3 +1,4 @@
+import { sameSnapshotValue } from "./snapshot-value.ts";
 import type { WorkbenchSnapshot } from "../bridge/contracts.ts";
 import { emptyViewVersions, initialViewScope } from "../bridge/contracts.ts";
 import { selectableTask } from "./task-visibility.ts";
@@ -275,8 +276,14 @@ export function workbenchReducer(
         .filter((run) => confirmed.has(run.id))
         .map((run) => [run.id, run]),
     );
-    for (const run of snapshot.historyPage?.runs ?? []) runs.set(run.id, run);
-    for (const run of page.task.runs) runs.set(run.id, run);
+    for (const run of [
+      ...(snapshot.historyPage?.runs ?? []),
+      ...page.task.runs,
+    ]) {
+      // A confirmed version may still have freshly sampled elapsed time,
+      // Task-wide edit admission or file availability on a fetched page.
+      if (!sameSnapshotValue(runs.get(run.id), run)) runs.set(run.id, run);
+    }
     let first = page.runManifest.length;
     while (first > 0 && runs.has(page.runManifest[first - 1]!.id)) first--;
     snapshot = {
@@ -284,6 +291,19 @@ export function workbenchReducer(
       tasks: [
         {
           ...page.task,
+          inputSubmissions:
+            previous &&
+            sameSnapshotValue(
+              previous.inputSubmissions,
+              page.task.inputSubmissions,
+            )
+              ? previous.inputSubmissions
+              : page.task.inputSubmissions,
+          uiHistory:
+            previous &&
+            sameSnapshotValue(previous.uiHistory, page.task.uiHistory)
+              ? previous.uiHistory
+              : page.task.uiHistory,
           runs: page.runManifest.slice(first).map((run) => runs.get(run.id)!),
         },
       ],

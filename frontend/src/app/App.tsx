@@ -1,3 +1,4 @@
+import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
@@ -502,22 +503,21 @@ export default function App() {
   }, [searchHostQuery, searchOpen, searchQuery]);
 
   const [skillsQuery, setSkillsQuery] = useState("");
-  const cancelMcpInstallation = (id: string, revision: string) =>
-    commitMcpMutation(() => client.cancelMcpInstallation(id, revision));
-  const captureMcpInstallation = (
-    generation: string,
-    id: string,
-    slot: string,
-    secret: string,
-  ) =>
-    commitMcpMutation(() =>
-      client.captureMcpSecret(
-        generation,
-        id,
-        { kind: "installation_credential", name: slot },
-        secret,
+  const cancelMcpInstallation = useEventCallback(
+    (id: string, revision: string) =>
+      commitMcpMutation(() => client.cancelMcpInstallation(id, revision)),
+  );
+  const captureMcpInstallation = useEventCallback(
+    (generation: string, id: string, slot: string, secret: string) =>
+      commitMcpMutation(() =>
+        client.captureMcpSecret(
+          generation,
+          id,
+          { kind: "installation_credential", name: slot },
+          secret,
+        ),
       ),
-    );
+  );
   const [mcpQuery, setMcpQuery] = useState("");
   const [renameEditor, setRenameEditor] = useState<{
     taskId: string;
@@ -1102,6 +1102,52 @@ export default function App() {
     updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = workbench.snapshot;
+  const installation = snapshot.mcpInstallation;
+  const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
+  const renderRunSupplement = useMemo(
+    () =>
+      installation.operations.length || installation.notice
+        ? ({
+            taskId,
+            runId,
+            disabled,
+          }: {
+            taskId: string;
+            runId: string;
+            disabled: boolean;
+          }) => (
+            <>
+              {installation.operations
+                .filter(
+                  (operation) =>
+                    operation.taskId === taskId && operation.runId === runId,
+                )
+                .map((operation) => (
+                  <McpInstallationCard
+                    key={operation.serverId}
+                    operation={operation}
+                    disabled={disabled}
+                    secretMaxBytes={secretMaxBytes}
+                    onCancelInstallation={cancelMcpInstallation}
+                    onCaptureInstallation={captureMcpInstallation}
+                  />
+                ))}
+              {installation.notice?.taskId === taskId &&
+                installation.notice.runId === runId && (
+                  <p role="status">{t("mcp.install.rejected")}</p>
+                )}
+            </>
+          )
+        : undefined,
+    [
+      installation,
+      secretMaxBytes,
+      cancelMcpInstallation,
+      captureMcpInstallation,
+      t,
+    ],
+  );
+
   const snapshotLoaded = workbench.snapshotReceivedAt !== null;
   useEffect(() => {
     stopFeedbackController.current.observe(snapshot);
@@ -6989,32 +7035,7 @@ export default function App() {
                 onRunError={feedback.reportRunError}
                 key={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
                 task={activeTask}
-                renderRunSupplement={({ taskId, runId, disabled }) => (
-                  <>
-                    {snapshot.mcpInstallation.operations
-                      .filter(
-                        (operation) =>
-                          operation.taskId === taskId &&
-                          operation.runId === runId,
-                      )
-                      .map((operation) => (
-                        <McpInstallationCard
-                          key={operation.serverId}
-                          operation={operation}
-                          disabled={disabled}
-                          secretMaxBytes={
-                            snapshot.capabilities.mcpSecretMaxBytes
-                          }
-                          onCancelInstallation={cancelMcpInstallation}
-                          onCaptureInstallation={captureMcpInstallation}
-                        />
-                      ))}
-                    {snapshot.mcpInstallation.notice?.taskId === taskId &&
-                      snapshot.mcpInstallation.notice.runId === runId && (
-                        <p role="status">{t("mcp.install.rejected")}</p>
-                      )}
-                  </>
-                )}
+                renderRunSupplement={renderRunSupplement}
                 memory={taskReadingMemory}
                 history={{
                   available: Boolean(nextHistoryCursor),
