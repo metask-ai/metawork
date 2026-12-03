@@ -14,6 +14,8 @@ pub const Event = enum {
     @"log.dropped",
     @"bridge.display_language",
     @"app.started",
+    @"run.finished",
+    @"run.finished_model_error",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",
@@ -362,6 +364,13 @@ pub const Sink = struct {
         if (level != .debug) self.emit_log_fn(self.context, level, event, &Fields.init(values));
     }
 };
+
+/// Test observers receive the same encoded fields as the process writer.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub fn sink(context: *anyopaque, collect: @FieldType(Sink, "emit_log_fn")) Sink {
+        return .{ .context = context, .emit_log_fn = collect };
+    }
+} else struct {};
 
 test "failure origin is a closed set of JSON enum names" {
     const names = [_][]const u8{ "internal", "external_service", "environment", "user", "unknown" };

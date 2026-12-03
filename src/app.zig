@@ -1206,6 +1206,7 @@ pub fn run(init: std.process.Init) !void {
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .log_sink = logging.sink(),
+        .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyMainLoop,

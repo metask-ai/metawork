@@ -9,6 +9,7 @@ const search_casefold = @import("search_casefold.zig");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const log = @import("metawork_log_contract");
+const run_logging = @import("run_logging.zig");
 const task_state = @import("product_task_state");
 pub const SendInputResult = task_state.SendInputResult;
 pub const SendInputReason = task_state.SendInputReason;
@@ -920,6 +921,7 @@ pub const PreparedRun = struct {
             run_record.event_stream_finalized = true;
             run_record.finished_at_unix_ms = self.effects.run_clock.nowUnixMs();
             self.task.runtime.active_operation = .none;
+            self.runtime.recordFinishedRun(self.task, run_record, .live);
             self.active = false;
             return err;
         };
@@ -1406,6 +1408,7 @@ pub const MetaskUnauthorizedSink = struct {
 
 pub const Runtime = struct {
     log_sink: ?log.Sink = null,
+    process_number_for_session: ?*const fn (u64) ?u32 = null,
     allocator: std.mem.Allocator,
     tasks: []?*task_state.Task,
     failures: std.ArrayList(FailureRecord) = .empty,
@@ -5911,6 +5914,12 @@ pub const Runtime = struct {
             };
             record.* = restored;
             self.tasks[restored_count] = record;
+            if (self.log_sink != null) {
+                for (wire.runs, record.durable.runs) |saved, *slot| {
+                    if (!task_persistence.persistedTerminalRunPhase(saved.phase))
+                        self.recordFinishedRun(record, &slot.*.?, .history_load);
+                }
+            }
             self.noteSearchChange();
             restored_count += 1;
         }
@@ -6270,6 +6279,11 @@ pub const Runtime = struct {
         if (changed) effects.publish_failure_fn(effects.context);
     }
 
+    fn recordFinishedRun(self: *Runtime, task: *const task_state.Task, run: *const task_state.RunRecord, source: run_logging.Finalization) void {
+        const sink = self.log_sink orelse return;
+        run_logging.finished(sink, task, run, source, self.process_number_for_session);
+    }
+
     pub fn finalizeMarkedTerminalRunsAfterEventDrain(
         self: *Runtime,
         events: EventDrainStatus,
@@ -6286,11 +6300,14 @@ pub const Runtime = struct {
                     changed = true;
                 }
             };
-            if (!task_state.finalizeMarkedTerminalRunsAfterEventDrain(
-                task,
-                finished_at_ms,
-                finished_at_unix_ms,
-            )) continue;
+            var finalized = false;
+            for (task.durable.runs) |*slot| {
+                const run = &(slot.* orelse continue);
+                if (!task_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, finished_at_ms, finished_at_unix_ms)) continue;
+                self.recordFinishedRun(task, run, .live);
+                finalized = true;
+            }
+            if (!finalized) continue;
             self.noteSearchChange();
             _ = self.settleActiveRunTerminal(task);
             task.durable.recent_order = self.takeRecentOrder();

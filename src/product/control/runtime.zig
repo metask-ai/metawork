@@ -470,6 +470,7 @@ pub const skillImportReason = skill_runtime.importReason;
 
 pub const Configuration = struct {
     log_sink: ?@import("metawork_log_contract").Sink = null,
+    process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
     change_notifier: ChangeNotifier = .{},
@@ -1634,6 +1635,7 @@ pub const Runtime = struct {
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
         product_tasks.log_sink = configuration.log_sink;
+        product_tasks.process_number_for_session = configuration.process_number_for_session;
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)
@@ -10866,6 +10868,7 @@ test "updates Control publishes committed facts through the canonical live conte
 }
 
 pub const TestSupport = if (builtin.is_test) struct {
+    pub const FinishedRunLog = TestFinishedRunLog;
     pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
@@ -12821,6 +12824,151 @@ fn testPermissionRequest(tool_name: []const u8, arguments_json: []const u8) life
     };
 }
 
+const TestFinishedRunLog = struct {
+    const log = @import("metawork_log_contract");
+    const Entry = struct { event: log.Event, level: log.Level, fields: log.Fields };
+    entries: [2]Entry = undefined,
+    count: usize = 0,
+
+    pub fn sink(self: *@This()) log.Sink {
+        return log.testing.sink(self, collect);
+    }
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        if (event != .@"run.finished" and event != .@"run.finished_model_error") return;
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (self.count < self.entries.len)
+            self.entries[self.count] = .{ .event = event, .level = level, .fields = fields.* };
+        self.count += 1;
+    }
+
+    pub fn expect(self: *const @This(), index: usize, event: log.Event, level: log.Level, expected: anytype) !void {
+        try std.testing.expect(index < self.count);
+        const entry = &self.entries[index];
+        try std.testing.expectEqual(event, entry.event);
+        try std.testing.expectEqual(level, entry.level);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.count() <= 20);
+        try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), "private-log-sentinel") == null);
+        inline for (std.meta.fields(@TypeOf(expected))) |field| {
+            const actual = parsed.value.object.get(field.name) orelse return error.MissingLogField;
+            const wanted = try std.json.Stringify.valueAlloc(std.testing.allocator, @field(expected, field.name), .{});
+            defer std.testing.allocator.free(wanted);
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
+            defer std.testing.allocator.free(encoded);
+            try std.testing.expectEqualStrings(wanted, encoded);
+        }
+    }
+};
+
+test "run.finished records the final provider failure after drain exactly once" {
+    var records: TestFinishedRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    const model = try control.allocator.create(task_test_state.RunModelError);
+    run.model_error_storage = model;
+    model.* = .{ .source = .metask, .detail = try lifecycle.ModelError.init(.{
+        .run_id = run.id,
+        .category = .payment_required,
+        .http_status = 402,
+        .code = "insufficient_balance",
+        .message = "private-log-sentinel",
+        .type = "private-log-sentinel",
+        .request_id = "req-balance-42",
+        .attempts = 3,
+        .retry = .not_retryable,
+    }) };
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .provider_failure, .reusable, "private-log-sentinel", false));
+    run.terminal_payload.model_error = model;
+    control.markTerminalRunsBeforeEventDrain();
+    try std.testing.expectEqual(0, records.count);
+    finalizeTestTerminalDrain(&control);
+    finalizeTestTerminalEvents(&control);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .@"error", .{
+        .task_id = 3,
+        .run_id = run.id,
+        .outcome = "failed",
+        .cause = "provider_failure",
+        .origin = "external_service",
+        .model_error_category = "payment_required",
+        .model_error_http_status = 402,
+        .model_error_request_id = "req-balance-42",
+        .model_error_attempts = 3,
+        .model_error_source = "metask",
+        .model_error_retry = "not_retryable",
+    });
+}
+
+test "run.finished identifies unsupported image input as a user error" {
+    var records: TestFinishedRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .image_input_unsupported, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try records.expect(0, .@"run.finished", .@"error", .{ .cause = "image_input_unsupported", .origin = "user" });
+}
+
+test "run.finished counts retry notices drained before a successful completion" {
+    var records: TestFinishedRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    control.markTerminalRunsBeforeEventDrain();
+    for (0..2) |_| {
+        var notice = try testEnvelope(task.runtime.routeId(), run.id,
+            \\{"retry_notice":{"attempt":1,"max":3,"delay_ms":100}}
+        );
+        defer notice.deinit();
+        try control.applyEvent(&notice);
+    }
+    finalizeTestTerminalDrain(&control);
+    try records.expect(0, .@"run.finished", .info, .{ .outcome = "completed", .provider_retries = 2, .origin = null });
+}
+
+test "run.finished distinguishes user close from a lost execution process" {
+    for ([_]bool{ false, true }) |lost| {
+        var records: TestFinishedRunLog = .{};
+        var control = try testRuntimeWith(.{ .log_sink = records.sink(), .process_number_for_session = struct {
+            fn number(_: u64) ?u32 {
+                return 5;
+            }
+        }.number });
+        defer control.deinit();
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, .interrupted, .interrupted, .session_close, if (lost) .poisoned else .closing, "", false));
+        if (lost) {
+            const model = try control.allocator.create(task_test_state.RunModelError);
+            run.model_error_storage = model;
+            model.* = .{ .detail = try lifecycle.ModelError.init(.{
+                .run_id = run.id,
+                .message = "private-log-sentinel",
+                .category = .connection,
+                .retry = .retryable,
+                .attempts = 2,
+                .request_id = "sk-private-log-sentinel",
+            }) };
+            run.terminal_payload.model_error = model;
+        }
+        run.terminal_payload.event_delivery_lost = lost;
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(&control);
+        detachTaskForTest(&control, control.testTask(3).?);
+        if (lost) {
+            try std.testing.expectEqual(2, records.count);
+            try records.expect(1, .@"run.finished_model_error", .@"error", .{ .task_id = 3, .run_id = run.id, .model_error_category = "connection", .model_error_request_id = null });
+            try records.expect(0, .@"run.finished", .@"error", .{ .interruption = "execution_lost", .origin = "unknown", .process_number = 5 });
+        } else {
+            try records.expect(0, .@"run.finished", .info, .{ .interruption = "task_close", .origin = "user" });
+        }
+    }
+}
+
 fn finalizeTestTerminalEvents(control: *Runtime) void {
     control.markTerminalRunsBeforeEventDrain();
     finalizeTestTerminalDrain(control);
@@ -13835,6 +13983,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
 }
 
 test "Task state round trip restores product history without fabricating a Session" {
+    var records: TestFinishedRunLog = .{};
     const persistence_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TestTaskPersistence{ .storage = persistence_storage };
@@ -13955,10 +14104,12 @@ test "Task state round trip restores product history without fabricating a Sessi
             test_agent_port,
             testLimits(),
             .{
+                .log_sink = records.sink(),
                 .task_persistence = persistence.capability(terminal_bytes),
             },
         );
         defer terminal_restore.deinit();
+        try std.testing.expectEqual(0, records.count);
         const terminal_task = terminal_restore.testTask(3) orelse
             return error.TestUnexpectedResult;
         const terminal_run = findRun(terminal_task.durable.runs, 7) orelse
@@ -14113,12 +14264,15 @@ test "Task state round trip restores product history without fabricating a Sessi
         test_agent_port,
         testLimits(),
         .{
+            .log_sink = records.sink(),
             .task_persistence = persistence.capability(
                 source_history,
             ),
         },
     );
     defer restored.deinit();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .origin = "unknown", .provider_retries = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!task.runtime.hasAttachedSession());
     try std.testing.expect(task.runtime.executionConst() == null);
@@ -25514,7 +25668,7 @@ test "terminal receipt tail is adopted before completion and deduplicates queued
     control.limits.max_projection_bytes = control.projection_bytes;
     try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
     control.markTerminalRunsBeforeEventDrain();
-    try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunsAfterEventDrain(task, null, null));
+    try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, null, null));
     try std.testing.expect(!run.event_stream_finalized);
     finalizeTestTerminalDrain(&control);
     try std.testing.expect(run.execution.?.terminal_receipts.isEmpty());

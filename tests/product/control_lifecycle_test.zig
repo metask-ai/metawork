@@ -7427,6 +7427,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
+    var records: product_control.TestSupport.FinishedRunLog = .{};
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -7440,6 +7441,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         },
         .{
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+            .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
             .task_persistence = task_persistence.capability(),
@@ -7470,6 +7472,8 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         error.QueueFull,
         workbench.runScheduledTaskNow(schedule_id, 1),
     );
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .origin = "internal" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);

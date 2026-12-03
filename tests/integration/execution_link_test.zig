@@ -1091,6 +1091,7 @@ fn restartWithLogging(launch: @import("app_logging").Launch) !void {
     defer history.deinit();
     {
         var configuration = lifecycle.productControlConfiguration();
+        configuration.log_sink = @import("app_logging").sink();
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
         configuration.task_persistence = history.capability();
         configuration.directories.canonical_user_home = home;

@@ -60,6 +60,9 @@ const execution = (
 assert(ui.some((r) => r.event === "app.started"));
 assert(ui.some((r) => r.event === "app.exited"));
 assert(
+  ui.some((r) => r.event === "run.finished" && r.fields.outcome === "completed"),
+);
+assert(
   execution.some(
     (r) =>
       r.fields.message?.includes("http id=") &&
