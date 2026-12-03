@@ -5,6 +5,7 @@
 const std = @import("std");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
+const feedback = @import("metawork_product_feedback");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -22,7 +23,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 28;
+const async_product_handler_count = 29;
 const file_action_timer_id: u64 = 0x4d574f55;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
@@ -207,6 +208,16 @@ pub const InboxHost = struct {
     list_people_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, inbox.PeopleRequest) bool,
 };
 
+/// Application-owned feedback effects. The coordinator answers a report
+/// itself, on the main thread, once the upload or the archive finished.
+pub const FeedbackHost = struct {
+    context: *anyopaque,
+    submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
+    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// The size of the previous launch's crash summary, when there is one.
+    crash_fn: *const fn (*anyopaque) ?usize,
+};
+
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
@@ -363,6 +374,7 @@ pub const Dispatcher = struct {
     models_host: ?ModelsHost = null,
     updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
+    feedback_host: ?FeedbackHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
@@ -440,6 +452,10 @@ pub const Dispatcher = struct {
         self.inbox_host = host;
     }
 
+    pub fn setFeedbackHost(self: *Dispatcher, host: ?FeedbackHost) void {
+        self.feedback_host = host;
+    }
+
     pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
         self.updates_host = host;
     }
@@ -456,6 +472,8 @@ pub const Dispatcher = struct {
         }{
             .{ .name = commands.ping, .function = ping },
             .{ .name = commands.ping_ack, .function = acknowledgeEvent },
+            .{ .name = commands.feedback_describe, .function = describeFeedback },
+            .{ .name = commands.feedback_stage, .function = stageFeedback },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -610,6 +628,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[24] = .{ .name = commands.inbox_open_file, .context = self, .invoke_fn = openInboxFile };
         self.registered_async_handlers[25] = .{ .name = commands.inbox_send, .context = self, .invoke_fn = sendInboxMessage };
         self.registered_async_handlers[11] = .{ .name = commands.inbox_list_people, .context = self, .invoke_fn = listInboxPeople };
+        self.registered_async_handlers[28] = .{ .name = commands.feedback_submit, .context = self, .invoke_fn = submitFeedback };
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -985,6 +1004,83 @@ pub const Dispatcher = struct {
             generation == 0 or
             generation != self.window_chrome_generation)
             return error.StaleWindowChromeDocument;
+    }
+
+    fn submitFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        self.beginFeedback(invocation, responder) catch {
+            responder.fail(invocation.request.id, .handler_failed, "Feedback was not sent") catch {};
+        };
+    }
+
+    fn beginFeedback(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackSubmit, invocation.request.payload, 512 * 1024);
+        defer parsed.deinit();
+        const value = parsed.value;
+        // A connection failure is reported from the startup window before
+        // any Workbench connection exists, and then without a session.
+        if (value.generation) |generation| {
+            try self.requireManagementAuthority(invocation.source.window_id);
+            try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
+        } else {
+            try self.requireBootstrapWindow(invocation.source.window_id);
+            if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+            if (value.transcriptBytes != null) return error.InvalidBridgePayload;
+        }
+        const request_id = try handlers.parseWireId(value.requestId);
+        if (request_id == 0) return error.InvalidBridgePayload;
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        const diagnostics: ?feedback.Diagnostics = if (value.diagnostics) |input| .{
+            .source = std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload,
+            .category = input.category,
+            .code = input.code,
+            .http_status = input.httpStatus,
+            .request_id = input.requestId,
+            .attempts = if (input.attempts) |text| std.math.cast(u32, try handlers.parseWireId(text)) orelse return error.InvalidBridgePayload else null,
+        } else null;
+        const submission: feedback.Submission = .{
+            .delivery = std.meta.stringToEnum(feedback.Delivery, value.delivery) orelse return error.InvalidBridgePayload,
+            .request_id = request_id,
+            .kind = std.meta.stringToEnum(feedback.Kind, value.kind) orelse return error.InvalidBridgePayload,
+            .description = value.description,
+            .model = value.model,
+            .diagnostics = diagnostics,
+            .key = value.key,
+            .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
+            .crash = value.crash,
+        };
+        if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
+    }
+
+    fn describeFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireBootstrapWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const crash = if (self.feedback_host) |host| host.crash_fn(host.context) else null;
+        return if (crash) |bytes|
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\"}}", .{bytes})
+        else
+            std.fmt.bufPrint(output, "{{\"crashBytes\":null}}", .{});
+    }
+
+    fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackStage, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+        const offset = try handlers.parseWireId(parsed.value.offset);
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
+        return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
     }
 
     fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -8691,6 +8787,17 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
+        fn submitFeedback(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, submission: feedback.Submission) bool {
+            if (!std.mem.eql(u8, submission.key, "11111111-2222-4333-8444-555555555555")) return false;
+            responder.success(id, "{\"answered\":true}") catch {};
+            return true;
+        }
+        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
+            return offset + text.len;
+        }
+        fn feedbackCrash(_: *anyopaque) ?usize {
+            return null;
+        }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
@@ -8928,6 +9035,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -9286,6 +9394,30 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try send.invoke_fn(send.context, .{ .request = .{ .id = "inbox-send", .command = commands.inbox_send, .payload = payload }, .source = source }, responder);
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
+        // A connection failure is reported from the startup window with no
+        // Workbench generation, and then never with a session; a session is
+        // staged and submitted on the current connection only.
+        const submit = native_dispatcher.async_registry.find(commands.feedback_submit).?;
+        for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"diagnostics\":{\"source\":\"connection\",\"code\":\"connection.failed\"}}", 3, true },
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 4, false },
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"archive\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, true },
+            .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcript\":\"raw\"}", 3, false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try submit.invoke_fn(submit.context, .{ .request = .{ .id = "feedback", .command = commands.feedback_submit, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = case[1] } }, responder);
+            try std.testing.expectEqual(case[2], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
+        }
+        const staged_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"{s}\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"offset\":\"0\",\"text\":\"hello\"}}", .{generation});
+        defer std.testing.allocator.free(staged_payload);
+        const staged_request = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{s}}}", .{staged_payload});
+        defer std.testing.allocator.free(staged_request);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

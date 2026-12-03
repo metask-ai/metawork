@@ -120,6 +120,12 @@ pub fn build(b: *std.Build) void {
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
     artifacts.tests.step.dependOn(&run_update_tests.step);
+    const feedback_tests = b.addTest(.{ .name = "metawork-feedback", .root_module = test_modules.product_feedback });
+    const run_feedback_tests = b.addRunArtifact(feedback_tests);
+    const feedback_step = b.step("test-feedback", "Run Product feedback report format and Application upload tests");
+    feedback_step.dependOn(&run_feedback_tests.step);
+    feedback_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-feedback", .root_module = test_modules.app, .filters = &.{"feedback"} })).step);
+    artifacts.tests.step.dependOn(&run_feedback_tests.step);
     const inbox_tests = b.addTest(.{ .name = "metawork-inbox", .root_module = test_modules.product_inbox });
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
@@ -1073,6 +1079,7 @@ fn addLifecycleTests(
 
 const WiredModules = struct {
     product_update: *std.Build.Module,
+    product_feedback: *std.Build.Module,
     product_inbox: *std.Build.Module,
     metawork_storage_sqlite: *std.Build.Module,
     metawork_storage_sql: *std.Build.Module,
@@ -1987,6 +1994,11 @@ fn wireAgentCore(
     app_execution_client.addImport("app_execution_host", app_execution_host);
     const product_update = b.createModule(.{
         .root_source_file = b.path("src/product/update.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    const product_feedback = b.createModule(.{
+        .root_source_file = b.path("src/product/feedback.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
@@ -3004,6 +3016,7 @@ fn wireAgentCore(
     bridge.addImport("metawork_product_control", product_control);
     bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
+    bridge.addImport("metawork_product_feedback", product_feedback);
     bridge.addImport("metawork_product_mcp", product_mcp);
     bridge.addImport("metawork_product_skill", product_skill);
 
@@ -3135,6 +3148,7 @@ fn wireAgentCore(
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_update", product_update);
     app.addImport("metawork_product_inbox", product_inbox);
+    app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
     app.addImport("metawork_product_workspace", product_workspace);
     app.addImport("metawork_product_control", product_control);
@@ -3187,6 +3201,7 @@ fn wireAgentCore(
     return .{
         .product_update = product_update,
         .product_inbox = product_inbox,
+        .product_feedback = product_feedback,
         .metawork_storage_sqlite = metawork_storage_sqlite,
         .metawork_storage_sql = metawork_storage_sql,
         .product_control_history_schema = product_control_history_schema,

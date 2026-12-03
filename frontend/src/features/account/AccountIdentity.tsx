@@ -34,7 +34,9 @@ export function AccountIdentity({
   onLogout,
   updates,
   updateControls,
+  onFeedback,
 }: {
+  onFeedback?: () => void;
   account: AccountView;
   metaskStopTargets: number;
   active: boolean;
@@ -192,6 +194,12 @@ export function AccountIdentity({
                     v{productVersion}
                   </span>
                 </Menu.Item>
+                {onFeedback && (
+                  <Menu.Item onClick={() => choose(onFeedback)}>
+                    <Icon name="messages" />
+                    {t("report.entry")}
+                  </Menu.Item>
+                )}
                 {actions.logout && (
                   <>
                     <Menu.Separator />

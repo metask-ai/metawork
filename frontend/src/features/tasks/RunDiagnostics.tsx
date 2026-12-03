@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
 import type { RunView } from "../../bridge/contracts.ts";
+import { runDiagnostics, type FeedbackRequest } from "../../bridge/feedback.ts";
+import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { CopyButton } from "../../components/ui/CopyButton.tsx";
 import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
@@ -15,7 +17,10 @@ export function RunDiagnostics({
   finishedTime,
   onPrepareRetry,
   composerHasDraft = false,
+  onReport,
 }: {
+  /** Opens a report about this Run; its Task's session may go along. */
+  onReport?: (request: FeedbackRequest) => void;
   run: RunView;
   summary: string;
   finishedTime?: string;
@@ -29,7 +34,9 @@ export function RunDiagnostics({
   const modelError = terminal?.modelError;
   const diagnosticAvailable =
     terminal && (terminal.cause === "provider_failure" || modelError);
-  if (!terminal || (!diagnosticAvailable && !onPrepareRetry)) return null;
+  const reportable = onReport !== undefined;
+  if (!terminal || (!diagnosticAvailable && !onPrepareRetry && !reportable))
+    return null;
   return (
     <>
       <Menu.Root>
@@ -59,6 +66,15 @@ export function RunDiagnostics({
                   {t("run.view_diagnostics")}
                 </Menu.Item>
               )}
+              {reportable && (
+                <Menu.Item
+                  onClick={() =>
+                    onReport({ kind: "bug", model: run.execution.model })
+                  }
+                >
+                  {t("report.report_problem")}
+                </Menu.Item>
+              )}
             </Menu.Popup>
           </Menu.Positioner>
         </Menu.Portal>
@@ -82,6 +98,23 @@ export function RunDiagnostics({
               terminal={terminal}
               finishedTime={finishedTime}
             />
+            {onReport && modelError && (
+              <div className="flex justify-end">
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setExpanded(false);
+                    onReport({
+                      kind: "error",
+                      model: run.execution.model,
+                      diagnostics: runDiagnostics(run),
+                    });
+                  }}
+                >
+                  {t("report.report_error")}
+                </Button>
+              </div>
+            )}
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>

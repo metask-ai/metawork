@@ -4,6 +4,15 @@ import { PreviewImagePool } from "./preview-image-pool.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "./wire-codec.ts";
 import {
+  decodeFeedbackDescription,
+  decodeFeedbackResult,
+  decodeFeedbackStage,
+  utf8Parts,
+  type FeedbackDescription,
+  type FeedbackReport,
+  type FeedbackResult,
+} from "./feedback.ts";
+import {
   decodeRunToolsPage,
   decodeFileActionResult,
   decodeFileActionCancel,
@@ -161,6 +170,8 @@ export type BridgeClientOptions = {
   bridge?: NativeBridge;
   commandTimeoutMs?: number;
 };
+const utf8 = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 export class BridgeClient {
   private readonly viewCache = new ViewCache();
   private readonly bridgeOverride?: NativeBridge;
@@ -176,6 +187,7 @@ export class BridgeClient {
   private nextFileOperation = 1n;
   private nextRunToolsRequest = 1n;
   private nextInboxRequest = 1n;
+  private nextFeedbackRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
   private readonly previews = new FilePreviewLoader(
     (command, payload) => this.invoke(command, payload),
@@ -450,6 +462,78 @@ export class BridgeClient {
         "Inbox send identity mismatch",
       );
     return result;
+  }
+  /**
+   * Uploads one report, or with `archive` asks where to save it as a zip.
+   * An attached transcript is staged on the Host in bounded parts first, so
+   * its size is limited by the Host, not by one Bridge message. A report
+   * without a transcript also works before any Workbench connection, which
+   * is how a failed connection is reported.
+   */
+  async submitFeedback(
+    report: FeedbackReport,
+    delivery: "upload" | "archive" = "upload",
+  ): Promise<FeedbackResult> {
+    const generation = this.attachmentConnection?.generation;
+    const requestId = String(this.nextFeedbackRequest++);
+    const payload: Record<string, NativeSdkJson> = {
+      requestId,
+      delivery,
+      kind: report.kind,
+      description: report.description,
+      key: report.key,
+    };
+    if (generation) payload.generation = generation;
+    if (report.model) payload.model = report.model;
+    if (report.diagnostics) payload.diagnostics = report.diagnostics;
+    if (report.transcript !== undefined) {
+      if (!generation) throw new Error("Host connection is unavailable");
+      payload.transcriptBytes = await this.stageFeedback(
+        generation,
+        report.key,
+        report.transcript,
+      );
+    }
+    if (report.crash) payload.crash = true;
+    const result = decodeFeedbackResult(
+      await this.invoke(
+        commands.feedbackSubmit,
+        payload,
+        delivery === "archive" ? 0 : 90000,
+      ),
+    );
+    if (result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Feedback identity mismatch",
+      );
+    return result;
+  }
+  private async stageFeedback(generation: string, key: string, text: string) {
+    let offset = 0;
+    for (const part of utf8Parts(utf8.encode(text))) {
+      const staged = decodeFeedbackStage(
+        await this.invoke(commands.feedbackStage, {
+          generation,
+          key,
+          offset: String(offset),
+          text: utf8Decoder.decode(part),
+        }),
+      );
+      offset += part.length;
+      if (staged !== String(offset))
+        throw new RendererBridgeContractError(
+          "invalid_response",
+          "Feedback staging mismatch",
+        );
+    }
+    return String(offset);
+  }
+  /** The size of the previous launch's crash record, when there is one. */
+  async describeFeedback(): Promise<FeedbackDescription> {
+    return decodeFeedbackDescription(
+      await this.invoke(commands.feedbackDescribe, {}),
+    );
   }
   /** The members a new conversation can start with; read on request only. */
   async listInboxPeople(binding: string): Promise<InboxPeople> {

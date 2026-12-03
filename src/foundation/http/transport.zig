@@ -21,7 +21,7 @@ pub const Error = error{
     Cancelled,
     DeadlineExceeded,
 };
-pub const Consumer = enum { update, completion, metask, mcp_oauth, mcp, inbox };
+pub const Consumer = enum { update, completion, metask, mcp_oauth, mcp, inbox, feedback };
 
 /// The data projection of `Error`. The switch is exhaustive and the counts
 /// must match, so neither vocabulary can gain or lose a member alone.

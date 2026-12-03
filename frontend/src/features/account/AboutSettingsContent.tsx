@@ -3,6 +3,7 @@ import { productVersion } from "../../app/product-identity.ts";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
 import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
@@ -11,7 +12,11 @@ export function AboutSettingsContent({
   updates,
   updateControls,
   onOpenExternalLink,
+  onFeedback,
+  automaticErrorReports,
 }: {
+  onFeedback?: () => void;
+  automaticErrorReports?: { enabled: boolean; set: (enabled: boolean) => void };
   updates: UpdateView;
   updateControls: UpdateControls;
   onOpenExternalLink: (url: string) => Promise<boolean>;
@@ -77,8 +82,33 @@ export function AboutSettingsContent({
               {t("about.contact_us")}
               <Icon name="external-link" />
             </Button>
+            {onFeedback && (
+              <Button size="sm" variant="secondary" onClick={onFeedback}>
+                {t("report.entry")}
+              </Button>
+            )}
           </div>
         </div>
+        {automaticErrorReports && (
+          <div className="settings-about-row">
+            <div className="min-w-0">
+              <div className="font-semibold" id="automatic-error-reports">
+                {t("report.automatic_errors")}
+              </div>
+              <p className="text-xs text-(--ui-content-muted)">
+                {t("report.automatic_errors_help")}
+              </p>
+            </div>
+            <Switch.Root
+              className="h-4 w-7 shrink-0 data-checked:bg-(--metask-state-complete)"
+              aria-labelledby="automatic-error-reports"
+              checked={automaticErrorReports.enabled}
+              onCheckedChange={automaticErrorReports.set}
+            >
+              <Switch.Thumb className="size-3 data-checked:translate-x-3" />
+            </Switch.Root>
+          </div>
+        )}
       </div>
       {!showCheck && actions.commandError && (
         <p role="alert" className="about-update-error">
