@@ -59,6 +59,15 @@ const execution = (
 ).flat();
 assert(ui.some((r) => r.event === "app.started"));
 assert(ui.some((r) => r.event === "app.exited"));
+const losses = ui.filter((row) => row.event === "execution.lost");
+assert.equal(losses.length, 2);
+for (const [index, loss] of losses.entries()) {
+  assert.equal(loss.fields.process_number, index + 1);
+  assert.equal(loss.level, index === 0 ? "error" : "info");
+  assert.equal(loss.fields.reason, "link_closed");
+  assert.equal(loss.fields.origin, index === 0 ? "unknown" : null);
+  assert(execution.some((row) => row.pid === loss.fields.pid));
+}
 assert(
   execution.some(
     (r) =>

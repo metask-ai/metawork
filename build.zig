@@ -839,6 +839,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
     execution_link_module.addImport("app_logging", logging);
+    execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     execution_link_module.addImport("app_fault", test_modules.app_fault);
     const execution_link_tests_run = b.addRunArtifact(b.addTest(.{
         .name = "metawork-execution-link",

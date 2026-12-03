@@ -491,6 +491,17 @@ pub const Owner = struct {
 // One execution process
 // ---------------------------------------------------------------------------
 
+const Loss = union(enum) {
+    heartbeat_timeout: i64,
+    link_closed,
+    protocol_violation,
+    call_failed,
+
+    fn decoding(err: anyerror) Loss {
+        return if (err == error.OutOfMemory) .call_failed else .protocol_violation;
+    }
+};
+
 const Generation = struct {
     owner: *Owner,
     number: u32,
@@ -616,19 +627,28 @@ const Generation = struct {
             watchMain,
             .{self},
         ) catch {
-            self.lose();
+            self.lose(.call_failed);
             return self;
         };
         return self;
     }
 
     /// The process is gone, or is about to be: say so once.
-    fn lose(self: *Generation) void {
+    fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
         const stopping = self.stopping.load(.acquire);
         // The signal before anything else answers, so that every answer
         // given for this process is true of a process that is ending.
         if (!stopping) _ = self.host.terminate();
+        const owner = self.owner;
+        if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
+            .process_number = self.number,
+            .pid = self.host.pid,
+            .lived_ms = now(owner.io) - self.started_ms,
+            .reason = std.meta.activeTag(reason),
+            .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
+            .origin = if (stopping) null else @as(?log.Origin, .unknown),
+        });
         self.pending.close();
         self.watch_stop.set(self.owner.io);
         // Whatever this process asked for is no longer wanted.
@@ -636,7 +656,6 @@ const Generation = struct {
         var callbacks = self.callbacks.valueIterator();
         while (callbacks.next()) |callback| callback.*.withdraw();
         self.calls_mutex.unlock(self.owner.io);
-        const owner = self.owner;
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
         if (!stopping) {
@@ -665,7 +684,7 @@ const Generation = struct {
         _ = self.host.stop();
         // The settle hook joined the reader; anything left waiting is told
         // the link is gone.
-        self.lose();
+        self.lose(.link_closed);
     }
 
     fn collectable(self: *Generation) bool {
@@ -793,10 +812,15 @@ fn readerMain(self: *Generation) void {
         &self.host.reader.interface,
         self.owner.options.message_limits,
         .{ .context = self, .deliver_fn = deliverFrame },
-    ) catch return self.lose();
-    _ = inbound.run();
+    ) catch return self.lose(.call_failed);
+    const end = inbound.run();
     inbound.deinit();
-    self.lose();
+    switch (end) {
+        .peer_closed, .read_failed => self.lose(.link_closed),
+        .out_of_memory => self.lose(.call_failed),
+        .violation => self.lose(.protocol_violation),
+        .consumer_stopped => {}, // deliverFrame has already recorded the cause.
+    }
     self.releaseCallees();
 }
 
@@ -832,11 +856,7 @@ fn watchMain(self: *Generation) void {
         } }) catch {};
         if (self.lost.load(.acquire)) return;
         switch (heartbeat.check(now(io), self.answered_ms.load(.acquire))) {
-            .lost => |silent_ms| {
-                std.log.scoped(.metawork).warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
-                self.lose();
-                return;
-            },
+            .lost => |silent_ms| return self.lose(.{ .heartbeat_timeout = silent_ms }),
             .ping => |number| {
                 var bytes: [32]u8 = undefined;
                 const written = payload.encode(rpc.Control, .{ .ping = number }, &bytes);
@@ -848,41 +868,46 @@ fn watchMain(self: *Generation) void {
 
 fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes: []const u8) channel.Flow {
     const self: *Generation = @ptrCast(@alignCast(context.?));
+    receiveFrame(self, kind, correlation, bytes) catch |err| {
+        self.lose(if (err == error.DispatchFailed) .call_failed else Loss.decoding(err));
+        return .stop;
+    };
+    return .ok;
+}
+
+fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, bytes: []const u8) !void {
     const owner = self.owner;
     switch (kind) {
         .response => {
-            const owned = owner.allocator.dupe(u8, bytes) catch return .stop;
+            const owned = try owner.allocator.dupe(u8, bytes);
             self.pending.deposit(correlation, owned);
-            return .ok;
         },
         .request => {
-            const header = rpc.decodeHeader(rpc.Callback, bytes) catch return .stop;
-            _ = header;
-            const callback = owner.allocator.create(Callback) catch return .stop;
+            _ = try rpc.decodeHeader(rpc.Callback, bytes);
+            const callback = try owner.allocator.create(Callback);
             callback.* = .{ .generation = self, .correlation = correlation, .bytes = undefined };
             callback.bytes = owner.allocator.dupe(u8, bytes) catch {
                 owner.allocator.destroy(callback);
-                return .stop;
+                return error.OutOfMemory;
             };
             self.calls_mutex.lockUncancelable(owner.io);
             self.callbacks.put(owner.allocator, correlation, callback) catch {
                 self.calls_mutex.unlock(owner.io);
                 callback.destroy(owner.allocator);
-                return .stop;
+                return error.OutOfMemory;
             };
             self.callback_threads += 1;
             self.calls_mutex.unlock(owner.io);
             const thread = std.Thread.spawn(.{ .stack_size = callback_stack_bytes }, serveCallback, .{callback}) catch {
                 callback.finish();
-                return .stop;
+                return error.DispatchFailed;
             };
             thread.detach();
-            return .ok;
         },
         .control => {
             var storage: [64]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&storage);
-            const value = payload.decodeExact(rpc.Control, fixed.allocator(), bytes) catch return .stop;
+            const value = try payload.decodeExact(rpc.Control, fixed.allocator(), bytes);
             switch (value) {
                 .pong => self.answered_ms.store(now(owner.io), .release),
                 .cancel => |target| {
@@ -890,30 +915,25 @@ fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, b
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
-                .credit, .ping => return .stop,
+                .credit, .ping => return error.InvalidControl,
             }
-            return .ok;
         },
         .event_ready => {
             _ = owner.options.wake.notify();
-            return .ok;
         },
         .event => {
             var empty: [0]u8 = .{};
             var no_arena = std.heap.FixedBufferAllocator.init(&empty);
-            const value = payload.decodeExact(rpc.Event, no_arena.allocator(), bytes) catch return .stop;
-            var event = buildEvent(owner.allocator, value) catch return .stop;
+            const value = try payload.decodeExact(rpc.Event, no_arena.allocator(), bytes);
+            var event = try buildEvent(owner.allocator, value);
             // Never waits: the grant guarantees room. A refusal means the far
             // side sent past its grant, which ends the link.
-            owner.pump.enqueue(event) catch {
-                event.deinit();
-                return .stop;
-            };
+            errdefer event.deinit();
+            try owner.pump.enqueue(event);
             _ = owner.events_received.fetchAdd(1, .acq_rel);
             _ = owner.options.wake.notify();
-            return .ok;
         },
-        else => return .stop,
+        else => return error.UnexpectedFrame,
     }
 }
 
@@ -1043,14 +1063,9 @@ fn serveCallback(callback: *Callback) void {
     const arena = arena_state.allocator();
     const answer = switch (header.method) {
         inline else => |method| answer: {
-            const request = rpc.decodeRequest(method, arena, header.body) catch break :answer null;
-            break :answer performCallback(callback, method, header.handle, request);
+            const request = rpc.decodeRequest(method, arena, header.body) catch |err| return generation.lose(Loss.decoding(err));
+            break :answer performCallback(callback, method, header.handle, request) catch |err| return generation.lose(Loss.decoding(err));
         },
-    } orelse {
-        // A callback this half cannot read or cannot name is not from the
-        // process it started.
-        generation.lose();
-        return;
     };
     defer {
         std.crypto.secureZero(u8, answer);
@@ -1060,14 +1075,14 @@ fn serveCallback(callback: *Callback) void {
     _ = generation.host.outbound.submitWaiting(.response, callback.correlation, answer) catch {};
 }
 
-/// The encoded answer, or `null` when the request names nothing this process
+/// The encoded answer, or InvalidHandle when the request names nothing this process
 /// was given.
 fn performCallback(
     callback: *Callback,
     comptime method: rpc.Callback,
     handle: u64,
     request: rpc.Request(method),
-) ?[]u8 {
+) (std.mem.Allocator.Error || error{InvalidHandle})![]u8 {
     const generation = callback.generation;
     const owner = generation.owner;
     const allocator = owner.allocator;
@@ -1077,11 +1092,11 @@ fn performCallback(
             generation.calls_mutex.lockUncancelable(io);
             const transport = generation.transports.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             if (transport.released) {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             }
             // Counted before the open, so the transport outlives it.
             transport.connections += 1;
@@ -1125,10 +1140,10 @@ fn performCallback(
                 generation.calls_mutex.unlock(io);
                 if (done) transport.destroy(allocator);
             }
-            return rpc.encodeOk(method, allocator, opened) catch null;
+            return rpc.encodeOk(method, allocator, opened);
         },
         .mcp_request, .mcp_notify => {
-            const connection = beginExchange(generation, handle) orelse return null;
+            const connection = beginExchange(generation, handle) orelse return error.InvalidHandle;
             defer endExchange(generation, connection);
             const member = connection.transport.member;
             const transport = member.transport();
@@ -1168,57 +1183,57 @@ fn performCallback(
                 },
                 else => comptime unreachable,
             };
-            return encoded catch null;
+            return encoded;
         },
         .mcp_close => {
             generation.calls_mutex.lockUncancelable(io);
             const connection = generation.connections.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             connection.closing = true;
             const now_closing = connection.calls == 0;
             if (now_closing) _ = generation.connections.remove(handle);
             generation.calls_mutex.unlock(io);
             if (now_closing) generation.closeConnection(connection);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
         .mcp_install_put => {
             const installation = installationOf(generation, handle) orelse
-                return rpc.encodeOk(method, allocator, .unavailable) catch null;
+                return rpc.encodeOk(method, allocator, .unavailable);
             // The Host's own copy, in the allocator its capability names.
             const json = installation.allocator.dupe(u8, request.json) catch
-                return rpc.encodeOk(method, allocator, .unavailable) catch null;
+                return rpc.encodeOk(method, allocator, .unavailable);
             const draft: contract.McpInstallationRequest = .{ .allocator = installation.allocator, .json = json };
             const result = installation.try_put_fn(installation.context, request.task_id, request.run_id, request.generation, draft);
             if (result != .submitted) {
                 var refused = draft;
                 refused.deinit();
             }
-            return rpc.encodeOk(method, allocator, result) catch null;
+            return rpc.encodeOk(method, allocator, result);
         },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.vision else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable });
             var cancel: contract.CompletionCancellation = .{};
             callback.watchHttp(&cancel);
             defer callback.unwatchHttp();
             const result = input.read_fn(input.context, allocator, request.path, &cancel);
             defer if (result == .image) allocator.free(result.image.bytes);
-            return rpc.encodeOk(method, allocator, result) catch null;
+            return rpc.encodeOk(method, allocator, result);
         },
         .delivery_inspect => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.delivery else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable }) catch null;
-            return rpc.encodeOk(method, allocator, input.inspect_fn(input.context, request.path, &callback.cancelled)) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            return rpc.encodeOk(method, allocator, input.inspect_fn(input.context, request.path, &callback.cancelled));
         },
         .media_credential_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
@@ -1228,52 +1243,52 @@ fn performCallback(
                 .vision => if (value.effects.vision) |vision| vision.credential else null,
                 .video => if (value.effects.video) |video| video.credential else null,
             } else null;
-            const source = reader orelse return rpc.encodeOk(method, allocator, null) catch null;
-            const buffer = allocator.alloc(u8, request.capacity) catch return rpc.encodeOk(method, allocator, null) catch null;
+            const source = reader orelse return rpc.encodeOk(method, allocator, null);
+            const buffer = allocator.alloc(u8, request.capacity) catch return rpc.encodeOk(method, allocator, null);
             defer {
                 std.crypto.secureZero(u8, buffer);
                 allocator.free(buffer);
             }
-            const count = source.read_fn(source.context, buffer) orelse return rpc.encodeOk(method, allocator, null) catch null;
-            if (count > buffer.len) return rpc.encodeOk(method, allocator, null) catch null;
-            return rpc.encodeOk(method, allocator, buffer[0..count]) catch null;
+            const count = source.read_fn(source.context, buffer) orelse return rpc.encodeOk(method, allocator, null);
+            if (count > buffer.len) return rpc.encodeOk(method, allocator, null);
+            return rpc.encodeOk(method, allocator, buffer[0..count]);
         },
-        .media_perform => return performMedia(callback, handle, request) catch null,
+        .media_perform => return performMedia(callback, handle, request),
         .image_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const image = (if (loan) |value| value.effects.image else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .{ .code = .unavailable } }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .{ .code = .unavailable } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             const output = image.binding.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, request.bytes, request.format, &cancellation)) catch null;
+            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, request.bytes, request.format, &cancellation));
         },
         .video_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const video = (if (loan) |value| value.effects.video else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .output_failed }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .output_failed });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             var reader = std.Io.Reader.fixed(request.bytes);
             const output = video.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, &reader, request.length, &cancellation)) catch null;
+            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, &reader, request.length, &cancellation));
         },
         .mcp_release => {
             generation.calls_mutex.lockUncancelable(io);
             const transport = generation.transports.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             transport.released = true;
             const done = transport.connections == 0;
             if (done) _ = generation.transports.remove(handle);
             generation.calls_mutex.unlock(io);
             if (done) transport.destroy(allocator);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
     }
 }
@@ -1459,7 +1474,7 @@ fn call(
     if (generation.lost.load(.acquire)) return null;
     const allocator = generation.owner.allocator;
     const bytes = rpc.encodeRequest(method, allocator, handle, request) catch {
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     defer {
@@ -1467,17 +1482,17 @@ fn call(
         allocator.free(bytes);
     }
     const correlation = generation.pending.openWaiting() catch {
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     const submitted = generation.host.outbound.submitWaiting(.request, correlation, bytes) catch {
         generation.pending.discardUnsent(correlation);
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     if (submitted != .queued) {
         generation.pending.discardUnsent(correlation);
-        generation.lose();
+        generation.lose(if (submitted == .closed) .link_closed else .call_failed);
         return null;
     }
     switch (generation.pending.claim(correlation)) {
@@ -1489,9 +1504,9 @@ fn call(
                 .answer = undefined,
                 .allocator = allocator,
             };
-            reply.answer = rpc.decodeResponse(method, reply.arena.allocator(), response) catch {
+            reply.answer = rpc.decodeResponse(method, reply.arena.allocator(), response) catch |err| {
                 reply.deinit();
-                generation.lose();
+                generation.lose(Loss.decoding(err));
                 return null;
             };
             return reply;

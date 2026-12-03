@@ -21,6 +21,7 @@ pub const Event = enum {
     @"app.window_created",
     @"app.window_closed",
     @"execution.catalog_release_failed",
+    @"execution.lost",
 };
 
 fn validWord(word: []const u8) bool {
@@ -362,6 +363,37 @@ pub const Sink = struct {
         if (level != .debug) self.emit_log_fn(self.context, level, event, &Fields.init(values));
     }
 };
+
+/// In-memory observation of one registered event in owner scenario tests.
+pub const TestCapture = if (@import("builtin").is_test) struct {
+    event: Event,
+    mutex: std.Io.Mutex = .init,
+    observed: Observation = .{},
+
+    pub const Observation = struct {
+        count: usize = 0,
+        level: Level = undefined,
+        fields: Fields = undefined,
+    };
+
+    pub fn sink(self: *@This()) Sink {
+        return .{ .context = self, .emit_log_fn = capture };
+    }
+
+    fn capture(context: *anyopaque, level: Level, event: Event, fields: *const Fields) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (event != self.event) return;
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        self.observed = .{ .count = self.observed.count + 1, .level = level, .fields = fields.* };
+    }
+
+    pub fn snapshot(self: *@This()) Observation {
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        return self.observed;
+    }
+} else void;
 
 test "failure origin is a closed set of JSON enum names" {
     const names = [_][]const u8{ "internal", "external_service", "environment", "user", "unknown" };

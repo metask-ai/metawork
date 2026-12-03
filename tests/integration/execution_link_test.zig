@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("metawork_log_contract");
 
 const execution_host = @import("app_execution_host");
 const process_spawn = @import("app_process_spawn");
@@ -726,6 +727,8 @@ test "a Run crosses into the execution process and its events arrive ahead of it
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--text-events", "--slow-events" }, fixture_message_limits, null);
+    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
+    owner.options.log_sink = losses.sink();
     defer owner.deinit();
     {
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
@@ -742,6 +745,8 @@ test "a Run crosses into the execution process and its events arrive ahead of it
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "typed event") != null);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"recordingIncomplete\":true") == null);
     }
+    owner.shutdown();
+    try expectLoss(&losses, .info, "link_closed", null);
 }
 
 test "Product with an empty local queue waits for execution to forward preceding approval events" {
@@ -913,12 +918,66 @@ test "a Skill selected with attachments crosses into the execution process as th
     }
 }
 
+fn expectLoss(capture: *log.TestCapture, level: log.Level, reason: []const u8, deadline_ms: ?i64) !void {
+    const observation = capture.snapshot();
+    try std.testing.expectEqual(1, observation.count);
+    try std.testing.expectEqual(level, observation.level);
+    const Fields = struct {
+        process_number: u32,
+        pid: u32,
+        lived_ms: i64,
+        reason: []const u8,
+        silent_ms: ?i64,
+        origin: ?log.Origin,
+    };
+    const parsed = try std.json.parseFromSlice(Fields, allocator, observation.fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value;
+    try std.testing.expectEqual(1, fields.process_number);
+    try std.testing.expect(fields.pid > 0 and fields.lived_ms >= 0);
+    try std.testing.expectEqualStrings(reason, fields.reason);
+    try std.testing.expectEqual(if (level == .info) null else @as(?log.Origin, .unknown), fields.origin);
+    if (deadline_ms) |ms| {
+        try std.testing.expect((fields.silent_ms orelse return error.MissingSilentDuration) > ms);
+    } else try std.testing.expectEqual(null, fields.silent_ms);
+}
+
+test "a refused outbound call and an oversized inbound response record distinct loss reasons" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    for ([_]enum { call_failed, protocol_violation }{ .call_failed, .protocol_violation }) |reason| {
+        var wake: Wake = .{};
+        var losses: log.TestCapture = .{ .event = .@"execution.lost" };
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+        defer owner.deinit();
+        owner.options.log_sink = losses.sink();
+        switch (reason) {
+            .call_failed => owner.options.queue_limits.data_bytes = 1,
+            .protocol_violation => owner.options.message_limits.response = 1,
+        }
+        try std.testing.expectError(error.DependencyUnreachable, owner.runtimePort().querySkillCatalog(.{
+            .canonical_user_home = root,
+            .target = .management,
+        }));
+        owner.shutdown();
+        try expectLoss(&losses, .@"error", @tagName(reason), null);
+    }
+}
+
 test "a process killed under a running Task leaves Product up and the cut Run interrupted" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--hold-runs" }, fixture_message_limits, null);
+    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
+    owner.options.log_sink = losses.sink();
     defer owner.deinit();
     {
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
@@ -937,6 +996,8 @@ test "a process killed under a running Task leaves Product up and the cut Run in
         try std.testing.expect(cut.event_projection_failure != null);
         try std.testing.expect(cut.coverage == .excluded);
         try std.testing.expect(owner.currentProcess() == null);
+
+        try expectLoss(&losses, .@"error", "link_closed", null);
 
         // The next Task's Session lives in a new process, numbered above
         // every id the dead one handed out.
@@ -1075,6 +1136,7 @@ fn restartWithLogging(launch: @import("app_logging").Launch) !void {
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--log-http-failure" }, fixture_message_limits, null);
     owner.options.logging = launch;
+    owner.options.log_sink = @import("app_logging").sink();
     defer owner.deinit();
     // A checkpoint store and history, so the Run's checkpoint is exported
     // across the link and committed, and the next message has something to
@@ -1286,6 +1348,7 @@ test "a process that stops answering is given up within the deadline, and a call
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
+    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
     const deadline_ms: u64 = 300;
     try owner.init(io, allocator, .{
         .identity = matching_identity,
@@ -1294,6 +1357,7 @@ test "a process that stops answering is given up within the deadline, and a call
         .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
         .wake = wake.notifier(),
         .heartbeat_interval_ms = 50,
+        .log_sink = losses.sink(),
         .heartbeat_deadline_ms = deadline_ms,
     });
     defer owner.deinit();
@@ -1327,6 +1391,7 @@ test "a process that stops answering is given up within the deadline, and a call
         // detached for the next message to restore.
         try waitDetached(&control, &owner, task_id);
         try std.testing.expect(owner.currentProcess() == null);
+        try expectLoss(&losses, .@"error", "heartbeat_timeout", deadline_ms);
     }
 }
 
