@@ -8,6 +8,7 @@ const credential_match = @import("product_credential_match");
 const search_casefold = @import("search_casefold.zig");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
+const log = @import("metawork_log_contract");
 const task_state = @import("product_task_state");
 pub const SendInputResult = task_state.SendInputResult;
 pub const SendInputReason = task_state.SendInputReason;
@@ -1404,6 +1405,7 @@ pub const MetaskUnauthorizedSink = struct {
 };
 
 pub const Runtime = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     tasks: []?*task_state.Task,
     failures: std.ArrayList(FailureRecord) = .empty,

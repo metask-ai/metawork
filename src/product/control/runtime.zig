@@ -469,6 +469,7 @@ pub const SkillImportSourceKind = skill_runtime.SourceKind;
 pub const skillImportReason = skill_runtime.importReason;
 
 pub const Configuration = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
     change_notifier: ChangeNotifier = .{},
@@ -1632,6 +1633,7 @@ pub const Runtime = struct {
         errdefer attachments.deinit();
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
+        product_tasks.log_sink = configuration.log_sink;
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)
