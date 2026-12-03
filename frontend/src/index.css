@@ -3143,17 +3143,6 @@ button.run-process-tool:hover {
   margin-top: 2px;
 }
 
-.ai-activity-quote {
-  display: -webkit-box;
-  margin-top: 2px;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
 .run-terminal-actions {
   display: flex;
   flex-wrap: wrap;
@@ -9132,16 +9121,25 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.model-error-message {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-width: 100%;
+.run-diagnostics .task-facts {
+  margin: 0;
 }
 .run-diagnostics .task-facts > div {
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: baseline;
 }
-.run-diagnostics .task-facts dd {
-  min-width: 0;
+.run-diagnostics .task-facts .diagnostic-block {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.run-diagnostics .diagnostic-block dd {
+  text-align: start;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.run-diagnostics .feedback-diagnostics {
+  border-top: 1px solid var(--ui-border);
 }
 .task-facts {
   display: grid;

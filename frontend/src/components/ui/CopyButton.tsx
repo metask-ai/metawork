@@ -11,6 +11,7 @@ export function CopyButton({
   copiedLabel,
   failedLabel,
   onCopy,
+  size = "icon",
   disabled,
   ...props
 }: Omit<ButtonProps, "children" | "onClick"> & {
@@ -66,7 +67,7 @@ export function CopyButton({
           <Button
             type="button"
             variant="ghost"
-            size="icon"
+            size={size}
             data-copy-state={state}
             aria-label={label}
             aria-busy={state === "copying" || undefined}
@@ -85,7 +86,10 @@ export function CopyButton({
                 : "copy"
           }
         />
-        <span className="sr-only" aria-live="polite">
+        <span
+          className={size === "icon" ? "sr-only" : undefined}
+          aria-live="polite"
+        >
           {label}
         </span>
       </Tooltip.Trigger>
