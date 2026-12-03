@@ -6,6 +6,7 @@
 //   $env:METAWORK_STREAMING_TIMING_ONLY = '1'
 //   $env:METAWORK_STREAMING_TIMING_ROUNDS = '3'
 //   node scripts/run-agentcore-vertical-windows.mjs
+// Set METAWORK_STREAMING_TIMING_ROUNDS to '1' for a single A/B/C review round.
 //
 // macOS one-round self-check, from a clean checkout:
 //   npm ci
@@ -33,7 +34,7 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { release, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { build } from "vite";
@@ -116,7 +117,18 @@ async function buildBaseline(root, container, sourceCommit) {
     await cp(join(checkout, "frontend", "dist"), dist, { recursive: true });
     return { dist, sourceCommit, sourceTree, revertedMerge };
   } finally {
-    await git(root, "worktree", "remove", "--force", checkout);
+    try {
+      await git(root, "worktree", "remove", "--force", checkout);
+    } catch {
+      // Git for Windows can leave a worktree containing npm files behind.
+      await rm(checkout, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 250,
+      });
+      await git(root, "worktree", "prune", "--expire", "now");
+    }
   }
 }
 
@@ -223,6 +235,20 @@ async function stageRenderer(dist, install, probe, config) {
   );
 }
 
+async function stageHost(binary, destination) {
+  await copyFile(binary, join(destination, basename(binary)));
+  if (!isWindows) return;
+
+  const loader = "WebView2Loader.dll";
+  await copyFile(join(dirname(binary), loader), join(destination, loader));
+  const symbols = basename(binary, ".exe") + ".pdb";
+  try {
+    await copyFile(join(dirname(binary), symbols), join(destination, symbols));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
 async function launch({
   binary,
   bundle,
@@ -269,7 +295,7 @@ async function launch({
     await Promise.all([
       mkdir(home),
       mkdir(workspace),
-      copyFile(binary, app),
+      stageHost(binary, fixture),
       stageAgentCoreRuntimeAssets(bundle, fixture),
       stageRenderer(renderer.dist, join(fixture, "frontend", "dist"), probe, {
         receipt: `http://127.0.0.1:${server.address().port}${receiptPath}`,
@@ -353,14 +379,16 @@ function summarize(scenario, sample, sent) {
   );
   const halves = [[], []];
   const frameCounts = [0, 0];
+  const duplicateTimestampPairs = [0, 0];
   for (const [index, frame] of frames.entries()) {
     // The interval belongs to the half containing its ending visible frame.
     const half = Number(frame >= middle);
     frameCounts[half] += 1;
     if (index > 0) {
       const gap = frame - frames[index - 1];
-      assert.ok(gap > 0, `Non-increasing frame timestamps for ${scenario.id}`);
-      halves[half].push(gap);
+      assert.ok(gap >= 0, `Frame timestamps went backwards for ${scenario.id}`);
+      if (gap === 0) duplicateTimestampPairs[half] += 1;
+      else halves[half].push(gap);
     }
   }
   const [front, back] = halves.map((gaps, half) => {
@@ -371,6 +399,7 @@ function summarize(scenario, sample, sent) {
     gaps.sort((a, b) => a - b);
     return {
       frames: frameCounts[half],
+      duplicateTimestampPairs: duplicateTimestampPairs[half],
       p95Ms: gaps[Math.ceil(gaps.length * 0.95) - 1],
       maxMs: gaps.at(-1),
     };
@@ -397,10 +426,12 @@ function summarizeRounds(rounds) {
     const selected = rounds.map((round) => round.cases[index]);
     const halfMedian = (half) =>
       Object.fromEntries(
-        ["frames", "p95Ms", "maxMs"].map((metric) => [
-          metric,
-          median(selected.map((sample) => sample[half][metric])),
-        ]),
+        ["frames", "duplicateTimestampPairs", "p95Ms", "maxMs"].map(
+          (metric) => [
+            metric,
+            median(selected.map((sample) => sample[half][metric])),
+          ],
+        ),
       );
     return {
       group,

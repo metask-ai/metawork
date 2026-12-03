@@ -28,9 +28,6 @@ async function waitFor(label, read, timeoutMs = 20_000) {
 }
 
 const invoke = (command, payload) => window.zero.invoke(command, payload);
-const readTask = async (taskId) =>
-  (await fetchWorkbenchSnapshot(invoke, { ...initialViewScope, taskId }))
-    .taskPage?.task;
 
 async function taskFactory() {
   await waitFor(
@@ -86,14 +83,17 @@ async function send(taskId, operationId) {
   );
 }
 
-async function completedRun(taskId, previous, label) {
+async function completedRun(taskId, runId, history, label) {
   return waitFor(label, async () => {
-    const task = await readTask(taskId);
-    const last = task?.runs.at(-1);
+    const { taskPage } = await fetchWorkbenchSnapshot(invoke, {
+      ...initialViewScope,
+      taskId,
+    });
+    const last = taskPage?.task.runs.at(-1);
     if (
       !last ||
-      last.id === previous ||
-      task.activeOperation !== null ||
+      last.id !== runId ||
+      taskPage.task.activeOperation !== null ||
       !last.terminal
     )
       return null;
@@ -101,36 +101,117 @@ async function completedRun(taskId, previous, label) {
       last.terminal.outcome === "completed",
       `${label}: ${JSON.stringify(last.terminal)}`,
     );
+    check(
+      taskPage.runManifest.map((run) => run.id).join(",") ===
+        [...history, runId].join(",") &&
+        taskPage.runManifest.every(
+          (run) => run.terminal?.outcome === "completed",
+        ),
+      `${label}: Product did not confirm the expected completed Runs`,
+    );
     return last;
   });
 }
 
-function renderedRuns(viewport) {
-  return Array.from(
-    viewport.querySelectorAll("[data-run-id]"),
-    (run) => run.dataset.runId,
-  );
+function runElements(viewport) {
+  return Array.from(viewport.querySelectorAll("[data-run-id]"));
 }
 
-async function selectTask(taskId) {
-  const row = await waitFor("Task row", () =>
-    document.querySelector(
-      `.task-list-item[data-task-id="${CSS.escape(taskId)}"]`,
-    ),
-  );
-  row.click();
-  await waitFor("selected Task composer", () =>
-    document.getElementById(`task-approval-mode-${taskId}`),
-  );
-  return waitFor("conversation viewport", () =>
-    document.querySelector(viewportSelector),
-  );
+function renderedRuns(viewport) {
+  return runElements(viewport).map((run) => run.dataset.runId);
+}
+
+const selectedTaskRow = '.task-list-item[aria-current="page"]';
+
+async function selectTask(taskId, phase) {
+  const rowSelector = `.task-list-item[data-task-id="${CSS.escape(taskId)}"]`;
+  const getRow = () => document.querySelector(rowSelector);
+  const getTrigger = () =>
+    document.getElementById(`task-approval-mode-${taskId}`);
+  const started = performance.now();
+  let clickedAt = null;
+  let selectedAt = null;
+  try {
+    await waitFor("Task row", () => {
+      const row = getRow();
+      if (!row || row.disabled) return false;
+      // Find and click in one turn. An intervening snapshot can replace a row.
+      clickedAt = performance.now();
+      row.click();
+      return true;
+    });
+    await waitFor("Task row selection", () =>
+      document.querySelector(`${rowSelector}[aria-current="page"]`),
+    );
+    selectedAt = performance.now();
+    return await waitFor("selected Task composer and conversation", () => {
+      const workbench = document.querySelector(
+        '.workbench-view[data-view="task"]',
+      );
+      const selected = document.querySelector(
+        `${rowSelector}[aria-current="page"]`,
+      );
+      return selected && workbench?.contains(getTrigger())
+        ? workbench.querySelector(viewportSelector)
+        : null;
+    });
+  } catch (error) {
+    const row = getRow();
+    const workbench = document.querySelector(".workbench-view");
+    const elapsed = (at) => (at === null ? null : Math.round(at - started));
+    const diagnostic = {
+      phase,
+      taskId,
+      rowPresent: Boolean(row),
+      rowDisabled: row?.disabled ?? null,
+      selectedTaskId:
+        document.querySelector(selectedTaskRow)?.dataset.taskId ?? null,
+      view: workbench?.dataset.view ?? null,
+      visibleApprovalTrigger:
+        workbench?.querySelector('[id^="task-approval-mode-"]')?.id ?? null,
+      conversationPresent: Boolean(workbench?.querySelector(viewportSelector)),
+      newTaskDisabled:
+        document.querySelector(".sidebar-new-task")?.disabled ?? null,
+      visibility: document.visibilityState,
+      clickedAfterMs: elapsed(clickedAt),
+      selectedAfterMs: elapsed(selectedAt),
+      elapsedMs: elapsed(performance.now()),
+    };
+    throw new Error(`${error.message}: ${JSON.stringify(diagnostic)}`, {
+      cause: error,
+    });
+  }
+}
+
+async function seedHistory(viewport, taskId, count) {
+  const history = [];
+  // Snapshot begin replaces the window's frozen read. Only the live
+  // Renderer reads snapshots while these runs are generating revisions.
+  for (let index = 0; index < count; index++) {
+    const operationId = `history-${index + 1}`;
+    await send(taskId, operationId);
+    const runId = await waitFor(
+      `${operationId} terminal reply in Renderer`,
+      () => {
+        const latest = runElements(viewport).at(-1);
+        return latest &&
+          latest.dataset.runId !== history.at(-1) &&
+          latest.querySelector(final) &&
+          latest.querySelector('.message-info-bar[data-role="assistant"]') &&
+          !document.querySelector(".composer-stop")
+          ? latest.dataset.runId
+          : null;
+      },
+    );
+    history.push(runId);
+  }
+  return history;
 }
 
 async function loadHistory(viewport, history) {
   await waitFor(
     "initial four history Runs",
-    () => renderedRuns(viewport).length === 4,
+    () => renderedRuns(viewport).join(",") === history.slice(-4).join(","),
   );
   let loaded = 4;
   while (loaded < history.length) {
@@ -241,8 +322,7 @@ async function measure(viewport, taskId, id, history) {
   );
   // Read the terminal data only after frame collection. While collecting,
   // the real Renderer is the only snapshot consumer.
-  const terminal = await completedRun(taskId, history.at(-1), id);
-  check(terminal.id === runId, `${id}: terminal Run from another reply`);
+  const terminal = await completedRun(taskId, runId, history, id);
   return { id, loadedRuns, frames, finalText: terminal.output.response };
 }
 
@@ -251,22 +331,25 @@ export async function runStreamingTimingRenderer({ cases, receipt }) {
   try {
     const createTask = await taskFactory();
     const samples = [];
+    let previousTaskId;
     for (const { id, loadedRuns } of cases) {
       const taskId = await createTask();
-      const history = [];
-      for (let index = 0; index < loadedRuns; index++) {
-        const operationId = `history-${index + 1}`;
-        await send(taskId, operationId);
-        const finished = await completedRun(
-          taskId,
-          history.at(-1),
-          operationId,
+      let viewport = await selectTask(taskId, `${id} initial selection`);
+      let history = [];
+      if (loadedRuns) {
+        check(
+          previousTaskId,
+          "History fixture requires the preceding measurement Task",
         );
-        history.push(finished.id);
+        history = await seedHistory(viewport, taskId, loadedRuns);
+        // Let the Renderer commit a different task page before returning, so
+        // C starts from the latest four Runs and repages the full history.
+        await selectTask(previousTaskId, "leave seeded history");
+        viewport = await selectTask(taskId, "reopen seeded history");
+        await loadHistory(viewport, history);
       }
-      const viewport = await selectTask(taskId);
-      if (loadedRuns) await loadHistory(viewport, history);
       samples.push(await measure(viewport, taskId, id, history));
+      previousTaskId = taskId;
     }
     result = { samples };
   } catch (error) {
