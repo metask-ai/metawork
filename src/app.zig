@@ -911,6 +911,7 @@ fn createAgentRuntime(
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
+        .log_sink = logging.sink(),
         .max_sessions = 50,
         .mcp_input = mcp_input,
         .max_ui_request_bytes = pending_ui_json_capacity,
@@ -1166,6 +1167,7 @@ pub fn run(init: std.process.Init) !void {
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
         .logging = launch,
+        .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
     });

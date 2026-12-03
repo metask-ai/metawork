@@ -2093,6 +2093,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
+    session.addImport("metawork_log_contract", metawork_log_contract);
+    app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
     const metawork_log_engine = b.createModule(.{
         .root_source_file = b.path("src/foundation/log/engine.zig"),
         .target = target,

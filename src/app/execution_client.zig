@@ -100,6 +100,7 @@ const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_host = @import("app_execution_host");
 
+const log = @import("metawork_log_contract");
 const rpc = agent_link.rpc;
 const shapes = agent_link.shapes;
 const payload = agent_link.payload;
@@ -201,6 +202,7 @@ pub const Options = struct {
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
     logging: ?@import("app_logging").Launch = null,
+    log_sink: ?log.Sink = null,
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,

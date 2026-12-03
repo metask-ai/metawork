@@ -212,6 +212,7 @@ const FakeRuntime = struct {
             lifecycle_fixture.fake_core.checkpoint_payload = bytes;
         }
         const limits: agent.Limits = .{
+            .log_sink = logging.sink(),
             .max_sessions = 8,
             .event_ready_notifier = notifier,
             .session_id_floor = self.flags.session_id_floor,

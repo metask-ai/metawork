@@ -84,6 +84,7 @@ const host_rules = blk: {
 const max_mcp_configuration_applies: usize = 128;
 
 pub const Runtime = struct {
+    log_sink: ?@import("metawork_log_contract").Sink,
     image_test: ?root.ImageGenerationTestOptions = null,
     image_budget: image.Budget = .{ .limit = 0 },
     image_results_created: std.atomic.Value(usize) = .init(0),
@@ -276,6 +277,7 @@ pub const Runtime = struct {
         }
 
         self.* = .{
+            .log_sink = limits.log_sink,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
             .io = io,
