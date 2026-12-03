@@ -3730,3 +3730,148 @@ test("App explains a file menu reference that cannot be added in one place, with
   assert.equal(screen.queryByText(/Cannot reference this file now/), null);
   assert.equal(app.chips(), 0);
 });
+
+function setupControlledStarterAnimation(ctx, textarea) {
+  let now = 1000;
+  let nextFrameId = 1;
+  const frames = new Map();
+  const originalRaf = window.requestAnimationFrame;
+  const originalCancelRaf = window.cancelAnimationFrame;
+  const originalNow = performance.now.bind(performance);
+  const originalGlobalRaf = globalThis.requestAnimationFrame;
+  const originalGlobalCancelRaf = globalThis.cancelAnimationFrame;
+
+  const scheduleFrame = (callback) => {
+    const id = nextFrameId++;
+    frames.set(id, callback);
+    return id;
+  };
+  const cancelFrame = (id) => {
+    frames.delete(id);
+  };
+
+  window.requestAnimationFrame = scheduleFrame;
+  window.cancelAnimationFrame = cancelFrame;
+  globalThis.requestAnimationFrame = scheduleFrame;
+  globalThis.cancelAnimationFrame = cancelFrame;
+  performance.now = () => now;
+  textarea.getBoundingClientRect = () => ({
+    x: 40,
+    y: 420,
+    width: 640,
+    height: 120,
+    top: 420,
+    right: 680,
+    bottom: 540,
+    left: 40,
+    toJSON() {
+      return this;
+    },
+  });
+
+  ctx.after(() => {
+    window.requestAnimationFrame = originalRaf;
+    window.cancelAnimationFrame = originalCancelRaf;
+    globalThis.requestAnimationFrame = originalGlobalRaf;
+    globalThis.cancelAnimationFrame = originalGlobalCancelRaf;
+    performance.now = originalNow;
+    delete textarea.getBoundingClientRect;
+  });
+
+  return {
+    advanceTo(offsetMs) {
+      now = 1000 + offsetMs;
+      const queued = Array.from(frames.entries());
+      frames.clear();
+      for (const [, callback] of queued) {
+        callback(now);
+      }
+    },
+  };
+}
+
+test("App capability starter card cancels its morph animation when the user types before completion", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const clock = setupControlledStarterAnimation(ctx, fixture.textarea);
+  const user = userEvent.setup({ document });
+  const card = screen.getByRole("button", { name: /Local workspace/i });
+
+  await user.click(card);
+  await act(async () => {
+    clock.advanceTo(100);
+  });
+  await user.type(fixture.textarea, "My newer instruction");
+  await act(async () => {
+    clock.advanceTo(350);
+    clock.advanceTo(550);
+    clock.advanceTo(600);
+  });
+
+  assert.equal(fixture.textarea.value, "My newer instruction");
+  assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 0);
+  assert.equal(document.querySelectorAll(".capability-morph-reveal").length, 0);
+  assert.equal(fixture.textarea.style.opacity, "");
+  assert.equal(fixture.textarea.hasAttribute("data-starter-hiding"), false);
+});
+
+test("App capability starter card cancels its morph animation when switching to a project draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  fixture.snapshot.workspaces.push({
+    ...structuredClone(fixture.snapshot.workspaces[0]),
+    id: "2",
+    displayName: "Project Q",
+    canonicalRoot: "/project-q",
+  });
+  await fixture.publish();
+  const projectButton = await screen.findByRole("button", {
+    name: "New conversation in “Project Q”",
+  });
+  const clock = setupControlledStarterAnimation(ctx, fixture.textarea);
+  const user = userEvent.setup({ document });
+  const card = screen.getByRole("button", { name: /Local workspace/i });
+
+  await user.click(card);
+  await act(async () => {
+    clock.advanceTo(100);
+  });
+  await user.click(projectButton);
+  await act(async () => {
+    clock.advanceTo(550);
+    clock.advanceTo(600);
+  });
+
+  assert.equal(fixture.textarea.value, "");
+  assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 0);
+  assert.equal(document.querySelectorAll(".capability-morph-reveal").length, 0);
+  assert.equal(
+    document
+      .querySelector(".capability-starters-slot")
+      ?.getAttribute("data-hidden"),
+    "false",
+  );
+});
+
+test("App capability starter card applies its preset prompt after the morph animation finishes", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const clock = setupControlledStarterAnimation(ctx, fixture.textarea);
+  const user = userEvent.setup({ document });
+  const card = screen.getByRole("button", { name: /Local workspace/i });
+
+  await user.click(card);
+  await act(async () => {
+    clock.advanceTo(150);
+    clock.advanceTo(350);
+    clock.advanceTo(550);
+    clock.advanceTo(600);
+  });
+
+  assert.match(fixture.textarea.value, /Review the latest changes/);
+  assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 0);
+  assert.equal(document.querySelectorAll(".capability-morph-reveal").length, 0);
+  assert.equal(
+    document
+      .querySelector(".capability-starters-slot")
+      ?.getAttribute("data-hidden"),
+    "true",
+  );
+});

@@ -7,6 +7,10 @@ import type {
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import {
+  AccountAvatarIcon,
+  useAccountAvatarIcon,
+} from "../../components/AccountAvatarIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import {
@@ -15,7 +19,6 @@ import {
 } from "../../components/ui/SelectionMenu.tsx";
 import { useI18n, type Locale, type MessageId } from "../../i18n/context.ts";
 import {
-  accountIdentityInitial,
   accountIdentityLabel,
   accountUnconfirmed,
 } from "../../workbench/account-identity.ts";
@@ -114,6 +117,7 @@ export function SettingsPage({
   onLogout: () => void;
 } & CustomModelActions) {
   const { locale, setLocale, t } = useI18n();
+  const [avatarIcon] = useAccountAvatarIcon();
   const aboutTitle = t("settings.about_product", { product: t("app.name") });
   const customProviderSettingsAvailable = supportsCustomProviders(
     customProviderCapabilities,
@@ -551,8 +555,12 @@ export function SettingsPage({
                   className="settings-identity-row"
                   data-session-state={account.state}
                 >
-                  <span className="settings-avatar" aria-hidden="true">
-                    {accountIdentityInitial(account)}
+                  <span
+                    className="settings-avatar"
+                    data-avatar-icon={avatarIcon}
+                    aria-hidden="true"
+                  >
+                    <AccountAvatarIcon icon={avatarIcon} />
                   </span>
                   <div className="settings-identity-copy">
                     <strong title={accountIdentityTitle}>

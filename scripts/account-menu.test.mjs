@@ -197,21 +197,41 @@ function renderAboutSettings(props = {}, locale = "en-US") {
   );
 }
 
-test("authenticated account identity shows a compact avatar and describes the account", async () => {
-  renderIdentity({});
+test("authenticated account identity shows a compact person avatar by default and lets users switch icons", async () => {
+  window.localStorage.removeItem("metawork.account.avatar");
+  const user = userEvent.setup({ document: dom.window.document });
+  const { container } = renderIdentity({});
 
   const trigger = screen.getByRole("button", {
     name: "Account and application menu",
   });
-  assert.equal(trigger.textContent, "M");
+  assert.equal(
+    container
+      .querySelector(".account-avatar")
+      ?.getAttribute("data-avatar-icon"),
+    "person",
+  );
+  assert.notEqual(container.querySelector(".account-avatar svg"), null);
   assert.equal(trigger.getAttribute("aria-description"), "Metask User");
-  await userEvent.setup({ document: dom.window.document }).click(trigger);
+  await user.click(trigger);
   const menu = await screen.findByRole("menu");
   assert.match(menu.textContent, /Metask User/);
   assert.doesNotMatch(menu.textContent, /Metask connected/);
+
+  const cubeOption = within(menu).getByRole("radio", { name: "Cube" });
+  await user.click(cubeOption);
+  assert.equal(
+    container
+      .querySelector(".account-avatar")
+      ?.getAttribute("data-avatar-icon"),
+    "cube",
+  );
+  assert.equal(window.localStorage.getItem("metawork.account.avatar"), "cube");
+  window.localStorage.removeItem("metawork.account.avatar");
 });
 
 test("authenticated account without a username uses its email hint", () => {
+  window.localStorage.removeItem("metawork.account.avatar");
   const { container } = renderIdentity(
     {},
     {
@@ -227,10 +247,16 @@ test("authenticated account without a username uses its email hint", () => {
     name: "Account and application menu",
   });
   assert.equal(trigger.getAttribute("aria-description"), "m***@example.com");
-  assert.equal(container.querySelector(".account-avatar")?.textContent, "M");
+  assert.equal(
+    container
+      .querySelector(".account-avatar")
+      ?.getAttribute("data-avatar-icon"),
+    "person",
+  );
 });
 
 test("authenticated phone account uses its masked phone hint", () => {
+  window.localStorage.removeItem("metawork.account.avatar");
   const { container } = renderIdentity(
     {},
     {
@@ -246,10 +272,16 @@ test("authenticated phone account uses its masked phone hint", () => {
     name: "Account and application menu",
   });
   assert.equal(trigger.getAttribute("aria-description"), "138****8000");
-  assert.equal(container.querySelector(".account-avatar")?.textContent, "M");
+  assert.equal(
+    container
+      .querySelector(".account-avatar")
+      ?.getAttribute("data-avatar-icon"),
+    "person",
+  );
 });
 
 test("authenticated account without profile data uses a neutral identity", () => {
+  window.localStorage.removeItem("metawork.account.avatar");
   const { container } = renderIdentity(
     {},
     {
@@ -265,7 +297,12 @@ test("authenticated account without profile data uses a neutral identity", () =>
     name: "Account and application menu",
   });
   assert.equal(trigger.getAttribute("aria-description"), "Signed in");
-  assert.equal(container.querySelector(".account-avatar")?.textContent, "M");
+  assert.equal(
+    container
+      .querySelector(".account-avatar")
+      ?.getAttribute("data-avatar-icon"),
+    "person",
+  );
 });
 
 test("signed-out account identity separates account, status, and login action", async () => {
@@ -768,7 +805,8 @@ test("new version uses a separate corner button without a dropdown arrow or acci
   const accountTrigger = screen.getByRole("button", {
     name: "Account and application menu",
   });
-  assert.equal(accountTrigger.querySelector("svg"), null);
+  assert.equal(accountTrigger.querySelectorAll("svg").length, 1);
+  assert.ok(accountTrigger.querySelector(".account-avatar svg"));
   assert.equal(accountTrigger.querySelector("button"), null);
   const updateTrigger = screen.getByRole("button", {
     name: "View new version 0.2.10",

@@ -1058,6 +1058,27 @@ export const enUS = {
   "skills.issue.invalid_resource": "Invalid Skill resource",
   "skills.issue.invalid_invocation_name": "Invalid Skill invocation name",
   "task.empty_title": "What would you like to do today?",
+  "task.starter.automation.label": "Scheduled automation",
+  "task.starter.automation.summary": "Run recurring checks and summaries",
+  "task.starter.automation.prompt":
+    "Help me set up a daily 9:30 AM scheduled task that checks recent changes and open items in the current workspace and writes a brief morning summary.",
+  "task.starter.plugins.label": "Plugin collaboration",
+  "task.starter.plugins.summary": "Combine skills and connected tools",
+  "task.starter.plugins.prompt":
+    "Use my enabled plugins to review recent task and repository activity and list the top priorities to handle next.",
+  "task.starter.workspace.label": "Local workspace",
+  "task.starter.workspace.summary": "Inspect changes and prepare outputs",
+  "task.starter.workspace.prompt":
+    "Review the latest changes in this workspace, flag potential risks, and suggest a minimal set of improvements.",
+  "account.avatar.title": "Avatar icon",
+  "account.avatar.person": "Person",
+  "account.avatar.cube": "Cube",
+  "account.avatar.infinity": "Infinity",
+  "account.avatar.prism": "Prism",
+  "account.avatar.terminal": "Terminal",
+  "account.avatar.orbit": "Orbit",
+  "account.avatar.grid": "Grid",
+  "account.avatar.spark": "Spark",
   "task.created_empty_body":
     "This task is ready. Enter its first instruction to begin.",
   "task.conversation_history_excluded":

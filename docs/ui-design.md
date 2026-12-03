@@ -1287,29 +1287,29 @@ MetaWork 采用“明亮界面 + 紫色任务流”的桌面工具方向。视�
 
 当前批准的品牌 primitive 为：
 
-| Token                        | Value     | Role                         |
-| ---------------------------- | --------- | ---------------------------- |
-| `--metask-primary`           | `#8A4ED1` | 智能状态、关键操作、激活路径 |
-| `--metask-primary-deep`      | `#4B2DB5` | Hover、pressed 与高对比强调  |
-| `--metask-primary-soft`      | `#E9E6FF` | 浅色主题弱强调背景           |
-| `--metask-accent`            | `#B35BE8` | 运行中、智能活动和轻量状态   |
-| `--metask-state-running`     | `#B35BE8` | 明确的运行与活动状态         |
-| `--metask-state-warning`     | `#9C5B10` | 等待用户与警告               |
-| `--metask-state-warning-ink` | `#7D4308` | 浅色表面上的警告文字         |
-| `--metask-state-complete`    | `#4C9A72` | 完成、健康与校验通过         |
-| `--metask-state-error`       | `#C85A5A` | 异常、失败与破坏性反馈       |
-| `--metask-light-canvas`      | `#F7F8FA` | 浅色页面背景                 |
-| `--metask-light-panel`       | `#FFFFFF` | 浅色面板                     |
-| `--metask-light-panel-2`     | `#F1F2F5` | 浅色次级或抬升表面           |
-| `--metask-light-text`        | `#191B21` | 浅色主题主要文字             |
-| `--metask-light-text-muted`  | `#626775` | 浅色主题次要文字             |
-| `--metask-light-border`      | `#DFE2E8` | 浅色主题边界                 |
-| `--metask-dark-canvas`       | `#0F1115` | 深色主题页面背景 primitive   |
-| `--metask-dark-panel`        | `#12141B` | 深色主题面板 primitive       |
-| `--metask-dark-panel-2`      | `#181A23` | 深色主题抬升表面 primitive   |
-| `--metask-dark-text`         | `#F4F5F7` | 深色主题主要文字 primitive   |
-| `--metask-dark-text-muted`   | `#A7ABB7` | 深色主题次要文字 primitive   |
-| `--metask-dark-border`       | `#2B2F3A` | 深色主题边界 primitive       |
+| Token                        | Value     | Role                           |
+| ---------------------------- | --------- | ------------------------------ |
+| `--metask-primary`           | `#684096` | 品牌标志、主动作与核心动效点紫 |
+| `--metask-primary-deep`      | `#4C2B73` | Hover、pressed 与高对比强调    |
+| `--metask-primary-soft`      | `#ECE6F4` | 浅色主题弱强调背景             |
+| `--metask-accent`            | `#7D56AB` | 运行中、智能活动和轻量状态     |
+| `--metask-state-running`     | `#684096` | 明确的运行与活动状态           |
+| `--metask-state-warning`     | `#9C5B10` | 等待用户与警告                 |
+| `--metask-state-warning-ink` | `#7D4308` | 浅色表面上的警告文字           |
+| `--metask-state-complete`    | `#4C9A72` | 完成、健康与校验通过           |
+| `--metask-state-error`       | `#C85A5A` | 异常、失败与破坏性反馈         |
+| `--metask-light-canvas`      | `#F7F7F7` | 浅色页面背景                   |
+| `--metask-light-panel`       | `#FCFCFC` | 浅色面板                       |
+| `--metask-light-panel-2`     | `#F1F1F2` | 浅色次级或抬升表面             |
+| `--metask-light-text`        | `#171717` | 浅色主题主要文字               |
+| `--metask-light-text-muted`  | `#6E6E74` | 浅色主题次要文字               |
+| `--metask-light-border`      | `#E3E3E5` | 浅色主题边界                   |
+| `--metask-dark-canvas`       | `#0F1115` | 深色主题页面背景 primitive     |
+| `--metask-dark-panel`        | `#12141B` | 深色主题面板 primitive         |
+| `--metask-dark-panel-2`      | `#181A23` | 深色主题抬升表面 primitive     |
+| `--metask-dark-text`         | `#F4F5F7` | 深色主题主要文字 primitive     |
+| `--metask-dark-text-muted`   | `#A7ABB7` | 深色主题次要文字 primitive     |
+| `--metask-dark-border`       | `#2B2F3A` | 深色主题边界 primitive         |
 
 Token 只有三层：
 
@@ -1327,7 +1327,7 @@ Foundation 组件只消费 `--ui-*`；只有直接表现品牌或状态本身时
 
 插件（技能与连接器）和定时任务管理页统一使用同一系统字体：页面标题 24 px / 400 / 1.2 行高，条目名称 14 px / 400 / 1.45，描述 12 px / 400 / 1.5。分组标题保留 13 px / 500；时间等运行元信息使用 11 px 次要文字；连接器条目的连接方式说明使用 12 px，不与名称同权重。 三类管理页共用最大 1040 px 内容宽度、36 / 32 / 52 px 的顶部/水平/底部内边距，主面板不足 760 px 时使用 28 / 20 / 44 px 并将工具栏移到标题下方。搜索常驻，搜索、刷新及主按钮高度统一 36 px，主按钮宽 104 px；列表条目主体最小 88 px 高、12 / 8 px 内边距。
 
-采用轻量桌面工具的文字层级：系统字体，常规 400、标题与控件强调 500，正文语义加粗保留 600；不使用 650–760 重字重。界面统一使用系统字体配置，无额外正文字体下载。侧栏导航及项目名称使用12.5 px、400常规字重，分组标题13 px、500，作为项目名称的上一级；选中态主要由背景区分，不增重文字。首页标题控制在 26–32 px，邀请语“今天想做点什么？”使用 400 常规字重。 首页主内容最大宽度 680 px，标题在输入区上方水平居中，标题与输入区间距 24 px；空输入区最小高度 128 px、16 px 圆角，以极浅中性表面和灰色柔和投影形成整体。底部上下文控件使用 12 px 文字、14 px 图标，模型名称最多占 200 px，完整名称由模型选择菜单提供。
+采用轻量桌面工具的文字层级：系统字体，常规 400、标题与控件强调 500，正文语义加粗保留 600；不使用 650–760 重字重。界面统一使用系统字体配置，无额外正文字体下载。侧栏导航及项目名称使用12.5 px、400常规字重，分组标题13 px、500，作为项目名称的上一级；选中态主要由中性背景区分，不增重文字。开关选中态使用中性石墨色（`--ui-control-checked`），品牌紫（`#684096`）严格克制于品牌标志、主动作按钮与首页动态无限核心丝线。首页采用纯平面极简布局：上方中央呈现黄金比例（`φ : 1`）21 线双纽线动态无限图形（支持 `prefers-reduced-motion` 静态降级），不再视觉呈现大号邀请语标题（仅保留可访问 `sr-only` 标题）；下方锚定最大宽度 734 px 的能力引导卡片与底部 Composer（卡片 84 px 高、全程常规 400 字重无加粗，按实际可用能力展示定时自动化、插件协作与本地工作区；点击后沿单条连续物理曲线平滑收束滑入光标并展开为可编辑预设对话）。左下角账户入口默认使用中性极简人像头像，菜单内提供 8 款同风格平面几何头像图标切换并持久化至本地偏好。底部上下文控件使用 12 px 文字、14 px 图标，模型名称最多占 200 px，完整名称由模型选择菜单提供。
 
 - `--metask-font-sans` 精确为 `-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif`；不依赖运行时网络字体，不使用通用 serif 制造空态“高级感”；
 - `--metask-font-mono` 精确为 `"SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace`；命令、路径、版本、稳定标识和数据才使用等宽字体，普通 Task、按钮、设置、状态和正文保持无衬线；
@@ -1380,8 +1380,8 @@ Foundation 组件只消费 `--ui-*`；只有直接表现品牌或状态本身时
 
 显示：
 
-- 清晰的行动标题，不使用空泛欢迎语或人格化 Assistant 宣传；
-- 作为首屏主视觉的 Composer；
+- 中央黄金比例动态无限图形（视觉替代大号标题，保留 `sr-only` 可访问标题）；
+- 底部停靠的 Composer 及其上方对应真实能力（定时自动化、插件协作、本地工作区）的轻盈引导卡片；
 - 当前模型与实际工作目录选择；
 - 当真实能力边界影响本次执行时，显示准确、可操作的 authority 限制提示；不得显示泛化的“信任此工作区”。
 

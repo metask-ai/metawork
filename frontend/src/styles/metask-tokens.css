@@ -3,23 +3,23 @@
 :root {
   color-scheme: light;
 
-  --metask-primary: #8a4ed1;
-  --metask-primary-deep: #4b2db5;
-  --metask-primary-soft: #e9e6ff;
-  --metask-accent: #b35be8;
+  --metask-primary: #684096;
+  --metask-primary-deep: #4c2b73;
+  --metask-primary-soft: #ece6f4;
+  --metask-accent: #7d56ab;
   --metask-state-warning: #9c5b10;
   --metask-state-warning-ink: #7d4308;
 
-  --metask-state-running: #b35be8;
+  --metask-state-running: #684096;
   --metask-state-complete: #4c9a72;
   --metask-state-error: #c85a5a;
 
-  --metask-light-canvas: #f7f8fa;
-  --metask-light-panel: #ffffff;
-  --metask-light-panel-2: #f1f2f5;
-  --metask-light-text: #191b21;
-  --metask-light-text-muted: #626775;
-  --metask-light-border: #dfe2e8;
+  --metask-light-canvas: #f7f7f7;
+  --metask-light-panel: #fcfcfc;
+  --metask-light-panel-2: #f1f1f2;
+  --metask-light-text: #171717;
+  --metask-light-text-muted: #6e6e74;
+  --metask-light-border: #e3e3e5;
 
   --metask-dark-canvas: #0f1115;
   --metask-dark-panel: #12141b;
@@ -92,10 +92,11 @@
   --ui-action-hover-content: var(--ui-content-primary);
   --ui-action-selected-surface: color-mix(
     in srgb,
-    var(--ui-surface-panel) 32%,
-    var(--metask-primary-soft) 68%
+    var(--ui-surface-panel-2) 92%,
+    var(--ui-content-primary) 8%
   );
-  --ui-action-selected-content: var(--metask-primary-deep);
+  --ui-action-selected-content: var(--ui-content-primary);
+  --ui-control-checked: #52525b;
   --ui-action-danger-surface: color-mix(
     in srgb,
     var(--ui-surface-panel) 92%,
@@ -134,10 +135,11 @@
   );
   --ui-action-selected-surface: color-mix(
     in srgb,
-    var(--ui-surface-panel) 70%,
-    var(--metask-primary) 30%
+    var(--ui-surface-panel-2) 86%,
+    var(--ui-content-primary) 14%
   );
-  --ui-action-selected-content: var(--metask-primary-soft);
+  --ui-action-selected-content: var(--ui-content-primary);
+  --ui-control-checked: #8f8f9c;
   --ui-content-warning: color-mix(
     in srgb,
     var(--metask-dark-text) 26%,

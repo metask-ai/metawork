@@ -2,6 +2,7 @@ import {
   Activity,
   Archive,
   ArrowLeft,
+  ArrowRight,
   ArrowDown,
   ArrowUp,
   Box,
@@ -89,6 +90,7 @@ type IconName =
   | "info"
   | "history"
   | "arrow-left"
+  | "arrow-right"
   | "arrow-down"
   | "close"
   | "warning"
@@ -154,6 +156,7 @@ const icons: Record<IconName, LucideIcon> = {
   info: Info,
   history: History,
   "arrow-left": ArrowLeft,
+  "arrow-right": ArrowRight,
   "arrow-down": ArrowDown,
   close: X,
   warning: TriangleAlert,

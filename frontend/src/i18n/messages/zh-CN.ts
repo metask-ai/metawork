@@ -926,6 +926,27 @@ export const zhCN: Record<MessageId, string> = {
   "skills.issue.invalid_resource": "技能资源无效",
   "skills.issue.invalid_invocation_name": "技能调用名无效",
   "task.empty_title": "今天想做点什么？",
+  "task.starter.automation.label": "定时自动化",
+  "task.starter.automation.summary": "按计划自动执行并汇总进展",
+  "task.starter.automation.prompt":
+    "帮我创建一个每天早上 9:30 自动执行的定时任务：检查当前工作区的最新改动与待办事项，并整理成简短晨报。",
+  "task.starter.plugins.label": "插件协作",
+  "task.starter.plugins.summary": "调用技能与连接器联动处理",
+  "task.starter.plugins.prompt":
+    "帮我通过已启用的插件读取最近的任务与代码仓库动态，整理出需要优先处理的事项清单。",
+  "task.starter.workspace.label": "本地工作区",
+  "task.starter.workspace.summary": "检查目录改动并生成交付物",
+  "task.starter.workspace.prompt":
+    "帮我检查当前工作区最近的变更内容，定位潜在风险并给出精简的修改建议。",
+  "account.avatar.title": "头像图标",
+  "account.avatar.person": "人像",
+  "account.avatar.cube": "立方",
+  "account.avatar.infinity": "无限",
+  "account.avatar.prism": "三角",
+  "account.avatar.terminal": "终端",
+  "account.avatar.orbit": "星轨",
+  "account.avatar.grid": "矩阵",
+  "account.avatar.spark": "星芒",
   "task.created_empty_body": "这个任务已经准备好，输入第一条指令即可开始。",
   "task.conversation_history_excluded":
     "部分历史记录未包含在恢复后的对话上下文中。后续消息仍可继续。",
