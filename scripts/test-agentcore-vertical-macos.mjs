@@ -2702,8 +2702,6 @@ function startApplication() {
 }
 
 async function stopApplication(label) {
-  const stopEventsBefore = (output.match(/runtime\.event.*event="stop"/g) ?? [])
-    .length;
   // Exercise the product's explicit Quit route on both platforms. The
   // built-in window Bridge is intentionally disabled, and closing a main
   // window whose policy is `hide` is not an application shutdown request.
@@ -2711,10 +2709,24 @@ async function stopApplication(label) {
   const final = await withTimeout(exited, commandTimeoutMs, label);
   if (final.code !== 0 || final.signal !== null)
     throw new Error(`app exited abnormally: ${JSON.stringify(final)}`);
-  const stopEventsAfter = (output.match(/runtime\.event.*event="stop"/g) ?? [])
-    .length;
-  if (stopEventsAfter !== stopEventsBefore + 1)
-    throw new Error("normal runtime stop was not observed");
+  const logDir =
+    process.platform === "win32"
+      ? join(platformHome, automationDataDirectoryName, "Logs")
+      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
+  const log = await readFile(join(logDir, "ui.log"), "utf8");
+  const exits = log
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter(
+      (row) =>
+        row.proc === "ui" && row.pid === app.pid && row.event === "app.exited",
+    );
+  assert.deepEqual(
+    exits.map((row) => row.fields.reason),
+    ["user_quit"],
+    label,
+  );
 }
 
 async function probeUnifiedAttachmentInputs() {
