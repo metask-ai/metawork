@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
 
-// Real Desktop → Bridge → Product → staged AgentCore. Only Provider replies are scripted.
+// Real Desktop → Bridge → Product → installed AgentCore. Only Provider replies are scripted.
 export async function runActiveInputVertical({
   invoke,
   snapshot,

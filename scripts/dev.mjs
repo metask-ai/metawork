@@ -10,7 +10,7 @@ import {
   parseNativeProductIdentity,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { localArchiveEnvironment } from "./archive-environment.mjs";
 
 const repositoryRoot = path.resolve(
@@ -394,7 +394,7 @@ export async function withDevelopmentDirectory(root, useDirectory) {
 }
 
 export async function runDevelopment() {
-  const bundle = await verifyStagedAgentCoreBundle(repositoryRoot);
+  const bundle = await resolveAgentCorePackage(repositoryRoot);
   const identity = process.platform === "darwin" ? resolveIdentity() : null;
   const cancellation = new AbortController();
   const cancel = () => cancellation.abort();

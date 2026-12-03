@@ -1,4 +1,4 @@
-//! Real Host acceptance. Driven by run-agentcore-provider-test.mjs --staged --host.
+//! Real Host acceptance. Driven by run-agentcore-provider-test.mjs --host.
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent");

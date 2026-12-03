@@ -16,7 +16,7 @@ import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
 import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
 
-// Real Windows WebView -> Bridge -> Product -> canonical staged AgentCore.
+// Real Windows WebView -> Bridge -> Product -> installed AgentCore.
 // Only the loopback Provider is scripted. No persisted state is fabricated.
 if (process.platform !== "win32")
   throw new Error("Projection stress requires Windows");

@@ -17,7 +17,7 @@ import { buildFrontend, nativeCli, repositoryRoot } from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { verifyMainPackageStage } from "./main-package-contents.mjs";
 import {
   stageAgentCoreRuntimeAssets,
@@ -619,12 +619,9 @@ async function packageWindows() {
   const compiler = resolveInnoSetupCompiler();
   const compilerMajor = verifyInnoSetupCompiler(compiler);
 
-  const bundle = await verifyStagedAgentCoreBundle(repositoryRoot, {
+  const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,
   });
-  // The bundle this package is for, not the runner's own architecture: with
-  // no target the build injects the host's, and an x64 machine packaging ARM64
-  // staged no x64 bundle for it to verify.
   await buildFrontend(repositoryRoot, { target: bundle.target });
   rmSync(distribution.releaseBuildPath, { recursive: true, force: true });
   await runChild(

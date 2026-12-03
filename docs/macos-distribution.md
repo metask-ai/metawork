@@ -100,12 +100,12 @@ xcrun notarytool store-credentials "metawork-notary" \
 profile 验证成功后执行：
 
 ```bash
-node scripts/stage-agentcore-bundle.mjs aarch64-macos
-node scripts/stage-agentcore-bundle.mjs x86_64-macos
+npm ci
+npm run deps:target -- x86_64-macos
 npm run package:macos
 ```
 
-stage 入口按 manifest target 将两份 bundle 分别安装到 `.agentcore/bundles/aarch64-macos` 与 `.agentcore/bundles/x86_64-macos`；后一次 stage 不覆盖前一 target。构建从 resolved target 对应 bundle 直接消费其官方 `bindings/zig` package。
+以上命令用于 arm64 发布机。宿主工具和 arm64 平台包使用根目录的安装；Intel 构建使用独立 npm 目录中的 x64 平台包。
 
 不带参数的 `package:macos` 等价于 `all`，按 arm64、x64 的固定顺序分别完成完整签名与公证，并输出两个 DMG。只构建一个架构时显式执行：
 
@@ -115,7 +115,7 @@ npm run package:macos -- x64
 npm run package:macos -- all
 ```
 
-`arm64`、`x64` 与 `all` 是唯一有效选择；缺少所选 target 的 canonical bundle 时在访问签名 identity 前明确失败。发布架构不由最后一次 stage、Host 默认架构或环境变量决定。
+`arm64`、`x64` 与 `all` 是唯一有效选择；缺少所选 target 的 npm 平台包时在访问签名 identity 前明确失败。打包参数选择发布架构。
 
 ## 未签名边界
 
@@ -125,7 +125,7 @@ npm run package:macos -- all
 npm run package:macos -- arm64 --signing none
 ```
 
-未签名模式跑完整条分发打包路径，只省掉需要证书的那几步：验证 canonical bundle、用 `actool` 编译 Icon Composer 资产、ReleaseSafe 构建、Native SDK 生成 `.app`、stage 图标与最低系统版本、部署并核验 AgentCore runtime 资产、检查主程序恰好是单一目标架构、复核 Mach-O section 与构建输出一致，以及 Bundle ID、版本、Renderer、图标与托盘资源的结构校验。到这里干净停下：不生成 DMG、不签名、不公证、不装订、不执行 Gatekeeper assessment。它产出的 `.app` 是验证产物，永远不是发布产物。
+未签名模式跑完整条分发打包路径，只省掉需要证书的那几步：检查 npm 平台包版本、用 `actool` 编译 Icon Composer 资产、ReleaseSafe 构建、Native SDK 生成 `.app`、stage 图标与最低系统版本、部署并核验 AgentCore runtime 资产、检查主程序恰好是单一目标架构、复核 Mach-O section 与构建输出一致，以及 Bundle ID、版本、Renderer、图标与托盘资源的结构校验。到这里干净停下：不生成 DMG、不签名、不公证、不装订、不执行 Gatekeeper assessment。它产出的 `.app` 是验证产物，永远不是发布产物。
 
 这个边界和 Windows 对称：两边都能在没有凭据的机器上跑一遍打包路径，证明它还能用。未签名模式不读取签名 identity，因此也无法靠它取得任何签名或公证结论；identity 只在 `--signing required` 下解析，正式签名路径的行为不受未签名模式存在的影响。
 
@@ -143,7 +143,7 @@ DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事�
 
 应用签名后必须复核主程序所有 file-backed section 的地址、文件偏移、长度和内容与构建输出一致，并拒绝 load command 与 section 重叠的 Mach-O。签名验证或公证通过不能替代这项 executable integrity 检查；失败时不得继续生成或提交 DMG。最终 DMG 只读挂载时必须对内含主程序重复同一检查，只有它与原始构建输出一致才能报告发布验证成功。
 
-入口先验证全部所选 canonical bundles，每轮构建替换当前 `.app`，并由 `hdiutil convert -ov` 写入对应最终 DMG。本流程不创建 preview 或 ZIP。`all` 中任一架构失败即使整个命令失败，已经完成签名、公证和验证的前序架构 DMG 仍是独立有效产物。等待超时不会取消 Apple 已接收的 submission，必须以原 submission ID 继续查询，不能盲目重传同一构建。
+入口先检查全部所选 npm 平台包，每轮构建替换当前 `.app`，并由 `hdiutil convert -ov` 写入对应最终 DMG。本流程不创建 preview 或 ZIP。`all` 中任一架构失败即使整个命令失败，已经完成签名、公证和验证的前序架构 DMG 仍是独立有效产物。等待超时不会取消 Apple 已接收的 submission，必须以原 submission ID 继续查询，不能盲目重传同一构建。
 
 现有 development Bundle ID `com.metask.metawork.dev` 及其数据和 credential namespace 保持不变；DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG，不执行自动替换或安装。打包入口显式开启 `automatic-update-check`；应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)，不构成 DMG 安装事务。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
 

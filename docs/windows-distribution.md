@@ -25,6 +25,14 @@ npm run package:windows -- arm64
 
 Inno 编译器按显式环境变量、标准安装目录、`PATH` 和 Windows 卸载注册表顺序发现，因此支持安装到其他磁盘；仍无法定位时，可将 `METAWORK_INNO_SETUP_COMPILER` 指向绝对 `ISCC.exe` 路径。正在运行的普通 `zig-out/bin/metawork.exe` 不会阻塞 package build。
 
+在配置了 ARM64 MSVC 工具链与 Windows SDK 的 x64 机器上，按以下顺序生成 ARM64 未签名安装器：
+
+```powershell
+npm ci
+npm run deps:target -- aarch64-windows-msvc
+npm run package:windows -- arm64 --signing none
+```
+
 Inno Setup 只负责把 Native SDK runtime stage 安装和卸载为一个 Windows 应用，不成为应用 runtime owner，也不替代 Native SDK package。
 
 安装器必须在替换 runtime stage 前处理仍在运行的已安装 MetaWork，包括隐藏到托盘的 Host。`packaging/windows/metawork.iss` 固定启用 `CloseApplications=force`：由 Windows Restart Manager 请求关闭，超时仍未退出时终止旧进程，再替换文件；强制终止可能中断正在执行的 Task，升级前应先结束工作。安装器以 `RestartApplications=no` 禁止安装完成后擅自恢复 Host；用户取消关闭时安装不得继续覆盖正在使用的文件。第一次部署具备单实例能力的版本时，旧 Host 尚未持有数据目录 lease，也不理解新的启动转交协议，因此“先退出旧 Host，再替换应用”本身就是 rollout 的正确性边界，不能依赖新版本在启动后补救跨代双写。
@@ -35,7 +43,7 @@ Inno Setup 只负责把 Native SDK runtime stage 安装和卸载为一个 Window
 
 1. 在开始构建前解析参数并检查 Inno；signed mode 还必须先发现 Windows SDK SignTool、校验证书 thumbprint 和时间戳 URL，缺失时立即失败。
 2. 构建 Renderer，再以所选 x64 或 ARM64 target 和隔离 prefix 生成 Windows `ReleaseSafe` 主程序并检查 release automation isolation。分发产物固定使用 `ReleaseSafe`，与仓库测试所编译的运行时安全检查一致：越界下标和整数溢出在用户机器上仍是确定的失败，而不是未定义行为。
-3. 调用 Native SDK 生成完整 runtime stage，验证版本、App ID、GUI subsystem、主程序与 WebView2 loader 的精确 PE machine、Renderer assets、应用图标与 canonical Windows 窗口图标和托盘图标；从已验证的 canonical AgentCore bundle 部署 rg 和许可证到 Host 同目录，并在编译安装器前再次核验 checksum。runtime asset 接受与解析边界由 [AgentCore ABI v1 合同](agentcore-abi-v1.md)定义。
+3. 调用 Native SDK 生成完整 runtime stage，验证版本、App ID、GUI subsystem、主程序与 WebView2 loader 的精确 PE machine、Renderer assets、应用图标与 canonical Windows 窗口图标和托盘图标；从目标 npm 平台包部署 rg 和许可证到 Host 同目录，并在编译安装器前核对副本内容。runtime asset 接受与解析边界由 [AgentCore ABI v1 合同](agentcore-abi-v1.md)定义。
 4. signed mode 签署 MetaWork 主程序并立即验证，同时验证 WebView2 loader 的微软原厂签名；unsigned mode 完整跳过签名身份读取。
 5. Inno Setup 将 runtime stage 编译为单 EXE；signed mode 由同一个 SignTool definition 签署卸载器模板和最终安装器。
 6. signed mode 验证最终安装器；随后统一检查安装器 PE identity、精确文件名与非空内容，并输出最终文件的 SHA-256 与体积。

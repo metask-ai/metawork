@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { chmod, copyFile, lstat, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
-async function verifyFile(filePath, expected) {
+async function readAsset(filePath) {
   const metadata = await lstat(filePath);
   if (
     !metadata.isFile() ||
@@ -12,29 +11,31 @@ async function verifyFile(filePath, expected) {
     throw new Error(
       `AgentCore runtime asset is not a bounded regular file: ${filePath}`,
     );
-  const digest = createHash("sha256")
-    .update(await readFile(filePath))
-    .digest("hex");
-  if (digest !== expected)
-    throw new Error(`AgentCore runtime asset checksum mismatch: ${filePath}`);
+  return readFile(filePath);
 }
 
-// The caller supplies the result of the strict bundle verifier. Package assets
-// come only from that bundle, never from PATH or the producer's source tree.
+function runtimeAssetPaths(bundle) {
+  return [
+    bundle.manifest.target.os === "windows" ? "bin/rg.exe" : "bin/rg",
+    "bin/ripgrep-LICENSE-MIT",
+  ];
+}
 export async function verifyAgentCoreRuntimeAssets(
   bundle,
   executableDirectory,
   options = {},
 ) {
-  for (const file of bundle.runtimeFiles) {
+  for (const file of runtimeAssetPaths(bundle)) {
     const destinationDirectory =
-      file.path === "bin/ripgrep-LICENSE-MIT"
+      file === "bin/ripgrep-LICENSE-MIT"
         ? (options.licenseDirectory ?? executableDirectory)
         : executableDirectory;
-    await verifyFile(
-      path.join(destinationDirectory, path.basename(file.path)),
-      file.sha256,
-    );
+    const source = await readAsset(path.join(bundle.root, file));
+    const destination = path.join(destinationDirectory, path.basename(file));
+    if (!source.equals(await readAsset(destination)))
+      throw new Error(
+        `AgentCore runtime asset differs from installed package: ${destination}`,
+      );
   }
 }
 
@@ -43,20 +44,16 @@ export async function stageAgentCoreRuntimeAssets(
   executableDirectory,
   options = {},
 ) {
-  for (const file of bundle.runtimeFiles) {
-    const source = path.join(bundle.root, file.path);
-    await verifyFile(source, file.sha256);
+  for (const file of runtimeAssetPaths(bundle)) {
+    const source = path.join(bundle.root, file);
     const destinationDirectory =
-      file.path === "bin/ripgrep-LICENSE-MIT"
+      file === "bin/ripgrep-LICENSE-MIT"
         ? (options.licenseDirectory ?? executableDirectory)
         : executableDirectory;
     await mkdir(destinationDirectory, { recursive: true });
-    const destination = path.join(
-      destinationDirectory,
-      path.basename(file.path),
-    );
+    const destination = path.join(destinationDirectory, path.basename(file));
     await copyFile(source, destination);
-    if (file.path === "bin/rg") await chmod(destination, 0o755);
+    if (file === "bin/rg") await chmod(destination, 0o755);
   }
   await verifyAgentCoreRuntimeAssets(bundle, executableDirectory, options);
 }

@@ -88,7 +88,6 @@ jobs:
           - name: Windows x64
             runner: windows-2022
             target: x86_64-windows-msvc
-            lock: build_support/agentcore-bundle.windows-x86_64.lock.json
           # One image behind the macos-26 release.yml and the packaging job
           # pin, deliberately, and not a drift to reconcile: the application's
           # declared macOS baseline is 13.0, no hosted image runs 13 any more,
@@ -99,7 +98,6 @@ jobs:
           - name: macOS arm64
             runner: macos-15
             target: aarch64-macos
-            lock: build_support/agentcore-bundle.macos-aarch64.lock.json
 
     steps:
       - *checkout
@@ -111,7 +109,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache/global/p
-          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', matrix.lock, 'package-lock.json') }}
+          key: zig-packages-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
 
       - &prepare-zig-cache
         name: Prepare Zig cache
@@ -123,10 +121,6 @@ jobs:
 
       - *cache-node-modules
       - *npm-ci
-
-      - &stage-agentcore
-        name: Stage locked AgentCore bundle
-        run: node scripts/stage-agentcore-bundle.mjs ${{ matrix.target }}
 
       - name: Run Node tests
         run: npm run test:node
@@ -163,13 +157,12 @@ jobs:
             .zig-cache/global/h
             .zig-cache/global/o
             .zig-cache/global/z
-          key: zig-native-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', matrix.lock, 'package-lock.json') }}
+          key: zig-native-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
 
       - *cache-zig-packages
       - *prepare-zig-cache
       - *cache-node-modules
       - *npm-ci
-      - *stage-agentcore
 
       - name: Run strict Native SDK checks
         run: npm run check:sdk
@@ -209,7 +202,6 @@ jobs:
             architecture: x64
             script: package:windows
             target: x86_64-windows-msvc
-            lock: build_support/agentcore-bundle.windows-x86_64.lock.json
           # macos-26 because scripts/package-macos.mjs compiles the app icon
           # through Icon Composer, whose gate accepts only actool builds that
           # have been reviewed, and this image's default Xcode 26.6 reports one
@@ -220,7 +212,6 @@ jobs:
             architecture: arm64
             script: package:macos
             target: aarch64-macos
-            lock: build_support/agentcore-bundle.macos-aarch64.lock.json
 
     steps:
       - *checkout
@@ -235,7 +226,6 @@ jobs:
       - *prepare-zig-cache
       - *cache-node-modules
       - *npm-ci
-      - *stage-agentcore
 
       - name: Install the pinned Inno Setup compiler
         if: runner.os == 'Windows'

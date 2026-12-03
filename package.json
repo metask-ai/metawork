@@ -10,9 +10,10 @@
     "frontend"
   ],
   "scripts": {
+    "deps:target": "node scripts/install-target-deps.mjs",
     "dev": "node scripts/dev.mjs",
     "office:check": "node scripts/build-office-skills.mjs --check",
-    "check": "node scripts/verify-staged-agentcore-bundle.mjs && npm --workspace @metawork/renderer run check && npm run check:sdk",
+    "check": "node scripts/agentcore-package.mjs && npm --workspace @metawork/renderer run check && npm run check:sdk",
     "check:sdk": "native check . --strict",
     "test": "node scripts/run-tests.mjs",
     "test:node": "node scripts/run-tests.mjs --node",
