@@ -5914,16 +5914,27 @@ pub const Runtime = struct {
             };
             record.* = restored;
             self.tasks[restored_count] = record;
-            if (self.log_sink != null) {
-                for (wire.runs, record.durable.runs) |saved, *slot| {
-                    if (!task_persistence.persistedTerminalRunPhase(saved.phase))
-                        self.recordFinishedRun(record, &slot.*.?, .history_load);
-                }
-            }
             self.noteSearchChange();
             restored_count += 1;
         }
         return retained;
+    }
+
+    /// Called after the complete history restore succeeds. Installed Tasks are
+    /// in wire order, with unreadable frames left out by restoreTasks.
+    pub fn recordLoadInterruptions(self: *Runtime, wires: []const task_persistence.TaskWire) void {
+        if (self.log_sink == null) return;
+        var index: usize = 0;
+        for (wires) |wire| {
+            if (index == self.tasks.len) break;
+            const task = self.tasks[index] orelse break;
+            if (wire.id != task.durable.id) continue;
+            for (wire.runs, task.durable.runs) |saved, *slot| {
+                if (!task_persistence.persistedTerminalRunPhase(saved.phase))
+                    self.recordFinishedRun(task, &slot.*.?, .history_load);
+            }
+            index += 1;
+        }
     }
 
     pub fn restoreIdentityState(

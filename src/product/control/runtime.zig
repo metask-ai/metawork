@@ -8841,6 +8841,7 @@ pub const Runtime = struct {
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
             self.task_persistence_health = .degraded;
+        self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
     }
 
     fn retainRestoredWorkspace(self: *Runtime, recovered: *const task_persistence.RecoveredState, index: usize) Error!void {
