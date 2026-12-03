@@ -2110,6 +2110,7 @@ fn wireAgentCore(
     app_logging.addImport("metawork_product_identity", product_identity);
     app_logging.addImport("agentcore_identity", existingImport(session, "agentcore_identity"));
     app_execution_client.addImport("app_logging", app_logging);
+    app_execution_server.addImport("app_logging", app_logging);
     const metawork_http_transport = b.createModule(.{
         .root_source_file = b.path("src/foundation/http/transport.zig"),
         .target = target,
