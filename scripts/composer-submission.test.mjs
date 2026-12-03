@@ -366,8 +366,10 @@ test("App sends a selected Skill and its message from the first unscoped draft",
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "/");
   assert.ok(await screen.findByRole("option", { name: /Built-in Word/ }));
-  const pptx = screen.getByRole("option", { name: /^pptx / });
-  assert.equal(within(pptx).queryByText("PPTX"), null);
+  const pptx = screen.getByRole("option", { name: /^PPTX \/pptx / });
+  assert.ok(within(pptx).getByText("PPTX"));
+  assert.ok(within(pptx).getByText("/pptx"));
+  assert.ok(within(pptx).getByText("Fixture Skill"));
   const menu = screen.getByRole("listbox", { name: "Composer actions" });
   for (const option of within(menu).getAllByRole("option")) {
     assert.ok(option.querySelector('svg[aria-hidden="true"]'));
@@ -1384,7 +1386,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
   const sidebar = within(document.getElementById("workspace-sidebar"));
   const toggle = titlebar.getByRole("button", { name: "Toggle task sidebar" });
   const shortcut = { name: "New task", exact: true };
-  const draftHeading = { name: "What would you like to accomplish?" };
+  const draftHeading = { name: "What would you like to do today?" };
 
   assert.equal(titlebar.queryByRole("button", shortcut), null);
   await user.click(toggle);
@@ -1395,9 +1397,13 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
 
   await user.click(toggle);
   assert.ok(sidebar.getByRole("button", shortcut));
-  await user.click(sidebar.getByRole("button", { name: "Skills" }));
-  await user.click(toggle);
-  await user.click(titlebar.getByRole("button", shortcut));
+  await user.click(sidebar.getByRole("button", { name: "Plugins" }));
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+  await user.click(
+    titlebar.getByRole("button", { name: "Toggle navigation rail" }),
+  );
+  assert.equal(titlebar.queryByRole("button", shortcut), null);
+  fireEvent.keyDown(window, { key: "n", ctrlKey: true });
   await screen.findByRole("heading", draftHeading);
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });
@@ -2026,7 +2032,7 @@ test("App keeps the ordinary Composer prompt when the Runtime can accept input f
   fixture.task.continuationRecoveryAvailable = false;
   fixture.task.continuationUnavailableReason = "runtime_unavailable";
   await fixture.publish();
-  assert.equal(fixture.textarea.placeholder, "Enter your instructions…");
+  assert.equal(fixture.textarea.placeholder, "Work with MetaWork");
   fireEvent.change(fixture.textarea, { target: { value: "Continue" } });
   fireEvent.keyDown(fixture.textarea, { key: "Enter" });
   await waitFor(() => assert.equal(fixture.inputs.length, 1));

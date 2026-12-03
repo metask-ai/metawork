@@ -18,7 +18,7 @@ import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { DateTimePicker } from "../../components/ui/date-time-picker.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { HeaderSearch } from "../../components/ui/HeaderSearch.tsx";
+import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { SelectionMenu } from "../../components/ui/SelectionMenu.tsx";
 import { Textarea } from "../../components/ui/textarea.tsx";
@@ -411,14 +411,14 @@ export function ScheduledTasksPage({
   });
   const groups = [
     {
-      key: "enabled",
-      label: t("scheduled.section.enabled"),
-      tasks: filteredTasks.filter((task) => task.enabled),
+      key: "attention",
+      label: t("scheduled.section.attention"),
+      tasks: filteredTasks.filter((task) => task.health === "needs_attention"),
     },
     {
-      key: "disabled",
-      label: t("scheduled.section.disabled"),
-      tasks: filteredTasks.filter((task) => !task.enabled),
+      key: "tasks",
+      label: t("scheduled.title"),
+      tasks: filteredTasks.filter((task) => task.health !== "needs_attention"),
     },
   ].filter((group) => group.tasks.length > 0);
 
@@ -649,7 +649,7 @@ export function ScheduledTasksPage({
           </div>
           <div className="scheduled-header-actions">
             {hasScheduledTasks && (
-              <HeaderSearch
+              <HeaderSearchInput
                 label={t("scheduled.search_placeholder")}
                 clearLabel={t("scheduled.clear_search")}
                 value={query}
@@ -718,13 +718,21 @@ export function ScheduledTasksPage({
                 {groups.map((group) => (
                   <section
                     key={group.key}
-                    className="scheduled-group"
-                    aria-labelledby={`scheduled-group-${group.key}`}
+                    className={
+                      group.key === "attention"
+                        ? "scheduled-group"
+                        : "scheduled-group scheduled-group-unlabelled"
+                    }
+                    aria-label={group.label}
                   >
-                    <div className="scheduled-section-heading">
-                      <h2 id={`scheduled-group-${group.key}`}>{group.label}</h2>
-                      <span>({group.tasks.length})</span>
-                    </div>
+                    {group.key === "attention" && (
+                      <div className="scheduled-section-heading">
+                        <h2 id={`scheduled-group-${group.key}`}>
+                          {group.label}
+                        </h2>
+                        <span>({group.tasks.length})</span>
+                      </div>
+                    )}
                     <ul className="scheduled-list" aria-label={group.label}>
                       {group.tasks.map((task) => {
                         const latestOccurrence = task.occurrences.at(-1);
@@ -743,11 +751,23 @@ export function ScheduledTasksPage({
                           <li key={task.id} data-health={task.health}>
                             <div className="scheduled-row-main">
                               <span
-                                className="scheduled-row-status"
+                                className="scheduled-row-icon"
                                 aria-hidden="true"
-                              />
+                              >
+                                <Icon name="scheduled-tasks" />
+                              </span>
                               <span className="scheduled-row-copy">
-                                <strong>{task.title}</strong>
+                                <button
+                                  type="button"
+                                  className="scheduled-task-title focus-ring"
+                                  onClick={() => openSchedule(task, "form")}
+                                  title={task.title}
+                                >
+                                  <strong>{task.title}</strong>
+                                </button>
+                                <small title={task.input.text}>
+                                  {task.input.text}
+                                </small>
                                 <span className="scheduled-row-schedule">
                                   <span className="scheduled-row-frequency">
                                     {recurrenceLabel(task)}
@@ -772,7 +792,6 @@ export function ScheduledTasksPage({
                                     </time>
                                   )}
                                 </span>
-                                <small>{task.input.text}</small>
                                 {latestOccurrence && (
                                   <span className="scheduled-row-result">
                                     <span>{t("scheduled.latest_run")}</span>

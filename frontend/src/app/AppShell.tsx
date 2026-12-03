@@ -228,6 +228,7 @@ export function AppShell({
   const { t } = useI18n();
   const [leftOpen, setLeftOpen] = useState(initialLeftPanel);
   const [conversationListOpen, setConversationListOpen] = useState(true);
+  const [navigationOnlyOpen, setNavigationOnlyOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(initialLeftWidth);
   const [rightShare, setRightShare] = useState(initialRightShare);
   const [resizingLeft, setResizingLeft] = useState(false);
@@ -239,22 +240,29 @@ export function AppShell({
   const sidebarToggle = useRef<HTMLButtonElement>(null);
   const wideWorkbench = workbenchWidth >= desktopWorkbenchWidth;
   const leftAvailable = left !== null;
+  const leftToggleAvailable =
+    leftAvailable || (!wideWorkbench && navigation !== undefined);
+  const sidebarToggleAvailable = leftAvailable || navigation !== undefined;
+  const navigationVisible =
+    navigation !== undefined &&
+    (leftAvailable || !wideWorkbench || navigationOnlyOpen);
   const showingConversations = leftPanelKind === "conversations";
   const effectiveLeftOpen =
-    leftAvailable &&
+    leftToggleAvailable &&
     (wideWorkbench && showingConversations ? conversationListOpen : leftOpen);
   const drawerOpen = !wideWorkbench && effectiveLeftOpen;
   const sidebarVisible =
-    drawerOpen ||
-    (wideWorkbench && (effectiveLeftOpen || navigation !== undefined));
+    drawerOpen || (wideWorkbench && (effectiveLeftOpen || navigationVisible));
   const sidebarToggleLabel = t(
     !wideWorkbench
       ? "app.toggle_navigation"
-      : showingConversations
-        ? "inbox.toggle_conversations"
-        : "app.toggle_sidebar",
+      : !leftAvailable
+        ? "app.toggle_icon_navigation"
+        : showingConversations
+          ? "inbox.toggle_conversations"
+          : "app.toggle_sidebar",
   );
-  const navigationWidth = navigation ? primaryNavigationWidth : 0;
+  const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
   const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
   const effectiveRightPanelOpen = rightPanelOpen;
   const columns = resolveWorkbenchColumns({
@@ -382,6 +390,10 @@ export function AppShell({
   }, [overlay]);
 
   function toggleLeft() {
+    if (wideWorkbench && !leftAvailable) {
+      setNavigationOnlyOpen((open) => !open);
+      return;
+    }
     if (wideWorkbench && showingConversations) {
       setConversationListOpen((open) => !open);
       return;
@@ -503,14 +515,20 @@ export function AppShell({
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
-            {leftAvailable && (
+            {sidebarToggleAvailable && (
               <button
                 ref={sidebarToggle}
                 className="icon-button focus-ring"
                 aria-controls={
-                  wideWorkbench ? "workspace-task-list" : "workspace-sidebar"
+                  wideWorkbench && leftAvailable
+                    ? "workspace-task-list"
+                    : "workspace-sidebar"
                 }
-                aria-expanded={effectiveLeftOpen}
+                aria-expanded={
+                  wideWorkbench && !leftAvailable
+                    ? navigationOnlyOpen
+                    : effectiveLeftOpen
+                }
                 aria-label={sidebarToggleLabel}
                 title={sidebarToggleLabel}
                 onClick={toggleLeft}
@@ -655,7 +673,7 @@ export function AppShell({
       </WindowTitlebar>
 
       <div className="app-columns" inert={overlay ? true : undefined}>
-        {(leftAvailable || navigation) && (
+        {(leftAvailable || navigationVisible) && (
           <aside
             id="workspace-sidebar"
             className="workspace-sidebar"

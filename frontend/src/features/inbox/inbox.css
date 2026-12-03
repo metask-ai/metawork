@@ -9,7 +9,7 @@
   background: var(--ui-action-primary);
   color: var(--ui-content-on-primary);
   font-size: var(--text-micro);
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
@@ -63,7 +63,8 @@
   border-radius: 10px;
   background: var(--ui-surface-canvas);
   color: var(--ui-content-primary);
-  font-size: var(--text-body);
+  font-size: 12.5px;
+  font-weight: 400;
 }
 
 .inbox-list-row[data-member-only="true"] {
@@ -109,7 +110,7 @@
   border-radius: 50%;
   color: var(--ui-content-primary);
   font-size: var(--text-control);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .inbox-list-row[aria-current="true"] .inbox-avatar {
@@ -129,8 +130,8 @@
 }
 
 .inbox-row-copy strong {
-  font-size: var(--text-body);
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 400;
 }
 
 .inbox-member-username {
@@ -140,7 +141,7 @@
 }
 
 .inbox-list-row[data-unread="true"] .inbox-row-copy strong {
-  font-weight: 700;
+  font-weight: 400;
 }
 
 .inbox-row-copy > span,
@@ -183,7 +184,7 @@
   min-width: 0;
   overflow-wrap: anywhere;
   font-size: var(--text-title-lg);
-  font-weight: 680;
+  font-weight: 500;
   line-height: 1.25;
 }
 
@@ -272,7 +273,7 @@
 
 .inbox-message-meta > span {
   color: var(--ui-content-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .inbox-message-meta > time {
@@ -339,7 +340,7 @@
   gap: 8px;
   color: var(--ui-content-primary);
   font-size: var(--text-body);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.5;
   text-align: start;
   cursor: pointer;
@@ -575,7 +576,7 @@
   align-items: center;
   gap: 4px;
   font-size: var(--text-control);
-  font-weight: 600;
+  font-weight: 500;
 }
 .handoff-picker-heading button {
   width: 28px;
@@ -652,7 +653,7 @@
 .inbox-task-overview h3 {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .inbox-note-text {
@@ -818,7 +819,7 @@
   background: transparent;
   color: var(--ui-action-primary);
   font: inherit;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
 }
 
@@ -881,4 +882,17 @@
 .inbox-bubble p {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.inbox-list .inbox-avatar {
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.inbox-row-copy > span {
+  font-size: 12px;
+  font-weight: 400;
+}
+.inbox-row-meta time {
+  font-size: 11px;
+  font-weight: 400;
 }

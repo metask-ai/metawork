@@ -7521,7 +7521,9 @@ function recentTaskButton(name) {
   const button = screen
     .getAllByRole("button", { name })
     .find((candidate) =>
-      candidate.matches(".task-list > .task-list-entry > .task-list-item"),
+      candidate.matches(
+        ".task-list > [id] > .task-list-entry > .task-list-item",
+      ),
     );
   assert.ok(button, "Task must have an entrance in Recent");
   return button;
@@ -7656,6 +7658,44 @@ async function renderAppFixture(
     },
   };
 }
+
+test("Recent conversations collapse without closing the task and retain the choice across tool pages", async (ctx) => {
+  await renderAppFixture(ctx, 1440);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const collapse = screen.getByRole("button", {
+    name: "Collapse recent conversations",
+  });
+  const list = document.getElementById(collapse.getAttribute("aria-controls"));
+  assert.ok(list && list.querySelectorAll(".task-list-entry").length > 0);
+  collapse.focus();
+  await user.keyboard("{Enter}");
+  assert.equal(list.hidden, true);
+  assert.equal(collapse.getAttribute("aria-expanded"), "false");
+  assert.match(
+    document.querySelector(".commandbar-task").textContent,
+    /First task/,
+  );
+  assert.equal(
+    window.localStorage.getItem("metawork.panel.workspaces.recentCollapsed"),
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  const expand = screen.getByRole("button", {
+    name: "Expand recent conversations",
+  });
+  assert.equal(expand.getAttribute("aria-expanded"), "false");
+  expand.focus();
+  await user.keyboard(" ");
+  assert.ok(recentTaskButton(/First task/));
+  assert.equal(
+    window.localStorage.getItem("metawork.panel.workspaces.recentCollapsed"),
+    "false",
+  );
+});
 
 test("App Workspace selection failure stays by its draft with source diagnostics and no global duplicate", async (ctx) => {
   await renderAppFixture(
@@ -8576,6 +8616,9 @@ test("layout visibility and share survive Task changes, invalidation, and non-Ta
   );
   assert.ok(screen.queryByText("invalidated file") === null);
   assert.equal(shell.getAttribute("data-right-panel-open"), "true");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
   await act(async () => fireEvent.click(recentTaskButton(/Second task/)));
   assert.equal(shell.getAttribute("data-right-panel-open"), "true");
   assert.equal(shell.style.getPropertyValue("--right-panel-width"), rightWidth);
@@ -8590,12 +8633,15 @@ test("layout visibility and share survive Task changes, invalidation, and non-Ta
     screen.getByText("Open a file or review changes from the conversation."),
   );
   assert.equal(shell.getAttribute("data-right-panel-open"), "true");
-  fireEvent.click(screen.getByRole("button", { name: "Skills", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
   assert.ok(
     screen.getByText("Open a file or review changes from the conversation."),
   );
   assert.ok(
     !screen.getAllByRole("button", { name: "Hide side panel" })[0].disabled,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
   );
   await act(async () => fireEvent.click(recentTaskButton(/Second task/)));
   assert.equal(shell.getAttribute("data-right-panel-open"), "true");
@@ -8993,56 +9039,64 @@ test("App previews exact operation references, rejects superseded reads, and ref
   assert.equal(document.activeElement, openers[1]);
 });
 
-test("App groups tools in the Workbench sidebar and keeps the primary entry available", async (ctx) => {
+test("App keeps plugin tools in primary navigation and restores the task sidebar after tool pages", async (ctx) => {
   const { snapshot } = await renderAppFixture(ctx, 1440);
   await selectRecentTask(/First task/);
   const navigation = screen.getByRole("navigation", {
     name: "Primary navigation",
   });
-  assert.equal(within(navigation).getAllByRole("button").length, 1);
   const workbench = within(navigation).getByRole("button", {
     name: "Workbench",
   });
+  const plugins = within(navigation).getByRole("button", { name: "Plugins" });
+  assert.equal(
+    within(navigation).getAllByRole("button").length,
+    snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
+      ? 2
+      : 3,
+  );
   assert.equal(workbench.textContent, "");
   assert.ok(workbench.querySelector("svg"));
-  const tools = screen.getByRole("navigation", { name: "Workbench tools" });
-  assert.equal(
-    screen.getByRole("button", { name: "New task" }).nextElementSibling,
-    tools,
-  );
-  assert.deepEqual(
-    within(tools)
-      .getAllByRole("button")
-      .map((button) => button.textContent),
-    snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
-      ? ["Skills", "Connectors"]
-      : ["Skills", "Connectors", "Scheduled tasks"],
-  );
-  const skills = within(tools).getByRole("button", { name: "Skills" });
-  fireEvent.click(skills);
-  assert.equal(skills.getAttribute("aria-current"), "page");
-  assert.equal(workbench.getAttribute("aria-current"), "page");
-
-  const listToggle = screen.getByRole("button", {
-    name: "Toggle task sidebar",
-  });
-  fireEvent.click(listToggle);
-  assert.equal(listToggle.getAttribute("aria-expanded"), "false");
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
     null,
   );
-  assert.ok(
-    screen.getByRole("button", { name: /Account and application menu/i }),
-  );
+  fireEvent.click(plugins);
+  assert.equal(plugins.getAttribute("aria-current"), "page");
+  assert.equal(workbench.getAttribute("aria-current"), null);
   assert.equal(screen.queryByRole("button", { name: /First task/ }), null);
-  fireEvent.click(workbench);
-  assert.equal(workbench.getAttribute("aria-current"), "page");
+  assert.equal(
+    screen.queryByRole("button", { name: "New task", exact: true }),
+    null,
+  );
+  assert.ok(screen.getByRole("navigation", { name: "Plugin types" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Connectors", exact: true }),
+  );
+  assert.equal(plugins.getAttribute("aria-current"), "page");
+  const toggle = screen.getByRole("button", { name: "Toggle navigation rail" });
+  fireEvent.click(toggle);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(
+    screen.queryByRole("navigation", { name: "Primary navigation" }),
+    null,
+  );
+  fireEvent.click(toggle);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  assert.equal(
+    screen
+      .getByRole("button", { name: "Toggle task sidebar" })
+      .getAttribute("aria-expanded"),
+    "true",
+  );
+  assert.ok(recentTaskButton(/First task/));
   assert.match(
     document.querySelector(".commandbar-task").textContent,
     /First task/,
   );
-  assert.equal(listToggle.getAttribute("aria-expanded"), "false");
 });
 
 async function publishInboxState({ snapshot, publish }, state) {
@@ -9083,7 +9137,7 @@ for (const width of [1440, 390]) {
           .getAttribute("aria-current"),
         "page",
       );
-      assert.ok(screen.getByRole("navigation", { name: "Workbench tools" }));
+      assert.ok(navigation.getByRole("button", { name: "Plugins" }));
     }
   });
 }
@@ -9971,7 +10025,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
   ];
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  fireEvent.click(screen.getByRole("button", { name: "Skills", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
   fireEvent.click(
     await screen.findByRole("button", { name: /Review code changes/ }),
   );

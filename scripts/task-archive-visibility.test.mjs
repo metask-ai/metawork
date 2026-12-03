@@ -569,9 +569,7 @@ test("Composer recalls only the current Task's saved text after remount and page
     window.sessionStorage.clear();
     const app = await renderApp(ctx, { historyRuns });
     await app.user.click(taskRows("3")[0]);
-    const textarea = await screen.findByPlaceholderText(
-      "Enter your instructions…",
-    );
+    const textarea = await screen.findByPlaceholderText("Work with MetaWork");
     assert.equal(textarea.value, "");
     fireEvent.keyDown(textarea, { key: "ArrowUp" });
     await waitFor(() => assert.equal(textarea.value, "six"));
@@ -1487,15 +1485,30 @@ for (const emptyProject of [false, true])
       ctx.mock.method(BridgeClient.prototype, command, async () => {
         hostCalls++;
       });
-    const newConversation = screen.getByRole("button", {
-      name: "New conversation in “metawork-test”",
-    });
-    await user.click(
-      screen.getByRole("button", { name: "Skills", exact: true }),
+    assert.ok(
+      screen.getByRole("button", {
+        name: "New conversation in “metawork-test”",
+      }),
     );
-    await act(async () => newConversation.focus());
+    await user.click(
+      screen.getByRole("button", { name: "Plugins", exact: true }),
+    );
+    assert.equal(
+      screen.queryByRole("button", {
+        name: "New conversation in “metawork-test”",
+      }),
+      null,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Workbench", exact: true }),
+    );
+    await act(async () =>
+      screen
+        .getByRole("button", { name: "New conversation in “metawork-test”" })
+        .focus(),
+    );
     await user.keyboard("{Enter}");
-    let editor = await screen.findByPlaceholderText("Enter your instructions…");
+    let editor = await screen.findByPlaceholderText("Work with MetaWork");
     await waitFor(() => assert.ok(document.activeElement === editor));
     assert.equal(
       document.querySelector(".composer-workspace-trigger").textContent,
@@ -1508,18 +1521,22 @@ for (const emptyProject of [false, true])
       exact: true,
     });
     await user.click(newTask);
-    editor = await screen.findByPlaceholderText("Enter your instructions…");
+    editor = await screen.findByPlaceholderText("Work with MetaWork");
     assert.equal(editor.value, "");
     fireEvent.change(editor, { target: { value: "Saved automatic draft" } });
     if (!emptyProject) {
       await user.click(taskRows("3")[0]);
-      editor = await screen.findByPlaceholderText("Enter your instructions…");
+      editor = await screen.findByPlaceholderText("Work with MetaWork");
       fireEvent.change(editor, {
         target: { value: "Saved existing Task draft" },
       });
     }
-    await user.click(newConversation);
-    editor = await screen.findByPlaceholderText("Enter your instructions…");
+    await user.click(
+      screen.getByRole("button", {
+        name: "New conversation in “metawork-test”",
+      }),
+    );
+    editor = await screen.findByPlaceholderText("Work with MetaWork");
     assert.equal(editor.value, "Saved project draft");
     assert.equal(
       document.querySelector(".composer-workspace-trigger").textContent,
@@ -1534,13 +1551,13 @@ for (const emptyProject of [false, true])
     assert.equal(screen.queryByRole("combobox", { name: "Project" }), null);
     await user.click(newTask);
     assert.equal(
-      (await screen.findByPlaceholderText("Enter your instructions…")).value,
+      (await screen.findByPlaceholderText("Work with MetaWork")).value,
       "Saved automatic draft",
     );
     if (!emptyProject) {
       await user.click(taskRows("3")[0]);
       assert.equal(
-        (await screen.findByPlaceholderText("Enter your instructions…")).value,
+        (await screen.findByPlaceholderText("Work with MetaWork")).value,
         "Saved existing Task draft",
       );
     }

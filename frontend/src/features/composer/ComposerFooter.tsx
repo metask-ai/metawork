@@ -17,6 +17,7 @@ import type {
 } from "../../bridge/contracts.ts";
 import { maxPreviewImageBytes } from "../../bridge/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
+import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import {
@@ -345,6 +346,11 @@ export function ComposerFooter({
   } | null>(null);
   const text = composerDraftText(draft);
   const selectedSkill = draftSkillSelection(draft);
+  const selectedSkillDescription = selectedSkill
+    ? skillCatalog.skills.find(
+        (skill) => skill.skillId === selectedSkill.skillId,
+      )?.description
+    : undefined;
   // An attachment draft discovers only Skills: a Command acts on the Task and
   // would leave the attachments behind.
   const skillsOnlySlash = draft.kind === "multimodal";
@@ -867,14 +873,42 @@ export function ComposerFooter({
           <div className="composer-message">
             {selectedSkill && (
               <span className="skill-message-tag composer-skill-tag">
-                <Icon name="skills" />
-                <span
-                  title={
-                    selectedSkill.displayName || selectedSkill.invocationName
-                  }
-                >
-                  {selectedSkill.displayName || selectedSkill.invocationName}
-                </span>
+                <Popover.Root>
+                  <Popover.Trigger
+                    className="composer-skill-details"
+                    aria-label={t("slash.skill_details")}
+                    title={
+                      selectedSkill.displayName || selectedSkill.invocationName
+                    }
+                  >
+                    <Icon name="skills" />
+                    <span>
+                      {selectedSkill.displayName ||
+                        selectedSkill.invocationName}
+                    </span>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Positioner side="top" align="start">
+                      <Popover.Popup className="composer-skill-detail-popup">
+                        <Popover.Title>
+                          {selectedSkill.displayName ||
+                            selectedSkill.invocationName}
+                        </Popover.Title>
+                        <Popover.Description>
+                          {selectedSkillDescription ||
+                            t("slash.no_description")}
+                        </Popover.Description>
+                        <code>/{selectedSkill.invocationName}</code>
+                        <Popover.Close
+                          aria-label={t("slash.close_skill_details")}
+                          className="composer-skill-detail-close"
+                        >
+                          <Icon name="close" />
+                        </Popover.Close>
+                      </Popover.Popup>
+                    </Popover.Positioner>
+                  </Popover.Portal>
+                </Popover.Root>
                 <Button
                   type="button"
                   variant="ghost"

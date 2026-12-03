@@ -528,13 +528,18 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   );
   assert.match(
     css,
-    /\.workspace-resize-handle::after\s*\{[^}]*position: absolute;[^}]*top: 0;[^}]*bottom: 0;/,
-    "left resize feedback spans its handle below the titlebar",
+    /\.workspace-resize-handle\s*\{[^}]*top: 0;[^}]*bottom: 0;[^}]*width: 10px;/,
+    "left resizing retains the full-height transparent pointer hit target",
   );
   assert.match(
     css,
-    /\.app-window\[data-resizing-left="true"\] \.workspace-resize-handle::after/,
-    "captured pointer resizing must preserve the continuous divider feedback",
+    /\.workspace-resize-handle::after\s*\{[^}]*height: 24px;[^}]*background: transparent;/,
+    "resize feedback uses a short marker, without a full-height colored line",
+  );
+  assert.match(
+    css,
+    /\.workspace-resize-handle:focus-visible::after\s*\{[^}]*background: var\(--ui-content-muted\);/,
+    "keyboard resizing retains a visible neutral focus marker",
   );
   assert.doesNotMatch(
     chromeBridge,

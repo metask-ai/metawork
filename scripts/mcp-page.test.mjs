@@ -333,8 +333,8 @@ test("MCP page groups verified server state without presenting a marketplace", (
     "Connectors",
   );
   assert.ok(screen.getByText("Needs attention"));
-  assert.ok(screen.getByText("Available connectors"));
-  assert.ok(screen.getByRole("heading", { level: 2, name: "Disabled" }));
+  assert.ok(screen.getByRole("region", { name: "Available connectors" }));
+  assert.ok(screen.getByRole("region", { name: "Disabled" }));
   assert.ok(screen.getAllByText("GitHub").length >= 1);
   assert.ok(screen.getByText("Notion"));
   assert.ok(screen.getByText("Filesystem"));
@@ -379,7 +379,7 @@ test("MCP marks only the current member connecting and preserves healthy rows", 
   assert.ok(within(row).getByText("Connecting"));
   assert.equal(screen.queryByText("Cannot connect"), null);
   assert.equal(screen.queryByText("Needs attention"), null);
-  assert.ok(screen.getByRole("heading", { name: "Available connectors" }));
+  assert.ok(screen.getByRole("region", { name: "Available connectors" }));
   assert.equal(row.closest("li")?.dataset.status, "connecting");
   assert.equal(
     screen.getByRole("button", { name: /Healthy/ }).closest("li")?.dataset
@@ -725,10 +725,7 @@ test("MCP keeps intentionally disabled servers out of the attention group", () =
 
   assert.equal(screen.queryByText("Needs attention"), null);
   const disabledGroup = screen
-    .getByRole("heading", {
-      level: 2,
-      name: "Disabled",
-    })
+    .getByRole("region", { name: "Disabled" })
     .closest("section");
   const row = within(disabledGroup).getByRole("button", {
     name: /Filesystem/,

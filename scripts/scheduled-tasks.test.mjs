@@ -492,6 +492,26 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
   }
 });
 
+test("schedule title opens the existing editor by keyboard and restores focus after cancellation", async () => {
+  renderDom(scheduledElement(scheduleSnapshot()));
+  const user = userEvent.setup({ document });
+  const title = screen.getByRole("button", { name: "Review", exact: true });
+  title.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", {
+    name: "Editing schedule",
+  });
+  assert.equal(
+    within(dialog).getByRole("textbox", { name: "Name", exact: true }).value,
+    "Review",
+  );
+  await user.click(
+    within(dialog).getByRole("button", { name: "Cancel", exact: true }),
+  );
+  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
+  await waitFor(() => assert.ok(document.activeElement === title));
+});
+
 test("editing owns the task definition and deletion while the history icon shows records only", async () => {
   renderDom(scheduledElement(scheduleSnapshot()));
   const user = userEvent.setup({ document });
@@ -500,7 +520,12 @@ test("editing owns the task definition and deletion while the history icon shows
   });
   const summary = document.querySelector(".scheduled-row-main");
   assert.equal(summary.tagName, "DIV");
-  assert.equal(summary.querySelector("button, svg"), null);
+  assert.ok(summary.querySelector(".scheduled-row-icon svg"));
+  assert.equal(
+    within(summary).getByRole("button", { name: "Review", exact: true })
+      .textContent,
+    "Review",
+  );
   await user.click(summary);
   assert.equal(screen.queryByRole("dialog"), null);
   const edit = within(actions).getByRole("button", { name: "Edit" });
@@ -883,8 +908,11 @@ test("Scheduled tasks is a truthful independent management page", () => {
   );
   assert.doesNotMatch(html, /scheduled-background-state/);
   assert.match(html, /Search scheduled tasks/);
-  assert.doesNotMatch(html, /type="search"|scheduled-toolbar|scheduled-count/);
-  assert.match(html, /Enabled/);
+  assert.match(html, /type="search"/);
+  assert.doesNotMatch(
+    html,
+    /scheduled-toolbar|scheduled-count|<h2[^>]*>Enabled/,
+  );
   assert.match(html, /Daily repository summary/);
   assert.match(html, /Schedule actions: Daily repository summary/);
   assert.doesNotMatch(html, /cron/i);
@@ -900,35 +928,22 @@ test("schedule search stays compact in the header and preserves and clears filte
   });
   renderDom(scheduledElement(snapshot));
   const user = userEvent.setup({ document: dom.window.document });
-  const trigger = screen.getByRole("button", {
+  const search = screen.getByRole("searchbox", {
     name: "Search scheduled tasks",
   });
   assert.ok(
-    trigger.parentElement.contains(screen.getByRole("button", { name: "New" })),
+    search
+      .closest(".scheduled-header-actions")
+      .contains(screen.getByRole("button", { name: "New" })),
   );
-  assert.equal(trigger.textContent, "");
-  assert.equal(screen.queryByRole("searchbox"), null);
-  await user.click(trigger);
-  const search = await screen.findByRole("searchbox", {
-    name: "Search scheduled tasks",
-  });
-  await waitFor(() => assert.ok(document.activeElement === search));
   await user.type(search, "budget");
   assert.equal(screen.queryByText("Review", { exact: true }), null);
   assert.ok(screen.getByText("Weekly report", { exact: true }));
-  await user.keyboard("{Escape}");
-  await waitFor(() => assert.ok(screen.queryByRole("searchbox") === null));
-  assert.equal(trigger.dataset.active, "true");
-  await waitFor(() => assert.ok(document.activeElement === trigger));
-  assert.equal(screen.queryByText("Review", { exact: true }), null);
-  await user.click(trigger);
-  const reopened = await screen.findByRole("searchbox");
-  assert.equal(reopened.value, "budget");
   await user.click(screen.getByRole("button", { name: "Clear search" }));
   assert.ok(screen.getByText("Review", { exact: true }));
   assert.ok(screen.getByText("Weekly report", { exact: true }));
-  assert.equal(trigger.dataset.active, undefined);
-  assert.equal(document.activeElement, reopened);
+  assert.equal(document.activeElement, search);
+  const reopened = search;
   await user.type(reopened, "no matching schedule");
   assert.ok(screen.getByText("No matching schedules"));
   await user.click(screen.getByRole("button", { name: "Clear search" }));
@@ -1267,21 +1282,27 @@ test("the schedule editor uses repeat and time controls for each new frequency",
   await waitFor(() => assert.ok(document.activeElement === trigger));
 });
 
-test("Workbench tools reuse the Skills, MCP and Scheduled task routes", () => {
+test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled task routes", () => {
   const source = readFileSync(
     join(process.cwd(), "frontend/src/app/App.tsx"),
     "utf8",
   );
   const navigation = source.match(
-    /<nav\s+className="workbench-tools"[\s\S]*?<\/nav>/,
+    /<nav\s+className="primary-navigation"[\s\S]*?<\/nav>/,
   )?.[0];
   assert.ok(navigation);
   assert.deepEqual(
     [...navigation.matchAll(/\["([^"]+)", "[^"]+", "[^"]+"\]/g)].map(
       ([, route]) => route,
     ),
-    ["skills", "mcp", "scheduled-tasks"],
+    ["skills", "scheduled-tasks"],
   );
+  const plugins = readFileSync(
+    join(process.cwd(), "frontend/src/app/PluginNavigation.tsx"),
+    "utf8",
+  );
+  assert.match(plugins, /\["skills", "skills\.title"\]/);
+  assert.match(plugins, /\["mcp", "mcp\.title"\]/);
   assert.doesNotMatch(navigation, /task\.new/);
   assert.doesNotMatch(navigation, /capabilities\.mcpManagement/);
   assert.match(source, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);
@@ -1415,7 +1436,7 @@ function finishedOccurrence(overrides = {}) {
   };
 }
 
-test("schedule groups expose only enabled and disabled while retaining failure reasons", () => {
+test("schedule tiles combine ordinary tasks and retain an attention group with failure reasons", () => {
   const snapshot = scheduleSnapshot();
   snapshot.scheduledTasks[0].title = "Active schedule";
   for (const [index, health] of [
@@ -1438,14 +1459,14 @@ test("schedule groups expose only enabled and disabled while retaining failure r
     screen
       .getAllByRole("heading", { level: 2 })
       .map((heading) => heading.textContent),
-    ["Enabled", "Disabled"],
+    ["Needs attention"],
   );
-  const enabled = screen.getByRole("list", { name: "Enabled" });
-  const disabled = screen.getByRole("list", { name: "Disabled" });
-  assert.equal(within(enabled).getAllByRole("listitem").length, 1);
-  assert.match(enabled.textContent, /Active schedule/);
-  assert.equal(within(disabled).getAllByRole("listitem").length, 3);
-  assert.match(disabled.textContent, /The model or connection changed/);
+  const ordinary = screen.getByRole("list", { name: "Scheduled tasks" });
+  const attention = screen.getByRole("list", { name: "Needs attention" });
+  assert.equal(within(ordinary).getAllByRole("listitem").length, 3);
+  assert.match(ordinary.textContent, /Active schedule/);
+  assert.equal(within(attention).getAllByRole("listitem").length, 1);
+  assert.match(attention.textContent, /The model or connection changed/);
   assert.equal(
     screen
       .getByRole("switch", {
@@ -1456,7 +1477,7 @@ test("schedule groups expose only enabled and disabled while retaining failure r
   );
 });
 
-test("the countdown shares the rule line while the description fills the space below", () => {
+test("the description precedes the schedule line and countdown without hiding planned times", () => {
   for (const recurrence of [
     { kind: "once", atUnixSeconds: "1800000000" },
     {
@@ -1470,10 +1491,10 @@ test("the countdown shares the rule line while the description fills the space b
     renderDom(scheduledElement(scheduleSnapshot({ recurrence })));
     const copy = document.querySelector(".scheduled-row-copy");
     const schedule = copy.querySelector(".scheduled-row-schedule");
-    assert.equal(copy.querySelector("strong").nextElementSibling, schedule);
-    assert.equal(schedule.nextElementSibling.tagName, "SMALL");
+    assert.equal(copy.querySelector("small").nextElementSibling, schedule);
+    assert.equal(schedule.previousElementSibling.tagName, "SMALL");
     assert.equal(
-      schedule.nextElementSibling.textContent,
+      schedule.previousElementSibling.textContent,
       "Review every line\nAnd explain the result",
     );
     assert.match(

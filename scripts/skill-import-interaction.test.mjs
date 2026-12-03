@@ -473,9 +473,9 @@ async function fixture(ctx, configure = () => {}) {
     ),
   );
   fireEvent.click(
-    await screen.findByRole("button", { name: "Skills", exact: true }),
+    await screen.findByRole("button", { name: "Plugins", exact: true }),
   );
-  await screen.findByRole("heading", { name: "Skills", level: 1 });
+  await screen.findByRole("heading", { name: "Plugins", level: 1 });
   return { snapshot, refreshes };
 }
 
@@ -483,18 +483,13 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   const { refreshes } = await fixture(ctx);
   const user = userEvent.setup({ document });
   assert.ok(screen.getByRole("region", { name: "Catalog issues" }));
-  const search = screen.getByRole("button", { name: "Search skills" });
-  await user.click(search);
-  fireEvent.change(
-    await screen.findByRole("searchbox", { name: "Search skills" }),
-    {
-      target: { value: "no-match" },
-    },
-  );
+  const search = screen.getByRole("searchbox", { name: "Search plugins" });
+  fireEvent.change(search, { target: { value: "no-match" } });
   assert.ok(screen.getByText(/Same-priority source conflict/));
-  await user.keyboard("{Escape}");
-  await waitFor(() => assert.equal(screen.queryByRole("searchbox"), null));
-  assert.equal(search.dataset.active, "true");
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  assert.equal(search.value, "");
+  assert.equal(document.activeElement, search);
+  assert.ok(screen.getByRole("region", { name: "Catalog issues" }));
   fireEvent.click(screen.getByRole("button", { name: "Refresh", exact: true }));
   assert.deepEqual(refreshes[0].args, ["personal"]);
   assert.equal(refreshes.length, 1);
@@ -522,7 +517,7 @@ test("The standard personal directory still reports a root error after removing 
     ),
   );
   assert.equal(screen.queryByRole("checkbox", { name: /Claude|Codex/ }), null);
-  assert.ok(screen.getByRole("button", { name: "Import", exact: true }));
+  assert.ok(screen.getByRole("button", { name: "Add", exact: true }));
 });
 
 function importPreparation(overrides = {}) {
@@ -561,11 +556,7 @@ function importOperation(preparation, phase) {
     blocker: null,
   };
 }
-async function chooseImportMenu(
-  user,
-  name = "Import",
-  source = "Choose folder",
-) {
+async function chooseImportMenu(user, name = "Add", source = "Choose folder") {
   await user.click(screen.getByRole("button", { name, exact: true }));
   await user.click(
     await screen.findByRole("menuitem", { name: source, exact: true }),
@@ -595,7 +586,7 @@ test("Import uses the personal scope, retains busy confirmation and shows Host v
   const { snapshot } = await fixture(ctx);
   const user = userEvent.setup({ document });
   const trigger = screen.getByRole("button", {
-    name: "Import",
+    name: "Add",
     exact: true,
   });
   await chooseImportMenu(user);
@@ -771,7 +762,9 @@ test("Late picker results are discarded after leaving the Skills page", async (c
   await fixture(ctx);
   const user = userEvent.setup({ document });
   await chooseImportMenu(user);
-  await user.click(screen.getByRole("button", { name: "New task" }));
+  await user.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
   await act(async () =>
     choices[0].resolve(
       importPreparation({

@@ -8,9 +8,14 @@ export const Tooltip = {
   Root: BaseTooltip.Root,
   Trigger: ({
     className,
+    delay = 150,
     ...props
   }: ComponentProps<typeof BaseTooltip.Trigger>) => (
-    <BaseTooltip.Trigger className={cn(focusRing, className)} {...props} />
+    <BaseTooltip.Trigger
+      delay={delay}
+      className={cn(focusRing, className)}
+      {...props}
+    />
   ),
   Portal: (props: ComponentProps<typeof BaseTooltip.Portal>) => (
     <BaseTooltip.Portal {...props} data-native-window-drag-exclude="" />

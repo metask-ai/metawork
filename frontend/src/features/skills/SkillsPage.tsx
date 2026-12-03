@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type {
   SkillDetailResult,
@@ -17,7 +18,6 @@ import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { HeaderSearch } from "../../components/ui/HeaderSearch.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
@@ -192,12 +192,17 @@ function SkillRow({
         </span>
         <span className="skill-row-copy">
           <span className="skill-row-title">
-            <strong>{asset.displayName || asset.invocationName}</strong>
+            <strong title={asset.displayName || asset.invocationName}>
+              {asset.displayName || asset.invocationName}
+            </strong>
             {asset.sourceKind === "builtin" && (
               <span className="skill-row-builtin">{t("skills.builtin")}</span>
             )}
           </span>
-          <span className="skill-row-description">
+          <span
+            className="skill-row-description"
+            title={asset.description || undefined}
+          >
             {asset.description || t("skills.no_description")}
           </span>
           {attention && (
@@ -209,7 +214,7 @@ function SkillRow({
       </button>
       {asset.enabled !== null && (
         <div className="skill-row-enablement">
-          <span>
+          <span className="skill-row-state">
             {t(
               asset.enabled
                 ? "skills.enablement.enabled"
@@ -237,6 +242,7 @@ function SkillRow({
 
 export function SkillsPage({
   management,
+  pluginNavigation,
   personalCatalog: catalog,
   query,
   refreshRequest,
@@ -254,6 +260,7 @@ export function SkillsPage({
   onDetail,
 }: {
   management: SkillManagementView;
+  pluginNavigation?: ReactNode;
   personalCatalog: SkillCatalogView;
   query: string;
   refreshRequest: { busy: boolean; error: string | null };
@@ -597,14 +604,21 @@ export function SkillsPage({
     }
   }
 
-  function renderGroup(label: string, assets: Asset[]) {
+  function renderGroup(label: string, assets: Asset[], showHeading = true) {
     if (assets.length === 0) return null;
     return (
-      <section className="skill-group" aria-label={label}>
-        <header>
-          <h2>{label}</h2>
-          <span>{assets.length}</span>
-        </header>
+      <section
+        className={
+          showHeading ? "skill-group" : "skill-group skill-group-unlabelled"
+        }
+        aria-label={label}
+      >
+        {showHeading && (
+          <header>
+            <h2>{label}</h2>
+            <span>{assets.length}</span>
+          </header>
+        )}
         <ul className="skill-list" aria-label={label}>
           {assets.map((asset) => (
             <SkillRow
@@ -648,16 +662,32 @@ export function SkillsPage({
   const refreshLabel = t(refreshing ? "skills.refreshing" : "skills.refresh");
 
   return (
-    <section className="skills-page" aria-labelledby="skills-title">
+    <section
+      className="skills-page"
+      data-plugins={pluginNavigation ? "true" : undefined}
+      aria-labelledby="skills-title"
+    >
       <div className="skills-page-inner">
         <header className="skills-header">
           <div>
             <h1 id="skills-title" ref={title} tabIndex={-1}>
-              {t("skills.title")}
+              {t(pluginNavigation ? "plugins.title" : "skills.title")}
             </h1>
-            <p>{t("skills.subtitle")}</p>
+            <p>
+              {t(pluginNavigation ? "plugins.subtitle" : "skills.subtitle")}
+            </p>
           </div>
           <div className="skill-header-actions">
+            {!unavailable && (
+              <HeaderSearchInput
+                label={t(
+                  pluginNavigation ? "plugins.search" : "skills.search_label",
+                )}
+                clearLabel={t("skills.clear_search")}
+                value={query}
+                onChange={onQuery}
+              />
+            )}
             <Button
               variant="ghost"
               size="icon"
@@ -670,22 +700,17 @@ export function SkillsPage({
             >
               <Icon name="refresh" />
             </Button>
-            {!unavailable && (
-              <HeaderSearch
-                label={t("skills.search_label")}
-                clearLabel={t("skills.clear_search")}
-                value={query}
-                onChange={onQuery}
-              />
-            )}
             <ImportMenu
-              label={t("skills.import.action")}
+              label={t(
+                pluginNavigation ? "plugins.add" : "skills.import.action",
+              )}
               icon="plus"
               disabled={disabled || unavailable || busy}
               onChoose={(kind, trigger) => void beginImport(kind, trigger)}
             />
           </div>
         </header>
+        {pluginNavigation}
 
         {visibleOperation && (
           <p className="skill-dialog-notice" role="status">
@@ -800,7 +825,7 @@ export function SkillsPage({
         ) : (
           <div className="skill-groups">
             {renderGroup(t("skills.section.attention"), attention)}
-            {renderGroup(t("skills.section.skills"), regular)}
+            {renderGroup(t("skills.section.skills"), regular, false)}
           </div>
         )}
       </div>
