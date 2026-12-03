@@ -6,9 +6,30 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-03
+
+### Added
+
+- 应用日志：界面进程和执行进程各自写 JSON Lines 本地日志（Windows `%LOCALAPPDATA%\MetaWork\Logs\`，macOS `~/Library/Logs/MetaWork Dev/`），和数据目录分开；单个文件写满 5 MiB 轮转，目录总量超过 50 MiB 从最旧的归档开始清理。记录启动、托盘、窗口、单实例交接和退出事件；SDK 运行时 trace 关闭。
+
 ### Changed
 
 - AgentCore 升级至 `0.18.0-fork.1`（ABI revision 30）。Windows 上通过 Bash 修改文件时，后台子进程不再闪出控制台窗口。含图片的对话切到纯文本模型后可以继续，历史图片以文字占位。取消单次工具审批后，同一会话仍可继续使用。
+- AgentCore 只从 npm 平台包获取：开发、测试和打包直接使用 `node_modules` 中对应 target 的包，交叉 target 先执行 `npm run deps:target -- <target>`。移除 `.agentcore/` 暂存副本、四份 target lock 和 `AGENTCORE_BUNDLE_ROOT`，开发机上残留的 `.agentcore/` 目录可以删除。期望的 ABI revision 以编译期断言固定。
+- 流式回复按块渲染，已定稿的段落不再重复解析，长回复的后半段不再越来越卡；`micromark-extension-gfm-table` 升至 2.1.2。
+- 任务失败卡片只显示一句原因和一个操作，不再引用模型服务的原文。错误详情先显示本轮模型、结束时间和请求 ID，可以复制诊断信息，技术细节默认收起。
+- 项目入口不再限制数量（原上限 16 个），手动登记的目录仍最多 32 个。
+- Native 测试卡住时报告仍在运行的用例，并缩短 Native 测试图的关键路径。
+
+### Fixed
+
+- 查看图片时，视觉模型不再因思考用尽输出预算而返回空描述（预算提高到 8192 token，只在模型声明支持时关闭思考）；失败时区分服务拒绝、网络故障和输出触顶等原因。
+- Windows 安装器或系统结束会话关闭应用后，下次启动不再误报“上次没有正常退出”。
+- 日志目录不可写时，从托盘退出不再等满 5 秒。
+- 界面连接结束时，执行进程会释放替界面保管的 Skill 目录租约，退出时 AgentCore runtime 能正常销毁。
+- 定时任务正在启动或运行时点击“立即运行”，会说明不能运行的原因。
+- Metask 目录中的 Claude、GPT、Gemini 和 MiMo 系列模型显示各自的图标。
+- Windows 上隔离旧存储文件时不再可能卡住：打开文件时的非阻塞标记与打开方式保持一致。
 
 ## [0.3.1] - 2026-12-02
 
@@ -688,7 +709,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.1...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/metask-ai/metawork/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/metask-ai/metawork/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/metask-ai/metawork/compare/v0.2.14...v0.3.0
 [0.2.14]: https://github.com/metask-ai/metawork/compare/v0.2.13...v0.2.14
