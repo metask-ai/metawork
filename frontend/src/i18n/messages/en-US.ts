@@ -106,10 +106,29 @@ export const enUS = {
     "MetaWork shows only part of this detail because it is too long.",
   "run.model_error.diagnostic_withheld":
     "Additional technical details are stored on this device and cannot be shown here.",
-  "run.model_error.diagnostic_absent":
-    "No additional technical details were provided.",
-  "run.model_error.category_label": "Model error category",
-  "run.model_error.agent_run": "Agent execution ID",
+  "run.diagnostics.finished": "Finished at",
+  "run.diagnostics.unrecorded": "Not recorded",
+  "run.diagnostics.message": "Service message",
+  "run.diagnostics.http": "HTTP status",
+  "run.diagnostics.note": "Note",
+  "run.diagnostics.line": "{label}: {value}",
+  "run.diagnostics.copy": "Copy diagnostics",
+  "run.diagnostics.technical": "Technical details",
+  "run.model_error.kind.authentication": "Authentication",
+  "run.model_error.kind.permission": "Permission",
+  "run.model_error.kind.payment_required": "Payment",
+  "run.model_error.kind.not_found": "Not found",
+  "run.model_error.kind.invalid_request": "Invalid request",
+  "run.model_error.kind.context_window": "Context limit",
+  "run.model_error.kind.rate_limited": "Rate limit",
+  "run.model_error.kind.overloaded": "Busy",
+  "run.model_error.kind.server_error": "Server error",
+  "run.model_error.kind.timeout": "Timeout",
+  "run.model_error.kind.connection": "Connection",
+  "run.model_error.kind.stream_interrupted": "Stream interrupted",
+  "run.model_error.kind.output_limit": "Output limit",
+  "run.model_error.kind.unknown": "Unknown",
+  "run.model_error.category_label": "Error category",
   "run.model_error.code": "Service error code",
   "run.model_error.type": "Service error type",
   "run.model_error.requestId": "Service request ID",
@@ -1316,8 +1335,6 @@ export const enUS = {
     "No response was generated. You can try again later.",
   "run.provider_failure.partial_impact":
     "The response stopped before it was complete.",
-  "run.provider_failure.diagnostic_absent":
-    "No additional technical details are available.",
   "run.provider_failure.diagnostic_withheld":
     "Additional technical details are stored on this device and cannot be shown here.",
   "run.provider_failure.review_tool_effects":
