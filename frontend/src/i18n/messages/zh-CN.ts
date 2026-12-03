@@ -1628,7 +1628,6 @@ export const zhCN: Record<MessageId, string> = {
   "permission.task.help": "显示此会话当前采用的审批模式；可在输入区切换。",
   "permission.task.full_access.help":
     "此会话采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
-  "permission.task.menu_help": "切换本会话的审批模式，保留工作区、附件和对话。",
   "permission.change.stop_help": "将先停止当前运行，再切换；不会自动重启运行。",
   "permission.change.pending": "正在切换审批模式…",
   "permission.change.recovering": "切换未完成，正在恢复原会话…",

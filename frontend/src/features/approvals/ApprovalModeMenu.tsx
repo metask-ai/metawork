@@ -94,7 +94,6 @@ export function ApprovalModeMenu({
         }))}
         placeholder={t("permission.task.label")}
         ariaLabel={t("permission.task.label")}
-        helper={t("permission.task.menu_help")}
         disabled={
           disabled ||
           busy ||
