@@ -1423,10 +1423,18 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     } else return error.VisionRequestNotStarted;
     try control.stopTask(task_id);
     try expectVisionRun(&control, task_id, held, .cancelled);
+    _ = try control.selectTaskModel(task_id, .{
+        .expected_selection_revision = task.durable.model_intent.?.revision,
+        .target = .{ .source_id = provider_id, .model_id = "claude-sonnet-4-20250514" },
+        .expected_source_generation = provider.source_generation,
+        .expected_catalog_generation = provider.catalog_generation,
+    });
+    const text_only = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Continue without vision." });
+    try expectVisionRun(&control, task_id, text_only, .completed);
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "vision_request"));
-    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
+    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled", "text_model_history" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
     control.stopCustomProviders();
     providers = false;
     control.shutdownExecutor();

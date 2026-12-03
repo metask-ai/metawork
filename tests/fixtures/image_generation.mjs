@@ -343,6 +343,22 @@ const server = createServer(async (request, response) => {
         }
         return response.end(protocolTextSse("anthropic", "History preserved."));
       }
+      if (text.includes("Continue without vision.")) {
+        const original = payload.messages.find(
+          (m) =>
+            m.role === "user" && JSON.stringify(m.content).includes("Direct image"),
+        );
+        if (
+          payload.model !== "claude-sonnet-4-20250514" ||
+          image ||
+          !JSON.stringify(original?.content ?? "").includes(
+            "[an image from an earlier message was omitted: this model does not support image input]",
+          )
+        )
+          throw Error("text model lost the historical image placeholder");
+        trace({ kind: "text_model_history" });
+        return response.end(protocolTextSse("anthropic", "Text turn completed."));
+      }
       if (
         image ||
         !text.includes("这是一张图片，你无法直接查看") ||
