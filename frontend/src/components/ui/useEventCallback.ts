@@ -15,6 +15,6 @@ export function useEventCallback<A extends unknown[], R>(
   useLayoutEffect(() => {
     latest.current = action;
   }, [action]);
-  const invoke = useCallback((...args: A) => latest.current!(...args), []);
+  const invoke = useCallback((...args: A) => latest.current?.(...args), []);
   return action ? invoke : undefined;
 }

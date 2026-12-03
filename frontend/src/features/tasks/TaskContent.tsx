@@ -706,15 +706,6 @@ export function TaskContent({
   useEffect(() => {
     toolsCache.retain(task?.id, securityEpoch);
   }, [toolsCache, task?.id, securityEpoch]);
-  const observedRunTerminals = useRef(new Map<string, boolean>());
-  useEffect(() => {
-    observedRunTerminals.current = new Map(
-      task?.runs.map((run) => [
-        `${task.id}:${run.id}`,
-        run.terminal !== null,
-      ]) ?? [],
-    );
-  }, [task]);
   const viewport = useRef<HTMLDivElement>(null);
   const [localMemory] = useState(createTaskReadingMemory);
   const { reading, processDisclosure, toolDisclosure } = memory ?? localMemory;
@@ -1424,12 +1415,6 @@ export function TaskContent({
               reviewingPermission={
                 isCurrent && task.permissionReviewState === "reviewing"
               }
-              announceTerminal={
-                isCurrent &&
-                run.terminal !== null &&
-                observedRunTerminals.current.get(`${task.id}:${run.id}`) ===
-                  false
-              }
               snapshotReceivedAt={
                 runPlan.presentation.active ? snapshotReceivedAt : null
               }
@@ -1529,7 +1514,6 @@ type RunExchangeProps = Pick<
   reviewRecords: readonly UiRecord[];
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
-  announceTerminal: boolean;
   retryDisabled: boolean;
   rechargeAvailable?: boolean;
   rechargeBusy?: boolean;
@@ -1578,7 +1562,6 @@ const RunExchange = memo(function RunExchange({
   reviewRecords,
   pendingUi,
   reviewingPermission,
-  announceTerminal,
   retryDisabled,
   rechargeAvailable,
   rechargeBusy,
@@ -1598,6 +1581,11 @@ const RunExchange = memo(function RunExchange({
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
+  const wasActive = useRef(false);
+  const announceTerminal = isCurrent && terminal !== null && wasActive.current;
+  useEffect(() => {
+    wasActive.current = terminal === null;
+  }, [terminal]);
   const guidance = terminal?.feedback.guidance;
   const rechargeAction =
     guidance === "recharge" && rechargeAvailable && onRecharge;
@@ -1693,7 +1681,7 @@ const RunExchange = memo(function RunExchange({
     file: menuFile(
       {
         kind: "reference",
-        taskId: taskId,
+        taskId,
         runId: run.id,
         fileReferenceId: reference.id,
       },
@@ -1722,7 +1710,7 @@ const RunExchange = memo(function RunExchange({
       file: menuFile(
         {
           kind: "workspace",
-          taskId: taskId,
+          taskId,
           ...workspaceIdentity,
           path: link.path,
         },
@@ -1768,7 +1756,7 @@ const RunExchange = memo(function RunExchange({
   const supplement = (
     <>
       {renderRunSupplement?.({
-        taskId: taskId,
+        taskId,
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
@@ -1777,7 +1765,7 @@ const RunExchange = memo(function RunExchange({
           presentation={presentation}
           toolSource={{
             loader: loadRunTools,
-            taskId: taskId,
+            taskId,
             runId: run.id,
             securityEpoch,
             toolLog: run.toolLog,
@@ -1820,7 +1808,7 @@ const RunExchange = memo(function RunExchange({
           presentation={presentation}
           toolSource={{
             loader: loadRunTools,
-            taskId: taskId,
+            taskId,
             runId: run.id,
             securityEpoch,
             toolLog: run.toolLog,
@@ -1951,7 +1939,7 @@ const RunExchange = memo(function RunExchange({
                 onRetryInput &&
                 onDiscardInputRetry
                   ? {
-                      retryDisabled: retryDisabled,
+                      retryDisabled,
                       discardDisabled: !synchronized,
                       onRetry: () =>
                         onRetryInput(taskId, entry.input.operationId),
@@ -1974,7 +1962,7 @@ const RunExchange = memo(function RunExchange({
               <ReplyImage
                 target={{
                   kind: "reference",
-                  taskId: taskId,
+                  taskId,
                   runId: run.id,
                   fileReferenceId: entry.reference.id,
                 }}
@@ -1998,7 +1986,7 @@ const RunExchange = memo(function RunExchange({
                 <ReplyVideo
                   target={{
                     kind: "reference",
-                    taskId: taskId,
+                    taskId,
                     runId: run.id,
                     fileReferenceId: entry.reference.id,
                   }}
