@@ -2747,7 +2747,6 @@ fn wireAgentCore(
     });
     product_task.addImport("product_task_persistence", task_persistence);
     product_task.addImport("product_task_checkpoint_store", checkpoint_store);
-    product_task.addImport("product_task_checkpoint_record", checkpoint_record);
     product_task.addImport("product_task_file_change_store", file_change_store);
     product_task.addImport("product_task_execution_binding", owned_task_execution);
     product_task.addImport("product_task_agent_session", task_agent_session);

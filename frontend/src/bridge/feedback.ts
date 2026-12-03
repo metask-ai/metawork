@@ -26,8 +26,8 @@ export type FeedbackReport = {
   key: string;
   model?: string;
   diagnostics?: FeedbackDiagnostics;
-  /** The session the user chose to attach; the Host adds the checkpoint. */
-  session?: { taskId: string; transcript: string };
+  /** The redacted conversation the user chose to attach. */
+  transcript?: string;
   crash?: boolean;
 };
 
@@ -49,10 +49,7 @@ export type FeedbackResult = {
   reportId: string | null;
 };
 
-export type FeedbackDescription = {
-  crashBytes: string | null;
-  checkpointBytes: string | null;
-};
+export type FeedbackDescription = { crashBytes: string | null };
 
 const reportIdPattern = /^[A-Za-z0-9._:+@/-]{1,64}$/;
 
@@ -73,13 +70,35 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", ["crashBytes", "checkpointBytes"]);
-  const bytes = (field: unknown, path: string) =>
-    field === null ? null : String(u64WireInteger(field, path));
+  const item = object(value, "$", ["crashBytes"]);
   return {
-    crashBytes: bytes(item.crashBytes, "$.crashBytes"),
-    checkpointBytes: bytes(item.checkpointBytes, "$.checkpointBytes"),
+    crashBytes:
+      item.crashBytes === null
+        ? null
+        : u64WireInteger(item.crashBytes, "$.crashBytes"),
   };
+}
+
+/** Bytes per staged part: escaped, the largest still fits one Bridge message. */
+export const feedbackStageBytes = 128 * 1024;
+
+/** UTF-8 parts no longer than `limit`, never splitting a character. */
+export function utf8Parts(bytes: Uint8Array, limit = feedbackStageBytes) {
+  const parts: Uint8Array[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(bytes.length, start + limit);
+    while (end < bytes.length && end > start && (bytes[end]! & 0xc0) === 0x80)
+      end--;
+    parts.push(bytes.subarray(start, end));
+    start = end;
+  }
+  return parts;
+}
+
+export function decodeFeedbackStage(value: unknown) {
+  const item = object(value, "$", ["stagedBytes"]);
+  return u64WireInteger(item.stagedBytes, "$.stagedBytes");
 }
 
 /** One identity per report: a retry of the same report sends it again. */

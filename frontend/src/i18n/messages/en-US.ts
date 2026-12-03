@@ -423,7 +423,7 @@ export const enUS = {
   "report.send": "Send",
   "report.sending": "Sending…",
   "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. Check the conversation before you send it.",
+    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with credentials hidden; the raw session checkpoint is not sent. Check it before you send it.",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
   "report.upload_session": "Upload",

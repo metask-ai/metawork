@@ -641,9 +641,11 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 ## 用户反馈
 
-`metawork.feedback.submit` 为异步命令，要求已协商的启动窗口与主线程，payload 为 `{ generation, requestId, delivery, kind, description, key, model?, diagnostics?, taskId?, transcript?, crash? }`，未知字段拒绝，上限为一条 Bridge 消息。`delivery = upload | archive`；`kind = suggestion | error | bug`；`key` 为 16–64 位 `[A-Za-z0-9-]` 的报告身份，同一报告重试沿用同一个，Host 原样作为 `Idempotency-Key`。`diagnostics = { source: run | connection, category?, code?, httpStatus?, requestId?, attempts? }` 只接受服务端字符集内的标识与数字，任何自由文本使整个请求被拒。`transcript` 必须与 `taskId` 同时出现，Host 再附上该 Task 最近 checkpoint 及其身份；`crash` 只在本次启动持有上次崩溃摘要时接受。结果为 `{ requestId, state, reportId }`，`state = sent | too_large | rate_limited | rejected | unavailable | saved | cancelled | failed`，只有 `sent` 携带报告编号。`archive` 先弹出系统保存对话框，结果在保存或取消后返回。Account 凭据只在 Host 内移入单次上传，不经过 Renderer。
+`metawork.feedback.submit` 为异步命令，payload 为 `{ generation?, requestId, delivery, kind, description, key, model?, diagnostics?, transcriptBytes?, crash? }`，未知字段拒绝。带 `generation` 时要求已协商的启动窗口与当前连接；不带时只接受启动窗口在主线程提交且不得带会话，用于 Workbench 连接尚未建立或已经失败时上报连接错误。`delivery = upload | archive`；`kind = suggestion | error | bug`；`key` 为 16–64 位 `[A-Za-z0-9-]` 的报告身份，同一报告重试沿用同一个，Host 原样作为 `Idempotency-Key`。`diagnostics = { source: run | connection, category?, code?, httpStatus?, requestId?, attempts? }` 只接受服务端字符集内的标识与数字，任何自由文本使整个请求被拒。`transcriptBytes` 指向此前以同一 `key` 暂存、长度恰好相符的会话；`crash` 只在本次启动持有上次崩溃摘要时接受。结果为 `{ requestId, state, reportId }`，`state = sent | too_large | rate_limited | rejected | unavailable | saved | cancelled | failed`，只有 `sent` 携带报告编号。`archive` 先弹出系统保存对话框，结果在保存或取消后返回。Account 凭据只在 Host 内移入单次上传，不经过 Renderer；原始 checkpoint 不随报告发送。
 
-`metawork.feedback.describe` 为同步命令，payload 为 `{ taskId? }`，结果为 `{ crashBytes, checkpointBytes }`，分别是可附上的崩溃摘要与该 Task checkpoint 的字节数，没有时为 null，用于预览与启动时的崩溃询问。
+`metawork.feedback.stage` 为同步命令，payload 为 `{ generation, key, offset, text }`，把会话的一段 UTF-8 文本追加到该 `key` 的暂存末尾，`offset` 必须等于已暂存字节数；结果为 `{ stagedBytes }`。单份会话上限 32 MiB，Host 最多同时暂存两份，新 key 替换最早的一份。分段使会话大小不受单条 Bridge 消息上限约束，上传过大时仍可导出 zip。
+
+`metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes }`，即本次启动可附上的上次崩溃摘要字节数，没有时为 null。
 
 ## Inbox commands
 

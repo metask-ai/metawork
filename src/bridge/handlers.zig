@@ -301,9 +301,11 @@ pub const InboxSend = struct {
 };
 
 /// One feedback report. `diagnostics` carries closed identifiers and
-/// numbers only; `transcript` is the session the user chose to attach.
+/// numbers only; `transcriptBytes` names the session staged under `key`.
+/// Without `generation` it comes from the startup window before any
+/// Workbench connection, and then carries no session.
 pub const FeedbackSubmit = struct {
-    generation: []const u8,
+    generation: ?[]const u8 = null,
     requestId: []const u8,
     delivery: []const u8,
     kind: []const u8,
@@ -311,9 +313,16 @@ pub const FeedbackSubmit = struct {
     key: []const u8,
     model: ?[]const u8 = null,
     diagnostics: ?FeedbackDiagnostics = null,
-    taskId: ?[]const u8 = null,
-    transcript: ?[]const u8 = null,
+    transcriptBytes: ?[]const u8 = null,
     crash: bool = false,
+};
+
+/// One part of a report's transcript, appended where the staged bytes end.
+pub const FeedbackStage = struct {
+    generation: []const u8,
+    key: []const u8,
+    offset: []const u8,
+    text: []const u8,
 };
 
 pub const FeedbackDiagnostics = struct {
@@ -323,10 +332,6 @@ pub const FeedbackDiagnostics = struct {
     httpStatus: ?u16 = null,
     requestId: ?[]const u8 = null,
     attempts: ?[]const u8 = null,
-};
-
-pub const FeedbackDescribe = struct {
-    taskId: ?[]const u8 = null,
 };
 
 pub const InboxPeopleRead = struct {

@@ -213,7 +213,9 @@ pub const InboxHost = struct {
 pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
-    describe_fn: *const fn (*anyopaque, ?u64) feedback.Description,
+    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// The size of the previous launch's crash summary, when there is one.
+    crash_fn: *const fn (*anyopaque) ?usize,
 };
 
 pub const ModelsHost = struct {
@@ -471,6 +473,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.ping, .function = ping },
             .{ .name = commands.ping_ack, .function = acknowledgeEvent },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
+            .{ .name = commands.feedback_stage, .function = stageFeedback },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -1013,12 +1016,19 @@ pub const Dispatcher = struct {
     fn beginFeedback(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        // An attached session is bounded by the Bridge message itself.
-        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackSubmit, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackSubmit, invocation.request.payload, 512 * 1024);
         defer parsed.deinit();
         const value = parsed.value;
-        try self.delivery.validateConnection(try handlers.parseWireId(value.generation), invocation.source.window_id);
+        // A connection failure is reported from the startup window before
+        // any Workbench connection exists, and then without a session.
+        if (value.generation) |generation| {
+            try self.requireManagementAuthority(invocation.source.window_id);
+            try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
+        } else {
+            try self.requireBootstrapWindow(invocation.source.window_id);
+            if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+            if (value.transcriptBytes != null) return error.InvalidBridgePayload;
+        }
         const request_id = try handlers.parseWireId(value.requestId);
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
@@ -1038,8 +1048,7 @@ pub const Dispatcher = struct {
             .model = value.model,
             .diagnostics = diagnostics,
             .key = value.key,
-            .task_id = if (value.taskId) |text| try handlers.parseWireId(text) else null,
-            .transcript = value.transcript,
+            .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
             .crash = value.crash,
         };
         if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
@@ -1049,18 +1058,29 @@ pub const Dispatcher = struct {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.FeedbackDescribe, invocation.request.payload);
+        try self.requireBootstrapWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const task_id = if (parsed.value.taskId) |text| try handlers.parseWireId(text) else null;
-        const description: feedback.Description = if (self.feedback_host) |host| host.describe_fn(host.context, task_id) else .{};
-        var writer: std.Io.Writer = .fixed(output);
-        try writer.writeAll("{\"crashBytes\":");
-        if (description.crash_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
-        try writer.writeAll(",\"checkpointBytes\":");
-        if (description.checkpoint_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
-        try writer.writeAll("}");
-        return writer.buffered();
+        const crash = if (self.feedback_host) |host| host.crash_fn(host.context) else null;
+        return if (crash) |bytes|
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\"}}", .{bytes})
+        else
+            std.fmt.bufPrint(output, "{{\"crashBytes\":null}}", .{});
+    }
+
+    fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackStage, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+        const offset = try handlers.parseWireId(parsed.value.offset);
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
+        return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
     }
 
     fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -8767,6 +8787,17 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
+        fn submitFeedback(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, submission: feedback.Submission) bool {
+            if (!std.mem.eql(u8, submission.key, "11111111-2222-4333-8444-555555555555")) return false;
+            responder.success(id, "{\"answered\":true}") catch {};
+            return true;
+        }
+        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
+            return offset + text.len;
+        }
+        fn feedbackCrash(_: *anyopaque) ?usize {
+            return null;
+        }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
@@ -9004,6 +9035,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -9362,6 +9394,30 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try send.invoke_fn(send.context, .{ .request = .{ .id = "inbox-send", .command = commands.inbox_send, .payload = payload }, .source = source }, responder);
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
+        // A connection failure is reported from the startup window with no
+        // Workbench generation, and then never with a session; a session is
+        // staged and submitted on the current connection only.
+        const submit = native_dispatcher.async_registry.find(commands.feedback_submit).?;
+        for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"diagnostics\":{\"source\":\"connection\",\"code\":\"connection.failed\"}}", 3, true },
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 4, false },
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"archive\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, true },
+            .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcript\":\"raw\"}", 3, false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try submit.invoke_fn(submit.context, .{ .request = .{ .id = "feedback", .command = commands.feedback_submit, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = case[1] } }, responder);
+            try std.testing.expectEqual(case[2], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
+        }
+        const staged_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"{s}\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"offset\":\"0\",\"text\":\"hello\"}}", .{generation});
+        defer std.testing.allocator.free(staged_payload);
+        const staged_request = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{s}}}", .{staged_payload});
+        defer std.testing.allocator.free(staged_request);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

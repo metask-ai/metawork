@@ -6,6 +6,8 @@ import { object } from "./wire-codec.ts";
 import {
   decodeFeedbackDescription,
   decodeFeedbackResult,
+  decodeFeedbackStage,
+  utf8Parts,
   type FeedbackDescription,
   type FeedbackReport,
   type FeedbackResult,
@@ -168,6 +170,8 @@ export type BridgeClientOptions = {
   bridge?: NativeBridge;
   commandTimeoutMs?: number;
 };
+const utf8 = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 export class BridgeClient {
   private readonly viewCache = new ViewCache();
   private readonly bridgeOverride?: NativeBridge;
@@ -183,6 +187,7 @@ export class BridgeClient {
   private nextFileOperation = 1n;
   private nextRunToolsRequest = 1n;
   private nextInboxRequest = 1n;
+  private nextFeedbackRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
   private readonly previews = new FilePreviewLoader(
     (command, payload) => this.invoke(command, payload),
@@ -460,27 +465,34 @@ export class BridgeClient {
   }
   /**
    * Uploads one report, or with `archive` asks where to save it as a zip.
-   * Uploading an attached session can take a while, so it waits longer than
-   * an ordinary command.
+   * An attached transcript is staged on the Host in bounded parts first, so
+   * its size is limited by the Host, not by one Bridge message. A report
+   * without a transcript also works before any Workbench connection, which
+   * is how a failed connection is reported.
    */
   async submitFeedback(
     report: FeedbackReport,
     delivery: "upload" | "archive" = "upload",
   ): Promise<FeedbackResult> {
-    const { generation, requestId } = this.inboxRequest();
+    const generation = this.attachmentConnection?.generation;
+    const requestId = String(this.nextFeedbackRequest++);
     const payload: Record<string, NativeSdkJson> = {
-      generation,
       requestId,
       delivery,
       kind: report.kind,
       description: report.description,
       key: report.key,
     };
+    if (generation) payload.generation = generation;
     if (report.model) payload.model = report.model;
     if (report.diagnostics) payload.diagnostics = report.diagnostics;
-    if (report.session) {
-      payload.taskId = report.session.taskId;
-      payload.transcript = report.session.transcript;
+    if (report.transcript !== undefined) {
+      if (!generation) throw new Error("Host connection is unavailable");
+      payload.transcriptBytes = await this.stageFeedback(
+        generation,
+        report.key,
+        report.transcript,
+      );
     }
     if (report.crash) payload.crash = true;
     const result = decodeFeedbackResult(
@@ -497,13 +509,30 @@ export class BridgeClient {
       );
     return result;
   }
-  /** What the Host would add to a report: a crash record and a checkpoint. */
-  async describeFeedback(taskId: string | null): Promise<FeedbackDescription> {
+  private async stageFeedback(generation: string, key: string, text: string) {
+    let offset = 0;
+    for (const part of utf8Parts(utf8.encode(text))) {
+      const staged = decodeFeedbackStage(
+        await this.invoke(commands.feedbackStage, {
+          generation,
+          key,
+          offset: String(offset),
+          text: utf8Decoder.decode(part),
+        }),
+      );
+      offset += part.length;
+      if (staged !== String(offset))
+        throw new RendererBridgeContractError(
+          "invalid_response",
+          "Feedback staging mismatch",
+        );
+    }
+    return String(offset);
+  }
+  /** The size of the previous launch's crash record, when there is one. */
+  async describeFeedback(): Promise<FeedbackDescription> {
     return decodeFeedbackDescription(
-      await this.invoke(
-        commands.feedbackDescribe,
-        taskId === null ? {} : { taskId },
-      ),
+      await this.invoke(commands.feedbackDescribe, {}),
     );
   }
   /** The members a new conversation can start with; read on request only. */

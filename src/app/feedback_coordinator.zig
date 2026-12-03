@@ -1,11 +1,10 @@
 //! Feedback lifecycle coordinator. On the main thread it frames the report,
-//! copies the session files Product names and moves one Account lease into
-//! the request; a worker reads the checkpoint, uploads or writes the archive,
-//! and the main thread answers the Renderer. Jobs never hold Product state.
+//! copies the transcript the Renderer staged and moves one Account lease into
+//! the request; a worker uploads or writes the archive, and the main thread
+//! answers the Renderer. Jobs never hold Product state.
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const feedback = @import("metawork_product_feedback");
-const product_task = @import("metawork_product_task");
 const account_contract = @import("metawork_account_contract");
 const control_ports = @import("metawork_product_control_ports");
 const http = @import("feedback_http_transport.zig");
@@ -14,7 +13,8 @@ pub const timer_id: u64 = 0x4d574642;
 const busy_timer_ms = 100;
 const max_jobs = 4;
 const max_bridge_id_bytes = 128;
-const max_checkpoint_bytes = 64 * 1024 * 1024;
+/// Transcripts staged at once: the report being prepared and one before it.
+const max_staged = 2;
 
 pub const Host = struct {
     context: ?*anyopaque,
@@ -26,11 +26,15 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-/// Product's view of a Task's latest checkpoint, and the store holding it.
-pub const Sessions = struct {
-    context: *anyopaque,
-    checkpoint_fn: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?product_task.checkpoint_record.Record,
-    store: ?*product_task.checkpoint_store.FileStore,
+/// A transcript the Renderer sends in bounded parts, keyed by its report.
+const Staged = struct {
+    key: [feedback.Limits.key_max_bytes]u8,
+    key_len: usize,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn named(self: *const Staged, key: []const u8) bool {
+        return std.mem.eql(u8, self.key[0..self.key_len], key);
+    }
 };
 
 const State = enum { sent, too_large, rate_limited, rejected, unavailable, saved, cancelled, failed };
@@ -62,8 +66,6 @@ const Job = struct {
     key: []u8,
     report_json: []u8,
     files: std.ArrayList(OwnedFile) = .empty,
-    checkpoint: ?product_task.checkpoint_record.Record = null,
-    store: ?*product_task.checkpoint_store.FileStore = null,
     authorization: ?[]u8 = null,
     principal: ?[]u8 = null,
     path: ?[]u8 = null,
@@ -81,41 +83,10 @@ const Job = struct {
             self.finished.store(true, .release);
             self.wake_fn(self.wake_context) catch {};
         }
-        self.readCheckpoint() catch {};
         switch (self.delivery) {
             .upload => self.upload(),
             .archive => self.save(),
         }
-    }
-
-    fn readCheckpoint(self: *Job) !void {
-        const record = self.checkpoint orelse return;
-        const store = self.store orelse return;
-        if (record.blob.byte_size > max_checkpoint_bytes) return;
-        var cancelled: std.atomic.Value(bool) = .init(false);
-        var source = try store.openVerified(record.blob, &cancelled);
-        defer source.deinit();
-        const bytes = try self.allocator.alloc(u8, @intCast(record.blob.byte_size));
-        errdefer self.allocator.free(bytes);
-        var filled: usize = 0;
-        while (filled < bytes.len) switch (source.read(bytes[filled..])) {
-            .bytes => |count| {
-                if (count == 0) return error.ShortCheckpoint;
-                filled += count;
-            },
-            else => return error.CheckpointUnreadable,
-        };
-        const identity = try feedback.encodeCheckpointIdentity(self.allocator, .{
-            .logical_session_id = record.session.logical_session_id,
-            .generation = record.blob.generation,
-            .last_run_id = record.session.last_run_id,
-            .last_compact_id = record.session.last_compact_id,
-            .model = record.session.model,
-        });
-        errdefer self.allocator.free(identity);
-        try self.files.ensureUnusedCapacity(self.allocator, 2);
-        self.files.appendAssumeCapacity(.{ .name = feedback.checkpoint_name, .bytes = bytes });
-        self.files.appendAssumeCapacity(.{ .name = feedback.checkpoint_identity_name, .bytes = identity });
     }
 
     fn attachments(self: *Job) ![]feedback.Attachment {
@@ -179,7 +150,6 @@ const Job = struct {
         std.debug.assert(self.thread == null);
         for (self.files.items) |file| self.allocator.free(file.bytes);
         self.files.deinit(self.allocator);
-        if (self.checkpoint) |*record| record.deinit(self.allocator);
         if (self.authorization) |value| {
             std.crypto.secureZero(u8, value);
             self.allocator.free(value);
@@ -196,12 +166,13 @@ pub const Coordinator = struct {
     io: std.Io,
     transport: http.Transport,
     environment: feedback.Environment,
-    sessions: Sessions,
     credentials: ?account_contract.CredentialSource,
     host: Host,
     /// The previous launch's crash summary, offered once to this launch.
     crash: ?[]u8 = null,
     jobs: [max_jobs]?*Job = @splat(null),
+    staged: [max_staged]?Staged = @splat(null),
+    next_staged: usize = 0,
     dialog_completion: control_ports.NativeDialog.Completion = undefined,
     next_dialog: u64 = 1,
     stopped: bool = false,
@@ -219,14 +190,35 @@ pub const Coordinator = struct {
         return self.crash;
     }
 
-    pub fn describe(self: *Coordinator, task_id: ?u64) feedback.Description {
+    /// Appends one part of a report's transcript at `offset`, which must be
+    /// where the staged bytes end. A new key replaces the oldest staging.
+    /// Null when the part does not continue it or the session is too large.
+    pub fn stage(self: *Coordinator, key: []const u8, offset: u64, text: []const u8) ?u64 {
         self.assertMain();
-        var result: feedback.Description = .{ .crash_bytes = if (self.crash) |summary| summary.len else null };
-        const id = task_id orelse return result;
-        var record = (self.sessions.checkpoint_fn(self.sessions.context, self.allocator, id) catch null) orelse return result;
-        defer record.deinit(self.allocator);
-        if (record.blob.byte_size <= max_checkpoint_bytes) result.checkpoint_bytes = record.blob.byte_size;
-        return result;
+        if (!feedback.validKey(key)) return null;
+        const staged = self.staging(key) orelse return null;
+        if (offset != staged.bytes.items.len or text.len > feedback.Limits.transcript_bytes - staged.bytes.items.len) return null;
+        staged.bytes.appendSlice(self.allocator, text) catch return null;
+        return staged.bytes.items.len;
+    }
+
+    fn staging(self: *Coordinator, key: []const u8) ?*Staged {
+        for (&self.staged) |*slot| if (slot.*) |*staged| if (staged.named(key)) return staged;
+        const slot = &self.staged[self.next_staged];
+        self.next_staged = (self.next_staged + 1) % max_staged;
+        if (slot.*) |*old| old.bytes.deinit(self.allocator);
+        slot.* = .{ .key = undefined, .key_len = key.len };
+        @memcpy(slot.*.?.key[0..key.len], key);
+        return &slot.*.?;
+    }
+
+    fn stagedTranscript(self: *Coordinator, key: []const u8, len: u64) ?[]const u8 {
+        for (&self.staged) |*slot| if (slot.*) |*staged| if (staged.named(key)) {
+            const bytes = staged.bytes.items;
+            if (bytes.len != len or len == 0 or !std.unicode.utf8ValidateSlice(bytes)) return null;
+            return bytes;
+        };
+        return null;
     }
 
     /// Accepts the request and answers it later through `responder`; false
@@ -236,7 +228,7 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return false;
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        if (request.transcript) |text| if (request.task_id == null or !std.unicode.utf8ValidateSlice(text)) return false;
+        const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return false else null;
         const crash = if (request.crash) self.crash orelse return false else null;
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
@@ -255,7 +247,7 @@ pub const Coordinator = struct {
             .model = request.model,
             .diagnostics = if (crash != null) .{ .source = .crash } else request.diagnostics,
         }) catch |err| return err == error.OutOfMemory and self.failNow(reply, request.delivery);
-        const job = self.prepare(reply, request, report_json, crash) catch {
+        const job = self.prepare(reply, request, report_json, transcript, crash) catch {
             self.allocator.free(report_json);
             return self.failNow(reply, request.delivery);
         };
@@ -282,7 +274,7 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report_json: []u8, crash: ?[]const u8) !*Job {
+    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report_json: []u8, transcript: ?[]const u8, crash: ?[]const u8) !*Job {
         const key = try self.allocator.dupe(u8, request.key);
         const job = self.allocator.create(Job) catch |err| {
             self.allocator.free(key);
@@ -300,12 +292,8 @@ pub const Coordinator = struct {
             .wake_fn = self.host.wake_fn,
         };
         errdefer job.release();
-        if (request.transcript) |text| try self.attach(job, feedback.transcript_name, text);
+        if (transcript) |text| try self.attach(job, feedback.transcript_name, text);
         if (crash) |text| try self.attach(job, feedback.crash_name, text);
-        if (request.task_id) |task_id| if (request.transcript != null) {
-            job.checkpoint = self.sessions.checkpoint_fn(self.sessions.context, self.allocator, task_id) catch null;
-            job.store = self.sessions.store;
-        };
         if (request.delivery == .upload) if (self.credentials) |source| if (try source.take()) |taken| {
             var lease = taken;
             defer lease.deinit();
@@ -401,6 +389,10 @@ pub const Coordinator = struct {
         };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
+        for (&self.staged) |*slot| if (slot.*) |*staged| {
+            staged.bytes.deinit(self.allocator);
+            slot.* = null;
+        };
     }
 };
 
@@ -443,9 +435,6 @@ const TestHarness = struct {
         return .{ .status = 201, .body_len = answer.len };
     }
 
-    fn noCheckpoint(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!?product_task.checkpoint_record.Record {
-        return null;
-    }
     fn wake(_: ?*anyopaque) anyerror!void {}
     fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
     fn cancelTimer(_: ?*anyopaque, _: u64) anyerror!void {}
@@ -463,7 +452,6 @@ const TestHarness = struct {
             .io = std.testing.io,
             .transport = self.transport(),
             .environment = .{ .version = "0.3.2", .build = "development", .os = "macos", .os_version = "26.1", .arch = "aarch64", .agentcore_version = "0.18.0", .abi_revision = 30 },
-            .sessions = .{ .context = self, .checkpoint_fn = noCheckpoint, .store = null },
             .credentials = null,
             .host = .{ .context = null, .wake_fn = wake, .start_timer_fn = timer, .cancel_timer_fn = cancelTimer, .request_dialog_fn = dialog, .cancel_dialog_fn = cancelDialog, .on_main_thread_fn = mainThread },
         };
@@ -499,25 +487,35 @@ test "feedback upload sends the closed report under the caller's key and answers
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "{\"requestId\":\"7\",\"state\":\"sent\",\"reportId\":\"FB-20261203-TESTTEST\"}") != null);
 }
 
-test "feedback with a session uploads multipart and refuses a transcript without its Task" {
+test "feedback uploads a staged transcript as the only session file" {
     var harness: TestHarness = .{};
     var coordinator = harness.coordinator();
     defer coordinator.shutdown();
-    const request: feedback.Submission = .{
+    const key = "1f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
+    const first = "{\"role\":\"user\",\"blocks\":[]}\n";
+    const second = "{\"role\":\"assistant\",\"blocks\":[]}\n";
+    try std.testing.expectEqual(@as(?u64, first.len), coordinator.stage(key, 0, first));
+    try std.testing.expectEqual(@as(?u64, null), coordinator.stage(key, 0, second));
+    try std.testing.expectEqual(@as(?u64, first.len + second.len), coordinator.stage(key, first.len, second));
+    var request: feedback.Submission = .{
         .delivery = .upload,
         .request_id = 8,
         .kind = .bug,
         .description = "edited the wrong file",
-        .key = "1f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
-        .transcript = "{\"role\":\"user\",\"blocks\":[]}\n",
+        .key = key,
+        .transcript_bytes = first.len,
     };
     try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
-    var with_task = request;
-    with_task.task_id = 3;
-    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", with_task));
+    request.key = "9f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
+    request.transcript_bytes = first.len + second.len;
+    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
+    request.key = key;
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     settle(&coordinator);
+    const body = harness.body[0..harness.body_len];
     try std.testing.expect(std.mem.startsWith(u8, harness.content_type[0..harness.content_type_len], "multipart/form-data; boundary=metawork-"));
-    try std.testing.expect(std.mem.indexOf(u8, harness.body[0..harness.body_len], "filename=\"transcript.jsonl\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, first ++ second) != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "Content-Disposition: form-data;"));
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
 }
 

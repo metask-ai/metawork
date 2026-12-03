@@ -1,8 +1,9 @@
 import type {
   RunToolsPage,
   RunView,
-  TaskView,
   ToolView,
+  ViewScope,
+  WorkbenchSnapshot,
 } from "../../bridge/contracts.ts";
 
 type Block =
@@ -38,6 +39,53 @@ async function readTools(
   }
 }
 
+export type SnapshotReader = (scope: ViewScope) => Promise<WorkbenchSnapshot>;
+
+function taskScope(taskId: string, beforeRunId: string | null): ViewScope {
+  return {
+    taskId,
+    beforeRunId,
+    runLimit: 4,
+    management: "none",
+    search: false,
+    searchQuery: "",
+    searchCursor: null,
+    receipts: [],
+  };
+}
+
+/**
+ * Every Run of the Task in manifest order, whatever the reader has loaded:
+ * the latest page names the manifest, then earlier pages are read until each
+ * Run is present. A changed security or history epoch fails the read rather
+ * than mixing two histories.
+ */
+async function readAllRuns(read: SnapshotReader, taskId: string) {
+  const latest = await read(taskScope(taskId, null));
+  const page = latest.taskPage;
+  if (page?.task.id !== taskId) throw new Error("Task history unavailable");
+  const manifest = page.runManifest.map((run) => run.id);
+  const runs = new Map(page.task.runs.map((run) => [run.id, run]));
+  while (runs.size < manifest.length) {
+    const oldest = manifest.findIndex((id) => runs.has(id));
+    const beforeRunId = manifest[oldest];
+    if (oldest <= 0 || !beforeRunId)
+      throw new Error("Task history page missing");
+    const next = await read(taskScope(taskId, beforeRunId));
+    if (
+      next.securityEpoch !== latest.securityEpoch ||
+      next.historyEpoch !== latest.historyEpoch ||
+      next.historyPage?.beforeRunId !== beforeRunId
+    )
+      throw new Error("Task history changed during read");
+    const before = runs.size;
+    for (const run of next.historyPage.runs)
+      if (manifest.includes(run.id)) runs.set(run.id, run);
+    if (runs.size === before) throw new Error("Task history made no progress");
+  }
+  return manifest.map((id) => runs.get(id)!);
+}
+
 function inputText(run: RunView) {
   const input = run.input;
   switch (input.kind) {
@@ -67,15 +115,19 @@ function text(value: string): Block[] {
  * renders: one `{role, blocks}` per line. It is built from what the Host
  * already projects, so credentials are redacted the same way as on screen.
  */
-export async function buildTranscript(task: TaskView, read: ToolReader) {
+export async function buildTranscript(
+  taskId: string,
+  readSnapshot: SnapshotReader,
+  read: ToolReader,
+) {
   const messages: Message[] = [];
-  for (const run of task.runs) {
+  for (const run of await readAllRuns(readSnapshot, taskId)) {
     messages.push({ role: "user", blocks: text(inputText(run)) });
     for (const input of run.additionalInputs)
       if (input.state === "adopted")
         messages.push({ role: "user", blocks: text(input.text) });
     const tools =
-      run.toolLog.count === "0" ? [] : await readTools(read, task.id, run.id);
+      run.toolLog.count === "0" ? [] : await readTools(read, taskId, run.id);
     const assistant: Block[] = run.output.commentary.flatMap(text);
     for (const tool of tools)
       assistant.push({

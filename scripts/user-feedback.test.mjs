@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { utf8Parts } from "../frontend/src/bridge/feedback.ts";
+import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
+
+const key = "11111111-2222-4333-8444-555555555555";
+
+function bridgeWith(invoke) {
+  return { invoke, on: () => () => undefined };
+}
+
+const connected = {
+  accepted: true,
+  contractId: "metawork.renderer-bridge",
+  contractRevision: 1,
+  generation: "3",
+  error: null,
+  attachmentInput: { mode: "native_paths", maxChunkBytes: "131072" },
+};
+
+test("a connection failure is reported without a Workbench connection or a session", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { requestId: payload.requestId, state: "sent", reportId: "FB-1" };
+    }),
+  });
+  const result = await client.submitFeedback({
+    kind: "error",
+    description: "",
+    key,
+    diagnostics: { source: "connection", code: "connection.failed" },
+  });
+  assert.equal(result.state, "sent");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "metawork.feedback.submit");
+  assert.equal("generation" in calls[0].payload, false);
+  await assert.rejects(
+    client.submitFeedback({
+      kind: "bug",
+      description: "x",
+      key,
+      transcript: "{}\n",
+    }),
+    /Host connection is unavailable/,
+  );
+  assert.equal(calls.length, 1);
+});
+
+test("a session larger than one Bridge message is staged in parts and then exported", async () => {
+  const staged = [];
+  const submitted = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      if (command === "metawork.events.connect") return connected;
+      if (command === "metawork.feedback.stage") {
+        assert.equal(
+          Number(payload.offset),
+          staged.join("").length === 0 ? 0 : Buffer.byteLength(staged.join("")),
+        );
+        staged.push(payload.text);
+        return { stagedBytes: String(Buffer.byteLength(staged.join(""))) };
+      }
+      submitted.push(payload);
+      return { requestId: payload.requestId, state: "saved", reportId: null };
+    }),
+  });
+  await client.connect();
+  const line =
+    JSON.stringify({
+      role: "user",
+      blocks: [{ type: "text", text: "汉字".repeat(40_000) }],
+    }) + "\n";
+  const transcript = line.repeat(8);
+  assert.ok(Buffer.byteLength(transcript) > 1024 * 1024);
+  const result = await client.submitFeedback(
+    { kind: "bug", description: "long", key, transcript },
+    "archive",
+  );
+  assert.equal(result.state, "saved");
+  assert.ok(staged.length > 1);
+  for (const part of staged) assert.ok(Buffer.byteLength(part) <= 128 * 1024);
+  assert.equal(staged.join(""), transcript);
+  assert.equal(
+    submitted[0].transcriptBytes,
+    String(Buffer.byteLength(transcript)),
+  );
+  assert.equal(submitted[0].delivery, "archive");
+  assert.equal("transcript" in submitted[0], false);
+});
+
+test("UTF-8 parts never split a character", () => {
+  const bytes = new TextEncoder().encode("a😀b汉".repeat(10));
+  const parts = utf8Parts(bytes, 5);
+  assert.ok(parts.every((part) => part.length <= 5 && part.length > 0));
+  assert.equal(
+    parts
+      .map((part) => new TextDecoder("utf-8", { fatal: true }).decode(part))
+      .join(""),
+    "a😀b汉".repeat(10),
+  );
+});
+
+function run(id) {
+  return {
+    id,
+    input: { kind: "text", text: `ask ${id}`, redacted: false },
+    additionalInputs: [],
+    toolLog: { count: "0", revision: "0", runningName: null },
+    output: { commentary: [], response: `answer ${id}`, provisional: "" },
+  };
+}
+
+test("a transcript covers every Run of the Task, not only the loaded page", async () => {
+  const ids = ["1", "2", "3", "4", "5", "6", "7", "8"];
+  const scopes = [];
+  const read = async (scope) => {
+    scopes.push(scope.beforeRunId);
+    const end =
+      scope.beforeRunId === null ? ids.length : ids.indexOf(scope.beforeRunId);
+    const runs = ids.slice(Math.max(0, end - 4), end).map(run);
+    return {
+      securityEpoch: "1",
+      historyEpoch: "1",
+      taskPage: {
+        runManifest: ids.map((id) => ({ id, contentVersion: "1" })),
+        task: { id: "9", runs: scope.beforeRunId === null ? runs : [] },
+      },
+      historyPage:
+        scope.beforeRunId === null
+          ? null
+          : { beforeRunId: scope.beforeRunId, nextBeforeRunId: null, runs },
+    };
+  };
+  const transcript = await buildTranscript("9", read, async () => {
+    throw new Error("no tools");
+  });
+  const users = transcript
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((message) => message.role === "user")
+    .map((message) => message.blocks[0].text);
+  assert.deepEqual(
+    users,
+    ids.map((id) => `ask ${id}`),
+  );
+  assert.deepEqual(scopes, [null, "5"]);
+});

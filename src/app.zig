@@ -222,7 +222,6 @@ const App = struct {
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
-    checkpoint_store: ?*product_task.checkpoint_store.FileStore = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     os_version: [96]u8 = undefined,
@@ -507,12 +506,11 @@ const App = struct {
                     .agentcore_version = logging.agentcore_version,
                     .abi_revision = logging.agentcore_abi_revision,
                 },
-                .sessions = .{ .context = self, .checkpoint_fn = feedbackCheckpoint, .store = self.checkpoint_store },
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
             self.feedback.?.setCrash(self.crash_summary);
-            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .describe_fn = describeFeedback });
+            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
     }
@@ -565,18 +563,18 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.inbox) |*coordinator| coordinator.listPeople(responder, bridge_id, request) else false;
     }
-    fn feedbackCheckpoint(context: *anyopaque, allocator: std.mem.Allocator, task_id: u64) anyerror!?product_task.checkpoint_record.Record {
-        const self: *App = @ptrCast(@alignCast(context));
-        const control = self.control orelse return null;
-        return control.taskCheckpoint(allocator, task_id);
-    }
     fn submitFeedback(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: product_feedback.Submission) bool {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.submit(responder, bridge_id, request) else false;
     }
-    fn describeFeedback(context: *anyopaque, task_id: ?u64) product_feedback.Description {
+    fn stageFeedback(context: *anyopaque, key: []const u8, offset: u64, text: []const u8) ?u64 {
         const self: *App = @ptrCast(@alignCast(context));
-        return if (self.feedback) |*coordinator| coordinator.describe(task_id) else .{};
+        return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
+    }
+    fn feedbackCrash(context: *anyopaque) ?usize {
+        const self: *App = @ptrCast(@alignCast(context));
+        const coordinator = if (self.feedback) |*value| value else return null;
+        return if (coordinator.crashSummary()) |summary| summary.len else null;
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1205,7 +1203,6 @@ pub fn run(init: std.process.Init) !void {
     var control: product_control.Runtime = undefined;
     app.control_storage = &control;
     app.history_restore_owner = &stores_state;
-    app.checkpoint_store = if (stores_state.checkpoint) |*store| store else null;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .change_notifier = .{

@@ -29,6 +29,7 @@
             .{ .name = "metawork.inbox.listPeople", .origins = .{"zero://app"} },
             .{ .name = "metawork.feedback.submit", .origins = .{"zero://app"} },
             .{ .name = "metawork.feedback.describe", .origins = .{"zero://app"} },
+            .{ .name = "metawork.feedback.stage", .origins = .{"zero://app"} },
             .{ .name = "metawork.smoke.ping", .origins = .{"zero://app"} },
             .{ .name = "metawork.smoke.eventAck", .origins = .{"zero://app"} },
             .{ .name = "metawork.events.connect", .origins = .{"zero://app"} },

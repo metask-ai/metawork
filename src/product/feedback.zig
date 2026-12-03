@@ -15,6 +15,8 @@ pub const Limits = struct {
     pub const response_bytes = 4096;
     pub const report_id_bytes = 64;
     pub const crash_bytes = 8 * 1024;
+    /// A staged transcript; larger sessions are exported, not uploaded.
+    pub const transcript_bytes = 32 * 1024 * 1024;
 };
 
 pub const Kind = enum { suggestion, @"error", bug };
@@ -51,8 +53,9 @@ pub const Report = struct {
 };
 
 /// One Renderer request: upload the report, or save it as a local archive
-/// when the service cannot take it. `transcript` is the session the user
-/// chose to attach; the Host adds the Task's checkpoint to it.
+/// when the service cannot take it. `transcript_bytes` names the session the
+/// user chose to attach, staged under the same key beforehand; only that
+/// projected and redacted transcript leaves the device, never a checkpoint.
 pub const Delivery = enum { upload, archive };
 
 pub const Submission = struct {
@@ -63,15 +66,8 @@ pub const Submission = struct {
     model: ?[]const u8 = null,
     diagnostics: ?Diagnostics = null,
     key: []const u8,
-    task_id: ?u64 = null,
-    transcript: ?[]const u8 = null,
+    transcript_bytes: ?u64 = null,
     crash: bool = false,
-};
-
-/// What the Host would add to a report, for the preview.
-pub const Description = struct {
-    crash_bytes: ?usize = null,
-    checkpoint_bytes: ?u64 = null,
 };
 
 pub const Attachment = struct {
@@ -80,8 +76,6 @@ pub const Attachment = struct {
 };
 
 pub const transcript_name = "transcript.jsonl";
-pub const checkpoint_name = "checkpoint.bin";
-pub const checkpoint_identity_name = "checkpoint.json";
 pub const crash_name = "crash.txt";
 
 /// The characters the service accepts in `product`, `version` and
@@ -162,19 +156,6 @@ fn writeReport(writer: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
         try json.endObject();
     }
     try json.endObject();
-}
-
-/// The checkpoint's identity, which a restore must match exactly.
-pub const CheckpointIdentity = struct {
-    logical_session_id: []const u8,
-    generation: u64,
-    last_run_id: u64,
-    last_compact_id: u64,
-    model: []const u8,
-};
-
-pub fn encodeCheckpointIdentity(allocator: std.mem.Allocator, identity: CheckpointIdentity) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, identity, .{});
 }
 
 /// One `multipart/form-data` body: the report, then each file in order.
@@ -365,7 +346,7 @@ test "feedback classifies the service answer" {
 test "feedback archive is a stored zip the standard reader extracts" {
     const zip = try archive(testing.allocator, "{\"kind\":\"bug\"}", &.{
         .{ .name = transcript_name, .bytes = "{\"role\":\"user\",\"blocks\":[]}\n" },
-        .{ .name = checkpoint_name, .bytes = "\x00\x01\x02" },
+        .{ .name = crash_name, .bytes = "\x00\x01\x02" },
     });
     defer testing.allocator.free(zip);
     var tmp = testing.tmpDir(.{});
@@ -381,5 +362,5 @@ test "feedback archive is a stored zip the standard reader extracts" {
     try std.zip.extract(out, &reader, .{});
     var read_buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("{\"kind\":\"bug\"}", try out.readFile(testing.io, "report.json", &read_buffer));
-    try testing.expectEqualStrings("\x00\x01\x02", try out.readFile(testing.io, "files/checkpoint.bin", &read_buffer));
+    try testing.expectEqualStrings("\x00\x01\x02", try out.readFile(testing.io, "files/crash.txt", &read_buffer));
 }

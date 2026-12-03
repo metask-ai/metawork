@@ -67,7 +67,7 @@ export function useFeedbackReports(client: BridgeClient, connected: boolean) {
     if (!connected || crashOffered.current) return;
     crashOffered.current = true;
     client
-      .describeFeedback(null)
+      .describeFeedback()
       .then((description) => {
         if (description.crashBytes !== null)
           setRequest((current) => current ?? { kind: "error", crash: true });
@@ -180,8 +180,11 @@ function FeedbackDialog({
     try {
       const transcript =
         attachSession && request.task
-          ? await buildTranscript(request.task, (taskId, runId, after) =>
-              client.readRunTools(taskId, runId, after),
+          ? await buildTranscript(
+              request.task.id,
+              (scope) => client.fetchSnapshot(scope),
+              (taskId, runId, after) =>
+                client.readRunTools(taskId, runId, after),
             )
           : null;
       const report: FeedbackReport = {
@@ -190,15 +193,12 @@ function FeedbackDialog({
         key: key.current,
         model: request.model ?? request.task?.binding.model,
         diagnostics: request.diagnostics,
-        session:
-          transcript !== null && request.task
-            ? { taskId: request.task.id, transcript }
-            : undefined,
+        transcript: transcript ?? undefined,
         crash: request.crash,
       };
-      const described = await client.describeFeedback(
-        report.session ? report.session.taskId : null,
-      );
+      const crashBytes = request.crash
+        ? (await client.describeFeedback()).crashBytes
+        : null;
       const files = [
         ...(transcript !== null
           ? [
@@ -208,14 +208,8 @@ function FeedbackDialog({
               },
             ]
           : []),
-        ...(report.session && described.checkpointBytes !== null
-          ? [
-              { name: "checkpoint.bin", bytes: described.checkpointBytes },
-              { name: "checkpoint.json", bytes: "" },
-            ]
-          : []),
-        ...(request.crash && described.crashBytes !== null
-          ? [{ name: "crash.txt", bytes: described.crashBytes }]
+        ...(crashBytes !== null
+          ? [{ name: "crash.txt", bytes: crashBytes }]
           : []),
       ];
       const preview = { report, files, transcript };
@@ -376,9 +370,17 @@ function FeedbackDialog({
                   {t("common.close")}
                 </Button>
                 {step.preview && (
-                  <Button onClick={() => void send(step.preview!, "upload")}>
-                    {t("report.retry")}
-                  </Button>
+                  <>
+                    <Button
+                      variant="secondary"
+                      onClick={() => void send(step.preview!, "archive")}
+                    >
+                      {t("report.export_zip")}
+                    </Button>
+                    <Button onClick={() => void send(step.preview!, "upload")}>
+                      {t("report.retry")}
+                    </Button>
+                  </>
                 )}
               </div>
             </>

@@ -26,6 +26,7 @@ pub const inbox_send = "metawork.inbox.send";
 pub const inbox_list_people = "metawork.inbox.listPeople";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
+pub const feedback_stage = "metawork.feedback.stage";
 pub const add_project = "metawork.workspaces.addProject";
 pub const choose_workspace = "metawork.workspaces.choose";
 pub const open_workspace = "metawork.workspaces.open";
@@ -162,6 +163,7 @@ pub const product = [_][]const u8{
     inbox_send,
     feedback_submit,
     feedback_describe,
+    feedback_stage,
     inbox_list_people,
     choose_workspace,
     add_project,

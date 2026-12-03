@@ -4162,10 +4162,6 @@ pub const Runtime = struct {
         return self.task_runtime.taskWorkspaceId(task_id) orelse error.UnknownTask;
     }
 
-    pub fn taskCheckpoint(self: *const Runtime, allocator: std.mem.Allocator, task_id: u64) error{ UnknownTask, OutOfMemory }!?product_task.checkpoint_record.Record {
-        return self.task_runtime.taskCheckpoint(allocator, task_id);
-    }
-
     pub fn taskPermissionProfile(self: *const Runtime, task_id: u64) Error!PermissionProfile {
         return self.task_runtime.taskPermissionProfile(task_id) orelse error.UnknownTask;
     }
