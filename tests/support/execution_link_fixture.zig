@@ -28,6 +28,9 @@
 //!   * `--large-messages` -- request and response limits of 4 MiB.
 //!   * `--hang-shutdown` -- the Runtime's shutdown never returns, so only the
 //!     exit deadline can end the process.
+//!   * `--expect-core-destroy` -- require successful shutdown and one fake
+//!     Core Runtime destroy before reporting a clean exit.
+//!   * `--fail-catalog-release` -- the fake Core fails its first catalog release.
 //!   * `--session-id-floor=<n>` -- as the application passes it.
 //!   * `--exercise-effects` -- when a Run prepared with file delivery, image
 //!     or video effects is cancelled, use each the way the tools do first,
@@ -55,6 +58,9 @@
 //!     reported in further exchanges, so the UI half can check both sides.
 
 const std = @import("std");
+
+const logging = @import("app_logging");
+pub const std_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
 
 const execution_mode = @import("app_execution_mode");
 const execution_server = @import("app_execution_server");
@@ -92,6 +98,7 @@ pub const fault_core_abi_revision: u16 = 28;
 const Flags = struct {
     ignore_eof: bool = false,
     with_runtime: bool = false,
+    log_http_failure: bool = false,
     canonical_core: bool = false,
     hold_runs: bool = false,
     repeated_approval: bool = false,
@@ -100,6 +107,8 @@ const Flags = struct {
     checkpoint_bytes: ?usize = null,
     large_messages: bool = false,
     hang_shutdown: bool = false,
+    expect_core_destroy: bool = false,
+    fail_catalog_release: bool = false,
     exercise_mcp: bool = false,
     no_runtime: bool = false,
     exercise_effects: bool = false,
@@ -119,6 +128,7 @@ fn readFlags(init: std.process.Init) Flags {
     _ = iterator.next();
     while (iterator.next()) |argument| {
         if (std.mem.eql(u8, argument, ignore_eof_flag)) flags.ignore_eof = true;
+        if (std.mem.eql(u8, argument, "--log-http-failure")) flags.log_http_failure = true;
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
         if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
@@ -127,6 +137,8 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
         if (std.mem.eql(u8, argument, large_messages_flag)) flags.large_messages = true;
         if (std.mem.eql(u8, argument, hang_shutdown_flag)) flags.hang_shutdown = true;
+        if (std.mem.eql(u8, argument, "--expect-core-destroy")) flags.expect_core_destroy = true;
+        if (std.mem.eql(u8, argument, "--fail-catalog-release")) flags.fail_catalog_release = true;
         if (std.mem.eql(u8, argument, exercise_mcp_flag)) flags.exercise_mcp = true;
         if (std.mem.eql(u8, argument, no_runtime_flag)) flags.no_runtime = true;
         if (std.mem.eql(u8, argument, exercise_effects_flag)) flags.exercise_effects = true;
@@ -168,6 +180,7 @@ const FakeRuntime = struct {
     flags: Flags,
     io: std.Io,
     runtime: ?*agent.Runtime = null,
+    shutdown_error: ?agent.Error = null,
 
     fn factory(self: *FakeRuntime) execution_server.Factory {
         return .{ .context = self, .create_fn = create };
@@ -208,6 +221,7 @@ const FakeRuntime = struct {
         else
             lifecycle_fixture.createTestRuntime(limits) catch return null;
         self.runtime = runtime;
+        if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
         if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
             exercising_vtable = runtime_port.vtable.*;
@@ -302,7 +316,7 @@ const FakeRuntime = struct {
             const result = vision.read_fn(vision.context, std.heap.page_allocator, "shot.png", &cancel);
             if (result == .image) {
                 defer std.heap.page_allocator.free(result.image.bytes);
-                summary.print("vision={s}:{s}:{x};", .{ vision.target.model, @tagName(result.image.format), result.image.bytes }) catch {};
+                summary.print("vision={s}:{}:{s}:{x};", .{ vision.target.model, vision.can_disable_reasoning, @tagName(result.image.format), result.image.bytes }) catch {};
             }
         }
         exerciseEffects(&summary, stashed_image, stashed_delivery, stashed_video) catch {};
@@ -455,7 +469,9 @@ const FakeRuntime = struct {
             var never: std.Io.Event = .unset;
             never.waitUncancelable(lifecycle_fixture.fixtureIo());
         }
-        self.runtime.?.shutdown() catch {};
+        self.runtime.?.shutdown() catch |err| {
+            self.shutdown_error = err;
+        };
     }
 };
 
@@ -493,6 +509,8 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
 
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
+    logging.installExecution(init);
+    if (flags.log_http_failure) try exerciseFailedHttp(init.io);
     if (flags.linger) {
         std.Io.sleep(init.io, .fromSeconds(60), .awake) catch {};
         std.process.exit(0);
@@ -541,6 +559,15 @@ pub fn main(init: std.process.Init) !void {
     if (flags.ignore_eof) while (true) {
         std.Io.sleep(init.io, .fromSeconds(1), .awake) catch {};
     };
+    logging.finish(exit, logging.deadline(init.io, 50));
+    if (flags.expect_core_destroy) {
+        const destroys = lifecycle_fixture.fake_core.runtime_destroyed;
+        if (fake.shutdown_error) |err| {
+            std.debug.print("Runtime.shutdown: {s}, Core destroys: {d}\n", .{ @errorName(err), destroys });
+            return err;
+        }
+        if (destroys != 1) return error.ExpectedOneCoreDestroy;
+    }
     if (flags.with_runtime) execution_server.hardExit(@intFromEnum(exit));
     std.process.exit(@intFromEnum(exit));
 }
@@ -553,4 +580,22 @@ comptime {
         execution_mode.Options,
     ) execution_mode.Exit);
     std.debug.assert(agent_link.revision > 0);
+}
+
+fn exerciseFailedHttp(io: std.Io) !void {
+    const http = @import("metawork_http_transport");
+    const Fetch = struct {
+        fn run(op: *http.Operation) http.Error!void {
+            const uri = std.Uri.parse("http://127.0.0.1:0/private-log-sentinel") catch unreachable;
+            var req = try op.open(.GET, uri, .{});
+            defer req.deinit();
+            try req.send(null);
+            _ = try req.receiveHead();
+        }
+    };
+    var http_engine: http.Engine = undefined;
+    http_engine.init(std.heap.c_allocator, io);
+    defer http_engine.deinit();
+    const result = http_engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .deadline = logging.deadline(io, 1000) } }, Fetch.run, .{});
+    if (result.diagnostic == null) return error.ExpectedHttpFailure;
 }

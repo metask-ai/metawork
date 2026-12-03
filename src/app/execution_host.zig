@@ -148,7 +148,7 @@ pub const Host = struct {
         explicit: []const []const u8,
     };
 
-    pub const max_extra_arguments = 2;
+    pub const max_extra_arguments = 4;
 
     /// Run once the child has been reaped and before the read end closes.
     ///

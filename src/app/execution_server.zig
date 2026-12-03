@@ -43,10 +43,10 @@
 //!
 //! ## Lifetime
 //!
-//! Nothing here is ever freed. When the link ends, a watchdog is armed, the
-//! Runtime shuts down, and the process exits without running the C runtime's
-//! exit handlers (`hardExit`). Threads still inside a call may hold anything
-//! in this file until the very end, so freeing it would be the bug.
+//! When the link ends, a watchdog bounds cleanup. The server returns the
+//! peer's catalog leases after their last in-flight use, shuts down the
+//! Runtime and exits without running the C runtime's exit handlers
+//! (`hardExit`). The server itself outlives all detached request threads.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -56,6 +56,7 @@ const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_mode = @import("app_execution_mode");
+const logging = @import("app_logging");
 
 const rpc = agent_link.rpc;
 const shapes = agent_link.shapes;
@@ -160,7 +161,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .context = self,
         .notify_fn = notifyEvents,
     }) orelse return .resource_unavailable;
-    std.log.info(serving_marker, .{});
+    std.log.scoped(.metawork).info(serving_marker, .{});
 
     const forwarder = std.Thread.spawn(
         .{ .stack_size = channel.io_thread_stack_bytes },
@@ -181,6 +182,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     // will answer a callback now, so none waits for one.
     armWatchdog(link.io, options.exit_deadline_ms);
     self.callbacks.close();
+    self.leases.close(self);
     self.runtime.shutdown_fn(self.runtime.context);
     return switch (ended) {
         .peer_closed, .consumer_stopped => if (self.violated.load(.acquire)) .protocol_violation else .link_closed,
@@ -221,7 +223,7 @@ const Server = struct {
     mcp_members: std.StringHashMapUnmanaged(u64) = .empty,
 
     /// Skill catalog leases the UI half names, each holding the reference
-    /// its acquisition took until the UI half lets go of it.
+    /// its acquisition took until the UI half lets go or the link ends.
     leases: Leases = .{},
 
     forward_mutex: std.Io.Mutex = .init,
@@ -440,9 +442,33 @@ const Registry = struct {
 /// Leases by the name this half gave them. Names are never reused, so a name
 /// the UI half still holds after letting go of it resolves to nothing.
 const Leases = struct {
+    // A request can still be borrowing a lease, or about to register one,
+    // after the reader sees EOF. Hold shared access across the Runtime call.
+    calls: std.Io.RwLock = .init,
+    closed: bool = false,
     mutex: std.Io.Mutex = .init,
     entries: std.AutoHashMapUnmanaged(u64, *contract.CatalogLease) = .empty,
     next: u64 = 0,
+
+    fn beginCall(self: *Leases, io: std.Io) bool {
+        self.calls.lockSharedUncancelable(io);
+        if (!self.closed) return true;
+        self.calls.unlockShared(io);
+        return false;
+    }
+
+    fn close(self: *Leases, half: *Server) void {
+        self.calls.lockUncancelable(half.io);
+        self.closed = true;
+        self.calls.unlock(half.io);
+
+        var leases = self.entries.valueIterator();
+        while (leases.next()) |lease| {
+            half.runtime.port.releaseSkillCatalog(lease.*) catch |err|
+                logging.warn(.@"execution.catalog_release_failed", .{ .reason = err });
+        }
+        self.entries.deinit(half.allocator);
+    }
 
     fn add(self: *Leases, half: *Server, lease: *contract.CatalogLease) std.mem.Allocator.Error!u64 {
         self.mutex.lockUncancelable(half.io);
@@ -610,6 +636,14 @@ fn dispatch(
 }
 
 fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, request: rpc.Request(method), arena: std.mem.Allocator) []u8 {
+    const uses_lease = switch (method) {
+        .query_skill_catalog, .release_skill_catalog => true,
+        .create_session => request.skill_catalog != null,
+        .restore_session => request.session.skill_catalog != null,
+        else => false,
+    };
+    if (uses_lease and !self.leases.beginCall(self.io)) return replyError(self, error.RuntimeShuttingDown);
+    defer if (uses_lease) self.leases.calls.unlockShared(self.io);
     const runtime = self.runtime.port;
     switch (method) {
         .release_skill_catalog => {
@@ -787,6 +821,9 @@ fn answerSession(
     request: rpc.Request(method),
     arena: std.mem.Allocator,
 ) []u8 {
+    const uses_lease = method == .refresh_skill_catalog or method == .skill_policy_matches;
+    if (uses_lease and !self.leases.beginCall(self.io)) return replyError(self, error.RuntimeShuttingDown);
+    defer if (uses_lease) self.leases.calls.unlockShared(self.io);
     const session = entry.session;
     return switch (method) {
         .release_closed_session => released: {
@@ -1260,7 +1297,7 @@ const RunEffects = struct {
     arena: std.heap.ArenaAllocator,
     image: ?rpc.ImageRun = null,
     video: ?rpc.VideoRun = null,
-    vision: ?contract.view_image.Target = null,
+    vision: ?rpc.VisionRun = null,
     vision_side: Side = .{ .tool = .vision },
     image_side: Side = .{ .tool = .image },
     video_side: Side = .{ .tool = .video },
@@ -1271,7 +1308,7 @@ const RunEffects = struct {
         effects: *RunEffects = undefined,
     };
 
-    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?contract.view_image.Target) std.mem.Allocator.Error!*RunEffects {
+    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
         self.* = .{ .server = half, .handle = entry.installation.handle, .arena = .init(half.allocator) };
@@ -1280,7 +1317,15 @@ const RunEffects = struct {
         self.video_side.effects = self;
         const arena = self.arena.allocator();
         self.vision_side.effects = self;
-        if (vision) |v| self.vision = .{ .provider_id = try arena.dupe(u8, v.provider_id), .base_url = try arena.dupe(u8, v.base_url), .model = try arena.dupe(u8, v.model), .protocol = v.protocol };
+        if (vision) |v| self.vision = .{
+            .target = .{
+                .provider_id = try arena.dupe(u8, v.target.provider_id),
+                .base_url = try arena.dupe(u8, v.target.base_url),
+                .model = try arena.dupe(u8, v.target.model),
+                .protocol = v.target.protocol,
+            },
+            .can_disable_reasoning = v.can_disable_reasoning,
+        };
         if (image) |value| self.image = .{
             .endpoint = try arena.dupe(u8, value.endpoint),
             .source = try arena.dupe(u8, value.source),
@@ -1334,7 +1379,15 @@ const RunEffects = struct {
     }
 
     fn visionInput(self: *RunEffects) contract.view_image.Input {
-        return .{ .target = self.vision.?, .credential = .{ .context = &self.vision_side, .read_fn = readCredential }, .transport = .{ .context = &self.vision_side, .perform_fn = perform }, .context = self, .read_fn = readVision };
+        const vision = self.vision.?;
+        return .{
+            .target = vision.target,
+            .can_disable_reasoning = vision.can_disable_reasoning,
+            .credential = .{ .context = &self.vision_side, .read_fn = readCredential },
+            .transport = .{ .context = &self.vision_side, .perform_fn = perform },
+            .context = self,
+            .read_fn = readVision,
+        };
     }
 
     fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {

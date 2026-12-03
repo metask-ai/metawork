@@ -141,7 +141,9 @@ pub const OwnedTaskExecution = struct {
     /// no part of it.
     pub fn declaresAsTarget(self: *const OwnedTaskExecution, target: models_contract.TargetFacts) bool {
         const installed = models_contract.declaredFacts(self.model_declarations.entries, target.model_id);
-        return std.meta.eql(installed, target.declared);
+        return installed.image_input == target.declared.image_input and
+            installed.max_input_tokens == target.declared.max_input_tokens and
+            installed.max_output_tokens == target.declared.max_output_tokens;
     }
 
     pub fn reader(self: *OwnedTaskExecution, io: std.Io) std.mem.Allocator.Error!*credential.Source {

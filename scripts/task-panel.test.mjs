@@ -1,3 +1,4 @@
+import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   runToolsCacheFor,
@@ -133,12 +134,13 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 // Complete asynchronous setup before registering tests so root cleanup cannot
 // dispose Vite/JSDOM while later tests are still being registered.
-const taskInformationModels = JSON.parse(
+const workbenchFixture = JSON.parse(
   await readFile(
     "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
     "utf8",
   ),
-).models;
+);
+const taskInformationModels = workbenchFixture.models;
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -3754,6 +3756,23 @@ test("provider failure notices explain impact without duplicating diagnostics", 
   }
 });
 
+async function openRunDiagnostics(user) {
+  await user.click(screen.getByRole("button", { name: "Run actions" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "View run details" }),
+  );
+  const dialog = screen.getByRole("dialog");
+  assert.equal(dialog.querySelector("details").open, false);
+  return dialog;
+}
+
+async function expandTechnicalDetails(user, dialog) {
+  const disclosure = dialog.querySelector("details");
+  await user.click(within(dialog).getByText("Technical details"));
+  await waitFor(() => assert.ok(disclosure.querySelector("dl")));
+  assert.equal(disclosure.open, true);
+}
+
 test("provider failure details open for the exact historical Run", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const historical = run({
@@ -3786,6 +3805,8 @@ test("provider failure details open for the exact historical Run", async () => {
     await screen.findByRole("menuitem", { name: "View run details" }),
   );
   const diagnostics = screen.getByRole("dialog");
+  assert.doesNotMatch(diagnostics.textContent, /cannot be shown here/);
+  await expandTechnicalDetails(user, diagnostics);
   assert.match(diagnostics.textContent, /cannot be shown here/);
   assert.match(diagnostics.textContent, /historical-model/);
   assert.match(diagnostics.textContent, /OpenAI Responses/);
@@ -3866,7 +3887,7 @@ test("tool-loop feedback offers input preparation only while eligible", () => {
   assert.equal(prepared.length, 1);
 });
 
-test("model error notices quote cleaned upstream text and keep details and settings explicit without sending a retry", async () => {
+test("model error notices keep service text in technical details and leave settings and retry explicit", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const detail = JSON.parse(
     await readFile(
@@ -3905,8 +3926,7 @@ test("model error notices quote cleaned upstream text and keep details and setti
     screen.getByText("The model service could not verify your credentials."),
   );
   const notice = document.querySelector(".run-terminal-activity");
-  const quote = notice.querySelector(".ai-activity-quote");
-  assert.equal(quote.textContent, detail.message);
+  assert.equal(screen.queryByText(detail.message), null);
   assert.ok(notice.querySelector("img") === null);
   assert.ok(notice.querySelector("a") === null);
   await user.click(
@@ -3918,17 +3938,23 @@ test("model error notices quote cleaned upstream text and keep details and setti
   await user.click(
     await screen.findByRole("menuitem", { name: "View run details" }),
   );
-  assert.ok(within(screen.getByRole("dialog")).getByText(detail.message));
+  const dialog = screen.getByRole("dialog");
+  assert.equal(within(dialog).queryByText(detail.message), null);
+  await expandTechnicalDetails(user, dialog);
+  assert.ok(within(dialog).getByText(detail.message));
   assert.equal(screen.getByRole("dialog").querySelector("img"), null);
   assert.ok(screen.getByText("future-code"));
   assert.ok(screen.getByText("18446744073709551615 ms"));
   assert.ok(
     screen.getByText("MetaWork removed sensitive content from this detail."),
   );
-  assert.ok(screen.getByText("No additional technical details were provided."));
+  assert.equal(
+    screen.queryByText("No additional technical details were provided."),
+    null,
+  );
   await user.click(screen.getByRole("button", { name: "Close" }));
   assert.ok(screen.queryByRole("dialog") === null);
-  assert.equal(screen.getAllByText(detail.message).length, 1);
+  assert.equal(screen.queryByText(detail.message), null);
   await user.click(screen.getByRole("button", { name: "Run actions" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "Copy to input box" }),
@@ -3936,7 +3962,7 @@ test("model error notices quote cleaned upstream text and keep details and setti
   assert.equal(prepared.length, 1);
 });
 
-test("model error categories explain the failure in both locales and quote the cleaned upstream text once", async () => {
+test("model error categories explain the failure in both locales without service text", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
@@ -3996,9 +4022,7 @@ test("model error categories explain the failure in both locales and quote the c
         ),
       );
       assert.equal(notice.querySelectorAll(".ai-activity-copy > p").length, 1);
-      const quotes = notice.querySelectorAll(".ai-activity-quote");
-      assert.equal(quotes.length, 1);
-      assert.equal(quotes[0].textContent, "Upstream said: quota <b>1</b>");
+      assert.doesNotMatch(container.textContent, /Upstream said/);
       assert.equal(notice.querySelector("b"), null);
       assert.equal(
         notice.querySelectorAll(".run-terminal-detail > span").length,
@@ -4225,6 +4249,137 @@ function failedRunWithError(id, modelError, feedback, partial = false) {
   });
 }
 
+test("Bridge-valid Metask busy, balance and Custom 401 failures share their card summary and copy only Run diagnostics", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const balance = await metaskBalanceSample();
+  const requestId = "req-" + "a".repeat(96);
+  const scenarios = [
+    {
+      error: {
+        ...balance.modelError,
+        category: "overloaded",
+        httpStatus: 503,
+        code: "temporarily_unavailable",
+        type: null,
+        message: "Service busy. Try again later.",
+        requestId,
+        retry: "retryable",
+      },
+      feedback: { guidance: "wait", reason: null, offerInputPreparation: true },
+      action: "Copy to input box",
+      reason: "run.model_error.category.overloaded",
+    },
+    {
+      error: balance.modelError,
+      feedback: balance.feedback,
+      action: "Recharge",
+      reason: "run.model_error.reason.metask_insufficient_balance",
+    },
+    {
+      error: {
+        ...balance.modelError,
+        source: "custom_provider",
+        category: "authentication",
+        httpStatus: 401,
+        code: "invalid_api_key",
+        type: null,
+        message: "Invalid API credential.",
+      },
+      feedback: {
+        guidance: "model_settings",
+        reason: null,
+        offerInputPreparation: true,
+      },
+      action: "Open model settings",
+      reason: "run.model_error.category.authentication",
+    },
+  ];
+  for (const { error, feedback, action, reason } of scenarios) {
+    const state = structuredClone(workbenchFixture);
+    const sourceTask = state.tasks[0];
+    Object.assign(sourceTask, {
+      currentRunId: "0",
+      currentRunPhase: null,
+      activeOperation: null,
+    });
+    const sourceRun = sourceTask.runs[0];
+    Object.assign(sourceRun, {
+      phase: "failed",
+      activity: null,
+      finishedAtUnixMs: "1764801000000",
+      terminal: {
+        ...terminal("failed", "provider_failure"),
+        modelError: error,
+        feedback,
+      },
+    });
+    sourceRun.input.text = "Private task input";
+    sourceRun.output.commentary = ["Private response text"];
+    const value = decodeProductStateFixture(state).tasks[0];
+    const view = render(
+      taskContentElement(value, "1", {
+        retryAvailable: true,
+        onOpenSettings() {},
+        recharge: { available: true, busy: false, onOpen() {} },
+      }),
+    );
+    const card = view.container.querySelector(".run-terminal-activity");
+    const summary = within(card).getByText(
+      translate("en-US", reason),
+    ).textContent;
+    assert.deepEqual(within(card).getAllByRole("button"), [
+      within(card).getByRole("button", { name: action }),
+    ]);
+    if (feedback.guidance === "wait")
+      assert.ok(
+        within(card).getByText(translate("en-US", "run.guidance.wait")),
+      );
+    assert.equal(screen.queryByText(error.message), null);
+    const dialog = await openRunDiagnostics(user);
+    assert.ok(within(dialog).getByText(summary));
+    assert.equal(within(dialog).queryByText(error.message), null);
+    const id = within(dialog).queryByText("Service request ID");
+    if (error.requestId)
+      assert.equal(
+        id.nextElementSibling.querySelector("code").textContent,
+        error.requestId,
+      );
+    else assert.equal(id, null);
+    const finished =
+      within(dialog).getByText("Finished at").nextElementSibling.textContent;
+    assert.ok(finished && finished !== "Not recorded");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Copy diagnostics" }),
+    );
+    const copied = await navigator.clipboard.readText();
+    await expandTechnicalDetails(user, dialog);
+    assert.ok(within(dialog).getByText(error.message));
+    assert.ok(
+      within(dialog).getByText(
+        translate("en-US", "run.model_error.kind." + error.category),
+      ),
+    );
+    const lines = [...dialog.querySelectorAll("dt")].map(
+      (dt) => dt.textContent + ": " + dt.nextElementSibling.textContent,
+    );
+    assert.deepEqual(copied.split("\n"), lines);
+    assert.ok(lines.includes("HTTP status: " + error.httpStatus));
+    assert.ok(
+      lines.includes("Model for this run: " + sourceRun.execution.model),
+    );
+    assert.doesNotMatch(copied, /Private task input|Private response text/);
+    await user.click(within(dialog).getByText("Technical details"));
+    await waitFor(() =>
+      assert.equal(within(dialog).queryByText(error.message), null),
+    );
+    assert.equal(
+      document.activeElement,
+      within(dialog).getByText("Technical details"),
+    );
+    view.unmount();
+  }
+});
+
 test("Metask balance failures name the first-party reason and recharge only with a live authenticated Account", async () => {
   const sample = await metaskBalanceSample();
   for (const locale of ["en-US", "zh-CN"]) {
@@ -4276,7 +4431,6 @@ test("Metask balance failures name the first-party reason and recharge only with
               translate(locale, "run.model_error.category.payment_required"),
             ),
           );
-          assert.ok(notice.querySelector(".ai-activity-quote") === null);
           assert.ok(!notice.textContent.includes(sample.modelError.message));
           const buttons = [...notice.querySelectorAll("button")];
           assert.equal(buttons.length, 1);
@@ -4343,7 +4497,7 @@ test("recharge stays unavailable while disconnected or an Account command is in 
   }
 });
 
-test("other sources quote the cleaned upstream text instead of recharge and open model settings only for a Custom credential", async () => {
+test("other sources omit service text and open model settings only for a Custom credential", async () => {
   const sample = await metaskBalanceSample();
   for (const source of ["custom_provider", null]) {
     for (const category of ["payment_required", "authentication"]) {
@@ -4384,10 +4538,7 @@ test("other sources quote the cleaned upstream text instead of recharge and open
           translate("en-US", `run.model_error.category.${category}`),
         ),
       );
-      assert.equal(
-        notice.querySelector(".ai-activity-quote").textContent,
-        sample.modelError.message,
-      );
+      assert.equal(screen.queryByText(sample.modelError.message), null);
       assert.ok(screen.queryByRole("button", { name: "Recharge" }) === null);
       assert.ok(
         screen.queryByRole("button", { name: "Open account settings" }) ===
@@ -4405,73 +4556,57 @@ test("other sources quote the cleaned upstream text instead of recharge and open
   }
 });
 
-test("upstream quotes are omitted when empty or fully cleaned and stay clamped plain text otherwise", async () => {
-  const detail = JSON.parse(
-    await readFile(
-      new URL("../src/product/control/model_error.fixture", import.meta.url),
-      "utf8",
-    ),
-  );
-  const feedback = {
-    guidance: "wait",
-    reason: null,
-    offerInputPreparation: true,
-  };
-  const quoteOf = (modelError, partial = false) => {
-    const view = render(
-      taskContentElement(
-        task({
-          runs: [
-            failedRunWithError(
-              "9",
-              { ...detail, category: "rate_limited", ...modelError },
-              feedback,
-              partial,
-            ),
-          ],
-        }),
-      ),
-    );
-    const notice = view.container.querySelector(".run-terminal-activity");
-    const quote = notice.querySelector(".ai-activity-quote");
-    const result = {
-      quote: quote ? quote.textContent : null,
-      links: quote ? quote.querySelectorAll("a").length : 0,
-      text: notice.textContent,
-    };
-    view.unmount();
-    return result;
-  };
-  assert.equal(quoteOf({ message: "", hostRedacted: true }).quote, null);
-  assert.equal(
-    quoteOf({ message: "**** ****", hostRedacted: true }).quote,
-    null,
-  );
-  assert.equal(
-    quoteOf({ message: "**** quota", hostRedacted: true }).quote,
-    "**** quota",
-  );
+test("empty and fully cleaned service text uses the privacy placeholder in details; retained text stays plain", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const sample = await metaskBalanceSample();
   const long = "Upstream https://example.test/x ".repeat(32).trim();
-  const clamped = quoteOf({ message: long, truncated: true });
-  assert.equal(clamped.quote, long);
-  assert.equal(clamped.links, 0);
-  const partial = quoteOf({ message: "Busy upstream" }, true);
-  assert.equal(partial.quote, "Busy upstream");
-  assert.ok(
-    partial.text.includes(
-      translate("en-US", "run.terminal.partial_reason", {
-        reason: translate("en-US", "run.model_error.category.rate_limited"),
-      }),
-    ),
-  );
-  assert.ok(partial.text.includes(translate("en-US", "run.guidance.wait")));
-  const css = await readFile(
-    new URL("../frontend/src/index.css", import.meta.url),
-    "utf8",
-  );
-  const rule = css.match(/\.ai-activity-quote \{[^}]*\}/)?.[0] ?? "";
-  assert.match(rule, /-webkit-line-clamp: 2;/);
-  assert.match(rule, /overflow-wrap: anywhere;/);
+  for (const [message, hidden] of [
+    ["", true],
+    ["**** ****", true],
+    ["**** quota", false],
+    [long, false],
+  ]) {
+    const error = {
+      ...sample.modelError,
+      category: "rate_limited",
+      code: null,
+      type: null,
+      httpStatus: 429,
+      message,
+      hostRedacted: true,
+      truncated: message === long,
+    };
+    const failed = failedRunWithError(
+      "9",
+      error,
+      { guidance: "wait", reason: null, offerInputPreparation: true },
+      true,
+    );
+    const view = render(taskContentElement(task({ runs: [failed] })));
+    const reason = translate("en-US", "run.terminal.partial_reason", {
+      reason: translate("en-US", "run.model_error.category.rate_limited"),
+    });
+    assert.ok(screen.getByText(reason));
+    assert.ok(screen.getByText(translate("en-US", "run.guidance.wait")));
+    if (message) assert.equal(screen.queryByText(message), null);
+    const dialog = await openRunDiagnostics(user);
+    assert.ok(within(dialog).getByText(reason));
+    await expandTechnicalDetails(user, dialog);
+    const value =
+      within(dialog).getByText("Service message").nextElementSibling;
+    assert.equal(
+      value.textContent,
+      hidden ? translate("en-US", "run.model_error.message_hidden") : message,
+    );
+    assert.equal(value.childElementCount, 0);
+    if (message === long)
+      assert.ok(
+        within(dialog).getByText(
+          translate("en-US", "run.model_error.upstream_truncated"),
+        ),
+      );
+    view.unmount();
+  }
 });
 
 test("tool records never assert successful effects and only retry advice promotes copying", async () => {
@@ -4555,7 +4690,7 @@ test("supplemental model errors retain the primary failure and do not offer acco
     }),
   );
   assert.ok(screen.getByText("The run did not complete normally."));
-  assert.ok(document.querySelector(".ai-activity-quote") === null);
+  assert.equal(screen.queryByText(detail.message), null);
   assert.equal(
     screen.queryByRole("button", { name: "Open account settings" }),
     null,
@@ -4564,6 +4699,10 @@ test("supplemental model errors retain the primary failure and do not offer acco
   await user.click(
     await screen.findByRole("menuitem", { name: "View run details" }),
   );
+  const dialog = screen.getByRole("dialog");
+  assert.ok(within(dialog).getByText("The run did not complete normally."));
+  assert.equal(screen.queryByText(detail.message), null);
+  await expandTechnicalDetails(user, dialog);
   assert.ok(
     screen.getByText(
       "The following model error also occurred. The main reason this request ended is shown above.",
@@ -4599,7 +4738,11 @@ test("inline diagnostics stay absent for other failures and preserve safe exact 
     await screen.findByRole("menuitem", { name: "View run details" }),
   );
   const details = screen.getByRole("dialog");
-  assert.ok(screen.getByText("No additional technical details are available."));
+  await expandTechnicalDetails(user, details);
+  assert.equal(
+    screen.queryByText("No additional technical details are available."),
+    null,
+  );
   assert.ok(within(details).getByText("<img src=x onerror=alert(1)>"));
   assert.ok(details.querySelector("img") === null);
   await user.click(screen.getByRole("button", { name: "Close" }));
@@ -8159,10 +8302,13 @@ test("App pages through all retained history while keeping the current Run live"
   await publishAppFixture(fixture);
   await screen.findByText("Current Run still receives live output");
   assert.ok(screen.getByText("History input 1"));
+  // The old page stays visible until the revision notification is consumed.
+  source.runs[0].output.response = "Oldest response in the new history epoch";
   fixture.snapshot.historyEpoch = "2";
   await publishAppFixture(fixture);
+  await screen.findByText("Oldest response in the new history epoch");
   for (const id of [1, 5, 9, 16])
-    await screen.findByText(`History input ${id}`);
+    assert.ok(screen.getByText(`History input ${id}`));
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const fetchSnapshot = BridgeClient.prototype.fetchSnapshot;
   const oldestPage = Promise.withResolvers();
@@ -8174,7 +8320,10 @@ test("App pages through all retained history while keeping the current Run live"
     "fetchSnapshot",
     async function (scope) {
       const snapshot = await fetchSnapshot.call(this, scope);
-      if (scope.beforeRunId === "5" && snapshot.revision === updateRevision) {
+      if (
+        snapshot.revision === updateRevision &&
+        snapshot.historyPage?.runs.some((run) => run.id === "1")
+      ) {
         oldestPageRequested = true;
         await oldestPage.promise;
       }
@@ -8185,8 +8334,8 @@ test("App pages through all retained history while keeping the current Run live"
   updatedRun.contentVersion = "2";
   updatedRun.fileChanges = { observation: "complete", changes: [fileChange()] };
   await publishAppFixture(fixture);
-  // Run 6 arrives on an intermediate page; the saved reading goal still
-  // requires the oldest page before the full loaded interval is restored.
+  // A change to Run 6 can shift the page boundaries. Hold the page with
+  // Run 1 until the loading state and the live Run have been checked.
   await waitFor(() => assert.equal(oldestPageRequested, true), {
     timeout: 5_000,
   });
@@ -8194,16 +8343,6 @@ test("App pages through all retained history while keeping the current Run live"
     within(
       document.querySelector(`[data-run-id="${updatedRun.id}"]`),
     ).getByRole("button", { name: /File changes.*Review changes/ });
-  // The updated Run's file changes are asserted below, once the oldest page
-  // has arrived, and not here. The mock holds that page's read until it is
-  // resolved further down, and the comment above states the design this test
-  // is built on: the reading goal needs the oldest page before the loaded
-  // interval is restored. Reading the update through that hold expects it to
-  // bypass the very serialization that sentence describes, which it does only
-  // when the publish happens to land first -- it did so reliably enough on
-  // `main` to pass, and not on this branch, which changes how many passes
-  // follow a publish. Five full-suite runs are clean without this read, under
-  // heavier load than the runs that failed with it.
   assert.equal(screen.queryByText("History input 1"), null);
   assert.equal(
     document.querySelector(".conversation-history-loading").textContent,

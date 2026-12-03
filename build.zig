@@ -33,6 +33,9 @@ pub fn build(b: *std.Build) void {
     addRendererWireGenerator(b);
     if (b.option([]const u8, "install-prefix", "Independent output directory for this artifact")) |prefix|
         b.resolveInstallPrefix(prefix, .{});
+    if (b.user_input_options.get("trace")) |trace| {
+        if (trace.value != .scalar or !std.mem.eql(u8, trace.value.scalar, "off")) @panic("MetaWork requires SDK trace=off");
+    } else _ = b.addUserInputOption("trace", "off") catch @panic("cannot configure SDK trace");
     const artifacts = native_sdk.addAppArtifacts(b, b.dependency("native_sdk", .{}), .{ .name = "metawork" });
     // No UBSan instrumentation on the vendored C/C++ compilation units.
     // ucrt's `wmemcmp` is inline and reads 8 bytes at a time from whatever
@@ -78,8 +81,7 @@ pub fn build(b: *std.Build) void {
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
     const target_id = agentCoreTargetId(app_target);
-    const root = b.pathFromRoot(b.pathJoin(&.{ ".agentcore/bundles", target_id }));
-    const bundle = agentcore_bundle.verify(b, root, target_id);
+    const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
     const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
     for (bundle.runtime_files) |file| {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
@@ -91,6 +93,29 @@ pub fn build(b: *std.Build) void {
         wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks)
     else
         modules;
+    const logging = existingImport(test_modules.app, "app_logging");
+    const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
+    const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
+    log_step.dependOn(&engine_tests.step);
+    const invalid = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    invalid.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const negative = b.addObject(.{ .name = "log-runtime-string", .root_module = invalid });
+    negative.expect_errors = .{ .contains = "error: runtime strings are not log fields; use a dedicated constructor" };
+    log_step.dependOn(&negative.step);
+    const runtime_event = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/log_runtime_event.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    runtime_event.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
+    const invalid_event = b.addObject(.{ .name = "log-runtime-event", .root_module = runtime_event });
+    invalid_event.expect_errors = .{ .contains = "error: unable to resolve comptime value" };
+    log_step.dependOn(&invalid_event.step);
+    artifacts.tests.step.dependOn(log_step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -576,12 +601,19 @@ pub fn build(b: *std.Build) void {
     review_eval_module.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_evaluation", review_eval_module);
-    const review_eval_main = b.createModule(.{ .root_source_file = b.path("tests/permission_review_eval_main.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
-    review_eval_main.addImport("metawork_agent", modules.agent);
-    review_eval_main.addImport("completion_http_backend", review_http_backend);
-    review_eval_main.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    review_eval_main.addImport("permission_review_evaluation", review_eval_module);
-    review_eval_main.addImport("permission_review_network_trace", review_network_trace);
+    const review_eval_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = bundle.link_libc,
+        .imports = &.{
+            .{ .name = "metawork_agent", .module = modules.agent },
+            .{ .name = "completion_http_backend", .module = review_http_backend },
+            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
+            .{ .name = "permission_review_evaluation", .module = review_eval_module },
+            .{ .name = "permission_review_network_trace", .module = review_network_trace },
+        },
+    };
     modules.app.addImport("permission_review_evaluation", review_eval_module);
     modules.app.addImport("permission_review_network_trace", review_network_trace);
     const schema_probe = b.createModule(.{ .root_source_file = b.path("tests/permission_schema_probe.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
@@ -597,9 +629,12 @@ pub fn build(b: *std.Build) void {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
         artifacts.exe.root_module.root_source_file = b.path("tests/permission_review_account_main.zig");
     }
-    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = review_eval_main });
+    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
-    review_eval_failure_check.addArtifactArg(review_eval);
+    var failfast_options = review_eval_options;
+    failfast_options.optimize = test_modules.agent.optimize;
+    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = b.createModule(failfast_options) });
+    review_eval_failure_check.addArtifactArg(failfast_eval);
     review_eval_test_step.dependOn(&review_eval_failure_check.step);
     artifacts.tests.step.dependOn(&review_eval_failure_check.step);
     b.step("check-permission-review-eval", "Compile the opt-in live-model permission evaluation")
@@ -718,6 +753,8 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app_fault.optimize,
         .link_libc = bundle.link_libc,
     });
+    fault_capture_fixture_module.addImport("native_sdk", existingImport(test_modules.app, "native_sdk"));
+    fault_capture_fixture_module.addImport("metawork_app", test_modules.app);
     fault_capture_fixture_module.addImport("app_fault", test_modules.app_fault);
     const fault_capture_fixture = b.addExecutable(.{
         .name = "metawork-fault-capture-fixture",
@@ -769,6 +806,8 @@ pub fn build(b: *std.Build) void {
     execution_link_fixture_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_fixture_module.addImport("app_execution_server", test_modules.app_execution_server);
     execution_link_fixture_module.addImport("metawork_agent_link", test_modules.agent_link);
+    execution_link_fixture_module.addImport("app_logging", logging);
+    execution_link_fixture_module.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
     execution_link_fixture_module.addImport("app_fault", test_modules.app_fault);
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
@@ -791,6 +830,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("app_fault", test_modules.app_fault);
     const execution_link_tests_run = b.addRunArtifact(b.addTest(.{
         .name = "metawork-execution-link",
@@ -804,6 +844,7 @@ pub fn build(b: *std.Build) void {
         else
             "metawork-execution-link-fixture",
     ));
+    execution_link_tests_run.setEnvironmentVariable("METAWORK_LOG_SCAN", b.pathFromRoot("tests/fixtures/scan_runtime_logs.mjs"));
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_VERSION", "fixture-0");
     execution_link_tests_run.setEnvironmentVariable("METAWORK_EXEC_LINK_DIGEST", "1");
     artifacts.tests.step.dependOn(&execution_link_tests_run.step);
@@ -1295,6 +1336,7 @@ fn addMcpConfigurationTests(
         .optimize = modules.app.optimize,
         .link_libc = link_libc,
     });
+    quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
     quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
     quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
     const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
@@ -1638,7 +1680,11 @@ fn wireAgentCore(
     metawork_storage_sqlite.addIncludePath(sqlite.path("."));
     metawork_storage_sqlite.addCSourceFile(.{
         .file = sqlite.path("sqlite3.c"),
+        // Keep the owner and its tests in their selected mode. Only optimize
+        // the pinned third-party amalgamation and omit its C instrumentation.
         .flags = &.{
+            "-O2",
+            "-fno-sanitize=all",
             "-DSQLITE_THREADSAFE=2",
             "-DSQLITE_OMIT_LOAD_EXTENSION",
             "-DSQLITE_DQS=0",
@@ -1877,6 +1923,7 @@ fn wireAgentCore(
     session.addImport("agent_contract", agent_contract);
     const core_identity = b.addOptions();
     core_identity.addOption([]const u8, "manifest_sha256", &bundle.manifest_sha256);
+    core_identity.addOption([]const u8, "version", bundle.version);
     core_identity.addOption(u16, "abi_revision", bundle.abi_revision);
     session.addOptions("agentcore_identity", core_identity);
     session.addImport("metask_agentcore", sdk);
@@ -2026,6 +2073,43 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const metawork_log_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
+    const metawork_log_engine = b.createModule(.{
+        .root_source_file = b.path("src/foundation/log/engine.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        .link_libc = true,
+    });
+    metawork_log_engine.addImport("metawork_log_contract", metawork_log_contract);
+    const app_logging = b.createModule(.{
+        .root_source_file = b.path("src/app/logging.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| {
+            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
+            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
+        }
+        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
+        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
+        app_logging.linkFramework("AppKit", .{});
+        app_logging.linkFramework("WebKit", .{});
+    } else if (target.result.os.tag == .windows) {
+        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
+        app_logging.linkSystemLibrary("ole32", .{});
+    }
+    app_logging.addImport("metawork_log_engine", metawork_log_engine);
+    app_logging.addImport("metawork_log_contract", metawork_log_contract);
+    app_logging.addImport("metawork_product_identity", product_identity);
+    app_logging.addImport("agentcore_identity", existingImport(session, "agentcore_identity"));
+    app_execution_client.addImport("app_logging", app_logging);
+    app_execution_server.addImport("app_logging", app_logging);
     const metawork_http_transport = b.createModule(.{
         .root_source_file = b.path("src/foundation/http/transport.zig"),
         .target = target,
@@ -2110,11 +2194,17 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     account_credentials_runtime.addImport("account_oauth", account_oauth);
+    const no_follow_file = b.createModule(.{
+        .root_source_file = b.path("src/product/no_follow_file.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_providers.addImport("no_follow_file", no_follow_file);
     models_providers.addImport(
         "metawork_product_models_contract",
         models_contract,
@@ -2124,6 +2214,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_runtime.addImport("no_follow_file", no_follow_file);
     models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
@@ -2211,6 +2302,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_attachment.addImport("no_follow_file", no_follow_file);
     const image_png = b.createModule(.{ .root_source_file = b.path("src/image/png.zig"), .target = target, .optimize = root_module.optimize });
     image_png.addImport("image_container", image_container);
     product_attachment.addImport("image_png", image_png);
@@ -2228,6 +2320,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("image_container", image_container);
     const file_target = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_target.zig"),
@@ -2251,6 +2344,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_workspace_configuration.addImport("no_follow_file", no_follow_file);
     product_workspace_configuration.addImport(
         "product_workspace_automatic_root",
         product_workspace_automatic_root,
@@ -2290,6 +2384,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_schedule_persistence.addImport("no_follow_file", no_follow_file);
     product_schedule_persistence.addImport(
         "product_schedule_state",
         product_schedule_state,
@@ -2305,6 +2400,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_schedule_runtime.addImport("no_follow_file", no_follow_file);
     product_schedule_runtime.addImport("product_schedule_state", product_schedule_state);
     product_schedule_runtime.addImport("product_schedule_persistence", product_schedule_persistence);
     product_schedule_runtime.addImport("product_schedule_view", product_schedule_view);
@@ -2320,32 +2416,38 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_package.addImport("no_follow_file", no_follow_file);
     const skill_management = b.createModule(.{
         .root_source_file = b.path("src/product/skill/management.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_management.addImport("no_follow_file", no_follow_file);
     skill_management.addImport("product_skill_package", skill_package);
     const skill_enablement = b.createModule(.{
         .root_source_file = b.path("src/product/skill/enablement.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    skill_enablement.addImport("no_follow_file", no_follow_file);
     const task_persistence = b.createModule(.{
         .root_source_file = b.path("src/product/task/persistence.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    task_persistence.addImport("no_follow_file", no_follow_file);
     const checkpoint_store = b.createModule(.{
         .root_source_file = b.path("src/product/task/checkpoint_store.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    checkpoint_store.addImport("no_follow_file", no_follow_file);
     const file_change_store = b.createModule(.{
         .root_source_file = b.path("src/product/task/file_change_store.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    file_change_store.addImport("no_follow_file", no_follow_file);
     const file_change_io = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_change_io.zig"),
         .target = target,
@@ -2396,6 +2498,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_skill_management_runtime.addImport("no_follow_file", no_follow_file);
     product_skill_management_runtime.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_management_runtime.addImport("product_skill_management", skill_management);
     product_skill_management_runtime.addImport("product_skill_package", skill_package);
@@ -2648,6 +2751,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_configuration.addImport("no_follow_file", no_follow_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
@@ -2778,6 +2882,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    output_file.addImport("no_follow_file", no_follow_file);
     const video_output = b.createModule(.{
         .root_source_file = b.path("src/app/video_output.zig"),
         .target = target,
@@ -2795,6 +2900,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_control_runtime.addImport("no_follow_file", no_follow_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_product_update", product_update);
@@ -3007,11 +3113,13 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    app.addImport("no_follow_file", no_follow_file);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);
     app.addImport("runner", runner);
     app.addImport("build_options", existingImport(runner, "build_options"));
+    app.addImport("app_logging", app_logging);
     app.addImport("native_sdk", existingImport(root_module, "native_sdk"));
     // `window.zig` titles notifications with the manifest display name
     // instead of repeating it as a literal.

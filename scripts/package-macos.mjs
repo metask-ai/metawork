@@ -27,7 +27,7 @@ import {
   stageMacosAppIcon,
   verifyStagedMacosAppIcon,
 } from "./native-sdk-compat/macos-icon-composer.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
   macosExecutableMinimumSystemVersion,
   macosExecutableSections,
@@ -1085,7 +1085,7 @@ async function packageMacos(selection, signing) {
   for (const distribution of distributions) {
     agentCoreBundles.set(
       distribution.targetId,
-      await verifyStagedAgentCoreBundle(repositoryRoot, {
+      await resolveAgentCorePackage(repositoryRoot, {
         targetId: distribution.targetId,
       }),
     );

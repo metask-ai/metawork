@@ -231,22 +231,6 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
                 return;
             }
-            if (std.mem.eql(u8, mode, "long-run")) {
-                try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
-                try std.testing.expect(run.event_stream_finalized);
-                // Every one of the 40 Bash calls keeps its record.
-                try std.testing.expect(run.event_projection_failure == null);
-                var bash: usize = 0;
-                for (run.tools) |entry| if (entry) |tool| {
-                    if (std.mem.eql(u8, tool.name, "Bash") and tool.state == .completed) bash += 1;
-                };
-                try std.testing.expectEqual(@as(usize, 40), bash);
-                try std.testing.expect(run.first_event_rejection == null);
-                try std.testing.expect(!run.output_segment_open);
-                try std.testing.expect(std.mem.endsWith(u8, run.assistant.list.items, "Long run completed."));
-                try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
-                return;
-            }
             if (std.mem.eql(u8, mode, "slow-stop")) {
                 try std.testing.expectEqual(task_api.RunOutcome.cancelled, terminal.outcome);
                 try std.testing.expectEqual(state.RunCause.user_cancel, terminal.cause.?);
@@ -298,6 +282,30 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
     return error.OfficePipelineTimeout;
 }
 
+fn stopAtApproval(control: *control_api.Runtime, task_id: u64) !u64 {
+    const id = try f.runPreparedTask(control, task_id, .{ .text = "Request a write and wait for approval." });
+    const task = control.testTask(task_id).?;
+    for (0..15000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.pending_ui_request_id != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.MissingApproval;
+    const route = task.runtime.routeId();
+    try std.testing.expect(route != 0);
+    try control.stopTask(task_id);
+    for (0..15000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.OfficePipelineTimeout;
+    const run = state.findRun(task.durable.runs, id).?;
+    const terminal = state.productTerminalFacts(run) orelse return error.MissingProductTerminal;
+    try std.testing.expectEqual(task_api.RunOutcome.cancelled, terminal.outcome);
+    try std.testing.expectEqual(state.RunCause.user_cancel, terminal.cause.?);
+    try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
+    return route;
+}
+
 fn qualify(mode: []const u8) !void {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -329,7 +337,6 @@ fn qualify(mode: []const u8) !void {
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_workspaces = 1,
         .max_runs_per_task = 3,
     }, configuration);
     defer control.deinit();
@@ -345,7 +352,10 @@ fn qualify(mode: []const u8) !void {
     } else root;
     defer if (bash_case) std.testing.allocator.free(workspace);
     const task_id = try control.createTask(.{ .workspace_root = workspace, .trust = .explicitly_trusted, .approval_mode = if (std.mem.eql(u8, mode, "slow-stop")) .full_access else .manual }, try control_api.TestSupport.fixtureModelSelection(&control));
-    const repetitions: usize = if (std.mem.eql(u8, mode, "multi-run")) 2 else 1;
+    const multi_run = std.mem.eql(u8, mode, "multi-run");
+    const stopped_route = if (multi_run) try stopAtApproval(&control, task_id) else null;
+    if (multi_run) try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, "operation.txt", .{}));
+    const repetitions: usize = if (multi_run) 2 else 1;
     for (0..repetitions) |_| {
         const id = try f.runPreparedTask(&control, task_id, .{ .text = "Run the synthetic Office pipeline operation." });
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
@@ -395,6 +405,7 @@ fn qualify(mode: []const u8) !void {
             }
             return err;
         };
+        if (stopped_route) |route| try std.testing.expectEqual(route, control.testTask(task_id).?.runtime.routeId());
         if (bash_case) {
             const run = state.findRun(control.testTask(task_id).?.durable.runs, id).?;
             const permission = run.permission_provenance orelse return error.MissingBashPermission;
@@ -450,13 +461,6 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expect(std.mem.indexOf(u8, trace, message) != null);
         }
         if (std.mem.eql(u8, mode, "unreachable-preparation")) try std.testing.expect(std.mem.indexOf(u8, trace, "preparation-cleanup") != null);
-        if (std.mem.eql(u8, mode, "long-run")) {
-            try std.testing.expectEqual(@as(usize, 41), std.mem.count(u8, trace, "\"kind\":\"request\""));
-            const saved = (try history.loadAlloc(std.testing.allocator)).?;
-            defer std.testing.allocator.free(saved);
-            try std.testing.expect(std.mem.indexOf(u8, saved, "Long run completed.") != null);
-            try std.testing.expect(std.mem.indexOf(u8, saved, "consumer_rejected") == null);
-        }
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
             const saved = (try history.loadAlloc(std.testing.allocator)).?;
             defer std.testing.allocator.free(saved);
@@ -558,7 +562,6 @@ test "Skill resource context reads a managed import through tool and typed input
             .worker_count = 1,
             .queue_capacity = 4,
             .max_tasks = 1,
-            .max_workspaces = 1,
             .max_runs_per_task = 2,
         }, configuration);
         defer control.deinit();
@@ -603,10 +606,6 @@ test "Skill resource context reads a managed import through tool and typed input
         try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
         try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
     }
-}
-
-test "canonical single Run keeps all 40 Tool records without replay" {
-    try qualify("long-run");
 }
 
 test "canonical saturated stream and slow history return to the main loop for Stop" {

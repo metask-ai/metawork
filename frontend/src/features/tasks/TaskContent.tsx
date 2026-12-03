@@ -69,7 +69,7 @@ import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
-import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { RunProcess } from "./RunProcess.tsx";
 import { RunToolsCache, type RunToolsLoader } from "./run-tools.ts";
@@ -82,7 +82,6 @@ import {
 import {
   deriveRunPresentation,
   formatRunTimestamp,
-  modelErrorMessageVisible,
   observeRunProcessDisclosure,
   toggleRunProcessDisclosure,
   type RunProcessDisclosure,
@@ -254,6 +253,41 @@ function terminalMessage(
     case "dependency_contract_failure":
       return "run.terminal.partial_failed";
   }
+}
+function terminalNoticeLabel(run: RunView, t: I18nValue["t"]): string {
+  const terminal = run.terminal;
+  if (!terminal) return "";
+  const { modelError, feedback } = terminal;
+  const reason =
+    terminal.cause === "provider_failure"
+      ? t(
+          feedback.reason
+            ? `run.model_error.reason.${feedback.reason}`
+            : modelError
+              ? `run.model_error.category.${modelError.category}`
+              : "run.provider_failure.title",
+        )
+      : terminal.cause
+        ? t(`cause.${terminal.cause}`)
+        : null;
+  const outcomeLabel = reason
+    ? run.output.responseKind === "partial"
+      ? t("run.terminal.partial_reason", { reason })
+      : reason
+    : terminal.outcome === "completed" && run.output.responseKind !== "partial"
+      ? t("run.no_final_response")
+      : t(terminalMessage(run.output.responseKind, terminal.outcome));
+  const terminalLabel = terminal.recordingIncomplete
+    ? terminal.outcome === "completed"
+      ? t("run.recording_incomplete")
+      : `${outcomeLabel} ${t("run.recording_incomplete")}`
+    : outcomeLabel;
+  return terminal.outcome === "stopped" && reason
+    ? t("run.terminal.with_reason", {
+        outcome: t("run.terminal.stopped"),
+        reason: terminalLabel,
+      })
+    : terminalLabel;
 }
 function outcomeState(
   outcome: RunOutcome,
@@ -1290,9 +1324,7 @@ export function TaskContent({
           const task = plan.task;
           const isCurrent = run.id === currentRun?.id;
           const terminal = run.terminal;
-          const modelError = terminal?.modelError;
           const guidance = terminal?.feedback.guidance;
-          const providerReason = terminal?.feedback.reason ?? null;
           const rechargeAction =
             guidance === "recharge" && recharge?.available ? recharge : null;
           const settingsTarget =
@@ -1320,48 +1352,7 @@ export function TaskContent({
             guidance !== "recharge"
               ? t(`run.guidance.${guidance}`)
               : undefined;
-          const reason =
-            terminal?.cause === "provider_failure"
-              ? t(
-                  providerReason
-                    ? `run.model_error.reason.${providerReason}`
-                    : modelError
-                      ? `run.model_error.category.${modelError.category}`
-                      : "run.provider_failure.title",
-                )
-              : terminal?.cause
-                ? t(`cause.${terminal.cause}`)
-                : null;
-          const outcomeLabel = reason
-            ? run.output.responseKind === "partial"
-              ? t("run.terminal.partial_reason", { reason })
-              : reason
-            : terminal?.outcome === "completed" &&
-                run.output.responseKind !== "partial"
-              ? t("run.no_final_response")
-              : terminal
-                ? t(terminalMessage(run.output.responseKind, terminal.outcome))
-                : "";
-          // A recognized first-party reason replaces, not repeats, upstream text.
-          const upstreamMessage =
-            terminal?.cause === "provider_failure" &&
-            modelError &&
-            providerReason === null &&
-            modelErrorMessageVisible(modelError)
-              ? modelError.message
-              : undefined;
-          const terminalLabel = terminal?.recordingIncomplete
-            ? terminal.outcome === "completed"
-              ? t("run.recording_incomplete")
-              : `${outcomeLabel} ${t("run.recording_incomplete")}`
-            : outcomeLabel;
-          const visibleTerminalLabel =
-            terminal?.outcome === "stopped" && reason
-              ? t("run.terminal.with_reason", {
-                  outcome: t("run.terminal.stopped"),
-                  reason: terminalLabel,
-                })
-              : terminalLabel;
+          const summary = terminalNoticeLabel(run, t);
           const responseCopyable = responseCopyEligible(run);
           const finishedTime = formatRunTimestamp(
             locale,
@@ -1628,8 +1619,7 @@ export function TaskContent({
                         : undefined
                     }
                     state={outcomeState(terminal.outcome)}
-                    label={visibleTerminalLabel}
-                    quote={upstreamMessage}
+                    label={summary}
                     detail={guidanceText}
                     announce={
                       isCurrent &&
@@ -1696,6 +1686,8 @@ export function TaskContent({
                 <RunDiagnostics
                   key={`diagnostics:${task.id}:${run.id}`}
                   run={run}
+                  summary={summary}
+                  finishedTime={finishedTime?.absolute}
                   composerHasDraft={composerHasDraft}
                   onPrepareRetry={
                     primarySettingsAction && canPrepareInput

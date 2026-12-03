@@ -26,7 +26,7 @@
 | `src/product/{attachment,mcp,schedule,skill,task,update,workspace}.zig` 及同名目录 | Product Control 持有的 aggregate           | Attachment 只拥有 transient staged raw bytes、预算与线性消费；其余 aggregate 各自发布窄 public module，均不形成新的顶层 owner                                                                                                                                                                                                        |
 | `src/agent.zig`、`src/agent/`                                               | Agent                                      | AgentCore integration、Runtime、Session、Completion 与 callback/event boundary                                                                                                                                                                                                                                                       |
 | `src/bridge.zig`、`src/bridge/`                                             | Bridge                                     | Renderer command authority、wire decode 与 ProductDelivery transport                                                                                                                                                                                                                                                                 |
-| `src/foundation/`                                                           | Foundation                                 | 基础服务层，按服务族分子目录（`http/`、`oauth/`、`storage/`），不属于任何族的成员位于顶层。每个成员是独立可 import 的模块根，不发布 `src/foundation.zig`、族根文件、barrel 或统一 facade；纯合同成员任何 owner 都可消费，引擎成员只有 Application 可消费                                                                                     |
+| `src/foundation/`                                                           | Foundation                                 | 基础服务层，按服务族分子目录（`log/`、`http/`、`oauth/`、`storage/`），不属于任何族的成员位于顶层。每个成员是独立可 import 的模块根，不发布 `src/foundation.zig`、族根文件、barrel 或统一 facade；纯合同成员任何 owner 都可消费，引擎成员只有 Application 可消费                                                                                     |
 | `src/automation.zig`、`src/automation/`                                     | Automation capability                      | compile-time authority selection，不形成产品 owner                                                                                                                                                                                                                                                                                   |
 | `src/image/`                                                                | Encoded image shared leaf                  | 解析有界容器、编码尺寸、动画及主图/容器结束事实，并提供纯 Zig RGBA 像素的 PNG 写入器；不解码像素或执行平台 effect，格式准入、尺寸及尾部政策由 Agent/Product 各自拥有                                                                                                                                                                                                    |
 | `src/native_sdk_compat/`                                                    | Application                                | 已登记 Native SDK 缺口的窄 compatibility seam，不形成通用平台层                                                                                                                                                                                                                                                                      |
@@ -35,6 +35,8 @@
 `src/product/models.zig` 是 Product Control 构造并持有 Models aggregate 的 runtime root，只发布 `Runtime`、启动错误等 aggregate API；Product Control 可按需要同时精确导入该 root、`src/product/models/contract.zig` 的纯模型合同和 `src/product/models/ports.zig` 的窄 effect port。Application adapter消费 Models contract/port与 Metask provider transport leaf，Task与 Schedule只消费 contract，三条路线不经 root转发。`src/product/account/contract.zig`只发布 Account identity/authorization合同；Account root及内部 module不得导入任何 Models module。`src/product/agent_protocol_adapter.zig`只拥有 Product到 Agent的穷举协议映射，不能承载模型执行配置、推断或通用转换。它们都不是新的顶层产品 owner。`src/product/`只是 Account、Product Control及其 aggregate的目录归属，不发布统一 Product facade。
 
 `src/foundation/` 的成员按两条准入收取：它是基础服务，能够原样搬到另一个完全不同的应用；它只依赖 std、其他 Foundation 成员和该服务所需的第三方库，不依赖任何业务 owner。第三方库逐个登记允许出现的文件，SQLite C 只允许出现在 `storage/` 族的 SQLite backend 中；两条依赖规则由 architecture guard 强制。成员之间不形成 owner 层级，也不互相转发；族目录内的文件只相对导入本族文件，顶层成员只相对导入顶层文件，族之间以及族与顶层成员之间只经 build 具名模块依赖。新增成员逐个按同一准入判断，不因目录位置自动取得身份。
+
+Foundation 的 `log/contract.zig` 定义可移植的诊断记录与隐私字段，`log/engine.zig` 拥有异步写入和文件保留。Application 安装引擎，其他 owner 可消费纯合同。语义见[日志合同](logging.md)。
 
 每个 `*.zig` module root 只显式发布消费者需要的类型、函数或窄 namespace。内部文件不得通过无边界 `usingnamespace`、barrel 或 forwarding facade 重新暴露；build graph 中为隔离测试或依赖形成的 leaf module 不因此取得新的 owner 身份。
 
@@ -62,11 +64,11 @@ React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、
 | `tests/support/`                 | test-only fake 与 fixture，不形成产品 owner                   |
 | `tests/fixtures/`                | 由测试或 probe 启动的外部进程与协议 fixture，不形成产品 owner |
 | `scripts/`                       | 工程编排、回归和 artifact 工具，不形成产品协议                |
-| `build_support/`                 | 正式 build graph helper、AgentCore verifier 与 target lock    |
+| `build_support/`                 | 正式 build graph helper 与 AgentCore 链接配置    |
 | `packaging/`                     | 平台分发输入；具体合同归平台分发文档                          |
 | `assets/`                        | 品牌与平台用途源资产；语义归 UI 与平台分发文档                |
 
-生成目录、缓存、stage、candidate consumer 和临时 probe 不是源码 root，也不得成为依赖真源。canonical `.agentcore/bundles/<target-id>` 是已验证的外部依赖 stage；正式产品只有 Agent module 可以消费其中的官方 SDK。
+生成目录、缓存和临时 probe 不是源码 root。正式产品只有 Agent module 可以消费 npm 平台包内的官方 SDK。
 
 ## 3. Native 依赖方向
 

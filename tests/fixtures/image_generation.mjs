@@ -257,7 +257,8 @@ const server = createServer(async (request, response) => {
           Buffer.from(image.source.data, "base64").readUInt32BE(0) !==
             0x89504e47 ||
           !(general || partial || text === "Read the heading.") ||
-          payload.max_tokens !== 1024
+          payload.thinking !== undefined ||
+          payload.max_tokens !== 8192
         )
           throw Error("vision request");
         trace({ kind: general ? "vision_thinking_only" : "vision_request" });
@@ -272,7 +273,7 @@ const server = createServer(async (request, response) => {
             stop_reason: general || partial ? "max_tokens" : "end_turn",
             usage: {
               input_tokens: 81,
-              output_tokens: general || partial ? 1024 : 6,
+              output_tokens: general || partial ? 8192 : 6,
               cache_read_input_tokens: 7,
               cache_creation_input_tokens: 3,
             },
@@ -313,7 +314,7 @@ const server = createServer(async (request, response) => {
               ),
             );
           const answer = JSON.stringify(result.content);
-          if (answer.includes("service_failed")) {
+          if (answer.includes("output_limit")) {
             trace({ kind: "empty_description_rejected" });
             return response.end(
               protocolToolSse(
@@ -341,6 +342,22 @@ const server = createServer(async (request, response) => {
           trace({ kind: "continued_history" });
         }
         return response.end(protocolTextSse("anthropic", "History preserved."));
+      }
+      if (text.includes("Continue without vision.")) {
+        const original = payload.messages.find(
+          (m) =>
+            m.role === "user" && JSON.stringify(m.content).includes("Direct image"),
+        );
+        if (
+          payload.model !== "claude-sonnet-4-20250514" ||
+          image ||
+          !JSON.stringify(original?.content ?? "").includes(
+            "[an image from an earlier message was omitted: this model does not support image input]",
+          )
+        )
+          throw Error("text model lost the historical image placeholder");
+        trace({ kind: "text_model_history" });
+        return response.end(protocolTextSse("anthropic", "Text turn completed."));
       }
       if (
         image ||
@@ -461,7 +478,7 @@ const server = createServer(async (request, response) => {
       if (mode === "vision-usage-empty") {
         if (
           !result.is_error ||
-          JSON.parse(body.error.detail).status !== "service_failed"
+          JSON.parse(body.error.detail).status !== "output_limit"
         )
           throw Error("expected an empty vision result to fail");
       } else if (

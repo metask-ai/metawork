@@ -2691,7 +2691,7 @@ pub const Session = struct {
         defer releaseOwned(self.agent_runtime.api, &diagnostic);
         const code = self.agent_runtime.api.sessionControl().describe()(self.raw, &encoded, &diagnostic);
         if (code == wire.STATUS_BUSY and encoded.ptr == null and encoded.len == 0) {
-            std.log.debug("agent.run_health_confirmation session_id={d} run_id={d} result=busy_unconfirmed", .{ self.id, self.active_run_id });
+            std.log.scoped(.metawork).debug("agent.run_health_confirmation session_id={d} run_id={d} result=busy_unconfirmed", .{ self.id, self.active_run_id });
             return;
         }
         if (code != wire.STATUS_OK) {
@@ -3096,13 +3096,7 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(runtime.allocator);
         defer arena.deinit();
         const outcome = self.performVision(arena.allocator(), raw);
-        const value = switch (outcome) {
-            .described => |v| std.json.Stringify.valueAlloc(runtime.allocator, v, .{}),
-            .failed => |v| std.json.Stringify.valueAlloc(runtime.allocator, .{
-                .status = v,
-                .hint = if (v == .invalid_arguments) @as(?[]const u8, "Provide a nonempty string path and an optional string or null question, with no other fields.") else null,
-            }, .{ .emit_null_optional_fields = false }),
-        } catch return wire.HOST_FATAL;
+        const value = std.json.Stringify.valueAlloc(runtime.allocator, outcome, .{}) catch return wire.HOST_FATAL;
         result.* = .{ .ptr = value.ptr, .len = value.len };
         return if (outcome == .described) wire.HOST_OK else wire.HOST_FAILED;
     }
@@ -3133,7 +3127,7 @@ pub const Session = struct {
         slot.* = null;
         var sum: view_image.Usage = undefined;
         inline for (@typeInfo(view_image.Usage).@"struct".fields) |field| {
-            @field(sum, field.name) = std.math.add(u64, @field(self.vision_usage, field.name), @field(usage, field.name)) catch return .{ .failed = .service_failed };
+            @field(sum, field.name) = std.math.add(u64, @field(self.vision_usage, field.name), @field(usage, field.name)) catch return .{ .completion_failed = .resource_limit };
         }
         self.vision_usage = sum;
         return if (cancel.isRequested()) .{ .failed = .cancelled } else outcome;

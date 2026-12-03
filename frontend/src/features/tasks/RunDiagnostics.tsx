@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
 import type { RunView } from "../../bridge/contracts.ts";
-import { useI18n } from "../../i18n/context.ts";
+import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { CopyButton } from "../../components/ui/CopyButton.tsx";
+import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
+import { writePlainClipboard } from "../../platform/clipboard.ts";
 import { Menu } from "../../components/ui/menu.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -8,10 +11,14 @@ import { modelErrorMessageVisible } from "./run-presentation.ts";
 
 export function RunDiagnostics({
   run,
+  summary,
+  finishedTime,
   onPrepareRetry,
   composerHasDraft = false,
 }: {
   run: RunView;
+  summary: string;
+  finishedTime?: string;
   onPrepareRetry?: () => void;
   composerHasDraft?: boolean;
 }) {
@@ -60,117 +67,157 @@ export function RunDiagnostics({
         <Dialog.Portal>
           <Dialog.Backdrop />
           <Dialog.Popup className="run-diagnostics" finalFocus={trigger}>
-            <Dialog.Title>{t("run.view_diagnostics")}</Dialog.Title>
-            <Dialog.Close
-              className="icon-button self-end"
-              aria-label={t("common.close")}
-            >
-              <Icon name="close" />
-            </Dialog.Close>
-            {modelError && (
-              <>
-                {terminal.cause !== "provider_failure" && (
-                  <p>{t("run.model_error.supplemental")}</p>
-                )}
-                <p className="model-error-message">
-                  {modelErrorMessageVisible(modelError)
-                    ? modelError.message
-                    : t("run.model_error.message_hidden")}
-                </p>
-                {modelError.truncated && (
-                  <p>{t("run.model_error.upstream_truncated")}</p>
-                )}
-                {modelError.hostRedacted && (
-                  <p>{t("run.model_error.host_redacted")}</p>
-                )}
-                {modelError.hostTruncated && (
-                  <p>{t("run.model_error.host_truncated")}</p>
-                )}
-              </>
-            )}
-            <p>
-              {t(
-                modelError
-                  ? terminal.diagnosticDisposition === "withheld"
-                    ? "run.model_error.diagnostic_withheld"
-                    : "run.model_error.diagnostic_absent"
-                  : terminal.diagnosticDisposition === "withheld"
-                    ? "run.provider_failure.diagnostic_withheld"
-                    : "run.provider_failure.diagnostic_absent",
-              )}
-            </p>
-            <dl className="task-facts">
-              <div>
-                <dt>{t("inspector.diagnostic_model")}</dt>
-                <dd>{run.execution.model}</dd>
-              </div>
-              <div>
-                <dt>{t("inspector.diagnostic_protocol")}</dt>
-                <dd>
-                  {t(
-                    `settings.custom_provider_protocol.${run.execution.protocol}`,
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt>{t("inspector.diagnostic_run")}</dt>
-                <dd>{run.id}</dd>
-              </div>
-              <div>
-                <dt>{t("inspector.diagnostic_code")}</dt>
-                <dd>
-                  <code>{terminal.cause ?? terminal.outcome}</code>
-                </dd>
-              </div>
-              {modelError && (
-                <>
-                  <div>
-                    <dt>{t("run.model_error.category_label")}</dt>
-                    <dd>
-                      {t(`run.model_error.category.${modelError.category}`)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{t("run.model_error.agent_run")}</dt>
-                    <dd>{modelError.agentRunId}</dd>
-                  </div>
-                  {(["code", "type", "requestId"] as const).map(
-                    (field) =>
-                      modelError[field] !== null && (
-                        <div key={field}>
-                          <dt>{t(`run.model_error.${field}`)}</dt>
-                          <dd>
-                            {modelError[field] || t("run.model_error.empty")}
-                          </dd>
-                        </div>
-                      ),
-                  )}
-                  {modelError.httpStatus !== null && (
-                    <div>
-                      <dt>HTTP</dt>
-                      <dd>{modelError.httpStatus}</dd>
-                    </div>
-                  )}
-                  <div>
-                    <dt>{t("run.model_error.attempts")}</dt>
-                    <dd>{modelError.attempts}</dd>
-                  </div>
-                  <div>
-                    <dt>{t("run.model_error.retry_label")}</dt>
-                    <dd>{t(`run.model_error.retry.${modelError.retry}`)}</dd>
-                  </div>
-                  {modelError.retryAfterMs !== null && (
-                    <div>
-                      <dt>{t("run.model_error.retry_after")}</dt>
-                      <dd>{modelError.retryAfterMs} ms</dd>
-                    </div>
-                  )}
-                </>
-              )}
-            </dl>
+            <div className="flex items-center justify-between gap-3">
+              <Dialog.Title>{t("run.view_diagnostics")}</Dialog.Title>
+              <Dialog.Close
+                className="icon-button"
+                aria-label={t("common.close")}
+              >
+                <Icon name="close" />
+              </Dialog.Close>
+            </div>
+            <Dialog.Description>{summary}</Dialog.Description>
+            <DiagnosticBody
+              run={run}
+              terminal={terminal}
+              finishedTime={finishedTime}
+            />
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>
+    </>
+  );
+}
+
+type Fact = [label: MessageId, value: string];
+
+function DiagnosticBody({
+  run,
+  terminal,
+  finishedTime,
+}: {
+  run: RunView;
+  terminal: NonNullable<RunView["terminal"]>;
+  finishedTime?: string;
+}) {
+  const { t } = useI18n();
+  const error = terminal.modelError;
+  const keyFacts: Fact[] = [
+    ["inspector.diagnostic_model", run.execution.model],
+    [
+      "run.diagnostics.finished",
+      finishedTime ?? t("run.diagnostics.unrecorded"),
+    ],
+  ];
+  if (error?.requestId)
+    keyFacts.push(["run.model_error.requestId", error.requestId]);
+  const technical: Fact[] = [];
+  if (error) {
+    technical.push([
+      "run.diagnostics.message",
+      modelErrorMessageVisible(error)
+        ? error.message
+        : t("run.model_error.message_hidden"),
+    ]);
+    technical.push([
+      "run.model_error.category_label",
+      t(`run.model_error.kind.${error.category}`),
+    ]);
+    if (error.httpStatus !== null)
+      technical.push(["run.diagnostics.http", String(error.httpStatus)]);
+    for (const field of ["code", "type"] as const) {
+      if (error[field] !== null)
+        technical.push([
+          `run.model_error.${field}`,
+          error[field] || t("run.model_error.empty"),
+        ]);
+    }
+    technical.push(
+      ["run.model_error.attempts", error.attempts],
+      [
+        "run.model_error.retry_label",
+        t(`run.model_error.retry.${error.retry}`),
+      ],
+    );
+    if (error.retryAfterMs !== null)
+      technical.push([
+        "run.model_error.retry_after",
+        `${error.retryAfterMs} ms`,
+      ]);
+  }
+  technical.push(
+    [
+      "inspector.diagnostic_protocol",
+      t(`settings.custom_provider_protocol.${run.execution.protocol}`),
+    ],
+    ["inspector.diagnostic_run", run.id],
+    ["inspector.diagnostic_code", terminal.cause ?? terminal.outcome],
+  );
+  const notes: string[] = [];
+  if (error?.truncated) notes.push(t("run.model_error.upstream_truncated"));
+  if (error?.hostRedacted) notes.push(t("run.model_error.host_redacted"));
+  if (error?.hostTruncated) notes.push(t("run.model_error.host_truncated"));
+  if (terminal.diagnosticDisposition === "withheld")
+    notes.push(
+      t(
+        error
+          ? "run.model_error.diagnostic_withheld"
+          : "run.provider_failure.diagnostic_withheld",
+      ),
+    );
+  if (error && terminal.cause !== "provider_failure")
+    notes.push(t("run.model_error.supplemental"));
+
+  function facts(rows: Fact[]) {
+    return (
+      <dl className="task-facts">
+        {rows.map(([label, value]) => {
+          const requestId = label === "run.model_error.requestId";
+          const block = requestId || label === "run.diagnostics.message";
+          return (
+            <div key={label} className={block ? "diagnostic-block" : undefined}>
+              <dt>{t(label)}</dt>
+              <dd dir="auto">{requestId ? <code>{value}</code> : value}</dd>
+            </div>
+          );
+        })}
+      </dl>
+    );
+  }
+
+  function copy() {
+    const rows: Fact[] = [...keyFacts, ...technical];
+    for (const note of notes) rows.push(["run.diagnostics.note", note]);
+    const lines = rows.flatMap(([label, value]) =>
+      value
+        .split(/\r\n|[\r\n]/)
+        .map((line) =>
+          t("run.diagnostics.line", { label: t(label), value: line }),
+        ),
+    );
+    return writePlainClipboard(lines.join("\n"));
+  }
+
+  return (
+    <>
+      {facts(keyFacts)}
+      <CopyButton
+        size="lg"
+        variant="secondary"
+        className="self-start"
+        copyLabel={t("run.diagnostics.copy")}
+        copiedLabel={t("copy.copied")}
+        failedLabel={t("copy.failed")}
+        onCopy={copy}
+      />
+      <DiagnosticDisclosure label={t("run.diagnostics.technical")}>
+        {facts(technical)}
+        {notes.map((note) => (
+          <p className="mt-2" key={note}>
+            {note}
+          </p>
+        ))}
+      </DiagnosticDisclosure>
     </>
   );
 }

@@ -2,13 +2,13 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
 import { runChild } from "./run-child-process.mjs";
-import { verifyStagedAgentCoreBundle } from "./verify-staged-agentcore-bundle.mjs";
+import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-const bundle = await verifyStagedAgentCoreBundle(repositoryRoot);
+const bundle = await resolveAgentCorePackage(repositoryRoot);
 const testFilter = process.env.LIFECYCLE_TEST_FILTER;
 const zigArguments = [
   "build",

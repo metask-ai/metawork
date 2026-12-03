@@ -1,4 +1,5 @@
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const image_container = @import("image_container");
 const file_target = @import("product_control_file_target");
@@ -346,7 +347,7 @@ const Job = struct {
                 else => return self.notRegular(),
             }
         }
-        var file = parent.openFile(self.lane.io, name, .{
+        const file = no_follow_file.open(parent, self.lane.io, name, .{
             .allow_directory = false,
             .follow_symlinks = false,
             .resolve_beneath = true,
@@ -355,7 +356,6 @@ const Job = struct {
             return .completed;
         };
         defer file.close(self.lane.io);
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
 
         const before = file.stat(self.lane.io) catch {
             self.state = .failed;

@@ -1133,6 +1133,7 @@ pub fn runtimeCreate(
     }
     std.debug.assert(config.?.enable_teams == 0);
     std.debug.assert(config.?.preview == 0);
+    std.debug.assert(config.?.progress_updates == 0);
     fake_core.lock();
     defer fake_core.unlock();
     fake_core.runtime_created += 1;

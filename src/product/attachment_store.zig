@@ -1,6 +1,7 @@
 //! Product-owned originals. Staging and accepted Task files share one private
 //! store so admission moves a file rather than copying a large attachment.
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 
 pub const Error = std.mem.Allocator.Error || error{ DirectoryUnavailable, ReadFailed, WriteFailed, UnsupportedType, FileChanged, FileTooLarge, DeleteFailed };
 /// Hex text of the 16 random bytes that name an owned file. It is the whole
@@ -131,7 +132,7 @@ pub const FileStore = struct {
     pub fn openWriter(self: *FileStore, value: File) Error!Writer {
         var buffer: [max_relative_bytes]u8 = undefined;
         const path = try relative(value, &buffer);
-        const file = positionalHandle(self.root.openFile(self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed);
+        const file = no_follow_file.open(self.root, self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
         return .{ .handle = file, .file = value };
     }
 
@@ -146,7 +147,7 @@ pub const FileStore = struct {
 
     pub fn finish(self: *FileStore, value: File) Error!void {
         var buffer: [max_relative_bytes]u8 = undefined;
-        const file = positionalHandle(self.root.openFile(self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed);
+        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
         defer file.close(self.io);
         const stat = file.stat(self.io) catch return error.WriteFailed;
         if (stat.kind != .file or stat.size != value.size) return error.FileChanged;
@@ -162,7 +163,7 @@ pub const FileStore = struct {
     }
 
     pub fn openSource(self: *FileStore, path: []const u8) Error!Source {
-        const source = positionalHandle(std.Io.Dir.openFileAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch return error.ReadFailed);
+        const source = no_follow_file.openAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch return error.ReadFailed;
         errdefer source.close(self.io);
         const stat = source.stat(self.io) catch return error.ReadFailed;
         if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
@@ -210,7 +211,7 @@ pub const FileStore = struct {
 
     pub fn read(self: *FileStore, value: File, offset: usize, bytes: []u8) Error!usize {
         var buffer: [max_relative_bytes]u8 = undefined;
-        const file = positionalHandle(self.root.openFile(self.io, try relative(value, &buffer), .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed);
+        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed;
         defer file.close(self.io);
         return file.readPositionalAll(self.io, bytes, offset) catch error.ReadFailed;
     }
@@ -277,14 +278,6 @@ pub const FileStore = struct {
         self.root.deleteTree(self.io, path) catch {};
     }
 };
-
-// Windows no-follow opens use asynchronous handles. Reflect that mode in the
-// owned File so std.Io waits for pending positional operations correctly.
-fn positionalHandle(opened: std.Io.File) std.Io.File {
-    var file = opened;
-    if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
-    return file;
-}
 
 fn directoryPermissions() std.Io.File.Permissions {
     return if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700);

@@ -25,7 +25,7 @@ import { Textarea } from "../../components/ui/textarea.tsx";
 import { TimePicker } from "../../components/ui/time-picker.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { cn, controlFocus } from "../../components/ui/utils.ts";
-import { useI18n } from "../../i18n/context.ts";
+import { type MessageId, useI18n } from "../../i18n/context.ts";
 import { persistenceRecoveryErrorMessageId } from "../../i18n/persistence-recovery.ts";
 import { BridgeCommandTimeoutError } from "../../bridge/client.ts";
 
@@ -256,6 +256,55 @@ function formatTime(
   }).format(new Date(Number(unixSeconds) * 1000));
 }
 
+function isActiveOccurrence(
+  occurrence?: ScheduledTaskView["occurrences"][number],
+) {
+  return (
+    occurrence?.taskOutcome === null &&
+    (occurrence.result === "claimed" || occurrence.result === "submitted")
+  );
+}
+
+function runNowErrorMessageId(error: unknown): MessageId {
+  switch (error instanceof Error ? error.message : error) {
+    case "TaskBusy":
+      return "scheduled.reason.previous_task_running";
+    case "ExecutionUnavailable":
+    case "ExecutionGenerationMismatch":
+    case "ModelSelectionChanged":
+    case "BindingEpochMismatch":
+      return "scheduled.reason.execution_changed";
+    case "BridgeStopping":
+    case "ExecutorShuttingDown":
+      return "scheduled.reason.shutting_down";
+    case "BridgeCallbackCapacity":
+    case "ScheduledOccurrenceCapacity":
+    case "TaskCapacity":
+    case "WorkspaceCapacity":
+    case "SessionCapacity":
+    case "RunCapacity":
+    case "RunGenerationExhausted":
+    case "ProjectionCapacity":
+    case "QueueFull":
+    case "OutOfMemory":
+      return "scheduled.reason.capacity_reached";
+    case "ScheduleTimerUnavailable":
+      return "scheduled.reason.timer_unavailable";
+    case "WorkspaceUnavailable":
+    case "InvalidWorkspace":
+    case "UnknownWorkspace":
+    case "WorkspaceIdentityUntrusted":
+    case "WorkspaceRemovalInProgress":
+      return "scheduled.reason.workspace_unavailable";
+    case "ScheduledTaskPersistenceUnavailable":
+    case "ScheduledTaskPersistenceFailed":
+    case "TaskPersistenceFailed":
+      return "scheduled.reason.persistence_failed";
+    default:
+      return "scheduled.error";
+  }
+}
+
 export function ScheduledTasksPage({
   snapshot,
   disabled,
@@ -472,7 +521,10 @@ export function ScheduledTasksPage({
     }
   }
 
-  async function action(run: () => Promise<unknown>) {
+  async function action(
+    run: () => Promise<unknown>,
+    errorMessageId?: (error: unknown) => MessageId,
+  ) {
     setBusy(true);
     setError(null);
     try {
@@ -482,7 +534,7 @@ export function ScheduledTasksPage({
         t(
           caught instanceof BridgeCommandTimeoutError
             ? "scheduled.timeout"
-            : "scheduled.error",
+            : (errorMessageId?.(caught) ?? "scheduled.error"),
         ),
       );
     } finally {
@@ -545,6 +597,12 @@ export function ScheduledTasksPage({
   ) {
     if (occurrence.reason === "permission_required")
       return t("cause.permission_required");
+    if (isActiveOccurrence(occurrence))
+      return t(
+        occurrence.result === "claimed"
+          ? "scheduled.occurrence.starting"
+          : "scheduled.occurrence.running",
+      );
     if (occurrence.taskOutcome === "completed")
       return t("scheduled.occurrence.completed");
     if (occurrence.taskOutcome === "unavailable")
@@ -557,13 +615,9 @@ export function ScheduledTasksPage({
     if (occurrence.taskOutcome === "interrupted")
       return t("scheduled.occurrence.interrupted");
     if (occurrence.taskOutcome) return t("scheduled.occurrence.failed");
-    if (occurrence.result === "submitted")
-      return t("scheduled.occurrence.running");
     if (occurrence.result === "skipped")
       return t("scheduled.occurrence.skipped");
-    if (occurrence.result === "rejected")
-      return t("scheduled.occurrence.rejected");
-    return t("scheduled.occurrence.starting");
+    return t("scheduled.occurrence.rejected");
   }
 
   function occurrenceLinkLabel(
@@ -682,6 +736,13 @@ export function ScheduledTasksPage({
                     <ul className="scheduled-list" aria-label={group.label}>
                       {group.tasks.map((task) => {
                         const latestOccurrence = task.occurrences.at(-1);
+                        const previousTaskRunning =
+                          isActiveOccurrence(latestOccurrence);
+                        const runNowLabel = t(
+                          previousTaskRunning
+                            ? "scheduled.reason.previous_task_running"
+                            : "scheduled.run_now",
+                        );
                         // The note replaces a next run that would not happen.
                         const admissionText = admissionNote(task);
                         const nextRun =
@@ -785,12 +846,13 @@ export function ScheduledTasksPage({
                                 type="button"
                                 variant="ghost"
                                 size="icon"
-                                className="size-8 text-base text-(--ui-content-muted)"
-                                aria-label={t("scheduled.run_now")}
-                                title={t("scheduled.run_now")}
+                                className="size-8 text-base text-(--ui-content-muted) disabled:opacity-50"
+                                aria-label={runNowLabel}
+                                title={runNowLabel}
                                 disabled={
                                   disabled ||
                                   busy ||
+                                  previousTaskRunning ||
                                   task.health === "needs_attention"
                                 }
                                 onClick={() =>
@@ -800,7 +862,7 @@ export function ScheduledTasksPage({
                                       task.epoch,
                                     );
                                     onOpenTask(result.taskId);
-                                  })
+                                  }, runNowErrorMessageId)
                                 }
                               >
                                 <Icon name="play" />

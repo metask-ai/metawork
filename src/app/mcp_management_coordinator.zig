@@ -1473,7 +1473,7 @@ pub const Coordinator = struct {
         };
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
             changed = (self.control.observeMcpProcess(slot.snapshot()) catch |err| failed: {
-                std.log.warn("MCP process observation unavailable: {s}", .{@errorName(err)});
+                std.log.scoped(.metawork).warn("MCP process observation unavailable: {s}", .{@errorName(err)});
                 break :failed false;
             }) or changed;
         };
@@ -1483,7 +1483,7 @@ pub const Coordinator = struct {
                 apply_job.join();
                 if (!self.stopping) for (apply_job.processes.slots) |slot| {
                     _ = self.control.observeMcpProcess(slot.snapshot()) catch |err| {
-                        std.log.warn("MCP process observation unavailable: {s}", .{@errorName(err)});
+                        std.log.scoped(.metawork).warn("MCP process observation unavailable: {s}", .{@errorName(err)});
                     };
                 };
                 switch (apply_job.result) {

@@ -12,13 +12,14 @@
 | 产品对象、能力是否存在、用户可观察行为与范围 | [产品需求](docs/requirements.md) |
 | 已开放能力的 UI、交互、视觉、响应式与呈现 gate | [UI 设计规范](docs/ui-design.md) |
 | 顶层 owner、依赖原则、进程、故障域与安全边界 | [高层架构](docs/architecture.md) |
+| 运行日志格式、隐私、保留与进程关联 | [日志合同](docs/logging.md) |
 | Product 跨对象事务、并发、恢复及其与 Agent 的协作 | [Product 架构](docs/product-architecture.md) |
 | Account 状态、事务、Metask 合同、持久化、并发与恢复 | [Account 架构](docs/account-architecture.md) |
 | Renderer Bridge wire、command、event、Snapshot 与 transport 语义 | [Renderer Bridge 合同](docs/renderer-bridge-contract.md) |
 | module root、目录 owner 与代码依赖映射 | [工程结构与所有权](docs/project-structure.md) |
 | MetaWork 对 AgentCore Session、工具、Skill、Permission 与生命周期的产品消费 | [AgentCore 集成契约](docs/agentcore-integration.md) |
 | AgentCore binary ABI 与 bundle 接受语义 | [AgentCore ABI v1 合同](docs/agentcore-abi-v1.md) |
-| AgentCore target-specific exact artifact identity | `build_support/agentcore-bundle.*.lock.json` |
+| AgentCore target-specific exact artifact identity | `package-lock.json` |
 | Agent-owned Completion、Provider codec、Transport 与取消 | [Completion 架构](docs/completion-architecture.md) |
 | Storage SQL contract、backend、limits、migration 与 lifecycle | [Storage 架构](docs/storage-architecture.md) |
 | 跨平台发布顺序、正式产物交付与更新清单发布 | [发布流程](docs/release.md) |
@@ -71,4 +72,4 @@
 - lifecycle、真实 ProductDelivery 或 AgentCore 调用链：运行对应 lifecycle/vertical；只有存在独立平台失败模式时才追加平台验证。
 - 不因修改 `build.zig`、脚本名或 lock 路径机械扩大平台矩阵；若错误会在下一次 build/test 中平台无差异地 fail closed，当前平台验证即可。
 
-标准命令、平台矩阵和长期证据规则以 [验证规范](docs/validation.md) 为准。缺少 canonical staged bundle 时必须明确失败，不能跳过 AgentCore 用例后报告成功。
+标准命令、平台矩阵和长期证据规则以 [验证规范](docs/validation.md) 为准。缺少目标的 AgentCore npm 平台包 时必须明确失败，不能跳过 AgentCore 用例后报告成功。

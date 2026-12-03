@@ -1313,7 +1313,7 @@ test("Task creation can request a project for the chosen directory with the shar
     projectId: null,
     bindingEpoch: null,
     mcpAuthority: null,
-    reason: "project_capacity",
+    reason: "workspace_changed",
   };
   assert.deepEqual(await create(), result);
 });

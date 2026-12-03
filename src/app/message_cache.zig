@@ -78,13 +78,13 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, directory: []const u8) ?Op
         // the environment's: a new file in the same place would meet it
         // again, so the file stays.
         error.Corrupt, error.MigrationMismatch => {
-            std.log.warn("inbox cache open failed: {s}; setting the file aside", .{@errorName(err)});
+            std.log.scoped(.metawork).warn("inbox cache open failed: {s}; setting the file aside", .{@errorName(err)});
             quarantine(io, allocator, path) catch return openMemory(io, allocator);
             const database = sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch return openMemory(io, allocator);
             return .{ .database = database, .storage = .persistent };
         },
         else => {
-            std.log.warn("inbox cache open failed: {s}; keeping this run in memory", .{@errorName(err)});
+            std.log.scoped(.metawork).warn("inbox cache open failed: {s}; keeping this run in memory", .{@errorName(err)});
             return openMemory(io, allocator);
         },
     }

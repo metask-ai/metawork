@@ -5,6 +5,7 @@
 //! bounded streaming Writer; descriptors never contain physical paths.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub const digest_bytes = 32;
@@ -143,7 +144,8 @@ pub const FileStore = struct {
         defer task_dir.close(self.io);
         var blob_name_storage: [128]u8 = undefined;
         const blob_name = try blobName(identity.generation, identity.digest, &blob_name_storage);
-        var file = task_dir.openFile(
+        const file = no_follow_file.open(
+            task_dir,
             self.io,
             blob_name,
             .{ .follow_symlinks = false },
@@ -151,7 +153,6 @@ pub const FileStore = struct {
             error.FileNotFound => return error.BlobMissing,
             else => return error.WriteFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         errdefer file.close(self.io);
         const length = file.length(self.io) catch return error.WriteFailed;
         if (length != identity.byte_size) return error.BlobMismatch;

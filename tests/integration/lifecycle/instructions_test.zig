@@ -165,7 +165,6 @@ const Rig = struct {
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 2,
-            .max_workspaces = 2,
             .max_runs_per_task = 5,
         }, configuration);
         errdefer self.control.deinit();

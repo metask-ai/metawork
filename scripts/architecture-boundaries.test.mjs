@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { agentCoreLocation } from "./agentcore-package.mjs";
+import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -110,6 +111,103 @@ function filesWithExtensions(directory, extensions) {
 
 const zigFiles = (directory) => filesWithExtensions(directory, [".zig"]);
 
+test("nonblocking file flags come from matching open handles", () => {
+  // Each exception identifies both the value being flagged and where that
+  // same value came from. Check the opening evidence in the enclosing Zig
+  // declaration before exempting a single assignment from the general ban.
+  const allowed = new Map([
+    [
+      "src/app/mcp_platform.zig",
+      {
+        assignment:
+          "connection.stderr = .{ .handle = pipe[0], .flags = .{ .nonblocking = true } };",
+        // windowsCreatePipe returns { server, client }. Only pipe[0] is async.
+        opened:
+          /^    const pipe = try threaded\.windowsCreatePipe\(\.\{\s*\.server = \.\{ \.attributes = \.\{[^{}]*\}, \.mode = \.\{ \.IO = \.ASYNCHRONOUS \} \},/m,
+        requirement:
+          "pipe[0] requires windowsCreatePipe to open the server end with .IO = .ASYNCHRONOUS",
+      },
+    ],
+    [
+      "src/product/instructions/handle.zig",
+      {
+        assignment:
+          "return .{ .handle = fd, .flags = .{ .nonblocking = true } };",
+        opened:
+          /\n    flags\.NONBLOCK = true;\s*const fd = posix\.openat\(posix\.AT\.FDCWD, path, flags, 0\) catch \|err\| return switch \(err\) \{[^{}]*\};\s*$/,
+        requirement: "fd requires openat to receive O_NONBLOCK",
+      },
+    ],
+    [
+      "src/foundation/http/idle_probe.zig",
+      {
+        assignment:
+          ".file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },",
+        // std.Io opens Windows net.Socket endpoints with asynchronous AFD I/O.
+        opened:
+          /^fn probeSocket\(io: Io, socket: Io\.net\.Socket\) Outcome \{\s*if \(builtin\.os\.tag != \.windows\) return probePeek\(io, socket\);/m,
+        checkCallers(source) {
+          // This private probe borrows the HTTP connection's socket or the
+          // client returned by the loopback fixture's connect operation.
+          let otherCalls = source.replaceAll(
+            "probeSocket(io, connection.stream_reader.stream.socket)",
+            "",
+          );
+          if (
+            /const client = try listener\.socket\.address\.connect\(io, \.\{ \.mode = \.stream \}\);\s*errdefer client\.close\(io\);\s*return \.\{ \.listener = listener, \.client = client,/.test(
+              source,
+            )
+          ) {
+            otherCalls = otherCalls.replaceAll(
+              "probeSocket(io, pair.client.socket)",
+              "",
+            );
+          }
+          assert.ok(
+            !/(?<!fn )\bprobeSocket\b/.test(otherCalls),
+            "AFD polling requires a socket from the HTTP connection or the loopback connect",
+          );
+        },
+        requirement:
+          "AFD polling requires the handle of the supplied std.Io.net.Socket",
+      },
+    ],
+    [
+      "src/product/no_follow_file.zig",
+      {
+        assignment:
+          "if (builtin.os.tag == .windows) file.flags.nonblocking = true;",
+        opened:
+          /if \(options\.follow_symlinks\) @compileError\("[^"]*"\);\s*var file = try dir\.openFile\(io, path, options\);\s*$/,
+        requirement:
+          "file requires openFile with the checked no-follow options",
+      },
+    ],
+  ]);
+  const files = [
+    "build.zig",
+    ...["src/", "tests/", "build_support/", "scripts/"].flatMap(zigFiles),
+  ];
+  for (const file of files) {
+    const source = read(file).replace(/^[ \t]*\/\/.*$/gm, "");
+    const rule = allowed.get(file);
+    const remaining = rule
+      ? source.replace(rule.assignment, (_, index) => {
+          // zig fmt puts the closing brace of a top-level declaration in column 1.
+          const start = source.lastIndexOf("\n}", index);
+          const before = source.slice(start < 0 ? 0 : start + 2, index);
+          assert.ok(rule.opened.test(before), `${file}: ${rule.requirement}`);
+          rule.checkCallers?.(source);
+          return "";
+        })
+      : source;
+    assert.ok(
+      !/\.\s*nonblocking\s*=(?!=)(?!\s*false\s*[,;}])/.test(remaining),
+      `${file}: open the file through no_follow_file before using nonblocking I/O`,
+    );
+  }
+});
+
 function assertNoImports(files, forbidden) {
   for (const file of files) {
     const source = read(file);
@@ -212,6 +310,7 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
   "metawork_oauth_loopback",
@@ -219,6 +318,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
   "metawork_oauth_loopback_transport",
@@ -564,7 +664,7 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
     "src/app/inbox_http_transport.zig",
   ]) {
     for (const call of read(file).matchAll(
-      /std\.log\.\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
+      /std\.log\.(?:scoped\(\.\w+\)\.)?\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
     )) {
       logs += 1;
       for (const argument of call[1].split(",").map((part) => part.trim()))
@@ -3331,7 +3431,7 @@ test("AgentCore SDK access is restricted to Agent modules and the test fixture",
 
   const build = read("build.zig");
   const bundleVerifier = read("build_support/agentcore_bundle.zig");
-  const bundlePolicy = read("scripts/agentcore-bundle.mjs");
+  const bundlePolicy = read("scripts/agentcore-package.mjs");
   const receivers = [
     ...build.matchAll(
       /\b([A-Za-z_]\w*)\s*\.\s*addImport\s*\(\s*"metask_agentcore"\s*,/g,
@@ -3375,115 +3475,37 @@ test("AgentCore SDK access is restricted to Agent modules and the test fixture",
       /(?:aarch64|x86_64)-windows-gnu|windows-gnullvm/,
     );
   }
-  // The bundles are no longer Zig package dependencies, so the manifest pins
-  // the directory rather than four package paths. Per-target coverage is
-  // asserted on the verifier and the bundle policy below.
-  assert.match(buildManifest, /\.agentcore\/bundles/);
-  assert.match(build, /\.agentcore\/bundles/);
-  assert.doesNotMatch(build, /\.agentcore\/bundle(?:["/])/);
-  for (const file of filesWithExtensions("scripts/", [".mjs"]).filter(
-    (path) => !path.endsWith(".test.mjs"),
-  )) {
-    assert.doesNotMatch(
-      read(file),
-      /\.agentcore(?:\/|["'],\s*["'])bundle(?:\/|["'])/u,
-      `${file} references the retired single-bundle path`,
-    );
-  }
-  for (const [target, lock] of [
-    ["aarch64-windows-msvc", "agentcore-bundle.windows-aarch64.lock.json"],
-    ["x86_64-windows-msvc", "agentcore-bundle.windows-x86_64.lock.json"],
-    ["aarch64-macos", "agentcore-bundle.macos-aarch64.lock.json"],
-    ["x86_64-macos", "agentcore-bundle.macos-x86_64.lock.json"],
-  ]) {
-    assert.ok(bundleVerifier.includes(target));
-    assert.ok(bundleVerifier.includes(lock));
-    assert.ok(bundlePolicy.includes(target));
-    assert.ok(bundlePolicy.includes(lock));
-  }
 });
 
 test("the locked AgentCore bindings assemble the module build.zig replicates", () => {
-  // The bundle's own Zig package attaches the static archive to the module it
-  // exports, which puts that archive on the link line of every compilation
-  // that needs only the ABI declarations or the JSON codec. `wireAgentCore`
-  // composes the same module itself, from the same checksum-pinned sources, so
-  // the archive can belong to `agent_session` alone -- the one module that
-  // reaches the ABI entry point. That replication is the only place MetaWork
-  // encodes the bundle's internal module layout, so it is the only place that
-  // drifts when upstream changes that layout.
-  //
-  // The digest below is `bindings/zig/build.zig` as every locked bundle pins
-  // it. When it moves, re-read that file, make `wireAgentCore` match it, then
-  // update this expectation.
-  const bindingsDigest =
-    "7e60bab1cac9f30f5fcfb7ab800342f85954176da75ea10ba510ffd486c5b3ce";
-  const bindingsPath = "bindings/zig/build.zig";
-  const drift = `${bindingsPath} no longer assembles the module build.zig replicates: three sources src/types.zig, src/protocol.zig and src/root.zig behind the import names metask_agentcore_types and metask_agentcore_protocol, with the archive attached to the exported metask_agentcore module. Re-read the bundle's ${bindingsPath}, update wireAgentCore in build.zig to match it, then update this test.`;
-
-  // Every target, from the locks alone: the bundles themselves are not in the
-  // repository, and all four pin this file to one digest because the file is
-  // target-independent.
-  const locks = [
-    ["aarch64-macos", "build_support/agentcore-bundle.macos-aarch64.lock.json"],
-    ["x86_64-macos", "build_support/agentcore-bundle.macos-x86_64.lock.json"],
-    [
-      "aarch64-windows-msvc",
-      "build_support/agentcore-bundle.windows-aarch64.lock.json",
-    ],
-    [
-      "x86_64-windows-msvc",
-      "build_support/agentcore-bundle.windows-x86_64.lock.json",
-    ],
-  ];
-  for (const [target, lockPath] of locks) {
-    const entry = JSON.parse(read(lockPath)).files.find(
-      (file) => file.path === bindingsPath,
-    );
-    assert.ok(entry, `${target}: the lock does not pin ${bindingsPath}`);
-    assert.equal(entry.sha256, bindingsDigest, `${target}: ${drift}`);
-  }
-
-  // Where a bundle is staged, the digest's meaning is checked rather than
-  // assumed. A build that runs the Zig graph at all has one staged.
-  let staged = 0;
-  for (const [target] of locks) {
-    const path = `.agentcore/bundles/${target}/${bindingsPath}`;
-    if (!existsSync(new URL(path, root))) continue;
-    staged += 1;
-    const source = read(path);
-    assert.equal(
-      createHash("sha256").update(source).digest("hex"),
-      bindingsDigest,
-      `${target}: staged ${bindingsPath} does not match the digest its lock pins`,
-    );
-    const sources = [
-      ...source.matchAll(/\.root_source_file = b\.path\("([^"]+)"\)/g),
-    ]
-      .map((match) => match[1])
-      .sort();
-    assert.deepEqual(
-      sources,
-      ["src/protocol.zig", "src/root.zig", "src/types.zig"],
-      `${target}: ${drift}`,
-    );
-    const imports = [...source.matchAll(/\bmodule\.addImport\("([^"]+)"/g)]
-      .map((match) => match[1])
-      .sort();
-    assert.deepEqual(
-      imports,
-      ["metask_agentcore_protocol", "metask_agentcore_types"],
-      `${target}: ${drift}`,
-    );
-    assert.match(source, /b\.addModule\("metask_agentcore", \.\{/, drift);
-    assert.match(source, /\bmodule\.addObjectFile\(/, drift);
-  }
-  // Not asserted: that a bundle is staged at all. The bundles are gitignored,
-  // so a checkout that has not staged one still runs the lock assertions
-  // above, which is what carries the pin.
-  void staged;
-
-  // And our side names the same three sources and two import names.
+  const { root: packageRoot, id: target } = agentCoreLocation(
+    fileURLToPath(root),
+  );
+  const drift = "Review wireAgentCore against the installed SDK module graph";
+  const source = readFileSync(
+    join(packageRoot, "bindings/zig/build.zig"),
+    "utf8",
+  );
+  const sources = [
+    ...source.matchAll(/\.root_source_file = b\.path\("([^"]+)"\)/g),
+  ]
+    .map((match) => match[1])
+    .sort();
+  assert.deepEqual(
+    sources,
+    ["src/protocol.zig", "src/root.zig", "src/types.zig"],
+    `${target}: ${drift}`,
+  );
+  const imports = [...source.matchAll(/\bmodule\.addImport\("([^"]+)"/g)]
+    .map((match) => match[1])
+    .sort();
+  assert.deepEqual(
+    imports,
+    ["metask_agentcore_protocol", "metask_agentcore_types"],
+    `${target}: ${drift}`,
+  );
+  assert.match(source, /b\.addModule\("metask_agentcore", \.\{/, drift);
+  assert.match(source, /\bmodule\.addObjectFile\(/, drift); // And our side names the same three sources and two import names.
   const build = read("build.zig");
   const opens = build.indexOf("const sdk_types = b.createModule(");
   const closes = build.indexOf("sdk.link_libc = bundle.link_libc;");
@@ -3616,6 +3638,30 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
+test("only Application adapts raw legacy fields into the logging sink", () => {
+  const owner = "src/app/logging.zig";
+  const files = [...zigFiles("src/"), ...zigFiles("tests/")];
+  for (const pattern of [
+    /\bFields\s*\.\s*legacy\b|\.\s*legacy\s*\(/,
+    /\.\s*submitLegacy\b/,
+  ]) {
+    assert.deepEqual(
+      files.filter((file) => pattern.test(read(file))),
+      [owner],
+    );
+  }
+  assert.deepEqual(
+    files.filter((file) => /\.emit_log_fn\b/.test(read(file))).sort(),
+    ["src/foundation/log/contract.zig", "src/foundation/log/engine.zig"],
+  );
+  const contract = read("src/foundation/log/contract.zig");
+  assert.doesNotMatch(contract, /\bpub\s+fn\s+submit\s*\(|^\s*submit\s*:/m);
+  assert.match(
+    contract,
+    /pub fn record\(self: Sink, level: Level, comptime event: Event,/,
+  );
+});
+
 test("Native compatibility seams have exact owners and symbol allowlists", () => {
   const compatFiles = zigFiles("src/native_sdk_compat/");
   const compatSource = compatFiles.map(read).join("\n");
@@ -3663,6 +3709,20 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
       read(file).includes('@import("metawork_output_browser_handoff")'),
     ),
     ["src/app/platform.zig"],
+  );
+  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
+  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
+    "CoTaskMemFree",
+    "FreeLibrary",
+    "GetProcAddress",
+    "GetUserPreferredUILanguages",
+    "LoadLibraryExW",
+  ]);
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("windows_logging")'),
+    ),
+    ["src/app/logging.zig"],
   );
   const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";

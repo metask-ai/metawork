@@ -4,7 +4,7 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
 
-// The desktop, Product, persistence, OS timer and staged Core are real. Only
+// The desktop, Product, persistence, OS timer and installed Core are real. Only
 // Provider replies are scripted; this does not measure model output quality.
 export async function runScheduledTasksVertical({
   invoke,

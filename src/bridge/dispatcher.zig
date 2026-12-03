@@ -113,6 +113,7 @@ pub const Platform = struct {
         ?*anyopaque,
         *const notification_text.Table,
     ) void = ignoreNotificationText,
+    display_language_fn: ?*const fn (?*anyopaque, notification_text.Locale) void = null,
     open_external_url_fn: *const fn (
         ?*anyopaque,
         []const u8,
@@ -381,6 +382,7 @@ pub const Dispatcher = struct {
     registered_async_handlers: [async_product_handler_count]native_sdk.bridge.AsyncHandler = undefined,
     preview_in_flight: [max_preview_in_flight]PreviewInFlight = @splat(.{}),
     next_preview_completion_id: u64 = 1,
+    renderer_locale: ?notification_text.Locale = null,
     preview_high_water: u64 = 0,
     preview_grants: [product_control.max_file_preview_media]?PreviewGrant = @splat(null),
     preview_timer_armed: bool = false,
@@ -865,11 +867,14 @@ pub const Dispatcher = struct {
         self.invalidateSkillPreparation();
         self.releaseAllAttachmentGrants();
         try self.platform.wake_fn(self.platform.context);
-        return std.fmt.bufPrint(
+        const response = try std.fmt.bufPrint(
             output,
             "{{\"accepted\":true,\"contractId\":\"{s}\",\"contractRevision\":{d},\"generation\":\"{d}\",\"error\":null,\"attachmentInput\":{{\"mode\":\"{s}\",\"maxChunkBytes\":\"{d}\"}}}}",
             .{ commands.contract_id, commands.contract_revision, generation, @tagName(self.platform.attachment_input), attachment_chunk_bytes },
         );
+        // Notification texts can arrive during bootstrap, before this connection.
+        if (self.renderer_locale) |locale| self.reportDisplayLanguage(locale);
+        return response;
     }
 
     fn disconnectEvents(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -1226,6 +1231,10 @@ pub const Dispatcher = struct {
     /// Installs the Renderer's localized notification strings. Admitted on
     /// the bootstrap window like the other presentation bindings: the Host
     /// must be able to label a banner before the Product event stream opens.
+    fn reportDisplayLanguage(self: *Dispatcher, locale: notification_text.Locale) void {
+        if (self.platform.display_language_fn) |report| report(self.platform.context, locale);
+    }
+
     fn registerNotificationText(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -1250,6 +1259,12 @@ pub const Dispatcher = struct {
         const table = notification_text.decode(parsed.value) orelse
             return error.InvalidBridgePayload;
         self.platform.register_notification_text_fn(self.platform.context, &table);
+        if (table.locale) |locale| {
+            if (locale != self.renderer_locale) {
+                self.renderer_locale = locale;
+                if (self.delivery.connectedWindow() == invocation.source.window_id) self.reportDisplayLanguage(locale);
+            }
+        }
         return std.fmt.bufPrint(output, "{{\"registered\":{d}}}", .{notification_text.Slot.count});
     }
 
@@ -3885,7 +3900,7 @@ pub const Dispatcher = struct {
 
     fn workspaceOpenFailed(comptime reason: []const u8, err: anyerror) []const u8 {
         // Workspace roots are user paths; the reason and error name are enough.
-        std.log.warn("workspace directory open failed: reason=" ++ reason ++ " error={s}", .{@errorName(err)});
+        std.log.scoped(.metawork).warn("workspace directory open failed: reason=" ++ reason ++ " error={s}", .{@errorName(err)});
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
     }
 
@@ -6340,7 +6355,7 @@ pub const Dispatcher = struct {
 
     fn notifyCommitted(self: *Dispatcher) void {
         self.platform.wake_fn(self.platform.context) catch |err|
-            std.log.warn("committed Workbench mutation could not schedule a UI wake: {s}", .{
+            std.log.scoped(.metawork).warn("committed Workbench mutation could not schedule a UI wake: {s}", .{
                 @errorName(err),
             });
     }
@@ -6473,7 +6488,6 @@ fn taskCreateRejection(err: anyerror) ?[]const u8 {
         error.TaskPersistenceUnavailable, error.TaskPersistenceFailed => "history_unavailable",
         error.InvalidWorkspace => "workspace_unavailable",
         error.ProjectUnavailable => "project_unavailable",
-        error.ProjectCapacity => "project_capacity",
         error.WorkspaceEpochMismatch => "workspace_changed",
         error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
         error.WorkspaceRemovalInProgress => "workspace_removing",
@@ -8614,6 +8628,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         chrome_refresh_calls: usize = 0,
         chrome_control_calls: usize = 0,
         notification_text_calls: usize = 0,
+        reported_locales: std.ArrayList(notification_text.Locale) = .empty,
         notification_text: ?notification_text.Table = null,
         external_link_calls: usize = 0,
         external_link_error: ?anyerror = null,
@@ -8768,6 +8783,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return chromeEnvironment();
         }
 
+        fn reportLanguage(context: ?*anyopaque, locale: notification_text.Locale) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.reported_locales.append(std.testing.allocator, locale) catch unreachable;
+        }
+
         fn registerNotificationText(
             context: ?*anyopaque,
             table: *const notification_text.Table,
@@ -8887,6 +8907,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             .window_chrome_refresh_fn = Harness.refreshWindowChrome,
             .window_chrome_control_fn = Harness.controlWindowChrome,
             .register_notification_text_fn = Harness.registerNotificationText,
+            .display_language_fn = Harness.reportLanguage,
             .open_external_url_fn = Harness.openExternalUrl,
             .now_fn = Harness.now,
             .on_main_thread_fn = Harness.onMainThread,
@@ -8969,11 +8990,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // Notification text is a presentation binding like window chrome: a
     // complete table installs, and the Host answers with the slot count it
     // now holds.
-    const registered = native_dispatcher.dispatch(
-        "{\"id\":\"notification-text\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}",
-        source,
-        &response,
-    );
+    defer harness.reported_locales.deinit(std.testing.allocator);
+    const registration_prefix = "{\"id\":\"notification-text\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"locale\":\"";
+    const registration_slots = "\",\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}";
+    const registered = native_dispatcher.dispatch(registration_prefix ++ "zh-CN" ++ registration_slots, source, &response);
+    try std.testing.expectEqual(0, harness.reported_locales.items.len);
     try std.testing.expect(std.mem.indexOf(u8, registered, "\"registered\":8") != null);
     try std.testing.expectEqual(@as(usize, 1), harness.notification_text_calls);
     try std.testing.expectEqualStrings("任务已完成", harness.notification_text.?.get(.run_completed));
@@ -9102,6 +9123,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expect(dispatcher.connectedWindow() == source.window_id);
+    try std.testing.expectEqualSlices(notification_text.Locale, &.{.@"zh-CN"}, harness.reported_locales.items);
+    for ([_][]const u8{ registration_prefix ++ "zh-CN" ++ registration_slots, registration_prefix ++ "en-US" ++ registration_slots, registration_prefix ++ "en-US" ++ registration_slots }) |request|
+        _ = native_dispatcher.dispatch(request, source, &response);
+    try std.testing.expectEqualSlices(notification_text.Locale, &.{ .@"zh-CN", .@"en-US" }, harness.reported_locales.items);
+
     _ = native_dispatcher.dispatch(
         "{\"id\":\"reload-mismatch\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":2}}",
         source,
@@ -9120,6 +9146,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         source,
         &response,
     );
+    try std.testing.expectEqualSlices(notification_text.Locale, &.{ .@"zh-CN", .@"en-US", .@"en-US" }, harness.reported_locales.items);
     for ([_][]const u8{
         "{\"id\":\"update-extra\",\"command\":\"metawork.updates.check\",\"payload\":{\"url\":\"https://evil.test\"}}",
         "{\"id\":\"update-url\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"url\":\"https://evil.test\"}}",

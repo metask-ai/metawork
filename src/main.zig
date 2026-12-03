@@ -1,5 +1,6 @@
 const app = @import("metawork_app");
 
+pub const std_options = app.log_options;
 pub const panic = app.panic;
 pub const debug = app.debug;
 

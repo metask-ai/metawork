@@ -330,7 +330,6 @@ type MutationReason =
   | SendInputReason
   | TaskModelSelectionReason;
 function mutationReasonMessageId(reason: MutationReason): MessageId {
-  if (reason === "project_capacity") return "workspace.selection_capacity";
   return `mutation.reason.${reason}`;
 }
 type FileChangeDiffUiState =
@@ -408,7 +407,7 @@ function handoffInput(draft: ComposerDraft, handoff?: HandoffDraft) {
 }
 
 export default function App() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const inputRetryActions = useRef(new Set<string>());
   const [workbench, dispatchWorkbench] = useReducer(
     workbenchReducer,
@@ -2302,9 +2301,9 @@ export default function App() {
   useEffect(() => {
     if (!client.available()) return;
     client
-      .registerNotificationText(notificationTextRegistration(t))
+      .registerNotificationText({ ...notificationTextRegistration(t), locale })
       .catch(() => undefined);
-  }, [client, t]);
+  }, [client, locale, t]);
   useEffect(() => {
     if (!notificationTarget) return;
     if (BigInt(notificationTarget.generation) < BigInt(bridgeGeneration)) {
@@ -3270,8 +3269,7 @@ export default function App() {
         settleOperationFeedback(
           token,
           attentionStatus(
-            diagnostic === "WorkspaceDirectoryCapacity" ||
-              diagnostic === "WorkspaceCapacity"
+            diagnostic === "WorkspaceDirectoryCapacity"
               ? "workspace.directory_capacity"
               : "workspace.selection_failed",
             { scope: "workspace", workspaceId: null },
@@ -3320,11 +3318,9 @@ export default function App() {
       settleOperationFeedback(
         token,
         attentionStatus(
-          errorText(error) === "WorkspaceCapacity"
-            ? "workspace.selection_capacity"
-            : errorText(error) === "WorkspaceDirectoryCapacity"
-              ? "workspace.directory_capacity"
-              : "task.add_project_failed",
+          errorText(error) === "WorkspaceDirectoryCapacity"
+            ? "workspace.directory_capacity"
+            : "task.add_project_failed",
           { scope: "workspace", workspaceId: null },
         ),
       );
@@ -5600,9 +5596,7 @@ export default function App() {
                 )}
               </p>
               {workspaceSelectionFeedback.id !==
-                "workspace.selection_capacity" &&
-                workspaceSelectionFeedback.id !==
-                  "workspace.directory_capacity" &&
+                "workspace.directory_capacity" &&
                 workspaceSelectionFeedback.diagnostic && (
                   <details>
                     <summary>{t("feedback.details")}</summary>

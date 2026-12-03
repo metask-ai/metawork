@@ -2677,27 +2677,18 @@ test("working directories are selectable in a new task and have no settings sect
   await screen.findByRole("option", { name: "Open local folder" });
 });
 
-for (const [reason, message] of [
-  [
-    "WorkspaceCapacity",
-    "The project limit has been reached. Remove a project entry to add another.",
-  ],
-  [
-    "WorkspaceDirectoryCapacity",
-    "The working directory limit is reached. Choose a previously registered directory.",
-  ],
-]) {
-  test(`Add project explains ${reason} in the sidebar`, async (ctx) => {
-    const { user } = await renderApp(ctx);
-    ctx.mock.method(BridgeClient.prototype, "addProject", async () => {
-      throw new Error(reason);
-    });
-    const projects = within(screen.getByRole("region", { name: "Projects" }));
-    await user.click(projects.getByRole("button", { name: "Add project" }));
-    await projects.findByText(message);
-    assert.equal(
-      projects.queryByRole("button", { name: "Working directories" }),
-      null,
-    );
+test("Add project explains directory capacity in the sidebar", async (ctx) => {
+  const { user } = await renderApp(ctx);
+  ctx.mock.method(BridgeClient.prototype, "addProject", async () => {
+    throw new Error("WorkspaceDirectoryCapacity");
   });
-}
+  const projects = within(screen.getByRole("region", { name: "Projects" }));
+  await user.click(projects.getByRole("button", { name: "Add project" }));
+  await projects.findByText(
+    "The working directory limit is reached. Choose a previously registered directory.",
+  );
+  assert.equal(
+    projects.queryByRole("button", { name: "Working directories" }),
+    null,
+  );
+});

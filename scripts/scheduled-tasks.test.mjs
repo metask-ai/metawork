@@ -449,6 +449,49 @@ test("list actions run, pause, resume and open results without an overflow menu"
   ]);
 });
 
+test("Run now follows the latest occurrence even on a paused schedule", async (ctx) => {
+  const run = ctx.mock.fn(async () => ({ taskId: "51" }));
+  const element = (occurrences) =>
+    scheduledElement(
+      scheduleSnapshot({ enabled: false, health: "paused", occurrences }),
+      { onRunNow: run },
+      "zh-CN",
+    );
+  const previous = finishedOccurrence({
+    taskId: "2",
+    taskOutcome: null,
+    plannedAtUnixSeconds: "1799996400",
+    triggeredAtUnixSeconds: "1799996400",
+  });
+  const view = renderDom(element([]));
+  const user = userEvent.setup({ document });
+  for (const [result, taskOutcome, taskId, status, active] of [
+    ["claimed", null, null, "正在启动", true],
+    ["submitted", null, "3", "正在运行", true],
+    ["submitted", "completed", "3", "已完成", false],
+    ["skipped", null, previous.taskId, "已跳过", false],
+    ["rejected", null, null, "未能开始", false],
+  ]) {
+    const occurrence = finishedOccurrence({
+      result,
+      taskOutcome,
+      taskId,
+      reason: result === "skipped" ? "previous_task_running" : null,
+    });
+    view.rerender(
+      element(result === "skipped" ? [previous, occurrence] : [occurrence]),
+    );
+    assert.ok(screen.getByText(status));
+    const label = active ? "上一次任务仍在运行。" : "立即运行";
+    const button = screen.getByRole("button", { name: label });
+    assert.equal(button.title, label);
+    assert.equal(button.disabled, active);
+    const calls = run.mock.callCount();
+    await user.click(button);
+    assert.equal(run.mock.callCount(), calls + (active ? 0 : 1));
+  }
+});
+
 test("editing owns the task definition and deletion while the history icon shows records only", async () => {
   renderDom(scheduledElement(scheduleSnapshot()));
   const user = userEvent.setup({ document });
@@ -628,6 +671,47 @@ test("history stays compact and links each available real Task without managemen
   assert.equal(
     within(dialog).getAllByRole("button", { name: "Close" }).length,
     1,
+  );
+});
+
+test("Run now reports the Host rejection even when the list still looks runnable", async () => {
+  let rejection;
+  const fail = async () => {
+    throw new Error(rejection);
+  };
+  renderDom(
+    scheduledElement(
+      scheduleSnapshot(),
+      { onRunNow: fail, onSetEnabled: fail },
+      "zh-CN",
+    ),
+  );
+  const user = userEvent.setup({ document });
+  const run = screen.getByRole("button", { name: "立即运行" });
+  for (const [error, expected] of [
+    ["TaskBusy", "上一次任务仍在运行。"],
+    ["ExecutionGenerationMismatch", "模型或连接已变更，请编辑并确认。"],
+    ["ExecutionUnavailable", "模型或连接已变更，请编辑并确认。"],
+    ["ModelSelectionChanged", "模型或连接已变更，请编辑并确认。"],
+    ["ExecutorShuttingDown", "应用正在退出，请重新打开后编辑确认。"],
+    ["ScheduledOccurrenceCapacity", "运行容量不足，请释放容量后编辑确认。"],
+    ["QueueFull", "运行容量不足，请释放容量后编辑确认。"],
+    ["ScheduleTimerUnavailable", "后台计时不可用，请重新打开应用后编辑确认。"],
+    ["WorkspaceUnavailable", "自动工作区不可用，请检查设置后编辑确认。"],
+    [
+      "ScheduledTaskPersistenceFailed",
+      "运行记录未能保存，请先处理持久化错误。",
+    ],
+  ]) {
+    rejection = error;
+    await user.click(run);
+    assert.equal(screen.getByRole("alert").textContent, expected, error);
+  }
+  rejection = "TaskBusy";
+  await user.click(screen.getByRole("switch"));
+  assert.equal(
+    screen.getByRole("alert").textContent,
+    "MetaWork 无法完成这次定时任务操作。",
   );
 });
 

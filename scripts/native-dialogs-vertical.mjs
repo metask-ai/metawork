@@ -326,7 +326,7 @@ export async function runNativeDialogsVertical({
       "Cancel",
     );
     assert.equal(workspaceCancel.selected, false);
-    // Create a real delivered Output through the same staged Core used above.
+    // Create a real delivered Output through the same installed Core used above.
     provider.enqueue(
       toolSse("dialog-write", "dialog-write", "Write", {
         file_path: "dialog-output.txt",

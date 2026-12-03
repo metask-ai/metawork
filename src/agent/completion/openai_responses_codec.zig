@@ -18,11 +18,13 @@ pub fn encode(
         },
         .content = .{ .text = message.text, .parts = message.parts },
     };
+    const Reasoning = struct { effort: []const u8 = "none" };
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = config.model,
         .instructions = if (request.system.len != 0) request.system else @as(?[]const u8, null),
         .input = input,
         .max_output_tokens = request.max_output_tokens,
+        .reasoning = if (request.disable_reasoning) @as(?Reasoning, .{}) else null,
         .stream = false,
         .store = false,
     }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;

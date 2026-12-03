@@ -3,6 +3,7 @@
 //! credential material is resolved by a separate Host capability.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const mcp_http_protocol = @import("agent_mcp_http_protocol");
@@ -5883,14 +5884,13 @@ pub const FileStore = struct {
         name: []const u8,
         max_bytes: usize,
     ) FileStoreError!?[]u8 {
-        var file = self.dir.openFile(self.io, name, .{
+        const file = no_follow_file.open(self.dir, self.io, name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         defer file.close(self.io);
         const metadata = file.stat(self.io) catch return error.ReadFailed;
         if (metadata.kind != .file) return error.ReadFailed;
@@ -6006,12 +6006,11 @@ pub const FileStore = struct {
     }
 
     fn quarantineIntent(self: *FileStore, dir: std.Io.Dir) FileStoreError!?QuarantineIntent {
-        var file = dir.openFile(self.io, "intent", .{ .follow_symlinks = false, .resolve_beneath = true }) catch |err| switch (err) {
+        const file = no_follow_file.open(dir, self.io, "intent", .{ .follow_symlinks = false, .resolve_beneath = true }) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return error.ReadFailed,
         };
         defer file.close(self.io);
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         var bytes: [65]u8 = undefined;
         if ((file.length(self.io) catch return error.ReadFailed) != bytes.len) return error.ReadFailed;
         if ((file.readPositionalAll(self.io, &bytes, 0) catch return error.ReadFailed) != bytes.len) return error.ReadFailed;
@@ -6093,9 +6092,8 @@ pub const FileStore = struct {
     }
 
     fn hashFile(self: *FileStore, dir: std.Io.Dir, name: []const u8) FileStoreError![32]u8 {
-        var file = dir.openFile(self.io, name, .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed;
+        const file = no_follow_file.open(dir, self.io, name, .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed;
         defer file.close(self.io);
-        if (builtin.os.tag == .windows) file.flags.nonblocking = true;
         const length = file.length(self.io) catch return error.ReadFailed;
         if (length > (if (std.mem.eql(u8, name, transaction_file_name)) max_transaction_bytes else max_store_bytes)) return error.ReadFailed;
         var hash: Sha256 = .init(.{});

@@ -621,6 +621,12 @@ const ModelCapabilitiesWire = struct {
     citations: ?CapabilityWire = null,
     code_execution: ?CapabilityWire = null,
     structured_outputs: ?CapabilityWire = null,
+    reasoning: ?struct {
+        disable: ?struct {
+            supported: ?bool = null,
+            status: ?[]const u8 = null,
+        } = null,
+    } = null,
     thinking: ?struct {
         supported: ?bool = null,
         types: ?struct {
@@ -668,6 +674,9 @@ const ModelCapabilitiesWire = struct {
                 .clear_tool_uses_20250919 = false,
                 .compact_20260112 = false,
             },
+        };
+        if (self.reasoning) |reasoning| if (reasoning.disable) |disable| {
+            result.can_disable_reasoning = disable.supported == true and !std.mem.eql(u8, disable.status orelse "", "unknown");
         };
         if (self.thinking) |thinking| {
             result.thinking.supported = thinking.supported orelse false;
@@ -915,6 +924,23 @@ test "model declarations survive owned catalog copies and never leak into a repl
     parsed.entries = .empty;
     committed.replaceFromSession(&session);
     try std.testing.expectEqualDeep(contract.ModelMetadata{ .capabilities = (ModelCapabilitiesWire{}).projection() }, committed.modelViews()[0].metadata);
+}
+
+test "Metask reasoning control requires an explicit known disable capability" {
+    var session = CatalogSession.init(std.testing.allocator);
+    defer session.deinit();
+    try TestSupport.loadCatalogResponse(&session, "principal", "synthetic-token",
+        \\{"object":"list","has_more":false,"data":[
+        \\{"id":"yes","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"disable":{"supported":true}}}},
+        \\{"id":"no","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false}}}},
+        \\{"id":"unknown","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"disable":{"supported":true,"status":"unknown"}}}},
+        \\{"id":"absent","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}}}}]}
+    );
+    try std.testing.expect(session.modelFacts("yes").can_disable_reasoning);
+    for ([_][]const u8{ "no", "unknown", "absent" }) |id| {
+        try std.testing.expect(session.hasModel(id));
+        try std.testing.expect(!session.modelFacts(id).can_disable_reasoning);
+    }
 }
 
 test "Metask capabilities default to unsupported without coercion" {

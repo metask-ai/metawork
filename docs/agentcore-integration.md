@@ -170,7 +170,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 ### Host tools
 
-`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处，最多输出 1024 token。成功返回描述、模型名和 `truncated`。达到输出上限时保留已有正文并标记截断；只有推理而没有正文时返回 `service_failed`。两种情况均计入服务返回的用量。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
+`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处。成功返回描述、模型名和 `truncated`。生成触顶时保留已有正文并标记截断，正文为空时返回 `output_limit`。两种情况均计入服务返回的用量。请求预算、思考控制和服务失败分类见 [Completion 架构](completion-architecture.md)。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
 
 新建和恢复 Session 均显式传入同一 Host 固定规则，仅放行 `ViewImage`。首次恢复旧策略的 checkpoint 时，Core 可能报告 `degraded / policy_changed`。Product 通过 `restorePermission` 保留 Core 报告的恢复和失效计数。
 

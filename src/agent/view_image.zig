@@ -10,10 +10,11 @@ pub const schema =
 ;
 pub const Target = binding.ModelTarget;
 pub const Usage = completion.Usage;
-pub const Failure = enum { vision_unavailable, unsupported_format, size_limit, path_denied, service_failed, cancelled, invalid_arguments };
+pub const Failure = enum { vision_unavailable, unsupported_format, size_limit, path_denied, service_failed, cancelled, invalid_arguments, output_limit };
 pub const Read = union(enum) { image: completion.Image, failed: Failure };
 pub const Input = struct {
     target: Target,
+    can_disable_reasoning: bool = false,
     transport: completion.Transport,
     credential: media.CredentialReader,
     context: *anyopaque,
@@ -24,6 +25,22 @@ pub const Input = struct {
 pub const Outcome = union(enum) {
     described: struct { model: []const u8, description: []const u8, truncated: bool },
     failed: Failure,
+    completion_failed: completion.Failure,
+
+    pub fn jsonStringify(self: Outcome, json: *std.json.Stringify) std.json.Stringify.Error!void {
+        switch (self) {
+            .described => |description_result| try json.write(description_result),
+            .failed => |failure| if (failure == .invalid_arguments)
+                try json.write(.{ .status = failure, .hint = "Provide a nonempty string path and an optional string or null question, with no other fields." })
+            else
+                try json.write(.{ .status = failure }),
+            .completion_failed => |failure| switch (failure) {
+                .provider_rejected => |rejection| try json.write(.{ .status = @tagName(failure), .http_status = rejection.status, .category = rejection.category }),
+                .transport_failed => |stage| try json.write(.{ .status = @tagName(failure), .stage = stage }),
+                else => try json.write(.{ .status = @tagName(failure) }),
+            },
+        }
+    }
 };
 
 const Arguments = struct { path: []const u8, question: []const u8 };
@@ -61,20 +78,24 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
     defer std.crypto.secureZero(u8, &secret);
     const len = input.credential.read_fn(input.credential.context, &secret) orelse return .{ .failed = .vision_unavailable };
     if (len == 0 or len > secret.len) return .{ .failed = .vision_unavailable };
-    const client = completion.Completion.init(arena, input.transport, .{ .target = input.target, .credential = secret[0..len] }) catch return .{ .failed = .vision_unavailable };
+    const client = completion.Completion.init(arena, input.transport, .{ .target = input.target, .credential = secret[0..len] }) catch |err| return .{ .completion_failed = switch (err) {
+        error.InvalidConfig => .invalid_config,
+        error.OutOfMemory => .out_of_memory,
+    } };
     defer client.deinit();
     const parts = [_]completion.Part{ .{ .image = image }, .{ .text = if (args.question.len != 0) args.question else "Describe the image." } };
     const result = switch (client.complete(.{
         .system = "Answer the question about the image. Transcribe visible text verbatim. Say when a detail is uncertain.",
         .messages = &.{.{ .role = .user, .parts = &parts }},
-        .max_output_tokens = 1024,
+        .max_output_tokens = 8192,
+        .disable_reasoning = input.can_disable_reasoning,
         .connect_timeout_ms = 10_000,
     }, cancellation)) {
-        .failure => |failure| return .{ .failed = if (failure == .cancelled) .cancelled else .service_failed },
+        .failure => |failure| return .{ .completion_failed = failure },
         .result => |r| r,
     };
     usage.* = result.usage;
-    if (result.text.len == 0) return .{ .failed = .service_failed };
+    if (result.stop_reason == .max_tokens and result.text.len == 0) return .{ .failed = .output_limit };
     var end = @min(result.text.len, 32 * 1024);
     while (end < result.text.len and result.text[end] & 0xc0 == 0x80) end -= 1;
     return .{ .described = .{

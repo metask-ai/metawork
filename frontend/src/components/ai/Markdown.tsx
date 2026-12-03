@@ -7,6 +7,8 @@ import {
   useContext,
   useId,
   useLayoutEffect,
+  useMemo,
+  useRef,
   useState,
   type ComponentPropsWithoutRef,
   type MouseEvent,
@@ -593,6 +595,7 @@ const textResourceComponents: Components = {
 type MarkdownBodyProps = {
   children: string;
   references?: ReadonlyMap<string, MarkdownReference>;
+  recordBlocks?: () => (tree: Root, file: Source) => void;
   referenceFingerprint: string;
   localLinks: boolean;
   textResourcesOnly: boolean;
@@ -606,6 +609,7 @@ const MarkdownBody = memo(
     references,
     localLinks,
     textResourcesOnly,
+    recordBlocks,
   }: MarkdownBodyProps) {
     return (
       <ReactMarkdown
@@ -613,6 +617,7 @@ const MarkdownBody = memo(
         remarkPlugins={[
           remarkGfm,
           mathSyntax,
+          ...(recordBlocks ? [recordBlocks] : []),
           ...(references?.size || localLinks
             ? [referencePlugin(references ?? noReferences, localLinks)]
             : []),
@@ -629,10 +634,78 @@ const MarkdownBody = memo(
   },
   (previous, next) =>
     previous.children === next.children &&
+    previous.recordBlocks === next.recordBlocks &&
     previous.referenceFingerprint === next.referenceFingerprint &&
     previous.localLinks === next.localLinks &&
     previous.textResourcesOnly === next.textResourcesOnly,
 );
+
+// Only a committed render supplies the prefix and the offsets for the next
+// update. A speculative render records its parse in its own source-keyed slot.
+type StreamingBlocks = {
+  source: string;
+  starts: number[];
+  parsed?: { source: string; starts: number[] };
+};
+
+function streamingBlockStarts(
+  previous: StreamingBlocks | null,
+  source: string,
+) {
+  if (!previous || !source.startsWith(previous.source)) return [0];
+  const { starts, parsed } = previous;
+  const openStart = starts[starts.length - 1];
+  if (!parsed || parsed.source !== previous.source.slice(openStart))
+    return starts;
+
+  // A partial first line can still merge with its predecessor (e.g. "2" → "2.").
+  const lastBreak = Math.max(
+    parsed.source.lastIndexOf("\n"),
+    parsed.source.lastIndexOf("\r"),
+  );
+  const cuts: number[] = [];
+  for (const offset of parsed.starts.slice(1)) {
+    if (offset >= lastBreak) break;
+    // mdast positions can skip up to three spaces before a list or fence.
+    // Keep that indentation with its block on the subsequent standalone parse.
+    let start = offset;
+    while (start > 0 && /[ \t]/.test(parsed.source[start - 1])) start--;
+    cuts.push(openStart + start);
+  }
+  return cuts.length ? [...starts, ...cuts] : starts;
+}
+
+function StreamingMarkdownBody({ children, ...props }: MarkdownBodyProps) {
+  const previous = useRef<StreamingBlocks | null>(null);
+  const { blocks, recordBlocks } = useMemo(() => {
+    const blocks: StreamingBlocks = {
+      source: children,
+      starts: streamingBlockStarts(previous.current, children),
+    };
+    const recordBlocks = () => (tree: Root, file: Source) => {
+      blocks.parsed = {
+        source: String(file),
+        starts: tree.children.map((node) => node.position!.start.offset!),
+      };
+    };
+    return { blocks, recordBlocks };
+  }, [children]);
+  useLayoutEffect(() => {
+    previous.current = blocks;
+  }, [blocks]);
+  return blocks.starts.map((start, index) => {
+    const end = blocks.starts[index + 1];
+    return (
+      <MarkdownBody
+        key={start}
+        {...props}
+        recordBlocks={end === undefined ? recordBlocks : undefined}
+      >
+        {children.slice(start, end)}
+      </MarkdownBody>
+    );
+  });
+}
 
 export type MarkdownProps = Omit<
   ComponentPropsWithoutRef<"div">,
@@ -664,6 +737,16 @@ export function Markdown({
 }: MarkdownProps) {
   const deferredChildren = useDeferredValue(children);
   const visibleChildren = streaming && children ? deferredChildren : children;
+  // Definitions can resolve earlier links or footnotes, even from inside a list
+  // or quote. Keep the whole document together as soon as a label can define one.
+  // A BOM is stripped only at document start, changing both text and offsets
+  // if that document is parsed in pieces.
+  const Body =
+    streaming &&
+    !visibleChildren.includes("]:") &&
+    !visibleChildren.includes("\uFEFF")
+      ? StreamingMarkdownBody
+      : MarkdownBody;
   const referenceFingerprint = references?.size
     ? JSON.stringify([...references.keys()].sort())
     : "";
@@ -680,14 +763,14 @@ export function Markdown({
           <WebLinkContext.Provider value={webLink}>
             <CodeCopyContext.Provider value={codeCopy}>
               <InteractionContext.Provider value={interactive}>
-                <MarkdownBody
+                <Body
                   references={references}
                   referenceFingerprint={referenceFingerprint}
                   localLinks={Boolean(localLinks)}
                   textResourcesOnly={textResourcesOnly}
                 >
                   {visibleChildren}
-                </MarkdownBody>
+                </Body>
               </InteractionContext.Provider>
             </CodeCopyContext.Provider>
           </WebLinkContext.Provider>

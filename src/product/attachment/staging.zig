@@ -426,7 +426,7 @@ pub const Lane = struct {
         if (self.operation) |op| {
             _ = runtime.cancelPreparing(op.product_id);
             _ = runtime.cancelReceiveChecked(op.product_id) catch {
-                std.log.err("attachment cleanup incomplete at shutdown", .{});
+                std.log.scoped(.metawork).err("attachment cleanup incomplete at shutdown", .{});
             };
             self.operation = null;
         }
