@@ -540,6 +540,7 @@ pub const Session = struct {
     matched_delivery_receipts: [deliver_file.max_receipts_per_run]bool = @splat(false),
     delivery_calls: [deliver_file.max_active_calls]?*std.atomic.Value(bool) = @splat(null),
     id: u64,
+    task_id: u64,
     provider_id: []u8,
     protocol: Protocol,
     raw: ?*wire.SessionHandle = null,
@@ -2814,6 +2815,80 @@ pub const Session = struct {
         return wire.HOST_FATAL;
     }
 
+    /// raw_run has passed retainHostCallback; its Run ID is the one Product
+    /// submitted. Never take tool arguments, receipts or diagnostics as fields.
+    fn toolFailed(self: *Session, run_id: u64, reason: anytype) u32 {
+        const log = @import("metawork_log_contract");
+        const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
+        const T = @TypeOf(reason);
+        const completion_failure = @FieldType(view_image.Outcome, "completion_failed");
+        const tool = comptime switch (T) {
+            image_generation.Failure, image_generation.OutputFailure.Code => generate_image.name,
+            generate_video.Failure => generate_video.name,
+            view_image.Failure, completion_failure => view_image.name,
+            deliver_file.Failure => deliver_file.name,
+            std.meta.Tag(mcp_install.Result) => mcp_install.name,
+            else => @compileError("unclassified host tool failure"),
+        };
+        const origin: log.Origin = switch (T) {
+            image_generation.Failure => switch (reason) {
+                .invalid_arguments, .cancelled => .user,
+                .capacity => .internal,
+                .provider_rejected, .invalid_response, .unsupported_output => .external_service,
+                .unavailable, .outcome_unknown => .unknown,
+            },
+            image_generation.OutputFailure.Code => switch (reason) {
+                .cancelled => .user,
+                .write_failed, .cleanup_incomplete => .environment,
+                .unavailable => .unknown,
+            },
+            generate_video.Failure => switch (reason) {
+                .invalid_arguments, .cancelled => .user,
+                .capacity => .internal,
+                .provider_rejected, .invalid_response => .external_service,
+                .output_failed, .cleanup_incomplete => .environment,
+                .download_failed, .outcome_unknown, .unavailable => .unknown,
+            },
+            view_image.Failure => switch (reason) {
+                .invalid_arguments, .size_limit, .unsupported_format, .path_denied, .cancelled => .user,
+                .service_failed, .output_limit => .external_service,
+                .vision_unavailable => .unknown,
+            },
+            completion_failure => switch (reason) {
+                .cancelled => .user,
+                .invalid_config, .invalid_request, .resource_limit, .out_of_memory => .internal,
+                .transport_failed => .unknown,
+                .provider_rejected => |r| switch (r.category) {
+                    .invalid_request, .not_found => .internal,
+                    .unauthorized, .forbidden, .rate_limited, .provider_failure => .external_service,
+                    .other => .unknown,
+                },
+                .malformed_response, .unsupported_response => .external_service,
+            },
+            deliver_file.Failure => switch (reason) {
+                .invalid_arguments, .restricted, .too_large, .cancelled => .user,
+                .capacity => .internal,
+                .missing, .changed, .read_failed => .environment,
+                .unavailable => .unknown,
+            },
+            std.meta.Tag(mcp_install.Result) => switch (reason) {
+                .submitted => unreachable,
+                .invalid_arguments, .cancelled => .user,
+                .busy => .internal,
+                .unavailable => .unknown,
+            },
+            else => unreachable,
+        };
+        sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+            .task_id = self.task_id,
+            .run_id = run_id,
+            .tool = log.literal(tool),
+            .reason = if (T == completion_failure) std.meta.activeTag(reason) else reason,
+            .origin = origin,
+        });
+        return wire.HOST_FAILED;
+    }
+
     pub fn executeImage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         if (out) |result_out| result_out.* = emptyOwnedBytes();
@@ -2825,17 +2900,17 @@ pub const Session = struct {
         // Allocate the owned result before sending or committing anything.
         const limits = self.imageLimits();
         if (!runtime.image_budget.acquire(limits.workingBytes()))
-            return staticImageFailure(runtime, result_out, image_capacity_result);
+            return self.staticImageFailure(raw_run.?.run_id, result_out, .capacity);
         var reserved = limits.workingBytes();
         defer runtime.image_budget.release(reserved);
         const allocation_len = @sizeOf(ImageResultHeader) + limits.result_bytes;
         const allocation = runtime.allocator.alloc(u8, allocation_len) catch
-            return staticImageFailure(runtime, result_out, image_capacity_result);
+            return self.staticImageFailure(raw_run.?.run_id, result_out, .capacity);
         var transferred = false;
         defer if (!transferred) runtime.allocator.free(allocation);
         const outcome = self.performImage(arguments);
         const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome) catch
-            return staticImageFailure(runtime, result_out, image_unknown_result);
+            return self.staticImageFailure(raw_run.?.run_id, result_out, .outcome_unknown);
         if (outcome == .saved) {
             self.lock();
             defer self.unlock();
@@ -2849,17 +2924,26 @@ pub const Session = struct {
         std.mem.bytesAsValue(ImageResultHeader, allocation[0..@sizeOf(ImageResultHeader)]).* = .{ .allocation_len = allocation_len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         _ = runtime.image_results_created.fetchAdd(1, .monotonic);
-        return if (outcome == .saved) wire.HOST_OK else wire.HOST_FAILED;
+        return switch (outcome) {
+            .saved => wire.HOST_OK,
+            .failed => |reason| self.toolFailed(raw_run.?.run_id, reason),
+            .output_failure => |failure| self.toolFailed(raw_run.?.run_id, failure.code),
+        };
     }
 
     const ImageResultHeader = image_generation.ResultHeader;
     const image_capacity_result = "{\"status\":\"capacity\"}";
     const image_unknown_result = "{\"status\":\"outcome_unknown\"}";
 
-    fn staticImageFailure(runtime: *Runtime, output: *wire.OwnedBytesV1, bytes: []const u8) u32 {
+    fn staticImageFailure(self: *Session, run_id: u64, output: *wire.OwnedBytesV1, reason: image_generation.Failure) u32 {
+        const bytes: []const u8 = switch (reason) {
+            .capacity => image_capacity_result,
+            .outcome_unknown => image_unknown_result,
+            else => unreachable,
+        };
         output.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
-        _ = runtime.image_results_created.fetchAdd(1, .monotonic);
-        return wire.HOST_FAILED;
+        _ = self.agent_runtime.image_results_created.fetchAdd(1, .monotonic);
+        return self.toolFailed(run_id, reason);
     }
 
     pub fn releaseImageResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -2944,8 +3028,8 @@ pub const Session = struct {
         defer if (!transferred) {
             _ = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
         };
-        if (previous >= runtime.sessions.len * 4) return wire.HOST_FAILED;
-        const allocation = runtime.allocator.create(VideoResultBuffer) catch return wire.HOST_FAILED;
+        if (previous >= runtime.sessions.len * 4) return self.toolFailed(raw_run.?.run_id, generate_video.Failure.capacity);
+        const allocation = runtime.allocator.create(VideoResultBuffer) catch return self.toolFailed(raw_run.?.run_id, generate_video.Failure.capacity);
         defer if (!transferred) runtime.allocator.destroy(allocation);
 
         const outcome = self.performVideo(arguments);
@@ -2960,7 +3044,7 @@ pub const Session = struct {
         }
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else wire.HOST_FAILED;
+        return if (outcome == .saved) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, outcome.failed);
     }
 
     pub fn releaseVideoResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -3027,7 +3111,7 @@ pub const Session = struct {
         if (previous >= runtime.sessions.len * 8) {
             _ = runtime.mcp_results_outstanding.fetchSub(1, .acq_rel);
             result_out.* = .{ .ptr = @constCast(mcp_busy_result.ptr), .len = mcp_busy_result.len };
-            return wire.HOST_FAILED;
+            return self.toolFailed(raw_run.?.run_id, std.meta.Tag(mcp_install.Result).busy);
         }
         var transferred = false;
         defer if (!transferred) {
@@ -3035,7 +3119,7 @@ pub const Session = struct {
         };
         const allocation = runtime.allocator.alloc(u8, @sizeOf(McpResultHeader) + mcp_install.result_bytes) catch {
             result_out.* = .{ .ptr = @constCast(mcp_busy_result.ptr), .len = mcp_busy_result.len };
-            return wire.HOST_FAILED;
+            return self.toolFailed(raw_run.?.run_id, std.meta.Tag(mcp_install.Result).busy);
         };
         defer if (!transferred) runtime.allocator.free(allocation);
         const outcome = self.performMcpInstallation(arguments);
@@ -3043,7 +3127,7 @@ pub const Session = struct {
         std.mem.bytesAsValue(McpResultHeader, allocation[0..@sizeOf(McpResultHeader)]).* = .{ .allocation_len = allocation.len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .submitted) wire.HOST_OK else wire.HOST_FAILED;
+        return if (outcome == .submitted) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, std.meta.activeTag(outcome));
     }
     pub fn releaseMcpInstallationResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
@@ -3099,7 +3183,11 @@ pub const Session = struct {
         const outcome = self.performVision(arena.allocator(), raw);
         const value = std.json.Stringify.valueAlloc(runtime.allocator, outcome, .{}) catch return wire.HOST_FATAL;
         result.* = .{ .ptr = value.ptr, .len = value.len };
-        return if (outcome == .described) wire.HOST_OK else wire.HOST_FAILED;
+        return switch (outcome) {
+            .described => wire.HOST_OK,
+            .failed => |reason| self.toolFailed(raw_run.?.run_id, reason),
+            .completion_failed => |reason| self.toolFailed(raw_run.?.run_id, reason),
+        };
     }
 
     fn performVision(self: *Session, arena: std.mem.Allocator, raw: []const u8) view_image.Outcome {
@@ -3152,7 +3240,7 @@ pub const Session = struct {
         if (previous >= runtime.sessions.len * deliver_file.max_receipts_per_run) {
             _ = runtime.delivery_results_outstanding.fetchSub(1, .acq_rel);
             result_out.* = .{ .ptr = @constCast(delivery_capacity_result.ptr), .len = delivery_capacity_result.len };
-            return wire.HOST_FAILED;
+            return self.toolFailed(raw_run.?.run_id, deliver_file.Failure.capacity);
         }
         var transferred = false;
         defer if (!transferred) {
@@ -3161,7 +3249,7 @@ pub const Session = struct {
         const allocation_len = @sizeOf(DeliveryResultHeader) + deliver_file.result_bytes;
         const allocation = runtime.allocator.alloc(u8, allocation_len) catch {
             result_out.* = .{ .ptr = @constCast(delivery_capacity_result.ptr), .len = delivery_capacity_result.len };
-            return wire.HOST_FAILED;
+            return self.toolFailed(raw_run.?.run_id, deliver_file.Failure.capacity);
         };
         defer if (!transferred) runtime.allocator.free(allocation);
         const outcome = self.performDelivery(arguments);
@@ -3169,7 +3257,7 @@ pub const Session = struct {
         std.mem.bytesAsValue(DeliveryResultHeader, allocation[0..@sizeOf(DeliveryResultHeader)]).* = .{ .allocation_len = allocation_len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .verified) wire.HOST_OK else wire.HOST_FAILED;
+        return if (outcome == .verified) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, outcome.failed);
     }
 
     pub fn releaseDeliveryResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {

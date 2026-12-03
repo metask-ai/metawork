@@ -1516,6 +1516,72 @@ const VisionBudgetFixture = struct {
     }
 };
 
+test "ViewImage service failure in the execution process names the submitted Task and Run" {
+    var h: Harness = undefined;
+    try h.init("vision-service-failed", .{});
+    defer h.deinit();
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    const io = std.testing.io;
+    try execution.init(io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        .logging = .{ .directory = h.root, .session = @splat(1) },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    var open_options = openOptions(h.root, &h.fixture, .default);
+    open_options.task_id = 73;
+    const route = try port.createSessionRoute(open_options);
+    const pid = execution.current.?.host.pid;
+    var fixture: VisionBudgetFixture = .{ .body = "" };
+    var vision = fixture.input(.openai_chat_completions, "https://private-log-sentinel.invalid");
+    const Read = struct {
+        fn fail(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+            return .{ .failed = .service_failed };
+        }
+    };
+    vision.read_fn = Read.fail;
+    const run_id = try route.session.prepareRunWithVision(.{ .text = "private-log-sentinel" }, null, null, null, null, vision);
+    {
+        var run = switch (route.session.beginRunOutcome(run_id)) {
+            .run => |run| run,
+            .failure => return error.BeginRunFailed,
+        };
+        defer run.deinit();
+        var terminal = run.execute();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    }
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+    execution.shutdown();
+    var filename: [32]u8 = undefined;
+    const contents = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(contents);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "private-log-sentinel") == null);
+    var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+    var failures: usize = 0;
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer row.deinit();
+        const obj = row.value.object;
+        if (!std.mem.eql(u8, obj.get("event").?.string, "host_tool.failed")) continue;
+        failures += 1;
+        try std.testing.expectEqualStrings("error", obj.get("level").?.string);
+        const fields = obj.get("fields").?.object;
+        try std.testing.expectEqualStrings("ViewImage", fields.get("tool").?.string);
+        try std.testing.expectEqualStrings("service_failed", fields.get("reason").?.string);
+        try std.testing.expectEqualStrings("external_service", fields.get("origin").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(open_options.task_id)), fields.get("task_id").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(run_id)), fields.get("run_id").?.integer);
+    }
+    try std.testing.expectEqual(1, failures);
+}
+
 test "ViewImage Run receipt retains Anthropic thinking-only usage" {
     try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .anthropic_messages, "https://fixture.example.test/v1/messages",
         \\{"type":"message","content":[{"type":"thinking","thinking":"fixture reasoning"}],"stop_reason":"max_tokens","usage":{"input_tokens":81,"output_tokens":1024}}
