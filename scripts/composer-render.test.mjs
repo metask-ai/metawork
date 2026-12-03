@@ -367,6 +367,7 @@ function renderNewTaskView(composer = null, overrides = {}) {
       createElement(TaskWorkspace, {
         newTask: true,
         hasWorkspace: true,
+        starterConfig: overrides.starterConfig,
         composer:
           composer ??
           createElement(ComposerFooter, {
@@ -932,7 +933,48 @@ test("new Task places the Composer after the outcome prompt", () => {
   const prompt = markup.indexOf("What would you like to do today?");
   const composer = markup.indexOf('data-test="draft-composer"');
   assert.ok(prompt >= 0 && composer > prompt);
+  assert.match(
+    markup,
+    /class="sr-only">What would you like to do today\?<\/h2>/,
+  );
+  assert.match(markup, /class="new-task-infinity"/);
   assert.doesNotMatch(markup, /task-examples|task-example/);
+});
+
+test("new Task renders capability starter cards above the Composer and gates scheduled automation", () => {
+  const full = renderNewTaskView(
+    createElement("footer", { "data-test": "draft-composer" }, "Composer"),
+    {
+      starterConfig: {
+        disabled: false,
+        hasDraft: false,
+        scheduledTasksAvailable: true,
+        targetTextareaRef: { current: null },
+        onApplyPrompt() {},
+      },
+    },
+  );
+  const automation = full.indexOf("Scheduled automation");
+  const plugins = full.indexOf("Plugin collaboration");
+  const workspace = full.indexOf("Local workspace");
+  const composer = full.indexOf('data-test="draft-composer"');
+  assert.ok(automation >= 0 && plugins > automation && workspace > plugins);
+  assert.ok(composer > workspace);
+
+  const withoutSchedule = renderNewTaskView(
+    createElement("footer", { "data-test": "draft-composer" }, "Composer"),
+    {
+      starterConfig: {
+        disabled: false,
+        hasDraft: true,
+        scheduledTasksAvailable: false,
+        targetTextareaRef: { current: null },
+        onApplyPrompt() {},
+      },
+    },
+  );
+  assert.equal(withoutSchedule.includes("Scheduled automation"), false);
+  assert.match(withoutSchedule, /data-hidden="true"/);
 });
 
 test("new Task keeps its approval choice inside the Composer toolbar without details", () => {
@@ -988,15 +1030,17 @@ test("Workbench semantic text colors meet WCAG AA contrast", async () => {
     join(process.cwd(), "frontend/src/styles/metask-tokens.css"),
     "utf8",
   );
-  const canvas = "#f7f8fa";
+  const canvas = "#f7f7f7";
   const pairs = [
-    ["#191b21", canvas],
-    ["#626775", canvas],
-    ["#4b2db5", canvas],
-    ["#7d4308", "#ffffff"],
+    ["#171717", canvas],
+    ["#6e6e74", canvas],
+    ["#684096", canvas],
+    ["#4c2b73", canvas],
+    ["#7d4308", "#fcfcfc"],
   ];
-  assert.match(tokens, /--metask-light-canvas:\s*#f7f8fa/);
-  assert.match(tokens, /--metask-light-text:\s*#191b21/);
+  assert.match(tokens, /--metask-light-canvas:\s*#f7f7f7/);
+  assert.match(tokens, /--metask-light-text:\s*#171717/);
+  assert.match(tokens, /--metask-primary:\s*#684096/);
   for (const [foreground, background] of pairs) {
     assert.ok(
       contrastRatio(foreground, background) >= 4.5,

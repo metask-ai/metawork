@@ -6859,6 +6859,26 @@ export default function App() {
         >
           <TaskWorkspace
             newTask={newTaskDraftActive}
+            starterConfig={
+              newTaskDraftActive
+                ? {
+                    disabled: composerLocked,
+                    hasDraft: composerDraftHasContent(currentComposerDraft),
+                    scheduledTasksAvailable:
+                      snapshot.capabilities.scheduledTaskPersistenceHealth !==
+                      "unavailable",
+                    targetTextareaRef: composer,
+                    onApplyPrompt: (prompt) => {
+                      const current = composerDraftRef.current;
+                      if (current.kind === "multimodal") {
+                        updateComposerDraft({ ...current, text: prompt });
+                      } else {
+                        updateComposerDraft({ kind: "text", text: prompt });
+                      }
+                    },
+                  }
+                : undefined
+            }
             composer={
               activeTask?.archived ? (
                 <div className="archived-task-banner">
