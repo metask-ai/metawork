@@ -203,13 +203,18 @@ fn validId(value: []const u8, model: bool) bool {
         if (!model or (c != '.' and c != ':' and c != '/')) return false;
     }
     if (!model) return true;
-    if (value[0] == '/' or std.mem.indexOf(u8, value, "://") != null) return false;
-    if (value.len >= 3 and std.ascii.isAlphabetic(value[0]) and std.mem.startsWith(u8, value[1..], ":/")) return false;
+    if (value[0] == '/') return false;
+    // A model tag follows the qualified name. A slash after the colon
+    // would also admit scheme:/path or host:port/path as model IDs.
+    if (std.mem.indexOfScalar(u8, value, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, value[colon + 1 ..], '/') != null) return false;
+    }
     const authority = value[0 .. std.mem.indexOfScalar(u8, value, '/') orelse value.len];
     if (std.Io.net.IpAddress.parseIp6(authority, 0)) |_| return false else |_| {}
 
     // Check the possible host before a path or port as well as a bare host.
     const host = authority[0 .. std.mem.indexOfScalar(u8, authority, ':') orelse authority.len];
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return false;
     if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| {
         if (std.Io.net.IpAddress.parseIp4(host, 0)) |_| return false else |_| {}
         const suffix = host[dot + 1 ..];
@@ -389,7 +394,7 @@ test "build commits encode abbreviated and full lowercase hex hashes" {
 }
 
 test "model identifiers accept provider syntax while request IDs keep their original alphabet" {
-    for ([_][]const u8{ "openai/gpt-4.1", "qwen2.5:7b", "anthropic.claude-3-5-sonnet-20241022-v2:0" }) |id| {
+    for ([_][]const u8{ "openai/gpt-4.1", "qwen2.5:7b", "anthropic.claude-3-5-sonnet-20241022-v2:0", "meta-llama/llama-3.3-70b-instruct:free" }) |id| {
         const fields = Fields.init(.{ .model = Model.init(id, .responses) });
         const parsed = try std.json.parseFromSlice(struct { model: struct { id: []const u8, protocol: []const u8 } }, std.testing.allocator, fields.json(), .{});
         defer parsed.deinit();
@@ -404,6 +409,16 @@ test "model identifiers accept provider syntax while request IDs keep their orig
         "m#frag",             "a b",               "a\tb",              "a\x00b", "sk-test",       "ghp_private",
         "github_pat_private", "xoxb-test",
     }) |bad| try std.testing.expect(Model.init(bad, .responses) == null);
+}
+
+test "model identifiers reject local service endpoints" {
+    try std.testing.expect(Model.init("localhost:11434/v1", .responses) == null);
+    try std.testing.expect(Model.init("build-host:8080/models", .responses) == null);
+    try std.testing.expect(Model.init("LOCALHOST:11434", .responses) == null);
+}
+
+test "model identifiers reject file URLs with a single slash" {
+    try std.testing.expect(Model.init("file:/logs/sample.log", .responses) == null);
 }
 
 test "renderer text validates the whole message and marks truncation at a UTF-8 boundary" {
