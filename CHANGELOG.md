@@ -4,6 +4,8 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)，真源是 `app.zon`。当前能力边界与验证状态以 [docs/validation.md](docs/validation.md) 为准。
 
+## [Unreleased]
+
 ## [0.3.2] - 2026-12-03
 
 ### Added
@@ -707,7 +709,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.1...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/metask-ai/metawork/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/metask-ai/metawork/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/metask-ai/metawork/compare/v0.2.14...v0.3.0
 [0.2.14]: https://github.com/metask-ai/metawork/compare/v0.2.13...v0.2.14
