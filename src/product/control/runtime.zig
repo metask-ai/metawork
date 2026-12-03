@@ -12913,6 +12913,33 @@ test "run.finished identifies unsupported image input as a user error" {
     try records.expect(0, .@"run.finished", .@"error", .{ .cause = "image_input_unsupported", .origin = "user" });
 }
 
+test "run.finished attributes a Core resource limit to the internal budget" {
+    var records: TestFinishedRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .resource_limit, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try records.expect(0, .@"run.finished", .@"error", .{ .cause = "resource_limit", .origin = "internal" });
+}
+
+test "history interruption logging tolerates missing restored Run slots" {
+    var records: TestFinishedRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    var scratch = try control.buildTaskStateWire();
+    defer scratch.deinit();
+    const task = control.testTask(3).?;
+    const original = task.durable.runs;
+    defer task.durable.runs = original;
+    var empty_slot = [_]?TestRunRecord{null};
+    task.durable.runs = &empty_slot;
+    control.task_runtime.recordLoadInterruptions(scratch.state.tasks);
+    task.durable.runs = &.{};
+    control.task_runtime.recordLoadInterruptions(scratch.state.tasks);
+    try std.testing.expectEqual(0, records.count);
+}
+
 test "run.finished counts retry notices drained before a successful completion" {
     var records: TestFinishedRunLog = .{};
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
@@ -12936,12 +12963,14 @@ test "run.finished distinguishes user close from a lost execution process" {
     for ([_]bool{ false, true }) |lost| {
         var records: TestFinishedRunLog = .{};
         var control = try testRuntimeWith(.{ .log_sink = records.sink(), .process_number_for_session = struct {
-            fn number(_: u64) ?u32 {
-                return 5;
+            fn number(session_id: u64) ?u32 {
+                return if (session_id == 97) 5 else null;
             }
         }.number });
         defer control.deinit();
-        const run = &control.testTask(3).?.durable.runs[0].?;
+        const task = control.testTask(3).?;
+        task.runtime.attached().?.binding = task_test_agent_session.Binding.testFixture(97);
+        const run = &task.durable.runs[0].?;
         try std.testing.expect(commitTerminal(run, .interrupted, .interrupted, .session_close, if (lost) .poisoned else .closing, "", false));
         if (lost) {
             const model = try control.allocator.create(task_test_state.RunModelError);
@@ -14273,7 +14302,7 @@ test "Task state round trip restores product history without fabricating a Sessi
     );
     defer restored.deinit();
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .origin = "unknown", .provider_retries = null });
+    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!task.runtime.hasAttachedSession());
     try std.testing.expect(task.runtime.executionConst() == null);

@@ -5929,9 +5929,12 @@ pub const Runtime = struct {
             if (index == self.tasks.len) break;
             const task = self.tasks[index] orelse break;
             if (wire.id != task.durable.id) continue;
-            for (wire.runs, task.durable.runs) |saved, *slot| {
-                if (!task_persistence.persistedTerminalRunPhase(saved.phase))
-                    self.recordFinishedRun(task, &slot.*.?, .history_load);
+            for (wire.runs, 0..) |saved, i| {
+                if (i >= task.durable.runs.len) break;
+                if (task_persistence.persistedTerminalRunPhase(saved.phase)) continue;
+                const run = &(task.durable.runs[i] orelse continue);
+                if (run.id != saved.id or task_state.productTerminalFacts(run) == null) continue;
+                self.recordFinishedRun(task, run, .history_load);
             }
             index += 1;
         }

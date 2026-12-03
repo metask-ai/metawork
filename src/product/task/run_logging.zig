@@ -5,7 +5,7 @@ const state = @import("product_task_state");
 const agent = @import("metawork_agent_contract");
 
 pub const Finalization = enum { live, history_load };
-const Interruption = enum { none, execution_lost, task_close, app_shutdown };
+const Interruption = enum { none, execution_lost, task_close, app_shutdown, previous_exit };
 
 fn interruption(run: *const state.RunRecord, cause: ?state.RunCause) Interruption {
     return switch (cause orelse return .none) {
@@ -40,7 +40,8 @@ fn classify(facts: state.ProductTerminalFacts, reason: Interruption, model: ?*co
         .agent_failure, .dependency_contract_failure, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure => .internal,
         // The terminal cannot identify why a tool failed or a deadline expired.
         .tool_failure, .timeout => .unknown,
-        .resource_limit => .environment,
+        // Core configuration budgets (including checkpoints and catalogs).
+        .resource_limit => .internal,
     };
     const normal = switch (facts.outcome) {
         .interrupted => reason == .task_close or reason == .app_shutdown,
@@ -55,7 +56,7 @@ fn classify(facts: state.ProductTerminalFacts, reason: Interruption, model: ?*co
 
 pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRecord, source: Finalization, process_for_session: ?*const fn (u64) ?u32) void {
     const facts = state.productTerminalFacts(run).?;
-    const reason = interruption(run, facts.cause);
+    const reason: Interruption = if (source == .history_load) .previous_exit else interruption(run, facts.cause);
     const model = run.terminal_payload.model_error;
     const classification = classify(facts, reason, model);
     var tool_calls: usize = 0;
