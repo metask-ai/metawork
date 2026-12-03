@@ -1605,6 +1605,7 @@ export const enUS = {
   "task_panel.empty": "Open a file or review changes from the conversation.",
   "task_panel.tabs": "Open items",
   "task_panel.file_tree": "Workspace files",
+  "task_panel.resize_file_tree": "Resize file tree",
   "task_panel.directory_unavailable":
     "Select a task with an available workspace to browse files.",
   "task_panel.directory_empty": "No browsable files in this folder.",

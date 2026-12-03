@@ -7433,8 +7433,16 @@ test("workspace directory loads lazily and ignores late responses after Task swi
     }),
   );
   const docs = screen.getByRole("treeitem", { name: "docs" });
+  assert.ok(docs.querySelector(".lucide-folder"));
+  assert.equal(
+    screen
+      .getByRole("treeitem", { name: "readme.md" })
+      .querySelector(".file-type-icon").dataset.fileType,
+    "document",
+  );
   docs.focus();
   await userEvent.setup().keyboard("{ArrowRight}");
+  assert.ok(docs.querySelector(".lucide-folder-open"));
   await waitFor(() => assert.equal(requests.length, 3));
   assert.equal(requests[2].args[3], "docs");
   await act(async () =>
@@ -7511,10 +7519,87 @@ test("file tree keyboard toggle preserves the active preview DOM and tab selecti
   assert.equal(preview.selectionEnd, 5);
   assert.equal(screen.getByRole("tab").getAttribute("aria-selected"), "true");
   assert.equal(document.activeElement, toggle);
+  assert.equal(
+    screen.queryByRole("separator", { name: "Resize file tree" }),
+    null,
+  );
+  assert.equal(
+    document.querySelector(".task-panel-file-tree-slot").hasAttribute("inert"),
+    true,
+  );
   await user.keyboard(" ");
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   assert.ok(screen.getByRole("complementary", { name: "Workspace files" }));
   assert.equal(screen.getByRole("textbox"), preview);
+});
+
+test("file tree resizes by pointer and keyboard, clamps to its panel and restores its chosen width", (ctx) => {
+  let width = 600;
+  const original = HTMLElement.prototype.getBoundingClientRect;
+  ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    return this.classList.contains("task-panel-body")
+      ? { ...original.call(this), width }
+      : original.call(this);
+  });
+  function Fixture() {
+    const [fileTreeOpen, setFileTreeOpen] = useState(true);
+    return localizedView(
+      createElement(TaskPanel, {
+        title: "Side panel",
+        tabs: [],
+        activeTabId: null,
+        fileTreeOpen,
+        onToggleFileTree: () => setFileTreeOpen((open) => !open),
+        attention: null,
+        children: createElement("p", null, "Preview"),
+        onSelectTab() {},
+        onCloseTab() {},
+        onClose() {},
+      }),
+    );
+  }
+  render(createElement(Fixture));
+  const separator = () =>
+    screen.getByRole("separator", { name: "Resize file tree" });
+  const value = () => Number(separator().getAttribute("aria-valuenow"));
+  const handle = separator();
+  handle.setPointerCapture = () => {};
+  handle.hasPointerCapture = () => false;
+  assert.equal(value(), 200);
+  fireEvent.pointerDown(handle, { clientX: 400 });
+  fireEvent.pointerMove(handle, { clientX: 340 });
+  assert.equal(value(), 260);
+  fireEvent.pointerUp(handle);
+  assert.equal(
+    document.querySelector(".task-panel-body").dataset.resizingTree,
+    "false",
+  );
+  fireEvent.keyDown(handle, { key: "ArrowLeft" });
+  assert.equal(value(), 276);
+  fireEvent.keyDown(handle, { key: "End" });
+  assert.equal(value(), 360);
+  fireEvent.keyDown(handle, { key: "ArrowLeft" });
+  assert.equal(value(), 360);
+  width = 300;
+  fireEvent(window, new window.Event("resize"));
+  assert.equal(value(), 180);
+  assert.equal(
+    document
+      .querySelector(".task-panel-body")
+      .style.getPropertyValue("--file-tree-width"),
+    "180px",
+  );
+  width = 600;
+  fireEvent(window, new window.Event("resize"));
+  assert.equal(value(), 360);
+  fireEvent.keyDown(handle, { key: "Home" });
+  assert.equal(value(), 132);
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  assert.equal(value(), 132);
+  fireEvent.click(screen.getByRole("button", { name: "Hide file tree" }));
+  assert.equal(screen.queryByRole("separator"), null);
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  assert.equal(value(), 132);
 });
 
 function recentTaskButton(name) {
