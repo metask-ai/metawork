@@ -1043,8 +1043,6 @@ test("a streamed snapshot renders only the changing Run across history and the c
     counts.set(runId, (counts.get(runId) ?? 0) + 1);
     return null;
   };
-  const props = taskContentElement(null, "1", { renderRunSupplement }).props
-    .children.props;
   const history = ["1", "2"].map((id) => run({ id }));
   const page = task({
     currentRunId: "6",
@@ -1054,6 +1052,13 @@ test("a streamed snapshot renders only the changing Run across history and the c
         id: "6",
         phase: "running",
         terminal: null,
+        submission: {
+          operationId: "follow-up",
+          anchorRunId: "5",
+          afterOutputCount: 1,
+          presentationOrder: "1",
+          receivedAtUnixMs: null,
+        },
         output: {
           ...run().output,
           response: "",
@@ -1084,16 +1089,37 @@ test("a streamed snapshot renders only the changing Run across history and the c
           version === "1" ? { runs: history.map(withToolSummary) } : null,
       },
     });
+    return state.snapshot.tasks[0];
+  }
+  // Keep the mounted locale provider and loaders, just as App does across
+  // snapshot deliveries. Action callbacks can change with the new snapshot.
+  const loadRunTools = runToolsLoaderFor([]);
+  function Conversation({ version, value }) {
     return createElement(TaskContent, {
-      ...props,
       revision: version,
+      task: value,
       snapshotReceivedAt: Number(version),
-      task: state.snapshot.tasks[0],
+      synchronized: true,
+      loadRunTools,
+      renderRunSupplement,
+      onPrepareRetry() {},
+      onReviewFileChanges() {},
+      onPreviewFile() {},
+      onRespond() {},
+      renderPendingUi() {},
     });
   }
-  const locale = localizedView(null).props.value;
+  const locale = {
+    locale: "en-US",
+    setLocale() {},
+    t: (id, values) => translate("en-US", id, values),
+  };
   const element = (version) =>
-    createElement(I18nContext.Provider, { value: locale }, accept(version));
+    createElement(
+      I18nContext.Provider,
+      { value: locale },
+      createElement(Conversation, { version, value: accept(version) }),
+    );
   const view = render(element("1"));
   assert.deepEqual([...counts.keys()], ["1", "2", "3", "4", "5", "6"]);
   counts.clear();
