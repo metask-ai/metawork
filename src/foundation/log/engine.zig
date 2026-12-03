@@ -46,10 +46,12 @@ pub const Engine = struct {
     queue: Queue = undefined,
     admission: std.Io.Mutex = .init,
     admitted: u64 = 0,
+    flush_target: u64 = 0,
     lost: Loss = .{},
-    written: Atomic(u64) = .init(0),
+    processed: Atomic(u64) = .init(0),
     progress: Atomic(u32) = .init(0),
-    closing: std.Io.Event = .unset,
+    backoff_wake: std.Io.Event = .unset,
+    closing: bool = false,
     filename: [32]u8 = undefined,
     name_len: usize = 0,
     finished: std.Io.Event = .unset,
@@ -81,18 +83,23 @@ pub const Engine = struct {
         if (n == 0) self.lost.add(entry.ts) else self.admitted += 1;
     }
 
-    fn takeLoss(self: *Engine, pending: *Loss) void {
+    fn beginBatch(self: *Engine, pending: *Loss) u64 {
         self.admission.lockUncancelable(self.io);
         defer self.admission.unlock(self.io);
         pending.merge(self.lost);
         self.lost = .{};
+        // Consume flush requests before attempting I/O. A request arriving
+        // during the attempt must still wake the following backoff.
+        if (!self.closing) self.backoff_wake.reset();
+        return self.flush_target;
     }
 
     // FIFO admission order is independent of the on-disk sequence, which
-    // also includes headers and loss reports. Advance only after disk write.
+    // also includes headers and loss reports. Each admission is written or
+    // accounted for in the worker's pending loss report before publishing.
     fn acknowledge(self: *Engine, sequence: u64) void {
-        if (sequence == self.written.load(.monotonic)) return;
-        self.written.store(sequence, .release);
+        if (sequence == self.processed.load(.monotonic)) return;
+        self.processed.store(sequence, .release);
         _ = self.progress.fetchAdd(1, .release);
         self.io.futexWake(u32, &self.progress.raw, std.math.maxInt(u32));
     }
@@ -100,12 +107,14 @@ pub const Engine = struct {
     pub fn flush(self: *Engine, deadline: std.Io.Clock.Timestamp) void {
         self.admission.lockUncancelable(self.io);
         const target = self.admitted;
+        self.flush_target = target;
+        self.backoff_wake.set(self.io);
         self.admission.unlock(self.io);
-        if (self.written.load(.acquire) >= target) return;
+        if (self.processed.load(.acquire) >= target) return;
         _ = self.queue.putUncancelable(self.io, &.{null}, 0) catch 0;
         while (true) {
             const epoch = self.progress.load(.acquire);
-            if (self.written.load(.acquire) >= target or
+            if (self.processed.load(.acquire) >= target or
                 std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return;
             self.io.futexWaitTimeout(u32, &self.progress.raw, epoch, .{ .deadline = deadline }) catch return;
         }
@@ -115,7 +124,10 @@ pub const Engine = struct {
     /// storage alive until process exit; a test can wait again and join it.
     pub fn finish(self: *Engine, deadline: std.Io.Clock.Timestamp) bool {
         self.queue.close(self.io);
-        self.closing.set(self.io);
+        self.admission.lockUncancelable(self.io);
+        self.closing = true;
+        self.backoff_wake.set(self.io);
+        self.admission.unlock(self.io);
         while (!self.finished.isSet()) {
             if (std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return false;
             self.finished.waitTimeout(self.io, .{ .deadline = deadline }) catch {};
@@ -135,23 +147,28 @@ pub const Engine = struct {
         while (true) {
             var batch: [8]?Entry = undefined;
             var closed = false;
-            const n = self.queue.getUncancelable(self.io, &batch, minimum) catch blk: {
+            var n = self.queue.getUncancelable(self.io, &batch, minimum) catch blk: {
                 closed = true;
                 break :blk 0;
             };
-            self.takeLoss(&loss);
+            const target = self.beginBatch(&loss);
             var writable = if (files.pump(&loss, null)) true else |_| false;
-            // Recovery has now reported any admissions lost to I/O.
-            var persisted = if (writable) handled else self.written.load(.monotonic);
-            for (batch[0..n]) |item| {
-                const entry = item orelse continue;
-                handled += 1;
-                if (writable) files.write(&entry, 0) catch {
-                    writable = false;
-                };
-                if (writable) persisted = handled else loss.add(entry.ts);
+            while (true) {
+                for (batch[0..n]) |item| {
+                    const entry = item orelse continue;
+                    handled += 1;
+                    if (writable) files.write(&entry, 0) catch {
+                        writable = false;
+                    };
+                    if (!writable) loss.add(entry.ts);
+                }
+                if (writable or handled >= target) break;
+                // The retry failed. The remaining admissions through target
+                // are already queued; count them without another I/O attempt.
+                const remaining = @min(target - handled, batch.len);
+                n = self.queue.getUncancelable(self.io, batch[0..remaining], 0) catch unreachable;
             }
-            self.acknowledge(persisted);
+            self.acknowledge(handled);
             if (closed) return;
             if (writable) {
                 minimum = 1;
@@ -159,7 +176,7 @@ pub const Engine = struct {
             } else {
                 files.close();
                 minimum = 0;
-                self.closing.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(backoff_ms) } }) catch {};
+                self.backoff_wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(backoff_ms) } }) catch {};
                 backoff_ms = @min(10_000, backoff_ms * 2);
             }
         }
@@ -498,12 +515,95 @@ test "flush promptly confirms each single admission on an idle writer" {
         const start = std.Io.Clock.Timestamp.now(io, .awake);
         engine.sink().record(.info, .@"app.started", .{ .index = i });
         engine.flush(testDeadline(io, 5000));
-        try std.testing.expectEqual(i, engine.written.load(.acquire));
+        try std.testing.expectEqual(i, engine.processed.load(.acquire));
         try std.testing.expect(start.durationTo(.now(io, .awake)).raw.toMilliseconds() < 1000);
         const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
         defer std.testing.allocator.free(bytes);
         try std.testing.expectEqual(i, std.mem.count(u8, bytes, "\"event\":\"app.started\""));
     }
+}
+
+fn expectPromptFlush(engine: *Engine) !void {
+    const start = std.Io.Timestamp.now(engine.io, .awake);
+    engine.flush(testDeadline(engine.io, 5000));
+    const ms = start.durationTo(.now(engine.io, .awake)).toMilliseconds();
+    if (ms >= 500) {
+        std.debug.print("flush took {d} ms (expected < 500 ms)\n", .{ms});
+        return error.FlushTooSlow;
+    }
+}
+
+test "flush with an unavailable directory accounts for every queued record" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    (try tmp.dir.createFile(io, "logs", .{})).close(io);
+    const path = try tmp.dir.realPathFileAlloc(io, "logs", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    try engine.init(io, path, .ui, @splat(1), log.Fields.init(.{}));
+    for (0..capacity) |i| engine.sink().record(.info, .@"app.started", .{ .index = i });
+    try engine.start();
+    defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
+    try expectPromptFlush(engine);
+
+    try tmp.dir.deleteFile(io, "logs");
+    engine.sink().record(.info, .@"app.exited", .{});
+    try expectPromptFlush(engine);
+    var buf: [3 * log.max_line]u8 = undefined;
+    const bytes = try tmp.dir.readFile(io, "logs/ui.log", &buf);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    for ([_][]const u8{ "log.header", "log.dropped", "app.exited" }) |event| {
+        const row = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, lines.next() orelse return error.RecordMissing, .{});
+        defer row.deinit();
+        try std.testing.expectEqualStrings(event, row.value.object.get("event").?.string);
+        if (std.mem.eql(u8, event, "log.dropped"))
+            try std.testing.expectEqual(capacity, row.value.object.get("fields").?.object.get("count").?.integer);
+    }
+    try std.testing.expect(lines.next() == null);
+}
+
+test "flush with a writer in disk-full backoff retries immediately" {
+    const Disk = struct {
+        var full = Atomic(bool).init(true);
+        var backing_off: std.Io.Event = .unset;
+
+        fn write(ctx: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            if (full.load(.acquire)) return error.NoSpaceLeft;
+            return std.testing.io.vtable.fileWritePositional(ctx, file, prefix, data, splat, offset);
+        }
+
+        fn wait(ctx: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            // Start at the long end of the retry schedule. Only a wake can
+            // complete the flush in time, even if it races entry to this wait.
+            if (timeout == .duration and full.load(.acquire)) {
+                backing_off.set(std.testing.io);
+                return std.testing.io.vtable.futexWait(ctx, ptr, expected, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10_000) } });
+            }
+            return std.testing.io.vtable.futexWait(ctx, ptr, expected, timeout);
+        }
+    };
+    var table = std.testing.io.vtable.*;
+    table.fileWritePositional = Disk.write;
+    table.futexWait = Disk.wait;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    try engine.init(io, path, .ui, @splat(1), log.Fields.init(.{}));
+    try engine.start();
+    defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
+    try Disk.backing_off.waitTimeout(io, .{ .deadline = testDeadline(io, 5000) });
+    engine.sink().record(.info, .@"app.exited", .{});
+    Disk.full.store(false, .release);
+    try expectPromptFlush(engine);
+    var buf: [2 * log.max_line]u8 = undefined;
+    const bytes = try tmp.dir.readFile(io, "ui.log", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") != null);
 }
 
 test "rotation only across the boundary starts an archive successor with a header" {
