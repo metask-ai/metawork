@@ -95,6 +95,8 @@ pub fn build(b: *std.Build) void {
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
     const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
+    const contract_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-contract", .root_module = existingImport(logging, "metawork_log_contract") }));
+    log_step.dependOn(&contract_tests.step);
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     log_step.dependOn(&engine_tests.step);
     const invalid = b.createModule(.{
