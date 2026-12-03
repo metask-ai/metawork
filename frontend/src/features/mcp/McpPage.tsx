@@ -1,9 +1,5 @@
 import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
 import {
-  PluginNavigation,
-  type PluginNavigationState,
-} from "../plugins/PluginNavigation.tsx";
-import {
   McpInstallationCard,
   type McpInstallationActions,
 } from "./McpInstallationCard.tsx";
@@ -521,7 +517,7 @@ export function McpPage({
   onRefresh,
 }: {
   management: McpManagementView;
-  pluginNavigation?: PluginNavigationState;
+  pluginNavigation?: ReactNode;
   installationOperations?: McpInstallationOperation[];
   onCancelInstallation?: McpInstallationActions["onCancelInstallation"];
   onCaptureInstallation?: McpInstallationActions["onCaptureInstallation"];
@@ -1986,7 +1982,7 @@ export function McpPage({
               </div>
             )}
           </header>
-          {pluginNavigation && <PluginNavigation {...pluginNavigation} />}
+          {pluginNavigation}
 
           {installationOperations
             .filter(

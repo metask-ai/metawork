@@ -1,4 +1,4 @@
-import { useI18n } from "../../i18n/context.ts";
+import { useI18n } from "../i18n/context.ts";
 
 export type PluginNavigationState = {
   active: "skills" | "mcp";
@@ -26,5 +26,25 @@ export function PluginNavigation({ active, onChange }: PluginNavigationState) {
         </button>
       ))}
     </nav>
+  );
+}
+
+export function PluginLoadingPage(props: PluginNavigationState) {
+  const { t } = useI18n();
+  return (
+    <section className="skills-page" aria-labelledby="plugins-loading-title">
+      <div className="skills-page-inner">
+        <header className="skills-header">
+          <div>
+            <h1 id="plugins-loading-title">{t("plugins.title")}</h1>
+            <p>{t("plugins.subtitle")}</p>
+          </div>
+        </header>
+        <PluginNavigation {...props} />
+        <p role="status" aria-busy="true">
+          {t("common.loading")}
+        </p>
+      </div>
+    </section>
   );
 }

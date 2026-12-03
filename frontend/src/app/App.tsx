@@ -1,3 +1,4 @@
+import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
   type LocalReadingInput,
@@ -6657,7 +6658,9 @@ export default function App() {
       ) : route === "skills" ? (
         snapshot.skillManagement ? (
           <SkillsPage
-            pluginNavigation={{ active: "skills", onChange: openWorkbenchPage }}
+            pluginNavigation={
+              <PluginNavigation active="skills" onChange={openWorkbenchPage} />
+            }
             management={snapshot.skillManagement}
             personalCatalog={snapshot.skillCatalog}
             query={skillsQuery}
@@ -6697,14 +6700,14 @@ export default function App() {
             onDetail={(installId) => client.skillDetail(installId)}
           />
         ) : (
-          <p role="status" aria-busy="true">
-            {t("common.loading")}
-          </p>
+          <PluginLoadingPage active="skills" onChange={openWorkbenchPage} />
         )
       ) : route === "mcp" ? (
         snapshot.mcp ? (
           <McpPage
-            pluginNavigation={{ active: "mcp", onChange: openWorkbenchPage }}
+            pluginNavigation={
+              <PluginNavigation active="mcp" onChange={openWorkbenchPage} />
+            }
             management={snapshot.mcp}
             installationOperations={snapshot.mcpInstallation.operations}
             onCancelInstallation={cancelMcpInstallation}
@@ -6795,9 +6798,7 @@ export default function App() {
             onRefresh={refreshMcpCatalog}
           />
         ) : (
-          <p role="status" aria-busy="true">
-            {t("common.loading")}
-          </p>
+          <PluginLoadingPage active="mcp" onChange={openWorkbenchPage} />
         )
       ) : route === "scheduled-tasks" ? (
         snapshot.scheduledTasks ? (

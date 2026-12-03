@@ -776,7 +776,7 @@ test("new version uses a separate corner button without a dropdown arrow or acci
   assert.equal(updateTrigger.parentElement, accountTrigger.parentElement);
   assert.equal(updateTrigger.parentElement.firstElementChild, updateTrigger);
   assert.ok(updateTrigger.querySelector("svg"));
-  assert.equal(updateTrigger.textContent, "");
+  assert.equal(updateTrigger.textContent, "Update");
   await user.tab();
   assertFocused(updateTrigger);
   assert.equal(

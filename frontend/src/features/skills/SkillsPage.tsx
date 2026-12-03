@@ -1,9 +1,5 @@
 import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
-import {
-  PluginNavigation,
-  type PluginNavigationState,
-} from "../plugins/PluginNavigation.tsx";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type {
   SkillDetailResult,
@@ -264,7 +260,7 @@ export function SkillsPage({
   onDetail,
 }: {
   management: SkillManagementView;
-  pluginNavigation?: PluginNavigationState;
+  pluginNavigation?: ReactNode;
   personalCatalog: SkillCatalogView;
   query: string;
   refreshRequest: { busy: boolean; error: string | null };
@@ -714,7 +710,7 @@ export function SkillsPage({
             />
           </div>
         </header>
-        {pluginNavigation && <PluginNavigation {...pluginNavigation} />}
+        {pluginNavigation}
 
         {visibleOperation && (
           <p className="skill-dialog-notice" role="status">

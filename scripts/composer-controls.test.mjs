@@ -4111,7 +4111,9 @@ test("Composer Add menu selects an enabled Skill and preserves the message", asy
   );
   assert.equal(picks, 0);
   await user.click(screen.getByRole("menuitem", { name: "Add Skill" }));
-  const option = await screen.findByRole("menuitem", { name: "Review code" });
+  const option = await screen.findByRole("menuitem", {
+    name: /Review code \/review/,
+  });
   assert.equal(
     screen.queryByRole("menuitem", { name: "Disabled Skill" }),
     null,

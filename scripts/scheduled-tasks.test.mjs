@@ -492,6 +492,26 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
   }
 });
 
+test("schedule title opens the existing editor by keyboard and restores focus after cancellation", async () => {
+  renderDom(scheduledElement(scheduleSnapshot()));
+  const user = userEvent.setup({ document });
+  const title = screen.getByRole("button", { name: "Review", exact: true });
+  title.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", {
+    name: "Editing schedule",
+  });
+  assert.equal(
+    within(dialog).getByRole("textbox", { name: "Name", exact: true }).value,
+    "Review",
+  );
+  await user.click(
+    within(dialog).getByRole("button", { name: "Cancel", exact: true }),
+  );
+  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
+  await waitFor(() => assert.ok(document.activeElement === title));
+});
+
 test("editing owns the task definition and deletion while the history icon shows records only", async () => {
   renderDom(scheduledElement(scheduleSnapshot()));
   const user = userEvent.setup({ document });
@@ -500,7 +520,12 @@ test("editing owns the task definition and deletion while the history icon shows
   });
   const summary = document.querySelector(".scheduled-row-main");
   assert.equal(summary.tagName, "DIV");
-  assert.equal(summary.querySelector("button, svg"), null);
+  assert.ok(summary.querySelector(".scheduled-row-icon svg"));
+  assert.equal(
+    within(summary).getByRole("button", { name: "Review", exact: true })
+      .textContent,
+    "Review",
+  );
   await user.click(summary);
   assert.equal(screen.queryByRole("dialog"), null);
   const edit = within(actions).getByRole("button", { name: "Edit" });
@@ -1257,21 +1282,27 @@ test("the schedule editor uses repeat and time controls for each new frequency",
   await waitFor(() => assert.ok(document.activeElement === trigger));
 });
 
-test("Workbench tools reuse the Skills, MCP and Scheduled task routes", () => {
+test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled task routes", () => {
   const source = readFileSync(
     join(process.cwd(), "frontend/src/app/App.tsx"),
     "utf8",
   );
   const navigation = source.match(
-    /<nav\s+className="workbench-tools"[\s\S]*?<\/nav>/,
+    /<nav\s+className="primary-navigation"[\s\S]*?<\/nav>/,
   )?.[0];
   assert.ok(navigation);
   assert.deepEqual(
     [...navigation.matchAll(/\["([^"]+)", "[^"]+", "[^"]+"\]/g)].map(
       ([, route]) => route,
     ),
-    ["skills", "mcp", "scheduled-tasks"],
+    ["skills", "scheduled-tasks"],
   );
+  const plugins = readFileSync(
+    join(process.cwd(), "frontend/src/app/PluginNavigation.tsx"),
+    "utf8",
+  );
+  assert.match(plugins, /\["skills", "skills\.title"\]/);
+  assert.match(plugins, /\["mcp", "mcp\.title"\]/);
   assert.doesNotMatch(navigation, /task\.new/);
   assert.doesNotMatch(navigation, /capabilities\.mcpManagement/);
   assert.match(source, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);

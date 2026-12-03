@@ -114,7 +114,7 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   });
   assert.doesNotMatch(required, /conversation-recovery/);
   assert.doesNotMatch(required, /Restore conversation/);
-  assert.match(required, /placeholder="Enter your instructions…"/);
+  assert.match(required, /placeholder="Work with MetaWork"/);
   assert.match(required, /aria-label="Send"/);
 
   const restoring = render({
@@ -124,7 +124,7 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   });
   assert.doesNotMatch(restoring, /Restoring conversation/);
   assert.match(restoring.match(/<textarea[^>]*>/)?.[0] ?? "", /disabled/);
-  assert.match(restoring, /placeholder="Enter your instructions…"/);
+  assert.match(restoring, /placeholder="Work with MetaWork"/);
 
   const failed = render({
     unavailable: true,
@@ -133,7 +133,7 @@ test("detached Conversation recovery stays invisible until normal send", () => {
     canSubmit: true,
   });
   assert.doesNotMatch(failed, /Try again|Restore conversation/);
-  assert.match(failed, /placeholder="Enter your instructions…"/);
+  assert.match(failed, /placeholder="Work with MetaWork"/);
   assert.match(failed, /aria-label="Send"/);
 });
 
@@ -929,7 +929,7 @@ test("new Task places the Composer after the outcome prompt", () => {
   const markup = renderNewTaskView(
     createElement("footer", { "data-test": "draft-composer" }, "Composer"),
   );
-  const prompt = markup.indexOf("What would you like to accomplish?");
+  const prompt = markup.indexOf("What would you like to do today?");
   const composer = markup.indexOf('data-test="draft-composer"');
   assert.ok(prompt >= 0 && composer > prompt);
   assert.doesNotMatch(markup, /task-examples|task-example/);
@@ -1238,7 +1238,7 @@ test("a restart-detached Task keeps the Composer ready for send-time recovery", 
     hasBooleanAttribute(markup.match(/<textarea[^>]*>/)?.[0] ?? "", "disabled"),
     false,
   );
-  assert.match(markup, /Enter your instructions/);
+  assert.match(markup, /Work with MetaWork/);
   assert.doesNotMatch(markup, />Restore conversation</);
   assert.doesNotMatch(markup, /start a new one to continue/);
 });
@@ -1451,7 +1451,9 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
     activeTaskId: "2",
   });
   const projectsStart = markup.indexOf('class="task-projects"');
-  const tasksStart = markup.lastIndexOf('class="task-list-heading"');
+  const tasksStart = markup.lastIndexOf(
+    'class="task-list-heading task-recent-heading"',
+  );
   assert.ok(projectsStart < tasksStart, "Projects appear above global tasks");
   const projects = markup.slice(projectsStart, tasksStart);
   const alpha = projects.slice(
