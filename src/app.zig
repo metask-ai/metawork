@@ -556,8 +556,8 @@ const App = struct {
         defer {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
-            logging.flush(self.log_deadline.?);
             if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
+            logging.flush(self.log_deadline.?);
         }
         self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
