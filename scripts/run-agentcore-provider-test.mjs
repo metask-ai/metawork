@@ -755,6 +755,29 @@ const server = createServer((request, response) => {
           "rejected input must not enter history",
         );
       }
+      if (!hostMode && requestCount === 6) {
+        assert.equal(payload.model, "unknown-provider-test-model");
+        const omitted =
+          "[an image from an earlier message was omitted: this model does not support image input]";
+        const users = userParts(activeProvider, payload);
+        const textTurns = users.map((parts) =>
+          parts
+            .map((part) => {
+              assert.equal(typeof part.text, "string");
+              return part.text;
+            })
+            .join(""),
+        );
+        assert.deepEqual(textTurns, [
+          "Reply with one short sentence.",
+          `First image.${omitted}Second image.${omitted}`,
+          "Continue with the images.",
+          omitted,
+          "Continue after restore.",
+          "Continue after rejection.",
+          "Continue with text only.",
+        ]);
+      }
       requestCount += 1;
       response.writeHead(200, {
         "content-type": "text/event-stream",
@@ -932,7 +955,9 @@ pub fn build(b: *std.Build) void {
       ? provider.name === "openai"
         ? 14
         : 12
-      : 6;
+      : provider.name === "gemini"
+        ? 6
+        : 7;
     const expectedLongErrors = hostMode && provider.name === "openai" ? 1 : 0;
     const expectedSelectedSkillRequests = hostMode ? 2 : 0;
     const expectedInstructionRequests = hostMode

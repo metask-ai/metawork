@@ -377,9 +377,8 @@ pub fn main() !void {
     if (__EXPECT_UNKNOWN_IMAGE_REJECTION__) {
         try expectOk(api, "set_text_only_model_after_images", api.sessionControl().setModel()(restored, agentcore.bytesView("unknown-provider-test-model"), null));
         releaseOwned(api, &diagnostic);
-        try expectOk(api, "unsupported_history_status", api.session().runText(restored, rejection_history_run_id + 1, agentcore.bytesView("History cannot be sent to this model."), &options, &result, &diagnostic));
-        if (try agentcore.StopReason.fromCode(result.stop_reason_code) != .api_error)
-            return error.UnexpectedHistoryFailure;
+        try expectOk(api, "text_only_history", api.session().runText(restored, rejection_history_run_id + 1, agentcore.bytesView("Continue with text only."), &options, &result, &diagnostic));
+        try validateResult(result);
     }
     if (provider_test.max_event_bytes > 512 * 1024) return error.EventTooLarge;
     std.debug.print("multimodal events maximum bytes={d}\n", .{provider_test.max_event_bytes});
