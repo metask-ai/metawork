@@ -1,3 +1,4 @@
+import type { FeedbackRequest } from "../../bridge/feedback.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
@@ -528,6 +529,8 @@ function PermissionReviewRecord({ record }: { record: UiRecord }) {
 }
 
 export function TaskContent({
+  onReport,
+  onRunError,
   task,
   renderRunSupplement,
   snapshotReceivedAt,
@@ -566,6 +569,10 @@ export function TaskContent({
   runManifest = emptyManifest,
   memory,
 }: {
+  /** Opens a feedback report; the Task's session may go along. */
+  onReport?: (request: FeedbackRequest) => void;
+  /** A Run of this Task ended with a model error. */
+  onRunError?: (task: TaskView, run: RunView) => void;
   task: TaskView | null;
   /** Every projected Run of `task`, loaded or not, in Run order. */
   runManifest?: readonly RunManifest[];
@@ -658,6 +665,11 @@ export function TaskContent({
   }) => ReactNode;
 }) {
   const { locale, t } = useI18n();
+  useEffect(() => {
+    if (!task || !onRunError) return;
+    for (const run of task.runs)
+      if (run.terminal?.modelError) onRunError(task, run);
+  }, [task, onRunError]);
   const [toolsCache] = useState(() => runToolsCache ?? new RunToolsCache());
   // Run ids restart in every Task: pages of another Task or security epoch
   // are dropped as soon as this view shows a different one.
@@ -1685,6 +1697,9 @@ export function TaskContent({
                 )}
                 <RunDiagnostics
                   key={`diagnostics:${task.id}:${run.id}`}
+                  onReport={
+                    onReport && ((request) => onReport({ ...request, task }))
+                  }
                   run={run}
                   summary={summary}
                   finishedTime={finishedTime?.absolute}

@@ -402,6 +402,52 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "report.entry": "Send feedback",
+  "report.report_problem": "Report a problem",
+  "report.report_error": "Report this error",
+  "report.title.suggestion": "Send feedback",
+  "report.title.error": "Report an error",
+  "report.title.bug": "Report a problem",
+  "report.title.crash": "MetaWork quit unexpectedly",
+  "report.crash_description":
+    "MetaWork did not close normally last time. Send the crash record to Metask? It holds the call stack and the Task and Run numbers that were running, not your conversation.",
+  "report.privacy_note":
+    "The report includes the MetaWork version, system and AgentCore version. Your conversation is only sent if you attach it below.",
+  "report.description_label": "Description",
+  "report.description_placeholder":
+    "What happened, or what would you like to see?",
+  "report.description_optional": "Anything to add (optional)",
+  "report.attach_session": "Attach this Task's conversation",
+  "report.preparing": "Preparing…",
+  "report.preview": "Preview",
+  "report.send": "Send",
+  "report.sending": "Sending…",
+  "report.preview_description":
+    "These files will be uploaded to support.metask-ai.com. Check the conversation before you send it.",
+  "report.preview_transcript": "Show conversation",
+  "report.back": "Back",
+  "report.upload_session": "Upload",
+  "report.confirm_title": "Upload this conversation?",
+  "report.confirm_description":
+    "The conversation, including tool input and output, will be sent to Metask to investigate this report.",
+  "report.confirm_upload": "Upload",
+  "report.retry": "Try again",
+  "report.copy_id": "Copy report number",
+  "report.export_zip": "Save as zip",
+  "report.result.sent": "Thanks. Report {id} was sent.",
+  "report.result.too_large":
+    "The report is too large for the service to accept. Save it as a zip and send it to us another way.",
+  "report.result.rate_limited":
+    "Too many reports were sent just now. Try again in a minute.",
+  "report.result.rejected": "The service did not accept this report.",
+  "report.result.unavailable":
+    "The report could not be sent. Check the network and try again, or save it as a zip.",
+  "report.result.saved": "The report was saved.",
+  "report.result.cancelled": "Saving was cancelled.",
+  "report.result.failed": "The report could not be prepared.",
+  "report.automatic_errors": "Report run errors automatically",
+  "report.automatic_errors_help":
+    "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",

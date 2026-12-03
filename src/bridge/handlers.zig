@@ -300,6 +300,35 @@ pub const InboxSend = struct {
     requestKey: []const u8,
 };
 
+/// One feedback report. `diagnostics` carries closed identifiers and
+/// numbers only; `transcript` is the session the user chose to attach.
+pub const FeedbackSubmit = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    delivery: []const u8,
+    kind: []const u8,
+    description: []const u8,
+    key: []const u8,
+    model: ?[]const u8 = null,
+    diagnostics: ?FeedbackDiagnostics = null,
+    taskId: ?[]const u8 = null,
+    transcript: ?[]const u8 = null,
+    crash: bool = false,
+};
+
+pub const FeedbackDiagnostics = struct {
+    source: []const u8,
+    category: ?[]const u8 = null,
+    code: ?[]const u8 = null,
+    httpStatus: ?u16 = null,
+    requestId: ?[]const u8 = null,
+    attempts: ?[]const u8 = null,
+};
+
+pub const FeedbackDescribe = struct {
+    taskId: ?[]const u8 = null,
+};
+
 pub const InboxPeopleRead = struct {
     generation: []const u8,
     binding: []const u8,

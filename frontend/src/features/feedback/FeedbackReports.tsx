@@ -1,0 +1,457 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import type { BridgeClient } from "../../bridge/client.ts";
+import type { RunView, TaskView } from "../../bridge/contracts.ts";
+import {
+  newFeedbackKey,
+  runDiagnostics,
+  type FeedbackKind,
+  type FeedbackRequest,
+  type FeedbackReport,
+  type FeedbackResult,
+} from "../../bridge/feedback.ts";
+import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
+import { Button } from "../../components/ui/button.tsx";
+import { Checkbox } from "../../components/ui/checkbox.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
+import { Icon } from "../../components/ui/Icon.tsx";
+import { Textarea } from "../../components/ui/textarea.tsx";
+import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { formatFileSize } from "../../i18n/formatters.ts";
+import { writePlainClipboard } from "../../platform/clipboard.ts";
+import {
+  readLocalPreference,
+  writeLocalPreference,
+} from "../../platform/local-preferences.ts";
+import { buildTranscript } from "./transcript.ts";
+
+export type FeedbackControls = {
+  open: (request: FeedbackRequest) => void;
+  /** Sends a Run's model error without asking, unless turned off. */
+  reportRunError: (task: TaskView, run: RunView) => void;
+  automaticErrorReports: boolean;
+  setAutomaticErrorReports: (enabled: boolean) => void;
+};
+
+const automaticPreference = "metawork.feedback.automatic-error-reports";
+const reportedPreference = "metawork.feedback.reported-runs";
+const reportedLimit = 200;
+const launchedAt = Date.now();
+
+function readReported(): string[] {
+  try {
+    const value: unknown = JSON.parse(
+      readLocalPreference(reportedPreference) ?? "[]",
+    );
+    return Array.isArray(value)
+      ? value.filter((item) => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The feedback controls App hands to each entry point, and the one dialog
+ * they open. Silent error reports and the crash prompt start here too.
+ */
+export function useFeedbackReports(client: BridgeClient, connected: boolean) {
+  const [request, setRequest] = useState<FeedbackRequest | null>(null);
+  const [automatic, setAutomatic] = useState(
+    () => readLocalPreference(automaticPreference) !== "false",
+  );
+  const reported = useRef(new Set(readReported()));
+  const crashOffered = useRef(false);
+
+  useEffect(() => {
+    if (!connected || crashOffered.current) return;
+    crashOffered.current = true;
+    client
+      .describeFeedback(null)
+      .then((description) => {
+        if (description.crashBytes !== null)
+          setRequest((current) => current ?? { kind: "error", crash: true });
+      })
+      .catch(() => {});
+  }, [client, connected]);
+
+  const reportRunError = useCallback(
+    (task: TaskView, run: RunView) => {
+      const diagnostics = runDiagnostics(run);
+      const finished = Number(run.finishedAtUnixMs ?? 0);
+      if (!automatic || !diagnostics || finished < launchedAt) return;
+      const id = `${task.id}:${run.id}`;
+      if (reported.current.has(id)) return;
+      reported.current.add(id);
+      writeLocalPreference(
+        reportedPreference,
+        JSON.stringify([...reported.current].slice(-reportedLimit)),
+      );
+      void client
+        .submitFeedback({
+          kind: "error",
+          description: "",
+          key: newFeedbackKey(),
+          model: run.execution.model,
+          diagnostics,
+        })
+        .catch(() => {});
+    },
+    [automatic, client],
+  );
+
+  const controls = useMemo<FeedbackControls>(
+    () => ({
+      open: setRequest,
+      reportRunError,
+      automaticErrorReports: automatic,
+      setAutomaticErrorReports: (enabled) => {
+        setAutomatic(enabled);
+        writeLocalPreference(automaticPreference, String(enabled));
+      },
+    }),
+    [automatic, reportRunError],
+  );
+
+  const dialog = request && (
+    <FeedbackDialog
+      key={`${request.kind}-${request.task?.id ?? ""}-${request.crash ?? false}`}
+      client={client}
+      request={request}
+      onClose={() => setRequest(null)}
+    />
+  );
+  return { controls, dialog };
+}
+
+type Preview = {
+  report: FeedbackReport;
+  files: { name: string; bytes: string }[];
+  transcript: string | null;
+};
+
+type Step =
+  | { kind: "compose" }
+  | { kind: "preparing" }
+  | { kind: "preview"; preview: Preview }
+  | { kind: "sending"; preview: Preview }
+  | { kind: "done"; preview: Preview; result: FeedbackResult }
+  | { kind: "failed"; preview: Preview | null };
+
+const titles: Record<FeedbackKind, MessageId> = {
+  suggestion: "report.title.suggestion",
+  error: "report.title.error",
+  bug: "report.title.bug",
+};
+
+const resultMessages: Record<FeedbackResult["state"], MessageId> = {
+  sent: "report.result.sent",
+  too_large: "report.result.too_large",
+  rate_limited: "report.result.rate_limited",
+  rejected: "report.result.rejected",
+  unavailable: "report.result.unavailable",
+  saved: "report.result.saved",
+  cancelled: "report.result.cancelled",
+  failed: "report.result.failed",
+};
+
+const utf8 = new TextEncoder();
+
+function FeedbackDialog({
+  client,
+  request,
+  onClose,
+}: {
+  client: BridgeClient;
+  request: FeedbackRequest;
+  onClose: () => void;
+}) {
+  const { locale, t } = useI18n();
+  const [description, setDescription] = useState("");
+  const [attachSession, setAttachSession] = useState(false);
+  const [step, setStep] = useState<Step>({ kind: "compose" });
+  const [confirming, setConfirming] = useState(false);
+  const key = useRef(newFeedbackKey());
+  const descriptionRequired = request.kind !== "error";
+  const ready = !descriptionRequired || description.trim().length > 0;
+
+  async function prepare() {
+    setStep({ kind: "preparing" });
+    try {
+      const transcript =
+        attachSession && request.task
+          ? await buildTranscript(request.task, (taskId, runId, after) =>
+              client.readRunTools(taskId, runId, after),
+            )
+          : null;
+      const report: FeedbackReport = {
+        kind: request.kind,
+        description,
+        key: key.current,
+        model: request.model ?? request.task?.binding.model,
+        diagnostics: request.diagnostics,
+        session:
+          transcript !== null && request.task
+            ? { taskId: request.task.id, transcript }
+            : undefined,
+        crash: request.crash,
+      };
+      const described = await client.describeFeedback(
+        report.session ? report.session.taskId : null,
+      );
+      const files = [
+        ...(transcript !== null
+          ? [
+              {
+                name: "transcript.jsonl",
+                bytes: String(utf8.encode(transcript).length),
+              },
+            ]
+          : []),
+        ...(report.session && described.checkpointBytes !== null
+          ? [
+              { name: "checkpoint.bin", bytes: described.checkpointBytes },
+              { name: "checkpoint.json", bytes: "" },
+            ]
+          : []),
+        ...(request.crash && described.crashBytes !== null
+          ? [{ name: "crash.txt", bytes: described.crashBytes }]
+          : []),
+      ];
+      const preview = { report, files, transcript };
+      if (transcript === null) await send(preview, "upload");
+      else setStep({ kind: "preview", preview });
+    } catch {
+      setStep({ kind: "failed", preview: null });
+    }
+  }
+
+  async function send(preview: Preview, delivery: "upload" | "archive") {
+    setStep({ kind: "sending", preview });
+    try {
+      const result = await client.submitFeedback(preview.report, delivery);
+      setStep({ kind: "done", preview, result });
+    } catch {
+      setStep({ kind: "failed", preview });
+    }
+  }
+
+  const busy = step.kind === "preparing" || step.kind === "sending";
+  const preview = "preview" in step ? step.preview : null;
+
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop />
+        <Dialog.Popup className="feedback-dialog">
+          <div className="flex items-center justify-between gap-3">
+            <Dialog.Title>
+              {t(request.crash ? "report.title.crash" : titles[request.kind])}
+            </Dialog.Title>
+            <Dialog.Close
+              className="icon-button"
+              aria-label={t("common.close")}
+              disabled={busy}
+            >
+              <Icon name="close" />
+            </Dialog.Close>
+          </div>
+          {(step.kind === "compose" || step.kind === "preparing") && (
+            <>
+              <Dialog.Description>
+                {t(
+                  request.crash
+                    ? "report.crash_description"
+                    : "report.privacy_note",
+                )}
+              </Dialog.Description>
+              <Textarea
+                aria-label={t("report.description_label")}
+                placeholder={t(
+                  descriptionRequired
+                    ? "report.description_placeholder"
+                    : "report.description_optional",
+                )}
+                value={description}
+                maxLength={60000}
+                disabled={busy}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+              {request.task && (
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox.Root
+                    checked={attachSession}
+                    disabled={busy}
+                    onCheckedChange={(checked) => setAttachSession(checked)}
+                  >
+                    <Checkbox.Indicator>✓</Checkbox.Indicator>
+                  </Checkbox.Root>
+                  {t("report.attach_session")}
+                </label>
+              )}
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" disabled={busy} onClick={onClose}>
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  disabled={!ready || busy}
+                  onClick={() => void prepare()}
+                >
+                  {t(
+                    step.kind === "preparing"
+                      ? "report.preparing"
+                      : attachSession
+                        ? "report.preview"
+                        : "report.send",
+                  )}
+                </Button>
+              </div>
+            </>
+          )}
+          {preview?.transcript != null &&
+            (step.kind === "preview" || step.kind === "sending") && (
+              <>
+                <Dialog.Description>
+                  {t("report.preview_description")}
+                </Dialog.Description>
+                <ul className="feedback-files">
+                  {preview.files.map((file) => (
+                    <li key={file.name}>
+                      <code>{file.name}</code>
+                      {file.bytes && (
+                        <span>{formatFileSize(locale, file.bytes)}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {preview.transcript !== null && (
+                  <details>
+                    <summary>{t("report.preview_transcript")}</summary>
+                    <pre className="feedback-transcript">
+                      {preview.transcript.slice(0, 200_000)}
+                    </pre>
+                  </details>
+                )}
+                <div className="flex justify-end gap-2">
+                  <Button
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => setStep({ kind: "compose" })}
+                  >
+                    {t("report.back")}
+                  </Button>
+                  <Button disabled={busy} onClick={() => setConfirming(true)}>
+                    {t(
+                      step.kind === "sending"
+                        ? "report.sending"
+                        : "report.upload_session",
+                    )}
+                  </Button>
+                </div>
+              </>
+            )}
+          {step.kind === "sending" && !preview?.transcript && (
+            <Dialog.Description>{t("report.sending")}</Dialog.Description>
+          )}
+          {step.kind === "done" && (
+            <ResultView
+              result={step.result}
+              onArchive={() => void send(step.preview, "archive")}
+              onRetry={() => void send(step.preview, "upload")}
+              onClose={onClose}
+            />
+          )}
+          {step.kind === "failed" && (
+            <>
+              <Dialog.Description>
+                {t("report.result.failed")}
+              </Dialog.Description>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={onClose}>
+                  {t("common.close")}
+                </Button>
+                {step.preview && (
+                  <Button onClick={() => void send(step.preview!, "upload")}>
+                    {t("report.retry")}
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+        </Dialog.Popup>
+      </Dialog.Portal>
+      <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
+        <AlertDialog.Portal>
+          <AlertDialog.Backdrop />
+          <AlertDialog.Popup>
+            <AlertDialog.Title>{t("report.confirm_title")}</AlertDialog.Title>
+            <AlertDialog.Description>
+              {t("report.confirm_description")}
+            </AlertDialog.Description>
+            <div className="flex justify-end gap-2">
+              <AlertDialog.Close render={<Button variant="secondary" />}>
+                {t("common.cancel")}
+              </AlertDialog.Close>
+              <AlertDialog.Close
+                render={<Button />}
+                onClick={() => preview && void send(preview, "upload")}
+              >
+                {t("report.confirm_upload")}
+              </AlertDialog.Close>
+            </div>
+          </AlertDialog.Popup>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+    </Dialog.Root>
+  );
+}
+
+function ResultView({
+  result,
+  onArchive,
+  onRetry,
+  onClose,
+}: {
+  result: FeedbackResult;
+  onArchive: () => void;
+  onRetry: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const retryable =
+    result.state === "unavailable" || result.state === "rate_limited";
+  const archivable = result.state !== "sent" && result.state !== "saved";
+  return (
+    <>
+      <Dialog.Description>
+        {t(resultMessages[result.state], { id: result.reportId ?? "" })}
+      </Dialog.Description>
+      <div className="flex flex-wrap justify-end gap-2">
+        {result.reportId && (
+          <Button
+            variant="secondary"
+            onClick={() => void writePlainClipboard(result.reportId!)}
+          >
+            {t("report.copy_id")}
+          </Button>
+        )}
+        {archivable && (
+          <Button variant="secondary" onClick={onArchive}>
+            {t("report.export_zip")}
+          </Button>
+        )}
+        {retryable && (
+          <Button variant="secondary" onClick={onRetry}>
+            {t("report.retry")}
+          </Button>
+        )}
+        <Button onClick={onClose}>{t("common.close")}</Button>
+      </div>
+    </>
+  );
+}

@@ -9721,6 +9721,36 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: pre-wrap;
   user-select: text;
 }
+.feedback-dialog {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.feedback-files {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+.feedback-files li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.feedback-files span {
+  color: var(--ui-content-muted);
+}
+.feedback-transcript {
+  max-height: 240px;
+  overflow: auto;
+  margin: 8px 0 0;
+  font-size: 12px;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .run-diagnostics .feedback-diagnostics {
   border-top: 1px solid var(--ui-border);
 }

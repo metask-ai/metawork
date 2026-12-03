@@ -98,21 +98,29 @@ fn start(io: std.Io, process: log.Process, launch: Launch) void {
 }
 
 fn osVersion(buffer: []u8) ?log.Version {
+    return log.Version.init(osVersionText(buffer) orelse return null);
+}
+
+/// The system version the startup header records, also named by feedback.
+pub fn osVersionText(buffer: []u8) ?[]const u8 {
     switch (builtin.os.tag) {
         .macos => {
             var size = buffer.len;
             if (std.c.sysctlbyname("kern.osproductversion", buffer.ptr, &size, null, 0) != 0) return null;
-            return log.Version.init(std.mem.trimEnd(u8, buffer[0..size], "\x00"));
+            return std.mem.trimEnd(u8, buffer[0..size], "\x00");
         },
         .windows => {
             var info: std.os.windows.RTL_OSVERSIONINFOW = undefined;
             info.dwOSVersionInfoSize = @sizeOf(@TypeOf(info));
             if (std.os.windows.ntdll.RtlGetVersion(&info) != .SUCCESS) return null;
-            return log.Version.init(std.fmt.bufPrint(buffer, "{d}.{d}.{d}", .{ info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber }) catch return null);
+            return std.fmt.bufPrint(buffer, "{d}.{d}.{d}", .{ info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber }) catch return null;
         },
         else => return null,
     }
 }
+
+pub const agentcore_version = core.version;
+pub const agentcore_abi_revision = core.abi_revision;
 
 pub fn installExecution(init: std.process.Init) void {
     var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return;

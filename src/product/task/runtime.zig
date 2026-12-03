@@ -4584,6 +4584,13 @@ pub const Runtime = struct {
         return task.durable.workspace_id;
     }
 
+    /// The Task's latest committed checkpoint, copied for the caller.
+    pub fn taskCheckpoint(self: *const Runtime, allocator: std.mem.Allocator, task_id: u64) error{ UnknownTask, OutOfMemory }!?checkpoint_record.Record {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        const record = task.durable.checkpoint orelse return null;
+        return try record.clone(allocator);
+    }
+
     pub fn taskPermissionProfile(
         self: *const Runtime,
         task_id: u64,

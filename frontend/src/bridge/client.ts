@@ -4,6 +4,13 @@ import { PreviewImagePool } from "./preview-image-pool.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "./wire-codec.ts";
 import {
+  decodeFeedbackDescription,
+  decodeFeedbackResult,
+  type FeedbackDescription,
+  type FeedbackReport,
+  type FeedbackResult,
+} from "./feedback.ts";
+import {
   decodeRunToolsPage,
   decodeFileActionResult,
   decodeFileActionCancel,
@@ -450,6 +457,54 @@ export class BridgeClient {
         "Inbox send identity mismatch",
       );
     return result;
+  }
+  /**
+   * Uploads one report, or with `archive` asks where to save it as a zip.
+   * Uploading an attached session can take a while, so it waits longer than
+   * an ordinary command.
+   */
+  async submitFeedback(
+    report: FeedbackReport,
+    delivery: "upload" | "archive" = "upload",
+  ): Promise<FeedbackResult> {
+    const { generation, requestId } = this.inboxRequest();
+    const payload: Record<string, NativeSdkJson> = {
+      generation,
+      requestId,
+      delivery,
+      kind: report.kind,
+      description: report.description,
+      key: report.key,
+    };
+    if (report.model) payload.model = report.model;
+    if (report.diagnostics) payload.diagnostics = report.diagnostics;
+    if (report.session) {
+      payload.taskId = report.session.taskId;
+      payload.transcript = report.session.transcript;
+    }
+    if (report.crash) payload.crash = true;
+    const result = decodeFeedbackResult(
+      await this.invoke(
+        commands.feedbackSubmit,
+        payload,
+        delivery === "archive" ? 0 : 90000,
+      ),
+    );
+    if (result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Feedback identity mismatch",
+      );
+    return result;
+  }
+  /** What the Host would add to a report: a crash record and a checkpoint. */
+  async describeFeedback(taskId: string | null): Promise<FeedbackDescription> {
+    return decodeFeedbackDescription(
+      await this.invoke(
+        commands.feedbackDescribe,
+        taskId === null ? {} : { taskId },
+      ),
+    );
   }
   /** The members a new conversation can start with; read on request only. */
   async listInboxPeople(binding: string): Promise<InboxPeople> {

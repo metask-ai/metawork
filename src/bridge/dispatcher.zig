@@ -5,6 +5,7 @@
 const std = @import("std");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
+const feedback = @import("metawork_product_feedback");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -22,7 +23,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 28;
+const async_product_handler_count = 29;
 const file_action_timer_id: u64 = 0x4d574f55;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
@@ -207,6 +208,14 @@ pub const InboxHost = struct {
     list_people_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, inbox.PeopleRequest) bool,
 };
 
+/// Application-owned feedback effects. The coordinator answers a report
+/// itself, on the main thread, once the upload or the archive finished.
+pub const FeedbackHost = struct {
+    context: *anyopaque,
+    submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
+    describe_fn: *const fn (*anyopaque, ?u64) feedback.Description,
+};
+
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
@@ -363,6 +372,7 @@ pub const Dispatcher = struct {
     models_host: ?ModelsHost = null,
     updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
+    feedback_host: ?FeedbackHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
@@ -440,6 +450,10 @@ pub const Dispatcher = struct {
         self.inbox_host = host;
     }
 
+    pub fn setFeedbackHost(self: *Dispatcher, host: ?FeedbackHost) void {
+        self.feedback_host = host;
+    }
+
     pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
         self.updates_host = host;
     }
@@ -456,6 +470,7 @@ pub const Dispatcher = struct {
         }{
             .{ .name = commands.ping, .function = ping },
             .{ .name = commands.ping_ack, .function = acknowledgeEvent },
+            .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -610,6 +625,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[24] = .{ .name = commands.inbox_open_file, .context = self, .invoke_fn = openInboxFile };
         self.registered_async_handlers[25] = .{ .name = commands.inbox_send, .context = self, .invoke_fn = sendInboxMessage };
         self.registered_async_handlers[11] = .{ .name = commands.inbox_list_people, .context = self, .invoke_fn = listInboxPeople };
+        self.registered_async_handlers[28] = .{ .name = commands.feedback_submit, .context = self, .invoke_fn = submitFeedback };
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -985,6 +1001,66 @@ pub const Dispatcher = struct {
             generation == 0 or
             generation != self.window_chrome_generation)
             return error.StaleWindowChromeDocument;
+    }
+
+    fn submitFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        self.beginFeedback(invocation, responder) catch {
+            responder.fail(invocation.request.id, .handler_failed, "Feedback was not sent") catch {};
+        };
+    }
+
+    fn beginFeedback(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        // An attached session is bounded by the Bridge message itself.
+        var parsed = try handlers.parsePayloadWithLimit(handlers.FeedbackSubmit, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        const value = parsed.value;
+        try self.delivery.validateConnection(try handlers.parseWireId(value.generation), invocation.source.window_id);
+        const request_id = try handlers.parseWireId(value.requestId);
+        if (request_id == 0) return error.InvalidBridgePayload;
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        const diagnostics: ?feedback.Diagnostics = if (value.diagnostics) |input| .{
+            .source = std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload,
+            .category = input.category,
+            .code = input.code,
+            .http_status = input.httpStatus,
+            .request_id = input.requestId,
+            .attempts = if (input.attempts) |text| std.math.cast(u32, try handlers.parseWireId(text)) orelse return error.InvalidBridgePayload else null,
+        } else null;
+        const submission: feedback.Submission = .{
+            .delivery = std.meta.stringToEnum(feedback.Delivery, value.delivery) orelse return error.InvalidBridgePayload,
+            .request_id = request_id,
+            .kind = std.meta.stringToEnum(feedback.Kind, value.kind) orelse return error.InvalidBridgePayload,
+            .description = value.description,
+            .model = value.model,
+            .diagnostics = diagnostics,
+            .key = value.key,
+            .task_id = if (value.taskId) |text| try handlers.parseWireId(text) else null,
+            .transcript = value.transcript,
+            .crash = value.crash,
+        };
+        if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
+    }
+
+    fn describeFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FeedbackDescribe, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = if (parsed.value.taskId) |text| try handlers.parseWireId(text) else null;
+        const description: feedback.Description = if (self.feedback_host) |host| host.describe_fn(host.context, task_id) else .{};
+        var writer: std.Io.Writer = .fixed(output);
+        try writer.writeAll("{\"crashBytes\":");
+        if (description.crash_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
+        try writer.writeAll(",\"checkpointBytes\":");
+        if (description.checkpoint_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
+        try writer.writeAll("}");
+        return writer.buffered();
     }
 
     fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

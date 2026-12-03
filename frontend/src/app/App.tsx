@@ -107,6 +107,7 @@ import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { AboutSettingsContent } from "../features/account/AboutSettingsContent.tsx";
 import type { UpdateControls } from "../features/account/update-actions.ts";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
+import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
 import { accountFeedback } from "../features/account/account-feedback.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import {
@@ -638,6 +639,10 @@ export default function App() {
     observeSnapshot: observeUiResponseSnapshot,
   } = useUiResponseStates();
   const client = useMemo(() => new BridgeClient(), []);
+  const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
+    client,
+    bridgeReady,
+  );
   // Stable for the life of the client, so the editor loads once per visit.
   const globalInstructions = useMemo(
     () => ({
@@ -5116,15 +5121,27 @@ export default function App() {
   const connectionRetryable = connectionFailure.retryable;
   if (rootRenderBlockReason === "bootstrap_failed")
     return (
-      <ConnectionFailureScreen
-        titleId={connectionFailure.titleId}
-        helpId={connectionFailure.helpId}
-        sourceId={connectionShellStatus?.sourceId}
-        diagnostic={connectionShellStatus?.diagnostic}
-        retryable={connectionRetryable}
-        retrying={connectionBusy}
-        onRetry={() => void retryViewSynchronization()}
-      />
+      <>
+        <ConnectionFailureScreen
+          titleId={connectionFailure.titleId}
+          helpId={connectionFailure.helpId}
+          sourceId={connectionShellStatus?.sourceId}
+          diagnostic={connectionShellStatus?.diagnostic}
+          retryable={connectionRetryable}
+          retrying={connectionBusy}
+          onRetry={() => void retryViewSynchronization()}
+          onReport={() =>
+            feedback.open({
+              kind: "error",
+              diagnostics: {
+                source: "connection",
+                code: connectionFailure.titleId,
+              },
+            })
+          }
+        />
+        {feedbackDialog}
+      </>
     );
   const currentTaskState = activeTask ? taskDisplayState(activeTask) : null;
   const currentTaskStatus = !currentTaskState
@@ -6012,17 +6029,41 @@ export default function App() {
                   entry.audience.scope === "connection" && connectionBusy
                 }
                 actions={
-                  entry.audience.scope === "connection" &&
-                  connectionFailurePresentation(entry).retryable ? (
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={connectionBusy}
-                      onClick={() => void retryViewSynchronization()}
-                    >
-                      {t("connection.retry_sync")}
-                    </Button>
+                  (entry.audience.scope === "connection" &&
+                    connectionFailurePresentation(entry).retryable) ||
+                  entry.diagnostic ? (
+                    <>
+                      {entry.audience.scope === "connection" &&
+                        connectionFailurePresentation(entry).retryable && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={connectionBusy}
+                            onClick={() => void retryViewSynchronization()}
+                          >
+                            {t("connection.retry_sync")}
+                          </Button>
+                        )}
+                      {entry.diagnostic && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            feedback.open({
+                              kind: "error",
+                              diagnostics: {
+                                source: "connection",
+                                code: entry.id,
+                              },
+                            })
+                          }
+                        >
+                          {t("report.report_error")}
+                        </Button>
+                      )}
+                    </>
                   ) : undefined
                 }
               />
@@ -6120,6 +6161,7 @@ export default function App() {
             }
             onCancel={() => void cancelAccountOperation()}
             onLogout={() => void runAccountCommand(() => client.logout())}
+            onFeedback={() => feedback.open({ kind: "suggestion" })}
           />
         </div>
       )}
@@ -6416,6 +6458,11 @@ export default function App() {
                 updates={snapshot.updates}
                 updateControls={updateControls}
                 onOpenExternalLink={openExternalLink}
+                onFeedback={() => feedback.open({ kind: "suggestion" })}
+                automaticErrorReports={{
+                  enabled: feedback.automaticErrorReports,
+                  set: feedback.setAutomaticErrorReports,
+                }}
               />
             }
             globalInstructions={globalInstructions}
@@ -6902,6 +6949,8 @@ export default function App() {
             pendingContent={pendingMessages}
             taskContent={
               <TaskContent
+                onReport={feedback.open}
+                onRunError={feedback.reportRunError}
                 key={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
                 task={activeTask}
                 renderRunSupplement={({ taskId, runId, disabled }) => (
@@ -7284,5 +7333,10 @@ export default function App() {
       />
     </AppShell>
   );
-  return <FileMenuProvider value={fileMenuHandler}>{shell}</FileMenuProvider>;
+  return (
+    <FileMenuProvider value={fileMenuHandler}>
+      {shell}
+      {feedbackDialog}
+    </FileMenuProvider>
+  );
 }

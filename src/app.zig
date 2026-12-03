@@ -47,6 +47,9 @@ const app_window = @import("app/window.zig");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
 const update_http = @import("app/update_http_transport.zig");
+const feedback_coordinator = @import("app/feedback_coordinator.zig");
+const feedback_http = @import("app/feedback_http_transport.zig");
+const product_feedback = @import("metawork_product_feedback");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
@@ -217,6 +220,12 @@ const App = struct {
     inbox_directory: ?[]const u8 = null,
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
+    feedback_transport: ?feedback_http.Adapter = null,
+    feedback: ?feedback_coordinator.Coordinator = null,
+    checkpoint_store: ?*product_task.checkpoint_store.FileStore = null,
+    /// The previous launch's crash summary, handed to feedback at start.
+    crash_summary: []const u8 = "",
+    os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
     fn prepareFileDelivery(context: *anyopaque, authority: product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
@@ -483,6 +492,27 @@ const App = struct {
             };
             self.inbox.?.start(native_runtime.app_active);
             self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
+
+            self.feedback_transport = .{ .http = self.completion_transport.http };
+            self.feedback = .{
+                .allocator = std.heap.c_allocator,
+                .io = self.io,
+                .transport = self.feedback_transport.?.transport(),
+                .environment = .{
+                    .version = product_identity.version,
+                    .build = @tagName(product_identity.artifact_kind),
+                    .os = @tagName(@import("builtin").os.tag),
+                    .os_version = logging.osVersionText(&self.os_version) orelse "",
+                    .arch = @tagName(@import("builtin").cpu.arch),
+                    .agentcore_version = logging.agentcore_version,
+                    .abi_revision = logging.agentcore_abi_revision,
+                },
+                .sessions = .{ .context = self, .checkpoint_fn = feedbackCheckpoint, .store = self.checkpoint_store },
+                .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
+                .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
+            };
+            self.feedback.?.setCrash(self.crash_summary);
+            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .describe_fn = describeFeedback });
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
     }
@@ -534,6 +564,19 @@ const App = struct {
     fn listInboxPeople(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: product_inbox.PeopleRequest) bool {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.inbox) |*coordinator| coordinator.listPeople(responder, bridge_id, request) else false;
+    }
+    fn feedbackCheckpoint(context: *anyopaque, allocator: std.mem.Allocator, task_id: u64) anyerror!?product_task.checkpoint_record.Record {
+        const self: *App = @ptrCast(@alignCast(context));
+        const control = self.control orelse return null;
+        return control.taskCheckpoint(allocator, task_id);
+    }
+    fn submitFeedback(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: product_feedback.Submission) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.feedback) |*coordinator| coordinator.submit(responder, bridge_id, request) else false;
+    }
+    fn describeFeedback(context: *anyopaque, task_id: ?u64) product_feedback.Description {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.feedback) |*coordinator| coordinator.describe(task_id) else .{};
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -597,7 +640,9 @@ const App = struct {
             dispatcher.setModelsHost(null);
             dispatcher.setUpdatesHost(null);
             dispatcher.setInboxHost(null);
+            dispatcher.setFeedbackHost(null);
         }
+        if (self.feedback) |*coordinator| coordinator.shutdown();
         if (self.mcp_management) |*coordinator| coordinator.shutdown();
         if (self.mcp_oauth_refresh) |*coordinator| coordinator.shutdown();
         if (self.models_started) if (self.models_coordinator) |coordinator| {
@@ -691,6 +736,7 @@ const App = struct {
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
+                if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
                     if (coordinator.drain()) self.instanceHandoff();
                 if (self.account_coordinator) |coordinator|
@@ -732,6 +778,10 @@ const App = struct {
                 if (timer.id == update_coordinator.timer_id) {
                     if (self.updates) |*coordinator| coordinator.onTimer();
                     if (self.dispatcher) |dispatcher| try dispatcher.emitProductChanged();
+                    return;
+                }
+                if (timer.id == feedback_coordinator.timer_id) {
+                    if (self.feedback) |*coordinator| coordinator.onTimer();
                     return;
                 }
                 if (timer.id == inbox_coordinator.timer_id) {
@@ -1105,6 +1155,7 @@ pub fn run(init: std.process.Init) !void {
         previous_run,
         &summary_storage,
     );
+    app.crash_summary = summary;
     if (summary.len != 0)
         std.log.scoped(.metawork).warn("previous unclean exit fault={} report_bytes={d}", .{ previous_run.faultOfLastExit() != null, summary.len });
 
@@ -1154,6 +1205,7 @@ pub fn run(init: std.process.Init) !void {
     var control: product_control.Runtime = undefined;
     app.control_storage = &control;
     app.history_restore_owner = &stores_state;
+    app.checkpoint_store = if (stores_state.checkpoint) |*store| store else null;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .change_notifier = .{
@@ -1655,6 +1707,8 @@ test {
     std.testing.refAllDecls(metask_http_transport);
     std.testing.refAllDecls(update_http);
     std.testing.refAllDecls(update_coordinator);
+    std.testing.refAllDecls(feedback_http);
+    std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);
     std.testing.refAllDecls(inbox_coordinator);
     std.testing.refAllDecls(models_automation_vault);

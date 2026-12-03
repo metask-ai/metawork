@@ -22,6 +22,8 @@ export const commands = {
   inboxOpenFile: "metawork.inbox.openFile",
   inboxSend: "metawork.inbox.send",
   inboxListPeople: "metawork.inbox.listPeople",
+  feedbackSubmit: "metawork.feedback.submit",
+  feedbackDescribe: "metawork.feedback.describe",
   addProject: "metawork.workspaces.addProject",
   chooseWorkspace: "metawork.workspaces.choose",
   openWorkspace: "metawork.workspaces.open",

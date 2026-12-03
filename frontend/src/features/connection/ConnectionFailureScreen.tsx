@@ -15,6 +15,7 @@ export function ConnectionFailureScreen({
   retryable,
   retrying,
   onRetry,
+  onReport,
 }: {
   titleId: MessageId;
   helpId: MessageId;
@@ -23,6 +24,7 @@ export function ConnectionFailureScreen({
   retryable: boolean;
   retrying: boolean;
   onRetry: () => void;
+  onReport?: () => void;
 }) {
   const { locale, setLocale, t } = useI18n();
 
@@ -92,6 +94,11 @@ export function ConnectionFailureScreen({
               onClick={onRetry}
             >
               {t(retrying ? "connection.retrying" : "connection.retry")}
+            </Button>
+          )}
+          {onReport && (
+            <Button type="button" variant="secondary" onClick={onReport}>
+              {t("report.report_error")}
             </Button>
           )}
           {(sourceId || diagnostic) && (
