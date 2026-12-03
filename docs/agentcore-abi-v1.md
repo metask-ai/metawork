@@ -11,6 +11,8 @@ MetaWork 通过官方 `bindings/zig` package 静态链接 AgentCore ABI v1。各
 - [macOS arm64 lock](../build_support/agentcore-bundle.macos-aarch64.lock.json)
 - [macOS x86_64 lock](../build_support/agentcore-bundle.macos-x86_64.lock.json)
 
+MetaWork 接受 ABI v1 revision 30。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
+
 Host、SDK 和 bundle 必须使用相同 architecture、OS 与 ABI；Windows 使用 MSVC 及对应的 Visual C++/Windows SDK 工具链。各 target 独立锁定和验收，不复用其他 target 的产物或通过结论。
 
 ### 1.1 官方发布来源与手动更新

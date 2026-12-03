@@ -97,7 +97,7 @@ async function fixture(t, mutateManifest = () => {}) {
     contract: {
       binary_abi_status: "experimental",
       binary_abi_version: 1,
-      binary_abi_revision: 29,
+      binary_abi_revision: 30,
       binary_abi_table_size: 80,
     },
     shared_library: {
@@ -206,7 +206,7 @@ async function seedCanonicalBundle(repositoryRoot) {
   return { storageRoot, target };
 }
 
-test("accepts a locked revision 29 Windows x64 MSVC candidate", async (t) => {
+test("accepts a locked revision 30 Windows x64 MSVC candidate", async (t) => {
   const { root, manifest } = await fixture(t);
   const result = await validateAgentCoreBundle(root, {
     ...injectedChecks,
@@ -216,7 +216,7 @@ test("accepts a locked revision 29 Windows x64 MSVC candidate", async (t) => {
   assert.deepEqual(result.payloadFiles, fixtureFiles);
 });
 
-test("accepts a locked revision 29 Windows ARM64 MSVC candidate", async (t) => {
+test("accepts a locked revision 30 Windows ARM64 MSVC candidate", async (t) => {
   const { root, manifest } = await fixture(t, (manifest) => {
     manifest.target = {
       id: "aarch64-windows-msvc",
@@ -278,7 +278,7 @@ test("Windows bundles reject retired GNU targets and mixed ABI identities", asyn
   }
 });
 
-test("accepts a locked revision 29 macOS arm64 candidate", async (t) => {
+test("accepts a locked revision 30 macOS arm64 candidate", async (t) => {
   const candidate = await fixture(t, (manifest) => {
     manifest.target = {
       id: "aarch64-macos",
@@ -311,7 +311,7 @@ test("accepts a locked revision 29 macOS arm64 candidate", async (t) => {
   assert.equal(path.basename(result.libraryPath), "libmetask_agentcore.a");
 });
 
-test("accepts a locked revision 29 macOS x64 candidate when cross-building on arm64 macOS", async (t) => {
+test("accepts a locked revision 30 macOS x64 candidate when cross-building on arm64 macOS", async (t) => {
   const candidate = await fixture(t, (manifest) => {
     manifest.target = {
       id: "x86_64-macos",
@@ -450,7 +450,7 @@ test("staged preflight refuses a retired revision lock", async (t) => {
     source: candidate.root,
     validationOptions: injectedChecks,
   });
-  for (const revision of [19, 24, 25, 28]) {
+  for (const revision of [19, 24, 25, 28, 29]) {
     candidate.manifest.contract.binary_abi_revision = revision;
     await writeFile(
       path.join(
@@ -462,7 +462,7 @@ test("staged preflight refuses a retired revision lock", async (t) => {
     );
     await assert.rejects(
       verifyStagedAgentCoreBundle(root, injectedVerification),
-      /requires a revision 29 repository lock/,
+      /requires a revision 30 repository lock/,
     );
   }
 });
@@ -491,7 +491,7 @@ test("rejects a missing or legacy binary ABI revision", async (t) => {
     /contract fields do not match/,
   );
 
-  for (const revision of [19, 24, 25]) {
+  for (const revision of [19, 24, 25, 29]) {
     const unsupported = await fixture(t, (manifest) => {
       manifest.contract.binary_abi_revision = revision;
     });
