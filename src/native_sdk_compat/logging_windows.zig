@@ -28,7 +28,7 @@ pub fn version(buffer: []u8) ?[]const u8 {
     const loader = LoadLibraryExW(std.unicode.utf8ToUtf16LeStringLiteral("WebView2Loader.dll"), null, 0x200 | 0x800) orelse return null;
     defer _ = FreeLibrary(loader);
     const Query = *const fn (?[*:0]const u16, *?[*:0]u16) callconv(.winapi) i32;
-    const query: Query = @ptrCast(GetProcAddress(loader, "GetAvailableCoreWebView2BrowserVersionString") orelse return null);
+    const query: Query = @ptrCast(@alignCast(GetProcAddress(loader, "GetAvailableCoreWebView2BrowserVersionString") orelse return null));
     var value: ?[*:0]u16 = null;
     if (query(null, &value) < 0) return null;
     const wide = value orelse return null;
