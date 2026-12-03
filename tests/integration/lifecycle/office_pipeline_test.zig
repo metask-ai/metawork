@@ -282,6 +282,30 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
     return error.OfficePipelineTimeout;
 }
 
+fn stopAtApproval(control: *control_api.Runtime, task_id: u64) !u64 {
+    const id = try f.runPreparedTask(control, task_id, .{ .text = "Request a write and wait for approval." });
+    const task = control.testTask(task_id).?;
+    for (0..15000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.pending_ui_request_id != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.MissingApproval;
+    const route = task.runtime.routeId();
+    try std.testing.expect(route != 0);
+    try control.stopTask(task_id);
+    for (0..15000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.OfficePipelineTimeout;
+    const run = state.findRun(task.durable.runs, id).?;
+    const terminal = state.productTerminalFacts(run) orelse return error.MissingProductTerminal;
+    try std.testing.expectEqual(task_api.RunOutcome.cancelled, terminal.outcome);
+    try std.testing.expectEqual(state.RunCause.user_cancel, terminal.cause.?);
+    try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
+    return route;
+}
+
 fn qualify(mode: []const u8) !void {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -328,7 +352,10 @@ fn qualify(mode: []const u8) !void {
     } else root;
     defer if (bash_case) std.testing.allocator.free(workspace);
     const task_id = try control.createTask(.{ .workspace_root = workspace, .trust = .explicitly_trusted, .approval_mode = if (std.mem.eql(u8, mode, "slow-stop")) .full_access else .manual }, try control_api.TestSupport.fixtureModelSelection(&control));
-    const repetitions: usize = if (std.mem.eql(u8, mode, "multi-run")) 2 else 1;
+    const multi_run = std.mem.eql(u8, mode, "multi-run");
+    const stopped_route = if (multi_run) try stopAtApproval(&control, task_id) else null;
+    if (multi_run) try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, "operation.txt", .{}));
+    const repetitions: usize = if (multi_run) 2 else 1;
     for (0..repetitions) |_| {
         const id = try f.runPreparedTask(&control, task_id, .{ .text = "Run the synthetic Office pipeline operation." });
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
@@ -378,6 +405,7 @@ fn qualify(mode: []const u8) !void {
             }
             return err;
         };
+        if (stopped_route) |route| try std.testing.expectEqual(route, control.testTask(task_id).?.runtime.routeId());
         if (bash_case) {
             const run = state.findRun(control.testTask(task_id).?.durable.runs, id).?;
             const permission = run.permission_provenance orelse return error.MissingBashPermission;
