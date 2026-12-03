@@ -2148,6 +2148,55 @@ const TaskModelsVault = struct {
     }
 };
 
+test "run.started omits credential-shaped model IDs and keeps qualified model IDs" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.started" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, configuration);
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(root, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try std.testing.expect(control.createCustomProviderWithCredential("fixture-key", .{
+        .display_name = "Fixture",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://fixture.example.com/v1/responses",
+    }).accepted);
+    const workspace = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(workspace);
+    const secret = "sk-private-log-sentinel";
+    const safe_model = "openai/gpt-4.1";
+    for ([_][]const u8{ "vendor/" ++ secret, safe_model }, 0..) |model_id, i| {
+        const probe = try configureTaskRebindModel(&control, model_id);
+        const ready = control.modelsView().custom_providers[0];
+        const task_id = try control.createTaskInWorkspace(workspace, epoch, .{
+            .target = probe.model,
+            .expected_source_generation = ready.source_generation,
+            .expected_catalog_generation = ready.catalog_generation,
+        }, null, null, .{ .interactive = .manual });
+        const run_id = try runPreparedTask(&control, task_id, .{ .text = "private-log-sentinel input" });
+        try std.testing.expectEqualStrings(model_id, control.testTaskConst(task_id).?.durable.runs[0].?.execution_model);
+        try std.testing.expectEqual(i + 1, records.count);
+        const expected_model: ?struct { id: []const u8, protocol: []const u8 } = if (std.mem.eql(u8, model_id, safe_model))
+            .{ .id = safe_model, .protocol = "openai_responses" }
+        else
+            null;
+        try std.testing.expect(std.mem.indexOf(u8, records.entries[i].fields.json(), secret) == null);
+        try records.expect(i, .@"run.started", .info, .{ .task_id = task_id, .run_id = run_id, .model = expected_model, .source = "custom_provider", .entry = "text", .permission_profile = "approval_required" });
+    }
+}
+
 test "new Task model selection uses the full custom connection with or without a default" {
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});

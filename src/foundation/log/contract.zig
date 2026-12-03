@@ -207,9 +207,15 @@ pub const RequestId = struct {
 
 fn validId(value: []const u8, model: bool) bool {
     if (value.len == 0 or value.len > 256) return false;
-    for ([_][]const u8{ "sk-", "ghp_", "github_pat_", "xoxb-" }) |prefix|
-        if (std.mem.startsWith(u8, value, prefix)) return false;
-    for (value) |c| {
+    for (value, 0..) |c, i| {
+        // Model names and tags can follow separators, including within a namespace.
+        if (i == 0 or (model and !std.ascii.isAlphanumeric(value[i - 1]))) {
+            const part = value[i..];
+            for ([_][]const u8{ "sk-", "ghp_", "github_pat_", "xoxb-" }) |prefix| {
+                const matches = if (model) std.ascii.startsWithIgnoreCase(part, prefix) else std.mem.startsWith(u8, part, prefix);
+                if (matches) return false;
+            }
+        }
         if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') continue;
         if (!model or (c != '.' and c != ':' and c != '/')) return false;
     }
@@ -364,13 +370,15 @@ pub const Fields = struct {
 pub const Sink = struct {
     context: *anyopaque,
     emit_log_fn: *const fn (*anyopaque, Level, Event, *const Fields) void,
+    include_debug: bool = false,
 
     pub fn submitLegacy(self: Sink, level: Level, fields: *const Fields) void {
         self.emit_log_fn(self.context, level, .@"legacy.metawork", fields);
     }
 
     pub fn record(self: Sink, level: Level, comptime event: Event, values: anytype) void {
-        if (level != .debug) self.emit_log_fn(self.context, level, event, &Fields.init(values));
+        if (level == .debug and !self.include_debug) return;
+        self.emit_log_fn(self.context, level, event, &Fields.init(values));
     }
 };
 
@@ -412,7 +420,7 @@ test "build commits encode abbreviated and full lowercase hex hashes" {
 }
 
 test "model identifiers accept provider syntax while request IDs keep their original alphabet" {
-    for ([_][]const u8{ "openai/gpt-4.1", "qwen2.5:7b", "anthropic.claude-3-5-sonnet-20241022-v2:0", "meta-llama/llama-3.3-70b-instruct:free" }) |id| {
+    for ([_][]const u8{ "openai/gpt-4.1", "qwen2.5:7b", "anthropic.claude-3-5-sonnet-20241022-v2:0", "meta-llama/llama-3.3-70b-instruct:free", "vendor/multitask-base" }) |id| {
         const fields = Fields.init(.{ .model = Model.init(id, .responses) });
         const parsed = try std.json.parseFromSlice(struct { model: struct { id: []const u8, protocol: []const u8 } }, std.testing.allocator, fields.json(), .{});
         defer parsed.deinit();
@@ -422,10 +430,11 @@ test "model identifiers accept provider syntax while request IDs keep their orig
     }
     try std.testing.expect(Model.init("a" ** 256, .responses) != null);
     for ([_][]const u8{
-        "",                   "a" ** 257,          "https://host/path", "/model", "//host/model",  "host.test:80/model",
-        "C:/Users/private",   "2001:db8::1/model", "127.0.0.1/model",   "::1",    "me@host/model", "m?query",
-        "m#frag",             "a b",               "a\tb",              "a\x00b", "sk-test",       "ghp_private",
-        "github_pat_private", "xoxb-test",
+        "",                   "a" ** 257,          "https://host/path", "/model",          "//host/model",             "host.test:80/model",
+        "C:/Users/private",   "2001:db8::1/model", "127.0.0.1/model",   "::1",             "me@host/model",            "m?query",
+        "m#frag",             "a b",               "a\tb",              "a\x00b",          "sk-test",                  "ghp_private",
+        "github_pat_private", "xoxb-test",         "vendor/sk-test",    "a/b/ghp_private", "model:github_pat_private", "prefix.XOXB-test",
+        "model-sk-test",
     }) |bad| try std.testing.expect(Model.init(bad, .responses) == null);
 }
 

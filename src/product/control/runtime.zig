@@ -22620,6 +22620,25 @@ test "Runtime product tool identities remain unique after raw ID redaction" {
     try std.testing.expect(!std.mem.eql(u8, &first.route_digest, &second.route_digest));
 }
 
+test "control.late_terminal_event encodes only routing facts for a late private chunk" {
+    var records: TestRunLog = .{ .only = .@"control.late_terminal_event" };
+    var observer = records.sink();
+    observer.include_debug = true;
+    var control = try testRuntimeWith(.{ .log_sink = observer });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    var late = try testEnvelope(task.runtime.routeId(), run.id,
+        \\{"text_chunk":"private-log-sentinel Bearer sk-private-log-sentinel"}
+    );
+    defer late.deinit();
+    try control.applyEvent(&late);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"control.late_terminal_event", .debug, .{ .task_id = task.durable.id, .run_id = run.id, .count = 1 });
+}
+
 test "assistant credential redaction finalizes ordinary chunks without rescanning history" {
     var records: TestRunLog = .{ .only = .@"control.late_terminal_event" };
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
