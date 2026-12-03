@@ -69,7 +69,17 @@ Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 o
 | `info` | 状态变化、生命周期节点与结果 |
 | `debug` | 排查细节，只在详细诊断模式下写入（§6） |
 
-默认写入 `info` 及以上。
+默认写入 `info` 及以上。失败事件必须带 `origin` 字段，指出该由谁处理。级别仍按操作结果和恢复情况决定。
+
+| `origin` | 含义 |
+|---|---|
+| `internal` | MetaWork 自身的问题 |
+| `external_service` | 按外部服务合同判定为该服务的问题 |
+| `environment` | 用户本机环境的问题，如磁盘、网络、文件占用或浏览器 |
+| `user` | 用户自己的操作 |
+| `unknown` | 无法归类或结果未知 |
+
+owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `origin`。记录同一失败的后果时，后果事件沿用原因事件的 `origin`。
 
 ### 4.2 事件名
 
@@ -83,17 +93,22 @@ Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 o
 
 | owner | 必须记录 |
 |---|---|
-| Application | 启动；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败）；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；单实例交接；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
+| Application | 启动，包括未成为主实例时的结果、阶段、尝试次数和主实例的回复（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败）；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；单实例交接；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
 | 执行进程管理 | 启动、就绪、心跳超时、重启及退避、退出码 |
 | Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识） |
 | Models | 目录刷新结果、来源变更、解析失败 |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
+| 定时任务 | 触发结果、延迟及错过的计划时间点数，准入延后状态变化、需人工处理的原因、一次性计划完成，以及持久化故障使自动执行停止 |
+| 审批与自动审核 | 自动审核的结果、失败原因及转交用户的情况，最终审批决定及决定方；Run 终态汇总审批请求与自动允许次数 |
+| 任务准入与排队 | Product 拒绝创建任务、发送、编辑或重试的原因，以及输入已接收后在队列中失败的原因 |
 | MCP | 服务状态变化、启动失败、授权结果 |
 | 收件箱、更新 | 连接状态变化、检查结果、失败 |
 | 存储 | 数据库打开、迁移结果、损坏后的处理 |
 | HTTP | 失败请求，以及按消费者每小时汇总的统计 |
 | Bridge | Renderer 连接与断开、命令失败、Renderer 错误、界面重新加载；Renderer 选定的显示语言（连接后首次上报一条，之后每次变更一条） |
-| WebView | WebView 进程丢失与恢复（等 Native SDK 提供相应事件后接入） |
+| Application 计时器 | 心跳观察间隔过长时记录观察者与间隔时长。仅凭计时器间隔不能推断系统睡眠。 |
+| 系统睡眠与唤醒 | 恢复时记录挂起时长，依赖 Native SDK 提供事件 |
+| WebView | WebView 进程丢失与恢复，依赖 Native SDK 提供事件 |
 
 周期性或高频事实，例如唤醒、计时器、逐条流事件，不得逐条记录，只能以计数汇总的形式按固定间隔记录一条。
 
@@ -114,7 +129,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 - 整数、布尔、时长、字节数、计数；
 - 枚举名与 Zig 错误名；
-- owner 的内部数字标识，如 Task、Run、Session、Workspace、MCP 服务、Schedule 的内部 id；
+- owner 的内部数字标识，如 Task、Run、Session、Workspace、Schedule 的内部 id；
 - 编译期常量字符串；
 - 以下专用类型，它们只能由合同成员提供的构造函数产生：
 
@@ -122,7 +137,10 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 |---|---|
 | 版本 | 产品、构建、操作系统、WebView、AgentCore 的版本文本 |
 | 语言标签 | BCP 47 形式，只允许字母、数字和连字符，最长 35 字节。不符合时记为 `invalid`。 |
-| 模型标识 | 模型 id 与协议种类，不含 base URL |
+| 模型标识（`Model`） | 模型 id 与协议种类。id 为 1–256 个 ASCII 字母、数字或 `-`、`_`、`/`、`:`、`.`。拒绝凭据前缀、主机名和 IP 地址，拒绝含 `://`、以 `/` 开头或含 `@`、`?`、`#`、空白、控制字符的值。 |
+| 非数字内部标识（`OpaqueId`） | 仅接受 owner 已定义的固定格式。MCP 服务器 id 为 `mcp-` 后接 20 位小写十六进制。 |
+| 构建提交号（`BuildCommit`） | 7–40 位小写十六进制 |
+| Renderer 错误消息（`RendererText`） | 来源限于 §10 允许的 message。全文须为合法 UTF-8 且无控制字符。超过 512 字节时保留完整字符前缀，在 `fields` 中标记 `truncated: true`。 |
 | 请求标识 | 服务端为本次请求返回的关联编号，例如 Metask 网关的 `X-Metask-Request-Id` |
 | 路径特征 | 字节长度、是否含非 ASCII 字符、是否含空格、位置类别（工作区内、工作区外、OneDrive、网络位置、系统目录），以及是否超过平台路径长度限制 |
 | HTTP 摘要 | 消费者、阶段、状态码、typed 原因、重试与复用事实（沿用[高层架构](architecture.md#38-foundation-http-执行)的诊断字段） |
@@ -170,7 +188,8 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 | 文件 | 内容 |
 |---|---|
-| `ui.log` | 界面进程与 Renderer 的记录 |
+| `ui.log` | 主实例的界面进程与 Renderer 的记录 |
+| `launch.<pid>.log` | 每次未成为主实例的启动独占一份，内容只有启动头和一条启动结果。该文件适用相同的保留期限和目录总量上限。 |
 | `execution.<pid>.log` | 每个执行进程实例一份，文件名带该进程的进程号 |
 | `ui.detail.log`、`execution.<pid>.detail.log` | 详细诊断模式（§6） |
 
@@ -203,14 +222,9 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 ## 10. Renderer 错误
 
-- Renderer 安装顶层错误边界，以及全局的 `error` 和 `unhandledrejection` 监听。捕获到的错误经专用 Bridge 命令上报，wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
-- 上报字段如下：
-  - 错误类型；
-  - 截断至 512 字节的错误消息；
-  - 出错位置（应用包内的文件、行、列）；
-  - 组件栈中的组件名。
-- Bridge 对 Renderer 错误限流：每分钟最多 20 条，超出部分只计数。
-- 代码规则：MetaWork 自己抛出的错误，其消息不得包含用户内容、路径或标识。错误消息作为 §5.2 之外的唯一例外允许入日志，前提就是这条规则成立。
+- Renderer 在主 bundle 加载前安装全局 `error` 和 `unhandledrejection` 监听器，并用顶层错误边界捕获渲染错误。专用上报命令允许在 Bridge 连接前调用，早期报告先缓冲，连接后交付。wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
+- 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
+- Bridge 按 `(kind, location)` 去重，每组每分钟最多一条，附重复次数。总量仍为每分钟最多 20 条，超出部分只计数。
 - 错误边界之后的界面呈现由 [UI 设计规范](ui-design.md) 定义。
 
 ## 11. Native SDK 运行时轨迹
@@ -254,7 +268,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 ## 15. 实现状态
 
-- 已实现 §2–§5 的记录和隐私合同、§4.3 的 Application 事件与 Bridge 显示语言、§4.4 的接入，以及 §7、§8、§9、§11。
-- 待实现 §6、§10、§12、§13、§4.3 的其余事件族，以及 §14 中对应的验证。
+- 已实现记录格式、有类型字段（含 `Origin`、`OpaqueId`、`BuildCommit`、`RendererText` 和放宽后的 `Model`）、§4.4 的接入、界面与执行进程日志的写入和保留，以及 §8、§9、§11。已接入的事件以 §4.2 的注册表为准。
+- 失败事件的 `origin` 分类和 §4.3 的其余事件族待各 owner 接入。§7.2 的 `launch.<pid>.log` 待第 1c 步实现。§6、§10、§12、§13 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
