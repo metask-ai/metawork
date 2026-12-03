@@ -950,7 +950,9 @@ test("new Task renders capability starter cards above the Composer and gates sch
         hasDraft: false,
         scheduledTasksAvailable: true,
         targetTextareaRef: { current: null },
-        onApplyPrompt() {},
+        onApplyPrompt() {
+          return true;
+        },
       },
     },
   );
@@ -969,7 +971,9 @@ test("new Task renders capability starter cards above the Composer and gates sch
         hasDraft: true,
         scheduledTasksAvailable: false,
         targetTextareaRef: { current: null },
-        onApplyPrompt() {},
+        onApplyPrompt() {
+          return true;
+        },
       },
     },
   );

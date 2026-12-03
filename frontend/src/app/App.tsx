@@ -6863,18 +6863,34 @@ export default function App() {
               newTaskDraftActive
                 ? {
                     disabled: composerLocked,
-                    hasDraft: composerDraftHasContent(currentComposerDraft),
+                    hasDraft:
+                      Boolean(handoff) ||
+                      currentComposerDraft.kind === "skill" ||
+                      currentComposerDraft.text.length > 0 ||
+                      (currentComposerDraft.kind === "multimodal" &&
+                        currentComposerDraft.attachments.length > 0),
+                    draftScope: composerDraftScope,
                     scheduledTasksAvailable:
                       snapshot.capabilities.scheduledTaskPersistenceHealth !==
                       "unavailable",
                     targetTextareaRef: composer,
                     onApplyPrompt: (prompt) => {
                       const current = composerDraftRef.current;
-                      if (current.kind === "multimodal") {
-                        updateComposerDraft({ ...current, text: prompt });
-                      } else {
-                        updateComposerDraft({ kind: "text", text: prompt });
+                      const blocked =
+                        composerLocked ||
+                        !newTaskDraftActive ||
+                        Boolean(handoff) ||
+                        current.kind === "skill" ||
+                        current.text.length > 0 ||
+                        (current.kind === "multimodal" &&
+                          current.attachments.length > 0);
+                      if (blocked) {
+                        return false;
                       }
+                      const next = { kind: "text" as const, text: prompt };
+                      composerDraftRef.current = next;
+                      updateComposerDraft(next);
+                      return true;
                     },
                   }
                 : undefined

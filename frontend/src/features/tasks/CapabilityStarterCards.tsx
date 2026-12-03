@@ -55,14 +55,16 @@ function easeOutQuart(t: number) {
 export type CapabilityStarterProps = {
   disabled: boolean;
   hasDraft: boolean;
+  draftScope?: string;
   scheduledTasksAvailable: boolean;
   targetTextareaRef: RefObject<HTMLTextAreaElement | null>;
-  onApplyPrompt: (prompt: string) => void;
+  onApplyPrompt: (prompt: string) => boolean;
 };
 
 export function CapabilityStarterCards({
   disabled,
   hasDraft,
+  draftScope = "",
   scheduledTasksAvailable,
   targetTextareaRef,
   onApplyPrompt,
@@ -72,21 +74,57 @@ export function CapabilityStarterCards({
     null,
   );
   const activeRunRef = useRef<{
+    scope: string;
     cleanup: () => void;
   } | null>(null);
+  const focusRafRef = useRef<number>(0);
+  const pulseTimerRef = useRef<number>(0);
+  const pulseTargetRef = useRef<Element | null>(null);
+  const hasDraftRef = useRef(hasDraft);
+  hasDraftRef.current = hasDraft;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const draftScopeRef = useRef(draftScope);
+  draftScopeRef.current = draftScope;
+  const onApplyPromptRef = useRef(onApplyPrompt);
+  onApplyPromptRef.current = onApplyPrompt;
+
+  function clearPostApplyEffects() {
+    if (focusRafRef.current) {
+      window.cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = 0;
+    }
+    if (pulseTimerRef.current) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = 0;
+    }
+    pulseTargetRef.current?.removeAttribute("data-starter-pulse");
+    pulseTargetRef.current = null;
+  }
 
   useEffect(() => {
     return () => {
       activeRunRef.current?.cleanup();
       activeRunRef.current = null;
+      clearPostApplyEffects();
     };
   }, []);
 
   useEffect(() => {
+    const active = activeRunRef.current;
+    if (active && (hasDraft || disabled || active.scope !== draftScope)) {
+      const scopeChanged = active.scope !== draftScope;
+      active.cleanup();
+      activeRunRef.current = null;
+      if (scopeChanged) {
+        setPickedId(null);
+      }
+      return;
+    }
     if (!hasDraft && !activeRunRef.current) {
       setPickedId(null);
     }
-  }, [hasDraft]);
+  }, [disabled, draftScope, hasDraft]);
 
   const items = scheduledTasksAvailable
     ? CAPABILITY_STARTERS
@@ -98,10 +136,17 @@ export function CapabilityStarterCards({
     item: CapabilityStarterItem,
     cardElement: HTMLButtonElement,
   ) {
-    if (disabled || activeRunRef.current) return;
+    const textarea = targetTextareaRef.current;
+    if (
+      disabled ||
+      hasDraft ||
+      activeRunRef.current ||
+      (textarea && textarea.value.length > 0)
+    ) {
+      return;
+    }
     const prompt = t(item.promptId);
     const label = t(item.labelId);
-    const textarea = targetTextareaRef.current;
     const reducedMotion =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -116,11 +161,14 @@ export function CapabilityStarterCards({
       src.height <= 0 ||
       dst.width <= 0
     ) {
-      onApplyPrompt(prompt);
-      textarea?.focus();
+      if (onApplyPromptRef.current(prompt)) {
+        textarea?.focus();
+      }
       return;
     }
 
+    clearPostApplyEffects();
+    const runScope = draftScope;
     setPickedId(item.id);
     const composerRoot = textarea.closest(".ai-composer");
     const textareaStyle = getComputedStyle(textarea);
@@ -171,14 +219,19 @@ export function CapabilityStarterCards({
     const textEndMs = 510;
     const startTime = performance.now();
     let rafId = 0;
-    let pulseTimer = 0;
     let cleaned = false;
+
+    const detachListeners = () => {
+      textarea.removeEventListener("input", abortOnUserEdit);
+      textarea.removeEventListener("paste", abortOnUserEdit);
+      textarea.removeEventListener("compositionstart", abortOnUserEdit);
+    };
 
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      detachListeners();
       window.cancelAnimationFrame(rafId);
-      window.clearTimeout(pulseTimer);
       ghost.remove();
       reveal.remove();
       textarea.style.opacity = "";
@@ -187,10 +240,34 @@ export function CapabilityStarterCards({
       activeRunRef.current = null;
     };
 
-    activeRunRef.current = { cleanup };
+    const shouldAbort = () =>
+      cleaned ||
+      hasDraftRef.current ||
+      disabledRef.current ||
+      draftScopeRef.current !== runScope ||
+      textarea.value.length > 0;
+
+    function abortOnUserEdit() {
+      cleanup();
+      if (textarea && textarea.value.length === 0) {
+        setPickedId(null);
+      }
+    }
+
+    textarea.addEventListener("input", abortOnUserEdit);
+    textarea.addEventListener("paste", abortOnUserEdit);
+    textarea.addEventListener("compositionstart", abortOnUserEdit);
+    activeRunRef.current = { scope: runScope, cleanup };
 
     const frame = (now: number) => {
-      if (cleaned) return;
+      if (shouldAbort()) {
+        const scopeChanged = draftScopeRef.current !== runScope;
+        cleanup();
+        if (scopeChanged) {
+          setPickedId(null);
+        }
+        return;
+      }
       const ms = now - startTime;
       const uRaw = clamp01(ms / flightMs);
       const uArc = easeInOutCubic(uRaw);
@@ -237,19 +314,27 @@ export function CapabilityStarterCards({
       }
 
       if (ms >= textEndMs) {
-        ghost.remove();
-        reveal.remove();
-        textarea.style.opacity = "";
-        textarea.removeAttribute("data-starter-hiding");
-        activeRunRef.current = null;
-        cleaned = true;
-        onApplyPrompt(prompt);
-        window.requestAnimationFrame(() => {
-          textarea.focus();
-          textarea.setSelectionRange(prompt.length, prompt.length);
+        cleanup();
+        const applied = onApplyPromptRef.current(prompt);
+        if (!applied) {
+          if (!hasDraftRef.current) {
+            setPickedId(null);
+          }
+          return;
+        }
+        composerRoot?.setAttribute("data-starter-pulse", "true");
+        pulseTargetRef.current = composerRoot;
+        focusRafRef.current = window.requestAnimationFrame(() => {
+          focusRafRef.current = 0;
+          if (textarea.value === prompt) {
+            textarea.focus();
+            textarea.setSelectionRange(prompt.length, prompt.length);
+          }
         });
-        pulseTimer = window.setTimeout(() => {
-          composerRoot?.removeAttribute("data-starter-pulse");
+        pulseTimerRef.current = window.setTimeout(() => {
+          pulseTimerRef.current = 0;
+          pulseTargetRef.current?.removeAttribute("data-starter-pulse");
+          pulseTargetRef.current = null;
         }, 180);
         return;
       }
