@@ -893,6 +893,18 @@ pub const PreparedRun = struct {
         self.runtime.noteSearchChange();
         const run_record = &self.task.durable.runs[self.slot].?;
         run_record.admitted_at_ms = self.effects.run_clock.now();
+        if (self.runtime.log_sink) |sink| sink.record(.info, .@"run.started", .{
+            .task_id = self.task.durable.id,
+            .run_id = run_record.id,
+            .run_generation = run_record.generation,
+            .execution_generation = run_record.execution_generation,
+            .process_number = if (self.runtime.process_number_for_session) |resolve| resolve(self.task.runtime.routeId()) else null,
+            .model = log.Model.init(run_record.execution_model, run_record.execution_protocol),
+            .source = run_record.model_error_source,
+            .permission_profile = run_record.permission_profile,
+            .entry = std.meta.activeTag(run_record.input),
+            .attachment_count = if (run_record.input == .multimodal) run_record.input.multimodal.attachments.len else 0,
+        });
         self.effects.executor.enqueue(
             run_record,
             self.job,
@@ -3637,7 +3649,7 @@ pub const Runtime = struct {
         try applyModelIntent(self, task, &access, effects);
         // The Session is idle and stays so until the Run is prepared: the one
         // place a changed instruction file reaches this Run and not a later one.
-        const instructions_used = try applyInstructions(task, &access, effects);
+        const instructions_used = try applyInstructions(self.log_sink, task, &access, effects);
         const execution = try taskExecutionInput(task);
         var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
         var input_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -3683,17 +3695,15 @@ pub const Runtime = struct {
                         // refused means that record and Core's history
                         // disagree, so say so with the numbers rather than
                         // telling the user the edit is unsupported.
-                        std.log.scoped(.metawork).err(
-                            "task.rewind_position_rejected task_id={d} position={d} refusal={s} source={s} message_count={?d} compact_boundary={?d}",
-                            .{
-                                task.durable.id,
-                                position,
-                                @tagName(refusal.refusal),
-                                @tagName(refusal.source),
-                                if (bounds) |observed| observed.message_count else null,
-                                if (bounds) |observed| observed.compact_boundary else null,
-                            },
-                        );
+                        if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
+                            .task_id = task.durable.id,
+                            .position = position,
+                            .refusal = refusal.refusal,
+                            .source = refusal.source,
+                            .message_count = if (bounds) |observed| observed.message_count else null,
+                            .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
+                            .origin = log.Origin.internal,
+                        });
                         return error.RewindPositionRejected;
                     },
                 },
@@ -4011,7 +4021,7 @@ pub const Runtime = struct {
         );
         try ensureCancellationHistory(self.allocator, task, record);
         var identity_collision = false;
-        const dispatch = requestRunTermination(run_record, origin);
+        const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, origin);
         if (effects.executor.cancel(run_record)) {
             task.runtime.permission_review.invalidate();
             run_record.terminal_observed = true;
@@ -4514,7 +4524,7 @@ pub const Runtime = struct {
             task.durable.runs,
             task.runtime.active_run_id,
         )) |run_record| {
-            const dispatch = requestRunTermination(run_record, .session_close);
+            const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, .session_close);
             if (effects.executor.cancel(run_record)) {
                 run_record.terminal_observed = true;
             } else if (task_policy.dispatchedControlStale(dispatch)) {
@@ -5923,7 +5933,8 @@ pub const Runtime = struct {
     /// Called after the complete history restore succeeds. Installed Tasks are
     /// in wire order, with unreadable frames left out by restoreTasks.
     pub fn recordLoadInterruptions(self: *Runtime, wires: []const task_persistence.TaskWire) void {
-        if (self.log_sink == null) return;
+        const sink = self.log_sink orelse return;
+        var count: usize = 0;
         var index: usize = 0;
         for (wires) |wire| {
             if (index == self.tasks.len) break;
@@ -5935,9 +5946,11 @@ pub const Runtime = struct {
                 const run = &(task.durable.runs[i] orelse continue);
                 if (run.id != saved.id or task_state.productTerminalFacts(run) == null) continue;
                 self.recordFinishedRun(task, run, .history_load);
+                count += 1;
             }
             index += 1;
         }
+        if (count != 0) sink.record(.warn, .@"task.runs_interrupted_on_load", .{ .count = count, .origin = log.Origin.unknown });
     }
 
     pub fn restoreIdentityState(
@@ -5995,6 +6008,20 @@ pub const Runtime = struct {
             run.noteProjectionChange();
         };
         if (application_result == .applied) {
+            if (self.log_sink) |sink| {
+                const event = envelope.event.value.known;
+                if (event == .auto_compact) {
+                    const compact = event.auto_compact;
+                    sink.record(.info, .@"run.context_compacted", .{
+                        .task_id = task.durable.id,
+                        .run_id = envelope.run_id,
+                        .before_tokens = compact.before_tokens,
+                        .after_tokens = compact.after_tokens,
+                        .dropped = compact.dropped,
+                        .kept = compact.kept,
+                    });
+                }
+            }
             const run = task_state.findRun(task.durable.runs, envelope.run_id).?;
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted) continue;
@@ -6718,7 +6745,7 @@ pub const Runtime = struct {
                     const run = task_state.findRun(task.durable.runs, run_id) orelse
                         continue;
                     if (task_state.isTerminalPhase(task_state.runPhase(run))) continue;
-                    _ = requestRunTermination(run, .app_shutdown);
+                    _ = requestRunTermination(self.log_sink, task.durable.id, run, .app_shutdown);
                     if (executor.cancel(run)) run.terminal_observed = true;
                 },
             }
@@ -10939,6 +10966,7 @@ fn cleanRunEffects(effects: OperationEffects) OperationEffects {
 /// be updated keeps what it had. A busy Session defers the Run, and a Session
 /// lost on the way fails it, as any other use of a lost Session would.
 fn applyInstructions(
+    log_sink: ?log.Sink,
     task: *task_state.Task,
     access: *task_agent_session.Access,
     effects: OperationEffects,
@@ -10969,7 +10997,11 @@ fn applyInstructions(
             // The profile Core had stays, so this Run carries what the last
             // install left, which may be nothing of the user's; the
             // unchanged fingerprint makes the next turn retry.
-            std.log.scoped(.metawork).warn("task.instructions_update_failed task_id={d} error={s}", .{ task.durable.id, @errorName(err) });
+            if (log_sink) |sink| sink.record(.warn, .@"task.instructions_update_failed", .{
+                .task_id = task.durable.id,
+                .@"error" = err,
+                .origin = log.Origin.internal,
+            });
             return candidate.useKept(if (attached.instructions) |installed| installed.use else null);
         },
     };
@@ -11079,15 +11111,20 @@ fn dispatchStops(
 }
 
 fn requestRunTermination(
+    log_sink: ?log.Sink,
+    task_id: u64,
     run: *task_state.RunRecord,
     pending: task_state.PendingInterruption,
 ) task_state.RunTerminationDispatch {
-    _ = run.pending_termination.cmpxchgStrong(
+    const previous = run.pending_termination.cmpxchgStrong(
         .none,
         pending,
         .seq_cst,
         .acquire,
     );
+    if (previous == null) {
+        if (log_sink) |sink| sink.record(.info, .@"run.stop_requested", .{ .task_id = task_id, .run_id = run.id, .origin = pending });
+    }
     switch (run.agent_handoff.load(.seq_cst)) {
         .queued, .starting => return .pending,
         .finishing => return .already_finishing,
@@ -14299,7 +14336,7 @@ test "a termination request that never arrived starts no stop and panics nowhere
 
     try std.testing.expectEqual(
         task_state.RunTerminationDispatch.dependency_contract,
-        requestRunTermination(&run, .user_cancel),
+        requestRunTermination(null, 1, &run, .user_cancel),
     );
     try std.testing.expectEqual(
         task_state.RunTerminationDispatch.dependency_contract,

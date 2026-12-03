@@ -7427,7 +7427,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
-    var records: product_control.TestSupport.FinishedRunLog = .{};
+    var records: product_control.TestSupport.RunLog = .{};
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -7472,8 +7472,19 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         error.QueueFull,
         workbench.runScheduledTaskNow(schedule_id, 1),
     );
+    try std.testing.expectEqual(4, records.count);
+    for ([_]u64{ running_task, queued_task, 3 }, 0..) |id, i| {
+        const run = &workbench.testTask(id).?.durable.runs[0].?;
+        try records.expect(i, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
+    }
+    try records.expect(3, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
+    records.only = .@"run.stop_requested";
+    records.count = 0;
+    const active_run_id = workbench.testTask(running_task).?.runtime.active_run_id;
+    try workbench.cancel(running_task, active_run_id);
+    try workbench.cancel(running_task, active_run_id);
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .origin = "internal" });
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = running_task, .run_id = active_run_id, .origin = "user_cancel" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
@@ -11239,6 +11250,26 @@ fn expectFakeConversation(index: usize, message_count: usize) !void {
     try std.testing.expectEqual(message_count, session.message_count);
 }
 
+test "a refused edit logs the recorded rewind position without the edited text" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.rewind_position_rejected" };
+    var config = productControlConfiguration();
+    config.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(config, 2, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+
+    fake_core.forceNextRewindStatus(wire.STATUS_NOT_USER_MESSAGE);
+    const result = try scenario.control.editTaskInput("edit-refused", scenario.task_id, run_id, .{ .text = "private-log-sentinel" });
+    try std.testing.expectEqual(.accepted, result.outcome);
+    try std.testing.expectEqual(.rewind_position_rejected, findSubmission(task, "edit-refused").?.reason.?);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.rewind_position_rejected", .@"error", .{ .task_id = scenario.task_id, .position = 1, .refusal = "not_user_message", .source = "core", .origin = "internal", .message_count = 2, .compact_boundary = 0 });
+}
+
 test "an edited message rewinds the Conversation and reruns in its place" {
     const scenario = try ReviewScenario.initForInput(.controlled);
     defer scenario.deinit();
@@ -13417,6 +13448,8 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     try files.tmp.dir.createDirPath(std.testing.io, InstructionFiles.global_path);
     try files.write(InstructionFiles.project_path, "caf\xe9");
     var configuration = productControlConfiguration();
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.instructions_update_failed" };
+    configuration.log_sink = records.sink();
     configuration.directories.canonical_user_home = files.home;
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
@@ -13459,6 +13492,8 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
     fake_core.unlock();
     const failed = try runInstructionTurn(&workbench, task_id, "update failed");
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.instructions_update_failed", .warn, .{ .task_id = task_id, .origin = "internal", .@"error" = "InstructionsUpdateFailed" });
     try std.testing.expectEqual(task_state.product_instructions.State.update_failed, failed.instructions.?.global.state);
     try std.testing.expectEqual(task_state.product_instructions.State.not_installed, failed.instructions.?.project.?.state);
     try std.testing.expect(std.meta.eql(kept, instructionProfile()));
