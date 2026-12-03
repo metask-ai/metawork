@@ -12,6 +12,7 @@ pub const Event = enum {
     @"legacy.metawork",
     @"log.header",
     @"log.dropped",
+    @"renderer.error",
     @"bridge.display_language",
     @"app.started",
     @"app.exited",
@@ -160,6 +161,14 @@ pub const BuildCommit = struct {
         if (value.len < 7 or value.len > 40 or !lowerHex(value)) return null;
         return .{ .value = .init(value) };
     }
+};
+
+// The logical bundle filename omits its content hash. A wire value can only
+// identify a shipped chunk or a known development entry point.
+pub const RendererLocation = struct {
+    file: enum { main, index, @"index.dom", @"react-dom", @"syntax-highlight", @"server.browser", @"bootstrap.ts", @"main.tsx", @"App.tsx" },
+    line: u32,
+    column: u32,
 };
 
 pub const RendererText = struct {
@@ -325,7 +334,7 @@ pub const Fields = struct {
                 }
                 if (T == Version or T == LanguageTag or T == RequestId or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
-                if (T == PathFeatures or T == HttpSummary or T == Model) {
+                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == Model) {
                     try stream.beginObject();
                     inline for (@typeInfo(T).@"struct".fields) |field| {
                         try stream.objectField(field.name);

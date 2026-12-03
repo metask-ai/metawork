@@ -1,3 +1,4 @@
+import { MetaWorkError } from "./metawork-error.ts";
 import {
   initialViewScope,
   cloneViewScope,
@@ -12,9 +13,13 @@ import {
   type RendererBridgeContractErrorCode,
 } from "./contract-error.ts";
 
-export class WorkbenchScopeSupersededError extends Error {
+export class WorkbenchScopeSupersededError extends MetaWorkError {
   constructor() {
-    super("Product consumer scope changed");
+    super(
+      "WorkbenchScopeSupersededError",
+      "Product consumer scope changed",
+      true,
+    );
     this.name = "WorkbenchScopeSupersededError";
   }
 }

@@ -324,7 +324,8 @@ fn line(buffer: []u8, e: *Engine, seq: u64, entry: *const Entry) ![]const u8 {
     const year = epoch.getEpochDay().calculateYearDay();
     const month = year.calculateMonthDay();
     const day = epoch.getDaySeconds();
-    return std.fmt.bufPrint(buffer, "{{\"ts\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z\",\"level\":\"{s}\",\"proc\":\"{s}\",\"pid\":{d},\"tid\":{d},\"session\":\"{x}\",\"seq\":{d},\"event\":\"{s}\",\"fields\":{s}}}\n", .{ year.year, month.month.numeric(), @as(u8, month.day_index) + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ms % 1000, @tagName(entry.level), @tagName(e.process), pid(), entry.tid, &e.session, seq, @tagName(entry.event), entry.fields.json() });
+    const process: log.Process = if (entry.event == .@"renderer.error") .renderer else e.process;
+    return std.fmt.bufPrint(buffer, "{{\"ts\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z\",\"level\":\"{s}\",\"proc\":\"{s}\",\"pid\":{d},\"tid\":{d},\"session\":\"{x}\",\"seq\":{d},\"event\":\"{s}\",\"fields\":{s}}}\n", .{ year.year, month.month.numeric(), @as(u8, month.day_index) + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ms % 1000, @tagName(entry.level), @tagName(process), pid(), if (process == .renderer) 0 else entry.tid, &e.session, seq, @tagName(entry.event), entry.fields.json() });
 }
 
 fn isArchive(name: []const u8) bool {

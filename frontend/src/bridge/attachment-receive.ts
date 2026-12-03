@@ -1,3 +1,4 @@
+import { MetaWorkError } from "./metawork-error.ts";
 import type {
   FileTarget,
   MediaTarget,
@@ -34,9 +35,13 @@ export type AddPort = {
   cancel(): Promise<AttachmentCancelResult>;
   recover(): Promise<void>;
 };
-export class AttachmentCleanupError extends Error {
+export class AttachmentCleanupError extends MetaWorkError {
   constructor() {
-    super("Attachment cleanup could not be confirmed");
+    super(
+      "AttachmentCleanupError",
+      "Attachment cleanup could not be confirmed",
+      true,
+    );
   }
 }
 /** One operation owns every source until a synchronous draft commit succeeds. */

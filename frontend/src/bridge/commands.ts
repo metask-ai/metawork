@@ -22,6 +22,7 @@ export const commands = {
   inboxOpenFile: "metawork.inbox.openFile",
   inboxSend: "metawork.inbox.send",
   inboxListPeople: "metawork.inbox.listPeople",
+  reportRendererError: "metawork.renderer.reportError",
   feedbackSubmit: "metawork.feedback.submit",
   feedbackDescribe: "metawork.feedback.describe",
   feedbackStage: "metawork.feedback.stage",

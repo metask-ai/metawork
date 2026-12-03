@@ -3,6 +3,8 @@
 //! encoding, and the only Bridge -> Product Control calls.
 
 const std = @import("std");
+const log = @import("metawork_log_contract");
+const renderer_errors = @import("renderer_errors.zig");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
@@ -25,6 +27,7 @@ const notification_text = @import("notification_text.zig");
 const product_handler_count = commands.product.len;
 const async_product_handler_count = 29;
 const file_action_timer_id: u64 = 0x4d574f55;
+const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
 /// The identity fields and the success envelope fit in the remainder.
@@ -394,6 +397,8 @@ pub const Dispatcher = struct {
     registered_async_handlers: [async_product_handler_count]native_sdk.bridge.AsyncHandler = undefined,
     preview_in_flight: [max_preview_in_flight]PreviewInFlight = @splat(.{}),
     next_preview_completion_id: u64 = 1,
+    log_sink: ?log.Sink = null,
+    renderer_error_window: renderer_errors.Window = .{},
     renderer_locale: ?notification_text.Locale = null,
     preview_high_water: u64 = 0,
     preview_grants: [product_control.max_file_preview_media]?PreviewGrant = @splat(null),
@@ -472,6 +477,7 @@ pub const Dispatcher = struct {
         }{
             .{ .name = commands.ping, .function = ping },
             .{ .name = commands.ping_ack, .function = acknowledgeEvent },
+            .{ .name = commands.report_renderer_error, .function = reportRendererError },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.feedback_stage, .function = stageFeedback },
             .{ .name = commands.connect, .function = connectEvents },
@@ -638,6 +644,10 @@ pub const Dispatcher = struct {
 
     pub fn stopIngress(self: *Dispatcher) void {
         self.callbacks.stopIngress();
+        if (self.renderer_error_window.len != 0) {
+            self.platform.cancel_timer_fn(self.platform.context, renderer_errors_timer_id) catch {};
+            self.renderer_error_window.flush(self.log_sink.?);
+        }
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.settleDialogs();
@@ -728,6 +738,15 @@ pub const Dispatcher = struct {
     }
 
     pub fn onTimer(self: *Dispatcher, timer_id: u64) bool {
+        if (timer_id == renderer_errors_timer_id) {
+            const window = &self.renderer_error_window;
+            if (window.len != 0) {
+                const remaining = window.deadline_ns -| self.now();
+                if (remaining == 0) window.flush(self.log_sink.?) else self.platform.start_timer_fn(self.platform.context, timer_id, remaining, false) catch {};
+            }
+            // The caller publishes Product changes only for timers that need it.
+            return false;
+        }
         if (timer_id == file_action_timer_id) {
             if (self.control) |control| control.drainFileActions(self.fileActionSink());
             self.updateFileActionTimer();
@@ -841,6 +860,31 @@ pub const Dispatcher = struct {
                 on_main_thread,
             },
         );
+    }
+
+    fn reportRendererError(context: *anyopaque, invocation: native_sdk.bridge.Invocation, _: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireBootstrapWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        var parsed = try handlers.parsePayload(renderer_errors.Report, invocation.request.payload);
+        defer parsed.deinit();
+        try parsed.value.validate();
+        if (self.log_sink) |sink| {
+            const now_ns = self.now();
+            const window = &self.renderer_error_window;
+            if (window.len != 0 and now_ns >= window.deadline_ns) window.flush(sink);
+            if (window.len == 0) {
+                const interval = std.time.ns_per_min;
+                window.deadline_ns = now_ns +| interval;
+                // Arrival of the next report and shutdown also drain an expired
+                // window if the platform cannot schedule its one-shot timer.
+                self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
+            }
+            window.add(parsed.value);
+        }
+        return "{}";
     }
 
     fn connectEvents(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

@@ -3013,6 +3013,7 @@ fn wireAgentCore(
     bridge.addImport("product_view_encoding", view_encoding);
     bridge.addImport("contract_fixture", shared_contract_fixture_module);
     bridge.addImport("native_sdk", existingImport(root_module, "native_sdk"));
+    bridge.addImport("metawork_log_contract", metawork_log_contract);
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);

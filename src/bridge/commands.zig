@@ -24,6 +24,7 @@ pub const inbox_read_task = "metawork.inbox.readTask";
 pub const inbox_open_file = "metawork.inbox.openFile";
 pub const inbox_send = "metawork.inbox.send";
 pub const inbox_list_people = "metawork.inbox.listPeople";
+pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
 pub const feedback_stage = "metawork.feedback.stage";
@@ -161,6 +162,7 @@ pub const product = [_][]const u8{
     inbox_read_task,
     inbox_open_file,
     inbox_send,
+    report_renderer_error,
     feedback_submit,
     feedback_describe,
     feedback_stage,

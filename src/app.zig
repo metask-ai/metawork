@@ -1370,6 +1370,7 @@ pub fn run(init: std.process.Init) !void {
         app.automation.dispatcherAuthority(),
         app_window.main_window_id,
     );
+    dispatcher.log_sink = logging.sink();
     dispatcher.stopIngress();
     defer dispatcher.deinit();
     app.dispatcher = &dispatcher;
