@@ -8553,7 +8553,7 @@ pub const Runtime = struct {
         const attempt_id = job.attempt.attempt_id;
         const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
         const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
-        const interruption = job.log_interruption;
+        const log_cause = job.log_cause;
         const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
             if (job.rebind) |rebind| switch (rebind.phase) {
                 .restoring_target => .target,
@@ -8570,32 +8570,40 @@ pub const Runtime = struct {
         }
         if (self.log_sink) |sink| {
             const product_failure = task.runtime.last_restore_failure orelse rebind_failure;
-            const disposition = if (product_failure == .candidate_cleanup_failed) null else interruption;
-            const failure: ?recovery_job.Failure = if (disposition) |value| switch (value) {
+            const cause: recovery_job.LogCause = if (product_failure == .candidate_cleanup_failed)
+                .{ .failure = .candidate_cleanup_failed }
+            else if (log_cause != .none)
+                log_cause
+            else if (product_failure) |reason|
+                .fromFailure(reason)
+            else
+                .none;
+            const failure: ?recovery_job.Failure = switch (cause) {
+                .failure => |reason| reason,
                 .cancelled => .cancelled,
-                .authority_changed => null,
-            } else product_failure;
-            const origin: ?log.Origin = if (disposition != null) .user else if (failure) |reason| switch (reason) {
+                .none, .authority_changed => null,
+            };
+            const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| switch (reason) {
                 .cancelled => .user,
                 .checkpoint_io => .environment,
                 .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
                 .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
             } else null;
-            const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = if (failure == .cancelled)
-                .cancelled
-            else if (disposition == .authority_changed)
-                if (session_state == .detached) .recovery_required else .invalidated
-            else if (failure != null)
-                if (session_state == .original_restored) .rolled_back else .failed
-            else if (session_state == .detached) .recovery_required else .recovered;
-            const level: log.Level = switch (outcome) {
-                .failed => .@"error",
-                .rolled_back => .warn,
-                .recovered, .cancelled, .invalidated, .recovery_required => .info,
+            const usable = if (task.runtime.attachedConst()) |attached| attached.health == .available and !self.recovery_poisoned and failure != .candidate_cleanup_failed else false;
+            const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = switch (cause) {
+                .cancelled => .cancelled,
+                .authority_changed => if (session_state == .detached) .recovery_required else .invalidated,
+                .failure => if (usable and session_state == .original_restored) .rolled_back else .failed,
+                .none => if (session_state == .detached) .recovery_required else .recovered,
             };
+            const level: log.Level = if (cause == .failure)
+                if (usable) .warn else .@"error"
+            else
+                .info;
             sink.record(level, .@"task.recovery_finished", .{
                 .session_state = session_state,
-                .authority_changed = disposition == .authority_changed,
+                .recovery_poisoned = self.recovery_poisoned,
+                .authority_changed = cause == .authority_changed,
                 .task_id = task.durable.id,
                 .attempt_seq = attempt_id,
                 .mode = mode,
@@ -8771,7 +8779,7 @@ pub const Runtime = struct {
                         if (job.cancellation.load(.acquire) or authority.shutting_down or !authority.workspace_authority_exact or
                             !authority.automatic_owner_exact or authority.target_execution != .exact)
                         {
-                            job.log_interruption = if (job.cancellation.load(.acquire) or authority.shutting_down) .cancelled else if (authority.authorityChanged()) .authority_changed else null;
+                            job.noteLogCause(if (job.cancellation.load(.acquire) or authority.shutting_down) .cancelled else if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
                             task.runtime.last_restore_failure = if (job.cancellation.load(.acquire)) .cancelled else .restore_rejected;
                             self.finishRecovery(task, job, effects, release);
                             return .finished;
@@ -8814,9 +8822,9 @@ pub const Runtime = struct {
                     !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact)
                 {
                     if (job.cancellation.load(.acquire)) {
-                        job.log_interruption = .cancelled;
-                    } else if (rebind.phase == .closing_original and authority.authorityChanged()) {
-                        job.log_interruption = .authority_changed;
+                        job.noteLogCause(.cancelled);
+                    } else if (rebind.phase == .closing_original) {
+                        job.noteLogCause(if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
                     }
                     rebind.failure = rebind.failure orelse .restore_rejected;
                     self.beginOriginalRestore(task, job, effects, release);
@@ -8828,8 +8836,8 @@ pub const Runtime = struct {
             },
             .restoring_target, .restoring_original => {
                 if (job.outcome == .candidate) return .candidate;
-                job.log_interruption = null;
                 task.runtime.last_restore_failure = job.failure() orelse .restore_rejected;
+                job.noteLogCause(.fromFailure(task.runtime.last_restore_failure.?));
                 if (rebind.phase == .restoring_target) {
                     rebind.failure = task.runtime.last_restore_failure;
                     self.beginOriginalRestore(task, job, effects, release);
@@ -9047,7 +9055,6 @@ pub const Runtime = struct {
                             task.durable.execution_generation = job.attempt.target_execution_generation;
                         },
                         .failed => {
-                            job.log_interruption = null;
                             if (task.runtime.last_restore_failure != .binding_persistence_unknown and task.runtime.last_restore_failure != .cancelled)
                                 task.runtime.last_restore_failure = .binding_persistence_failed;
                             install_candidate = false;
@@ -9114,17 +9121,17 @@ pub const Runtime = struct {
                     task.conversation_observation = .{};
                     task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
                 } else {
-                    if (!allowed and job.binding_commit != .failed) {
-                        // Only classify invalidation at the decision to discard.
-                        // Worker rejection and failed persistence own their causes.
-                        job.log_interruption = if (rejection != null)
-                            null
-                        else if (external.shutting_down)
-                            .cancelled
-                        else if (external.authorityChanged())
-                            .authority_changed
-                        else
-                            null;
+                    // Capture the worker result before cancellation, shutdown
+                    // or a stale grant can replace it in the product projection.
+                    if (candidate.rejection) |reason| job.noteLogCause(.fromFailure(reason));
+                    if (job.binding_commit == .failed or allowed) {
+                        job.noteLogCause(.fromFailure(task.runtime.last_restore_failure orelse .restore_rejected));
+                    } else if (rejection == .cancelled or external.shutting_down) {
+                        job.noteLogCause(.cancelled);
+                    } else if (external.authorityChanged()) {
+                        job.noteLogCause(.authority_changed);
+                    } else if (candidate.rejection == null) {
+                        job.noteLogCause(.{ .failure = .restore_rejected });
                     }
                     std.debug.assert(task.runtime.attachment == .detached);
                     release.redactAll(candidate.execution.projectedSecret());

@@ -2774,7 +2774,7 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
 }
 
 test "Task model rebind confirms a full target connection and restores the original once on failure" {
-    const Failure = enum { none, restore, set_model, target_export, stale_intent, baseline_export, baseline_history, original_close, original_close_start, target_queue, candidate_close, candidate_close_start, rollback, rollback_queue, baseline_unknown_old, baseline_unknown_new, baseline_unknown_shutdown, shutdown };
+    const Failure = enum { none, restore, set_model, target_export, stale_intent, baseline_unavailable, baseline_export, baseline_history, original_close, original_close_start, target_queue, candidate_close, candidate_close_start, rollback, rollback_queue, baseline_unknown_old, baseline_unknown_new, baseline_unknown_shutdown, shutdown };
     const Blocker = struct {
         entered: std.atomic.Value(bool) = .init(false),
         released: std.atomic.Value(bool) = .init(false),
@@ -2802,6 +2802,9 @@ test "Task model rebind confirms a full target connection and restores the origi
         var persistence = TaskPersistenceProbe{ .storage = storage };
         var wake_loop: fixture.LifecycleWakeLoop = .{};
         var configuration = productControlConfiguration();
+        var skill_store = if (failure == .baseline_unavailable) try product_skill.enablement.FileStore.init(std.testing.io, home) else null;
+        defer if (skill_store) |*store| store.deinit();
+        if (skill_store) |*store| configuration.skill_enablement = .{ .file_store = store };
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
@@ -2851,6 +2854,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         input.workspace_root = home;
         input.trust = .explicitly_trusted;
         input.approval_mode = .manual;
+        if (failure == .baseline_unavailable) _ = try waitCatalogReady(&workbench, try workbench.openWorkspace(input));
         const id = try workbench.createTask(input, try product_control.TestSupport.fixtureModelSelection(&workbench));
         const task = workbench.testTask(id).?;
         const old_epoch = task.durable.binding_epoch;
@@ -2886,6 +2890,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 },
                 .target_export, .stale_intent => fake_core.armControlledRestore(),
                 .shutdown => fake_core.armControlledRestoreAfterCreate(),
+                .baseline_unavailable => {},
                 .baseline_export => fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT),
                 .baseline_history => persistence.result = .failed,
                 .baseline_unknown_old, .baseline_unknown_new, .baseline_unknown_shutdown => {
@@ -2917,6 +2922,20 @@ test "Task model rebind confirms a full target connection and restores the origi
             const attempt = try workbench.restoreTaskConversation(id, old_epoch);
             try std.testing.expect(attempt != 0);
             try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
+        }
+        var unavailable_vtable: lifecycle.RuntimePort.VTable = undefined;
+        if (failure == .baseline_unavailable) {
+            const job = task.runtime.restore_job.?;
+            for (0..5000) |_| {
+                if (job.completionReady()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.BaselineExportDidNotFinish;
+            try std.testing.expect(job.outcome == .baseline);
+            const capabilities = &job.rebind.?.capabilities.?;
+            try std.testing.expect(capabilities.skill != null);
+            unavailable_vtable = capabilities.original.agent.vtable.*;
+            unavailable_vtable.borrow_skill_restore_inputs = lifecycle.RuntimePort.testUnreachableBorrow().vtable.borrow_skill_restore_inputs;
+            capabilities.original.agent.vtable = &unavailable_vtable;
         }
         if (failure == .target_queue) {
             for (0..5000) |_| {
@@ -3080,7 +3099,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             } else return error.TestUnexpectedResult;
         }
-        if (failure == .baseline_export or failure == .baseline_history or failure == .baseline_unknown_old or failure == .original_close or failure == .original_close_start or failure == .target_queue or failure == .candidate_close or failure == .candidate_close_start or failure == .rollback or failure == .rollback_queue) {
+        if (failure == .baseline_unavailable or failure == .baseline_export or failure == .baseline_history or failure == .baseline_unknown_old or failure == .original_close or failure == .original_close_start or failure == .target_queue or failure == .candidate_close or failure == .candidate_close_start or failure == .rollback or failure == .rollback_queue) {
             try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
             try std.testing.expectEqual(old_generation, task.durable.execution_generation);
             try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
@@ -3101,6 +3120,26 @@ test "Task model rebind confirms a full target connection and restores the origi
             } else {
                 try std.testing.expect(task.runtime.hasAttachedSession());
                 try std.testing.expectEqualStrings("fixture-secret", task.runtime.executionConst().?.secret);
+            }
+            if (failure == .baseline_unavailable or failure == .baseline_export or failure == .original_close_start) {
+                const reason: []const u8 = switch (failure) {
+                    .baseline_unavailable => "restore_rejected",
+                    .baseline_export => "checkpoint_io",
+                    .original_close_start => "runtime_busy",
+                    else => unreachable,
+                };
+                try std.testing.expectEqual(.available, task.runtime.attached().?.health);
+                try std.testing.expect(!workbench.task_runtime.recovery_poisoned);
+                try std.testing.expectEqualStrings(reason, @tagName(task.runtime.last_restore_failure.?));
+                try std.testing.expectEqual(1, records.count);
+                try records.expect(0, .@"task.recovery_finished", .warn, .{
+                    .task_id = id,
+                    .mode = "checkpoint",
+                    .session_state = "existing",
+                    .outcome = "failed",
+                    .failure = reason,
+                    .origin = if (failure == .baseline_export) @as([]const u8, "environment") else "internal",
+                });
             }
             // Settling again cannot restart a failed switch or replay input.
             for (0..10) |_| try wake_loop.drain(&workbench);
@@ -3379,10 +3418,11 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
             self.barrier.released.store(true, .release);
         }
     };
-    const Exit = enum { shutdown_running, shutdown_completed, authority_lost, stopped_after_authority_loss, stopped_with_authority };
+    const Exit = enum { shutdown_running, shutdown_completed, authority_lost, stopped_after_authority_loss, stopped_with_authority, rollback_authority_lost, rollback_shutdown, rollback_cleanup };
     for ([_]bool{ false, true }) |candidate| for (std.meta.tags(Exit)) |exit| {
         const authority_lost = exit == .authority_lost or exit == .stopped_after_authority_loss;
-        if (candidate and (authority_lost or exit == .stopped_with_authority)) continue;
+        const during_rollback = exit == .rollback_authority_lost or exit == .rollback_shutdown or exit == .rollback_cleanup;
+        if ((candidate and authority_lost) or (!candidate and during_rollback)) continue;
         fake_core.reset();
         fake_core.setCheckpointGeneration(1);
         var wake_loop: fixture.LifecycleWakeLoop = .{};
@@ -3460,6 +3500,81 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         try std.testing.expectEqual(@as(@TypeOf(task.runtime.restore_job.?.rebind.?.phase), if (candidate) .closing_candidate else .closing_original), task.runtime.restore_job.?.rebind.?.phase);
         try std.testing.expectEqual(@as(usize, 1), task.runtime.worker_leases.liveCount());
         try std.testing.expectEqual(.running, task.runtime.close_completion.load(.acquire));
+        if (candidate) {
+            try std.testing.expectEqual(.restore_rejected, task.runtime.restore_job.?.rebind.?.failure.?);
+            try std.testing.expectEqual(0, records.count);
+        }
+        if (during_rollback) {
+            // Pause the original restore after the target's setModel failed.
+            // Let the original candidate finish before Control decides publication.
+            fake_core.armControlledRestoreAfterCreate();
+            defer fake_core.releaseControlledRestore();
+            barrier.released.store(true, .release);
+            for (0..5000) |_| {
+                try wake_loop.drain(&workbench);
+                fake_core.lock();
+                const entered = fake_core.restore_entered;
+                fake_core.unlock();
+                if (entered) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.RollbackDidNotStart;
+            const job = task.runtime.restore_job.?;
+            try std.testing.expectEqual(.restoring_original, job.rebind.?.phase);
+            fake_core.releaseControlledRestore();
+            for (0..5000) |_| {
+                if (job.completionReady()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.OriginalCandidateDidNotFinish;
+            try std.testing.expect(job.outcome == .candidate and job.outcome.candidate.rejection == null);
+            const wid = task.durable.workspace_id;
+            var cleanup_vtable: lifecycle.RuntimePort.VTable = undefined;
+            switch (exit) {
+                .rollback_shutdown => workbench.shutdownExecutor(),
+                .rollback_authority_lost => fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing),
+                .rollback_cleanup => {
+                    const original = &job.rebind.?.capabilities.?.original;
+                    cleanup_vtable = original.agent.vtable.*;
+                    cleanup_vtable.release_restore_inputs = struct {
+                        fn release(ctx: ?*anyopaque, inputs: *@TypeOf(original.*)) lifecycle.Error!void {
+                            const rt: *lifecycle.Runtime = @ptrCast(@alignCast(ctx.?));
+                            try rt.runtimePort().releaseRestoreInputs(inputs);
+                            return error.RuntimeShuttingDown;
+                        }
+                    }.release;
+                    original.agent.vtable = &cleanup_vtable;
+                },
+                else => unreachable,
+            }
+            defer if (exit == .rollback_authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .available);
+            for (0..5000) |_| {
+                try wake_loop.drain(&workbench);
+                if (task.runtime.restore_job == null and !task.runtime.hasClosingSession()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.RollbackDidNotSettle;
+            const poisoned = exit == .rollback_cleanup;
+            try std.testing.expectEqual(.none, std.meta.activeTag(task.runtime.active_operation));
+            try std.testing.expectEqual(poisoned, workbench.task_runtime.recovery_poisoned);
+            try std.testing.expectEqual(poisoned, task.runtime.hasAttachedSession());
+            const retained: @TypeOf(task.runtime.last_restore_failure.?) = switch (exit) {
+                .rollback_cleanup => .candidate_cleanup_failed,
+                .rollback_shutdown => .cancelled,
+                .rollback_authority_lost => .restore_rejected,
+                else => unreachable,
+            };
+            try std.testing.expectEqual(retained, task.runtime.last_restore_failure.?);
+            try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+            try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+            try std.testing.expectEqual(1, records.count);
+            try records.expect(0, .@"task.recovery_finished", .@"error", .{
+                .mode = "checkpoint",
+                .outcome = "failed",
+                .recovery_poisoned = poisoned,
+                .session_state = if (poisoned) @as([]const u8, "original_restored") else "detached",
+                .failure = if (poisoned) @as([]const u8, "candidate_cleanup_failed") else "restore_rejected",
+                .origin = "internal",
+            });
+            continue;
+        }
         if (authority_lost or exit == .stopped_with_authority) {
             const wid = task.durable.workspace_id;
             if (authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing);
@@ -3482,13 +3597,13 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
                 access.deinit();
             }
             try std.testing.expectEqual(1, records.count);
-            try records.expect(0, .@"task.recovery_finished", .info, .{
+            try records.expect(0, .@"task.recovery_finished", if (candidate) .warn else .info, .{
                 .task_id = id,
                 .mode = "checkpoint",
                 .session_state = if (authority_lost) @as([]const u8, "detached") else "original_restored",
-                .outcome = if (stopped) @as([]const u8, "cancelled") else "recovery_required",
-                .failure = if (stopped) @as(?[]const u8, "cancelled") else null,
-                .origin = "user",
+                .outcome = if (candidate) @as([]const u8, "rolled_back") else if (stopped) @as([]const u8, "cancelled") else "recovery_required",
+                .failure = if (candidate) @as(?[]const u8, "restore_rejected") else if (stopped) @as(?[]const u8, "cancelled") else null,
+                .origin = if (candidate) @as([]const u8, "internal") else "user",
             });
             continue;
         }

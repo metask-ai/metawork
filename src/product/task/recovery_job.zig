@@ -262,6 +262,19 @@ pub const Failure = enum {
     candidate_cleanup_failed,
 };
 
+/// Diagnostic cause across the target and its possible rollback. Product
+/// failure fields separately govern retry and binding publication.
+pub const LogCause = union(enum) {
+    none,
+    cancelled,
+    authority_changed,
+    failure: Failure,
+
+    pub fn fromFailure(reason: Failure) LogCause {
+        return if (reason == .cancelled) .cancelled else .{ .failure = reason };
+    }
+};
+
 pub const Candidate = struct {
     binding: agent_session.Binding,
     report: ?agent.CheckpointRestoreReport,
@@ -389,9 +402,7 @@ pub const BindingCommit = enum { not_started, pending, committed, failed, outcom
 
 pub const Job = struct {
     log_started_ms: ?u64 = null,
-    // The target's disposition survives rollback, which consumes cancellation
-    // and may retain restore_rejected for the product's retry policy.
-    log_interruption: ?enum { cancelled, authority_changed } = null,
+    log_cause: LogCause = .none,
     allocator: std.mem.Allocator,
     runtime: agent.RuntimePort,
     store: ?*checkpoint_store.FileStore,
@@ -461,6 +472,11 @@ pub const Job = struct {
             },
             .none, .failure, .baseline => null,
         };
+    }
+
+    pub fn noteLogCause(self: *Job, cause: LogCause) void {
+        // A later stop or loss of authority cannot explain an earlier fault.
+        if (self.log_cause != .failure) self.log_cause = cause;
     }
 
     pub fn failure(self: *const Job) ?Failure {
