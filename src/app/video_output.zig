@@ -37,7 +37,8 @@ pub const Output = struct {
             error.Cancelled => .cancelled,
             error.VideoReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
             error.InvalidVideoSize => .invalid_response,
-            else => .output_failed,
+            error.OutOfMemory => .{ .output_failed = .resource },
+            else => .{ .output_failed = .filesystem },
         } };
         return .{ .saved = receipt };
     }

@@ -100,6 +100,7 @@ const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_host = @import("app_execution_host");
 
+const log = @import("metawork_log_contract");
 const rpc = agent_link.rpc;
 const shapes = agent_link.shapes;
 const payload = agent_link.payload;
@@ -118,12 +119,12 @@ const Allocating = Error || std.mem.Allocator.Error;
 
 /// Each process's Session ids start at its generation times this, so ids a
 /// dead process handed out are never handed out again.
-pub const generation_span: u64 = 1 << 32;
+pub const generation_span = execution_host.generation_span;
 
 /// Identify the producer even after its process has been replaced.
 pub fn processNumberForSession(session_id: u64) ?u32 {
     if (session_id == 0) return null;
-    return std.math.cast(u32, session_id / generation_span + 1);
+    return std.math.cast(u32, execution_host.processNumber(session_id));
 }
 
 /// The UI pump's limits: the in-process defaults, with each Session allowed
@@ -207,6 +208,7 @@ pub const Options = struct {
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
     logging: ?@import("app_logging").Launch = null,
+    log_sink: ?log.Sink = null,
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
@@ -436,17 +438,18 @@ pub const Owner = struct {
         }
         const complete = members.items.len == self.mcp_applied.memberList().len;
         self.mcp_mutex.unlock(self.io);
-        if (registry_generation == 0 or members.items.len == 0) return;
+        if (registry_generation == 0) return;
         if (!complete) {
-            std.log.scoped(.metawork).warn("execution process started without its MCP servers: OutOfMemory", .{});
+            generation.recordMcpReplayFailure(error.OutOfMemory);
             return;
         }
+        if (members.items.len == 0) return;
         const outcome = applyMembership(generation, registry_generation, members.items) catch |err| {
-            std.log.scoped(.metawork).warn("execution process started without its MCP servers: {s}", .{@errorName(err)});
+            generation.recordMcpReplayFailure(err);
             return;
         };
         if (outcome != .applied)
-            std.log.scoped(.metawork).warn("execution process refused its MCP servers: {s}", .{@tagName(outcome)});
+            generation.recordMcpReplayFailure(outcome);
     }
 
     /// The running process, without starting one.
@@ -472,7 +475,11 @@ pub const Owner = struct {
         const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
         const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
         self.starts_held_until_ms = now(self.io) + hold_ms;
-        std.log.scoped(.metawork).warn("execution process ended soon after starting {d} times in a row; the next start waits {d} ms", .{ self.quick_losses, hold_ms });
+        if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
+            .origin = .unknown,
+            .quick_losses = self.quick_losses,
+            .hold_ms = hold_ms,
+        });
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {
@@ -494,6 +501,17 @@ pub const Owner = struct {
 // ---------------------------------------------------------------------------
 // One execution process
 // ---------------------------------------------------------------------------
+
+const Loss = union(enum) {
+    heartbeat_timeout: i64,
+    link_closed,
+    protocol_violation,
+    call_failed,
+
+    fn decoding(err: anyerror) Loss {
+        return if (err == error.OutOfMemory) .call_failed else .protocol_violation;
+    }
+};
 
 const Generation = struct {
     owner: *Owner,
@@ -524,14 +542,43 @@ const Generation = struct {
 
     watch: ?std.Thread = null,
     watch_stop: std.Io.Event = .unset,
-    /// When the process last answered a ping, on the awake clock.
+    /// When the process last answered a ping, on the boot clock (includes suspend).
     answered_ms: std.atomic.Value(i64) = .init(0),
-    /// When it started, on the same clock.
+    /// When it started, on the awake clock used by the restart policy.
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
     spawned_unix_ms: i64 = 0,
 
     fn start(owner: *Owner, number: u32) ?*Generation {
+        var failure: execution_host.StartFailure = .resource_unavailable;
+        return startProcess(owner, number, &failure) orelse {
+            if (owner.options.log_sink) |sink| {
+                const origin: log.Origin = switch (failure) {
+                    .link_unavailable, .resource_unavailable => .internal,
+                    .executable_unknown, .spawn_failed, .unresponsive => .unknown,
+                    .refused => |why| switch (why) {
+                        .refused => |mismatch| switch (mismatch) {
+                            .role => .internal,
+                            .product_version, .link_revision, .core_manifest, .core_abi_revision => .environment,
+                        },
+                        .malformed_identity, .not_a_link, .violation => .internal,
+                        .peer_closed_during_handshake, .transport_failed => .unknown,
+                    },
+                };
+                sink.record(.@"error", .@"execution.start_failed", .{
+                    .process_number = number,
+                    .kind = std.meta.activeTag(failure),
+                    .refused_reason = if (failure == .refused and failure.refused == .refused) @as(?agent_link.handshake.Refusal, failure.refused.refused) else null,
+                    .link_failure = if (failure == .refused) @as(?std.meta.Tag(agent_link.Failure), std.meta.activeTag(failure.refused)) else null,
+                    .origin = origin,
+                });
+            }
+            return null;
+        };
+    }
+
+    fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
+        const start_ms = now(owner.io);
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
@@ -594,13 +641,18 @@ const Generation = struct {
             return null;
         };
         if (failure) |value| {
-            std.log.scoped(.metawork).warn("execution process did not start: {any}", .{value});
+            start_failure.* = value;
             self.pending.deinit();
             owner.allocator.destroy(self);
             return null;
         }
         self.host.settle = .{ .context = self, .settle_fn = settleReader };
         self.started_ms = now(owner.io);
+        if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
+            .process_number = number,
+            .pid = self.host.pid,
+            .startup_ms = self.started_ms - start_ms,
+        });
         self.reader = std.Thread.spawn(
             .{ .stack_size = channel.io_thread_stack_bytes },
             readerMain,
@@ -613,26 +665,43 @@ const Generation = struct {
             owner.allocator.destroy(self);
             return null;
         };
-        self.answered_ms.store(now(owner.io), .release);
+        self.answered_ms.store(heartbeatNow(owner.io), .release);
         // A process nobody can watch is one nobody can give up on.
         self.watch = std.Thread.spawn(
             .{ .stack_size = channel.io_thread_stack_bytes },
             watchMain,
             .{self},
         ) catch {
-            self.lose();
+            self.lose(.call_failed);
             return self;
         };
         return self;
     }
 
+    fn recordMcpReplayFailure(self: *Generation, reason: anytype) void {
+        if (self.owner.options.log_sink) |sink| sink.record(.warn, .@"execution.mcp_replay_failed", .{
+            .origin = .unknown,
+            .process_number = self.number,
+            .reason = reason,
+        });
+    }
+
     /// The process is gone, or is about to be: say so once.
-    fn lose(self: *Generation) void {
+    fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
         const stopping = self.stopping.load(.acquire);
         // The signal before anything else answers, so that every answer
         // given for this process is true of a process that is ending.
         if (!stopping) _ = self.host.terminate();
+        const owner = self.owner;
+        if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
+            .process_number = self.number,
+            .pid = self.host.pid,
+            .lived_ms = now(owner.io) - self.started_ms,
+            .reason = std.meta.activeTag(reason),
+            .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
+            .origin = if (stopping) null else @as(?log.Origin, .unknown),
+        });
         self.pending.close();
         self.watch_stop.set(self.owner.io);
         // Whatever this process asked for is no longer wanted.
@@ -640,7 +709,6 @@ const Generation = struct {
         var callbacks = self.callbacks.valueIterator();
         while (callbacks.next()) |callback| callback.*.withdraw();
         self.calls_mutex.unlock(self.owner.io);
-        const owner = self.owner;
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
         if (!stopping) {
@@ -669,7 +737,13 @@ const Generation = struct {
         _ = self.host.stop();
         // The settle hook joined the reader; anything left waiting is told
         // the link is gone.
-        self.lose();
+        self.lose(.link_closed);
+        if (self.owner.options.log_sink) |sink| sink.record(.info, .@"execution.reaped", .{
+            .process_number = self.number,
+            .exit_kind = if (self.host.term) |term| @as(?std.meta.Tag(std.process.Child.Term), std.meta.activeTag(term)) else null,
+            .exit_status = self.host.exitStatus(),
+            .terminated_by_us = self.host.terminatedByUs(),
+        });
     }
 
     fn collectable(self: *Generation) bool {
@@ -797,15 +871,26 @@ fn readerMain(self: *Generation) void {
         &self.host.reader.interface,
         self.owner.options.message_limits,
         .{ .context = self, .deliver_fn = deliverFrame },
-    ) catch return self.lose();
-    _ = inbound.run();
+    ) catch return self.lose(.call_failed);
+    const end = inbound.run();
     inbound.deinit();
-    self.lose();
+    switch (end) {
+        .peer_closed, .read_failed => self.lose(.link_closed),
+        .out_of_memory => self.lose(.call_failed),
+        .violation => self.lose(.protocol_violation),
+        .consumer_stopped => {}, // deliverFrame has already recorded the cause.
+    }
     self.releaseCallees();
 }
 
 fn now(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+// This clock advances during system sleep. Keep the restart policy and wait
+// deadlines on their original awake clock.
+fn heartbeatNow(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .boot).toMilliseconds();
 }
 
 const Heartbeat = struct {
@@ -814,8 +899,13 @@ const Heartbeat = struct {
 
     const Action = union(enum) { ping: u64, lost: i64 };
 
-    fn check(self: *Heartbeat, now_ms: i64, answered_ms: i64) Action {
-        const observed_ms = self.window.elapsed(now_ms);
+    fn check(self: *Heartbeat, now_ms: i64, answered_ms: i64, log_sink: ?log.Sink) Action {
+        const observation = self.window.observe(now_ms);
+        if (observation.gap_ms) |gap| if (log_sink) |sink| sink.record(.info, .@"app.timer_gap", .{
+            .observer = .execution_heartbeat,
+            .gap_ms = gap,
+        });
+        const observed_ms = observation.elapsed_ms;
         const silent_ms = @min(observed_ms, now_ms - answered_ms);
         if (silent_ms > self.window.bound_ms) return .{ .lost = silent_ms };
         self.number += 1;
@@ -835,12 +925,8 @@ fn watchMain(self: *Generation) void {
             .clock = .awake,
         } }) catch {};
         if (self.lost.load(.acquire)) return;
-        switch (heartbeat.check(now(io), self.answered_ms.load(.acquire))) {
-            .lost => |silent_ms| {
-                std.log.scoped(.metawork).warn("execution process has not answered for {d} ms; giving it up", .{silent_ms});
-                self.lose();
-                return;
-            },
+        switch (heartbeat.check(heartbeatNow(io), self.answered_ms.load(.acquire), options.log_sink)) {
+            .lost => |silent_ms| return self.lose(.{ .heartbeat_timeout = silent_ms }),
             .ping => |number| {
                 var bytes: [32]u8 = undefined;
                 const written = payload.encode(rpc.Control, .{ .ping = number }, &bytes);
@@ -852,72 +938,72 @@ fn watchMain(self: *Generation) void {
 
 fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes: []const u8) channel.Flow {
     const self: *Generation = @ptrCast(@alignCast(context.?));
+    receiveFrame(self, kind, correlation, bytes) catch |err| {
+        self.lose(if (err == error.DispatchFailed) .call_failed else Loss.decoding(err));
+        return .stop;
+    };
+    return .ok;
+}
+
+fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, bytes: []const u8) !void {
     const owner = self.owner;
     switch (kind) {
         .response => {
-            const owned = owner.allocator.dupe(u8, bytes) catch return .stop;
+            const owned = try owner.allocator.dupe(u8, bytes);
             self.pending.deposit(correlation, owned);
-            return .ok;
         },
         .request => {
-            const header = rpc.decodeHeader(rpc.Callback, bytes) catch return .stop;
-            _ = header;
-            const callback = owner.allocator.create(Callback) catch return .stop;
+            _ = try rpc.decodeHeader(rpc.Callback, bytes);
+            const callback = try owner.allocator.create(Callback);
             callback.* = .{ .generation = self, .correlation = correlation, .bytes = undefined };
             callback.bytes = owner.allocator.dupe(u8, bytes) catch {
                 owner.allocator.destroy(callback);
-                return .stop;
+                return error.OutOfMemory;
             };
             self.calls_mutex.lockUncancelable(owner.io);
             self.callbacks.put(owner.allocator, correlation, callback) catch {
                 self.calls_mutex.unlock(owner.io);
                 callback.destroy(owner.allocator);
-                return .stop;
+                return error.OutOfMemory;
             };
             self.callback_threads += 1;
             self.calls_mutex.unlock(owner.io);
             const thread = std.Thread.spawn(.{ .stack_size = callback_stack_bytes }, serveCallback, .{callback}) catch {
                 callback.finish();
-                return .stop;
+                return error.DispatchFailed;
             };
             thread.detach();
-            return .ok;
         },
         .control => {
             var storage: [64]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&storage);
-            const value = payload.decodeExact(rpc.Control, fixed.allocator(), bytes) catch return .stop;
+            const value = try payload.decodeExact(rpc.Control, fixed.allocator(), bytes);
             switch (value) {
-                .pong => self.answered_ms.store(now(owner.io), .release),
+                .pong => self.answered_ms.store(heartbeatNow(owner.io), .release),
                 .cancel => |target| {
                     self.calls_mutex.lockUncancelable(owner.io);
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
-                .credit, .ping => return .stop,
+                .credit, .ping => return error.InvalidControl,
             }
-            return .ok;
         },
         .event_ready => {
             _ = owner.options.wake.notify();
-            return .ok;
         },
         .event => {
             var empty: [0]u8 = .{};
             var no_arena = std.heap.FixedBufferAllocator.init(&empty);
-            const value = payload.decodeExact(rpc.Event, no_arena.allocator(), bytes) catch return .stop;
-            var event = buildEvent(owner.allocator, value) catch return .stop;
+            const value = try payload.decodeExact(rpc.Event, no_arena.allocator(), bytes);
+            var event = try buildEvent(owner.allocator, value);
             // Never waits: the grant guarantees room. A refusal means the far
             // side sent past its grant, which ends the link.
-            owner.pump.enqueue(event) catch {
-                event.deinit();
-                return .stop;
-            };
+            errdefer event.deinit();
+            try owner.pump.enqueue(event);
             _ = owner.events_received.fetchAdd(1, .acq_rel);
             _ = owner.options.wake.notify();
-            return .ok;
         },
-        else => return .stop,
+        else => return error.UnexpectedFrame,
     }
 }
 
@@ -1047,14 +1133,9 @@ fn serveCallback(callback: *Callback) void {
     const arena = arena_state.allocator();
     const answer = switch (header.method) {
         inline else => |method| answer: {
-            const request = rpc.decodeRequest(method, arena, header.body) catch break :answer null;
-            break :answer performCallback(callback, method, header.handle, request);
+            const request = rpc.decodeRequest(method, arena, header.body) catch |err| return generation.lose(Loss.decoding(err));
+            break :answer performCallback(callback, method, header.handle, request) catch |err| return generation.lose(Loss.decoding(err));
         },
-    } orelse {
-        // A callback this half cannot read or cannot name is not from the
-        // process it started.
-        generation.lose();
-        return;
     };
     defer {
         std.crypto.secureZero(u8, answer);
@@ -1064,14 +1145,14 @@ fn serveCallback(callback: *Callback) void {
     _ = generation.host.outbound.submitWaiting(.response, callback.correlation, answer) catch {};
 }
 
-/// The encoded answer, or `null` when the request names nothing this process
+/// The encoded answer, or InvalidHandle when the request names nothing this process
 /// was given.
 fn performCallback(
     callback: *Callback,
     comptime method: rpc.Callback,
     handle: u64,
     request: rpc.Request(method),
-) ?[]u8 {
+) (std.mem.Allocator.Error || error{InvalidHandle})![]u8 {
     const generation = callback.generation;
     const owner = generation.owner;
     const allocator = owner.allocator;
@@ -1081,11 +1162,11 @@ fn performCallback(
             generation.calls_mutex.lockUncancelable(io);
             const transport = generation.transports.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             if (transport.released) {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             }
             // Counted before the open, so the transport outlives it.
             transport.connections += 1;
@@ -1129,10 +1210,10 @@ fn performCallback(
                 generation.calls_mutex.unlock(io);
                 if (done) transport.destroy(allocator);
             }
-            return rpc.encodeOk(method, allocator, opened) catch null;
+            return rpc.encodeOk(method, allocator, opened);
         },
         .mcp_request, .mcp_notify => {
-            const connection = beginExchange(generation, handle) orelse return null;
+            const connection = beginExchange(generation, handle) orelse return error.InvalidHandle;
             defer endExchange(generation, connection);
             const member = connection.transport.member;
             const transport = member.transport();
@@ -1172,57 +1253,57 @@ fn performCallback(
                 },
                 else => comptime unreachable,
             };
-            return encoded catch null;
+            return encoded;
         },
         .mcp_close => {
             generation.calls_mutex.lockUncancelable(io);
             const connection = generation.connections.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             connection.closing = true;
             const now_closing = connection.calls == 0;
             if (now_closing) _ = generation.connections.remove(handle);
             generation.calls_mutex.unlock(io);
             if (now_closing) generation.closeConnection(connection);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
         .mcp_install_put => {
             const installation = installationOf(generation, handle) orelse
-                return rpc.encodeOk(method, allocator, .unavailable) catch null;
+                return rpc.encodeOk(method, allocator, .unavailable);
             // The Host's own copy, in the allocator its capability names.
             const json = installation.allocator.dupe(u8, request.json) catch
-                return rpc.encodeOk(method, allocator, .unavailable) catch null;
+                return rpc.encodeOk(method, allocator, .unavailable);
             const draft: contract.McpInstallationRequest = .{ .allocator = installation.allocator, .json = json };
             const result = installation.try_put_fn(installation.context, request.task_id, request.run_id, request.generation, draft);
             if (result != .submitted) {
                 var refused = draft;
                 refused.deinit();
             }
-            return rpc.encodeOk(method, allocator, result) catch null;
+            return rpc.encodeOk(method, allocator, result);
         },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.vision else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable });
             var cancel: contract.CompletionCancellation = .{};
             callback.watchHttp(&cancel);
             defer callback.unwatchHttp();
             const result = input.read_fn(input.context, allocator, request.path, &cancel);
             defer if (result == .image) allocator.free(result.image.bytes);
-            return rpc.encodeOk(method, allocator, result) catch null;
+            return rpc.encodeOk(method, allocator, result);
         },
         .delivery_inspect => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.delivery else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable }) catch null;
-            return rpc.encodeOk(method, allocator, input.inspect_fn(input.context, request.path, &callback.cancelled)) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            return rpc.encodeOk(method, allocator, input.inspect_fn(input.context, request.path, &callback.cancelled));
         },
         .media_credential_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
@@ -1232,52 +1313,52 @@ fn performCallback(
                 .vision => if (value.effects.vision) |vision| vision.credential else null,
                 .video => if (value.effects.video) |video| video.credential else null,
             } else null;
-            const source = reader orelse return rpc.encodeOk(method, allocator, null) catch null;
-            const buffer = allocator.alloc(u8, request.capacity) catch return rpc.encodeOk(method, allocator, null) catch null;
+            const source = reader orelse return rpc.encodeOk(method, allocator, null);
+            const buffer = allocator.alloc(u8, request.capacity) catch return rpc.encodeOk(method, allocator, null);
             defer {
                 std.crypto.secureZero(u8, buffer);
                 allocator.free(buffer);
             }
-            const count = source.read_fn(source.context, buffer) orelse return rpc.encodeOk(method, allocator, null) catch null;
-            if (count > buffer.len) return rpc.encodeOk(method, allocator, null) catch null;
-            return rpc.encodeOk(method, allocator, buffer[0..count]) catch null;
+            const count = source.read_fn(source.context, buffer) orelse return rpc.encodeOk(method, allocator, null);
+            if (count > buffer.len) return rpc.encodeOk(method, allocator, null);
+            return rpc.encodeOk(method, allocator, buffer[0..count]);
         },
-        .media_perform => return performMedia(callback, handle, request) catch null,
+        .media_perform => return performMedia(callback, handle, request),
         .image_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const image = (if (loan) |value| value.effects.image else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .{ .code = .unavailable } }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .{ .code = .unavailable } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             const output = image.binding.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, request.bytes, request.format, &cancellation)) catch null;
+            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, request.bytes, request.format, &cancellation));
         },
         .video_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const video = (if (loan) |value| value.effects.video else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .output_failed }) catch null;
+                return rpc.encodeOk(method, allocator, .{ .failed = .{ .output_failed = .resource } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             var reader = std.Io.Reader.fixed(request.bytes);
             const output = video.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, &reader, request.length, &cancellation)) catch null;
+            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, &reader, request.length, &cancellation));
         },
         .mcp_release => {
             generation.calls_mutex.lockUncancelable(io);
             const transport = generation.transports.get(handle) orelse {
                 generation.calls_mutex.unlock(io);
-                return null;
+                return error.InvalidHandle;
             };
             transport.released = true;
             const done = transport.connections == 0;
             if (done) _ = generation.transports.remove(handle);
             generation.calls_mutex.unlock(io);
             if (done) transport.destroy(allocator);
-            return rpc.encodeOk(method, allocator, {}) catch null;
+            return rpc.encodeOk(method, allocator, {});
         },
     }
 }
@@ -1463,7 +1544,7 @@ fn call(
     if (generation.lost.load(.acquire)) return null;
     const allocator = generation.owner.allocator;
     const bytes = rpc.encodeRequest(method, allocator, handle, request) catch {
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     defer {
@@ -1471,17 +1552,17 @@ fn call(
         allocator.free(bytes);
     }
     const correlation = generation.pending.openWaiting() catch {
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     const submitted = generation.host.outbound.submitWaiting(.request, correlation, bytes) catch {
         generation.pending.discardUnsent(correlation);
-        generation.lose();
+        generation.lose(.call_failed);
         return null;
     };
     if (submitted != .queued) {
         generation.pending.discardUnsent(correlation);
-        generation.lose();
+        generation.lose(if (submitted == .closed) .link_closed else .call_failed);
         return null;
     }
     switch (generation.pending.claim(correlation)) {
@@ -1493,9 +1574,9 @@ fn call(
                 .answer = undefined,
                 .allocator = allocator,
             };
-            reply.answer = rpc.decodeResponse(method, reply.arena.allocator(), response) catch {
+            reply.answer = rpc.decodeResponse(method, reply.arena.allocator(), response) catch |err| {
                 reply.deinit();
-                generation.lose();
+                generation.lose(Loss.decoding(err));
                 return null;
             };
             return reply;
@@ -2107,7 +2188,7 @@ fn releaseNamed(owner: *Owner, number: u32, name: u64) void {
         var value = reply;
         defer value.deinit();
         if (value.answer == .err)
-            std.log.scoped(.metawork).warn("execution process refused to release a skill catalog: {s}", .{@errorName(value.answer.err)});
+            if (owner.options.log_sink) |sink| sink.record(.warn, .@"execution.catalog_release_failed", .{ .process_number = number, .origin = .internal, .reason = value.answer.err });
     }
 }
 
@@ -2803,7 +2884,7 @@ pub const TestSupport = struct {
     pub fn killCurrent(owner: *Owner) void {
         owner.mutex.lockUncancelable(owner.io);
         defer owner.mutex.unlock(owner.io);
-        if (owner.current) |generation| _ = generation.host.terminate();
+        if (owner.current) |generation| generation.host.simulateExternalKill();
     }
 };
 
@@ -2813,26 +2894,26 @@ pub const TestSupport = struct {
 
 test "the first heartbeat after suspension pings and a subsequent pong renews the deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(1_000, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(1_000, 0, null));
     const resumed_ms = 1_000 + 2 * std.time.ms_per_hour;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms, 0, null));
     const pong_ms = resumed_ms + 2_000;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 3 }, heartbeat.check(pong_ms, pong_ms));
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 4 }, heartbeat.check(pong_ms + 5_000, pong_ms));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 3 }, heartbeat.check(pong_ms, pong_ms, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 4 }, heartbeat.check(pong_ms + 5_000, pong_ms, null));
 }
 
 test "an unanswered heartbeat after suspension costs the process one fresh deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
     const resumed_ms = 2 * std.time.ms_per_hour;
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(resumed_ms, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms + 5_000, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(resumed_ms + 5_001, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(resumed_ms, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 2 }, heartbeat.check(resumed_ms + 5_000, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(resumed_ms + 5_001, 0, null));
 }
 
 test "continuous observation gives up an unanswered heartbeat just past the deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
-    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(5_000, 0));
-    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(5_001, 0));
+    try std.testing.expectEqual(Heartbeat.Action{ .ping = 1 }, heartbeat.check(5_000, 0, null));
+    try std.testing.expectEqual(Heartbeat.Action{ .lost = 5_001 }, heartbeat.check(5_001, 0, null));
 }
 
 test "the thread that takes events is the one a terminal method may not run on" {
