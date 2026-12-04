@@ -781,6 +781,7 @@ test "updates keep only a fully verified installer and launch it for the confirm
     var coordinator = host.coordinatorAt(directory);
     coordinator.start(false);
     defer coordinator.shutdown();
+    try TestHost.settle(&coordinator);
     try tmp.dir.createDirPath(std.testing.io, "updates");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates/metawork-0.2.6-setup.exe", .data = "old" });
     try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
