@@ -1,3 +1,7 @@
+import {
+  initialWorkbenchState,
+  workbenchReducer,
+} from "../frontend/src/workbench/store.ts";
 import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
@@ -1032,6 +1036,96 @@ function taskContentElement(
     locale,
   );
 }
+
+test("a streamed snapshot renders only the changing Run across history and the current page", () => {
+  const counts = new Map();
+  const renderRunSupplement = ({ runId }) => {
+    counts.set(runId, (counts.get(runId) ?? 0) + 1);
+    return null;
+  };
+  const history = ["1", "2"].map((id) => run({ id }));
+  const page = task({
+    currentRunId: "6",
+    runs: [
+      ...["3", "4", "5"].map((id) => run({ id })),
+      run({
+        id: "6",
+        phase: "running",
+        terminal: null,
+        submission: {
+          operationId: "follow-up",
+          anchorRunId: "5",
+          afterOutputCount: 1,
+          presentationOrder: "1",
+          receivedAtUnixMs: null,
+        },
+        output: {
+          ...run().output,
+          response: "",
+          responseKind: null,
+          provisional: "first",
+        },
+      }),
+    ],
+  });
+  let state = initialWorkbenchState;
+  function accept(version) {
+    const fresh = structuredClone(page);
+    if (version === "2") fresh.runs.at(-1).output.provisional += " second";
+    state = workbenchReducer(state, {
+      type: "snapshot.accepted",
+      receivedAt: Number(version),
+      snapshot: {
+        ...initialWorkbenchState.snapshot,
+        revision: version,
+        taskPage: {
+          task: fresh,
+          runManifest: [...history, ...fresh.runs].map(({ id }) => ({
+            id,
+            contentVersion: id === "6" ? version : "1",
+          })),
+        },
+        historyPage:
+          version === "1" ? { runs: history.map(withToolSummary) } : null,
+      },
+    });
+    return state.snapshot.tasks[0];
+  }
+  // Keep the mounted locale provider and loaders, just as App does across
+  // snapshot deliveries. Action callbacks can change with the new snapshot.
+  const loadRunTools = runToolsLoaderFor([]);
+  function Conversation({ version, value }) {
+    return createElement(TaskContent, {
+      revision: version,
+      task: value,
+      snapshotReceivedAt: Number(version),
+      synchronized: true,
+      loadRunTools,
+      renderRunSupplement,
+      onPrepareRetry() {},
+      onReviewFileChanges() {},
+      onPreviewFile() {},
+      onRespond() {},
+      renderPendingUi() {},
+    });
+  }
+  const locale = {
+    locale: "en-US",
+    setLocale() {},
+    t: (id, values) => translate("en-US", id, values),
+  };
+  const element = (version) =>
+    createElement(
+      I18nContext.Provider,
+      { value: locale },
+      createElement(Conversation, { version, value: accept(version) }),
+    );
+  const view = render(element("1"));
+  assert.deepEqual([...counts.keys()], ["1", "2", "3", "4", "5", "6"]);
+  counts.clear();
+  view.rerender(element("2"));
+  assert.deepEqual(Object.fromEntries(counts), { 6: 1 });
+});
 
 test("Task supplements retain canonical Task and Run identity when tools were not recorded", () => {
   const current = run({ tools: [], recordingIncomplete: true });
