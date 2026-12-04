@@ -1,5 +1,7 @@
 //! Exact Renderer Bridge command identities.
 
+const std = @import("std");
+
 pub const contract_id = "metawork.renderer-bridge";
 pub const contract_revision: u32 = 1;
 
@@ -26,6 +28,7 @@ pub const inbox_read_task = "metawork.inbox.readTask";
 pub const inbox_open_file = "metawork.inbox.openFile";
 pub const inbox_send = "metawork.inbox.send";
 pub const inbox_list_people = "metawork.inbox.listPeople";
+pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
 pub const feedback_stage = "metawork.feedback.stage";
@@ -165,6 +168,7 @@ pub const product = [_][]const u8{
     inbox_read_task,
     inbox_open_file,
     inbox_send,
+    report_renderer_error,
     feedback_submit,
     feedback_describe,
     feedback_stage,
@@ -282,3 +286,6 @@ pub const product = [_][]const u8{
     delete_scheduled_task,
     recover_scheduled_task_store,
 };
+
+/// A command identity safe to retain beyond a request's lifetime and log.
+pub const Name = @Enum(u8, .exhaustive, &product, &std.simd.iota(u8, product.len));

@@ -659,6 +659,15 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 实时 context 必须包含 URL-free `updates`：`checkState = unchecked | checking | succeeded | failed | unavailable`、`checkError = none | network | timeout | invalid_manifest | unavailable`、nullable `checkDiagnostic`、nullable `latestVersion`、`updateAvailable`、`downloadAvailable`、`downloadState = idle | checking | opened | failed`、`downloadError = none | stale_version | missing_download | invalid_link | network | timeout | browser_unavailable | unavailable`、`installAvailable`、`installState = idle | downloading | ready | launching | failed` 及 `installError = none | stale_version | network | timeout | verification_failed | storage | launch_failed | unavailable`。可安装必先有新版。各 failed 状态必须且仅能携带非 none 的对应错误；可下载必先有新版，新版必须有 canonical 版本。失败时允许保留已确认版本。`checkDiagnostic = { phase, cause, elapsed }` 是最近一次检查的执行证据，只能在 `checkState = failed` 时出现，且只在请求本身失败时存在；已经返回响应、失败在状态或正文上的检查没有该事实。三个字段都是封闭词汇，不得携带 URL、host、地址、headers、正文或凭据，`checkError` 仍是唯一的产品分类。该字段参加既有 context 内容版本与原子复用，不增加第二个数据面。领域接受、调度和交接 authority 以[Product 架构](product-architecture.md#28-版本提醒与下载交接)为准。
 
+## Renderer 运行错误
+
+`metawork.renderer.reportError` 由启动窗口在主线程调用，允许在 Workbench 握手前发送。请求为 `{ kind, name, location, messageBytes, message }`，成功返回 `{}`。该命令只写本机日志。
+
+- `kind` 为 `error | unhandledrejection | render | module`。错误名称使用封闭集合，其他名称归为 `Unknown`。
+- `location` 为 `null` 或 `{ file, line, column }`。文件标识取自同源的已知包内脚本，构建文件省略内容哈希。行、列为非负整数，未知坐标为零。
+- `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`。
+- Renderer 在原生传输可用时交付缓冲的报告。传输尚未就绪时保留队首，Host 明确拒收时丢弃该条并继续交付。Host 立即记录每组首条报告。一分钟窗口结束或正常退出时，有重复的组各补记一条 `repeat_count`。超过 20 组后的额外报告合计为一条 `overflow_count`。隐私与日志格式见[日志合同 §10](logging.md#10-renderer-错误)。
+
 ## 用户反馈
 
 `metawork.feedback.submit` 为异步命令，payload 为 `{ generation?, requestId, delivery, kind, description, key, model?, diagnostics?, transcriptBytes?, crash? }`，未知字段拒绝。带 `generation` 时要求已协商的启动窗口与当前连接；不带时只接受启动窗口在主线程提交且不得带会话，用于 Workbench 连接尚未建立或已经失败时上报连接错误。`delivery = upload | archive`；`kind = suggestion | error | bug`；`key` 为 16–64 位 `[A-Za-z0-9-]` 的报告身份，同一报告重试沿用同一个，Host 原样作为 `Idempotency-Key`。`diagnostics = { source: run | connection, category?, code?, httpStatus?, requestId?, attempts? }` 只接受服务端字符集内的标识与数字，任何自由文本使整个请求被拒。`transcriptBytes` 指向此前以同一 `key` 暂存、长度恰好相符的会话；`crash` 只在本次启动持有上次崩溃摘要时接受。结果为 `{ requestId, state, reportId }`，`state = sent | too_large | rate_limited | rejected | unavailable | saved | cancelled | failed`，只有 `sent` 携带报告编号。`archive` 先弹出系统保存对话框，结果在保存或取消后返回。Account 凭据只在 Host 内移入单次上传，不经过 Renderer；原始 checkpoint 不随报告发送。
