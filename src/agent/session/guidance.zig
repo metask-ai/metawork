@@ -79,7 +79,7 @@ const outputs_text =
 const common_sections = [_]wire.PromptSectionV1{
     addition(global_instructions_id, global_instructions_order, global_instructions_text),
     addition(outputs_id, outputs_order, outputs_text),
-    addition("host:final-reply", 9500, "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings."),
+    addition("host:final-reply", 2150, "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings. Do not reply with just ‘Done’."),
 };
 
 const windows_sections = [_]wire.PromptSectionV1{

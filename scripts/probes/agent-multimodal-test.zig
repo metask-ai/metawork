@@ -422,7 +422,7 @@ fn validateManifest(manifest: anytype, child: bool) !void {
             outputs_index = index;
         }
     }
-    if (!child and (output_efficiency_index == null or final_reply_index == null or final_reply_index.? <= output_efficiency_index.?))
+    if (!child and (output_efficiency_index == null or final_reply_index == null or final_reply_index.? != output_efficiency_index.? + 1))
         return error.InvalidPromptManifest;
     if (!identity_seen or !env_seen or (!child and (!safety_seen or !system_seen))) return error.InvalidPromptManifest;
     // Present exactly on the platform whose shell the constraints describe.
