@@ -1402,6 +1402,7 @@ pub fn run(init: std.process.Init) !void {
         app.automation.dispatcherAuthority(),
         app_window.main_window_id,
     );
+    dispatcher.log_sink = logging.sink();
     dispatcher.stopIngress();
     defer dispatcher.deinit();
     app.dispatcher = &dispatcher;
@@ -2120,4 +2121,194 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     const summary = fault.reportPreviousRun(io, path, .{ .marker = marker, .record = null }, &summary_storage);
     try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
+}
+
+test "Renderer error reports before connect reach ui.log with bounded repeats and private fields" {
+    const Host = struct {
+        var now_ns: u64 = 0;
+        var timer_id: u64 = 0;
+        fn now(_: ?*anyopaque) u64 {
+            return now_ns;
+        }
+        fn timer(_: ?*anyopaque, id: u64, interval: u64, repeats: bool) !void {
+            try std.testing.expectEqual(std.time.ns_per_min, interval);
+            try std.testing.expect(!repeats);
+            timer_id = id;
+        }
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 2000));
+    var platform = app_platform.Adapter.init(io, std.Thread.getCurrentId());
+    var port = platform.dispatcherPlatform();
+    port.now_fn = Host.now;
+    port.start_timer_fn = Host.timer;
+    port.cancel_timer_fn = Host.cancel;
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.maximumSmallFixture(control);
+    defer control.deinit();
+    var dispatcher = try bridge_api.Dispatcher.init(std.testing.allocator, control, undefined, undefined, port, .{}, 1);
+    defer dispatcher.deinit();
+    dispatcher.log_sink = logging.sink();
+    const native = dispatcher.register(bridge_api.policy.product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 1 };
+    var response: [4096]u8 = undefined;
+    const prefix = "{\"id\":\"1\",\"command\":\"metawork.renderer.reportError\",\"payload\":";
+    const first = prefix ++ @embedFile("bridge/renderer_error.fixture") ++ "}";
+    for (0..100) |_| {
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, source, &response), "\"ok\":true") != null);
+    }
+    var bad_window = source;
+    bad_window.window_id += 1;
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, bad_window, &response), "handler_failed") != null);
+    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unsafe, source, &response), "handler_failed") != null);
+    for (0..22) |line| {
+        var buf: [512]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}}}}}}", .{ prefix, line });
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &response), "\"ok\":true") != null);
+    }
+    // The worker can already write every first occurrence while the Bridge
+    // window is open. No timer or orderly shutdown has happened.
+    logging.flush(logging.deadline(io, 2000));
+    var early: [16 * 1024]u8 = undefined;
+    const early_log = try tmp.dir.readFile(io, "ui.log", &early);
+    try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
+    Host.now_ns += std.time.ns_per_min;
+    try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
+    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    dispatcher.stopIngress();
+    logging.flush(logging.deadline(io, 2000));
+    try scanBridgeLogs(path, "--renderer");
+}
+
+fn scanBridgeLogs(path: []const u8, mode: []const u8) !void {
+    const io = std.testing.io;
+    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const scan = try std.process.run(std.testing.allocator, io, .{
+        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, logging.systemLanguage(&language_buffer).bytes(), mode },
+        .timeout = .{ .deadline = logging.deadline(io, 30_000) },
+    });
+    defer std.testing.allocator.free(scan.stdout);
+    defer std.testing.allocator.free(scan.stderr);
+    if (scan.term != .exited or scan.term.exited != 0) {
+        std.debug.print("{s}", .{scan.stderr});
+        return error.BridgeLogScanFailed;
+    }
+}
+
+test "Bridge diagnostics record connection outcomes and Host failures through registered commands" {
+    const Host = struct {
+        expected: []const u8,
+        var fail_wake = false;
+        fn wake(_: ?*anyopaque) !void {
+            if (fail_wake) return error.InjectedWakeFailure;
+        }
+        fn scheduleNow(_: ?*anyopaque) ?u64 {
+            return 1000;
+        }
+        fn open(_: ?*anyopaque, _: []const u8) bridge_api.DirectoryOpenResult {
+            return .{ .system_open_failed = error.InjectedOpenFailure };
+        }
+        fn denyDialog(_: ?*anyopaque, _: u64, _: u64, _: product_control.NativeDialog.Options, _: *const product_control.NativeDialog.Completion) !u64 {
+            return error.AccessDenied;
+        }
+        fn respond(ctx: *anyopaque, _: native_sdk.bridge.Source, response: []const u8) !void {
+            const host: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"code\":\"handler_failed\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, response, host.expected) != null);
+            host.expected = "";
+        }
+        fn request(native: native_sdk.BridgeDispatcher, comptime command: []const u8, comptime payload: []const u8, expected: []const u8) !void {
+            var output: [4096]u8 = undefined;
+            const response = native.dispatch("{\"id\":\"1\",\"command\":\"" ++ command ++ "\",\"payload\":" ++ payload ++ "}", .{ .origin = "zero://app", .window_id = 1 }, &output);
+            if (std.mem.indexOf(u8, response, expected) == null) {
+                std.debug.print("unexpected {s} response: {s}\n", .{ command, response });
+                return error.UnexpectedBridgeResponse;
+            }
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 2000));
+    var platform = app_platform.Adapter.init(io, std.Thread.getCurrentId());
+    var port = platform.dispatcherPlatform();
+    port.wake_fn = Host.wake;
+    port.open_directory_fn = Host.open;
+    port.request_dialog_fn = Host.denyDialog;
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    control.* = try product_control.TestSupport.viewFixture();
+    defer control.deinit();
+    control.schedule.timer = .{ .enabled = true, .now_unix_seconds = Host.scheduleNow };
+    const schedule_id = try control.schedule.store.create(.{
+        .title = "Scheduled run",
+        .binding = .{ .model_ref = .{ .source_id = "metask", .model_id = "fixture-model" }, .source_generation = 1, .protocol = .openai_chat_completions },
+        .permission_profile = .approval_required,
+        .input = "Inspect",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2000, .every_seconds = 3600 } },
+    }, 1000);
+    try std.testing.expectEqual(1, schedule_id);
+    const schedule = control.schedule.store.find(schedule_id).?;
+    const active_task = product_control.TestSupport.taskSlots(control)[0].?.durable.id;
+    try std.testing.expect(control.task_runtime.taskHasActiveOperation(active_task));
+    try control.schedule.store.claim(schedule, 1000, 1000, .manual);
+    try control.schedule.store.finalizeClaimSubmitted(schedule, 1000, .manual, active_task);
+    var dispatcher = try bridge_api.Dispatcher.init(std.testing.allocator, control, undefined, undefined, port, .{}, 1);
+    defer dispatcher.deinit();
+    dispatcher.log_sink = logging.sink();
+    const native = dispatcher.register(bridge_api.policy.product(.release));
+    const commands = bridge_api.commands;
+    try Host.request(native, commands.connect, "{\"contractId\":\"private-log-sentinel\",\"contractRevision\":1}", "identity_mismatch");
+    try Host.request(native, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":0}", "revision_mismatch");
+    const valid = "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}";
+    try Host.request(native, commands.connect, valid, "\"generation\":\"1\"");
+    try Host.request(native, commands.connect, valid, "\"generation\":\"2\"");
+    {
+        var failures: product_control.TestSupport.RunLog = .{ .only = .@"bridge.command_failed" };
+        dispatcher.log_sink = failures.sink();
+        defer dispatcher.log_sink = logging.sink();
+        try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"1\",\"expectedEpoch\":\"1\"}", "\"message\":\"TaskBusy\"");
+        try std.testing.expectEqual(0, failures.count);
+        try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"x\",\"expectedEpoch\":\"1\"}", "\"message\":\"InvalidBridgeId\"");
+        try std.testing.expectEqual(1, failures.count);
+        try failures.expect(0, .@"bridge.command_failed", .@"error", .{
+            .origin = "internal",
+            .command = "metawork.scheduledTasks.runNow",
+            .@"error" = "InvalidBridgeId",
+        });
+    }
+    try Host.request(native, "private-log-sentinel", "{}", "\"ok\":false");
+    try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"0\",\"expectedWorkspaceEpoch\":\"1\"}", "handler_failed");
+    try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"7\"}", "workspace_unavailable");
+    try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\"}", "system_open_failed");
+    var host = Host{ .expected = "Feedback was not sent" };
+    const submit = native.async_registry.find("metawork.feedback.submit").?;
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 1 };
+    try submit.invoke_fn(submit.context, .{ .request = .{ .id = "1", .command = submit.name, .payload = "{\"private-log-sentinel\":true}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
+    try std.testing.expectEqualStrings("", host.expected);
+    host.expected = "AccessDenied";
+    const choose = native.async_registry.find("metawork.workspaces.choose").?;
+    try choose.invoke_fn(choose.context, .{ .request = .{ .id = "2", .command = choose.name, .payload = "{}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
+    try std.testing.expectEqualStrings("", host.expected);
+    Host.fail_wake = true;
+    defer Host.fail_wake = false;
+    try Host.request(native, commands.rename_task, "{\"taskId\":\"3\",\"title\":\"private-log-sentinel\"}", "\"renamed\":true");
+    try Host.request(native, commands.disconnect, "{\"generation\":\"2\"}", "\"detached\":true");
+    dispatcher.stopIngress();
+    try Host.request(native, "metawork.scheduledTasks.runNow", "{}", "\"message\":\"BridgeStopping\"");
+    logging.flush(logging.deadline(io, 2000));
+    try scanBridgeLogs(path, "--bridge");
 }

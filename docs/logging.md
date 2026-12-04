@@ -224,7 +224,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 
 - Renderer 在主 bundle 加载前安装全局 `error` 和 `unhandledrejection` 监听器，并用顶层错误边界捕获渲染错误。专用上报命令允许在 Bridge 连接前调用，早期报告先缓冲，连接后交付。wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
 - 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
-- Bridge 按 `(kind, location)` 去重，每组每分钟最多一条，附重复次数。总量仍为每分钟最多 20 条，超出部分只计数。
+- Bridge 按 `(kind, location)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
 - 错误边界之后的界面呈现由 [UI 设计规范](ui-design.md) 定义。
 
 ## 11. Native SDK 运行时轨迹
@@ -262,7 +262,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 | 隐私 | 编译期测试证明有类型接口拒绝运行时字符串；扫描测试运行代表性集成场景并扫描所产生的日志，不得出现 URL、主机名、IP、路径、邮箱、手机号、token 形态的文本，以及测试中注入的哨兵用户内容 |
 | 关联 | 一次完整 Run 在 `ui.log` 与 `execution.<pid>.log` 中产生 §4.3 规定的事件，会话标识一致，`seq` 连续 |
 | 格式 | 每行都是合法 JSON 且含 §3 的全部字段；文件首条是 `log.header`；单条记录不超过上限 |
-| Renderer | 错误边界与全局监听把错误经 Bridge 写入日志；限流生效 |
+| Renderer | 错误边界与全局监听把错误经 Bridge 写入日志；首屏失败后在一分钟内强制退出仍有首条记录；限流生效 |
 
 测试归属与入口以[验证规范](validation.md)为准。
 
@@ -274,6 +274,7 @@ Application 通过 `std_options.logFn` 把 Zig `std.log` 接入本系统。记�
 - Host 记录审批最终选项及回应方。用户停止 Run 等状态变化使审核作废时，以 info 记录放弃。Product 记录任务创建与输入操作被拒的原因、排队输入失败的原因，以及手动压缩和恢复的结果与耗时。
 - 界面进程通过 `process_number` 关联执行进程的启动、丢失、回收和子进程启动头。回收时记录原始退出类型、状态值（Windows 为完整退出码，macOS 异常终止为信号编号）及是否由宿主强制结束。心跳观察间隔过长时记 `app.timer_gap` 并重新计时。
 - 执行进程记录服务就绪、异常退出、Runtime 失败以及宿主工具失败。工具事件用同一 Task 和 Run 编号关联，原因取自工具的类型化结果。同一原因有多个来源时，按具体失败处判定 `origin`。例如 ViewImage 的 `size_limit` 在文件过大时归为 `user`，在分配内存失败时归为 `internal`。用户取消记为 info。
-- 其余失败事件的 `origin` 分类和 §4.3 的其余事件族待各 owner 接入。§7.2 的 `launch.<pid>.log` 待第 1c 步实现。§6、§10、§12、§13 及 §14 中相应的验证仍待实现。
+- §10 的 Renderer 首次错误和重复汇总已接入 `ui.log`。Bridge 记录连接、断开、合同不匹配、已提交变更的唤醒失败，以及 Host 命令的意外失败。任务忙、关闭中等预期业务结果跳过记录。定时任务立即运行时的内部资源耗尽和持久化失败记为 `internal`。权限或文件系统故障归入 `environment`，其余意外命令失败归入 `internal`。打开目录时，工作区已失效或请求过期属于预期结果；实际目录访问或系统打开失败才记录路径特征（§5）。
+- 其余失败事件的 `origin` 分类和 §4.3 的其余事件族待各 owner 接入。§7.2 的 `launch.<pid>.log` 待第 1c 步实现。§6、§12、§13 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。

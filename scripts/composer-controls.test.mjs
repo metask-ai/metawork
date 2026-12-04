@@ -3644,20 +3644,31 @@ test("Shell composition latch ends with focus leaving the composing field", () =
   assert.equal(closed, 1);
 });
 
-test("Composer recalculates its height when its rendered width changes", () => {
+test("Composer resizes after width changes without feeding back height changes", async () => {
   const observerCount = resizeObservers.length;
   const composer = renderComposer();
   const observer = resizeObservers.at(-1);
   assert.equal(resizeObservers.length, observerCount + 1);
   assert.equal(observer.target, composer.textarea);
 
+  let contentHeight = 126;
+  const before = composer.textarea.style.height;
   Object.defineProperty(composer.textarea, "scrollHeight", {
-    configurable: true,
-    value: 126,
+    get: () => contentHeight,
   });
   observer.notify(420);
+  assert.equal(composer.textarea.style.height, before);
+  await new Promise((resolve) => window.requestAnimationFrame(resolve));
   assert.equal(composer.textarea.style.height, "126px");
   assert.equal(composer.textarea.style.overflowY, "hidden");
+
+  contentHeight = 80;
+  observer.notify(420);
+  await new Promise((resolve) => window.requestAnimationFrame(resolve));
+  assert.equal(composer.textarea.style.height, "126px");
+  observer.notify(640);
+  await new Promise((resolve) => window.requestAnimationFrame(resolve));
+  assert.equal(composer.textarea.style.height, "80px");
 });
 
 test("Slash menu is an IME-safe combobox and consumes Command Enter locally", () => {
