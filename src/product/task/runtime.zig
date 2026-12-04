@@ -2074,6 +2074,7 @@ pub const Runtime = struct {
     }
 
     pub const ApprovalProjectionCompletion = struct {
+        failure_origin: task_persistence.FailureOrigin = .unknown,
         readback: bool,
         commit: ?DurableCommit,
         token: ?task_persistence.CommitToken,
@@ -2092,7 +2093,7 @@ pub const Runtime = struct {
         history_blocked_fn: *const fn (*anyopaque) bool,
         capture_history_fn: *const fn (*anyopaque, ?task_persistence.CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate,
         projection_finished_fn: *const fn (*anyopaque, ApprovalProjectionCompletion) void,
-        history_health_fn: *const fn (*anyopaque, ApprovalHistoryHealth) void,
+        history_health_fn: *const fn (*anyopaque, ApprovalHistoryHealth, task_persistence.FailureOrigin) void,
         publish_fn: *const fn (*anyopaque) void,
         retire_fn: *const fn (*anyopaque, checkpoint_store.Identity) void,
     };
@@ -2173,6 +2174,7 @@ pub const Runtime = struct {
                         .readback = slot.job.work.history.input == .resolution,
                         .commit = if (slot.job.outcome == .history) slot.job.outcome.history else null,
                         .token = slot.job.historyToken(),
+                        .failure_origin = slot.job.historyFailureOrigin(),
                     });
                     changed = true;
                     slot.job.deinit();
@@ -2182,10 +2184,10 @@ pub const Runtime = struct {
                 .recovery => |identity| {
                     switch (self.finishRecoveryHistory(identity.task_id, identity.attempt_id, slot.job)) {
                         .unchanged => {},
-                        .ready => effects.history_health_fn(effects.context, .ready),
+                        .ready => effects.history_health_fn(effects.context, .ready, .unknown),
                         .write_failed => if (!effects.shutting_down or slot.job.outcome == .history)
-                            effects.history_health_fn(effects.context, .write_failed),
-                        .outcome_unknown => effects.history_health_fn(effects.context, .outcome_unknown),
+                            effects.history_health_fn(effects.context, .write_failed, slot.job.historyFailureOrigin()),
+                        .outcome_unknown => effects.history_health_fn(effects.context, .outcome_unknown, .unknown),
                     }
                     slot.job.deinit();
                     entry.* = null;
@@ -2230,7 +2232,7 @@ pub const Runtime = struct {
                         self.rejectApprovalChange(effects, task_id, .persistence_failed, mode_commit and task.approval_change.?.candidate != null);
                     },
                     .outcome_unknown => {
-                        effects.history_health_fn(effects.context, .outcome_unknown);
+                        effects.history_health_fn(effects.context, .outcome_unknown, .unknown);
                         self.markApprovalUnknown(task_id, unknown_bytes);
                     },
                 },
@@ -2244,7 +2246,7 @@ pub const Runtime = struct {
                     self.rejectApprovalChange(effects, task_id, .dependency_contract, phase == .mutation_export),
             }
         }
-        if (history_confirmed) effects.history_health_fn(effects.context, .ready);
+        if (history_confirmed) effects.history_health_fn(effects.context, .ready, .unknown);
         return changed;
     }
 

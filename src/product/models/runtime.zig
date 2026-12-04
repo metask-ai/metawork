@@ -1,5 +1,6 @@
 //! Product Models runtime owned by Product Control.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
@@ -254,6 +255,19 @@ const CanonicalCommitOutcome = enum {
     unresolved,
 };
 
+const CanonicalCommit = union(CanonicalCommitOutcome) {
+    committed,
+    not_committed: anyerror,
+    unresolved: anyerror,
+
+    fn failure(self: CanonicalCommit) ?anyerror {
+        return switch (self) {
+            .committed => null,
+            .not_committed, .unresolved => |cause| cause,
+        };
+    }
+};
+
 /// Commits one complete canonical image. A post-rename durability failure is
 /// resolved only by reading the canonical file back and comparing exact bytes;
 /// callers retain ownership of the policy decision for each outcome.
@@ -261,13 +275,13 @@ fn commitCanonical(
     allocator: std.mem.Allocator,
     store: anytype,
     bytes: []const u8,
-) CanonicalCommitOutcome {
-    store.commit(bytes) catch |err| {
-        if (err != error.PersistenceOutcomeUnknown) return .not_committed;
-        const loaded = store.loadAlloc(allocator) catch return .unresolved;
-        const actual = loaded orelse return .unresolved;
+) CanonicalCommit {
+    store.commitWithCause(bytes) catch |err| {
+        if (err != error.PersistenceOutcomeUnknown) return .{ .not_committed = err };
+        const loaded = store.loadAllocWithCause(allocator) catch |cause| return .{ .unresolved = cause };
+        const actual = loaded orelse return .{ .unresolved = err };
         defer allocator.free(actual);
-        return if (std.mem.eql(u8, actual, bytes)) .committed else .unresolved;
+        return if (std.mem.eql(u8, actual, bytes)) .committed else .{ .unresolved = err };
     };
     return .committed;
 }
@@ -316,6 +330,7 @@ pub const Runtime = struct {
     /// models.json can be trusted and written: the Custom Providers and the
     /// starting preference stand on it. Nothing Metask does reads it.
     store_healthy: bool = false,
+    log_sink: ?log.Sink = null,
     credential_vault: ?ports.CredentialVault = null,
     /// Where the Metask credential of the moment comes from, beside the vault.
     /// Read once per resolution; Models keeps no Metask token.
@@ -1107,7 +1122,7 @@ pub const Runtime = struct {
         const encoded = registry_impl.encodeAlloc(self.allocator, &candidate) catch |err| return .rejected(mapRegistryError(err));
         defer self.allocator.free(encoded);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        return self.finishPreferenceCommit(&candidate, commitCanonical(self.allocator, store, encoded));
+        return self.finishPreferenceCommit(&candidate, std.meta.activeTag(commitCanonical(self.allocator, store, encoded)));
     }
 
     fn preferenceDisplayName(self: *Runtime, target: contract.ModelRef) []const u8 {
@@ -1255,7 +1270,7 @@ pub const Runtime = struct {
                     return .rejected(.persistence_unavailable);
             }
             self.registry.replace(&restored);
-            self.store_healthy = true;
+            self.setStoreHealthy(true, .unknown);
             // The catalog never depended on this file. Its record is not
             // written back yet: an older version's generation in it is for
             // the adoption that follows a reset to find.
@@ -1282,20 +1297,27 @@ pub const Runtime = struct {
     };
 
     fn installEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) contract.CommandResult {
-        var candidate = self.registry.resetCandidate() catch |err|
-            return .rejected(mapRegistryError(err));
+        self.replaceWithEmpty(store, source) catch |err| return .rejected(switch (err) {
+            error.OutOfMemory, error.Capacity, error.InvalidProvider, error.GenerationMismatch, error.ProviderNotFound, error.ModelNotFound, error.InvalidData => mapRegistryError(err),
+            else => .persistence_unavailable,
+        });
+        return .acceptedResult();
+    }
+
+    fn replaceWithEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) !void {
+        var candidate = try self.registry.resetCandidate();
         defer candidate.deinit();
         var retained = false;
         switch (source) {
             .missing => {},
             .retired => |bytes| {
                 registry_impl.collectRetiredCredentialDeletions(&candidate, bytes) catch |err|
-                    return .rejected(if (err == error.OutOfMemory) .local_resource_exhausted else .persistence_unavailable);
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidRetiredStore;
                 for (candidate.credentialDeletions()) |slot|
-                    if (!ports.validCredentialSlot(slot)) return .rejected(.persistence_unavailable);
+                    if (!ports.validCredentialSlot(slot)) return error.InvalidRetiredStore;
             },
             .unreadable => |bytes| retained = !(mergeReadableDeletions(&candidate, bytes) catch
-                return .rejected(.local_resource_exhausted)),
+                return error.OutOfMemory),
             .too_large => retained = true,
         }
         // The empty store records the Metask source memory holds: the
@@ -1303,29 +1325,26 @@ pub const Runtime = struct {
         // Whatever can fail without writing is done before the original
         // is set aside.
         if (self.metask_source) |*metask|
-            candidate.configureMetaskSource(metask.principal.view(), metask.generation) catch |err|
-                return .rejected(mapRegistryError(err));
-        const encoded = registry_impl.encodeAlloc(self.allocator, &candidate) catch |err|
-            return .rejected(mapRegistryError(err));
+            try candidate.configureMetaskSource(metask.principal.view(), metask.generation);
+        const encoded = try registry_impl.encodeAlloc(self.allocator, &candidate);
         defer self.allocator.free(encoded);
         var aside_name: [80]u8 = undefined;
         var aside: ?[]const u8 = null;
         switch (source) {
             .missing => {},
-            .retired, .unreadable => |bytes| store.quarantine(bytes) catch return .rejected(.persistence_unavailable),
-            .too_large => aside = store.quarantineFile(&aside_name) catch return .rejected(.persistence_unavailable),
+            .retired, .unreadable => |bytes| try store.quarantine(bytes),
+            .too_large => aside = try store.quarantineFile(&aside_name),
         }
-        if (commitCanonical(self.allocator, store, encoded) != .committed) {
+        if (commitCanonical(self.allocator, store, encoded).failure()) |err| {
             // A file set aside unread goes back, so the next reset or start
             // finds it as it was; a copy left the original in place.
             if (aside) |name| store.restoreQuarantined(name);
-            return .rejected(.persistence_unavailable);
+            return err;
         }
         self.registry.replace(&candidate);
-        self.store_healthy = true;
+        self.setStoreHealthy(true, .unknown);
         self.reset_notice = if (retained) .credentials_retained else .none;
         self.drainCredentialCleanup();
-        return .acceptedResult();
     }
 
     /// Queues every key a discarded file names that reads as a credential
@@ -1650,14 +1669,21 @@ pub const Runtime = struct {
         switch (commitCanonical(self.allocator, store, encoded)) {
             .committed => {},
             .not_committed => return .rejected(.persistence_unavailable),
-            .unresolved => {
-                if (class == .authority) self.store_healthy = false;
+            .unresolved => |err| {
+                if (class == .authority) self.setStoreHealthy(false, log.storageFailureOrigin(err));
                 return .rejected(.persistence_unavailable);
             },
         }
         self.registry.replace(candidate);
         if (drain_cleanup) self.drainCredentialCleanup();
         return .acceptedResult();
+    }
+
+    fn setStoreHealthy(self: *Runtime, healthy: bool, origin: log.Origin) void {
+        const from: contract.PersistenceHealth = if (self.store_healthy) .ready else .recovery_required;
+        const to: contract.PersistenceHealth = if (healthy) .ready else .recovery_required;
+        log.storageHealthChanged(self.log_sink, .models, from, to, origin);
+        self.store_healthy = healthy;
     }
 
     fn restore(self: *Runtime, absolute_directory: []const u8) void {
@@ -1668,9 +1694,14 @@ pub const Runtime = struct {
         empty.deinit();
         self.metask_source = null;
         self.reset_notice = .none;
-        self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch return;
+        self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
+            return;
+        };
         self.store_healthy = true;
-        const bytes_optional = self.store.?.loadAlloc(self.allocator) catch {
+        defer if (self.store_healthy) log.storageOpened(self.log_sink, .models, registry_impl.schema_version, 0);
+        const bytes_optional = self.store.?.loadAllocWithCause(self.allocator) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
             self.store_healthy = false;
             return;
         };
@@ -1679,13 +1710,17 @@ pub const Runtime = struct {
             return;
         };
         defer self.allocator.free(bytes);
-        var restored = registry_impl.decode(self.allocator, bytes) catch {
-            if (registry_impl.isRetiredCanonical(self.allocator, bytes)) {
-                if (!self.installEmpty(&self.store.?, .{ .retired = bytes }).accepted)
+        var restored = registry_impl.decode(self.allocator, bytes) catch |err| {
+            const schema = registry_impl.canonicalSchema(self.allocator, bytes) orelse 0;
+            if (schema == 1 or schema == 2) {
+                self.replaceWithEmpty(&self.store.?, .{ .retired = bytes }) catch |cause| {
                     self.store_healthy = false;
+                    log.storageOpenFailed(self.log_sink, .models, cause);
+                };
                 return;
             }
             self.store_healthy = false;
+            log.storageOpenFailed(self.log_sink, .models, if (schema > registry_impl.schema_version) error.VersionUnknown else err);
             return;
         };
         self.installRestored(&restored);
@@ -1693,14 +1728,16 @@ pub const Runtime = struct {
 
     fn installRestored(self: *Runtime, restored: *registry_impl.Registry) void {
         if (restored.reconcileInterruptedTests()) {
-            const reconciled = registry_impl.encodeAlloc(self.allocator, restored) catch {
+            const reconciled = registry_impl.encodeAlloc(self.allocator, restored) catch |err| {
+                log.storageOpenFailed(self.log_sink, .models, err);
                 self.store_healthy = false;
                 self.registry.replace(restored);
                 restored.deinit();
                 return;
             };
             defer self.allocator.free(reconciled);
-            if (commitCanonical(self.allocator, &self.store.?, reconciled) != .committed) {
+            if (commitCanonical(self.allocator, &self.store.?, reconciled).failure()) |err| {
+                log.storageOpenFailed(self.log_sink, .models, err);
                 self.store_healthy = false;
             }
         }
@@ -1713,12 +1750,14 @@ pub const Runtime = struct {
     fn initializeEmptyStore(self: *Runtime) void {
         var empty = registry_impl.Registry.init(self.allocator);
         defer empty.deinit();
-        const encoded = registry_impl.encodeAlloc(self.allocator, &empty) catch {
+        const encoded = registry_impl.encodeAlloc(self.allocator, &empty) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
             self.store_healthy = false;
             return;
         };
         defer self.allocator.free(encoded);
-        if (commitCanonical(self.allocator, &self.store.?, encoded) != .committed) {
+        if (commitCanonical(self.allocator, &self.store.?, encoded).failure()) |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
             self.store_healthy = false;
             return;
         }
@@ -1865,7 +1904,7 @@ const CanonicalCommitTestStore = struct {
     target: []const u8 = &.{},
     read_count: usize = 0,
 
-    fn commit(self: *@This(), bytes: []const u8) registry_impl.FileStoreError!void {
+    fn commitWithCause(self: *@This(), bytes: []const u8) registry_impl.FileStoreError!void {
         self.target = bytes;
         return switch (self.mode) {
             .committed => {},
@@ -1878,7 +1917,7 @@ const CanonicalCommitTestStore = struct {
         };
     }
 
-    fn loadAlloc(
+    fn loadAllocWithCause(
         self: *@This(),
         allocator: std.mem.Allocator,
     ) (registry_impl.FileStoreError || std.mem.Allocator.Error)!?[]u8 {
@@ -1910,7 +1949,7 @@ test "canonical commit resolves only an exact outcome-unknown readback" {
         var store: CanonicalCommitTestStore = .{ .mode = case.mode };
         try std.testing.expectEqual(
             case.expected,
-            commitCanonical(std.testing.allocator, &store, "candidate-canonical"),
+            std.meta.activeTag(commitCanonical(std.testing.allocator, &store, "candidate-canonical")),
         );
         try std.testing.expectEqual(case.expected_reads, store.read_count);
     }
@@ -2944,11 +2983,15 @@ test "Models reset replaces damaged canonical bytes with current empty schema" {
 
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+    var records: log.testing.Records = .{};
+    runtime.log_sink = records.sink();
     try runtime.start(directory_storage[0..directory_len], vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
     }
+    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "InvalidData", .origin = "unknown" });
+    try std.testing.expectEqual(1, records.count);
     try std.testing.expect(!runtime.store_healthy);
     try std.testing.expectEqual(
         contract.PersistenceHealth.recovery_required,
@@ -2956,6 +2999,8 @@ test "Models reset replaces damaged canonical bytes with current empty schema" {
     );
     try std.testing.expect(runtime.resetStore().accepted);
     try std.testing.expect(runtime.store_healthy);
+    try records.expect(1, .@"storage.health_changed", .info, .{ .store = "models", .from = "recovery_required", .to = "ready", .origin = "unknown" });
+    try std.testing.expectEqual(2, records.count);
     try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
     try std.testing.expectEqual(@as(usize, 0), runtime.views().len);
     try std.testing.expect(runtime.view().default_selection == null);
@@ -4249,6 +4294,41 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .model = .{ .id = "gpt-6" },
     } }).accepted);
     try std.testing.expect(!runtime.store_healthy);
+}
+
+test "denied canonical readback reports one environmental health transition for an authority command" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: MetaskCatalogFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const runtime = &fixture.runtime;
+    try createTestProviderWithModel(runtime, "provider-secret", .{
+        .display_name = "Test",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://api.openai.com/v1/responses",
+    }, .{ .id = "first" });
+    var records: log.testing.Records = .{};
+    runtime.log_sink = records.sink();
+    const file = registry_impl.store_file_name;
+    try fixture.tmp.dir.setFilePermissions(std.testing.io, file, .fromMode(0), .{});
+    defer fixture.tmp.dir.setFilePermissions(std.testing.io, file, .fromMode(0o600), .{}) catch unreachable;
+    if (fixture.tmp.dir.openFile(std.testing.io, file, .{})) |readable| {
+        readable.close(std.testing.io);
+        return error.SkipZigTest;
+    } else |err| try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
+    runtime.store.?.commit_fault = .outcome_unknown;
+    const current = runtime.views()[0];
+    const command: contract.CustomProviderCommand = .{ .add_custom_model = .{
+        .source_id = current.id,
+        .expected_provider_revision = current.provider_revision,
+        .expected_catalog_generation = current.catalog_generation,
+        .model = .{ .id = "second" },
+    } };
+    try std.testing.expect(!runtime.submitCommand(command).accepted);
+    try std.testing.expect(!runtime.submitCommand(command).accepted);
+    try std.testing.expectEqual(contract.PersistenceHealth.recovery_required, runtime.view().persistence_health);
+    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "models", .from = "ready", .to = "recovery_required", .origin = "environment" });
+    try std.testing.expectEqual(1, records.count);
 }
 
 const newer_store = "{\"schema\":4,\"pending_credential_deletions\":[\"custom-provider-cccccccccccccccccccccccccccccccc\"],\"custom_providers\":[{\"id\":\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"newer\":true},{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";

@@ -88,7 +88,17 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) FileStoreError!?[]u8 {
-        if (self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
+        return self.loadAllocWithCause(allocator) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
+    pub fn loadAllocWithCause(
+        self: *FileStore,
+        allocator: std.mem.Allocator,
+    ) !?[]u8 {
+        if (try self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
         const file = no_follow_file.open(
             self.dir,
             self.io,
@@ -96,19 +106,19 @@ pub const FileStore = struct {
             .{ .follow_symlinks = false, .resolve_beneath = true },
         ) catch |err| switch (err) {
             error.FileNotFound => return null,
-            else => return error.ReadFailed,
+            else => return err,
         };
         defer file.close(self.io);
-        const length = file.length(self.io) catch return error.ReadFailed;
+        const length = try file.length(self.io);
         if (length == 0 or length > max_store_bytes)
             return error.ReadFailed;
         const bytes = try allocator.alloc(u8, @intCast(length));
         errdefer allocator.free(bytes);
-        const read = file.readPositionalAll(
+        const read = try file.readPositionalAll(
             self.io,
             bytes,
             0,
-        ) catch return error.ReadFailed;
+        );
         if (read != length) return error.ReadFailed;
         return bytes;
     }
@@ -117,19 +127,29 @@ pub const FileStore = struct {
         self: *FileStore,
         bytes: []const u8,
     ) FileStoreError!void {
+        self.commitWithCause(bytes) catch |err| return switch (err) {
+            error.PersistenceOutcomeUnknown => error.PersistenceOutcomeUnknown,
+            else => error.WriteFailed,
+        };
+    }
+
+    pub fn commitWithCause(
+        self: *FileStore,
+        bytes: []const u8,
+    ) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes)
             return error.WriteFailed;
         var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [64]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        name_writer.print(
+        try name_writer.print(
             ".scheduled-tasks.{s}.tmp",
             .{random_hex},
-        ) catch return error.WriteFailed;
+        );
         const temp_name = name_writer.buffered();
-        const file = self.dir.createFile(
+        const file = try self.dir.createFile(
             self.io,
             temp_name,
             .{
@@ -137,7 +157,7 @@ pub const FileStore = struct {
                 .permissions = privateFilePermissions(),
                 .resolve_beneath = true,
             },
-        ) catch return error.WriteFailed;
+        );
         var file_open = true;
         var temp_exists = true;
         defer {
@@ -147,17 +167,16 @@ pub const FileStore = struct {
                 temp_name,
             ) catch {};
         }
-        file.writeStreamingAll(self.io, bytes) catch
-            return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        self.dir.rename(
+        try self.dir.rename(
             temp_name,
             self.dir,
             file_name,
             self.io,
-        ) catch return error.WriteFailed;
+        );
         temp_exists = false;
         if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
     }
@@ -170,44 +189,55 @@ pub const FileStore = struct {
         self: *FileStore,
         bytes: []const u8,
     ) FileStoreError!void {
+        self.recoverWithCause(bytes) catch |err| return switch (err) {
+            error.ReadFailed => error.ReadFailed,
+            error.PersistenceOutcomeUnknown => error.PersistenceOutcomeUnknown,
+            else => error.WriteFailed,
+        };
+    }
+
+    pub fn recoverWithCause(
+        self: *FileStore,
+        bytes: []const u8,
+    ) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes)
             return error.WriteFailed;
         if (self.recovery_fault == .stage_failed) return error.WriteFailed;
         var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [80]u8 = undefined;
         var temp_name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        temp_name_writer.print(
+        try temp_name_writer.print(
             ".scheduled-tasks.recovery.{s}.tmp",
             .{random_hex},
-        ) catch return error.WriteFailed;
+        );
         const temp_name = temp_name_writer.buffered();
         var quarantine_name_storage: [80]u8 = undefined;
         var quarantine_name_writer = std.Io.Writer.fixed(&quarantine_name_storage);
-        quarantine_name_writer.print(
+        try quarantine_name_writer.print(
             ".scheduled-tasks.recovery.{s}.bak",
             .{random_hex},
-        ) catch return error.WriteFailed;
+        );
         const quarantine_name = quarantine_name_writer.buffered();
         var final_quarantine_name_storage: [88]u8 = undefined;
         var final_quarantine_name_writer = std.Io.Writer.fixed(
             &final_quarantine_name_storage,
         );
-        final_quarantine_name_writer.print(
+        try final_quarantine_name_writer.print(
             ".scheduled-tasks.recovery.{s}.quarantine",
             .{random_hex},
-        ) catch return error.WriteFailed;
+        );
         const final_quarantine_name = final_quarantine_name_writer.buffered();
         var pending_name_storage: [84]u8 = undefined;
         var pending_name_writer = std.Io.Writer.fixed(&pending_name_storage);
-        pending_name_writer.print(
+        try pending_name_writer.print(
             ".scheduled-tasks.recovery.{s}.pending",
             .{random_hex},
-        ) catch return error.WriteFailed;
+        );
         const pending_name = pending_name_writer.buffered();
 
-        const replacement = self.dir.createFile(
+        const replacement = try self.dir.createFile(
             self.io,
             temp_name,
             .{
@@ -215,21 +245,20 @@ pub const FileStore = struct {
                 .permissions = privateFilePermissions(),
                 .resolve_beneath = true,
             },
-        ) catch return error.WriteFailed;
+        );
         var replacement_open = true;
         var temp_exists = true;
         defer {
             if (replacement_open) replacement.close(self.io);
             if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
         }
-        replacement.writeStreamingAll(self.io, bytes) catch
-            return error.WriteFailed;
-        replacement.sync(self.io) catch return error.WriteFailed;
+        try replacement.writeStreamingAll(self.io, bytes);
+        try replacement.sync(self.io);
         replacement.close(self.io);
         replacement_open = false;
         if (!self.syncPath(temp_name)) return error.WriteFailed;
 
-        const pending = self.dir.createFile(
+        const pending = try self.dir.createFile(
             self.io,
             pending_name,
             .{
@@ -237,7 +266,7 @@ pub const FileStore = struct {
                 .permissions = privateFilePermissions(),
                 .resolve_beneath = true,
             },
-        ) catch return error.WriteFailed;
+        );
         var pending_open = true;
         var clean_pending = true;
         defer {
@@ -245,7 +274,7 @@ pub const FileStore = struct {
             if (clean_pending)
                 self.dir.deleteFile(self.io, pending_name) catch {};
         }
-        pending.sync(self.io) catch return error.WriteFailed;
+        try pending.sync(self.io);
         pending.close(self.io);
         pending_open = false;
         if (!self.syncPath(pending_name)) return error.WriteFailed;
@@ -262,7 +291,7 @@ pub const FileStore = struct {
             self.io,
         ) catch |err| switch (err) {
             error.FileNotFound => quarantined = false,
-            else => return error.WriteFailed,
+            else => return err,
         };
         if (quarantined and !self.syncPath(quarantine_name)) {
             if (!self.restoreCanonical(quarantine_name))
@@ -289,13 +318,13 @@ pub const FileStore = struct {
             self.dir,
             file_name,
             self.io,
-        ) catch {
+        ) catch |err| {
             if (quarantined) {
                 if (!self.restoreCanonical(quarantine_name))
                     return error.PersistenceOutcomeUnknown;
                 clean_pending = true;
             }
-            return error.WriteFailed;
+            return err;
         };
         temp_exists = false;
         if (!self.syncPath(file_name)) {
@@ -419,15 +448,15 @@ pub const FileStore = struct {
         return null;
     }
 
-    fn hasIncompleteRecoveryArtifact(self: *FileStore) bool {
-        var iterable = self.dir.openDir(
+    fn hasIncompleteRecoveryArtifact(self: *FileStore) !bool {
+        var iterable = try self.dir.openDir(
             self.io,
             ".",
             .{ .iterate = true, .follow_symlinks = false },
-        ) catch return true;
+        );
         defer iterable.close(self.io);
         var iterator = iterable.iterate();
-        while (iterator.next(self.io) catch return true) |entry| {
+        while (try iterator.next(self.io)) |entry| {
             if (entry.kind != .file) continue;
             if (recoveryTransactionId(entry.name, ".pending") != null)
                 return true;

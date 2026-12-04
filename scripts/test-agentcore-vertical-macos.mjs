@@ -859,6 +859,7 @@ desktopVertical: try {
       input: { kind: "text", text: "private-log-sentinel input" },
     });
     if (sent !== null) assert.equal(sent.outcome, "accepted");
+    await waitForUiEvent("run.finished", runTimeoutMs);
     // Observe worker completion through the durable checkpoint. Polling the
     // Renderer's single snapshot slot during a Run can invalidate its read.
     const terminalId = (kind) =>
@@ -888,6 +889,7 @@ desktopVertical: try {
       .trimEnd()
       .split("\n")
       .map((line) => JSON.parse(line));
+    await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
     assert.deepEqual(
       rows.filter((r) => r.level !== "info").map((r) => [r.event, r.level]),
       [],
@@ -930,7 +932,37 @@ desktopVertical: try {
         assert.ok(Number.isInteger(matching[0].fields.duration_ms));
     }
     assert.equal(finished[0].fields.tool_failures, 0);
-    await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
+    const stores = rows.filter((row) => row.event === "storage.opened");
+    assert.deepEqual(stores.map((row) => row.fields.store).sort(), [
+      "attachments",
+      "checkpoints",
+      "file_changes",
+      "history",
+      "inbox",
+      "mcp_configuration",
+      "models",
+      "schedules",
+      "skills",
+      "workbench_config",
+    ]);
+    const history = stores.find((row) => row.fields.store === "history").fields;
+    assert(history.schema_version > 0);
+    assert.equal(history.migrations_applied, history.schema_version);
+    if (process.env.METAWORK_STORAGE_FAILURE_EVIDENCE) {
+      const { verifyStorageFailures } =
+        await import("./storage-failures-vertical.mjs");
+      await verifyStorageFailures({
+        dataRoot,
+        fixtureRoot,
+        async openSnapshot() {
+          startApplication({ installProvider: false });
+          return waitForBridge();
+        },
+        stopApplication,
+        pid: () => app.pid,
+        evidence: process.env.METAWORK_STORAGE_FAILURE_EVIDENCE,
+      });
+    }
     process.stdout.write(
       "Clean desktop session logged Read, automatic Bash approval, manual compaction and Quit.\n",
     );
@@ -2826,7 +2858,7 @@ desktopVertical: try {
   await removeWorkspaceWithRetry();
 }
 
-function startApplication() {
+function startApplication({ installProvider = true } = {}) {
   exitState = null;
   app = spawn(binary, [], {
     cwd: appCwd,
@@ -2834,6 +2866,9 @@ function startApplication() {
       ...appEnvironment,
       ...isolatedPlatformEnv,
       METAWORK_AUTOMATION: "1",
+      METAWORK_AUTOMATION_STORAGE: process.env.METAWORK_RUN_LOG_EVIDENCE
+        ? "1"
+        : "0",
       ...(nativeDialogsOnly ? { METAWORK_AUTOMATION_NATIVE_DIALOGS: "1" } : {}),
       METAWORK_AUTOMATION_WORKSPACE: canonicalWorkspace,
       METAWORK_AUTOMATION_ATTACHMENTS: [
@@ -2841,7 +2876,9 @@ function startApplication() {
         attachmentJpegPath,
         attachmentLogPath,
       ].join("\n"),
-      METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: baseUrl,
+      METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: installProvider
+        ? baseUrl
+        : undefined,
       ...(chromeProbePort === null
         ? {}
         : {
@@ -2868,6 +2905,29 @@ function startApplication() {
   });
 }
 
+function readUiLog() {
+  const logDir =
+    process.platform === "win32"
+      ? join(platformHome, automationDataDirectoryName, "Logs")
+      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
+  return readFile(join(logDir, "ui.log"), "utf8");
+}
+
+function waitForUiEvent(event, timeout) {
+  return poll(
+    async () => {
+      const lines = (await readUiLog()).split("\n");
+      // Only complete JSONL records are visible to a concurrent reader.
+      return lines
+        .slice(0, -1)
+        .map(JSON.parse)
+        .find((row) => row.pid === app.pid && row.event === event);
+    },
+    timeout,
+    event,
+  );
+}
+
 async function stopApplication(label) {
   // Exercise the product's explicit Quit route on both platforms. The
   // built-in window Bridge is intentionally disabled, and closing a main
@@ -2876,11 +2936,7 @@ async function stopApplication(label) {
   const final = await withTimeout(exited, commandTimeoutMs, label);
   if (final.code !== 0 || final.signal !== null)
     throw new Error(`app exited abnormally: ${JSON.stringify(final)}`);
-  const logDir =
-    process.platform === "win32"
-      ? join(platformHome, automationDataDirectoryName, "Logs")
-      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
-  const log = await readFile(join(logDir, "ui.log"), "utf8");
+  const log = await readUiLog();
   const exits = log
     .trimEnd()
     .split("\n")
@@ -4617,6 +4673,8 @@ async function probeWindowsWebViewFocusWithColdProfileRetry() {
 }
 
 async function waitForBridge() {
+  if (process.env.METAWORK_RUN_LOG_EVIDENCE)
+    await waitForUiEvent("bridge.connected", commandTimeoutMs);
   if (approvalOnly) {
     const webview = await connectTestWebView(chromeProbePort);
     try {

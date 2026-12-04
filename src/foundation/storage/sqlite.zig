@@ -41,7 +41,7 @@ pub const LifecycleError = error{ReentrantOperation};
 const Lifecycle = enum { active, stopping, stopped, poisoned };
 const Admission = enum { entered, rejected, unavailable };
 const TestHooks = if (builtin.is_test) struct {
-    fail_before_commit: bool = false,
+    commit_failure: ?SqlError = null,
     lose_ack_after_commit: bool = false,
     fail_rollback: bool = false,
     fail_authorizer_restore: bool = false,
@@ -61,6 +61,7 @@ pub const Database = struct {
     operating: bool = false,
     active_thread: ?std.Thread.Id = null,
     schema_version: u32,
+    migrations_applied: u32,
     durable: bool,
     test_hooks: TestHooks = .{},
 
@@ -92,7 +93,7 @@ pub const Database = struct {
         var connection = try Connection.open(path);
         errdefer connection.close();
         try initializeConnection(&connection, is_file);
-        const schema_version = try applyMigrations(allocator, &connection, migrations);
+        const report = try applyMigrations(allocator, &connection, migrations);
         connection.setAuthorizer(denyAllAuthorizer) catch |err|
             return initializeFailure(err);
 
@@ -101,7 +102,8 @@ pub const Database = struct {
             .io = io,
             .allocator = allocator,
             .connection = connection,
-            .schema_version = schema_version,
+            .schema_version = report.version,
+            .migrations_applied = report.applied,
             .durable = is_file,
         };
         return self;
@@ -149,7 +151,7 @@ pub const Database = struct {
             .query_fn = queryBound,
             .mutate_fn = mutateBound,
             .maintain_fn = maintainBound,
-            .mutate_chunks_fn = mutateChunksBound,
+            .mutate_chunks_reporting_fn = mutateChunksBound,
         };
     }
 
@@ -270,10 +272,10 @@ pub const Database = struct {
         self: *Database,
         mutations: []const sql.Mutation,
     ) sql.MutationOutcome {
-        return self.mutateChunks(&.{mutations});
+        return self.mutateChunks(&.{mutations}, null);
     }
 
-    fn mutateChunks(self: *Database, chunks: []const []const sql.Mutation) sql.MutationOutcome {
+    fn mutateChunks(self: *Database, chunks: []const []const sql.Mutation, cause: ?*?anyerror) sql.MutationOutcome {
         switch (self.beginOperation()) {
             .entered => {},
             .rejected => return .rejected,
@@ -286,36 +288,37 @@ pub const Database = struct {
         }
 
         self.connection.setAuthorizer(internalTransactionAuthorizer) catch |err|
-            return mutationFailure(err);
+            return reportMutationFailure(err, cause);
         self.connection.execRaw("BEGIN IMMEDIATE;") catch |err| {
-            return self.finishKnownMutation(mutationFailure(err));
+            return self.finishKnownMutation(reportMutationFailure(err, cause));
         };
         self.connection.setAuthorizer(mutationAuthorizer) catch |err|
-            return self.rollbackMutation(mutationFailure(err));
+            return self.rollbackMutation(reportMutationFailure(err, cause));
 
         for (chunks) |chunk| for (chunk) |mutation| {
             const item = mutation.statement;
             const statement = prepareOne(&self.connection, item.sql) catch |err|
-                return self.rollbackMutation(mutationFailure(err));
+                return self.rollbackMutation(reportMutationFailure(err, cause));
             const failure = executeMutation(
                 &self.connection,
                 statement,
                 item.params,
                 mutation.expected_changes,
+                cause,
             );
             _ = c.sqlite3_finalize(statement);
             if (failure) |outcome| return self.rollbackMutation(outcome);
         };
-        return self.commitMutation();
+        return self.commitMutation(cause);
     }
 
-    fn commitMutation(self: *Database) sql.MutationOutcome {
+    fn commitMutation(self: *Database, cause: ?*?anyerror) sql.MutationOutcome {
         self.connection.setAuthorizer(internalTransactionAuthorizer) catch
             return self.unknownMutation();
         self.attemptCommit() catch |err| {
             if (c.sqlite3_get_autocommit(self.connection.handle) != 0)
                 return self.unknownMutation();
-            return self.rollbackMutation(mutationFailure(err));
+            return self.rollbackMutation(reportMutationFailure(err, cause));
         };
         if (c.sqlite3_get_autocommit(self.connection.handle) == 0)
             return self.unknownMutation();
@@ -325,10 +328,10 @@ pub const Database = struct {
     fn attemptCommit(self: *Database) SqlError!void {
         // Inject at the engine-result boundary, so tests exercise the same
         // autocommit/rollback classification as an actual COMMIT error.
-        if (builtin.is_test and self.test_hooks.fail_before_commit) {
-            self.test_hooks.fail_before_commit = false;
-            return error.IoFailed;
-        }
+        if (builtin.is_test) if (self.test_hooks.commit_failure) |err| {
+            self.test_hooks.commit_failure = null;
+            return err;
+        };
         try self.connection.execRaw("COMMIT;");
         if (builtin.is_test and self.test_hooks.lose_ack_after_commit) {
             self.test_hooks.lose_ack_after_commit = false;
@@ -452,9 +455,9 @@ pub const Database = struct {
         return self.maintain(operation);
     }
 
-    fn mutateChunksBound(context: *anyopaque, chunks: []const []const sql.Mutation) sql.MutationOutcome {
+    fn mutateChunksBound(context: *anyopaque, chunks: []const []const sql.Mutation, cause: ?*?anyerror) sql.MutationOutcome {
         const self: *Database = @ptrCast(@alignCast(context));
-        return self.mutateChunks(chunks);
+        return self.mutateChunks(chunks, cause);
     }
 };
 
@@ -487,15 +490,16 @@ fn executeMutation(
     statement: *c.sqlite3_stmt,
     params: []const sql.Value,
     expectation: sql.ChangeExpectation,
+    cause: ?*?anyerror,
 ) ?sql.MutationOutcome {
     if (c.sqlite3_stmt_readonly(statement) != 0 or
         c.sqlite3_column_count(statement) != 0 or
         parameterCount(statement) != params.len)
         return .rejected;
-    bindAll(statement, params) catch |err| return mutationFailure(err);
+    bindAll(statement, params) catch |err| return reportMutationFailure(err, cause);
     const result = c.sqlite3_step(statement);
     if (result != c.SQLITE_DONE)
-        return if (result == c.SQLITE_ROW) .rejected else mutationFailure(sqlFailure(result));
+        return if (result == c.SQLITE_ROW) .rejected else reportMutationFailure(sqlFailure(result), cause);
     const changes: u64 = @intCast(c.sqlite3_changes64(connection.handle));
     switch (expectation) {
         .any => {},
@@ -513,6 +517,11 @@ fn queryFailure(err: SqlError) sql.QueryOutcome {
         error.IoFailed => .definite_io_failure,
         error.Constraint, error.Rejected => .rejected,
     };
+}
+
+fn reportMutationFailure(err: SqlError, cause: ?*?anyerror) sql.MutationOutcome {
+    if (cause) |out| out.* = err;
+    return mutationFailure(err);
 }
 
 fn mutationFailure(err: SqlError) sql.MutationOutcome {
@@ -809,7 +818,7 @@ test "failure before commit is definite and leaves the instance usable" {
         &test_migrations,
     );
     defer database.destroy() catch unreachable;
-    database.test_hooks.fail_before_commit = true;
+    database.test_hooks.commit_failure = error.IoFailed;
     try std.testing.expectEqual(
         sql.MutationOutcome.definite_io_failure,
         database.capability().mutate(&.{.{
@@ -940,7 +949,7 @@ test "cleanup failures poison without changing known transaction outcomes" {
     {
         const database = try Database.create(std.testing.io, std.testing.allocator, .memory, &test_migrations);
         defer database.destroy() catch unreachable;
-        database.test_hooks.fail_before_commit = true;
+        database.test_hooks.commit_failure = error.IoFailed;
         database.test_hooks.fail_authorizer_restore = true;
         try std.testing.expectEqual(sql.MutationOutcome.definite_io_failure, database.capability().mutate(&.{.{ .statement = .{ .sql = "INSERT INTO storage_conformance(id) VALUES(44)" } }}));
         try std.testing.expectEqual(sql.MutationOutcome.unavailable, database.capability().mutate(&.{.{ .statement = .{ .sql = "INSERT INTO storage_conformance(id) VALUES(45)" } }}));
@@ -1189,7 +1198,7 @@ test "page capacity exhaustion is StorageFull and rolls back the pending prefix"
         .{ .version = 3, .name = "exceed page capacity", .sql = full_sql },
     };
     try std.testing.expect(sql.validMigrations(&migrations));
-    try std.testing.expectEqual(@as(u32, 1), try applyMigrations(std.testing.allocator, &connection, migrations[0..1]));
+    try std.testing.expectEqual(@as(u32, 1), (try applyMigrations(std.testing.allocator, &connection, migrations[0..1])).version);
     const result = applyMigrations(std.testing.allocator, &connection, &migrations);
     try std.testing.expectEqual(c.SQLITE_FULL, c.sqlite3_errcode(connection.handle));
     try std.testing.expectError(error.StorageFull, result);
@@ -1197,7 +1206,7 @@ test "page capacity exhaustion is StorageFull and rolls back the pending prefix"
     // SQLite counts even rolled-back changes: the data and identity inserts
     // of both the baseline and the first pending migration actually ran.
     try std.testing.expectEqual(@as(i64, 4), c.sqlite3_total_changes64(connection.handle));
-    try std.testing.expectEqual(@as(u32, 1), try applyMigrations(std.testing.allocator, &connection, migrations[0..1]));
+    try std.testing.expectEqual(@as(u32, 1), (try applyMigrations(std.testing.allocator, &connection, migrations[0..1])).version);
     try connection.setAuthorizer(backend.metadataAuthorizer);
     try expectIntegerPragma(&connection, "SELECT version FROM _metawork_storage_migrations", 1);
     try connection.setAuthorizer(backend.migrationAuthorizer);
@@ -1334,7 +1343,7 @@ test "migration handles automatic rollback and COMMIT constraint failure" {
         try expectIntegerPragma(&connection, "SELECT count(*) FROM _metawork_storage_migrations", 1);
         try expectIntegerPragma(&connection, "SELECT count(*) FROM sqlite_schema WHERE name='partial'", 0);
         const valid = test_migrations ++ [_]sql.Migration{.{ .version = 2, .name = "valid", .sql = "CREATE TABLE partial(id INTEGER);" }};
-        try std.testing.expectEqual(@as(u32, 2), try applyMigrations(std.testing.allocator, &connection, &valid));
+        try std.testing.expectEqual(@as(u32, 2), (try applyMigrations(std.testing.allocator, &connection, &valid)).version);
     }
 }
 

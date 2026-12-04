@@ -157,6 +157,7 @@ const Entry = struct {
 };
 pub const CleanupDebt = struct { count: usize, bytes: usize };
 pub const Runtime = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     allocator: std.mem.Allocator,
     limits: Limits,
     file_store: ?*FileStore,
@@ -189,6 +190,13 @@ pub const Runtime = struct {
         @memset(slots, null);
         return .{ .allocator = allocator, .limits = limits, .file_store = file_store, .images = images, .archive_description = archive_description, .slots = slots };
     }
+    pub fn reportCleanupIncomplete(self: *Runtime, phase: enum { staging, shutdown }) void {
+        if (self.log_sink) |sink| sink.record(.warn, .@"attachment.cleanup_incomplete", .{
+            .phase = phase,
+            .origin = @import("metawork_log_contract").Origin.unknown,
+        });
+    }
+
     pub fn deinit(self: *Runtime) void {
         if (self.receiving) |receive| _ = self.cancelReceive(receive.id);
         var incomplete = false;
@@ -199,7 +207,7 @@ pub const Runtime = struct {
                 self.freeEntryMemory(entry);
             }
         };
-        if (incomplete) std.log.scoped(.metawork).warn("attachment shutdown left physical cleanup incomplete", .{});
+        if (incomplete) self.reportCleanupIncomplete(.shutdown);
         self.allocator.free(self.slots);
         if (self.archive_description) |description| self.allocator.free(description);
         self.* = undefined;
@@ -1745,6 +1753,26 @@ test "message batches share a larger fixed stock without changing byte or borrow
     _ = try runtime.stageBatch(&.{.{ .display_name = "d", .bytes = "x" }}, &descriptors);
     try runtime.settleTaskInput(ids[1], 42, true);
     try std.testing.expectEqual(@as(usize, 4), runtime.used_bytes);
+}
+
+test "shutdown records incomplete attachment cleanup without exposing the staged name" {
+    var fixture = try TestStore.init();
+    defer fixture.deinit();
+    var records: @import("metawork_log_contract").testing.Records = .{};
+    {
+        var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{}, null);
+        defer runtime.deinit();
+        runtime.log_sink = records.sink();
+        var output: [1]Descriptor = undefined;
+        const ready = try runtime.stageBatch(&.{.{ .display_name = "private-log-sentinel", .bytes = "x" }}, &output);
+        const file = runtime.slots[runtime.findIndex(ready[0].id).?].?.file;
+        var buf: [80]u8 = undefined;
+        const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
+        try fixture.store.deleteChecked(file);
+        try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
+    }
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"attachment.cleanup_incomplete", .warn, .{ .phase = "shutdown", .origin = "unknown" });
 }
 
 test "more than one message of failed deletions remains charged until physical cleanup" {

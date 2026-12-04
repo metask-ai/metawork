@@ -766,8 +766,7 @@ fn notePersistenceFailure(context: Context, err: anyerror) void {
     switch (err) {
         error.PersistenceFailed,
         error.PersistenceOutcomeUnknown,
-        => context.state.management_health =
-            policy.managementHealthAfterPersistenceFailure(err),
+        => context.state.setManagementHealth(policy.managementHealthAfterPersistenceFailure(err), err),
         else => {},
     }
 }

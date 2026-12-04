@@ -129,6 +129,7 @@ pub const Database = struct {
         mutations: []const Mutation,
     ) MutationOutcome,
     maintain_fn: *const fn (context: *anyopaque, operation: Maintenance) QueryOutcome,
+    mutate_chunks_reporting_fn: ?*const fn (*anyopaque, []const []const Mutation, ?*?anyerror) MutationOutcome = null,
     mutate_chunks_fn: ?*const fn (context: *anyopaque, chunks: []const []const Mutation) MutationOutcome = null,
 
     pub fn query(
@@ -154,8 +155,14 @@ pub const Database = struct {
     /// Bounded input chunks, one transaction and one final outcome. This does
     /// not expose a transaction handle or permit partial acknowledgement.
     pub fn mutateChunks(self: Database, chunks: []const []const Mutation) MutationOutcome {
+        return self.mutateChunksReporting(chunks, null);
+    }
+
+    pub fn mutateChunksReporting(self: Database, chunks: []const []const Mutation, cause: ?*?anyerror) MutationOutcome {
+        if (cause) |out| out.* = null;
         if (chunks.len == 0 or chunks.len > Limits.exec_chunks) return .rejected;
         for (chunks) |chunk| if (!validMutations(chunk)) return .rejected;
+        if (self.mutate_chunks_reporting_fn) |report| return report(self.context, chunks, cause);
         if (self.mutate_chunks_fn) |mutate_chunks| return mutate_chunks(self.context, chunks);
         if (chunks.len == 1) return self.mutate_fn(self.context, chunks[0]);
         return .rejected;
