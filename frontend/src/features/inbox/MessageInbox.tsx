@@ -906,6 +906,9 @@ export function MessageNavigationItem({
         onClick={onOpen}
       >
         <Icon name="messages" />
+        <span className="primary-navigation-label" aria-hidden="true">
+          {t("inbox.title")}
+        </span>
         {unread > 0 && (
           <span
             className="inbox-unread-badge primary-navigation-unread"

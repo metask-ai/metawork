@@ -334,16 +334,29 @@ summary::-webkit-details-marker {
 
 .primary-navigation-item {
   position: relative;
-  display: grid;
-  width: 44px;
-  height: 44px;
-  place-items: center;
+  display: flex;
+  width: 56px;
+  min-height: 60px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   justify-self: center;
-  padding: 0;
+  gap: 4px;
+  padding: 7px 2px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--ui-content-muted);
+}
+
+.primary-navigation-label {
+  max-width: 52px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 14px;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .primary-navigation-item svg,
@@ -3029,9 +3042,51 @@ summary::-webkit-details-marker {
   background: var(--ui-surface-panel-2);
 }
 
+.run-assistant-output .code-block-copyable {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
+  margin-block: 12px;
+  padding: 0;
+}
+
+.run-assistant-output .code-block-copyable .code-block-preview {
+  grid-area: 1 / 1;
+  max-height: 240px;
+  padding: 10px 12px;
+  border-radius: 8px 0 0 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .run-assistant-output .code-block-copy-action {
+  position: static;
+  grid-area: 1 / 2;
+  align-self: start;
+  margin: 4px 2px;
   color: var(--ui-content-muted);
   background: var(--ui-surface-panel-2);
+}
+
+.ai-message .run-files .run-files-list {
+  margin: 0;
+}
+.ai-message:has(.run-files) > .message-info-bar {
+  margin-top: 8px;
+}
+.run-file-changes-summary {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 32px;
+  height: auto;
+  padding: 4px 2px;
+  color: var(--ui-content-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+@media (pointer: coarse) {
+  .run-file-changes-summary {
+    min-height: 44px;
+  }
 }
 
 .run-process {
@@ -3067,9 +3122,9 @@ summary::-webkit-details-marker {
   transform: rotate(-90deg);
 }
 .run-deliverables {
-  border: 1px solid var(--ui-border);
-  border-radius: 8px;
-  padding: 8px 12px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
 }
 .run-commentary-item {
   color: var(--ui-content-muted);
@@ -3962,12 +4017,13 @@ button.run-process-tool:hover {
 .commandbar-leading-actions .brand-logo {
   width: var(--commandbar-action-width);
   height: auto;
+  margin-inline-end: 30px;
   justify-content: center;
 }
 
 .commandbar-leading-actions .brand-logo > img {
   width: auto;
-  height: 15px;
+  height: 26px;
 }
 
 .window-controls {
@@ -6658,7 +6714,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .brand-logo > img {
   display: block;
-  width: 28.06px;
+  width: auto;
   height: 24px;
 }
 
@@ -11198,6 +11254,35 @@ button.reply-image-open {
   padding: 0;
   list-style: none;
 }
+.run-files .run-files-list {
+  width: 100%;
+  margin-block: 12px 8px;
+}
+.run-files .file-card {
+  min-height: 52px;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-panel-2) 55%,
+    var(--ui-surface-panel)
+  );
+}
+.run-files .file-card-name {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.run-files .file-card-detail {
+  font-size: 11px;
+  line-height: 1.5;
+}
+.run-files .file-type-icon {
+  flex-basis: 20px;
+  width: 20px;
+  height: 20px;
+}
 .run-files-list > li {
   min-width: 0;
 }
@@ -11284,6 +11369,15 @@ button.file-card:hover {
   border: 1px solid var(--ui-border);
   color: var(--ui-content-primary);
   font-size: var(--text-label);
+}
+.ai-message > .run-outputs-entry {
+  min-height: 32px;
+  padding-inline: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-content-muted);
+  font-size: 12px;
+  font-weight: 400;
 }
 .run-outputs-entry svg:last-child {
   color: var(--ui-content-muted);
@@ -11619,16 +11713,20 @@ button.run-output-file,
   font-weight: 600;
 }
 
+.task-projects-heading .section-label,
 .task-recent-heading .section-label {
   margin-inline-end: auto;
 }
+.task-projects-heading button[aria-expanded] svg,
 .task-recent-heading button svg {
   transition: transform 160ms ease;
 }
+.task-projects-heading button[aria-expanded="false"] svg,
 .task-recent-heading button[aria-expanded="false"] svg {
   transform: rotate(-90deg);
 }
 @media (prefers-reduced-motion: reduce) {
+  .task-projects-heading button[aria-expanded] svg,
   .task-recent-heading button svg {
     transition: none;
   }
@@ -11721,7 +11819,7 @@ button.run-output-file,
   display: flex;
   min-height: 0;
   flex: 1;
-  margin: 16px -14px 0;
+  margin: 0 -14px;
   padding: 0;
   overflow: hidden;
 }

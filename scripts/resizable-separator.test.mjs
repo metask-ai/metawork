@@ -230,10 +230,10 @@ test("left resizing recomputes the middle and right allocation without changing 
     screen
       .getByRole("separator", { name: "Resize side panel" })
       .getAttribute("aria-valuenow"),
-    "382",
+    "379",
   );
-  assert.equal(initialWidth, "387px");
-  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "382px");
+  assert.equal(initialWidth, "384px");
+  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "379px");
   assert.equal(
     dom.window.localStorage.getItem("metawork.panel.task.share"),
     null,
@@ -348,7 +348,7 @@ test("an explicitly collapsed sidebar stays collapsed after a narrow layout", ()
   fireEvent.click(screen.getByRole("button", { name: "Toggle task sidebar" }));
   assert.equal(root?.getAttribute("data-left-open"), "false");
   assert.ok(screen.getByRole("button", { name: "Workbench" }));
-  assert.equal(root.style.getPropertyValue("--left-column"), "56px");
+  assert.equal(root.style.getPropertyValue("--left-column"), "64px");
 
   resizeViewport(787);
   assert.equal(screen.queryByRole("button", { name: "Workbench" }), null);
@@ -453,13 +453,14 @@ test("an overlay Task Panel is not resizable and restores its saved share", () =
   const separator = screen.getByRole("separator", {
     name: "Resize side panel",
   });
-  assert.equal(separator.getAttribute("aria-valuenow"), "410");
-  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "410px");
+  assert.equal(separator.getAttribute("aria-valuenow"), "407");
+  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "407px");
 });
 
 test("docked Task Panel resizing persists a proportional share", () => {
   const { root } = renderTaskPanelShell(1400);
   assert.equal(root?.getAttribute("data-right-panel-docked"), "true");
+  // The 64px navigation and 320px sidebar leave 1016px for the Task and panel.
 
   const separator = screen.getByRole("separator", {
     name: "Resize side panel",
@@ -470,7 +471,7 @@ test("docked Task Panel resizing persists a proportional share", () => {
   assert.equal(separator.getAttribute("aria-valuenow"), "376");
   assert.equal(
     Number(dom.window.localStorage.getItem("metawork.panel.task.share")),
-    376 / 1024,
+    376 / 1016,
   );
   assert.equal(root?.style.getPropertyValue("--right-panel-width"), "376px");
 });
@@ -482,14 +483,14 @@ test("docked Task Panel exposes dynamic keyboard bounds", () => {
   });
 
   assert.equal(separator.getAttribute("aria-valuemin"), "360");
-  assert.equal(separator.getAttribute("aria-valuemax"), "464");
+  assert.equal(separator.getAttribute("aria-valuemax"), "456");
   fireEvent.keyDown(separator, { key: "End" });
-  assert.equal(separator.getAttribute("aria-valuenow"), "464");
+  assert.equal(separator.getAttribute("aria-valuenow"), "456");
   assert.equal(
     Number(dom.window.localStorage.getItem("metawork.panel.task.share")),
-    464 / 824,
+    456 / 816,
   );
-  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "464px");
+  assert.equal(root?.style.getPropertyValue("--right-panel-width"), "456px");
 });
 
 test("wide docked layouts have no fixed maximum or proportional range", () => {
@@ -499,18 +500,18 @@ test("wide docked layouts have no fixed maximum or proportional range", () => {
   });
 
   assert.equal(separator.getAttribute("aria-valuemin"), "360");
-  assert.equal(separator.getAttribute("aria-valuemax"), "1184");
+  assert.equal(separator.getAttribute("aria-valuemax"), "1176");
   fireEvent.keyDown(separator, { key: "End" });
-  assert.equal(separator.getAttribute("aria-valuenow"), "1184");
+  assert.equal(separator.getAttribute("aria-valuenow"), "1176");
   assert.equal(
     Number(dom.window.localStorage.getItem("metawork.panel.task.share")),
-    1184 / 1544,
+    1176 / 1536,
   );
   fireEvent.keyDown(separator, { key: "Home" });
   assert.equal(separator.getAttribute("aria-valuenow"), "360");
   assert.equal(
     Number(dom.window.localStorage.getItem("metawork.panel.task.share")),
-    360 / 1544,
+    360 / 1536,
   );
 });
 
@@ -544,7 +545,7 @@ test("closing the Task Panel finalizes an active proportional resize", () => {
   assert.equal(root?.getAttribute("data-resizing-right"), "false");
   assert.equal(
     Number(dom.window.localStorage.getItem("metawork.panel.task.share")),
-    400 / 1024,
+    400 / 1016,
   );
   assert.equal(
     screen.queryByRole("separator", { name: "Resize side panel" }),

@@ -2840,7 +2840,7 @@ test("reply metadata stays with its response before a later user interjection", 
   }
 });
 
-test("the outputs entry follows the reply content and precedes its info bar and execution details", () => {
+test("inline reply files replace the redundant outputs entry and precede metadata", () => {
   const file = {
     id: "output-1",
     displayPath: "result.png",
@@ -2860,13 +2860,13 @@ test("the outputs entry follows the reply content and precedes its info bar and 
     '.message-info-bar[data-role="assistant"]',
   );
   const details = view.container.querySelector(".run-process-fold");
-  assert.equal(entry.nextElementSibling, info);
-  assert.ok(entry.previousElementSibling?.querySelector("[data-output-id]"));
+  assert.equal(entry, null);
+  assert.ok(info.previousElementSibling?.querySelector("[data-output-id]"));
   assert.ok(
     details.compareDocumentPosition(info) &
       dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
   );
-  assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 1);
+  assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 0);
 
   const emptyReply = {
     ...completed,
@@ -2875,7 +2875,7 @@ test("the outputs entry follows the reply content and precedes its info bar and 
   view.rerender(
     taskContentElement({ ...value, runs: [emptyReply] }, "2", options),
   );
-  assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 1);
+  assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 0);
   assert.equal(
     view.container.querySelector('.message-info-bar[data-role="assistant"]'),
     null,
@@ -3057,7 +3057,7 @@ test("input metadata puts the timestamp before accessible message action icons",
   const editor = screen.getByRole("textbox", { name: "Edit" });
   assert.equal(editor.value, text);
   assert.equal(editor.rows, 1);
-  assert.equal(document.activeElement, editor);
+  assert.ok(document.activeElement === editor);
   assert.equal(editor.selectionStart, text.length);
   assert.equal(editor.selectionEnd, text.length);
   editor.setSelectionRange(1, 1);
@@ -7832,6 +7832,51 @@ async function renderAppFixture(
   };
 }
 
+test("Projects collapse independently, preserve the active task and restore the preference", async (ctx) => {
+  await renderAppFixture(ctx, 1440);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const collapse = screen.getByRole("button", {
+    name: "Collapse projects",
+    exact: true,
+  });
+  const list = document.getElementById(collapse.getAttribute("aria-controls"));
+  assert.ok(list && list.querySelectorAll(".task-project").length > 0);
+  collapse.focus();
+  await user.keyboard("{Enter}");
+  assert.equal(list.hidden, true);
+  assert.equal(collapse.getAttribute("aria-expanded"), "false");
+  assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
+  assert.ok(recentTaskButton(/First task/));
+  assert.match(
+    document.querySelector(".commandbar-task").textContent,
+    /First task/,
+  );
+  assert.equal(
+    window.localStorage.getItem("metawork.panel.workspaces.projectsCollapsed"),
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  const expand = screen.getByRole("button", {
+    name: "Expand projects",
+    exact: true,
+  });
+  const restoredList = document.getElementById(
+    expand.getAttribute("aria-controls"),
+  );
+  assert.equal(restoredList.hidden, true);
+  expand.focus();
+  await user.keyboard(" ");
+  assert.equal(restoredList.hidden, false);
+  assert.equal(
+    window.localStorage.getItem("metawork.panel.workspaces.projectsCollapsed"),
+    "false",
+  );
+});
+
 test("Recent conversations collapse without closing the task and retain the choice across tool pages", async (ctx) => {
   await renderAppFixture(ctx, 1440);
   await selectRecentTask(/First task/);
@@ -9228,7 +9273,11 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
       ? 2
       : 3,
   );
-  assert.equal(workbench.textContent, "");
+  assert.equal(workbench.textContent, "Workbench");
+  assert.equal(
+    plugins.querySelector(".primary-navigation-label").textContent,
+    "Plugins",
+  );
   assert.ok(workbench.querySelector("svg"));
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
@@ -9299,6 +9348,11 @@ for (const width of [1440, 390]) {
       assert.equal(messages.getAttribute("aria-current"), null);
       fireEvent.click(messages);
       assert.equal(messages.getAttribute("aria-current"), "page");
+      assert.equal(document.querySelector(".sidebar-new-task"), null);
+      assert.equal(
+        screen.queryByRole("button", { name: "New task", exact: true }),
+        null,
+      );
 
       await publishInboxState(fixture, "unavailable");
       await waitFor(() =>
@@ -10988,7 +11042,7 @@ test("anchored Run input stays editable after the previous execution details", a
   assert.ok(
     details.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
-  assert.equal(document.activeElement, editor);
+  assert.ok(document.activeElement === editor);
   assert.equal(editor.selectionStart, "CONTINUE".length);
   await user.type(editor, " with changes");
   assert.equal(onEditInput.mock.callCount(), 0);

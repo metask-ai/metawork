@@ -1643,6 +1643,9 @@ const RunExchange = memo(function RunExchange({
     }
   }
   const outputsEntry = outputsEnabled &&
+    !readingFlow.some(
+      (entry) => entry.kind === "files" && entry.outputs.length > 0,
+    ) &&
     !presentation.active &&
     onShowOutputs &&
     hasOutputs && (

@@ -86,6 +86,11 @@ export function TaskList({
   const { locale, t } = useI18n();
   const projectListId = useId();
   const recentListId = useId();
+  const [projectsCollapsed, setProjectsCollapsed] = useState(
+    () =>
+      readLocalPreference("metawork.panel.workspaces.projectsCollapsed") ===
+      "true",
+  );
   const [recentCollapsed, setRecentCollapsed] = useState(
     () =>
       readLocalPreference("metawork.panel.workspaces.recentCollapsed") ===
@@ -278,7 +283,7 @@ export function TaskList({
     <nav className="task-list" aria-label={t("task.list")}>
       {(projects.length > 0 || onAddProject) && (
         <section className="task-projects" aria-label={t("task.projects")}>
-          <div className="task-list-heading">
+          <div className="task-list-heading task-projects-heading">
             <p className="section-label">{t("task.projects")}</p>
             {onAddProject && (
               <button
@@ -292,81 +297,109 @@ export function TaskList({
                 <Icon name="plus" />
               </button>
             )}
+            <button
+              type="button"
+              className="icon-button focus-ring"
+              aria-label={t(
+                projectsCollapsed
+                  ? "task.expand_projects"
+                  : "task.collapse_projects",
+              )}
+              title={t(
+                projectsCollapsed
+                  ? "task.expand_projects"
+                  : "task.collapse_projects",
+              )}
+              aria-expanded={!projectsCollapsed}
+              aria-controls={projectListId}
+              onClick={() => {
+                const collapsed = !projectsCollapsed;
+                setProjectsCollapsed(collapsed);
+                writeLocalPreference(
+                  "metawork.panel.workspaces.projectsCollapsed",
+                  String(collapsed),
+                );
+              }}
+            >
+              <Icon name="chevron" />
+            </button>
           </div>
           {addProjectNotice}
-          {projects.map((workspace) => {
-            const expanded = !collapsedProjects.has(workspace.id);
-            const itemsId = `${projectListId}-project-${workspace.id}`;
-            const projectTasks = visibleTasks.filter(
-              (task) => task.projectId === workspace.id,
-            );
-            const heading = (
-              <h3>
-                <button
-                  type="button"
-                  className="task-project-heading focus-ring"
-                  aria-expanded={expanded}
-                  aria-controls={itemsId}
-                  title={
-                    workspace.redacted
-                      ? workspace.displayName
-                      : workspace.canonicalRoot
-                  }
-                  onClick={() => toggleProject(workspace.id)}
+          <div id={projectListId} hidden={projectsCollapsed}>
+            {projects.map((workspace) => {
+              const expanded = !collapsedProjects.has(workspace.id);
+              const itemsId = `${projectListId}-project-${workspace.id}`;
+              const projectTasks = visibleTasks.filter(
+                (task) => task.projectId === workspace.id,
+              );
+              const heading = (
+                <h3>
+                  <button
+                    type="button"
+                    className="task-project-heading focus-ring"
+                    aria-expanded={expanded}
+                    aria-controls={itemsId}
+                    title={
+                      workspace.redacted
+                        ? workspace.displayName
+                        : workspace.canonicalRoot
+                    }
+                    onClick={() => toggleProject(workspace.id)}
+                  >
+                    <Icon name="workspace" />
+                    <span>{workspace.displayName}</span>
+                  </button>
+                </h3>
+              );
+              return (
+                <section
+                  key={workspace.id}
+                  className="task-project"
+                  data-workspace-id={workspace.id}
+                  data-drop-target={dropTarget === workspace.id}
+                  onDragOver={(event) => dragOver(event, workspace.id)}
+                  onDragLeave={(event) => {
+                    if (
+                      !(event.relatedTarget instanceof Node) ||
+                      !event.currentTarget.contains(event.relatedTarget)
+                    )
+                      setDropTarget(undefined);
+                  }}
+                  onDrop={(event) => dropProject(event, workspace.id)}
+                  aria-label={workspace.displayName}
                 >
-                  <Icon name="workspace" />
-                  <span>{workspace.displayName}</span>
-                </button>
-              </h3>
-            );
-            return (
-              <section
-                key={workspace.id}
-                className="task-project"
-                data-workspace-id={workspace.id}
-                data-drop-target={dropTarget === workspace.id}
-                onDragOver={(event) => dragOver(event, workspace.id)}
-                onDragLeave={(event) => {
-                  if (
-                    !(event.relatedTarget instanceof Node) ||
-                    !event.currentTarget.contains(event.relatedTarget)
-                  )
-                    setDropTarget(undefined);
-                }}
-                onDrop={(event) => dropProject(event, workspace.id)}
-                aria-label={workspace.displayName}
-              >
-                {renderWorkspaceHeading?.(workspace, heading) ?? heading}
-                {workspace.authorization === "removing" && (
-                  <p className="task-list-empty" role="status">
-                    {t("workspace.removing_short")}
-                  </p>
-                )}
-                {workspace.lastRemovalFailure && (
-                  <p className="task-list-empty" role="alert">
-                    {t("workspace.remove_close_failed")}
-                  </p>
-                )}
-                <div
-                  id={itemsId}
-                  className="task-project-items"
-                  aria-hidden={!expanded}
-                  inert={!expanded}
-                >
-                  <div className="task-project-items-content">
-                    {projectTasks.map((task) => renderTask(task))}
-                    {projectTasks.length === 0 && (
-                      <p className="task-list-empty">
-                        {tasks.some((task) => task.projectId === workspace.id)
-                          ? t("task.archived_hidden")
-                          : t("task.project_empty")}
-                      </p>
-                    )}
+                  {renderWorkspaceHeading?.(workspace, heading) ?? heading}
+                  {workspace.authorization === "removing" && (
+                    <p className="task-list-empty" role="status">
+                      {t("workspace.removing_short")}
+                    </p>
+                  )}
+                  {workspace.lastRemovalFailure && (
+                    <p className="task-list-empty" role="alert">
+                      {t("workspace.remove_close_failed")}
+                    </p>
+                  )}
+                  <div
+                    id={itemsId}
+                    className="task-project-items"
+                    aria-hidden={!expanded}
+                    inert={!expanded}
+                  >
+                    <div className="task-project-items-content">
+                      {projectTasks.map((task) => renderTask(task))}
+                      {projectTasks.length === 0 && (
+                        <p className="task-list-empty">
+                          {tasks.some((task) => task.projectId === workspace.id)
+                            ? t("task.archived_hidden")
+                            : t("task.project_empty")}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </section>
-            );
-          })}
+                </section>
+              );
+            })}
+          </div>
         </section>
       )}
       <div

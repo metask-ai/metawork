@@ -309,6 +309,10 @@ test("the navigation badge shows the unread total only from a usable connection"
   const client = fakeClient();
   const { rerender } = render(element(client, view()));
   assert.ok(screen.getByRole("button", { name: "Messages, 3 unread" }));
+  assert.equal(
+    document.querySelector(".primary-navigation-label").textContent,
+    "Messages",
+  );
   const rows = view().conversations;
   const oneLeft = rows.map((row) => ({
     ...row,

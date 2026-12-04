@@ -1035,17 +1035,25 @@ test("Workbench semantic text colors meet WCAG AA contrast", async () => {
     join(process.cwd(), "frontend/src/styles/metask-tokens.css"),
     "utf8",
   );
-  const canvas = "#f7f7f7";
-  const pairs = [
-    ["#171717", canvas],
-    ["#6e6e74", canvas],
-    ["#684096", canvas],
-    ["#4c2b73", canvas],
-    ["#7d4308", "#fcfcfc"],
-  ];
-  assert.match(tokens, /--metask-light-canvas:\s*#f7f7f7/);
-  assert.match(tokens, /--metask-light-text:\s*#171717/);
-  assert.match(tokens, /--metask-primary:\s*#684096/);
+  const color = (name) => {
+    const match = tokens.match(new RegExp(`${name}:\\s*(#[0-9a-f]{6})`, "i"));
+    assert.ok(match, `Missing color token: ${name}`);
+    return match[1];
+  };
+  const surfaces = [
+    "--metask-light-canvas",
+    "--metask-light-panel",
+    "--metask-light-panel-2",
+  ].map(color);
+  const foregrounds = [
+    "--metask-light-text",
+    "--metask-light-text-muted",
+    "--metask-primary-deep",
+    "--metask-state-warning-ink",
+  ].map(color);
+  const pairs = surfaces.flatMap((background) =>
+    foregrounds.map((foreground) => [foreground, background]),
+  );
   for (const [foreground, background] of pairs) {
     assert.ok(
       contrastRatio(foreground, background) >= 4.5,
