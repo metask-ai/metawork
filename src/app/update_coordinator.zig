@@ -3,6 +3,7 @@
 const std = @import("std");
 const update = @import("metawork_product_update");
 const http = @import("update_http_transport.zig");
+const macos_update = @import("macos_update.zig");
 
 pub const timer_id: u64 = 0x4d575550;
 pub const Outcome = update.CommandOutcome;
@@ -19,6 +20,7 @@ pub const Host = struct {
 pub const Launcher = struct {
     context: ?*anyopaque,
     launch_fn: *const fn (?*anyopaque, []const u8) anyerror!void,
+    quit_fn: ?*const fn (?*anyopaque) anyerror!void = null,
 };
 
 const Work = union(enum) { check: update.CheckPreparation, download: update.DownloadPreparation, install: update.InstallPreparation, cleanup };
@@ -79,6 +81,8 @@ const Job = struct {
     head_result: update.HeadResult = .network,
     install_result: update.InstallResult = .network,
     directory: []const u8,
+    macos: ?macos_update.Backend = null,
+    progress: macos_update.Progress = .{},
     /// Execution evidence for this attempt, absent once a response arrived.
     diagnostic: ?update.CheckDiagnostic = null,
 
@@ -97,6 +101,7 @@ const Job = struct {
             },
             .cleanup => {
                 std.Io.Dir.cwd().deleteTree(self.cancellation.io, self.directory) catch {};
+                if (self.macos) |backend| backend.discard(backend.context);
                 return;
             },
         };
@@ -125,6 +130,8 @@ const Job = struct {
     }
 
     fn prepare(self: *Job, input: update.InstallPreparation) update.InstallResult {
+        if (input.artifact == .macos) return macos_update.prepare(self.allocator, self.macos orelse return .unavailable, &input, &self.progress);
+        const installer = input.artifact.windows;
         const io = self.cancellation.io;
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(io, self.directory) catch return .storage;
@@ -140,10 +147,10 @@ const Job = struct {
         var sink: InstallerSink = .{
             .interface = .{ .vtable = &.{ .drain = InstallerSink.drain }, .buffer = &sink_buffer },
             .file = atomic.file.writer(io, &file_buffer),
-            .verifier = Ed25519.Signature.fromBytes(input.installer.signature).verifier(key) catch return .verification_failed,
-            .expected = input.installer.size,
+            .verifier = Ed25519.Signature.fromBytes(installer.signature).verifier(key) catch return .verification_failed,
+            .expected = installer.size,
         };
-        const status = self.transport.download_fn(self.transport.context, input.installer.url, &sink.interface, &self.cancellation) catch |err| {
+        const status = self.transport.download_fn(self.transport.context, installer.url, &sink.interface, &self.cancellation) catch |err| {
             if (sink.storage_failed) return .storage;
             if (sink.oversized) return .verification_failed;
             return if (err == error.Timeout) .timeout else .network;
@@ -199,6 +206,11 @@ const Job = struct {
         self.thread = null;
     }
 
+    fn cancel(self: *Job) void {
+        self.cancellation.cancel();
+        self.progress.cancel_requested.store(true, .release);
+    }
+
     fn destroy(self: *Job) void {
         std.debug.assert(self.thread == null);
         self.allocator.destroy(self);
@@ -217,6 +229,8 @@ pub const Coordinator = struct {
     install: ?*Job = null,
     stopped: bool = true,
     installer_directory: []const u8,
+    macos: ?macos_update.Backend = null,
+    restarting: bool = false,
 
     fn now(self: *const Coordinator) u64 {
         return self.host.now_ns_fn(self.host.context) / std.time.ns_per_ms;
@@ -237,7 +251,7 @@ pub const Coordinator = struct {
     fn startJob(self: *Coordinator, work: Work) !*Job {
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn, .directory = self.installer_directory };
+        job.* = .{ .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn, .directory = self.installer_directory, .macos = self.macos };
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         return job;
     }
@@ -275,7 +289,7 @@ pub const Coordinator = struct {
 
     pub fn requestInstall(self: *Coordinator, expected_version: []const u8) Outcome {
         self.assertMain();
-        if (self.stopped) return .unavailable;
+        if (self.stopped or self.restarting) return .unavailable;
         if (self.install) |job| {
             if (job.work != .cleanup)
                 return if (std.mem.eql(u8, expected_version, job.work.install.version.text.slice())) .accepted else .rejected;
@@ -296,6 +310,22 @@ pub const Coordinator = struct {
         self.assertMain();
         if (self.stopped) return .unavailable;
         const version = self.management.begin_launch_fn(self.management.context, expected_version) orelse return .rejected;
+        if (self.macos) |backend| {
+            var staged_buffer: [64]u8 = undefined;
+            const staged = backend.staged_version(backend.context, &staged_buffer);
+            const quit = self.launcher.quit_fn;
+            if (staged == null or !std.mem.eql(u8, staged.?, version.text.slice()) or quit == null or !backend.prepare_restart(backend.context)) {
+                self.management.launch_result_fn(self.management.context, false);
+                return .unavailable;
+            }
+            self.restarting = true;
+            quit.?(self.launcher.context) catch {
+                self.management.launch_result_fn(self.management.context, false);
+                return .unavailable;
+            };
+            self.management.launch_result_fn(self.management.context, true);
+            return .accepted;
+        }
         var name_buffer: [update.Limits.version_bytes + 32]u8 = undefined;
         const path = std.fs.path.join(self.allocator, &.{ self.installer_directory, installerName(&name_buffer, &version) }) catch {
             self.management.launch_result_fn(self.management.context, false);
@@ -376,14 +406,15 @@ pub const Coordinator = struct {
         self.stopped = true;
         self.management.stop_fn(self.management.context);
         self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
-        if (self.check) |job| job.cancellation.cancel();
-        if (self.download) |job| job.cancellation.cancel();
-        if (self.install) |job| job.cancellation.cancel();
+        if (self.check) |job| job.cancel();
+        if (self.download) |job| job.cancel();
+        if (self.install) |job| job.cancel();
         inline for (.{ &self.check, &self.download, &self.install }) |slot| if (slot.*) |job| {
             job.join();
             job.destroy();
             slot.* = null;
         };
+        if (!self.restarting) if (self.macos) |backend| backend.discard(backend.context);
     }
 };
 
@@ -750,6 +781,7 @@ test "updates keep only a fully verified installer and launch it for the confirm
     var coordinator = host.coordinatorAt(directory);
     coordinator.start(false);
     defer coordinator.shutdown();
+    try TestHost.settle(&coordinator);
     try tmp.dir.createDirPath(std.testing.io, "updates");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates/metawork-0.2.6-setup.exe", .data = "old" });
     try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
@@ -826,4 +858,181 @@ test "updates remove an installer left by an earlier update when they start" {
     try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(update.InstallState.ready, host.state.view().installState);
+}
+
+const TestMacos = struct {
+    staged: bool = false,
+    stages: usize = 0,
+    restarts: usize = 0,
+    discards: usize = 0,
+    restart_fails: bool = false,
+    block: bool = false,
+    entered: std.atomic.Value(bool) = .init(false),
+
+    fn get(context: *anyopaque) *TestMacos {
+        return @ptrCast(@alignCast(context));
+    }
+    fn eligibility(_: *anyopaque) ?@import("native_sdk").updater.engine.Unsupported {
+        return null;
+    }
+    fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
+        if (!get(context).staged) return null;
+        @memcpy(output[0..5], "0.2.8");
+        return output[0..5];
+    }
+    fn last(_: *anyopaque, _: []u8) ?[]const u8 {
+        return null;
+    }
+    fn fetch(_: *anyopaque, _: []const u8, _: @import("native_sdk").updater.feed.UrlPolicy, _: []u8) @import("native_sdk").updater.engine.FetchError![]const u8 {
+        return error.Network;
+    }
+    fn stage(context: *anyopaque, release: *const @import("native_sdk").updater.engine.Release, _: @import("native_sdk").updater.feed.UrlPolicy, progress: *macos_update.Progress) @import("native_sdk").updater.engine.StageError!void {
+        const self = get(context);
+        self.stages += 1;
+        self.entered.store(true, .release);
+        if (self.block) {
+            while (!progress.cancelled()) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+            return error.Cancelled;
+        }
+        std.testing.expectEqualStrings("0.2.8", release.version()) catch return error.ArchiveInvalid;
+        std.testing.expectEqualStrings("https://downloads.metask-ai.com/metawork/app.zip", release.url()) catch return error.ArchiveInvalid;
+        self.staged = true;
+    }
+    fn discard(context: *anyopaque) void {
+        const self = get(context);
+        self.discards += 1;
+        self.staged = false;
+    }
+    fn restart(context: *anyopaque) bool {
+        const self = get(context);
+        self.restarts += 1;
+        return !self.restart_fails;
+    }
+    fn quit(context: ?*anyopaque) !void {
+        const host_value = TestHost.owner(context.?);
+        if (host_value.launch_fails) return error.InjectedQuitFailure;
+        host_value.launched += 1;
+    }
+    fn backend(self: *TestMacos) macos_update.Backend {
+        return .{ .context = self, .eligibility = eligibility, .staged_version = stagedVersion, .take_last_update = last, .fetch = fetch, .stage = stage, .discard = discard, .prepare_restart = restart };
+    }
+    fn host(version: []const u8, target: []const u8, bundle: []const u8, url: []const u8) !TestHost {
+        var result = try TestHost.init();
+        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{3} ** 32);
+        result.state.installer_key = pair.public_key.toBytes();
+        const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"bundle_id\":\"{s}\",\"version\":\"{s}\",\"target\":\"{s}\",\"archive_url\":\"{s}\",\"archive_bytes\":100,\"sha256\":\"{s}\"}}", .{ bundle, version, target, url, "a" ** 64 });
+        defer std.testing.allocator.free(payload);
+        const signature = try pair.sign(payload, null);
+        const payload64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(payload.len));
+        defer std.testing.allocator.free(payload64);
+        var signature64: [88]u8 = undefined;
+        const manifest = try std.fmt.allocPrint(std.testing.allocator, "{{\"version\":\"0.2.8\",\"downloads\":{{}},\"installers\":{{\"macos\":{{\"arm64\":{{\"payload\":\"{s}\",\"signature\":\"{s}\"}}}}}}}}", .{ std.base64.standard.Encoder.encode(payload64, payload), std.base64.standard.Encoder.encode(&signature64, &signature.toBytes()) });
+        defer std.testing.allocator.free(manifest);
+        result.state.release = try update.parseManifest(std.testing.allocator, manifest, result.state.target);
+        return result;
+    }
+    fn validHost() !TestHost {
+        return host("0.2.8", "macos-aarch64", @import("metawork_product_identity").bundle_id, "https://downloads.metask-ai.com/metawork/app.zip");
+    }
+};
+
+test "updates macOS verifies signature app target version and official URL before SDK staging" {
+    const bundle = @import("metawork_product_identity").bundle_id;
+    const url = "https://downloads.metask-ai.com/metawork/app.zip";
+    for (0..6) |case| {
+        var host = try TestMacos.host(if (case == 1) "0.2.9" else "0.2.8", if (case == 2) "macos-x86_64" else "macos-aarch64", if (case == 3) "other.app" else bundle, if (case == 4) "https://evil.test/app.zip" else url);
+        if (case == 5) host.state.installer_key = [_]u8{1} ** 32;
+        var backend: TestMacos = .{};
+        var coordinator = host.coordinator();
+        coordinator.macos = backend.backend();
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expect(host.state.view().installAvailable);
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+        try TestHost.settle(&coordinator);
+        try std.testing.expectEqual(@as(usize, if (case == 0) 1 else 0), backend.stages);
+        try std.testing.expectEqual(if (case == 0) update.InstallState.ready else .failed, host.state.view().installState);
+        if (case != 0) try std.testing.expectEqual(update.InstallError.verification_failed, host.state.view().installError);
+        try std.testing.expectEqual(@as(usize, 0), backend.restarts);
+    }
+}
+
+test "updates macOS only restarts the confirmed staged version once and retains it for the helper" {
+    var host = try TestMacos.validHost();
+    var backend: TestMacos = .{};
+    var coordinator = host.coordinator();
+    coordinator.macos = backend.backend();
+    coordinator.launcher.quit_fn = TestMacos.quit;
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.9"));
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
+    coordinator.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), backend.restarts);
+    try std.testing.expectEqual(@as(usize, 1), host.launched);
+    try std.testing.expect(backend.staged);
+}
+
+test "updates macOS ordinary quit discards a ready update and shutdown cancels and joins SDK staging" {
+    for ([_]bool{ false, true }) |block| {
+        var host = try TestMacos.validHost();
+        var backend: TestMacos = .{ .block = block };
+        var coordinator = host.coordinator();
+        coordinator.macos = backend.backend();
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+        if (block) {
+            for (0..1000) |_| {
+                if (backend.entered.load(.acquire)) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.UpdateDidNotStart;
+        } else try TestHost.settle(&coordinator);
+        coordinator.shutdown();
+        try std.testing.expect(coordinator.install == null);
+        try std.testing.expect(!backend.staged);
+        try std.testing.expect(backend.discards > 0);
+        try std.testing.expectEqual(@as(usize, 0), backend.restarts);
+    }
+}
+
+test "updates macOS does not quit when the staged bundle disappears or the helper cannot start" {
+    for ([_]bool{ false, true }) |missing| {
+        var host = try TestMacos.validHost();
+        var backend: TestMacos = .{};
+        var coordinator = host.coordinator();
+        coordinator.macos = backend.backend();
+        coordinator.launcher.quit_fn = TestMacos.quit;
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+        try TestHost.settle(&coordinator);
+        backend.staged = !missing;
+        backend.restart_fails = true;
+        try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+        try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
+        try std.testing.expectEqual(@as(usize, 0), host.launched);
+    }
+}
+
+test "updates macOS preserves the authorized helper package when quitting fails" {
+    var host = try TestMacos.validHost();
+    host.launch_fails = true;
+    var backend: TestMacos = .{};
+    var coordinator = host.coordinator();
+    coordinator.macos = backend.backend();
+    coordinator.launcher.quit_fn = TestMacos.quit;
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
+    try std.testing.expectEqual(Outcome.unavailable, coordinator.requestInstall("0.2.8"));
+    try std.testing.expectEqual(@as(usize, 1), backend.restarts);
+    coordinator.shutdown();
+    try std.testing.expect(backend.staged);
 }

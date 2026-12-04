@@ -119,6 +119,7 @@ export function macosDistributionForAgentCoreTarget(targetId) {
     throw new Error(`unsupported macOS package target: ${targetId}`);
   }
   const diskImageName = `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos-${architecture.artifact}.dmg`;
+  const updateArchiveName = diskImageName.replace(/\.dmg$/u, ".zip");
   return Object.freeze({
     ...architecture,
     diskImageName,
@@ -127,6 +128,12 @@ export function macosDistributionForAgentCoreTarget(targetId) {
       "zig-out",
       "package",
       diskImageName,
+    ),
+    updateArchivePath: path.join(
+      repositoryRoot,
+      "zig-out",
+      "package",
+      updateArchiveName,
     ),
     targetId,
   });
@@ -1118,6 +1125,20 @@ async function packageMacos(selection, signing) {
         identity,
         distribution.diskImagePath,
         signature.executableSections,
+      );
+      run("/usr/bin/xcrun", ["stapler", "staple", "-v", packagedAppPath]);
+      run("/usr/bin/xcrun", ["stapler", "validate", "-v", packagedAppPath]);
+      rmSync(distribution.updateArchivePath, { force: true });
+      run("/usr/bin/ditto", [
+        "-c",
+        "-k",
+        "--sequesterRsrc",
+        "--keepParent",
+        packagedAppPath,
+        distribution.updateArchivePath,
+      ]);
+      console.log(
+        `built notarized update archive ${distribution.updateArchivePath}`,
       );
       console.log(
         `built Developer ID signed and notarized ${distribution.artifact} package ${packagedAppPath} (${signature.policy})`,

@@ -91,10 +91,18 @@ pub const Installer = struct {
     signature: [64]u8,
 };
 
+pub const MacosArchive = struct {
+    envelope: Text(32 * 1024),
+    target: Target,
+};
+
+pub const InstallArtifact = union(enum) { windows: Installer, macos: MacosArchive };
+
 pub const Release = struct {
     version: Version,
     download: ?Url,
     installer: ?Installer = null,
+    macos_archive: ?MacosArchive = null,
 };
 
 pub fn validDownloadUrl(value: []const u8) bool {
@@ -157,6 +165,23 @@ pub fn parseManifest(allocator: std.mem.Allocator, bytes: []const u8, target: Ta
                 if (platform.object.get(arch)) |entry| {
                     const installer = try parseInstaller(entry);
                     if (target.os == .windows and std.mem.eql(u8, arch, @tagName(target.arch))) release.installer = installer;
+                }
+            }
+        }
+        if (installers.object.get("macos")) |platform| {
+            if (platform != .object) return error.InvalidManifest;
+            inline for (.{ "arm64", "x64" }) |arch| {
+                if (platform.object.get(arch)) |entry| {
+                    if (entry != .object or entry.object.count() != 2) return error.InvalidManifest;
+                    const payload = entry.object.get("payload") orelse return error.InvalidManifest;
+                    const signature = entry.object.get("signature") orelse return error.InvalidManifest;
+                    if (payload != .string or payload.string.len == 0 or signature != .string or signature.string.len != Limits.installer_signature_text) return error.InvalidManifest;
+                    var decoded: [64]u8 = undefined;
+                    std.base64.standard.Decoder.decode(&decoded, signature.string) catch return error.InvalidManifest;
+                    const envelope = std.json.Stringify.valueAlloc(allocator, entry, .{}) catch return error.InvalidManifest;
+                    defer allocator.free(envelope);
+                    const archive: MacosArchive = .{ .envelope = try .init(envelope), .target = target };
+                    if (target.os == .macos and std.mem.eql(u8, arch, @tagName(target.arch))) release.macos_archive = archive;
                 }
             }
         }
@@ -232,7 +257,7 @@ pub const DownloadError = enum { none, stale_version, missing_download, invalid_
 pub const HeadResult = enum { accessible, unsupported, invalid_link, network, timeout };
 pub const InstallState = enum { idle, downloading, ready, launching, failed };
 pub const InstallError = enum { none, stale_version, network, timeout, verification_failed, storage, launch_failed, unavailable };
-pub const InstallResult = enum { ready, network, timeout, verification_failed, storage };
+pub const InstallResult = enum { ready, network, timeout, verification_failed, storage, unavailable };
 pub const CommandOutcome = enum { accepted, rejected, unavailable };
 
 pub fn headResult(status: u16) HeadResult {
@@ -259,7 +284,7 @@ pub const View = struct {
     installError: InstallError,
 };
 pub const DownloadPreparation = struct { id: u64, version: Version, url: Url };
-pub const InstallPreparation = struct { id: u64, version: Version, installer: Installer, key: [32]u8 };
+pub const InstallPreparation = struct { id: u64, version: Version, artifact: InstallArtifact, key: [32]u8 };
 /// `diagnostic` exists only when the request itself failed; a rejected status
 /// or an unusable manifest body is a completed request with no such evidence.
 pub const CheckFailure = struct { kind: CheckError, diagnostic: ?CheckDiagnostic = null };
@@ -393,9 +418,13 @@ pub const Runtime = struct {
         };
     }
 
-    fn installer(self: *const Runtime) ?Installer {
-        if (self.target.os != .windows or self.installer_key == null) return null;
-        return (self.release orelse return null).installer;
+    fn installer(self: *const Runtime) ?InstallArtifact {
+        if (self.installer_key == null) return null;
+        const release = self.release orelse return null;
+        return switch (self.target.os) {
+            .windows => .{ .windows = release.installer orelse return null },
+            .macos => .{ .macos = release.macos_archive orelse return null },
+        };
     }
 
     fn latest(self: *const Runtime, expected_version: []const u8) ?Release {
@@ -410,7 +439,7 @@ pub const Runtime = struct {
         const installer_value = self.installer() orelse return null;
         if (self.prepared != null or self.sequence == std.math.maxInt(u64)) return null;
         self.sequence += 1;
-        const preparation: InstallPreparation = .{ .id = self.sequence, .version = release.version, .installer = installer_value, .key = self.installer_key.? };
+        const preparation: InstallPreparation = .{ .id = self.sequence, .version = release.version, .artifact = installer_value, .key = self.installer_key.? };
         self.install = preparation;
         self.install_state = .downloading;
         self.install_error = .none;
@@ -428,6 +457,7 @@ pub const Runtime = struct {
             .timeout => .timeout,
             .verification_failed => .verification_failed,
             .storage => .storage,
+            .unavailable => .unavailable,
         };
         if (self.install_error != .none) {
             self.install_state = .failed;

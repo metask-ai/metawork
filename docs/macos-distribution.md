@@ -2,7 +2,7 @@
 
 > 状态：macOS 本地签名、Developer ID、DMG、公证和发布验证的 source of truth
 
-本文定义 macOS 平台使用的两套签名身份。Apple Development 只保证本机构建在重新签名后仍有稳定 `TeamIdentifier`，从而维持 Account Keychain 身份；它不是分发身份。`npm run package:macos` 使用独立的 `Developer ID Application` identity，按显式架构选择生成经过签名、公证和验证的 DMG。
+本文定义 macOS 平台使用的两套签名身份。Apple Development 只保证本机构建在重新签名后仍有稳定 `TeamIdentifier`，从而维持 Account Keychain 身份；它不是分发身份。`npm run package:macos` 使用独立的 `Developer ID Application` identity，按显式架构选择生成经过签名、公证和验证的 DMG，以及包含已 staple 应用的更新 ZIP；ZIP 的发布与签名入口见[发布流程](release.md#macos-应用内更新)。
 
 开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 只拥有 Developer ID、DMG、公证和发布验证。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
 

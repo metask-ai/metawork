@@ -12405,7 +12405,7 @@ test "Product view scopes exclude history from navigation and bound selected Run
 
 test "ProductDelivery reads do not advance worker lifecycle" {
     const Read = enum { revision, snapshot, view, workspace_catalog, personal_catalog, task_catalog, workspace_epoch, workspace_kind, task_workspace, permission_profile, permission_interaction, binding_epoch, mcp_authority, workspace_projections, schedule_epoch };
-    inline for (std.meta.tags(Read)) |read| {
+    for (std.meta.tags(Read)) |read| {
         var history: TaskPersistenceProbe = .{};
         var configuration = productControlConfiguration();
         configuration.task_persistence = history.capability();
