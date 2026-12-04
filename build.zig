@@ -2830,6 +2830,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_mcp_ports.addImport("metawork_agent_contract", agent_contract);
+    product_mcp_ports.addImport("metawork_log_contract", metawork_log_contract);
     const product_mcp_refresh_job = b.createModule(.{
         .root_source_file = b.path("src/product/mcp/refresh_job.zig"),
         .target = target,
@@ -2843,6 +2844,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_mcp_runtime.addImport("metawork_agent_contract", agent_contract);
+    product_mcp_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_mcp_runtime.addImport("product_mcp_configuration", mcp_configuration);
     product_mcp_runtime.addImport("product_mcp_state", product_mcp_state);
     product_mcp_runtime.addImport("product_mcp_policy", product_mcp_policy);

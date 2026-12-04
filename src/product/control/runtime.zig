@@ -981,8 +981,10 @@ fn productMcpPorts(
     timer: McpRefreshTimer,
     notifier: ChangeNotifier,
     clock: task_runtime.RunClock,
+    log_sink: ?product_log.Sink,
 ) mcp_ports.Ports {
     return .{
+        .log_sink = log_sink,
         .executor = mcpExecutorPort(executor),
         .catalog = catalog,
         .timer = mcpTimerPort(timer),
@@ -1876,6 +1878,7 @@ pub const Runtime = struct {
                     configuration.mcp_refresh_timer,
                     configuration.change_notifier,
                     control.run_clock,
+                    control.log_sink,
                 ),
             );
             mcp_startup = null;
@@ -17356,7 +17359,7 @@ test "Skill and MCP Unix time remains available without a Schedule timer" {
     var milliseconds: u64 = 123_456;
     control.run_clock = .{ .context = &milliseconds, .now_unix_ms_fn = Clock.now };
     try std.testing.expect(!control.schedule.timerEnabled());
-    const ports = productMcpPorts(control.executor, mcpCatalogPort(control.agent_runtime), .{}, .{}, control.run_clock);
+    const ports = productMcpPorts(control.executor, mcpCatalogPort(control.agent_runtime), .{}, .{}, control.run_clock, control.log_sink);
     try std.testing.expectEqual(@as(?u64, 123), runClockUnixSeconds(control.run_clock));
     try std.testing.expectEqual(@as(?u64, 123_456), ports.unix_clock.nowMs());
     milliseconds = 0;
@@ -23853,6 +23856,7 @@ test "MCP runtime OAuth failure durably reauthorizes and preserves scope step-up
             .{},
             .{},
             control.run_clock,
+            control.log_sink,
         ),
         .{
             .preparation = preparation.take(),
@@ -24041,6 +24045,7 @@ test "MCP pending installation rejects newly known credentials and stale sources
         .{},
         .{},
         control.run_clock,
+        control.log_sink,
     ), .{
         .preparation = try mcp_configuration.prepare(control.allocator, null, true, false, .{}, .{
             .max_servers = 8,

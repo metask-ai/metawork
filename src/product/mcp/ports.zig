@@ -94,6 +94,7 @@ pub const Notifier = struct {
 };
 
 pub const Ports = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     executor: Executor,
     catalog: Catalog,
     timer: Timer,

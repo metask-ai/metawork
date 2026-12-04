@@ -27,6 +27,7 @@ pub const Event = enum {
     @"attachment.cleanup_incomplete",
     @"storage.open_failed",
     @"storage.health_changed",
+    @"mcp.server_state_changed",
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",
