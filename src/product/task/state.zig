@@ -897,6 +897,9 @@ pub const CheckpointExportContext = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// Set on a Task whose Conversation is this AgentCore saved session. Its
+    /// worker exports no checkpoint and confirms the saved session instead.
+    saved_session_id: ?agent.SavedSessionId = null,
 };
 
 pub const AutomaticTitleState = enum(u8) {
@@ -1643,7 +1646,7 @@ pub const Task = struct {
     approval_result: ?ApprovalResult = null,
     /// One recovery step may retire its candidate plus the three finishRecovery
     /// records. Further checkpoint transitions wait for this batch to enqueue.
-    pending_checkpoint_retirements: [4]?@FieldType(checkpoint_record.Record, "blob") = @splat(null),
+    pending_checkpoint_retirements: [4]?@typeInfo(@FieldType(checkpoint_record.Record, "blob")).optional.child = @splat(null),
     deletion: task_deletion.State = .idle,
     /// What this process has already announced to the user as a system
     /// notification. `null` until the first lifecycle observation, which

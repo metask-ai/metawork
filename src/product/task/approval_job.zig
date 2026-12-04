@@ -36,6 +36,9 @@ pub const CheckpointWork = struct {
     expected_mode: agent.PermissionMode,
     target_mode: agent.PermissionMode,
     mutate: bool,
+    /// Set on a Task whose Conversation is this AgentCore saved session:
+    /// nothing is exported, and the saved session is confirmed instead.
+    saved_session_id: ?agent.SavedSessionId = null,
 };
 
 pub const HistoryWork = struct {
@@ -181,6 +184,7 @@ pub const Job = struct {
 /// Export work shared by approval changes and execution rebind. The caller
 /// retains Access ownership and confirms the returned record separately.
 pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atomic.Value(bool), work: *CheckpointWork) Outcome {
+    if (work.saved_session_id) |saved_session_id| return confirmSavedSession(allocator, cancelled, work, saved_session_id);
     if (work.store_health.load(.acquire) != .ready) return Job.fail(.checkpoint_failed, false);
     var writer = work.store.begin(work.task_id, work.limits.hard_bytes) catch return Job.fail(.checkpoint_failed, false);
     defer writer.deinit();
@@ -238,11 +242,12 @@ pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atom
         },
         .anchor = .{ .terminal = .{ .approval = work.approval_revision }, .binding_epoch = work.binding_epoch },
     };
-    _ = writer.commit(record.blob.generation, record.blob.digest, record.blob.byte_size) catch |err| {
+    const exported = record.blob.?;
+    _ = writer.commit(exported.generation, exported.digest, exported.byte_size) catch |err| {
         if (err == error.BlobAlreadyExists) {
             // Identical exports may use an existing immutable blob,
             // but only after the canonical reader verifies it.
-            var existing = work.store.openVerified(record.blob, cancelled) catch {
+            var existing = work.store.openVerified(exported, cancelled) catch {
                 record.deinit(allocator);
                 return Job.fail(.checkpoint_failed, mutated);
             };
@@ -253,6 +258,48 @@ pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atom
         record.deinit(allocator);
         return Job.fail(if (err == error.PersistenceOutcomeUnknown) .outcome_unknown else .checkpoint_failed, mutated);
     };
+    return .{ .checkpoint = record };
+}
+
+/// The saved-session side of `exportCheckpoint`. The permission mode is
+/// changed the same way; what follows is a confirmation that the saved
+/// session holds the Conversation, not an export. A reopened saved session
+/// takes its mode from the Task, so no checkpoint has to carry it.
+fn confirmSavedSession(
+    allocator: std.mem.Allocator,
+    cancelled: *const std.atomic.Value(bool),
+    work: *CheckpointWork,
+    saved_session_id: agent.SavedSessionId,
+) Outcome {
+    var mutated = false;
+    if (work.mutate) {
+        const result = work.access.updatePermissionMode(work.expected_mode, work.target_mode) catch |err| {
+            const poisoned = work.access.sessionState() == .poisoned;
+            return Job.fail(switch (err) {
+                error.PermissionModeBudgetRequired => .budget_required,
+                error.SessionNotIdle => .busy,
+                else => .mode_update_failed,
+            }, poisoned);
+        };
+        mutated = result.changed;
+        if (!mutated) return Job.fail(.dependency_contract, true);
+    }
+    if (cancelled.load(.acquire)) return Job.fail(.cancelled, mutated);
+    work.access.confirmSavedSession(saved_session_id) catch |err| return Job.fail(
+        switch (err) {
+            error.SavedSessionChanged => .dependency_contract,
+            error.SavedSessionBehind, error.SavedSessionUnreadable => .checkpoint_failed,
+        },
+        mutated or err == error.SavedSessionChanged or work.access.sessionState() == .poisoned,
+    );
+    const record = checkpoint_record.Record.initSavedSession(
+        allocator,
+        saved_session_id.slice(),
+        work.last_run_id,
+        work.last_compact_id,
+        work.model,
+        .{ .terminal = .{ .approval = work.approval_revision }, .binding_epoch = work.binding_epoch },
+    ) catch return Job.fail(.checkpoint_failed, mutated);
     return .{ .checkpoint = record };
 }
 

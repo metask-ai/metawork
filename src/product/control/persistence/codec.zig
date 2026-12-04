@@ -675,6 +675,7 @@ fn readWorkspace(row: Record) !wire.WorkspaceWire {
 
 fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
     const checkpoint = v.checkpoint;
+    const checkpoint_blob = if (checkpoint) |cp| cp.blob else null;
     try batch.add("tasks", .{
         .presentation_format = try oi(if (v.presentation_format) |format| @as(u64, format) else null),
         .next_presentation_order = try batch.ou(v.next_presentation_order),
@@ -706,9 +707,9 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .checkpoint_attempt = t(v.checkpoint_attempt),
         .active_operation_kind = ot(if (v.active_operation) |op| op.kind else null),
         .active_operation_id = try batch.ou(if (v.active_operation) |op| op.id else null),
-        .checkpoint_generation = try batch.ou(if (checkpoint) |cp| cp.blob.generation else null),
-        .checkpoint_byte_size = try batch.ou(if (checkpoint) |cp| cp.blob.byte_size else null),
-        .checkpoint_digest = try batch.odigest(if (checkpoint) |cp| cp.blob.digest else null),
+        .checkpoint_generation = try batch.ou(if (checkpoint_blob) |blob| blob.generation else null),
+        .checkpoint_byte_size = try batch.ou(if (checkpoint_blob) |blob| blob.byte_size else null),
+        .checkpoint_digest = try batch.odigest(if (checkpoint_blob) |blob| blob.digest else null),
         .checkpoint_logical_session_id = ob(if (checkpoint) |cp| cp.session.logical_session_id else null),
         .checkpoint_last_run_id = try batch.ou(if (checkpoint) |cp| cp.session.last_run_id else null),
         .checkpoint_last_compact_id = try batch.ou(if (checkpoint) |cp| cp.session.last_compact_id else null),
@@ -936,12 +937,20 @@ fn readChange(row: Record) !wire.FileChangeWire {
 }
 
 fn readCheckpoint(row: Record) !?wire.CheckpointWire {
-    try row.optionalGroup(.{ "checkpoint_generation", "checkpoint_byte_size", "checkpoint_digest", "checkpoint_logical_session_id", "checkpoint_last_run_id", "checkpoint_last_compact_id", "checkpoint_model", "checkpoint_terminal_kind", "checkpoint_terminal_id", "checkpoint_binding_epoch" });
-    if (try row.isNull("checkpoint_generation")) return null;
+    // The record is all there or all absent; within one, the blob is all
+    // there or, on a Task that keeps a saved session, all absent.
+    try row.optionalGroup(.{ "checkpoint_logical_session_id", "checkpoint_last_run_id", "checkpoint_last_compact_id", "checkpoint_model", "checkpoint_terminal_kind", "checkpoint_terminal_id", "checkpoint_binding_epoch" });
+    try row.optionalGroup(.{ "checkpoint_generation", "checkpoint_byte_size", "checkpoint_digest" });
+    if (try row.isNull("checkpoint_logical_session_id")) {
+        if (!try row.isNull("checkpoint_generation")) return error.Invalid;
+        return null;
+    }
     var v: wire.CheckpointWire = undefined;
-    v.blob.generation = try row.u("checkpoint_generation");
-    v.blob.byte_size = try row.u("checkpoint_byte_size");
-    v.blob.digest = try row.digest("checkpoint_digest");
+    v.blob = if (try row.isNull("checkpoint_generation")) null else .{
+        .generation = try row.u("checkpoint_generation"),
+        .byte_size = try row.u("checkpoint_byte_size"),
+        .digest = try row.digest("checkpoint_digest"),
+    };
     v.session.logical_session_id = try row.b("checkpoint_logical_session_id");
     v.session.last_run_id = try row.u("checkpoint_last_run_id");
     v.session.last_compact_id = try row.u("checkpoint_last_compact_id");

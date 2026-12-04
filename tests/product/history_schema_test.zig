@@ -2191,7 +2191,11 @@ test "saved session identity is absent after migration and persists only as a se
         var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
         defer repository.deinit();
         try repository.seed(upgraded, .{});
+        // A saved-session Task: it names its session, and its record of how
+        // far the Conversation can be brought back has no blob.
         state.tasks[0].saved_session_id = "000001a2431a8119c7b05378";
+        state.tasks[0].checkpoint.?.blob = null;
+        state.tasks[0].checkpoint.?.session.logical_session_id = "000001a2431a8119c7b05378";
         var named = try repository.prepare(state, .{}, @splat(1));
         defer named.deinit();
         try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&named));
@@ -2205,5 +2209,12 @@ test "saved session identity is absent after migration and persists only as a se
         "UPDATE tasks SET saved_session_id='000001A2431A8119C7B05378'",
         "UPDATE tasks SET saved_session_id='../../1a2431a8119c7b05378'",
         "UPDATE tasks SET saved_session_id=X'303030303031613234333161383131396337623035333738'",
+        // A record without a blob belongs to a Task that names the same
+        // saved session, and such a Task has no blob.
+        "UPDATE tasks SET saved_session_id=NULL",
+        "UPDATE tasks SET checkpoint_logical_session_id=X'6f74686572'",
+        "UPDATE tasks SET saved_session_id='000001a2431a8119c7b05379'",
+        "UPDATE tasks SET checkpoint_generation=X'0000000000000001', checkpoint_byte_size=X'0000000000000001', checkpoint_digest=zeroblob(32)",
+        "UPDATE tasks SET checkpoint_generation=X'0000000000000001'",
     }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }

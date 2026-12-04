@@ -2965,13 +2965,13 @@ test "Task model rebind confirms a full target connection and restores the origi
         }
         var rejected_unknown_blob: ?product_task.checkpoint_store.Identity = null;
         if (unknown) {
-            const original_blob = task.durable.checkpoint.?.blob;
+            const original_blob = task.durable.checkpoint.?.blob.?;
             for (0..5000) |_| {
                 try wake_loop.drain(&workbench);
                 if (task.runtime.restore_job.?.binding_commit == .outcome_unknown) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             } else return error.TestUnexpectedResult;
-            const baseline_blob = task.runtime.restore_job.?.rebind.?.baseline.?.blob;
+            const baseline_blob = task.runtime.restore_job.?.rebind.?.baseline.?.blob.?;
             if (failure == .baseline_unknown_old) rejected_unknown_blob = baseline_blob;
             try std.testing.expect(!std.meta.eql(original_blob, baseline_blob));
             for (0..10) |_| try wake_loop.drain(&workbench);
@@ -3037,7 +3037,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
                 try std.testing.expectEqual(old_generation, task.durable.execution_generation);
                 try std.testing.expect(task.durable.runs[1] == null);
-                try checkpoint_store.verify(task.durable.checkpoint.?.blob);
+                try checkpoint_store.verify(task.durable.checkpoint.?.blob.?);
                 fake_core.lock();
                 const shutdown_restores = fake_core.checkpoint_restores;
                 const shutdown_runs = fake_core.run_calls;
@@ -3106,7 +3106,7 @@ test "Task model rebind confirms a full target connection and restores the origi
             try std.testing.expect(task.durable.runs[1] == null);
             try std.testing.expect(task.runtime.last_restore_failure != null);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
-            try checkpoint_store.verify(task.durable.checkpoint.?.blob);
+            try checkpoint_store.verify(task.durable.checkpoint.?.blob.?);
             fake_core.lock();
             const restores = fake_core.checkpoint_restores;
             const runs = fake_core.run_calls;
@@ -4165,6 +4165,7 @@ test "a new Task names its AgentCore saved session before any Run and the Run wr
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
     var configuration = productControlConfiguration();
+    configuration.new_task_conversation = .saved_session;
     configuration.task_persistence = persistence.capability();
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
@@ -10288,7 +10289,7 @@ test "approval mutation workers retain the same Session and historical Run permi
             const checkpoint = task.durable.checkpoint orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(u64, 0), checkpoint.session.last_run_id);
             var cancel: std.atomic.Value(bool) = .init(false);
-            var verified = try checkpoint_store.openVerified(checkpoint.blob, &cancel);
+            var verified = try checkpoint_store.openVerified(checkpoint.blob.?, &cancel);
             verified.deinit();
             var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
                 .max_workspaces = 1,
@@ -10570,7 +10571,7 @@ test "approval Core refusal and export failure keep the old mode or restore its 
             try std.testing.expectEqual(@as(u32, 0), SyncFault.remaining.load(.acquire));
             try std.testing.expectEqual(.outcome_unknown, control.checkpointStoreHealth());
             var cancelled: std.atomic.Value(bool) = .init(false);
-            var old_source = try checkpoint_store.openVerified(checkpoint.blob, &cancelled);
+            var old_source = try checkpoint_store.openVerified(checkpoint.blob.?, &cancelled);
             old_source.deinit();
             const payload = "unconfirmed-mode-artifact";
             var digest: [32]u8 = undefined;
@@ -11654,7 +11655,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
         }
         try std.testing.expect(baseline_job.completionReady());
         try std.testing.expect(baseline_job.outcome == .checkpoint);
-        const baseline = baseline_job.outcome.checkpoint.blob;
+        const baseline = baseline_job.outcome.checkpoint.blob.?;
         // The fake exporter uses explicit fixture payload/generation and its
         // restore derives the logical ID from the creation counter. Configure
         // these before the next job starts; official Core reads them from blob.
@@ -11753,11 +11754,11 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             try std.testing.expect(task.approval_change != null);
             try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
             const retained = task.approval_change.?.unknown_history.?.token;
-            const pending_blob = task.approval_change.?.candidate.?.blob;
+            const pending_blob = task.approval_change.?.candidate.?.blob.?;
             try std.testing.expect(!std.meta.eql(baseline, pending_blob));
             try std.testing.expectEqual(.manual, try control.taskApprovalMode(task_id));
             try std.testing.expectEqual(@as(u64, 1), task.durable.approval_revision);
-            try std.testing.expectEqual(baseline, task.durable.checkpoint.?.blob);
+            try std.testing.expectEqual(baseline, task.durable.checkpoint.?.blob.?);
             var cancelled: std.atomic.Value(bool) = .init(false);
             var old_source = try store.openVerified(baseline, &cancelled);
             old_source.deinit();
@@ -11854,7 +11855,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 .max_terminal_diagnostic_bytes = 512,
             });
             defer rejected.deinit();
-            const blob = rejected.value.tasks[0].checkpoint.?.blob;
+            const blob = rejected.value.tasks[0].checkpoint.?.blob.?;
             var digest: [32]u8 = undefined;
             _ = try std.fmt.hexToBytes(&digest, blob.digest);
             const identity: product_task.checkpoint_store.Identity = .{ .task_id = task_id, .generation = blob.generation, .digest = digest, .byte_size = blob.byte_size };

@@ -84,6 +84,21 @@ pub const PreparedAttempt = struct {
     permission_mode: agent.PermissionMode,
     shell_policy: agent.ShellPolicy,
     permission_interaction: agent.PermissionInteraction,
+    /// The AgentCore saved session that holds the Task's Conversation; null
+    /// on a Task that is restored from a checkpoint blob.
+    saved_session_id: ?agent.SavedSessionId = null,
+
+    /// How the attempt's Session is opened.
+    ///
+    /// AgentCore writes a saved session with its first Run or compaction, so
+    /// a record that covers neither names a session that does not exist to
+    /// be opened: that Task gets a new saved session, as a new Task does.
+    pub fn savedSession(self: *const PreparedAttempt) agent.SavedSession {
+        const id = self.saved_session_id orelse return .none;
+        const record = self.checkpoint orelse return .create;
+        if (record.session.last_run_id == 0 and record.session.last_compact_id == 0) return .create;
+        return .{ .open = id };
+    }
 };
 
 /// Callback-time facts supplied by composition when a completed restore
@@ -283,6 +298,9 @@ pub const Candidate = struct {
     /// including a cancellation or mutation failure before publication.
     rejection: ?Failure = null,
     checkpoint: ?checkpoint_record.Record = null,
+    /// The saved session the candidate's Session holds, when it holds one.
+    /// It differs from the attempt's when the Task had none to open.
+    saved_session_id: ?agent.SavedSessionId = null,
 
     pub fn takeExecution(self: *Candidate) owned_execution.OwnedTaskExecution {
         return self.execution.take();
@@ -418,6 +436,9 @@ pub const Job = struct {
     rebind: ?Rebind = null,
     continuation_source_id: ?u64 = null,
     export_checkpoint_fn: ?*const fn (*Job, *agent_session.Access, []const u8) ExportOutcome = null,
+    /// The saved session the Session this job opened holds, once the worker
+    /// has read it.
+    saved_session_id: ?agent.SavedSessionId = null,
     /// Borrowed from the transferred execution owner. Workers never mutate
     /// this view; composition clears it before freeing a rejected execution.
     credential: []const u8 = &.{},
@@ -597,10 +618,16 @@ pub const Job = struct {
                 .last_compact_id = self.attempt.compact_id_floor,
                 .last_ui_request_id = self.attempt.ui_request_id_floor,
             },
+            .saved_session = self.attempt.savedSession(),
         };
         var report: ?agent.CheckpointRestoreReport = null;
-        var binding = if (self.attempt.checkpoint) |checkpoint| restored: {
-            var source = self.store.?.openVerified(checkpoint.blob, &self.cancellation) catch |err| return .{ .failure = switch (err) {
+        // A saved-session Task has no blob to restore: AgentCore reads the
+        // Conversation from the saved session the options name, or starts a
+        // new one. Only a record with a blob goes through checkpoint restore.
+        const checkpoint_blob = if (self.attempt.checkpoint) |checkpoint| checkpoint.blob else null;
+        var binding = if (checkpoint_blob) |blob| restored: {
+            const checkpoint = self.attempt.checkpoint.?;
+            var source = self.store.?.openVerified(blob, &self.cancellation) catch |err| return .{ .failure = switch (err) {
                 error.Cancelled => .cancelled,
                 error.BlobMissing => .checkpoint_missing,
                 error.BlobMismatch => .checkpoint_mismatch,
@@ -613,7 +640,7 @@ pub const Job = struct {
                 .source = .{ .context = &source, .read_fn = readCheckpoint },
                 .expectation = .{
                     .logical_session_id = checkpoint.session.logical_session_id,
-                    .checkpoint_generation = checkpoint.blob.generation,
+                    .checkpoint_generation = blob.generation,
                     .last_run_id = checkpoint.session.last_run_id,
                     .last_compact_id = checkpoint.session.last_compact_id,
                     .model = checkpoint.session.model,
@@ -630,6 +657,16 @@ pub const Job = struct {
             access.deinit();
             return self.rejectCandidate(&binding, report, .restore_rejected);
         };
+        if (options.saved_session != .none) {
+            // The id the Task will name: the one it asked for, or the new
+            // session's. What an opened session holds is not judged here; it
+            // may hold more than Product history, from the MetaCodes CLI.
+            const saved = access.savedSessionState() catch {
+                access.deinit();
+                return self.rejectCandidate(&binding, report, .restore_rejected);
+            };
+            self.saved_session_id = saved.session_id;
+        }
         access.deinit();
 
         var target_checkpoint: ?checkpoint_record.Record = null;
@@ -649,6 +686,7 @@ pub const Job = struct {
             .report = report,
             .execution = self.attempt.execution.take(),
             .checkpoint = target_checkpoint,
+            .saved_session_id = self.saved_session_id,
         } };
     }
 
@@ -658,6 +696,7 @@ pub const Job = struct {
             .report = report,
             .execution = self.attempt.execution.take(),
             .rejection = reason,
+            .saved_session_id = self.saved_session_id,
         } };
     }
 };
@@ -684,6 +723,11 @@ fn mapRestoreError(err: anyerror) Failure {
         => .runtime_refresh_required,
         error.RuntimeShuttingDown => .runtime_unavailable,
         error.SessionCapacity => .session_capacity,
+        // The saved session a covered Task names is gone, or AgentCore has
+        // nowhere to keep one: the same standing as a missing blob.
+        error.SavedSessionNotFound, error.SavedSessionStoreUnavailable => .checkpoint_missing,
+        // Another live Session holds it; this process's own closes first.
+        error.LogicalSessionConflict => .runtime_busy,
         else => .restore_rejected,
     };
 }
