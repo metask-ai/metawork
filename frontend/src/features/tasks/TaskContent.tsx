@@ -1621,15 +1621,17 @@ const RunExchange = memo(function RunExchange({
           ),
       )
     : -1;
-  const changesVisible =
-    fileChangesEnabled && hasVisibleFileChanges(run.fileChanges);
+  const visibleChanges =
+    fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
+      ? run.fileChanges
+      : null;
   let responseInfoAt = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
       if (
         entry.kind === "image" ||
         (entry.kind === "files" &&
-          ((outputsEnabled && entry.outputs.length > 0) || changesVisible)) ||
+          ((outputsEnabled && entry.outputs.length > 0) || visibleChanges)) ||
         (entry.kind === "video" && videoPreviewLoader)
       )
         responseInfoAt = entry.identity;
@@ -2009,7 +2011,7 @@ const RunExchange = memo(function RunExchange({
         </Message>
       )
     ) : entry.kind === "files" ? (
-      ((outputsEnabled && entry.outputs.length > 0) || changesVisible) && (
+      ((outputsEnabled && entry.outputs.length > 0) || visibleChanges) && (
         <Message
           role="assistant"
           key={entry.identity}
@@ -2034,9 +2036,9 @@ const RunExchange = memo(function RunExchange({
                 }
               />
             )}
-            {changesVisible && (
+            {visibleChanges && (
               <RunFileChangesSummary
-                fileChanges={run.fileChanges}
+                fileChanges={visibleChanges}
                 onReview={(opener) =>
                   onReviewFileChanges(taskId, run.id, opener)
                 }
