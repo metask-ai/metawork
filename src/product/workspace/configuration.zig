@@ -39,15 +39,18 @@ pub const Error = std.mem.Allocator.Error || error{
 };
 
 pub const PersistenceError = FileStoreError;
+const LoadError = std.mem.Allocator.Error || error{ReadFailed} ||
+    std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
+    std.Io.File.OpenError || std.Io.File.LengthError || std.Io.File.ReadPositionalError;
 
 pub const Persistence = struct {
     log_sink: ?log.Sink = null,
     context: *anyopaque,
-    load_fn: *const fn (*anyopaque, std.mem.Allocator) PersistenceError!?[]u8,
+    load_fn: *const fn (*anyopaque, std.mem.Allocator) LoadError!?[]u8,
     commit_fn: *const fn (*anyopaque, []const u8) PersistenceError!void,
     recover_fn: *const fn (*anyopaque, []const u8) PersistenceError!void,
 
-    fn loadAlloc(self: Persistence, allocator: std.mem.Allocator) PersistenceError!?[]u8 {
+    fn loadAlloc(self: Persistence, allocator: std.mem.Allocator) LoadError!?[]u8 {
         return self.load_fn(self.context, allocator);
     }
 
@@ -323,9 +326,9 @@ pub const FileStore = struct {
         return .{ .context = self, .load_fn = loadEffect, .commit_fn = commitEffect, .recover_fn = recoverEffect };
     }
 
-    fn loadEffect(context: *anyopaque, allocator: std.mem.Allocator) PersistenceError!?[]u8 {
+    fn loadEffect(context: *anyopaque, allocator: std.mem.Allocator) LoadError!?[]u8 {
         const self: *FileStore = @ptrCast(@alignCast(context));
-        return self.loadAlloc(allocator);
+        return self.loadAllocWithCause(allocator);
     }
 
     fn commitEffect(context: *anyopaque, bytes: []const u8) PersistenceError!void {
@@ -364,7 +367,14 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) FileStoreError!?[]u8 {
-        if (self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
+        return self.loadAllocWithCause(allocator) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
+    fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) LoadError!?[]u8 {
+        if (try self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
         const file = no_follow_file.open(
             self.dir,
             self.io,
@@ -372,15 +382,14 @@ pub const FileStore = struct {
             .{ .follow_symlinks = false, .resolve_beneath = true },
         ) catch |err| switch (err) {
             error.FileNotFound => return null,
-            else => return error.ReadFailed,
+            else => return err,
         };
         defer file.close(self.io);
-        const length = file.length(self.io) catch return error.ReadFailed;
+        const length = try file.length(self.io);
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;
         const bytes = try allocator.alloc(u8, @intCast(length));
         errdefer allocator.free(bytes);
-        const read = file.readPositionalAll(self.io, bytes, 0) catch
-            return error.ReadFailed;
+        const read = try file.readPositionalAll(self.io, bytes, 0);
         if (read != length) return error.ReadFailed;
         return bytes;
     }
@@ -635,15 +644,15 @@ pub const FileStore = struct {
         return null;
     }
 
-    fn hasIncompleteRecoveryArtifact(self: *FileStore) bool {
-        var iterable = self.dir.openDir(
+    fn hasIncompleteRecoveryArtifact(self: *FileStore) !bool {
+        var iterable = try self.dir.openDir(
             self.io,
             ".",
             .{ .iterate = true, .follow_symlinks = false },
-        ) catch return true;
+        );
         defer iterable.close(self.io);
         var iterator = iterable.iterate();
-        while (iterator.next(self.io) catch return true) |entry| {
+        while (try iterator.next(self.io)) |entry| {
             if (entry.kind == .file and
                 (recoveryTransactionId(entry.name, ".pending") != null or
                     recoveryTransactionId(entry.name, ".bak") != null))
@@ -846,6 +855,32 @@ test "automatic root bootstrap distinguishes read and definite write failures" {
     defer write_failed.deinit();
     try std.testing.expectEqual(Health.write_failed, write_failed.health);
     try std.testing.expect(write_failed.configuration == null);
+}
+
+test "automatic root bootstrap reports the denied read once and keeps recovery available" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    var initial = try Runtime.bootstrap(std.testing.allocator, store.persistence());
+    defer initial.deinit();
+    try std.testing.expectEqual(Health.ready, initial.health);
+    try tmp.dir.setFilePermissions(std.testing.io, file_name, .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(std.testing.io, file_name, .fromMode(0o600), .{}) catch unreachable;
+    if (tmp.dir.openFile(std.testing.io, file_name, .{})) |readable| {
+        readable.close(std.testing.io);
+        return error.SkipZigTest; // A privileged process can bypass the mode bits.
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    var records: log.testing.Records = .{};
+    var capability = store.persistence();
+    capability.log_sink = records.sink();
+    var reopened = try Runtime.bootstrap(std.testing.allocator, capability);
+    defer reopened.deinit();
+    try std.testing.expectEqual(Health.read_failed, reopened.health);
+    try std.testing.expect(reopened.recovery_required);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "AccessDenied", .origin = "environment" });
 }
 
 test "automatic root file recovery quarantines exact prior canonical bytes" {

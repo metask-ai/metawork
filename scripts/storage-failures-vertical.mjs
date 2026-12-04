@@ -113,6 +113,23 @@ export async function verifyStorageFailures({
   );
 
   if (process.platform === "darwin") {
+    const workspaceRootStore = join(
+      dataRoot,
+      "workbench",
+      "automatic-workspace-root.store",
+    );
+    await restart(
+      "Workbench configuration read denied",
+      async () => {
+        await chmod(workspaceRootStore, 0);
+        await assert.rejects(readFile(workspaceRootStore), { code: "EACCES" });
+      },
+      (state, expectFailure) => {
+        assert.equal(state.automaticWorkspaceRoot.health, "read_failed");
+        expectFailure("workbench_config", "environment", /^AccessDenied$/);
+      },
+    );
+
     const registry = join(dataRoot, "mcp", "registry.json");
     await restart(
       "MCP registry read denied",
