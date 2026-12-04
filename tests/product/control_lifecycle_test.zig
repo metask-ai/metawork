@@ -5524,7 +5524,7 @@ const TestScheduleSupport = struct {
 };
 
 test "retired Schedule data starts empty without locking interactive Task creation" {
-    for ([_]product_control.SchedulePersistenceCommit{ .committed, .failed, .outcome_unknown }) |recovery| {
+    for ([_]product_control.SchedulePersistenceCommit{ .committed, .failed, .environment_failed, .outcome_unknown }) |recovery| {
         fake_core.reset();
         const runtime = try createTestComposition(.{
             .worker_count = 1,
@@ -5560,7 +5560,7 @@ test "retired Schedule data starts empty without locking interactive Task creati
         try std.testing.expect(workbench.newTaskAdmissionView().available);
         try std.testing.expectEqual(switch (recovery) {
             .committed => product_control.SchedulePersistenceHealth.ready,
-            .failed => .write_failed,
+            .failed, .environment_failed => .write_failed,
             .outcome_unknown => .outcome_unknown,
         }, workbench.schedule.persistenceHealth());
         try std.testing.expectEqual(@as(usize, 1), schedule_support.recoveries);
