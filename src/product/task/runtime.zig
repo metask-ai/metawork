@@ -8517,7 +8517,7 @@ pub const Runtime = struct {
             task.runtime.executionConst() != null and
             task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
         const attempt_id = job.attempt.attempt_id;
-        const mode: enum { fresh, checkpoint, rebind } = if (job.rebind != null) .rebind else if (job.attempt.checkpoint != null) .checkpoint else .fresh;
+        const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
         const started_ms = job.log_started_ms;
         task.runtime.restore_job = null;
         task.runtime.active_operation = .none;
