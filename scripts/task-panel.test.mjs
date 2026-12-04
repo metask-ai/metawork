@@ -5173,8 +5173,8 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
     /<button[^>]*>.*File changes.*Review changes.*<\/button>/,
   );
   assert.ok(
-    visible.indexOf('class="message-info-bar" data-role="assistant"') <
-      visible.indexOf(">File changes<"),
+    visible.indexOf(">File changes<") <
+      visible.indexOf('class="message-info-bar" data-role="assistant"'),
   );
   assert.match(visible, /run-process-fold/);
   assert.match(visible, />0:12</);
