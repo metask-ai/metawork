@@ -712,7 +712,7 @@ pub const Runtime = struct {
     }
 
     fn reportRefreshStats(self: *Runtime, shutdown: bool) void {
-        self.refresh_log.report(self.ports.log_sink, self.ports.timer.now(), self.state.activation, shutdown);
+        self.refresh_log.report(self.ports.log_sink, self.ports.timer.now(), &self.state, shutdown);
     }
 
     pub fn syncRefreshJob(self: *Runtime) bool {
@@ -3658,6 +3658,11 @@ fn testEmptyRuntime(harness: *TestHarness) !Runtime {
     const allocator = std.testing.allocator;
     const preparation: configuration.Preparation = .{ .allocator = allocator, .state = .empty };
     var manifest = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+    return testRuntimeWithManifest(harness, &manifest);
+}
+
+fn testRuntimeWithManifest(harness: *TestHarness, manifest: ?*configuration.RuntimeManifest) !Runtime {
+    const allocator = std.testing.allocator;
     const management = try configuration.ManagementPort.init(allocator, .{
         .schema_version = configuration.schema_version,
         .generation = 1,
@@ -3667,7 +3672,7 @@ fn testEmptyRuntime(harness: *TestHarness) !Runtime {
         .persistence = .{ .available = true },
         .credentials = .{ .available = true },
         .limits = test_limits,
-        .runtime_manifest = &manifest,
+        .runtime_manifest = manifest,
     });
     return Runtime.init(allocator, harness.ports(), .{
         .preparation = .{ .allocator = allocator, .state = .empty },
@@ -3801,7 +3806,7 @@ test "refresh compares server health before releasing activation" {
 test "MCP ten-second catalog refreshes every 7500ms and resets hourly stats" {
     var records: log.testing.Records = .{};
     var harness = TestHarness{};
-    var runtime = try testEmptyRuntime(&harness);
+    var runtime = try testRuntimeWithManifest(&harness, null);
     defer runtime.deinit();
     runtime.ports.log_sink = records.sink();
     const servers = [_]ActivationServer{ testHealth(test_server_id, .ready), testHealth("private-log-sentinel", .ready) };
@@ -3826,7 +3831,7 @@ test "MCP ten-second catalog refreshes every 7500ms and resets hourly stats" {
 test "whole refresh failure reports every lost server and preserves recovery across periods" {
     var records: log.testing.Records = .{};
     var harness = TestHarness{};
-    var runtime = try testEmptyRuntime(&harness);
+    var runtime = try testRuntimeWithManifest(&harness, null);
     defer runtime.deinit();
     runtime.ports.log_sink = records.sink();
     const other = "private-log-sentinel";
@@ -3874,6 +3879,82 @@ test "uncertain apply pauses once and idle shutdown emits no refresh stats" {
     runtime.beginShutdown();
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"mcp.refresh_paused", .@"error", .{ .reason = "apply_outcome_unknown", .failures = 0, .origin = "unknown" });
+}
+
+test "acceptance: refresh stats count a loaded server before its first catalog succeeds" {
+    const allocator = std.testing.allocator;
+    var server: configuration.ServerWire = .{
+        .id = test_server_id,
+        .namespace = "private_server",
+        .display_name = "Private Server Name",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .transport = .{ .kind = "streamable_http", .url = "https://example.test/private/mcp" },
+        .auth = .{ .kind = "none", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{},
+    };
+    const fingerprint = configuration.connectionFingerprint(server);
+    server.connection_approval = .{ .fingerprint = &fingerprint };
+    var disabled = server;
+    disabled.id = "disabled";
+    disabled.namespace = "disabled";
+    disabled.enabled = false;
+    var servers = [_]configuration.ServerWire{ server, disabled };
+    const registry: configuration.RegistryWire = .{
+        .schema_version = configuration.schema_version,
+        .generation = 1,
+        .oauth_operation = null,
+        .servers = &servers,
+    };
+    var bytes: [8192]u8 = undefined;
+    const encoded = try configuration.encode(&bytes, registry, test_limits);
+    var initial_preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+    var manifest = (try configuration.RuntimeManifest.candidate(allocator, &.{ .allocator = allocator, .state = .empty })).?;
+    var startup = (try Startup.prepare(allocator, .{
+        .preparation = &initial_preparation,
+        .management = .{
+            .persistence = .{ .available = true },
+            .credentials = .{ .available = true },
+            .limits = test_limits,
+            .runtime_manifest = &manifest,
+        },
+    })).?;
+    var harness: TestHarness = .{};
+    var records: log.testing.Records = .{};
+    var ports = harness.ports();
+    ports.log_sink = records.sink();
+    var runtime = startup.takeRuntime(ports);
+    defer runtime.deinit();
+    try std.testing.expect(runtime.syncInitialHealth());
+
+    var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+    var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+    var apply_completed = false;
+    defer if (!apply_completed) {
+        preparation.deinit();
+        installed.deinit();
+    };
+    try std.testing.expectEqual(@as(usize, 2), installed.entries.len);
+    try std.testing.expect(installed.entries[0].state == .loaded);
+    try std.testing.expect(installed.entries[1].state.absent == .disabled);
+    try std.testing.expect(try runtime.beginConfigurationApply(1));
+    try std.testing.expect(runtime.completeConfigurationApply(1, &preparation, &installed, null, null, true));
+    apply_completed = true;
+    try std.testing.expect(runtime.state.management.?.runtime_manifest.?.entries[0].state == .loaded);
+
+    harness.now_ms += std.time.ms_per_hour;
+    try finishTestRefresh(&runtime, &harness, .{ .unavailable = .binding_mismatch });
+    runtime.beginShutdown();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.refresh_stats", .info, .{
+        .period_s = 3600,
+        .by_apply = 1,
+        .failed = 1,
+        .min_ttl_ms = null,
+    });
+    try records.expect(0, .@"mcp.refresh_stats", .info, .{ .server_count = 1 });
 }
 
 test "server change limit is per ID and resets after reporting" {

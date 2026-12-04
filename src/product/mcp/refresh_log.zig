@@ -3,7 +3,7 @@
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const log = @import("metawork_log_contract");
-const RefreshCause = @import("product_mcp_state").RefreshCause;
+const mcp = @import("product_mcp_state");
 const Failure = @import("product_mcp_refresh_job").Failure;
 const Observations = @This();
 
@@ -34,7 +34,7 @@ const ServerHistory = struct {
 allocator: std.mem.Allocator,
 since_ms: ?u64,
 counts: struct {
-    starts: std.EnumArray(RefreshCause, u64) = .initFill(0),
+    starts: std.EnumArray(mcp.RefreshCause, u64) = .initFill(0),
     coalesced: u64 = 0,
     deferred: u64 = 0,
     succeeded: u64 = 0,
@@ -106,7 +106,20 @@ fn change(self: *Observations, sink: log.Sink, entry: ?*ServerHistory, id: []con
     });
 }
 
-pub fn report(self: *Observations, sink: ?log.Sink, now_ms: ?u64, activation: ?*const agent.McpActivation, shutdown: bool) void {
+fn serverCount(self: *const Observations, state: *const mcp.McpProductState) usize {
+    // Core can accept membership before the first catalog is available.
+    if (state.management) |*management| if (management.runtime_manifest) |manifest| {
+        var count: usize = 0;
+        for (manifest.entries) |entry| count += @intFromBool(entry.state == .loaded);
+        return count;
+    };
+    if (state.activation) |activation| return activation.serverHealth().len;
+    var count: usize = 0;
+    for (self.servers.values()) |entry| count += @intFromBool(entry.unavailable);
+    return count;
+}
+
+pub fn report(self: *Observations, sink: ?log.Sink, now_ms: ?u64, state: *const mcp.McpProductState, shutdown: bool) void {
     if (self.since_ms == null) self.since_ms = now_ms;
     const elapsed = if (now_ms) |now| now -| self.since_ms.? else null;
     if (!shutdown and (elapsed orelse 0) < std.time.ms_per_hour) return;
@@ -118,16 +131,12 @@ pub fn report(self: *Observations, sink: ?log.Sink, now_ms: ?u64, activation: ?*
     if (sink) |output| {
         var min_ttl: ?u64 = null;
         var zero_ttl: usize = 0;
-        var server_count: usize = 0;
-        if (activation) |current| {
-            server_count = current.serverHealth().len;
+        if (state.activation) |current| {
             for (current.catalogServers()) |server| {
                 if (server.ttl_remaining_ms == 0) {
                     zero_ttl += 1;
                 } else min_ttl = @min(min_ttl orelse server.ttl_remaining_ms, server.ttl_remaining_ms);
             }
-        } else {
-            for (self.servers.values()) |entry| server_count += @intFromBool(entry.unavailable);
         }
         output.record(.info, .@"mcp.refresh_stats", .{
             .period_s = if (elapsed) |ms| ms / std.time.ms_per_s else null,
@@ -141,7 +150,7 @@ pub fn report(self: *Observations, sink: ?log.Sink, now_ms: ?u64, activation: ?*
             .succeeded = c.succeeded,
             .retained = c.retained,
             .failed = c.failed,
-            .server_count = server_count,
+            .server_count = self.serverCount(state),
             .min_ttl_ms = min_ttl,
             .zero_ttl_servers = zero_ttl,
             .state_changes_suppressed = c.suppressed,
