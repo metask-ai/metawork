@@ -84,10 +84,6 @@ pub const cancellation_poll_ms: i64 = 50;
 /// so this bounds those threads' concurrency, never the link.
 const callback_slots: usize = 64;
 
-/// Written once when the server takes the link. The acceptance checks look
-/// for it in the executable to tell whether a build contains this file.
-pub const serving_marker = "execution half serving an Agent Runtime";
-
 /// What the composition root hands over: a Runtime made with the notifier
 /// this server supplies, and how to shut it down.
 pub const Runtime = struct {
@@ -103,6 +99,7 @@ pub const Factory = struct {
 
 pub const Options = struct {
     factory: Factory,
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     exit_deadline_ms: u64 = default_exit_deadline_ms,
     /// Tests only: wait this long before sending each event, so that a
     /// terminal not held behind its events would observably overtake them.
@@ -141,6 +138,12 @@ pub fn server(options: *const Options) execution_mode.Server {
     return .{ .context = @constCast(options), .serve_fn = serve };
 }
 
+/// Fixture access during Factory.create, before the server begins accepting calls.
+pub fn callbackTableForTesting(notifier: contract.control.EventReadyNotifier) *agent_link.pending.Table {
+    const self: *Server = @ptrCast(@alignCast(notifier.context.?));
+    return &self.callbacks;
+}
+
 fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     const options: *const Options = @ptrCast(@alignCast(context.?));
     const self = link.allocator.create(Server) catch return .resource_unavailable;
@@ -149,6 +152,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .allocator = link.allocator,
         .outbound = undefined,
         .callbacks = undefined,
+        .log_sink = options.log_sink,
         .registry = .{ .allocator = link.allocator, .io = link.io },
         .runtime = undefined,
         .event_delay_ms = options.event_delay_ms,
@@ -161,7 +165,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .context = self,
         .notify_fn = notifyEvents,
     }) orelse return .resource_unavailable;
-    std.log.scoped(.metawork).info(serving_marker, .{});
+    if (self.log_sink) |sink| sink.record(.info, .@"execution.serving", .{});
 
     const forwarder = std.Thread.spawn(
         .{ .stack_size = channel.io_thread_stack_bytes },
@@ -180,7 +184,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     // The link is over. From here every path ends the process, and the
     // watchdog is what bounds the one that does not end by itself. Nothing
     // will answer a callback now, so none waits for one.
-    armWatchdog(link.io, options.exit_deadline_ms);
+    armWatchdog(self, options.exit_deadline_ms);
     self.callbacks.close();
     self.leases.close(self);
     self.runtime.shutdown_fn(self.runtime.context);
@@ -192,19 +196,21 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     };
 }
 
-fn armWatchdog(io: std.Io, deadline_ms: u64) void {
+fn armWatchdog(server_state: *Server, deadline_ms: u64) void {
     const Watchdog = struct {
-        fn run(watch_io: std.Io, milliseconds: u64) void {
-            std.Io.sleep(watch_io, .fromMilliseconds(@intCast(milliseconds)), .awake) catch {};
-            hardExit(@intFromEnum(Exit.exit_deadline));
+        fn run(half: *Server, milliseconds: u64) void {
+            std.Io.sleep(half.io, .fromMilliseconds(@intCast(milliseconds)), .awake) catch {};
+            half.fail(.exit_deadline);
         }
     };
-    const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Watchdog.run, .{ io, deadline_ms }) catch
-        hardExit(@intFromEnum(Exit.exit_deadline));
+    const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Watchdog.run, .{ server_state, deadline_ms }) catch
+        server_state.fail(.exit_deadline);
     thread.detach();
 }
 
 const Server = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
+    exiting: std.atomic.Value(bool) = .init(false),
     io: std.Io,
     allocator: std.mem.Allocator,
     outbound: channel.Outbound,
@@ -237,7 +243,13 @@ const Server = struct {
     /// Ends the process for a fault on this side. The UI half reads the end
     /// of the stream, which is the one failure it handles.
     fn fail(self: *Server, exit: Exit) noreturn {
-        _ = self;
+        if (!self.exiting.swap(true, .acq_rel)) {
+            if (self.log_sink) |sink| {
+                const until = logging.deadline(self.io, 50);
+                sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
+                logging.flush(until);
+            }
+        }
         hardExit(@intFromEnum(exit));
     }
 
@@ -464,8 +476,9 @@ const Leases = struct {
 
         var leases = self.entries.valueIterator();
         while (leases.next()) |lease| {
-            half.runtime.port.releaseSkillCatalog(lease.*) catch |err|
-                logging.warn(.@"execution.catalog_release_failed", .{ .reason = err });
+            half.runtime.port.releaseSkillCatalog(lease.*) catch |err| {
+                if (half.log_sink) |sink| sink.record(.warn, .@"execution.catalog_release_failed", .{ .reason = err, .origin = .internal });
+            };
         }
         self.entries.deinit(half.allocator);
     }
@@ -1124,7 +1137,7 @@ const Withdrawn = struct {
     }
 };
 
-/// One callback, answered, or `null` when the link is gone.
+/// Callback consumers that only need an answer or their existing fallback.
 fn callBack(
     self: *Server,
     comptime callback: rpc.Callback,
@@ -1132,16 +1145,29 @@ fn callBack(
     request: rpc.Request(callback),
     withdrawn: ?Withdrawn,
 ) ?CallbackReply(callback) {
+    return callBackChecked(self, callback, handle, request, withdrawn) catch null;
+}
+
+fn callBackChecked(
+    self: *Server,
+    comptime callback: rpc.Callback,
+    handle: u64,
+    request: rpc.Request(callback),
+    withdrawn: ?Withdrawn,
+) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
     const bytes = rpc.encodeRequest(callback, self.allocator, handle, request) catch self.fail(.resource_unavailable);
     defer {
         std.crypto.secureZero(u8, bytes);
         self.allocator.free(bytes);
     }
-    const correlation = self.callbacks.openWaiting() catch return null;
+    const correlation = self.callbacks.openWaiting() catch |err| return switch (err) {
+        error.Closed => error.LinkClosed,
+        error.CorrelationExhausted => error.CallbackUnavailable,
+    };
     const submitted = self.outbound.submitWaiting(.request, correlation, bytes) catch self.fail(.resource_unavailable);
     if (submitted != .queued) {
         self.callbacks.discardUnsent(correlation);
-        return null;
+        return if (submitted == .closed) error.LinkClosed else error.CallbackUnavailable;
     }
     var withdrawal: Withdrawal = undefined;
     const claimed = if (withdrawn) |value| watched: {
@@ -1152,7 +1178,7 @@ fn callBack(
         });
     } else self.callbacks.claim(correlation);
     const response = switch (claimed) {
-        .link_closed => return null,
+        .link_closed => return error.LinkClosed,
         .response => |value| value,
     };
     var result: CallbackReply(callback) = .{
@@ -1392,13 +1418,18 @@ const RunEffects = struct {
 
     fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
         const self: *RunEffects = @ptrCast(@alignCast(ctx));
-        var answer = callBack(self.server, .vision_read, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) orelse return .{ .failed = if (cancellation.isRequested()) .cancelled else .service_failed };
+        var answer = callBackChecked(self.server, .vision_read, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) catch |err| return .{
+            .failed = if (cancellation.isRequested()) .cancelled else .{ .service_failed = switch (err) {
+                error.CallbackUnavailable => .callback_unavailable,
+                error.LinkClosed => .link_closed,
+            } },
+        };
         defer answer.deinit();
         const image = switch (answer.value) {
             .failed => return answer.value,
             .image => |img| img,
         };
-        return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .size_limit } } };
+        return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .{ .size_limit = .resource } } } };
     }
 
     fn deliveryInput(self: *RunEffects) contract.FileDeliveryInput {
@@ -1497,11 +1528,14 @@ const RunEffects = struct {
             return .{ .failed = .download_failed };
         defer self.server.allocator.free(bytes);
         if (bytes.len > contract.generate_video.max_file_bytes) return .{ .failed = .download_failed };
-        var answer = callBack(self.server, .video_commit, self.handle, .{
+        var answer = callBackChecked(self.server, .video_commit, self.handle, .{
             .run_id = self.run_id,
             .bytes = bytes,
             .length = length,
-        }, .http(cancellation)) orelse return .{ .failed = .output_failed };
+        }, .http(cancellation)) catch |err| return .{ .failed = .{ .output_failed = switch (err) {
+            error.CallbackUnavailable => .resource,
+            error.LinkClosed => .link_closed,
+        } } };
         defer answer.deinit();
         return answer.value;
     }
@@ -1769,6 +1803,25 @@ fn writtenKinds(file: std.Io.File, out: []agent_link.Kind) ![]agent_link.Kind {
         count += 1;
     }
     return out[0..count];
+}
+
+test "a video output callback reports exhausted IDs and a closed link separately" {
+    var server_state: Server = undefined;
+    server_state.allocator = std.testing.allocator;
+    try server_state.callbacks.init(std.testing.io, std.testing.allocator, 1);
+    defer server_state.callbacks.deinit();
+    var effects: RunEffects = .{ .server = &server_state, .handle = 1, .run_id = 2, .arena = .init(std.testing.allocator) };
+    defer effects.arena.deinit();
+    var cancel: contract.http_transport.Cancellation = .{};
+    server_state.callbacks.next = std.math.maxInt(u64);
+    for ([_]bool{ false, true }) |closed| {
+        if (closed) server_state.callbacks.close();
+        var bytes = std.Io.Reader.fixed("video");
+        const failure = RunEffects.commitVideo(&effects, &bytes, 5, &cancel).failed;
+        try std.testing.expect(failure == .output_failed);
+        const Origin = @import("metawork_log_contract").Origin;
+        try std.testing.expectEqual(if (closed) Origin.unknown else Origin.internal, failure.origin());
+    }
 }
 
 test "an event goes out only into room the caller has granted" {

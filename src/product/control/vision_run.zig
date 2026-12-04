@@ -91,7 +91,7 @@ const Files = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
-        const normalized = normalizeAbsolute(absolute catch return .{ .failed = .size_limit }) orelse return .{ .failed = .path_denied };
+        const normalized = normalizeAbsolute(absolute catch return .{ .failed = .{ .size_limit = .resource } }) orelse return .{ .failed = .path_denied };
         var root = self.workspace;
         const relative = allowed: {
             if (self.store) |store| if (under(store, normalized)) |rel| {
@@ -105,8 +105,8 @@ const Files = struct {
         defer file.close(self.io);
         const stat = file.stat(self.io) catch return .{ .failed = .path_denied };
         if (stat.kind != .file) return .{ .failed = .path_denied };
-        if (stat.size > self.limit) return .{ .failed = .size_limit };
-        const bytes = a.alloc(u8, @intCast(stat.size)) catch return .{ .failed = .size_limit };
+        if (stat.size > self.limit) return .{ .failed = .{ .size_limit = .input } };
+        const bytes = a.alloc(u8, @intCast(stat.size)) catch return .{ .failed = .{ .size_limit = .resource } };
         var offset: usize = 0;
         while (offset < bytes.len) {
             if (cancel.isRequested()) return .{ .failed = .cancelled };
@@ -117,20 +117,20 @@ const Files = struct {
         const after = file.stat(self.io) catch return .{ .failed = .path_denied };
         if (after.size != stat.size or after.mtime.nanoseconds != stat.mtime.nanoseconds) return .{ .failed = .path_denied };
         const format = attachment.image.visionFormat(bytes) catch return .{ .failed = .unsupported_format };
-        var work = attachment.image.Work.fromOriginal(a, bytes, format) catch return .{ .failed = .size_limit };
+        var work = attachment.image.Work.fromOriginal(a, bytes, format) catch return .{ .failed = .{ .size_limit = .resource } };
         defer work.deinit(a);
         var decoder = self.decoder;
         decoder.cancellation = &cancel.state;
         work.decode(a, decoder) catch return .{ .failed = if (cancel.isRequested()) .cancelled else .unsupported_format };
         if (cancel.isRequested()) return .{ .failed = .cancelled };
-        work.renderModel(a) catch return .{ .failed = .size_limit };
+        work.renderModel(a) catch |err| return .{ .failed = .{ .size_limit = if (err == error.OutOfMemory) .resource else .input } };
         return .{ .image = .{
             .format = if (work.passthrough) switch (format) {
                 .png => .png,
                 .jpeg => .jpeg,
                 .webp => .webp,
             } else .png,
-            .bytes = allocator.dupe(u8, work.model) catch return .{ .failed = .size_limit },
+            .bytes = allocator.dupe(u8, work.model) catch return .{ .failed = .{ .size_limit = .resource } },
         } };
     }
 };
@@ -223,8 +223,14 @@ pub fn testWorkspaceRead(open: Open) !void {
         try dir.dir.symLink(io, "..", "workspace/linked-dir", .{ .is_directory = true });
         try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, "linked-dir/outside.png", &cancel).failed);
     }
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const no_memory = Files.read(&files, failing.allocator(), "screenshot.bin", &cancel).failed;
+    try std.testing.expect(no_memory == .size_limit);
+    try std.testing.expectEqual(.internal, no_memory.origin());
     files.limit = 8;
-    try std.testing.expectEqual(Vision.Failure.size_limit, Files.read(&files, a, "screenshot.bin", &cancel).failed);
+    const too_large = Files.read(&files, a, "screenshot.bin", &cancel).failed;
+    try std.testing.expect(too_large == .size_limit);
+    try std.testing.expectEqual(.user, too_large.origin());
     cancel.request();
     try std.testing.expectEqual(Vision.Failure.cancelled, Files.read(&files, a, "screenshot.bin", &cancel).failed);
 }

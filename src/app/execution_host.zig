@@ -131,6 +131,9 @@ pub const Host = struct {
     reaper: ?std.Thread = null,
     reaped: std.Io.Event = .unset,
     term: ?std.process.Child.Term = null,
+    // Windows Child.wait narrows the native DWORD exit status to u8.
+    windows_exit_status: ?u32 = null,
+    termination_sent: std.atomic.Value(bool) = .init(false),
     stopped: bool = false,
     settle: ?Settle = null,
 
@@ -344,20 +347,45 @@ pub const Host = struct {
     /// sees the end of the stream and the loss asks for this, and by then
     /// the pid may name another process.
     pub fn terminate(self: *Host) bool {
-        switch (builtin.os.tag) {
-            .windows => {
-                _ = std.os.windows.ntdll.NtTerminateProcess(
-                    self.termination,
-                    @enumFromInt(@as(u32, 1)),
-                );
-                return true;
-            },
-            else => {
-                if (self.reaped.isSet()) return false;
-                std.posix.kill(self.termination, .KILL) catch {};
-                return true;
-            },
+        if (!self.signalTermination()) return false;
+        self.termination_sent.store(true, .release);
+        return true;
+    }
+
+    extern "c" fn metawork_execution_child_exiting(pid: std.posix.pid_t) bool;
+
+    fn signalTermination(self: *Host) bool {
+        if (self.reaped.isSet()) return false;
+        if (builtin.os.tag == .windows) {
+            const windows = std.os.windows;
+            const zero: windows.LARGE_INTEGER = 0;
+            if (windows.ntdll.NtWaitForSingleObject(self.termination, .FALSE, &zero) == windows.NTSTATUS.WAIT_0) return false;
+            return windows.ntdll.NtTerminateProcess(self.termination, @enumFromInt(@as(u32, 1))) == .SUCCESS;
         }
+        if (builtin.os.tag == .macos and metawork_execution_child_exiting(self.termination)) return false;
+        std.posix.kill(self.termination, .KILL) catch return false;
+        return true;
+    }
+
+    pub fn simulateExternalKill(self: *Host) void {
+        if (!builtin.is_test) @compileError("test fixture only");
+        _ = self.signalTermination();
+    }
+
+    pub fn terminatedByUs(self: *Host) bool {
+        if (!self.termination_sent.load(.acquire)) return false;
+        if (builtin.os.tag == .windows) return self.windows_exit_status == 1;
+        const term = self.term orelse return false;
+        return term == .signal and term.signal == .KILL;
+    }
+
+    pub fn exitStatus(self: *Host) ?u32 {
+        if (builtin.os.tag == .windows) return self.windows_exit_status;
+        return switch (self.term orelse return null) {
+            .exited => |code| code,
+            .signal, .stopped => |sig| @intFromEnum(sig),
+            .unknown => |raw| raw,
+        };
     }
 
     /// A deadline on a stretch of waiting: at the deadline the child is
@@ -381,6 +409,12 @@ pub const Host = struct {
 
     fn reaperMain(self: *Host) void {
         self.term = self.child.wait(self.io) catch null;
+        if (builtin.os.tag == .windows and self.term != null) {
+            const windows = std.os.windows;
+            var info: windows.PROCESS.BASIC_INFORMATION = undefined;
+            if (windows.ntdll.NtQueryInformationProcess(self.termination, .BasicInformation, &info, @sizeOf(@TypeOf(info)), null) == .SUCCESS)
+                self.windows_exit_status = @intFromEnum(info.ExitStatus);
+        }
         self.reaped.set(self.io);
     }
 
@@ -464,10 +498,12 @@ pub const ObservationWindow = struct {
         return .{ .bound_ms = @intCast(bound_ms), .start_ms = start_ms, .last_check_ms = start_ms };
     }
 
-    pub fn elapsed(self: *ObservationWindow, now_ms: i64) i64 {
-        if (now_ms - self.last_check_ms > self.bound_ms) self.start_ms = now_ms;
+    pub fn observe(self: *ObservationWindow, now_ms: i64) struct { elapsed_ms: i64, gap_ms: ?i64 } {
+        const interval = now_ms - self.last_check_ms;
+        const gap = interval > self.bound_ms;
+        if (gap) self.start_ms = now_ms;
         self.last_check_ms = now_ms;
-        return now_ms - self.start_ms;
+        return .{ .elapsed_ms = now_ms - self.start_ms, .gap_ms = if (gap) interval else null };
     }
 };
 
@@ -486,7 +522,7 @@ pub fn setWithin(io: std.Io, event: *std.Io.Event, bound_ms: u64) bool {
     // turn every wait into an apparent suspension.
     const interval_ms = @max(1, @divTrunc(window.bound_ms, 2));
     while (!event.isSet()) {
-        const elapsed = window.elapsed(started.durationTo(.now(io, .awake)).toMilliseconds());
+        const elapsed = window.observe(started.durationTo(.now(io, .awake)).toMilliseconds()).elapsed_ms;
         if (elapsed >= window.bound_ms) return event.isSet();
         event.waitTimeout(io, .{ .duration = .{
             .raw = .fromMilliseconds(@min(interval_ms, window.bound_ms - elapsed)),
@@ -509,12 +545,16 @@ pub fn requested(args: std.process.Args, gpa: std.mem.Allocator) bool {
     return false;
 }
 
+pub const generation_span: u64 = 1 << 32;
+
+pub fn processNumber(route_id: u64) u64 {
+    return route_id / generation_span + 1;
+}
+
 /// The Session id floor a later execution process is started with, as
 /// `--session-id-floor=<decimal>`. A number, so it cannot redirect anything.
 pub const session_floor_flag = "--session-id-floor=";
 
-/// The floor this process was started with; zero when there is none or the
-/// argument does not parse.
 /// Where the execution process keeps its fault record: the window's data
 /// root, which the child has no other way to know.
 pub const data_root_flag = "--data-root=";

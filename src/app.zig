@@ -899,7 +899,7 @@ const App = struct {
                         range.spawned_unix_ms,
                         &summary_storage,
                     );
-                    if (summary.len != 0) std.log.scoped(.metawork).warn("execution fault report bytes={d}", .{summary.len});
+                    if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
                 }
                 control.abandonSessionsInRouteRange(range.first, range.end);
                 control.expireMcpCatalog();
@@ -937,6 +937,7 @@ fn createAgentRuntime(
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
+        .log_sink = logging.sink(),
         .max_sessions = 50,
         .mcp_input = mcp_input,
         .max_ui_request_bytes = pending_ui_json_capacity,
@@ -988,7 +989,8 @@ comptime {
 /// The execution process: the Agent Runtime, served over the link to the
 /// window that started it. Never returns.
 fn runExecutionHalf(init: std.process.Init) noreturn {
-    logging.installExecution(init);
+    const floor = execution_host.sessionFloor(init.minimal.args, init.gpa);
+    logging.installExecution(init, execution_host.processNumber(floor));
     const Factory = struct {
         io: std.Io,
         floor: u64,
@@ -996,10 +998,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch |failure| {
-                std.log.scoped(.metawork).err("execution half cannot create the Agent Runtime: {s}", .{@errorName(failure)});
-                return null;
-            };
+            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1007,7 +1006,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         fn shutdown(context: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.runtime.?.shutdown() catch |failure|
-                std.log.scoped(.metawork).warn("execution half Agent Runtime shutdown: {s}", .{@errorName(failure)});
+                logging.warn(.@"agent.runtime_shutdown_failed", .{ .origin = .internal, .reason = failure });
         }
     };
     // The window passes its data root, which it alone resolved and holds the
@@ -1019,16 +1018,17 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             .data_root = data_root,
             .identity = fault_identity,
         }) catch |failure| {
-            std.log.scoped(.metawork).warn("execution process fault capture unavailable: {s}", .{@errorName(failure)});
+            logging.warn(.@"execution.fault_capture_unavailable", .{ .origin = .environment, .reason = failure });
             break :installed false;
         };
         break :installed true;
     } else false;
     var factory: Factory = .{
         .io = init.io,
-        .floor = execution_host.sessionFloor(init.minimal.args, init.gpa),
+        .floor = floor,
     };
     const options: execution_server.Options = .{
+        .log_sink = logging.sink(),
         .factory = .{ .context = &factory, .create_fn = Factory.create },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
     };
@@ -1192,6 +1192,7 @@ pub fn run(init: std.process.Init) !void {
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
         .logging = launch,
+        .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
     });
