@@ -491,6 +491,34 @@ const ConnectionTestResult = struct {
     }
 };
 
+const ConnectionTestLog = struct {
+    target: std.meta.Tag(ConnectionTestJob.Target),
+    mcp_server_id: ?log.OpaqueId,
+    origin: ?log.Origin,
+    detection: ?std.meta.Tag(mcp_configuration.HttpDraftDetection) = null,
+    activation_reason: ?agent.McpActivationUnavailableReason = null,
+    @"error": ?anyerror = null,
+    http_status: ?u16 = null,
+    tool_count: u32 = 0,
+    issue_count: u32 = 0,
+
+    fn record(self: ConnectionTestLog, sink: ?log.Sink, level: log.Level, outcome: anytype, reason: anytype) void {
+        if (sink) |observer| observer.record(level, .@"mcp.connection_test_finished", .{
+            .target = self.target,
+            .mcp_server_id = self.mcp_server_id,
+            .outcome = outcome,
+            .reason = reason,
+            .detection = self.detection,
+            .activation_reason = self.activation_reason,
+            .@"error" = self.@"error",
+            .origin = self.origin,
+            .http_status = self.http_status,
+            .tool_count = self.tool_count,
+            .issue_count = self.issue_count,
+        });
+    }
+};
+
 const ConnectionTestJob = struct {
     http_engine: ?*http_execution.Engine = null,
     allocator: std.mem.Allocator,
@@ -560,26 +588,24 @@ const ConnectionTestJob = struct {
         self.host.notify();
     }
 
-    fn recordResult(self: *const ConnectionTestJob, optional_sink: ?log.Sink) void {
-        const sink = optional_sink orelse return;
+    fn recordResult(self: *const ConnectionTestJob, sink: ?log.Sink) void {
         const detection = if (self.target == .draft) std.meta.activeTag(self.detection) else null;
         const detected = detection != null and detection.? != .failed;
         const status = self.draft_http_observation.response_status.load(.monotonic);
         const failed = self.result.outcome() == .failed and !detected;
         const reason = self.result.reason;
-        sink.record(if (failed) .@"error" else .info, .@"mcp.connection_test_finished", .{
+        const fields: ConnectionTestLog = .{
             .target = std.meta.activeTag(self.target),
             .mcp_server_id = if (self.target == .saved) log.OpaqueId.mcpServer(self.target.saved) else null,
-            .outcome = self.result.outcome(),
             .detection = detection,
-            .reason = if (reason != .connected) std.meta.activeTag(reason) else null,
             .activation_reason = if (reason == .activation) reason.activation else null,
             .@"error" = if (reason == .probe_error) @as(?anyerror, reason.probe_error) else null,
             .origin = if (failed) reason.failureOrigin(status) else null,
             .http_status = if (status != 0) @as(?u16, status) else null,
             .tool_count = self.result.tool_count,
             .issue_count = self.result.issue_count,
-        });
+        };
+        fields.record(sink, if (failed) .@"error" else .info, self.result.outcome(), if (reason != .connected) std.meta.activeTag(reason) else null);
     }
 
     fn detectDraft(self: *ConnectionTestJob) mcp_configuration.HttpDraftDetection {
@@ -971,19 +997,25 @@ pub const Coordinator = struct {
         return outcome;
     }
 
+    fn declineSavedTest(self: *Coordinator, server_id: []const u8, outcome: ConnectionTestStartOutcome, reason: anytype, origin: ?log.Origin) ConnectionTestStartOutcome {
+        const fields: ConnectionTestLog = .{ .target = .saved, .mcp_server_id = log.OpaqueId.mcpServer(server_id), .origin = origin };
+        fields.record(self.log_sink, if (origin == null or origin == .user) .info else .@"error", outcome, reason);
+        return outcome;
+    }
+
     pub fn testConnection(
         self: *Coordinator,
         expected_generation: u64,
         server_id: []const u8,
     ) !ConnectionTestStartOutcome {
-        if (self.confirmation != null) return .busy;
-        if (self.stopping) return .unavailable;
+        if (self.confirmation != null) return self.declineSavedTest(server_id, .busy, .busy, null);
+        if (self.stopping) return self.declineSavedTest(server_id, .unavailable, .stopping, null);
         if (self.connection_test_job != null or self.configuration_apply_job != null or
-            self.flow != null) return .busy;
+            self.flow != null) return self.declineSavedTest(server_id, .busy, .busy, null);
         const inspection = self.control.inspectMcpDesiredConfiguration() orelse
-            return .unavailable;
+            return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         if (inspection.desired_generation != expected_generation)
-            return .stale_generation;
+            return self.declineSavedTest(server_id, .stale_generation, .stale_generation, null);
 
         const registry_storage = try self.allocator.alloc(
             u8,
@@ -993,7 +1025,7 @@ pub const Coordinator = struct {
         const registry_bytes = self.control.writeMcpDesiredConfiguration(
             expected_generation,
             registry_storage,
-        ) catch return .unavailable;
+        ) catch return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         var preparation = try mcp_configuration.prepare(
             self.allocator,
             registry_bytes,
@@ -1003,7 +1035,7 @@ pub const Coordinator = struct {
             mcp_startup.configuration_limits,
         );
         defer preparation.deinit();
-        const registry = preparation.registry orelse return .unavailable;
+        const registry = preparation.registry orelse return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         var selected_index: ?usize = null;
         for (registry.value.servers, 0..) |server, index| {
             if (std.mem.eql(u8, server.id, server_id)) {
@@ -1011,11 +1043,13 @@ pub const Coordinator = struct {
                 break;
             }
         }
-        const index = selected_index orelse return .rejected;
-        switch (preparation.server_states[index]) {
+        const index = selected_index orelse return self.declineSavedTest(server_id, .rejected, .server_not_found, .unknown);
+        const eligibility = std.meta.activeTag(preparation.server_states[index]);
+        switch (eligibility) {
             .eligible => {},
-            .needs_authentication, .reauth_required => return .needs_authentication,
-            .disabled, .unapproved, .invalid_catalog => return .rejected,
+            .needs_authentication, .reauth_required => return self.declineSavedTest(server_id, .needs_authentication, eligibility, .user),
+            .disabled, .unapproved => return self.declineSavedTest(server_id, .rejected, eligibility, .user),
+            .invalid_catalog => return self.declineSavedTest(server_id, .rejected, eligibility, .unknown),
         }
         for (preparation.server_states, 0..) |*state, state_index| {
             if (state_index != index) state.* = .disabled;
@@ -2754,6 +2788,26 @@ test "MCP management reports apply preparation, probe and observation failures" 
     try std.testing.expectError(error.OutOfMemory, coordinator.observeProcess(.{ .server_id = "private-log-sentinel", .source = @splat(0), .attempt = 1, .fact = .pending }));
     try records.expect(1, .@"mcp.process_observation_unavailable", .warn, .{ .@"error" = "OutOfMemory", .origin = "internal" });
     try std.testing.expectEqual(2, records.count);
+
+    // The details page can still request a connection test after a committed disable.
+    records.count = 0;
+    try std.testing.expectEqual(.saved, try workbench_owner.setMcpServerEnabled(1, .{ .server_id = id, .enabled = false }));
+    try std.testing.expectEqual(.rejected, try coordinator.testConnection(2, id));
+    try std.testing.expect(coordinator.connection_test_job == null);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.connection_test_finished", .info, .{
+        .target = "saved",
+        .mcp_server_id = id,
+        .outcome = "rejected",
+        .reason = "disabled",
+        .origin = "user",
+        .http_status = null,
+        .activation_reason = null,
+        .@"error" = null,
+        .detection = null,
+        .tool_count = 0,
+        .issue_count = 0,
+    });
 }
 
 test "MCP Application coordinator completes dynamic registration and OAuth loopback" {
