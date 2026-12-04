@@ -9349,19 +9349,19 @@ pub const Runtime = struct {
             null,
             query.task_id,
         );
-        const model_intent_exact = if (query.model_intent) |authority| exact: {
-            const facts = self.task_runtime.modelFacts(query.task_id) orelse break :exact false;
-            const intent = facts.intent orelse break :exact false;
+        const target_execution: task_runtime.RecoveryExternalAuthority.Execution = if (query.model_intent) |authority| exact: {
+            const facts = self.task_runtime.modelFacts(query.task_id) orelse break :exact .changed;
+            const intent = facts.intent orelse break :exact .changed;
             // Metask use requires a current Account authorization; `exact`
             // answers for the generations.
             if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
-                self.validateTaskMetaskAuthorization(query.task_id) catch break :exact false;
+                self.validateTaskMetaskAuthorization(query.task_id) catch break :exact .changed;
             if (facts.intent_pending or intent.revision != authority.selection_revision or !std.mem.eql(u8, intent.target.source_id, authority.source_id) or
-                !std.mem.eql(u8, intent.target.model_id, query.task_model)) break :exact false;
-            const found = self.custom_providers.exact(intent.target, authority.source_generation, authority.catalog_generation) orelse break :exact false;
-            break :exact found.target.protocol == query.protocol and
-                self.task_runtime.modelRestoreCapabilitiesExact(query.task_id, self.modelRestoreEffects());
-        } else if (query.original_restore) self.task_runtime.modelRestoreCapabilitiesExact(query.task_id, self.modelRestoreEffects()) else false;
+                !std.mem.eql(u8, intent.target.model_id, query.task_model)) break :exact .changed;
+            const found = self.custom_providers.exact(intent.target, authority.source_generation, authority.catalog_generation) orelse break :exact .changed;
+            if (found.target.protocol != query.protocol) break :exact .changed;
+            break :exact self.task_runtime.modelRestoreAuthority(query.task_id, self.modelRestoreEffects());
+        } else if (query.original_restore) self.task_runtime.modelRestoreAuthority(query.task_id, self.modelRestoreEffects()) else .unavailable;
         return .{
             .workspace_root = workspace.canonical_root,
             .workspace_kind = switch (workspace.kind) {
@@ -9372,7 +9372,7 @@ pub const Runtime = struct {
             .shutting_down = self.shutting_down,
             .workspace_authority_exact = workspace.identity_exact,
             .automatic_owner_exact = workspace.automatic_owner_exact,
-            .target_execution_authority_exact = model_intent_exact,
+            .target_execution = target_execution,
         };
     }
 

@@ -389,6 +389,9 @@ pub const BindingCommit = enum { not_started, pending, committed, failed, outcom
 
 pub const Job = struct {
     log_started_ms: ?u64 = null,
+    // The target's disposition survives rollback, which consumes cancellation
+    // and may retain restore_rejected for the product's retry policy.
+    log_interruption: ?enum { cancelled, authority_changed } = null,
     allocator: std.mem.Allocator,
     runtime: agent.RuntimePort,
     store: ?*checkpoint_store.FileStore,

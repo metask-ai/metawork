@@ -1232,13 +1232,19 @@ pub const RecoveryAuthorityQuery = struct {
 };
 
 pub const RecoveryExternalAuthority = struct {
+    pub const Execution = enum { exact, changed, unavailable };
+
     workspace_root: []const u8,
     workspace_kind: recovery_job.WorkspaceKind,
     target_execution_generation: u64,
     shutting_down: bool,
     workspace_authority_exact: bool,
     automatic_owner_exact: bool,
-    target_execution_authority_exact: bool,
+    target_execution: Execution,
+
+    fn authorityChanged(self: RecoveryExternalAuthority) bool {
+        return !self.workspace_authority_exact or !self.automatic_owner_exact or self.target_execution == .changed;
+    }
 };
 
 pub const RecoveryEffects = struct {
@@ -7658,36 +7664,31 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn modelRestoreCapabilitiesExact(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) bool {
-        const task = self.find(task_id) orelse return false;
-        const job = task.runtime.restore_job orelse return false;
-        const rebind = if (job.rebind) |*value| value else return false;
-        if (task.durable.approval_revision != rebind.approval_revision) return false;
+    pub fn modelRestoreAuthority(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) RecoveryExternalAuthority.Execution {
+        const task = self.find(task_id) orelse return .unavailable;
+        const job = task.runtime.restore_job orelse return .unavailable;
+        const rebind = if (job.rebind) |*value| value else return .unavailable;
+        if (task.durable.approval_revision != rebind.approval_revision) return .changed;
         const execution = if (job.outcome == .candidate) &job.outcome.candidate.execution else &job.attempt.execution;
-        if (!effects.authorized_fn(effects.context, execution.provider_id)) return false;
-        const capabilities = if (rebind.capabilities) |*value| value else return true;
-        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return false;
+        if (!effects.authorized_fn(effects.context, execution.provider_id)) return .changed;
+        const capabilities = if (rebind.capabilities) |*value| value else return .exact;
+        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return .unavailable;
         defer if (current.skill) |value| capabilities.original.agent.releaseSkillRestoreInputs(value) catch {};
         defer if (current.mcp) |value| value.deinit();
-        return sameRestoreFilters(capabilities, current);
+        return if (sameRestoreFilters(capabilities, current) catch return .unavailable) .exact else .changed;
     }
 
-    fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) bool {
+    fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) error{Unavailable}!bool {
         if (capabilities.mcp_catalog_generation != current.mcp_catalog_generation) return false;
-        // A borrow that cannot be made is not an empty filter. Two empty id
-        // lists have equal length and compare equal element by element, so a
-        // default here would reach `return true` -- the filters did not
-        // change, restore the Session as it was -- for a Session whose skills
-        // nobody could look at. Every other doubtful path in this function and
-        // in `modelRestoreCapabilitiesExact` answers false, so these do too.
+        // A failed borrow cannot establish whether the grants changed.
         const before_ids: []const []const u8 = if (capabilities.skill) |value| borrowed: {
             const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return false;
+                return error.Unavailable;
             break :borrowed borrow.policy.granted_skill_ids;
         } else &.{};
         const after_ids: []const []const u8 = if (current.skill) |value| borrowed: {
             const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return false;
+                return error.Unavailable;
             break :borrowed borrow.policy.granted_skill_ids;
         } else &.{};
         if (before_ids.len != after_ids.len) return false;
@@ -8518,12 +8519,15 @@ pub const Runtime = struct {
             task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
         const attempt_id = job.attempt.attempt_id;
         const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
-        // A rejected rebind can finish before original-session restoration starts.
-        // The job owns that outcome until teardown; cleanup failures take precedence.
-        const rebind_failure: ?recovery_job.Failure = if (job.rebind) |rebind|
-            if (rebind.phase == .closing_original and job.cancellation.load(.acquire)) .cancelled else rebind.failure
-        else
-            null;
+        const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
+        const interruption = job.log_interruption;
+        const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
+            if (job.rebind) |rebind| switch (rebind.phase) {
+                .restoring_target => .target,
+                .restoring_original => .original_restored,
+                else => .existing,
+            } else .target
+        else if (task.runtime.hasClosingSession() and !task.runtime.discarding_restore) .closing else .detached;
         const started_ms = job.log_started_ms;
         task.runtime.restore_job = null;
         task.runtime.active_operation = .none;
@@ -8532,15 +8536,33 @@ pub const Runtime = struct {
             task.runtime.last_restore_failure = .candidate_cleanup_failed;
         }
         if (self.log_sink) |sink| {
-            const failure = task.runtime.last_restore_failure orelse rebind_failure;
-            const origin: ?log.Origin = if (failure) |reason| switch (reason) {
+            const product_failure = task.runtime.last_restore_failure orelse rebind_failure;
+            const disposition = if (product_failure == .candidate_cleanup_failed) null else interruption;
+            const failure: ?recovery_job.Failure = if (disposition) |value| switch (value) {
+                .cancelled => .cancelled,
+                .authority_changed => null,
+            } else product_failure;
+            const origin: ?log.Origin = if (disposition != null) .user else if (failure) |reason| switch (reason) {
                 .cancelled => .user,
                 .checkpoint_io => .environment,
                 .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
                 .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
             } else null;
-            const outcome: enum { recovered, cancelled, failed } = if (failure == .cancelled) .cancelled else if (failure != null) .failed else .recovered;
-            sink.record(if (outcome == .failed) .@"error" else .info, .@"task.recovery_finished", .{
+            const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = if (failure == .cancelled)
+                .cancelled
+            else if (disposition == .authority_changed)
+                if (session_state == .detached) .recovery_required else .invalidated
+            else if (failure != null)
+                if (session_state == .original_restored) .rolled_back else .failed
+            else if (session_state == .detached) .recovery_required else .recovered;
+            const level: log.Level = switch (outcome) {
+                .failed => .@"error",
+                .rolled_back => .warn,
+                .recovered, .cancelled, .invalidated, .recovery_required => .info,
+            };
+            sink.record(level, .@"task.recovery_finished", .{
+                .session_state = session_state,
+                .authority_changed = disposition == .authority_changed,
                 .task_id = task.durable.id,
                 .attempt_seq = attempt_id,
                 .mode = mode,
@@ -8714,8 +8736,9 @@ pub const Runtime = struct {
                         job.binding_commit = .not_started;
                         const authority = rebindAuthority(task, job, effects);
                         if (job.cancellation.load(.acquire) or authority.shutting_down or !authority.workspace_authority_exact or
-                            !authority.automatic_owner_exact or !authority.target_execution_authority_exact)
+                            !authority.automatic_owner_exact or authority.target_execution != .exact)
                         {
+                            job.log_interruption = if (job.cancellation.load(.acquire) or authority.shutting_down) .cancelled else if (authority.authorityChanged()) .authority_changed else null;
                             task.runtime.last_restore_failure = if (job.cancellation.load(.acquire)) .cancelled else .restore_rejected;
                             self.finishRecovery(task, job, effects, release);
                             return .finished;
@@ -8755,8 +8778,13 @@ pub const Runtime = struct {
                     return .finished;
                 }
                 if (rebind.phase == .closing_candidate or job.cancellation.load(.acquire) or
-                    !authority.workspace_authority_exact or !authority.automatic_owner_exact or !authority.target_execution_authority_exact)
+                    !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact)
                 {
+                    if (job.cancellation.load(.acquire)) {
+                        job.log_interruption = .cancelled;
+                    } else if (rebind.phase == .closing_original and authority.authorityChanged()) {
+                        job.log_interruption = .authority_changed;
+                    }
                     rebind.failure = rebind.failure orelse .restore_rejected;
                     self.beginOriginalRestore(task, job, effects, release);
                     return .advanced;
@@ -8767,6 +8795,7 @@ pub const Runtime = struct {
             },
             .restoring_target, .restoring_original => {
                 if (job.outcome == .candidate) return .candidate;
+                job.log_interruption = null;
                 task.runtime.last_restore_failure = job.failure() orelse .restore_rejected;
                 if (rebind.phase == .restoring_target) {
                     rebind.failure = task.runtime.last_restore_failure;
@@ -8880,7 +8909,7 @@ pub const Runtime = struct {
                         .checkpoint_matches = checkpoint_matches,
                         .workspace_authority_exact = external.workspace_authority_exact,
                         .automatic_owner_exact = external.automatic_owner_exact,
-                        .target_execution_authority_exact = external.target_execution_authority_exact,
+                        .target_execution_authority_exact = external.target_execution == .exact,
                     },
                 );
                 var install_candidate = allowed;
@@ -8985,6 +9014,7 @@ pub const Runtime = struct {
                             task.durable.execution_generation = job.attempt.target_execution_generation;
                         },
                         .failed => {
+                            job.log_interruption = null;
                             if (task.runtime.last_restore_failure != .binding_persistence_unknown and task.runtime.last_restore_failure != .cancelled)
                                 task.runtime.last_restore_failure = .binding_persistence_failed;
                             install_candidate = false;
@@ -9051,6 +9081,18 @@ pub const Runtime = struct {
                     task.conversation_observation = .{};
                     task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
                 } else {
+                    if (!allowed and job.binding_commit != .failed) {
+                        // Only classify invalidation at the decision to discard.
+                        // Worker rejection and failed persistence own their causes.
+                        job.log_interruption = if (rejection != null)
+                            null
+                        else if (external.shutting_down)
+                            .cancelled
+                        else if (external.authorityChanged())
+                            .authority_changed
+                        else
+                            null;
+                    }
                     std.debug.assert(task.runtime.attachment == .detached);
                     release.redactAll(candidate.execution.projectedSecret());
                     job.credential = &.{};
@@ -14582,9 +14624,6 @@ test "a termination request that never arrived starts no stop and panics nowhere
 }
 
 test "restore filters that could not be borrowed are not unchanged filters" {
-    // `modelRestoreCapabilitiesExact` ends in `return sameRestoreFilters(...)`,
-    // so this is the answer it hands Control: not exact, do not restore as if
-    // nothing moved.
     var storage: [8]u8 align(8) = @splat(0);
     const inputs: *agent.SkillRestoreInputs = @ptrCast(&storage);
     var capabilities: RestoreCapabilities = .{
@@ -14609,5 +14648,5 @@ test "restore filters that could not be borrowed are not unchanged filters" {
     // The failure a default would have produced: two empty id lists have
     // equal length and compare equal element by element, so it would have
     // reached `return true`.
-    try std.testing.expect(!Runtime.sameRestoreFilters(&capabilities, current));
+    try std.testing.expectError(error.Unavailable, Runtime.sameRestoreFilters(&capabilities, current));
 }

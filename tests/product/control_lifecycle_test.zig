@@ -2802,6 +2802,8 @@ test "Task model rebind confirms a full target connection and restores the origi
         var persistence = TaskPersistenceProbe{ .storage = storage };
         var wake_loop: fixture.LifecycleWakeLoop = .{};
         var configuration = productControlConfiguration();
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
+        configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
@@ -3134,6 +3136,18 @@ test "Task model rebind confirms a full target connection and restores the origi
         try std.testing.expectEqual(@as(usize, 1), run_calls);
         try std.testing.expectEqual(@as(usize, if (reject_target) 2 else 1), restore_calls);
         try std.testing.expectEqual(@as(usize, if (failure == .set_model or failure == .target_export or failure == .stale_intent) 2 else 1), destroyed);
+        if (failure == .set_model or failure == .stale_intent) {
+            try std.testing.expectEqual(1, records.count);
+            const stale = failure == .stale_intent;
+            try records.expect(0, .@"task.recovery_finished", if (stale) .info else .warn, .{
+                .mode = "checkpoint",
+                .outcome = if (stale) @as([]const u8, "invalidated") else "rolled_back",
+                .session_state = "original_restored",
+                .authority_changed = stale,
+                .failure = if (stale) @as(?[]const u8, null) else "restore_rejected",
+                .origin = if (stale) @as([]const u8, "user") else "internal",
+            });
+        }
         if (reject_target) {
             try std.testing.expectEqual(old_generation, task.durable.execution_generation);
             try std.testing.expect(execution.model_intent_revision != revision);
@@ -3365,10 +3379,10 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
             self.barrier.released.store(true, .release);
         }
     };
-    const Exit = enum { shutdown_running, shutdown_completed, authority_lost, stopped_after_authority_loss };
+    const Exit = enum { shutdown_running, shutdown_completed, authority_lost, stopped_after_authority_loss, stopped_with_authority };
     for ([_]bool{ false, true }) |candidate| for (std.meta.tags(Exit)) |exit| {
         const authority_lost = exit == .authority_lost or exit == .stopped_after_authority_loss;
-        if (candidate and authority_lost) continue;
+        if (candidate and (authority_lost or exit == .stopped_with_authority)) continue;
         fake_core.reset();
         fake_core.setCheckpointGeneration(1);
         var wake_loop: fixture.LifecycleWakeLoop = .{};
@@ -3446,11 +3460,11 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         try std.testing.expectEqual(@as(@TypeOf(task.runtime.restore_job.?.rebind.?.phase), if (candidate) .closing_candidate else .closing_original), task.runtime.restore_job.?.rebind.?.phase);
         try std.testing.expectEqual(@as(usize, 1), task.runtime.worker_leases.liveCount());
         try std.testing.expectEqual(.running, task.runtime.close_completion.load(.acquire));
-        if (authority_lost) {
+        if (authority_lost or exit == .stopped_with_authority) {
             const wid = task.durable.workspace_id;
-            fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing);
-            defer fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .available);
-            const stopped = exit == .stopped_after_authority_loss;
+            if (authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing);
+            defer if (authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .available);
+            const stopped = exit != .authority_lost;
             if (stopped) try workbench.stopTask(id);
             barrier.released.store(true, .release);
             for (0..5000) |_| {
@@ -3458,14 +3472,23 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
                 if (task.runtime.restore_job == null) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             } else return error.RestoreDidNotFinish;
-            try std.testing.expect(!task.runtime.hasAttachedSession());
+            try std.testing.expectEqual(!authority_lost, task.runtime.hasAttachedSession());
+            if (!authority_lost) {
+                try std.testing.expectEqual(.none, std.meta.activeTag(task.runtime.active_operation));
+                try std.testing.expectEqual(.restore_rejected, task.runtime.last_restore_failure.?);
+                try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+                try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+                var access = try task.runtime.acquireAccess();
+                access.deinit();
+            }
             try std.testing.expectEqual(1, records.count);
-            try records.expect(0, .@"task.recovery_finished", if (stopped) .info else .@"error", .{
+            try records.expect(0, .@"task.recovery_finished", .info, .{
                 .task_id = id,
                 .mode = "checkpoint",
-                .outcome = if (stopped) @as([]const u8, "cancelled") else "failed",
-                .failure = if (stopped) @as([]const u8, "cancelled") else "restore_rejected",
-                .origin = if (stopped) @as([]const u8, "user") else "internal",
+                .session_state = if (authority_lost) @as([]const u8, "detached") else "original_restored",
+                .outcome = if (stopped) @as([]const u8, "cancelled") else "recovery_required",
+                .failure = if (stopped) @as(?[]const u8, "cancelled") else null,
+                .origin = "user",
             });
             continue;
         }
@@ -4375,6 +4398,9 @@ test "restart recovery revalidates live authority and continues the same Convers
         "\"id\":\"1\"",
         "\"continuationUnavailableReason\":\"session_recovery_failed\"",
     );
+    try std.testing.expectEqual(1, records.count);
+    try std.testing.expect(!restored.testTask(task_id).?.runtime.hasAttachedSession());
+    try records.expect(0, .@"task.recovery_finished", .@"error", .{ .task_id = task_id, .attempt_seq = 1, .mode = "checkpoint", .session_state = "detached", .outcome = "failed", .failure = "restore_rejected", .origin = "internal" });
     fake_core.armControlledRestoreAfterCreate();
     defer fake_core.releaseControlledRestore();
     fake_core.lock();
@@ -4419,6 +4445,10 @@ test "restart recovery revalidates live authority and continues the same Convers
         "\"continuationRecoveryAvailable\":true",
     );
 
+    try std.testing.expectEqual(2, records.count);
+    try std.testing.expect(!restored.testTask(task_id).?.runtime.hasAttachedSession());
+    try records.expect(1, .@"task.recovery_finished", .info, .{ .task_id = task_id, .attempt_seq = 2, .mode = "checkpoint", .session_state = "detached", .outcome = "recovery_required", .authority_changed = true, .failure = null, .origin = "user" });
+
     fake_core.lock();
     const catalog_queries_before_restore = fake_core.catalog_queries;
     fake_core.unlock();
@@ -4444,7 +4474,7 @@ test "restart recovery revalidates live authority and continues the same Convers
         "\"activeOperation\":null",
     );
     try std.testing.expectEqual(3, records.count);
-    try records.expect(2, .@"task.recovery_finished", .info, .{ .task_id = task_id, .attempt_seq = 3, .mode = "checkpoint", .outcome = "recovered", .failure = null, .origin = null, .duration_ms = 79 });
+    try records.expect(2, .@"task.recovery_finished", .info, .{ .task_id = task_id, .attempt_seq = 3, .mode = "checkpoint", .session_state = "target", .outcome = "recovered", .failure = null, .origin = null, .duration_ms = 79 });
     try std.testing.expectEqual(@as(u64, 2), try restored.taskBindingEpoch(task_id));
     try std.testing.expectEqual(@as(u64, 2), restored.testTask(task_id).?.durable.checkpoint.?.anchor.binding_epoch);
     try std.testing.expectEqual(
