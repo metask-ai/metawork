@@ -3,6 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox };
 pub const Process = enum { ui, execution, renderer };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -20,6 +21,12 @@ pub const Event = enum {
     @"bridge.wake_schedule_failed",
     @"workspace.open_failed",
     @"app.started",
+    @"storage.opened",
+    @"storage.quarantined",
+    @"task.history_invariant_rejected",
+    @"attachment.cleanup_incomplete",
+    @"storage.open_failed",
+    @"storage.health_changed",
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",
@@ -30,6 +37,13 @@ pub const Event = enum {
     @"control.late_terminal_event",
     @"run.finished",
     @"run.finished_model_error",
+    @"permission.review_finished",
+    @"permission.answered",
+    @"task.create_rejected",
+    @"input.rejected",
+    @"input.failed",
+    @"task.compact_finished",
+    @"task.recovery_finished",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",
@@ -402,6 +416,53 @@ pub const Fields = struct {
     }
 };
 
+pub fn storageFailureOrigin(err: anyerror) Origin {
+    return switch (err) {
+        error.IoFailed,
+        error.StorageFull,
+        error.NoSpaceLeft,
+        error.DiskQuota,
+        error.Busy,
+        error.WriterAlreadyActive,
+        error.DirectoryUnavailable,
+        error.PathUnavailable,
+        error.OpenFailed,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.ReadOnlyFileSystem,
+        error.DeviceBusy,
+        error.FileNotFound,
+        error.NotDir,
+        => .environment,
+        error.VersionUnknown => .user,
+        error.InvalidMigrations, error.MigrationFailed, error.InvalidTarget, error.OutOfMemory => .internal,
+        error.Corrupt, error.MigrationMismatch, error.MigrationOutcomeUnknown, error.ProfileMismatch => .unknown,
+        else => .unknown,
+    };
+}
+
+pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
+    if (sink) |observer| observer.record(.@"error", .@"storage.open_failed", .{
+        .store = store,
+        .@"error" = err,
+        .origin = storageFailureOrigin(err),
+    });
+}
+
+pub fn storageOpened(sink: ?Sink, store: Store, version: ?u32, applied: u32) void {
+    if (sink) |observer| observer.record(.info, .@"storage.opened", .{
+        .store = store,
+        .schema_version = version,
+        .migrations_applied = applied,
+    });
+}
+
+pub fn storageHealthChanged(sink: ?Sink, store: Store, previous: anytype, current: @TypeOf(previous), origin: Origin) void {
+    if (previous == current) return;
+    const level: Level = if (current == .ready) .info else if (std.mem.eql(u8, @tagName(current), "degraded")) .warn else .@"error";
+    if (sink) |observer| observer.record(level, .@"storage.health_changed", .{ .store = store, .from = previous, .to = current, .origin = origin });
+}
+
 pub const Sink = struct {
     context: *anyopaque,
     emit_log_fn: *const fn (*anyopaque, Level, Event, *const Fields) void,
@@ -419,6 +480,53 @@ pub const Sink = struct {
 
 /// Test observers receive the same encoded fields as the process writer.
 pub const testing = if (@import("builtin").is_test) struct {
+    pub const Records = struct {
+        const Entry = struct { event: Event, level: Level, fields: Fields };
+        entries: [8]Entry = undefined,
+        only: ?Event = null,
+        count: usize = 0,
+
+        pub fn sink(self: *@This()) Sink {
+            return testing.sink(self, collect);
+        }
+
+        fn collect(context: *anyopaque, level: Level, event: Event, fields: *const Fields) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.only) |filter| if (event != filter) return;
+            if (self.count < self.entries.len)
+                self.entries[self.count] = .{ .event = event, .level = level, .fields = fields.* };
+            self.count += 1;
+        }
+
+        pub fn expect(self: *const @This(), index: usize, event: Event, level: Level, expected: anytype) !void {
+            try std.testing.expect(index < self.count and index < self.entries.len);
+            const entry = &self.entries[index];
+            try std.testing.expectEqual(event, entry.event);
+            try std.testing.expectEqual(level, entry.level);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.count() <= 20);
+            for ([_][]const u8{ "private-log-sentinel", "https://", "http://", "Bearer ", "sk-", "SECRET-KEY", "/Users/", "/home/", "/tmp/", "@example.", "Project rule." }) |forbidden| {
+                try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), forbidden) == null);
+            }
+            // Only scalar counts/flags and null can go unasserted. A new string
+            // (or a nested payload) must match an explicitly expected fixture value.
+            var it = parsed.value.object.iterator();
+            while (it.next()) |field| switch (field.value_ptr.*) {
+                .integer, .bool, .null => {},
+                else => try std.testing.expect(std.meta.stringToEnum(std.meta.FieldEnum(@TypeOf(expected)), field.key_ptr.*) != null),
+            };
+            inline for (std.meta.fields(@TypeOf(expected))) |field| {
+                const actual = parsed.value.object.get(field.name) orelse return error.MissingLogField;
+                const wanted = try std.json.Stringify.valueAlloc(std.testing.allocator, @field(expected, field.name), .{});
+                defer std.testing.allocator.free(wanted);
+                const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
+                defer std.testing.allocator.free(encoded);
+                try std.testing.expectEqualStrings(wanted, encoded);
+            }
+        }
+    };
+
     pub fn sink(context: *anyopaque, collect: @FieldType(Sink, "emit_log_fn")) Sink {
         return .{ .context = context, .emit_log_fn = collect };
     }

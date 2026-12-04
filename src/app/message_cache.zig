@@ -6,6 +6,7 @@
 //!
 //! Every write runs on an inbox worker holding the inbox page mutex, so a
 //! check made just before a transaction still holds when it commits.
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const inbox = @import("metawork_product_inbox");
 const sql = @import("metawork_storage_sql");
@@ -66,32 +67,35 @@ pub const Opened = struct {
 /// could be set aside; otherwise a memory database for this run. A file a
 /// newer client wrote, or one that could not be opened for a passing reason,
 /// is never touched. Null only when not even memory works.
-pub fn open(io: std.Io, allocator: std.mem.Allocator, directory: []const u8) ?Opened {
-    const path = std.fs.path.join(allocator, &.{ directory, inbox.cache_database_name }) catch return openMemory(io, allocator);
+pub fn open(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, sink: ?log.Sink) ?Opened {
+    const path = std.fs.path.join(allocator, &.{ directory, inbox.cache_database_name }) catch |err| {
+        log.storageOpenFailed(sink, .inbox, err);
+        return openMemory(io, allocator, sink);
+    };
     defer allocator.free(path);
-    if (sqlite.Database.create(io, allocator, .{ .file = path }, &migrations)) |database| {
-        return .{ .database = database, .storage = .persistent };
-    } else |err| switch (err) {
-        // Only damage, or a schema other than ours under our version, is the
-        // file's own. A migration that failed or a connection that could not
-        // take its settings (WAL, synchronous, foreign keys and the rest) is
-        // the environment's: a new file in the same place would meet it
-        // again, so the file stays.
-        error.Corrupt, error.MigrationMismatch => {
-            std.log.scoped(.metawork).warn("inbox cache open failed: {s}; setting the file aside", .{@errorName(err)});
-            quarantine(io, allocator, path) catch return openMemory(io, allocator);
-            const database = sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch return openMemory(io, allocator);
-            return .{ .database = database, .storage = .persistent };
-        },
-        else => {
-            std.log.scoped(.metawork).warn("inbox cache open failed: {s}; keeping this run in memory", .{@errorName(err)});
-            return openMemory(io, allocator);
-        },
-    }
+    const database = sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch |err| db: {
+        log.storageOpenFailed(sink, .inbox, err);
+        switch (err) {
+            error.Corrupt, error.MigrationMismatch => {
+                quarantine(io, allocator, path) catch return openMemory(io, allocator, sink);
+                break :db sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch |retry_err| {
+                    log.storageOpenFailed(sink, .inbox, retry_err);
+                    return openMemory(io, allocator, sink);
+                };
+            },
+            else => return openMemory(io, allocator, sink),
+        }
+    };
+    log.storageOpened(sink, .inbox, database.schemaVersion(), database.migrations_applied);
+    return .{ .database = database, .storage = .persistent };
 }
 
-pub fn openMemory(io: std.Io, allocator: std.mem.Allocator) ?Opened {
-    const database = sqlite.Database.create(io, allocator, .memory, &migrations) catch return null;
+pub fn openMemory(io: std.Io, allocator: std.mem.Allocator, sink: ?log.Sink) ?Opened {
+    const database = sqlite.Database.create(io, allocator, .memory, &migrations) catch |err| {
+        log.storageOpenFailed(sink, .inbox, err);
+        return null;
+    };
+    log.storageOpened(sink, .inbox, database.schemaVersion(), database.migrations_applied);
     return .{ .database = database, .storage = .temporary };
 }
 
@@ -1318,8 +1322,11 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
         wal.close(testing.io);
     }
     {
-        const opened = open(testing.io, testing.allocator, dir).?;
+        var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
+        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "Corrupt", .origin = "unknown" });
+        try testing.expectEqual(1, records.count);
         try testing.expectEqual(Storage.persistent, opened.storage);
     }
     _ = try temp.dir.statFile(testing.io, inbox.cache_database_name ++ ".quarantine", .{});
@@ -1352,8 +1359,11 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
     (try sqlite.Database.create(testing.io, testing.allocator, .{ .file = path }, &newer)).destroy() catch unreachable;
     const before = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});
     {
-        const opened = open(testing.io, testing.allocator, dir).?;
+        var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
+        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "VersionUnknown", .origin = "user" });
+        try testing.expectEqual(1, records.count);
         try testing.expectEqual(Storage.temporary, opened.storage);
     }
     const after = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});

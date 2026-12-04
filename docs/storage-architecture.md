@@ -177,7 +177,7 @@ migration version 从 1 严格连续。checksum 是 SHA-256，输入依次为 bi
 
 普通 query/mutation 不能读取或修改 metadata table。当前没有多 Product owner schema registry；基础层只建立不可伪造的单一 migration 序列，未来 owner 组合必须另行决策。
 
-`schemaVersion()` 表示该 instance 打开时验证的迁移版本；其他 instance 随后迁移同一文件不会刷新此值。它不表示实时文件 schema 版本，也不能作为查询结果形状不会变化的保证。
+`schemaVersion()` 表示该 instance 打开时验证的迁移版本；其他 instance 随后迁移同一文件不会刷新此值。同时报告打开事务实际执行的迁移条数，已验证的既有前缀不计入。该版本不表示实时文件 schema 版本，也不能作为查询结果形状不会变化的保证。
 
 ### 5.1 迁移能力边界
 

@@ -2,6 +2,7 @@
 //! row reconciliation and witness; the old store is only an import source/lock.
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("metawork_log_contract");
 const sql = @import("metawork_storage_sql");
 const sqlite = @import("metawork_storage_sqlite");
 const product = @import("metawork_product_control");
@@ -106,6 +107,7 @@ pub const Store = struct {
     limits: wire.Limits,
     mutex: std.Io.Mutex = .init,
     database: ?*sqlite.Database = null,
+    initial_migrations_applied: u32 = 0,
     repository: ?product.HistoryRepository = null,
     digest_key: product.HistoryRepository.DigestKey,
     pending: ?product.PreparedHistoryCommit = null,
@@ -164,6 +166,7 @@ pub const Store = struct {
             return err;
         };
         self.database = database;
+        if (self.restore_failed) self.initial_migrations_applied += database.migrations_applied;
         if (self.repository) |*repository| {
             repository.database = database.capability();
         } else self.repository = .init(self.allocator, database.capability(), self.limits, self.digest_key);
@@ -182,6 +185,7 @@ pub const Store = struct {
     /// silently fall back to legacy history after an SQL failure.
     pub fn load(self: *Store, allocator: std.mem.Allocator) !?wire.RecoveredState {
         self.restore_failed = true;
+        self.initial_migrations_applied = 0;
         self.legacy_import_failed = false;
         self.import_degraded = false;
         errdefer self.restore_failed = true;
@@ -283,13 +287,14 @@ pub const Store = struct {
         private_file.close(self.io);
         errdefer if (!recovering) self.removeImport() catch {};
         const candidate = try sqlite.Database.create(self.io, self.allocator, .{ .file = temporary }, self.migrations);
+        if (!recovering) self.initial_migrations_applied += candidate.migrations_applied;
         var candidate_open = true;
         defer if (candidate_open) candidate.destroy() catch unreachable;
         var repository = product.HistoryRepository.init(self.allocator, candidate.capability(), self.limits, self.digest_key);
         defer repository.deinit();
         var prepared = try repository.prepare(state, preserved, digest);
         defer prepared.deinit();
-        if (repository.commit(&prepared) != .committed) return error.WriteFailed;
+        if (repository.commit(&prepared) != .committed) return prepared.failure_cause orelse error.WriteFailed;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         _ = try product.loadHistory(arena.allocator(), self.allocator, candidate.capability(), self.limits);
@@ -356,7 +361,10 @@ pub const Store = struct {
         if (self.pending_publication != null) return blocked;
         if (self.incompatible or self.restore_failed) return .failed;
         if (self.pending != null and self.resolvePending() == .outcome_unknown) return blocked;
-        if ((self.database == null or self.requires_reopen) and !self.refreshConfirmed()) return .failed;
+        if (self.database == null or self.requires_reopen) self.refreshConfirmedWithCause() catch |err| {
+            candidate.failure_origin = log.storageFailureOrigin(err);
+            return .failed;
+        };
         if (self.credential_capacity_failed) return .failed;
         for (self.credentials.items) |slot| if (slot.length != 0) {
             if ((wire.security.contains(self.allocator, candidate.value, slot.bytes[0..slot.length]) catch true) or
@@ -364,11 +372,13 @@ pub const Store = struct {
         };
         const token = self.newToken() catch return .failed;
         var prepared = self.repository.?.prepareHeaders(candidate.value, candidate.preserved, token, candidate.header_scope) catch |err| {
+            candidate.failure_origin = log.storageFailureOrigin(err);
             if (err != error.OutOfMemory) candidate.failure = wire.diagnoseCandidate(self.allocator, &candidate.value, self.limits);
             return .failed;
         };
         candidate.token = token;
         const outcome = self.repository.?.commit(&prepared);
+        if (prepared.failure_cause) |err| candidate.failure_origin = log.storageFailureOrigin(err);
         if (outcome == .outcome_unknown or (outcome == .committed and !self.sanitizePending())) {
             self.pending = prepared;
             return if (confirmed) self.resolveLocked(token) else .outcome_unknown;
@@ -431,7 +441,11 @@ pub const Store = struct {
         }
         const token = self.newToken() catch return .failed;
         candidate.token = token;
-        self.publish(candidate.value, candidate.preserved, true, token) catch |err| return if (err == error.PublishOutcomeUnknown) .outcome_unknown else .failed;
+        self.publish(candidate.value, candidate.preserved, true, token) catch |err| {
+            if (err == error.PublishOutcomeUnknown) return .outcome_unknown;
+            candidate.failure_origin = log.storageFailureOrigin(err);
+            return .failed;
+        };
         return .committed;
     }
 
@@ -476,7 +490,7 @@ pub const Store = struct {
         for (self.credentials.items) |slot| if (slot.length != 0) {
             slot.memory_pending = !scrub.apply(slot.bytes[0..slot.length]);
         };
-        return .{ .epoch = self.security_epoch, .ready = !self.incompatible and self.pending == null and self.pending_publication == null and self.database != null and self.sanitizePending() };
+        return .{ .epoch = self.security_epoch, .restore_failed = self.restore_failed, .ready = !self.incompatible and self.pending == null and self.pending_publication == null and self.database != null and self.sanitizePending() };
     }
 
     fn registerCredential(self: *Store, value: []const u8, retained: bool) void {
@@ -560,16 +574,20 @@ pub const Store = struct {
     }
 
     fn refreshConfirmed(self: *Store) bool {
-        if (!(self.exists(file_name) catch return false)) return false;
+        self.refreshConfirmedWithCause() catch return false;
+        return true;
+    }
+
+    fn refreshConfirmedWithCause(self: *Store) !void {
+        if (!try self.exists(file_name)) return error.FileNotFound;
         self.close();
-        self.open() catch return false;
-        if (self.database.?.capability().maintain(.confirm) != .ok) return false;
+        try self.open();
+        if (self.database.?.capability().maintain(.confirm) != .ok) return error.ReadFailed;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const loaded = product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits) catch return false;
-        self.repository.?.seed(loaded.value, loaded.preserved) catch return false;
+        const loaded = try product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits);
+        try self.repository.?.seed(loaded.value, loaded.preserved);
         self.requires_reopen = false;
-        return true;
     }
 };
 
@@ -822,7 +840,7 @@ test "SQLite history failed reopen and explicit publication both allow a new Tas
         if (recovering) {
             try std.testing.expectEqual(wire.Commit.committed, recoverFixture(&store, before));
         } else {
-            store.database.?.test_hooks.fail_before_commit = true;
+            store.database.?.test_hooks.commit_failure = error.IoFailed;
             try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, before, false));
             try std.testing.expect(store.requires_reopen);
         }
@@ -968,10 +986,10 @@ test "SQLite history confirms unknown without replay and backfills failed unrela
     var bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     state.tasks[0].title = "pending change";
-    store.database.?.test_hooks.fail_before_commit = true;
+    store.database.?.test_hooks.commit_failure = error.IoFailed;
     bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
-    store.database.?.test_hooks.fail_before_commit = false;
+    store.database.?.test_hooks.commit_failure = null;
     try std.testing.expect(store.refreshConfirmed());
     state.tasks[1].title = "unrelated change";
     store.database.?.test_hooks.lose_ack_after_commit = true;
@@ -1713,7 +1731,7 @@ test "SQLite large single Task backfills beyond batch bytes and recovers above 3
         defer decoded.deinit();
         try std.testing.expect(!decoded.degraded);
         try std.testing.expectEqual(@as(usize, 136), decoded.value.tasks[0].runs.len);
-        store.database.?.test_hooks.fail_before_commit = true;
+        store.database.?.test_hooks.commit_failure = error.IoFailed;
         try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
         // One unrelated receipt change must carry every previously failed Run.
         state.tasks[0].completion_seen_run_id = 136;

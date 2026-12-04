@@ -4,6 +4,7 @@
 //! occurrence transitions. Cross-aggregate Task launch and terminal lookup
 //! remain callback-scoped Product Control orchestration.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
@@ -50,7 +51,7 @@ pub const Limits = struct {
     max_projection_bytes: usize,
 };
 
-pub const PersistenceCommit = enum { committed, failed, outcome_unknown };
+pub const PersistenceCommit = enum { committed, failed, environment_failed, outcome_unknown };
 
 pub const Persistence = struct {
     context: ?*anyopaque = null,
@@ -96,7 +97,10 @@ fn bootstrapStore(
     limits: state.Limits,
     persistence_capability: Persistence,
     health: *PersistenceHealth,
+    sink: ?log.Sink,
 ) Error!state.Store {
+    errdefer |err| if (health.* == .ready) log.storageOpenFailed(sink, .schedules, err);
+
     if (health.* != .ready or persistence_capability.restored_bytes == null)
         return state.Store.init(allocator, limits);
     return persistence.decode(
@@ -107,6 +111,7 @@ fn bootstrapStore(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (!try persistence.isRetiredStore(allocator, persistence_capability.restored_bytes.?)) {
             health.* = .corrupt;
+            log.storageOpenFailed(sink, .schedules, err);
             return state.Store.init(allocator, limits);
         }
         var empty = try state.Store.init(allocator, limits);
@@ -114,9 +119,16 @@ fn bootstrapStore(
         const output = try allocator.alloc(u8, persistence.max_store_bytes);
         defer allocator.free(output);
         const bytes = try persistence.encode(output, &empty);
-        health.* = switch (persistence_capability.recover(bytes)) {
+        const outcome = persistence_capability.recover(bytes);
+        if (outcome != .committed) log.storageOpenFailed(sink, .schedules, switch (outcome) {
+            .failed => error.WriteFailed,
+            .environment_failed => error.IoFailed,
+            .outcome_unknown => error.PersistenceOutcomeUnknown,
+            .committed => unreachable,
+        });
+        health.* = switch (outcome) {
             .committed => .ready,
-            .failed => .write_failed,
+            .failed, .environment_failed => .write_failed,
             .outcome_unknown => .outcome_unknown,
         };
         return empty;
@@ -177,6 +189,7 @@ fn noNotification(_: ?*anyopaque, _: Notification) bool {
 }
 
 pub const Configuration = struct {
+    log_sink: ?log.Sink = null,
     timer: Timer = .{},
     persistence: Persistence = .{},
     notifier: Notifier = .{},
@@ -356,6 +369,7 @@ pub const TaskEffects = struct {
 };
 
 pub const Runtime = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     store: state.Store,
     timer: Timer,
@@ -384,12 +398,15 @@ pub const Runtime = struct {
             state_limits,
             configuration.persistence,
             &health,
+            configuration.log_sink,
         );
+        if (health == .ready) log.storageOpened(configuration.log_sink, .schedules, persistence.schema_version, 0);
         return .{
             .allocator = allocator,
             .store = store,
             .timer = configuration.timer,
             .persistence = configuration.persistence,
+            .log_sink = configuration.log_sink,
             .persistence_health = health,
             .notifier = configuration.notifier,
         };
@@ -416,6 +433,11 @@ pub const Runtime = struct {
 
     pub fn timerEnabled(self: *const Runtime) bool {
         return self.timer.enabled;
+    }
+
+    fn setPersistenceHealth(self: *Runtime, health: PersistenceHealth, origin: log.Origin) void {
+        log.storageHealthChanged(self.log_sink, .schedules, self.persistence_health, health, origin);
+        self.persistence_health = health;
     }
 
     pub fn persistenceHealth(self: *const Runtime) PersistenceHealth {
@@ -447,14 +469,14 @@ pub const Runtime = struct {
         if (redaction.contains(bytes)) return .failed;
         switch (self.persistence.recover(bytes)) {
             .committed => {
-                self.persistence_health = .ready;
+                self.setPersistenceHealth(.ready, .unknown);
                 self.replace(&candidate);
                 owned = false;
                 return .recovered;
             },
-            .failed => return .failed,
+            .failed, .environment_failed => return .failed,
             .outcome_unknown => {
-                self.persistence_health = .outcome_unknown;
+                self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
                 return .outcome_unknown;
             },
@@ -853,7 +875,7 @@ pub const Runtime = struct {
     fn stopForOccurrenceCapacity(self: *Runtime, id: u64, redaction: Redaction) void {
         self.timer.cancelCurrent();
         var candidate = self.store.clone(self.allocator) catch {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             return;
         };
@@ -862,7 +884,7 @@ pub const Runtime = struct {
         candidate.markNeedsAttention(candidate.find(id) orelse return, .capacity_reached);
         self.commitCandidate(&candidate, redaction) catch {
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             return;
@@ -883,7 +905,7 @@ pub const Runtime = struct {
             // Retain its identity in memory while persistence health keeps all
             // further automatic triggers fail closed.
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             self.timer.cancelCurrent();
@@ -1230,7 +1252,7 @@ pub const Runtime = struct {
         } else false;
         if (!interrupted) return false;
         var candidate = self.store.clone(self.allocator) catch {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             return false;
         };
@@ -1239,7 +1261,7 @@ pub const Runtime = struct {
         if (!candidate.interruptClaimedOccurrences()) return false;
         self.commitCandidate(&candidate, redaction) catch {
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             return false;
@@ -1382,21 +1404,22 @@ pub const Runtime = struct {
         defer self.allocator.free(output);
         const bytes = try persistence.encode(output, candidate);
         if (redaction.contains(bytes)) {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             self.timer.cancelCurrent();
             return error.ScheduledTaskPersistenceFailed;
         }
-        switch (self.persistence.commit(bytes)) {
+        const outcome = self.persistence.commit(bytes);
+        switch (outcome) {
             .committed => {},
-            .failed => {
-                self.persistence_health = .write_failed;
+            .failed, .environment_failed => {
+                self.setPersistenceHealth(.write_failed, if (outcome == .environment_failed) .environment else .unknown);
                 self.changed = true;
                 self.timer.cancelCurrent();
                 return error.ScheduledTaskPersistenceFailed;
             },
             .outcome_unknown => {
-                self.persistence_health = .outcome_unknown;
+                self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
                 self.timer.cancelCurrent();
                 return error.ScheduledTaskPersistenceOutcomeUnknown;
@@ -1854,8 +1877,11 @@ test "bootstrap quarantines retired Schedule shapes and continues with an empty 
 test "current Schedule corruption and allocation exhaustion never authorize an automatic hard cut" {
     for ([_][]const u8{ "not-json", "{\"schema_version\":3,\"next_id\":1,\"items\":[]}", "{\"schema_version\":1,\"next_id\":1,\"items\":[],\"extra\":true}" }) |bytes| {
         var effects: TestEffects = .{ .restored_bytes = bytes };
-        var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .persistence = effects.persistence() });
+        var records: log.testing.Records = .{};
+        var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .log_sink = records.sink(), .persistence = effects.persistence() });
         defer runtime.deinit();
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "schedules", .@"error" = "ScheduledTaskStoreCorrupt", .origin = "unknown" });
+        try std.testing.expectEqual(1, records.count);
         try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
         try std.testing.expectEqual(@as(usize, 0), effects.recoveries);
         try std.testing.expectEqual(@as(usize, 0), effects.commits);
@@ -1970,7 +1996,7 @@ test "full protected history stops without eviction or an overdue timer retry" {
                 try std.testing.expectEqual(Health.needs_attention, retained.health);
                 try std.testing.expectEqual(FailureReason.capacity_reached, retained.failure_reason.?);
             },
-            .failed => try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth()),
+            .failed, .environment_failed => try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth()),
             .outcome_unknown => try std.testing.expectEqual(PersistenceHealth.outcome_unknown, runtime.persistenceHealth()),
         }
     }

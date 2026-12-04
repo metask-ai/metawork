@@ -2,6 +2,7 @@
 //! Executor jobs, Agent Runtime effects, Workspace ownership, and publication
 //! remain outside this module.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
@@ -47,6 +48,7 @@ pub const EnablementConfiguration = struct {
 };
 
 pub const Configuration = struct {
+    log_sink: ?log.Sink = null,
     management: ManagementConfiguration = .{},
     enablement: EnablementConfiguration = .{},
 };
@@ -294,6 +296,7 @@ pub const CatalogControl = struct {
 pub const InitError = management.Error || enablement.Error;
 
 pub const State = struct {
+    log_sink: ?log.Sink = null,
     inventory: ?management.Inventory,
     transactions: ?management.Transactions,
     management_health: ManagementHealth,
@@ -308,6 +311,21 @@ pub const State = struct {
     pub fn inventoryConst(self: *const State) *const management.Inventory {
         if (self.transactions) |*transactions| return &transactions.inventory;
         return &(self.inventory orelse unreachable);
+    }
+
+    pub fn setManagementHealth(self: *State, health: ManagementHealth, err: anyerror) void {
+        var cause = err;
+        if (self.transactions) |*transactions| {
+            if (err == error.PersistenceFailed) cause = transactions.persist_cause orelse err;
+            transactions.persist_cause = null;
+        }
+        log.storageHealthChanged(self.log_sink, .skills, self.management_health, health, log.storageFailureOrigin(cause));
+        self.management_health = health;
+    }
+
+    pub fn setEnablementHealth(self: *State, health: EnablementHealth, err: ?anyerror) void {
+        log.storageHealthChanged(self.log_sink, .skills, self.enablement_health, health, if (err) |cause| log.storageFailureOrigin(cause) else .unknown);
+        self.enablement_health = health;
     }
 
     pub fn init(
@@ -333,9 +351,7 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    std.log.scoped(.metawork).warn("abandoning undecodable Skill store kind=management error={s}", .{
-                        @errorName(err),
-                    });
+                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
                     var empty = management.Inventory.init(
                         allocator,
                         .{ .max_assets = limits.max_assets },
@@ -351,9 +367,7 @@ pub const State = struct {
                     };
                     configuration.management.file_store.?.commit(bytes) catch |commit_err| {
                         management_health = .corrupt;
-                        std.log.scoped(.metawork).warn("failed to replace abandoned Skill store kind=management error={s}", .{
-                            @errorName(commit_err),
-                        });
+                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
                     };
                     break :abandoned empty;
                 },
@@ -423,9 +437,7 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    std.log.scoped(.metawork).warn("abandoning undecodable Skill store kind=enablement error={s}", .{
-                        @errorName(err),
-                    });
+                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
                     var empty = try enablement.Store.init(
                         allocator,
                         enablement_limits,
@@ -441,9 +453,7 @@ pub const State = struct {
                     };
                     configuration.enablement.file_store.?.commit(bytes) catch |commit_err| {
                         enablement_health = .corrupt;
-                        std.log.scoped(.metawork).warn("failed to replace abandoned Skill store kind=enablement error={s}", .{
-                            @errorName(commit_err),
-                        });
+                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
                     };
                     break :abandoned empty;
                 },
@@ -454,6 +464,7 @@ pub const State = struct {
         return .{
             .inventory = if (transactions == null) inventory else null,
             .transactions = transactions,
+            .log_sink = configuration.log_sink,
             .management_health = management_health,
             .enablement_store = enablement_store,
             .enablement_file_store = configuration.enablement.file_store,
@@ -490,7 +501,9 @@ test "undecodable persisted Skill records are abandoned without recovery" {
     const invalid_enablement = "{\"schema\":1,\"retired\":true}";
     try management_store.commit(invalid_management);
     try enablement_store.commit(invalid_enablement);
+    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
     var value = try State.init(std.testing.io, std.testing.allocator, .{
+        .log_sink = records.sink(),
         .management = .{
             .file_store = &management_store,
             .staging_root = root,
@@ -507,6 +520,10 @@ test "undecodable persisted Skill records are abandoned without recovery" {
         .max_policy_key_bytes = 64,
     });
     defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    try std.testing.expectEqual(2, records.count);
+    for ([_][]const u8{ "management", "enablement" }, 0..) |kind, i| {
+        try records.expect(i, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
+    }
     try std.testing.expectEqual(ManagementHealth.ready, value.management_health);
     try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
     try std.testing.expectEqual(@as(usize, 0), value.inventoryConst().items().len);
