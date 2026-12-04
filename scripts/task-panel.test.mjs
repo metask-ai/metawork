@@ -2334,7 +2334,7 @@ test("Markdown file links follow Workspace availability without remounting outpu
   ]);
 });
 
-test("live revisions extend the narrative while replacing one bottom status in place", () => {
+test("live revisions replace the fallback stage with the active tool group", () => {
   const activeRun = run({
     phase: "running",
     terminal: null,
@@ -2354,8 +2354,7 @@ test("live revisions extend the narrative while replacing one bottom status in p
     runs: [activeRun],
   });
   const view = render(taskContentElement(activeTask));
-  const statusSurface = document.querySelector(".run-process");
-  assert.ok(statusSurface);
+  assert.ok(document.querySelector(".run-stage"));
   assert.ok(screen.getByText("Thinking"));
 
   view.rerender(
@@ -2388,10 +2387,11 @@ test("live revisions extend the narrative while replacing one bottom status in p
   );
 
   assert.equal(document.querySelectorAll(".run-process").length, 1);
-  assert.equal(document.querySelector(".run-process"), statusSurface);
+  assert.ok(document.querySelector(".run-process-group[data-active=true]"));
+  assert.equal(document.querySelector(".run-stage"), null);
   assert.equal(document.querySelectorAll(".run-commentary-item").length, 2);
   assert.ok(screen.getByText("The structure is clear; now updating it."));
-  assert.ok(screen.getByRole("button", { name: "Running an operation" }));
+  assert.ok(screen.getByRole("button", { name: "Running" }));
   assert.equal(screen.queryByText("Bash"), null);
 });
 
@@ -3249,7 +3249,8 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
-  fireEvent.click(document.querySelector(".run-process-header"));
+  fireEvent.click(document.querySelector(".run-process-fold > button"));
+  fireEvent.click(document.querySelector(".run-process-group > button"));
   fireEvent.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
   );
@@ -3650,9 +3651,7 @@ test("Tool summary expands its exact inline details", async () => {
     ],
   });
   render(taskContentElement(value));
-  await user.click(
-    screen.getByRole("button", { name: "Running an operation" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Running" }));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Bash" }),
   );

@@ -171,12 +171,26 @@ test("a withdrawn entry and a late page cannot overwrite a newer revision", asyn
     range,
     "4",
   );
-  await cache.read(async () => page([]), "1", "1", "1", range, "5");
+  await cache.read(
+    async () => page([], { revision: "5" }),
+    "1",
+    "1",
+    "1",
+    range,
+    "5",
+  );
   settle(page([tool(22)]));
   await pending;
   assert.deepEqual(cache.get(groupKey).entries, []);
   assert.equal(cache.get(groupKey).revision, "5");
 });
+test("a page from a different process revision cannot restore withdrawn content", async () => {
+  const cache = new RunToolsCache();
+  await cache.read(async () => page([tool(21)]), "1", "1", "1", range, "5");
+  assert.equal(cache.get(groupKey).status, "error");
+  assert.deepEqual(cache.get(groupKey).entries, []);
+});
+
 test("changing Task or security epoch drops pending pages", async () => {
   const cache = new RunToolsCache();
   let settle;

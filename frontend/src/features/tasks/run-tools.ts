@@ -64,17 +64,15 @@ export class RunToolsCache {
     let cursor = BigInt(range.firstOrder) - 1n;
     const end = BigInt(range.lastOrder);
     const entries: RunProcessPage["entries"] = [];
-    let pageRevision: string | undefined;
     try {
       for (;;) {
         const page = await loader(taskId, runId, String(cursor));
         if (this.get(key) !== loading) return;
         if (
           (epoch !== undefined && page.securityEpoch !== epoch) ||
-          (pageRevision !== undefined && pageRevision !== page.revision)
+          (page.state === "ready" && page.revision !== revision)
         )
           throw new Error("Process page identity changed");
-        pageRevision = page.revision;
         if (page.state === "missing") break;
         for (const item of page.entries) {
           const order = BigInt(item.order);

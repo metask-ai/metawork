@@ -170,7 +170,7 @@ export function runToolsLoaderFor(runs, securityEpoch = "1") {
       requestId: "1",
       state: run ? "ready" : "missing",
       securityEpoch,
-      revision: run ? withToolSummary(run).toolLog.revision : "0",
+      revision: run ? withToolSummary(run).process.revision : "0",
       total: String(run?.tools?.length ?? 0),
       entries: tools,
       nextAfterOrder: null,
