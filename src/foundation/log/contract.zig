@@ -28,6 +28,8 @@ pub const Event = enum {
     @"storage.open_failed",
     @"storage.health_changed",
     @"mcp.server_state_changed",
+    @"mcp.refresh_paused",
+    @"mcp.refresh_stats",
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",

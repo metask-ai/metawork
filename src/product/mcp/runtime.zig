@@ -10,6 +10,7 @@ const state_module = @import("product_mcp_state");
 const policy = @import("product_mcp_policy");
 const ports_module = @import("product_mcp_ports");
 const log = @import("metawork_log_contract");
+const RefreshLog = @import("refresh_log.zig");
 const RefreshCause = state_module.RefreshCause;
 const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
@@ -179,7 +180,7 @@ pub const Runtime = struct {
     installation_notice_task: u64 = 0,
     installation_notice_run: u64 = 0,
     refresh_job: ?*refresh_job.Job = null,
-    refresh_starts: std.EnumArray(RefreshCause, u64) = .initFill(0),
+    refresh_log: RefreshLog,
     runtime_auth_delivery_pending: bool = false,
     shutting_down: bool = false,
     changed: bool = false,
@@ -193,6 +194,7 @@ pub const Runtime = struct {
             .allocator = allocator,
             .ports = ports,
             .state = initial_state,
+            .refresh_log = .{ .allocator = allocator, .since_ms = ports.timer.now() },
             .installation_mailbox = .{ .allocator = allocator, .notifier = ports.notifier },
         };
         runtime.observeOauthTime();
@@ -215,6 +217,8 @@ pub const Runtime = struct {
         self.installation_mailbox.deinit();
         std.debug.assert(self.refresh_job == null);
         self.ports.timer.cancel();
+        if (!self.shutting_down) self.reportRefreshStats(true);
+        self.refresh_log.deinit();
         self.state.deinit();
         self.* = undefined;
     }
@@ -591,6 +595,7 @@ pub const Runtime = struct {
         mcp.refresh_visible = mcp.refresh_visible or visible;
         if (invalidate_admission) policy.blockAdmission(mcp, .refreshing);
         if (self.refresh_job != null or mcp.refresh_pending != null) {
+            self.refresh_log.counts.coalesced +|= 1;
             self.rearmRefreshTimer();
             return false;
         }
@@ -603,6 +608,7 @@ pub const Runtime = struct {
             self.armRefreshRetry();
             return err;
         };
+        if (!started) self.refresh_log.counts.deferred +|= 1;
         self.rearmRefreshTimer();
         return started;
     }
@@ -650,7 +656,7 @@ pub const Runtime = struct {
         try self.ports.executor.enqueue(job.executorJob());
         mcp.refresh_pending = null;
         self.refresh_job = job;
-        self.refresh_starts.getPtr(cause).* +|= 1;
+        self.refresh_log.counts.starts.getPtr(cause).* +|= 1;
         return true;
     }
 
@@ -680,41 +686,33 @@ pub const Runtime = struct {
     }
 
     const ActivationUpdate = union(enum) {
-        refresh: ?*agent.McpActivation,
+        refresh: *agent.McpActivation,
+        failed: log.Origin,
         apply: ?*agent.McpActivation,
         clear,
     };
 
     fn replaceActivation(self: *Runtime, update: ActivationUpdate) void {
-        const next = switch (update) {
-            .refresh, .apply => |activation| activation,
-            .clear => null,
+        const old = self.state.activation;
+        const next: ?*agent.McpActivation = switch (update) {
+            .refresh => |activation| activation,
+            .apply => |activation| activation,
+            .failed, .clear => null,
         };
-        if (self.state.activation) |old| {
-            if (next) |current| {
-                if (self.ports.log_sink) |sink| recordActivationChanges(sink, old, current, std.meta.activeTag(update));
+        if (self.ports.log_sink) |sink| {
+            if (update == .failed) {
+                if (old) |previous| self.refresh_log.activationFailed(sink, previous, update.failed);
+            } else {
+                if (next) |current| self.refresh_log.compare(sink, old, current, if (update == .apply) .apply else .refresh);
+                self.refresh_log.clearFailedServers();
             }
-            old.deinit();
         }
+        if (old) |previous| previous.deinit();
         self.state.activation = next;
     }
 
-    fn recordActivationChanges(sink: log.Sink, old: *const agent.McpActivation, next: *const agent.McpActivation, cause: std.meta.Tag(ActivationUpdate)) void {
-        for (next.serverHealth()) |current| {
-            const previous = for (old.serverHealth()) |server| {
-                if (std.mem.eql(u8, server.id, current.id)) break server.state;
-            } else continue;
-            if (previous == current.state) continue;
-            sink.record(if (current.state == .ready) .info else .warn, .@"mcp.server_state_changed", .{
-                .mcp_server_id = log.OpaqueId.mcpServer(current.id),
-                .from = previous,
-                .to = current.state,
-                .cause = cause,
-                .origin = log.Origin.unknown,
-                .selected_tool_count = current.selected_tool_count,
-                .issue_count = current.issue_count,
-            });
-        }
+    fn reportRefreshStats(self: *Runtime, shutdown: bool) void {
+        self.refresh_log.report(self.ports.log_sink, self.ports.timer.now(), self.state.activation, shutdown);
     }
 
     pub fn syncRefreshJob(self: *Runtime) bool {
@@ -742,15 +740,18 @@ pub const Runtime = struct {
                         self.state.refresh_visible = false;
                         self.state.refresh_schedule_failed = false;
                         self.updateRefreshDeadline();
-                        if (activated.activation.state() == .unavailable or (job.build_admission and !self.state.admissionFresh()))
-                            self.recordRefreshFailure()
-                        else {
+                        if (activated.activation.state() == .unavailable or (job.build_admission and !self.state.admissionFresh())) {
+                            self.refresh_log.counts.failed +|= 1;
+                            self.recordRefreshFailure(.unknown);
+                        } else {
+                            self.refresh_log.counts.succeeded +|= 1;
                             self.state.refresh_failures = 0;
                             self.state.refresh_paused = false;
                         }
                     }
                 },
                 .empty => if (still_current) {
+                    self.refresh_log.counts.succeeded +|= 1;
                     self.replaceActivation(.clear);
                     self.state.activation_failed = false;
                     self.state.refresh_deadline_ms = null;
@@ -767,27 +768,31 @@ pub const Runtime = struct {
                     else
                         policy.blockAdmissionForCurrentState(&self.state);
                 },
-                .unavailable => if (still_current) {
-                    self.replaceActivation(.{ .refresh = null });
+                .unavailable => |failure| if (still_current) {
+                    const origin = RefreshLog.failureOrigin(failure);
+                    self.refresh_log.counts.failed +|= 1;
+                    self.replaceActivation(.{ .failed = origin });
                     self.state.activation_failed = true;
                     self.state.refresh_deadline_ms = null;
                     self.state.expiry_deadline_ms = null;
                     self.state.refresh_visible = false;
                     policy.blockAdmission(&self.state, .activation_unavailable);
-                    self.recordRefreshFailure();
+                    self.recordRefreshFailure(origin);
                 },
                 .retained => if (still_current) {
                     // Only the typed pre-publication rejection proves Core
                     // kept its catalog. The original deadline still applies.
                     self.state.refresh_visible = false;
                     self.expireAdmission();
-                    self.recordRefreshFailure();
+                    self.refresh_log.counts.retained +|= 1;
+                    self.recordRefreshFailure(RefreshLog.failureOrigin(.{ .activation = .refresh_rejected }));
                 },
             },
             .cancelled => {},
             .queued, .running => unreachable,
         }
         if (still_current) {
+            if (job_state == .completed) self.reportRefreshStats(false);
             if (self.ports.timer.now()) |now_ms|
                 self.state.refresh_not_before_ms = @max(self.state.refresh_not_before_ms orelse 0, now_ms +| 1_000);
         }
@@ -1060,7 +1065,7 @@ pub const Runtime = struct {
         else if (reason == .unknown) {
             self.state.runtime_uncertain = true;
             self.state.refresh_pending = null;
-            self.state.refresh_paused = true;
+            self.pauseRefresh(.apply_outcome_unknown, .unknown);
             self.state.refresh_deadline_ms = null;
             self.state.expiry_deadline_ms = null;
             self.ports.timer.cancel();
@@ -2550,12 +2555,24 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn recordRefreshFailure(self: *Runtime) void {
+    const PauseReason = enum { consecutive_failures, apply_outcome_unknown };
+
+    fn pauseRefresh(self: *Runtime, reason: PauseReason, origin: log.Origin) void {
+        if (self.state.refresh_paused) return;
+        self.state.refresh_paused = true;
+        if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.refresh_paused", .{
+            .reason = reason,
+            .failures = self.state.refresh_failures,
+            .origin = origin,
+        });
+    }
+
+    fn recordRefreshFailure(self: *Runtime, origin: log.Origin) void {
         self.state.refresh_failures +|= 1;
         // Retry a bounded series, then require an explicit refresh or a new
         // configuration. This avoids permanent polling of failed services.
         if (self.state.refresh_failures >= 5) {
-            self.state.refresh_paused = true;
+            self.pauseRefresh(.consecutive_failures, origin);
             self.state.refresh_pending = null;
             self.state.refresh_deadline_ms = null;
             return;
@@ -2657,6 +2674,7 @@ pub const Runtime = struct {
     pub fn beginShutdown(self: *Runtime) void {
         if (self.shutting_down) return;
         self.shutting_down = true;
+        self.reportRefreshStats(true);
         policy.blockAdmission(&self.state, .shutting_down);
         self.replaceActivation(.clear);
         self.state.activation_failed = true;
@@ -3667,38 +3685,103 @@ test "pending refresh retains its first cause through coalescing and executor de
     var runtime = try testEmptyRuntime(&harness);
     defer runtime.deinit();
 
+    var records: log.testing.Records = .{};
+    runtime.ports.log_sink = records.sink();
     // Lifecycle sync observes expiry first. A timer and a user request can
     // arrive before the executor accepts the very same pending refresh.
     runtime.state.expiry_deadline_ms = harness.now_ms;
     try std.testing.expect(runtime.syncFreshness());
     try std.testing.expectEqual(.ttl_expired, runtime.state.refresh_pending.?);
-    try std.testing.expectEqual(0, runtime.refresh_starts.get(.ttl_expired));
+    try std.testing.expectEqual(0, runtime.refresh_log.counts.starts.get(.ttl_expired));
     try std.testing.expect(!(try runtime.requestRefresh(false)));
     harness.now_ms = harness.armed_deadline_ms.?;
     try std.testing.expect(runtime.onRefreshTimer());
     try std.testing.expect(!(try runtime.requestRefresh(false)));
     harness.executeQueued();
     try std.testing.expect(runtime.syncRefreshJob());
-    try std.testing.expectEqual(1, runtime.refresh_starts.get(.ttl_expired));
-    try std.testing.expectEqual(0, runtime.refresh_starts.get(.user));
+    try std.testing.expectEqual(1, runtime.refresh_log.counts.starts.get(.ttl_expired));
+    try std.testing.expectEqual(0, runtime.refresh_log.counts.starts.get(.user));
 
     harness.now_ms += 10_000;
     runtime.state.refresh_deadline_ms = harness.now_ms;
     try std.testing.expect(runtime.onRefreshTimer());
     harness.executeQueued();
     try std.testing.expect(runtime.syncRefreshJob());
-    try std.testing.expectEqual(2, runtime.refresh_starts.get(.ttl_expired));
+    try std.testing.expectEqual(2, runtime.refresh_log.counts.starts.get(.ttl_expired));
 
     harness.now_ms += 10_000;
     try std.testing.expect(runtime.recoverExpiredCatalog());
     harness.executeQueued();
     try std.testing.expect(runtime.syncRefreshJob());
-    try std.testing.expectEqual(1, runtime.refresh_starts.get(.catalog_blocked));
+    try std.testing.expectEqual(1, runtime.refresh_log.counts.starts.get(.catalog_blocked));
+    // The completion floor defers one new request. Timer attempts to resume
+    // that request are not additional deferrals or refresh starts.
+    try std.testing.expect(!(try runtime.requestRefresh(false)));
+    try std.testing.expect(runtime.onRefreshTimer());
+    harness.now_ms = harness.armed_deadline_ms.?;
+    try std.testing.expect(runtime.onRefreshTimer());
+    try finishTestRefresh(&runtime, &harness, .{ .unavailable = .refresh_rejected });
+    runtime.beginShutdown();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.refresh_stats", .info, .{ .by_ttl_expired = 2, .by_user = 1, .by_catalog_blocked = 1, .coalesced = 2, .deferred = 1, .succeeded = 3, .retained = 1, .failed = 0 });
+}
+
+const test_server_id = "mcp-0123456789abcdefabcd";
+const ActivationServer = agent.mcp.catalog.ActivationServer;
+
+fn testHealth(id: []const u8, state: agent.mcp.catalog.ActivationServerState) ActivationServer {
+    return .{
+        .id = id,
+        .binding_identity = @splat(1),
+        .state = state,
+        .configured_tool_count = 1,
+        .selected_tool_count = @intFromBool(state == .ready),
+        .issue_count = @intFromBool(state != .ready),
+    };
+}
+
+fn testCatalogServer(ttl_ms: u64) agent.McpCatalogServer {
+    return .{ .binding_identity = @splat(1), .namespace = "private-log-sentinel", .fresh = true, .ttl_remaining_ms = ttl_ms, .tool_offset = 0, .tool_count = 0 };
+}
+
+fn testActivation(harness: *TestHarness, health: []const ActivationServer, catalog: []const agent.McpCatalogServer) !*agent.McpActivation {
+    const Clock = struct {
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            return .{ .nanoseconds = @as(i96, TestHarness.now(context).?) * std.time.ns_per_ms };
+        }
+        const vtable = blk: {
+            var v = std.Io.failing.vtable.*;
+            v.now = now;
+            break :blk v;
+        };
+    };
+    var available: usize = 0;
+    var ready: usize = 0;
+    for (health) |server| {
+        available += @intFromBool(server.state != .unavailable);
+        ready += @intFromBool(server.state == .ready);
+    }
+    const state: agent.mcp.catalog.ActivationState = if (available == 0) .unavailable else if (ready == health.len) .ready else .degraded;
+    return agent.mcp.catalog.activationFromWire(std.testing.allocator, .{ .userdata = harness, .vtable = &Clock.vtable }, .{
+        .registry_generation = 1,
+        .state = state,
+        .projection = .{ .owner_id = 1, .generation = 1, .observed_age_ns = 0, .servers = catalog, .tools = &.{}, .issues = &.{} },
+        .selection = null,
+        .published_servers = health,
+        .published_tools = &.{},
+    });
+}
+
+fn finishTestRefresh(runtime: *Runtime, harness: *TestHarness, outcome: agent.McpActivationOutcome) !void {
+    harness.activation_outcome = outcome;
+    harness.executeQueued();
+    harness.activation_outcome = .empty;
+    try std.testing.expect(runtime.syncRefreshJob());
 }
 
 test "refresh compares server health before releasing activation" {
-    const id = "mcp-0123456789abcdefabcd";
-    var records: log.testing.Records = .{};
+    var records: log.testing.Records = .{ .only = .@"mcp.server_state_changed" };
     var harness = TestHarness{};
     var runtime = try testEmptyRuntime(&harness);
     defer runtime.deinit();
@@ -3707,28 +3790,117 @@ test "refresh compares server health before releasing activation" {
     for ([_]agent.mcp.catalog.ActivationServerState{ .ready, .unavailable, .unavailable, .ready }) |state| {
         harness.now_ms += 10_000;
         try std.testing.expect(try runtime.requestRefresh(false));
-        harness.activation_outcome = .{ .activated = try agent.mcp.catalog.activationFromWire(std.testing.allocator, std.testing.io, .{
-            .registry_generation = 1,
-            .state = if (state == .ready) .ready else .unavailable,
-            .projection = .{ .owner_id = 1, .generation = 1, .observed_age_ns = 0, .servers = &.{}, .tools = &.{}, .issues = &.{} },
-            .selection = null,
-            .published_servers = &.{.{
-                .id = id,
-                .binding_identity = @splat(1),
-                .state = state,
-                .configured_tool_count = 1,
-                .selected_tool_count = @intFromBool(state == .ready),
-                .issue_count = @intFromBool(state == .unavailable),
-            }},
-            .published_tools = &.{},
-        }) };
-        harness.executeQueued();
-        try std.testing.expect(runtime.syncRefreshJob());
+        try finishTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &.{testHealth(test_server_id, state)}, &.{}) });
     }
     runtime.beginShutdown();
     try std.testing.expectEqual(2, records.count);
-    try records.expect(0, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = id, .from = "ready", .to = "unavailable", .cause = "refresh", .origin = "unknown", .selected_tool_count = 0, .issue_count = 1 });
-    try records.expect(1, .@"mcp.server_state_changed", .info, .{ .mcp_server_id = id, .from = "unavailable", .to = "ready", .cause = "refresh", .origin = "unknown", .selected_tool_count = 1, .issue_count = 0 });
+    try records.expect(0, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = test_server_id, .from = "ready", .to = "unavailable", .cause = "refresh", .origin = "unknown", .selected_tool_count = 0, .issue_count = 1 });
+    try records.expect(1, .@"mcp.server_state_changed", .info, .{ .mcp_server_id = test_server_id, .from = "unavailable", .to = "ready", .cause = "refresh", .origin = "unknown", .selected_tool_count = 1, .issue_count = 0 });
+}
+
+test "MCP ten-second catalog refreshes every 7500ms and resets hourly stats" {
+    var records: log.testing.Records = .{};
+    var harness = TestHarness{};
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+    runtime.ports.log_sink = records.sink();
+    const servers = [_]ActivationServer{ testHealth(test_server_id, .ready), testHealth("private-log-sentinel", .ready) };
+    const catalog = [_]agent.McpCatalogServer{ testCatalogServer(10_000), testCatalogServer(0) };
+    runtime.replaceActivation(.{ .apply = try testActivation(&harness, &servers, &catalog) });
+    runtime.updateRefreshDeadline();
+    runtime.rearmRefreshTimer();
+    for (0..481) |index| {
+        const deadline = harness.armed_deadline_ms.?;
+        try std.testing.expectEqual(harness.now_ms + 7_500, deadline);
+        harness.now_ms = deadline;
+        try std.testing.expect(runtime.onRefreshTimer());
+        try finishTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &servers, &catalog) });
+        try std.testing.expectEqual(@intFromBool(index >= 479), records.count);
+    }
+    runtime.beginShutdown();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"mcp.refresh_stats", .info, .{ .period_s = 3600, .by_ttl_expired = 480, .by_retry = 0, .by_user = 0, .by_catalog_blocked = 0, .by_apply = 0, .coalesced = 0, .deferred = 0, .succeeded = 480, .retained = 0, .failed = 0, .server_count = 2, .min_ttl_ms = 10000, .zero_ttl_servers = 1, .state_changes_suppressed = 0 });
+    try records.expect(1, .@"mcp.refresh_stats", .info, .{ .period_s = 7, .by_ttl_expired = 1, .succeeded = 1, .server_count = 2, .min_ttl_ms = 10000 });
+}
+
+test "whole refresh failure reports every lost server and preserves recovery across periods" {
+    var records: log.testing.Records = .{};
+    var harness = TestHarness{};
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+    runtime.ports.log_sink = records.sink();
+    const other = "private-log-sentinel";
+    const servers = [_]ActivationServer{ testHealth(test_server_id, .ready), testHealth(other, .degraded) };
+    runtime.replaceActivation(.{ .apply = try testActivation(&harness, &servers, &.{}) });
+
+    harness.now_ms += std.time.ms_per_hour;
+    try std.testing.expect(try runtime.requestRefresh(false));
+    try finishTestRefresh(&runtime, &harness, .{ .unavailable = .binding_mismatch });
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(0, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = test_server_id, .from = "ready", .to = "unavailable", .cause = "refresh", .origin = "internal", .selected_tool_count = 0, .issue_count = 0 });
+    try records.expect(1, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = null, .from = "degraded", .to = "unavailable", .cause = "refresh", .origin = "internal" });
+    try records.expect(2, .@"mcp.refresh_stats", .info, .{ .failed = 1, .server_count = 2, .min_ttl_ms = null });
+
+    for (0..4) |i| {
+        harness.now_ms = harness.armed_deadline_ms.?;
+        try std.testing.expect(runtime.onRefreshTimer());
+        try finishTestRefresh(&runtime, &harness, .{ .unavailable = if (i == 3) .invalid_selection else .refresh_failed });
+    }
+    try std.testing.expectEqual(4, records.count);
+    try records.expect(3, .@"mcp.refresh_paused", .@"error", .{ .reason = "consecutive_failures", .failures = 5, .origin = "internal" });
+    harness.now_ms += 10_000;
+    try std.testing.expect(try runtime.requestRefresh(false));
+    try finishTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, servers[0..1], &.{}) });
+    try records.expect(4, .@"mcp.server_state_changed", .info, .{ .mcp_server_id = test_server_id, .from = "unavailable", .to = "ready", .cause = "refresh", .origin = "unknown" });
+    harness.now_ms += 10_000;
+    try std.testing.expect(try runtime.requestRefresh(false));
+    try finishTestRefresh(&runtime, &harness, .empty);
+    runtime.beginShutdown();
+    try std.testing.expectEqual(6, records.count);
+    try records.expect(5, .@"mcp.refresh_stats", .info, .{ .by_retry = 4, .by_user = 2, .succeeded = 2, .failed = 4, .server_count = 0 });
+}
+
+test "uncertain apply pauses once and idle shutdown emits no refresh stats" {
+    var records: log.testing.Records = .{};
+    var harness = TestHarness{};
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+    runtime.ports.log_sink = records.sink();
+    for (0..2) |_| {
+        try std.testing.expect(try runtime.beginConfigurationApply(1));
+        try std.testing.expect(runtime.failConfigurationApply(1, .unknown));
+    }
+    harness.now_ms += 2 * std.time.ms_per_hour;
+    runtime.beginShutdown();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.refresh_paused", .@"error", .{ .reason = "apply_outcome_unknown", .failures = 0, .origin = "unknown" });
+}
+
+test "server change limit is per ID and resets after reporting" {
+    var records: log.testing.Records = .{};
+    var harness = TestHarness{};
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+    runtime.ports.log_sink = records.sink();
+    const other = "private-log-sentinel";
+    const start = harness.now_ms;
+    runtime.replaceActivation(.{ .apply = try testActivation(&harness, &.{ testHealth(test_server_id, .ready), testHealth(other, .ready) }, &.{}) });
+    for (0..12) |i| {
+        records.count = 0;
+        harness.now_ms += 10_000;
+        if (i == 11) harness.now_ms = start + std.time.ms_per_hour;
+        try std.testing.expect(try runtime.requestRefresh(false));
+        const health = [_]ActivationServer{ testHealth(test_server_id, if (i % 2 == 0) .degraded else .ready), testHealth(other, if (i == 11) .degraded else .ready) };
+        try finishTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &health, &.{}) });
+        if (i < 10) try std.testing.expectEqual(1, records.count);
+        if (i == 10) try std.testing.expectEqual(0, records.count);
+    }
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = null, .from = "ready", .to = "degraded", .cause = "refresh", .origin = "unknown" });
+    try records.expect(1, .@"mcp.refresh_stats", .info, .{ .state_changes_suppressed = 2, .by_user = 12 });
+    runtime.replaceActivation(.{ .apply = try testActivation(&harness, &.{testHealth(test_server_id, .degraded)}, &.{}) });
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"mcp.server_state_changed", .warn, .{ .mcp_server_id = test_server_id, .from = "ready", .to = "degraded", .cause = "apply", .origin = "unknown" });
 }
 
 test "Product MCP automatic failures back off then pause until explicit refresh" {
@@ -3754,8 +3926,8 @@ test "Product MCP automatic failures back off then pause until explicit refresh"
         try std.testing.expect(harness.queued != null);
     }
     try std.testing.expect(runtime.state.refresh_paused);
-    try std.testing.expectEqual(1, runtime.refresh_starts.get(.user));
-    try std.testing.expectEqual(4, runtime.refresh_starts.get(.retry));
+    try std.testing.expectEqual(1, runtime.refresh_log.counts.starts.get(.user));
+    try std.testing.expectEqual(4, runtime.refresh_log.counts.starts.get(.retry));
     for (0..8) |_| {
         harness.now_ms += 60_000;
         _ = runtime.onRefreshTimer();
@@ -4116,7 +4288,7 @@ test "Product MCP apply keeps stale ownership and settles late success without r
         try std.testing.expect(runtime.state.activation == null);
         try std.testing.expectEqual(!shutdown, harness.queued != null);
         try std.testing.expectEqual(!shutdown, runtime.hasRefreshJob());
-        try std.testing.expectEqual(@intFromBool(!shutdown), runtime.refresh_starts.get(.after_apply));
+        try std.testing.expectEqual(@intFromBool(!shutdown), runtime.refresh_log.counts.starts.get(.after_apply));
         try std.testing.expect(!runtime.selectionForNewTask().available);
     }
 }
