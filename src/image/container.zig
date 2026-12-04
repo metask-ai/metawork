@@ -1,5 +1,4 @@
 //! CI demonstration of a Zig-only change.
-
 //! Pure encoded-image container facts. Callers own admission and EOF policy.
 //! No pixel decoder, platform effects, credentials, or Product/Agent authority.
 const std = @import("std");
