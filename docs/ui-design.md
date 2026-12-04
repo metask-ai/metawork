@@ -606,6 +606,8 @@ AgentCore typed CoreEvent
 
 隐藏输入前必须确认当前加载范围有实际展示位置。根输入的锚点 Run 不在范围内时显示该 Run 已有根输入；接续原始消息可见时逐条展示并省略重复根输入，来源未加载时展示目标已有输入，不重建未知消息。补载后重新关联、去重。阅读恢复优先使用消息、输出 part 或图片的稳定 identity 与视口偏移，条目失效时选择最近存活条目，再使用 Run 位置；图片运行态与终态保持同一父级与 key，安全失效仍撤销资源和迟到结果。
 
+审批记录按请求发生时的输出锚点和活动顺序展示。标题注明实际答复方，用户点击「允许一次」显示人工审批记录，审核器答复沿用自动评审文案。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。
+
 完成后，正文之前的过程说明、工具、思考和已处理的审批收起为「已完成 · 用时 · N 个步骤」。N 为工具调用数。用户在运行中展开过过程时默认展开。插话与媒体分隔各段并保持可见。末段之前的折叠行显示「过程 · N 个步骤」。没有工具或思考时省略折叠行。正文之后实际发生的工具组留在正文之后。停止、中断或失败时保留阅读流，最后一个工具组默认展开，未完成数及失败数分别显示。存在非空 final/partial response 时，复制元数据紧随所属回复正文，位于同一 Assistant 阅读块内，不被后续插话、文件更改、历史 process surface 或 terminal notice 隔开；复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
 
 #### Output projection 与可见迁移
@@ -638,9 +640,9 @@ provisional 与 closed output 复用同一个安全 GFM 渲染根并始终跳过
 
 #### Activity 与 Tool presentation
 
-非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。这些是最近已知活动，不承诺持续的模型内部阶段，不展示推理正文或统计纯思考时长。`executing_tools.inFlight` 为已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
+非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。开放思考块的内容与关闭后的用时取自本节规定的 Host 过程投影。`executing_tools.inFlight` 为已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
 
-Tool start/progress/result 只更新同一 Tool record 和 process surface，不在主阅读流追加行。active Run 中展开技术过程用于检查当前证据；terminal 后相同 Tool records 继续通过默认折叠的稳定 process 摘要提供历史检查入口。Tool record 的 running 状态显示“处理中”，表示调用尚未收口，不承诺实际已执行。每条 Tool 主记录固定为单行：左侧依次显示名称及至多一项 Host 安全摘要，右侧固定显示状态、Host elapsed 与可用的 disclosure 箭头；摘要依次取 Bash description、有限 progress 摘录或结构化 fileRefs 的 `displayPath`，空间不足时单行省略，不把不同来源拆成多行。fileRefs 在这里仅作为只读文件名摘要，不提供图标、按钮或预览交互；存在可呈现的 input/progress/result、Bash 字段、截断或脱敏说明时，用户点击对应 Tool 后在该行下方独立展开详情，多个 Tool disclosure 可以同时打开。没有详情正文或说明的 Tool 行保持只读摘要，不提供空 disclosure。
+Tool start/progress/result 按 Host 顺序更新对应组内的同一条调用记录。运行中可展开组查看明细，终态按本节的完成、停止和失败规则保留展开入口。Tool record 的 running 状态显示“处理中”，表示调用尚未收口，不承诺实际已执行。每条 Tool 主记录固定为单行：左侧依次显示名称及至多一项 Host 安全摘要，右侧固定显示状态、Host elapsed 与可用的 disclosure 箭头；摘要依次取 Bash description、有限 progress 摘录或结构化 fileRefs 的 `displayPath`，空间不足时单行省略，不把不同来源拆成多行。fileRefs 在这里仅作为只读文件名摘要，不提供图标、按钮或预览交互；存在可呈现的 input/progress/result、Bash 字段、截断或脱敏说明时，用户点击对应 Tool 后在该行下方独立展开详情，多个 Tool disclosure 可以同时打开。没有详情正文或说明的 Tool 行保持只读摘要，不提供空 disclosure。
 
 #### Snapshot revision、阅读位置与稀疏输出
 
@@ -648,7 +650,7 @@ ProductDelivery 可以合并短窗口 revision；Renderer 原子接纳当前页�
 
 历史阅读不提供独立的“加载更多”按钮或常驻占位。用户向上浏览进入顶部附近时按页补载；已到顶部或当前内容不足一屏时，继续向上滚轮、触控板或键盘翻阅仍可请求更早内容，内嵌代码和工具区域优先消费自己的滚动。沿用同一分页与阅读锚点恢复，补载不得跳到最新或把用户移到新页开头。仅正在读取且已同步时，在已加载内容顶部留白内居中显示 16px 中性圆环加载图标，不显示可见状态文字，保留本地化读屏状态；图标随内容滚动，不覆盖可见正文或占用正文布局，减少动效时停止旋转。失败沿用既有同步恢复反馈，新的向上浏览动作可再次触发读取，不以计时器循环重试。初次打开、Task 切换、布局变化和恢复滚动位置不主动发起补载；请求等待响应、未同步或没有更早历史时不重复请求。
 
-真实 Provider 没有提交新 commentary 或 provisional 时，主阅读流保持不变，只显示当前 canonical activity 和按需技术证据。Renderer 不重复状态行、不从 Tool 结果生成总结、不展示 thinking 正文，也不通过动画、计时器或伪百分比制造推进感。scripted Provider vertical 证明的是这套机制可以持续交付已存在的事实，不代表真实 Provider 的叙事频率。
+Provider 没有提交新文字时，既有说明和正文保持原样。新的工具或思考事件仍更新各自的组；开放思考显示 Host 已脱敏的末尾文字。没有活动工具或开放思考时，使用当前阶段行。界面只随真实投影更新过程，不从工具结果编写说明或用动画模拟进度。
 
 #### 本轮耗时
 
@@ -1470,7 +1472,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。OAuth 尚未完成
 ### 19.6 内容状态
 
 - 短文本和长文本流；
-- 多个连续 Tool Call 保持独立的单行有界顺序摘要，不自动归并或追加主阅读流卡片；
+- 连续工具调用按 §7.2 分组，每组最多 20 次；展开后按 Host 顺序逐项显示有界摘要与可用详情；
 - Bash 失败和长 stdout/stderr 使用有界预览；没有真实 Tool projection 时不显示假详情入口；
 - Read 大量文件；
 - Edit diff；
