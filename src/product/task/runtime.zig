@@ -297,7 +297,7 @@ const ReviewSubReason = enum {
 };
 
 const ReviewLogResult = struct {
-    outcome: enum { allow_once, deny, needs_user, failed, not_started, abandoned },
+    outcome: enum { allow_once, deny, needs_user, failed, not_started, abandoned, skipped },
     cause: ?ReviewState.Cause = null,
     sub_reason: ?ReviewSubReason = null,
     http_status: ?u16 = null,
@@ -3903,20 +3903,20 @@ pub const Runtime = struct {
 
     fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
         const sink = self.log_sink orelse return;
-        const origin: ?log.Origin = if (terminal.cause) |cause| switch (cause) {
-            .user_cancel, .account_logout, .session_close, .app_shutdown => .user,
-            .resource_limit, .agent_failure, .dependency_contract_failure => .internal,
-        } else if (terminal.phase == .degraded or terminal.phase == .failed) .unknown else null;
-        sink.record(switch (terminal.phase) {
-            .failed => .@"error",
-            .degraded => .warn,
-            else => .info,
-        }, .@"task.compact_finished", .{
+        const severity: struct { level: log.Level, origin: ?log.Origin } = if (terminal.cause) |cause| switch (cause) {
+            .user_cancel, .account_logout, .session_close, .app_shutdown => .{ .level = .info, .origin = .user },
+            .resource_limit, .agent_failure, .dependency_contract_failure => .{ .level = .@"error", .origin = .internal },
+        } else switch (terminal.phase) {
+            .failed => .{ .level = .@"error", .origin = .unknown },
+            .degraded => .{ .level = .warn, .origin = .unknown },
+            else => .{ .level = .info, .origin = null },
+        };
+        sink.record(severity.level, .@"task.compact_finished", .{
             .task_id = task_id,
             .compact_seq = compact.id,
             .phase = terminal.phase,
             .cause = terminal.cause,
-            .origin = origin,
+            .origin = severity.origin,
             .before_tokens = terminal.before_context_tokens,
             .after_tokens = terminal.after_context_tokens,
             .duration_ms = self.log_clock.elapsed(compact.log_started_ms),
@@ -4337,7 +4337,7 @@ pub const Runtime = struct {
     fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation: ReviewState.Observation, result: ReviewLogResult) void {
         const sink = self.log_sink orelse return;
         const level: log.Level = if (result.sub_reason != null) .@"error" else switch (result.outcome) {
-            .allow_once, .deny, .needs_user, .abandoned => .info,
+            .allow_once, .deny, .needs_user, .abandoned, .skipped => .info,
             .failed, .not_started => .warn,
         };
         sink.record(level, .@"permission.review_finished", .{
@@ -4376,6 +4376,7 @@ pub const Runtime = struct {
                 .reviewer_concern => .needs_user,
                 .rejection_limit => .deny,
                 .state_changed => .abandoned,
+                .input_changed => .skipped,
                 else => .failed,
             },
             .cause = explanation.cause,

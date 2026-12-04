@@ -892,6 +892,32 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
     }
 }
 
+test "queued input skips permission review and keeps the request available for the user" {
+    var records: product_control.TestSupport.RunLog = .{};
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 2, .ui_wait, false);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const result = try scenario.control.sendInput("follow-up", scenario.task_id, .{ .text = "wait for my answer" });
+    try std.testing.expectEqual(.accepted, result.outcome);
+    try std.testing.expectEqual(.waiting, findSubmission(task, "follow-up").?.state);
+    _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+    scenario.control.syncLifecycle();
+    scenario.control.syncLifecycle();
+    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+    try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+    var skipped: usize = 0;
+    for (records.entries[0..records.count], 0..) |entry, i| {
+        try std.testing.expectEqual(.info, entry.level);
+        if (entry.event == .@"permission.review_finished") {
+            try records.expect(i, entry.event, .info, .{ .outcome = "skipped", .cause = "input_changed", .origin = "user", .tool_namespace = "builtin" });
+            skipped += 1;
+        }
+    }
+    try std.testing.expectEqual(1, skipped);
+}
+
 test "Control stopping a Run during permission review abandons the review without warnings" {
     var records: product_control.TestSupport.RunLog = .{};
     var transport: ReviewerTransport = .{};
@@ -6719,6 +6745,8 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     }
     var persistence: TaskPersistenceProbe = .{ .storage = bytes };
     var configuration = productControlConfiguration();
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.create_rejected" };
+    configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
@@ -6744,6 +6772,12 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expect(control.testTask(prior).?.durable.handoff.?.preferred);
     const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
     const instance = try control.handoffInstance();
+    // A background history write awaiting readback prevents handoff creation.
+    control.approval_history_unknown = @splat(23);
+    try std.testing.expectError(error.TaskBusy, control.createHandoffTask(source, &instance, "busy", workspace, null, model, null, null, .manual));
+    control.approval_history_unknown = null;
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.create_rejected", .warn, .{ .workspace_kind = "manual", .reason = "TaskBusy", .origin = "internal" });
     persistence.result = .failed;
     try std.testing.expectError(error.TaskPersistenceFailed, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual));
     try std.testing.expect(try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1") == null);
@@ -8454,6 +8488,42 @@ test "compact queue rejection persists a legal terminal record and returns its o
         "\"taskHistoryPersistenceHealth\":\"ready\"",
     ) != null);
     try std.testing.expect(persistence.len != 0);
+}
+
+test "manual compact records a Core abort and a closing Session at their causal levels" {
+    for ([_]bool{ false, true }) |closing| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        var vtable: lifecycle.SessionPort.VTable = undefined;
+        const scenario = try ReviewScenario.initApproval(configuration, 1, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
+        defer scenario.deinit();
+        try waitControlSnapshot(&scenario.control, "\"compactBlocker\":null");
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const port = &task.runtime.live().?.binding.owner.?.session;
+        if (closing) {
+            vtable = port.vtable.*;
+            // Model the Session port closing after admission but before the worker enters Core.
+            vtable.execute_prepared_compact = struct {
+                fn execute(context: ?*anyopaque, id: u64) lifecycle.Error!lifecycle.CompactTerminalResult {
+                    const session: *lifecycle.Session = @ptrCast(@alignCast(context.?));
+                    try session.cancelPreparedCompact(id);
+                    return error.SessionClosing;
+                }
+            }.execute;
+            port.vtable = &vtable;
+        } else fake_core.forceNextCompactOutcome(wire.COMPACT_ABORTED);
+        const id = try scenario.control.compactTaskAtBinding(scenario.task_id, task.durable.binding_epoch);
+        try waitControlSnapshot(&scenario.control, if (closing) "\"phase\":\"failed\"" else "\"phase\":\"aborted\"");
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"task.compact_finished", if (closing) .info else .@"error", .{
+            .task_id = scenario.task_id,
+            .compact_seq = id,
+            .phase = if (closing) @as([]const u8, "failed") else "aborted",
+            .cause = if (closing) @as([]const u8, "session_close") else "agent_failure",
+            .origin = if (closing) @as([]const u8, "user") else "internal",
+        });
+    }
 }
 
 test "Product Control compact cancellation and Task deletion wait for the Agent terminal result" {

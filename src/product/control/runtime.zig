@@ -4268,9 +4268,10 @@ pub const Runtime = struct {
         }
     }
 
-    fn recordCreateRejected(self: *Runtime, err: Error, kind: std.meta.Tag(TaskWorkspaceRequest), selection: NewTaskModelSelectionInput) void {
+    fn recordCreateRejected(self: *Runtime, err: Error, entry: enum { ordinary, handoff }, kind: std.meta.Tag(TaskWorkspaceRequest), selection: NewTaskModelSelectionInput) void {
         const sink = self.log_sink orelse return;
         const anticipated: ?product_log.Origin = switch (err) {
+            error.TaskBusy => if (entry == .handoff) .internal else null,
             error.SessionReleasing, error.SessionReleaseFailed, error.SessionCapacity, error.ExecutionInUse, error.CatalogLoading, error.TaskCapacity, error.ProjectionCapacity => .internal,
             error.ExecutorShuttingDown, error.HandoffConflict, error.ProjectUnavailable, error.WorkspaceEpochMismatch, error.UnknownWorkspace, error.WorkspaceRemovalInProgress, error.ModelSelectionChanged, error.StaleCatalog => .user,
             error.InvalidWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .environment,
@@ -4290,7 +4291,7 @@ pub const Runtime = struct {
     }
 
     pub fn createTask(self: *Runtime, input: TaskCreateInput, model_selection: NewTaskModelSelectionInput) Error!u64 {
-        errdefer |err| self.recordCreateRejected(err, .manual, model_selection);
+        errdefer |err| self.recordCreateRejected(err, .ordinary, .manual, model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4308,7 +4309,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
     ) Error!u64 {
-        errdefer |err| self.recordCreateRejected(err, .manual, model_selection);
+        errdefer |err| self.recordCreateRejected(err, .ordinary, .manual, model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         return self.createTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, .{ .existing = workspace_id });
@@ -4323,7 +4324,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
     ) Error!u64 {
-        errdefer |err| self.recordCreateRejected(err, std.meta.activeTag(request), model_selection);
+        errdefer |err| self.recordCreateRejected(err, .ordinary, std.meta.activeTag(request), model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         try self.validateProject(project_id);
@@ -4423,6 +4424,7 @@ pub const Runtime = struct {
     }
 
     pub fn createHandoffTask(self: *Runtime, source: HandoffSource, instance: []const u8, operation: []const u8, workspace: TaskWorkspaceRequest, project_id: ?u64, selection: NewTaskModelSelectionInput, catalog: ?[]const u8, skills: ?u64, approval: ApprovalMode) Error!struct { id: u64, existing: bool } {
+        errdefer |err| self.recordCreateRejected(err, .handoff, std.meta.activeTag(workspace), selection);
         if (try self.lookupHandoffReceipt(source.binding, source.account, instance, operation)) |id| return .{ .id = id, .existing = true };
         try self.checkHandoffSource(source);
         if (workspace != .manual) return error.InvalidWorkspace;
@@ -4431,9 +4433,9 @@ pub const Runtime = struct {
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
         var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false);
         const id = created.id();
-        const plan = handoff.prepare(&self.task_runtime, self.allocator, source.account, source.referenced, source.canonical, .link, id) catch |err| {
-            created.rollback(self);
-            return err;
+        const plan = plan: {
+            errdefer created.rollback(self);
+            break :plan try handoff.prepare(&self.task_runtime, self.allocator, source.account, source.referenced, source.canonical, .link, id);
         };
         _ = self.task_runtime.setProject(id, project_id orelse if (facts.project_entry) facts.id else null) catch unreachable;
         self.task_runtime.setCreationReceipt(id, handoff.receipt(source.account, operation));
