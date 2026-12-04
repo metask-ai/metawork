@@ -7,7 +7,6 @@ import { createReadStream, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -888,46 +887,18 @@ desktopVertical: try {
     assert(history.schema_version > 0);
     assert.equal(history.migrations_applied, history.schema_version);
     if (process.env.METAWORK_STORAGE_FAILURE_EVIDENCE) {
-      // The closed fixture remains available as a baseline. Start again on a
-      // separate copy with exactly one mismatching migration checksum.
-      const original = join(fixtureRoot, "clean-storage");
-      await rename(dataRoot, original);
-      await cp(original, dataRoot, { recursive: true });
-      const { DatabaseSync } = await import("node:sqlite");
-      const database = new DatabaseSync(
-        join(dataRoot, "workbench", "workbench-history.sqlite"),
-      );
-      try {
-        const updated = database
-          .prepare(
-            "UPDATE _metawork_storage_migrations SET checksum=zeroblob(32) WHERE version=1",
-          )
-          .run();
-        assert.equal(updated.changes, 1);
-      } finally {
-        database.close();
-      }
-      startApplication();
-      await waitForBridge();
-      const failed = await stopApplication("storage migration mismatch");
-      const failures = failed
-        .trimEnd()
-        .split("\n")
-        .map(JSON.parse)
-        .filter(
-          (row) => row.pid === app.pid && row.event === "storage.open_failed",
-        );
-      assert.equal(failures.length, 1);
-      assert.equal(failures[0].level, "error");
-      assert.deepEqual(failures[0].fields, {
-        store: "history",
-        error: "MigrationMismatch",
-        origin: "unknown",
+      const { verifyStorageFailures } =
+        await import("./storage-failures-vertical.mjs");
+      await verifyStorageFailures({
+        dataRoot,
+        fixtureRoot,
+        startApplication,
+        waitForBridge,
+        snapshot,
+        stopApplication,
+        pid: () => app.pid,
+        evidence: process.env.METAWORK_STORAGE_FAILURE_EVIDENCE,
       });
-      await writeFile(
-        process.env.METAWORK_STORAGE_FAILURE_EVIDENCE,
-        JSON.stringify(failures[0]) + "\n",
-      );
     }
     process.stdout.write(
       "Clean desktop Run logged one successful Read and explicit Quit.\n",
