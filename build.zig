@@ -198,6 +198,8 @@ pub fn build(b: *std.Build) void {
     office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
     office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
 
+    // agent_contract runs these media and MCP cases in the default graph.
+    // Keep the standalone targets for focused runs.
     const image_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_image.zig"),
         .target = test_modules.agent.resolved_target,
@@ -209,7 +211,6 @@ pub fn build(b: *std.Build) void {
     const image_tests = b.addTest(.{ .name = "metawork-generate-image-unit", .root_module = image_unit });
     const image_unit_run = b.addRunArtifact(image_tests);
     b.step("test-generate-image-unit", "Run GenerateImage codec and argument tests").dependOn(&image_unit_run.step);
-    artifacts.tests.step.dependOn(&image_unit_run.step);
     const video_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_video.zig"),
         .target = test_modules.agent.resolved_target,
@@ -222,7 +223,6 @@ pub fn build(b: *std.Build) void {
     video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
     b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
-    artifacts.tests.step.dependOn(&video_unit_run.step);
     const mcp_install_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp_install.zig"),
         .target = test_modules.agent.resolved_target,
@@ -230,7 +230,6 @@ pub fn build(b: *std.Build) void {
     });
     const mcp_install_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-installation", .root_module = mcp_install_unit }));
     b.step("test-mcp-installation", "Run structured MCP installation request tests").dependOn(&mcp_install_tests.step);
-    artifacts.tests.step.dependOn(&mcp_install_tests.step);
     const image_codec_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/image_generation.zig"),
         .target = test_modules.agent.resolved_target,
@@ -243,7 +242,6 @@ pub fn build(b: *std.Build) void {
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
-    artifacts.tests.step.dependOn(&image_codec_run.step);
     test_modules.app.addImport("lifecycle_fixture", lifecycle_fixture);
     test_modules.bridge.addImport("lifecycle_fixture", lifecycle_fixture);
     const sdk_consumption_tests = b.addTest(.{
