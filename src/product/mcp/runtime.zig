@@ -9,6 +9,7 @@ const configuration = @import("product_mcp_configuration");
 const state_module = @import("product_mcp_state");
 const policy = @import("product_mcp_policy");
 const ports_module = @import("product_mcp_ports");
+const RefreshCause = state_module.RefreshCause;
 const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
 const installation = @import("installation.zig");
@@ -177,6 +178,7 @@ pub const Runtime = struct {
     installation_notice_task: u64 = 0,
     installation_notice_run: u64 = 0,
     refresh_job: ?*refresh_job.Job = null,
+    refresh_starts: std.EnumArray(RefreshCause, u64) = .initFill(0),
     runtime_auth_delivery_pending: bool = false,
     shutting_down: bool = false,
     changed: bool = false,
@@ -569,10 +571,10 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
-        return self.queueRefresh(invalidate_admission, true);
+        return self.queueRefresh(.user, invalidate_admission, true);
     }
 
-    fn queueRefresh(self: *Runtime, invalidate_admission: bool, visible: bool) Error!bool {
+    fn queueRefresh(self: *Runtime, cause: RefreshCause, invalidate_admission: bool, visible: bool) Error!bool {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp = &self.state;
         if (!mcp.committed) return error.CatalogUnavailable;
@@ -587,7 +589,7 @@ pub const Runtime = struct {
             return error.McpManagementUnavailable;
         mcp.refresh_visible = mcp.refresh_visible or visible;
         if (invalidate_admission) policy.blockAdmission(mcp, .refreshing);
-        if (self.refresh_job != null or mcp.refresh_pending) {
+        if (self.refresh_job != null or mcp.refresh_pending != null) {
             self.rearmRefreshTimer();
             return false;
         }
@@ -595,7 +597,7 @@ pub const Runtime = struct {
             return error.CatalogRequestGenerationExhausted;
         self.ports.timer.cancel();
         mcp.refresh_request_generation += 1;
-        mcp.refresh_pending = true;
+        mcp.refresh_pending = if (mcp.refresh_failures > 0) .retry else cause;
         const started = self.startPendingRefresh() catch |err| {
             self.armRefreshRetry();
             return err;
@@ -615,7 +617,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp = &self.state;
         if (mcp.runtime_uncertain) return error.CatalogUnavailable;
-        if (!mcp.refresh_pending) return false;
+        const cause = mcp.refresh_pending orelse return false;
         if (self.catalogBoundaryBusy()) return false;
         const management = if (mcp.management) |*value| value else return error.CatalogUnavailable;
         const inspection = management.inspect();
@@ -645,8 +647,9 @@ pub const Runtime = struct {
             .build_admission = !self.state.runtime_uncertain,
         };
         try self.ports.executor.enqueue(job.executorJob());
-        mcp.refresh_pending = false;
+        mcp.refresh_pending = null;
         self.refresh_job = job;
+        self.refresh_starts.getPtr(cause).* +|= 1;
         return true;
     }
 
@@ -657,7 +660,7 @@ pub const Runtime = struct {
             self.rearmRefreshTimer();
             return true;
         }
-        if (self.state.refresh_pending) {
+        if (self.state.refresh_pending != null) {
             _ = self.startPendingRefresh() catch self.armRefreshRetry();
             self.rearmRefreshTimer();
             return true;
@@ -668,8 +671,8 @@ pub const Runtime = struct {
                 self.rearmRefreshTimer();
                 return true;
             };
-        _ = self.queueRefresh(false, false) catch {
-            if (self.refresh_job == null and !self.state.refresh_pending)
+        _ = self.queueRefresh(.ttl_expired, false, false) catch {
+            if (self.refresh_job == null and self.state.refresh_pending == null)
                 policy.blockAdmissionForCurrentState(&self.state);
         };
         return true;
@@ -820,11 +823,11 @@ pub const Runtime = struct {
                 management.convergence.retryServer(id);
             },
         }
-        if (self.state.refresh_pending and try self.startPendingRefresh()) return error.CatalogLoading;
+        if (self.state.refresh_pending != null and try self.startPendingRefresh()) return error.CatalogLoading;
         if (self.ports.timer.now()) |now_ms| {
             if (self.state.refresh_deadline_ms) |deadline| {
                 if (!self.state.refresh_paused and now_ms >= deadline and now_ms >= (self.state.refresh_not_before_ms orelse 0)) {
-                    if (try self.queueRefresh(false, false)) return error.CatalogLoading;
+                    if (try self.queueRefresh(.ttl_expired, false, false)) return error.CatalogLoading;
                 }
             }
         }
@@ -980,7 +983,7 @@ pub const Runtime = struct {
         if (self.state.apply_target) |target| management.convergence.applied(target);
         self.state.apply_target = null;
         self.state.configuration_apply_state = .idle;
-        self.state.refresh_pending = false;
+        self.state.refresh_pending = null;
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
         self.state.refresh_visible = false;
@@ -1002,7 +1005,7 @@ pub const Runtime = struct {
         self.updateRefreshDeadline();
         self.finishConvergence();
         if (activation_failed and !self.shutting_down)
-            _ = self.queueRefresh(false, false) catch self.armRefreshRetry();
+            _ = self.queueRefresh(.after_apply, false, false) catch self.armRefreshRetry();
         self.releaseBoundary();
         return true;
     }
@@ -1021,7 +1024,7 @@ pub const Runtime = struct {
             policy.blockAdmission(&self.state, .shutting_down)
         else if (reason == .unknown) {
             self.state.runtime_uncertain = true;
-            self.state.refresh_pending = false;
+            self.state.refresh_pending = null;
             self.state.refresh_paused = true;
             self.state.refresh_deadline_ms = null;
             self.state.expiry_deadline_ms = null;
@@ -2508,7 +2511,7 @@ pub const Runtime = struct {
         self.expireAdmission();
         if (!expired) return false;
         if (!self.state.refresh_paused)
-            _ = self.queueRefresh(false, false) catch {};
+            _ = self.queueRefresh(.ttl_expired, false, false) catch {};
         return true;
     }
 
@@ -2518,7 +2521,7 @@ pub const Runtime = struct {
         // configuration. This avoids permanent polling of failed services.
         if (self.state.refresh_failures >= 5) {
             self.state.refresh_paused = true;
-            self.state.refresh_pending = false;
+            self.state.refresh_pending = null;
             self.state.refresh_deadline_ms = null;
             return;
         }
@@ -2558,12 +2561,12 @@ pub const Runtime = struct {
         self.ports.timer.cancel();
         if (self.shutting_down) return;
         self.expireAdmission();
-        if (self.state.refresh_pending) {
+        if (self.state.refresh_pending != null) {
             const started = self.startPendingRefresh() catch {
                 self.armRefreshRetry();
                 return;
             };
-            if (!started and self.state.refresh_pending) {
+            if (!started and self.state.refresh_pending != null) {
                 const now_ms = self.ports.timer.now() orelse return;
                 // Busy transactions and running jobs have explicit completion
                 // wakeups. Only time/capacity waits need a retry timer.
@@ -2609,8 +2612,8 @@ pub const Runtime = struct {
             policy.blockAdmission(&self.state, .activation_unavailable);
             return true;
         }
-        _ = self.queueRefresh(true, false) catch {
-            if (self.refresh_job == null and !self.state.refresh_pending)
+        _ = self.queueRefresh(.catalog_blocked, true, false) catch {
+            if (self.refresh_job == null and self.state.refresh_pending == null)
                 policy.blockAdmissionForCurrentState(&self.state);
         };
         return true;
@@ -3590,10 +3593,10 @@ test "catalog refresh waits for OAuth marker without timer spin and resumes on r
         harness.now_ms += 1;
         _ = runtime.onRefreshTimer();
         try std.testing.expect(harness.armed_deadline_ms == null);
-        try std.testing.expect(runtime.state.refresh_pending and harness.queued == null);
+        try std.testing.expect(runtime.state.refresh_pending != null and harness.queued == null);
     }
     try std.testing.expectEqual(.saved, try runtime.recoverOauthOperation(begin.started.id));
-    try std.testing.expect(!runtime.state.refresh_pending and harness.queued != null);
+    try std.testing.expect(runtime.state.refresh_pending == null and harness.queued != null);
     harness.executeQueued();
     try std.testing.expect(runtime.syncRefreshJob());
     try std.testing.expectEqual(@as(usize, 1), harness.activations);
@@ -3625,6 +3628,40 @@ fn testEmptyRuntime(harness: *TestHarness) !Runtime {
     });
 }
 
+test "pending refresh retains its first cause through coalescing and executor deferral" {
+    var harness = TestHarness{ .failed_enqueues = 1 };
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+
+    // Lifecycle sync observes expiry first. A timer and a user request can
+    // arrive before the executor accepts the very same pending refresh.
+    runtime.state.expiry_deadline_ms = harness.now_ms;
+    try std.testing.expect(runtime.syncFreshness());
+    try std.testing.expectEqual(.ttl_expired, runtime.state.refresh_pending.?);
+    try std.testing.expectEqual(0, runtime.refresh_starts.get(.ttl_expired));
+    try std.testing.expect(!(try runtime.requestRefresh(false)));
+    harness.now_ms = harness.armed_deadline_ms.?;
+    try std.testing.expect(runtime.onRefreshTimer());
+    try std.testing.expect(!(try runtime.requestRefresh(false)));
+    harness.executeQueued();
+    try std.testing.expect(runtime.syncRefreshJob());
+    try std.testing.expectEqual(1, runtime.refresh_starts.get(.ttl_expired));
+    try std.testing.expectEqual(0, runtime.refresh_starts.get(.user));
+
+    harness.now_ms += 10_000;
+    runtime.state.refresh_deadline_ms = harness.now_ms;
+    try std.testing.expect(runtime.onRefreshTimer());
+    harness.executeQueued();
+    try std.testing.expect(runtime.syncRefreshJob());
+    try std.testing.expectEqual(2, runtime.refresh_starts.get(.ttl_expired));
+
+    harness.now_ms += 10_000;
+    try std.testing.expect(runtime.recoverExpiredCatalog());
+    harness.executeQueued();
+    try std.testing.expect(runtime.syncRefreshJob());
+    try std.testing.expectEqual(1, runtime.refresh_starts.get(.catalog_blocked));
+}
+
 test "Product MCP automatic failures back off then pause until explicit refresh" {
     var harness = TestHarness{ .activation_outcome = .{ .unavailable = .refresh_failed } };
     var runtime = try testEmptyRuntime(&harness);
@@ -3648,6 +3685,8 @@ test "Product MCP automatic failures back off then pause until explicit refresh"
         try std.testing.expect(harness.queued != null);
     }
     try std.testing.expect(runtime.state.refresh_paused);
+    try std.testing.expectEqual(1, runtime.refresh_starts.get(.user));
+    try std.testing.expectEqual(4, runtime.refresh_starts.get(.retry));
     for (0..8) |_| {
         harness.now_ms += 60_000;
         _ = runtime.onRefreshTimer();
@@ -3830,11 +3869,11 @@ test "Product MCP Runtime retains refresh requested during apply and starts it o
     try std.testing.expect(runtime.syncInitialHealth());
     try std.testing.expect(try runtime.beginConfigurationApply(1));
     try std.testing.expect(!try runtime.requestRefresh(true));
-    try std.testing.expect(runtime.state.refresh_pending);
+    try std.testing.expect(runtime.state.refresh_pending != null);
     try std.testing.expect(!runtime.hasRefreshJob());
 
     try std.testing.expect(runtime.failConfigurationApply(1, .preparation));
-    try std.testing.expect(!runtime.state.refresh_pending);
+    try std.testing.expect(runtime.state.refresh_pending == null);
     try std.testing.expect(runtime.hasRefreshJob());
     try std.testing.expect(harness.queued != null);
 
@@ -3884,16 +3923,16 @@ test "Product MCP Runtime retries a pending refresh after executor enqueue failu
 
     try std.testing.expect(runtime.syncInitialHealth());
     try std.testing.expectError(error.QueueFull, runtime.requestRefresh(true));
-    try std.testing.expect(runtime.state.refresh_pending);
+    try std.testing.expect(runtime.state.refresh_pending != null);
     try std.testing.expect(!runtime.hasRefreshJob());
     try std.testing.expectEqual(@as(?u64, 1_100), harness.armed_deadline_ms);
 
     try std.testing.expect(runtime.onRefreshTimer());
-    try std.testing.expect(runtime.state.refresh_pending);
+    try std.testing.expect(runtime.state.refresh_pending != null);
     try std.testing.expect(harness.queued == null);
     harness.now_ms = 1_100;
     try std.testing.expect(runtime.onRefreshTimer());
-    try std.testing.expect(!runtime.state.refresh_pending);
+    try std.testing.expect(runtime.state.refresh_pending == null);
     try std.testing.expect(runtime.hasRefreshJob());
     try std.testing.expect(harness.queued != null);
     harness.executeQueued();
@@ -4008,6 +4047,7 @@ test "Product MCP apply keeps stale ownership and settles late success without r
         try std.testing.expect(runtime.state.activation == null);
         try std.testing.expectEqual(!shutdown, harness.queued != null);
         try std.testing.expectEqual(!shutdown, runtime.hasRefreshJob());
+        try std.testing.expectEqual(@intFromBool(!shutdown), runtime.refresh_starts.get(.after_apply));
         try std.testing.expect(!runtime.selectionForNewTask().available);
     }
 }

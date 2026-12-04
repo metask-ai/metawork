@@ -611,7 +611,7 @@ pub fn writeProjection(
     writer.print("{{\"availability\":\"{s}\",\"managementHealth\":\"{s}\",\"operation\":\"{s}\",\"configurationApply\":\"{s}\",\"authorizationOperation\":", .{
         @tagName(mcpAvailability(mcp)),
         @tagName(inspection.health),
-        if (trusted and !mcp.refresh_schedule_failed and (input.refresh_job_active or mcp.refresh_pending) and (mcp.refresh_visible or !mcp.admissionFresh())) "refreshing" else "idle",
+        if (trusted and !mcp.refresh_schedule_failed and (input.refresh_job_active or mcp.refresh_pending != null) and (mcp.refresh_visible or !mcp.admissionFresh())) "refreshing" else "idle",
         if (trusted) @tagName(mcp.configuration_apply_state) else "idle",
     }) catch return error.SnapshotTooLarge;
     if (trusted)
@@ -822,7 +822,7 @@ test "untrusted Desired hides live operation fields without losing recovery stat
             .admission = .{ .blocked = .persistence_outcome_unknown },
             .host_capabilities = .{},
             .configuration_apply_state = .applying,
-            .refresh_pending = true,
+            .refresh_pending = .user,
             .refresh_visible = true,
             .authorization_operation = .{ .phase = .discovering, .server_id = try allocator.dupe(u8, "recovery-server"), .operation_id = try allocator.dupe(u8, "recovery-operation") },
         };
@@ -834,7 +834,7 @@ test "untrusted Desired hides live operation fields without losing recovery stat
         const bytes = try std.json.Stringify.valueAlloc(allocator, expected.value.object.get(key).?, .{});
         defer allocator.free(bytes);
         try std.testing.expectEqualStrings(bytes, writer.buffered());
-        try std.testing.expect(state.refresh_pending);
+        try std.testing.expect(state.refresh_pending != null);
         try std.testing.expectEqual(.applying, state.configuration_apply_state);
         try std.testing.expectEqualStrings("recovery-operation", state.authorization_operation.?.operation_id);
     }

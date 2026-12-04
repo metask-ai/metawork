@@ -2594,8 +2594,8 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     // A blocked refresh cannot turn a Task that originally had no MCP into
     // an MCP consumer, or make it depend on unrelated global readiness.
     {
-        current_state.refresh_pending = true;
-        defer current_state.refresh_pending = false;
+        current_state.refresh_pending = .user;
+        defer current_state.refresh_pending = null;
         var while_refreshing = try product_mcp.restoreAuthority(saved.mcp.?);
         defer while_refreshing.deinit();
         try std.testing.expect(while_refreshing.selection != null);
@@ -3283,14 +3283,14 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         const previous_generation = mcp.state.activation.?.catalogGeneration();
         refresh_timer.now_ms = @max(refresh_timer.now_ms, mcp.state.refresh_not_before_ms orelse refresh_timer.now_ms);
         restarted_workbench.refreshMcpCatalog() catch |err| switch (err) {
-            error.CatalogLoading => try std.testing.expect(mcp.hasRefreshJob() or mcp.state.refresh_pending),
+            error.CatalogLoading => try std.testing.expect(mcp.hasRefreshJob() or mcp.state.refresh_pending != null),
             else => return err,
         };
-        if (mcp.state.refresh_pending and !mcp.hasRefreshJob()) restarted_workbench.onMcpRefreshTimer();
+        if (mcp.state.refresh_pending != null and !mcp.hasRefreshJob()) restarted_workbench.onMcpRefreshTimer();
         for (0..2000) |_| {
             try restarted_workbench.drainAgentEvents();
             restarted_workbench.syncLifecycle();
-            if (!mcp.hasRefreshJob() and !mcp.state.refresh_pending) break;
+            if (!mcp.hasRefreshJob() and mcp.state.refresh_pending == null) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.TestUnexpectedResult;
         try std.testing.expect(mcp.state.activation != null);
@@ -3517,7 +3517,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         const task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
         try std.testing.expectEqual(fresh_task_id + 1, task_id);
         try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.unavailable, try restarted_workbench.taskMcpAuthority(task_id));
-        try std.testing.expect(restarted_workbench.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_pending);
+        try std.testing.expect(restarted_workbench.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_pending != null);
         // A failed candidate must leave the third and last Session slot free.
         const third = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
         try std.testing.expectEqual(task_id + 1, third);

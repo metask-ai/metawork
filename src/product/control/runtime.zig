@@ -24238,7 +24238,7 @@ test "empty MCP startup commits a proven manageable runtime" {
     ) != null);
     try control.beginMcpConfigurationApply(1);
     try std.testing.expectError(error.CatalogLoading, control.refreshMcpCatalog());
-    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending != null);
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
     const applying_snapshot = try control.writeAggregateFixture(&output);
     try std.testing.expect(std.mem.indexOf(
@@ -24261,7 +24261,7 @@ test "empty MCP startup commits a proven manageable runtime" {
         McpAdmissionBlockReason.pending_restart,
         mcp_testing.state(&control.mcp.?).admission.blocked,
     );
-    try std.testing.expect(!mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending == null);
     try std.testing.expect(control.mcp.?.hasRefreshJob());
 }
 
@@ -24407,7 +24407,7 @@ test "MCP authorization operation owns product phase and durable token boundary"
         mcp_configuration.ManagementOutcome.saved,
         try control.recoverMcpOauthOperation(durable_id),
     );
-    try std.testing.expect(!mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending == null);
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
     const oauth = mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].auth.oauth.?;
     try std.testing.expectEqualStrings("reauth_required", oauth.status);
