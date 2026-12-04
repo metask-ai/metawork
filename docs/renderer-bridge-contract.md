@@ -158,14 +158,16 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 | `afterOutputCount` | 此前的输出段数。旧工具缺失锚点时归入最后一段说明之后。 |
 | `firstOrder`、`lastOrder` | 组内首尾条目的 Run 活动序号，均为十进制 u64 字符串。 |
 | `tools` | 按首次出现顺序列出各类别的正整数计数。 |
-| `firstTool` | 组内首个工具的 `{ kind, target }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。 |
-| `failed`、`thinking` | 失败工具数和思考块数。 |
+| `firstTool` | 组内首个工具的 `{ kind, target }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。无法提取对象时 target 为 null。 |
+| `failed`、`unfinished`、`thinking` | 失败工具数、Run 终态时尚未完成的工具数和思考块数。运行中 unfinished 为 0。 |
 | `thinkingElapsedMs` | 组内思考块时长之和，使用十进制毫秒字符串。无思考时为 `"0"`，任一块缺少时钟数据时为 null。 |
-| `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, startedAtMs }`。组内没有活动工具时分别为 0 和 null。 |
+| `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, startedAtMs }`。组内没有活动工具时分别为 0 和 null。并行调用跨组时，最后一个有活动工具的组是当前组。 |
+
+工具明细的 edit presentation 可以携带 `lineChanges = { added, removed }`，计数来自完整、可读的工具结果 diff。缺少该证据时省略计数。
 
 工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | mcp | other`。
 
-当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs, elapsedMs }`。tail 为脱敏后末尾至多 8 KiB 的完整 UTF-8 文本。startedAtMs 是可空的 Unix 毫秒字符串，elapsedMs 是可空的采样时长。Host 从首个 chunk 计至最近一个已留存的 chunk，收尾使用最后一个到达的 chunk 时间。Core 静默期间状态以最近可观察事件为准，界面使用采样时长。
+当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。界面展开显示「思考中」及末尾文字，开放期间不显示秒数，也不以静默时间推断关闭。关闭后按首末 chunk 的采样下限显示时长，不足一秒写「不到 1 秒」。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。
 
 taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { media, links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`media` 是该 Run 全部 Host 生图与生视频引用，从不截断；`links` 是其余带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接与成果锚点只从 `fileReferences` 解析，不等待 Tool 页。
 

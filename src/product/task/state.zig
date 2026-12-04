@@ -2787,7 +2787,7 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
         if (run.next_activity_order == std.math.maxInt(u64)) return error.ProjectionCapacity;
         try run.thinking.append(projection.allocator, .{
             .order = run.next_activity_order,
-            .after_output_count = if (run.output_continued_group != null) @intCast(run.commentary_count) else run.outputPartCount(),
+            .after_output_count = @intCast(run.commentary_count + @intFromBool(run.assistant_output_kind != null)),
             .segment_index = run.segment_index,
             .started_at_ms = projection.unix_ms,
             .started_monotonic_ms = projection.now_ms,

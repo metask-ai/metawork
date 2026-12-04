@@ -504,8 +504,13 @@ export type ToolPresentation =
       limit: string | null;
     }
   | {
-      kind: "write" | "edit";
+      kind: "write";
       target: string;
+    }
+  | {
+      kind: "edit";
+      target: string;
+      lineChanges?: { added: number; removed: number };
     }
   | {
       kind: "glob";
@@ -612,14 +617,15 @@ export type RunProcess = {
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
     failed: number;
+    unfinished: number;
     thinking: number;
-    firstTool: { kind: ProcessToolKind; target: string } | null;
+    firstTool: { kind: ProcessToolKind; target: string | null } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
     running: {
       order: string;
       kind: ProcessToolKind;
-      target: string;
+      target: string | null;
       startedAtMs: string | null;
     } | null;
   }[];
@@ -627,7 +633,6 @@ export type RunProcess = {
     order: string;
     tail: string;
     startedAtMs: string | null;
-    elapsedMs: string | null;
   };
 };
 export type ThinkingView = {

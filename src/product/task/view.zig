@@ -1325,17 +1325,17 @@ fn toolKind(name: []const u8) ToolKind {
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
 }
 
-fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) []const u8 {
-    if (tool.input_truncated or tool.input.len > 128 * 1024) return tool.name;
+fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]const u8 {
+    if (tool.input_truncated or tool.input.len > 128 * 1024) return null;
     const parse = struct {
-        fn field(comptime T: type, comptime name: []const u8, a: std.mem.Allocator, t: *const ToolProjection) []const u8 {
-            const args = std.json.parseFromSliceLeaky(T, a, t.input, .{ .ignore_unknown_fields = true }) catch return t.name;
+        fn field(comptime T: type, comptime name: []const u8, a: std.mem.Allocator, t: *const ToolProjection) ?[]const u8 {
+            const args = std.json.parseFromSliceLeaky(T, a, t.input, .{ .ignore_unknown_fields = true }) catch return null;
             return @field(args, name);
         }
     }.field;
     return switch (toolKind(tool.name)) {
         .bash => blk: {
-            const args = std.json.parseFromSliceLeaky(BashInput, allocator, tool.input, .{ .ignore_unknown_fields = true }) catch return tool.name;
+            const args = std.json.parseFromSliceLeaky(BashInput, allocator, tool.input, .{ .ignore_unknown_fields = true }) catch return null;
             if (args.description) |description| if (description.len != 0) break :blk description;
             break :blk args.command;
         },
@@ -1348,13 +1348,15 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) []co
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
         .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
-        else => tool.name,
+        .other, .mcp => tool.name,
+        .generate_image, .generate_video => null,
     };
 }
 
 fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
     defer scratch.clear();
-    const target = runningTarget(tool, scratch.allocator());
+    const target = runningTarget(tool, scratch.allocator()) orelse return w.writeAll("null") catch error.SnapshotTooLarge;
+    if (target.len == 0) return w.writeAll("null") catch error.SnapshotTooLarge;
     var end = @min(target.len, 1024);
     while (end < target.len and target[end] & 0xc0 == 0x80) end -= 1;
     try text.writeJson(w, if (text.containsSensitive(target)) "***" else target[0..end]);
@@ -1371,6 +1373,7 @@ const ProcessSegment = struct {
     thinking: usize = 0,
     thinking_elapsed_ms: ?u64 = 0,
     tool_count: usize = 0,
+    unfinished: usize = 0,
     first_tool: ?*const ToolProjection = null,
     running: ?*const ToolProjection = null,
     running_count: usize = 0,
@@ -1389,7 +1392,7 @@ const ProcessSegment = struct {
         } else w.writeAll("null") catch return error.SnapshotTooLarge;
         w.writeAll(",\"thinkingElapsedMs\":") catch return error.SnapshotTooLarge;
         try writeInputId(w, self.thinking_elapsed_ms);
-        w.print(",\"failed\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
+        w.print(",\"failed\":{d},\"unfinished\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.unfinished, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
         if (self.running) |tool| {
             w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
             try writeProcessTarget(w, text, tool, scratch);
@@ -1437,6 +1440,7 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
                 }
                 segment.tools.getPtr(kind).* += 1;
                 if (tool.state == .failed) segment.failed += 1;
+                if (!active and tool.state == .running) segment.unfinished += 1;
                 if (active and tool.state == .running) for (run.in_flight.items, 0..) |digest, i| {
                     if (!std.mem.eql(u8, &digest, &tool.route_digest)) continue;
                     segment.running_count += 1;
@@ -1474,8 +1478,6 @@ fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_st
         while (start < value.len and value[start] & 0xc0 == 0x80) start += 1;
         w.print(",\"thinkingLive\":{{\"order\":\"{d}\",\"startedAtMs\":", .{block.order}) catch return error.SnapshotTooLarge;
         try writeInputId(w, block.started_at_ms);
-        w.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
-        try writeInputId(w, block.elapsed_ms);
         w.writeAll(",\"tail\":") catch return error.SnapshotTooLarge;
         const span = if (text.credential_span_fn) |get| get(text.context) else value.len;
         const scan_start = start -| (span -| 1);
@@ -1880,6 +1882,26 @@ fn writeToolPresentation(
         else
             "{\"kind\":\"edit\",\"target\":") catch return error.SnapshotTooLarge;
         try text.writeJson(writer, value.file_path);
+        if (kind == .Edit and tool.state == .completed and !tool.redacted and !tool.content_truncated and tool.content.len <= scratch.len) {
+            allocator.clear();
+            const result = std.json.parseFromSliceLeaky(struct { gitDiff: []const u8 }, allocator.allocator(), tool.content, options) catch null;
+            if (result) |edit| if (text.containsSensitive(edit.gitDiff)) {
+                redacted = true;
+            } else {
+                var lines = std.mem.splitScalar(u8, edit.gitDiff, '\n');
+                var in_hunk = false;
+                var added: usize = 0;
+                var removed: usize = 0;
+                while (lines.next()) |line| {
+                    if (std.mem.startsWith(u8, line, "@@ ")) in_hunk = true else if (in_hunk and line.len > 0) switch (line[0]) {
+                        '+' => added += 1,
+                        '-' => removed += 1,
+                        else => {},
+                    };
+                }
+                if (in_hunk) writer.print(",\"lineChanges\":{{\"added\":{d},\"removed\":{d}}}", .{ added, removed }) catch return error.SnapshotTooLarge;
+            };
+        }
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }

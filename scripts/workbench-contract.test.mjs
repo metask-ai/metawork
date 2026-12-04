@@ -672,6 +672,7 @@ test("collapsed process groups require bounded tool counts, the first target and
     failed: 0,
     thinking: 1,
     thinkingElapsedMs: "5000",
+    unfinished: 0,
     runningCount: 0,
     running: null,
   };
@@ -686,6 +687,10 @@ test("collapsed process groups require bounded tool counts, the first target and
     { firstTool: null },
     { firstTool: { kind: "edit", target: "x.md" } },
     { thinkingElapsedMs: 5000 },
+    { thinking: 0 },
+    { failed: 21 },
+    { unfinished: 21 },
+    { tools: {}, firstTool: null, thinking: 0, thinkingElapsedMs: "0" },
   ]) {
     process.segments = [{ ...group, ...change }];
     assert.throws(() => decodeScopedSnapshot(view));

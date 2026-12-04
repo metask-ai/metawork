@@ -17899,6 +17899,48 @@ test "45 continuous tools expose the running call in the third compact group" {
     try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
 }
 
+test "terminal process counts a tool without a result as unfinished" {
+    var control = try testRuntime();
+    defer control.deinit();
+    try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"open\",\"name\":\"Read\",\"input\":\"{}\"}}");
+    var storage: [96 * 1024]u8 = undefined;
+    const active = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, active, "\"unfinished\":0") != null);
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .timeout, .poisoned, "", false));
+    control.markTerminalRunsBeforeEventDrain();
+    finalizeTestTerminalDrain(&control);
+    detachTaskForTest(&control, control.testTaskSlots()[0].?);
+    const finished = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, finished, "\"unfinished\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, finished, "\"runningCount\":0,\"running\":null") != null);
+}
+
+test "thinking after text in the same final segment stays before the answer" {
+    var control = try testRuntime();
+    defer control.deinit();
+    try applyProcessFixture(&control, "{\"output_segment_begin\":{\"index\":0,\"turn\":1,\"group\":0}}");
+    try applyProcessFixture(&control, "{\"text_chunk\":\"answer\"}");
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"consider\"}");
+    try applyProcessFixture(&control, "{\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"final\",\"bytes\":6}}");
+    var storage: [96 * 1024]u8 = undefined;
+    const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":0,") != null);
+}
+
+test "tool started after a classified final stays after the answer" {
+    var control = try testRuntime();
+    defer control.deinit();
+    try applyProcessFixture(&control, "{\"output_segment_begin\":{\"index\":0,\"turn\":1,\"group\":0}}");
+    try applyProcessFixture(&control, "{\"text_chunk\":\"answer\"}");
+    try applyProcessFixture(&control, "{\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"final\",\"bytes\":6}}");
+    try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"late\",\"name\":\"Read\",\"input\":\"{}\"}}");
+    var storage: [96 * 1024]u8 = undefined;
+    const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null}") != null);
+}
+
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
     var control = try testRuntime();
     defer control.deinit();
@@ -20592,6 +20634,7 @@ test "built-in Tool presentation projects readable parameters and failures" {
         "{\"tool_result\":{\"id\":\"search-1\",\"name\":\"WebSearch\",\"input\":\"{\\\"query\\\":\\\"release notes\\\"}\",\"content\":\"provider wrapper\",\"is_error\":false,\"elapsed_ms\":3}}",
         "{\"tool_result\":{\"id\":\"fetch-1\",\"name\":\"WebFetch\",\"input\":\"{\\\"url\\\":\\\"https://example.com\\\",\\\"prompt\\\":\\\"Find limits\\\"}\",\"content\":\"{\\\"url\\\":\\\"https://example.com\\\",\\\"bytes\\\":12,\\\"content\\\":\\\"hello world\\\"}\",\"is_error\":false,\"elapsed_ms\":4}}",
         "{\"tool_result\":{\"id\":\"edit-1\",\"name\":\"Edit\",\"input\":\"{\\\"file_path\\\":\\\"/workspace/main.ts\\\"}\",\"content\":\"{\\\"error\\\":{\\\"detail\\\":\\\"Original text not found\\\"}}\",\"is_error\":true,\"elapsed_ms\":5}}",
+        "{\"tool_result\": {\"id\": \"edited\", \"name\": \"Edit\", \"input\": \"{\\\"file_path\\\": \\\"x.ts\\\"}\", \"content\": \"{\\\"gitDiff\\\": \\\"--- a/x.ts\\\\n+++ b/x.ts\\\\n@@ -1 +1,2 @@\\\\n-before\\\\n+after\\\\n+extra\\\"}\", \"is_error\": false, \"elapsed_ms\": 3}}",
     };
     for (events) |encoded| {
         var envelope = try testEnvelope(3, 7, encoded);
@@ -20613,6 +20656,9 @@ test "built-in Tool presentation projects readable parameters and failures" {
     try std.testing.expectEqualStrings("web_fetch", fetch.get("kind").?.string);
     try std.testing.expectEqualStrings("hello world", fetch.get("result").?.object.get("content").?.string);
     try std.testing.expectEqualStrings("edit", tools[3].object.get("presentation").?.object.get("kind").?.string);
+    const changes = tools[4].object.get("presentation").?.object.get("lineChanges").?.object;
+    try std.testing.expectEqual(2, changes.get("added").?.integer);
+    try std.testing.expectEqual(1, changes.get("removed").?.integer);
     try std.testing.expectEqualStrings("Original text not found", tools[3].object.get("errorDetail").?.string);
 }
 

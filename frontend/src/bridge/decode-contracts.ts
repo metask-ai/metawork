@@ -2547,6 +2547,21 @@ function decodeToolPresentation(
     }
     case "write":
     case "edit": {
+      if (
+        kind === "edit" &&
+        Object.hasOwn(record(value, path), "lineChanges")
+      ) {
+        const item = object(value, path, ["kind", "target", "lineChanges"]);
+        const counts = object(item.lineChanges, path, ["added", "removed"]);
+        return {
+          kind,
+          target: stringValue(item.target, path),
+          lineChanges: {
+            added: nonNegativeNumber(counts.added, path),
+            removed: nonNegativeNumber(counts.removed, path),
+          },
+        };
+      }
       const item = object(value, path, ["kind", "target"]);
       return { kind, target: stringValue(item.target, `${path}.target`) };
     }
@@ -2939,6 +2954,7 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       "thinking",
       "firstTool",
       "thinkingElapsedMs",
+      "unfinished",
       "runningCount",
       "running",
     ]);
@@ -2964,9 +2980,15 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
         ? null
         : {
             kind: enumValue(first.kind, p, processToolKinds),
-            target: stringValue(first.target, p),
+            target: first.target === null ? null : stringValue(first.target, p),
           };
+    const failed = nonNegativeNumber(s.failed, p);
+    const unfinished = nonNegativeNumber(s.unfinished, p);
+    const thinking = nonNegativeNumber(s.thinking, p);
+    const thinkingElapsedMs = nullableWireId(s.thinkingElapsedMs, p);
     if (
+      failed + unfinished > toolCount ||
+      (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
       toolCount > 20 ||
       (firstTool === null) !== (toolCount === 0) ||
       (firstTool && !tools[firstTool.kind])
@@ -2982,7 +3004,7 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
         : {
             order: positiveU64WireId(r.order, p),
             kind: enumValue(r.kind, p, processToolKinds),
-            target: stringValue(r.target, p),
+            target: r.target === null ? null : stringValue(r.target, p),
             startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
@@ -3000,10 +3022,11 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       firstOrder,
       lastOrder,
       tools,
-      failed: nonNegativeNumber(s.failed, p),
-      thinking: nonNegativeNumber(s.thinking, p),
+      failed,
+      unfinished,
+      thinking,
       firstTool,
-      thinkingElapsedMs: nullableWireId(s.thinkingElapsedMs, p),
+      thinkingElapsedMs,
       runningCount,
       running,
     };
@@ -3013,13 +3036,11 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     const live = object(obj.thinkingLive, path, [
       "order",
       "tail",
-      "elapsedMs",
       "startedAtMs",
     ]);
     result.thinkingLive = {
       order: positiveU64WireId(live.order, path),
       tail: stringValue(live.tail, path),
-      elapsedMs: nullableWireId(live.elapsedMs, path),
       startedAtMs: decodeSubmittedAtUnixMs(live.startedAtMs, path),
     };
   }
