@@ -331,6 +331,7 @@ function assertHostDownloadGuidance(prompt) {
 // here, not which files a model then delivers.
 function assertHostOutputsGuidance(prompt) {
   const expected = [
+    "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings.",
     "Results for the user: hand over with DeliverFile every file the user has to open to use this turn's result",
     "Do not deliver process files, even ones created in this turn",
     "it neither requires nor implies a quality check",

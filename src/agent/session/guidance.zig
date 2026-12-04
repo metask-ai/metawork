@@ -79,6 +79,7 @@ const outputs_text =
 const common_sections = [_]wire.PromptSectionV1{
     addition(global_instructions_id, global_instructions_order, global_instructions_text),
     addition(outputs_id, outputs_order, outputs_text),
+    addition("host:final-reply", 9500, "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings."),
 };
 
 const windows_sections = [_]wire.PromptSectionV1{
@@ -126,7 +127,7 @@ fn expectWellFormed(section: wire.PromptSectionV1, id: []const u8, order: i64) !
 
 test "only Windows carries the download constraints, and they stay well-formed ADD sections" {
     const windows = sectionsFor(.windows);
-    try std.testing.expectEqual(@as(usize, 3), windows.len);
+    try std.testing.expectEqual(@as(usize, 4), windows.len);
     const text = try expectWellFormed(windows[0], windows_downloads_id, windows_downloads_order);
     // The three constraints the Windows interception evidence asks for.
     try std.testing.expect(std.mem.indexOf(u8, text, "curl.exe") != null);
@@ -147,8 +148,8 @@ test "only Windows carries the download constraints, and they stay well-formed A
 test "every platform carries the result guidance after the download constraints" {
     for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
         const list = sectionsFor(os);
-        try std.testing.expectEqual(@as(usize, if (os == .windows) 3 else 2), list.len);
-        const instructions = try expectWellFormed(list[list.len - 2], global_instructions_id, global_instructions_order);
+        try std.testing.expectEqual(@as(usize, if (os == .windows) 4 else 3), list.len);
+        const instructions = try expectWellFormed(list[list.len - 3], global_instructions_id, global_instructions_order);
         for ([_][]const u8{
             "~/.metawork/AGENTS.md",
             "Settings → Global instructions",
@@ -163,8 +164,8 @@ test "every platform carries the result guidance after the download constraints"
         // An installation's rules are written by the Agent, not deferred to the Settings editor.
         for ([_][]const u8{ "page alone", "Save rules only when", "Settings editor for saving", "general file or shell tools" }) |retired|
             try std.testing.expect(std.mem.indexOf(u8, instructions, retired) == null);
-        // Windows renders the download constraints first; outputs is always last.
-        const text = try expectWellFormed(list[list.len - 1], outputs_id, outputs_order);
+        // Windows renders the download constraints first. The final reply guidance follows outputs.
+        const text = try expectWellFormed(list[list.len - 2], outputs_id, outputs_order);
         for ([_][]const u8{
             "DeliverFile",
             "has to open",
