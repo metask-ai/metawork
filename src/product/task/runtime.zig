@@ -11116,6 +11116,8 @@ fn requestRunTermination(
     run: *task_state.RunRecord,
     pending: task_state.PendingInterruption,
 ) task_state.RunTerminationDispatch {
+    // Detaching an idle Session can still name its last Run.
+    if (run.terminal_publication.load(.acquire) != .open) return .already_terminal;
     const previous = run.pending_termination.cmpxchgStrong(
         .none,
         pending,
@@ -11123,7 +11125,7 @@ fn requestRunTermination(
         .acquire,
     );
     if (previous == null) {
-        if (log_sink) |sink| sink.record(.info, .@"run.stop_requested", .{ .task_id = task_id, .run_id = run.id, .origin = pending });
+        if (log_sink) |sink| sink.record(.info, .@"run.stop_requested", .{ .task_id = task_id, .run_id = run.id, .reason = pending });
     }
     switch (run.agent_handoff.load(.seq_cst)) {
         .queued, .starting => return .pending,

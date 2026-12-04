@@ -7527,13 +7527,6 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         try records.expect(i, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
     }
     try records.expect(3, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
-    records.only = .@"run.stop_requested";
-    records.count = 0;
-    const active_run_id = workbench.testTask(running_task).?.runtime.active_run_id;
-    try workbench.cancel(running_task, active_run_id);
-    try workbench.cancel(running_task, active_run_id);
-    try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = running_task, .run_id = active_run_id, .origin = "user_cancel" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
@@ -7919,6 +7912,43 @@ test "asynchronous Task deletion commit failure retains an unarchived record" {
     );
 }
 
+test "run.stop_requested is absent when deleting a Task whose last Run completed" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .outcome = "completed", .interruption = "none" });
+
+    records.only = .@"run.stop_requested";
+    records.count = 0;
+    try scenario.control.deleteTask(scenario.task_id);
+    try waitTaskDeleted(&scenario.control, scenario.task_id);
+    try std.testing.expectEqual(0, records.count);
+}
+
+test "run.stop_requested records the first reason once for a running Run" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    try std.testing.expectEqual(.running, task_state.runPhase(&task.durable.runs[0].?));
+    try scenario.control.cancel(scenario.task_id, run_id);
+    try scenario.control.cancel(scenario.task_id, run_id);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .reason = "user_cancel" });
+    try std.testing.expect(std.mem.indexOf(u8, records.entries[0].fields.json(), "\"origin\"") == null);
+}
+
 test "Task deletion releases an idle Session without blocking the caller" {
     fake_core.reset();
     fake_core.setNextPlan(.controlled);
@@ -7956,18 +7986,21 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
-    }, productControlConfiguration());
+    }, configuration);
     defer workbench.deinit();
     try installControlExecution(&workbench);
 
     const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
     const workspace_id = try workbench.taskWorkspaceId(task_id);
-    _ = try runPreparedTask(
+    const run_id = try runPreparedTask(
         &workbench,
         task_id,
         .{ .text = "stop when the workspace is removed" },
@@ -7976,6 +8009,8 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
 
     try workbench.removeWorkspace(workspace_id);
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"interrupted\"");
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = task_id, .run_id = run_id, .reason = "session_close" });
     try waitControlSnapshot(&workbench, "\"lifecycle\":\"open\"");
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
