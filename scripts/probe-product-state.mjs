@@ -2,7 +2,7 @@
 // a Renderer state or atomic Product snapshot; command authority remains Host-owned.
 import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
-import { decodeRunToolsPage } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeRunProcessPage } from "../frontend/src/bridge/decode-contracts.ts";
 import {
   initialWorkbenchState,
   workbenchReducer,
@@ -22,16 +22,23 @@ let nextToolsRequest = 0n;
  * records page by page and gives them back as `run.tools`, the shape the
  * verticals assert on; a Run whose records change between pages is read again.
  */
-async function readRunTools(invoke, generation, rejectCredential, taskId, run) {
+async function readRunProcess(
+  invoke,
+  generation,
+  rejectCredential,
+  taskId,
+  run,
+) {
   if (run.toolLog.count === "0") return [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const tools = [];
     let revision = null;
     let total = null;
+    let entryCount = 0;
     let cursor = "0";
     do {
       const requestId = String(++nextToolsRequest);
-      const result = await invoke("metawork.tasks.tools", {
+      const result = await invoke("metawork.tasks.process", {
         generation,
         requestId,
         taskId,
@@ -41,7 +48,7 @@ async function readRunTools(invoke, generation, rejectCredential, taskId, run) {
       if (result === null)
         throw retryable("Probe Tool page response was unavailable");
       rejectCredential(result);
-      const page = decodeRunToolsPage(result, cursor);
+      const page = decodeRunProcessPage(result, cursor);
       if (page.generation !== generation || page.requestId !== requestId)
         throw new Error("Probe Tool page answered another request");
       if (page.state === "missing")
@@ -52,11 +59,12 @@ async function readRunTools(invoke, generation, rejectCredential, taskId, run) {
       }
       revision = page.revision;
       total = page.total;
-      tools.push(...page.tools);
+      entryCount += page.entries.length;
+      tools.push(...page.entries.filter((entry) => !("kind" in entry)));
       cursor = page.nextAfterOrder;
     } while (cursor !== null);
     if (revision === null) continue;
-    if (String(tools.length) !== total)
+    if (String(entryCount) !== total)
       throw new Error("Probe Tool pages disagree with their total");
     return tools;
   }
@@ -95,7 +103,7 @@ export async function readProbeProductState(
     for (const run of task.runs)
       runs.push({
         ...run,
-        tools: await readRunTools(
+        tools: await readRunProcess(
           invoke,
           generation,
           rejectCredential,

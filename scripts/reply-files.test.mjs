@@ -1733,7 +1733,7 @@ test("the files of a reply follow its last output and come before what supplemen
       links: [],
       linksComplete: true,
     },
-    toolLog: { count: "0", revision: "0", runningName: null },
+    toolLog: { count: "0", revision: "0" },
     fileChanges: null,
     outputs: [
       output("1", "a.png"),

@@ -899,6 +899,7 @@ pub const RunWire = struct {
     cause: ?[]const u8,
     usage: UsageWire,
     tools: []ToolWire,
+    thinking: []ThinkingWire = &.{},
     file_change_observation: ?[]const u8 = null,
     file_changes: ?[]FileChangeWire = null,
     outputs: []OutputWire = &.{},
@@ -1121,7 +1122,18 @@ pub const AttachmentMediaWire = struct {
     thumbnail_height: u32,
 };
 
+pub const ThinkingWire = struct {
+    order: u64,
+    after_output_count: u32,
+    text: []const u8,
+    redacted: bool,
+    truncated: bool,
+    elapsed_ms: ?u64,
+    bytes: u64,
+};
+
 pub const ToolWire = struct {
+    after_output_count: ?u32 = null,
     id: []const u8,
     order: u64,
     name: []const u8,
@@ -1292,6 +1304,7 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
             for (run.tools) |tool|
                 if (tool.file_refs) |references| allocator.free(references);
             allocator.free(run.additional_inputs);
+            allocator.free(run.thinking);
             allocator.free(run.tools);
             if (run.file_changes) |changes| {
                 for (changes) |change| if (change.artifact) |artifact|
@@ -1350,6 +1363,7 @@ pub fn projectTask(
         for (run.tools) |tool|
             if (tool.file_refs) |references| allocator.free(references);
         allocator.free(run.additional_inputs);
+        allocator.free(run.thinking);
         allocator.free(run.tools);
         if (run.file_changes) |changes| {
             for (changes) |change| if (change.artifact) |artifact|
@@ -1634,6 +1648,17 @@ fn projectRun(
         };
         additional_index += 1;
     };
+    const thinking = try allocator.alloc(ThinkingWire, run.thinking.items.len);
+    errdefer allocator.free(thinking);
+    for (thinking, run.thinking.items) |*saved, block| saved.* = .{
+        .order = block.order,
+        .after_output_count = block.after_output_count,
+        .text = block.visible(),
+        .redacted = block.redacted,
+        .truncated = block.truncated,
+        .elapsed_ms = block.elapsed_ms,
+        .bytes = block.bytes,
+    };
     const tool_count = countPresent(task_state.ToolView, run.tools);
     const tools = try allocator.alloc(ToolWire, tool_count);
     errdefer allocator.free(tools);
@@ -1677,6 +1702,7 @@ fn projectRun(
         tools[tool_index] = .{
             .id = tool.id,
             .order = tool.order,
+            .after_output_count = tool.after_output_count,
             .name = tool.name,
             .input = tool.input,
             .progress = tool.progress,
@@ -1779,6 +1805,7 @@ fn projectRun(
         else
             null,
         .usage = usageWire(run.usage),
+        .thinking = thinking,
         .tools = tools,
         .file_change_observation = if (file_change_observation) |value|
             @tagName(value)
@@ -1947,6 +1974,9 @@ fn validateActivityIdentities(allocator: std.mem.Allocator, task: TaskWire) (Err
             if (ids.getOrPutAssumeCapacity(tool.id).found_existing or
                 orders.getOrPutAssumeCapacity(tool.order).found_existing)
                 return error.TaskStoreCorrupt;
+        }
+        for (run.thinking) |block| {
+            if ((try orders.getOrPut(allocator, block.order)).found_existing) return error.TaskStoreCorrupt;
         }
         if (run.file_changes) |changes| for (changes) |change| {
             if (orders.contains(change.order)) return error.TaskStoreCorrupt;
@@ -2388,6 +2418,19 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         null
     else
         parseEnum(task_state.RunCause, wire.cause.?) orelse return error.TaskStoreCorrupt;
+    var thinking: std.ArrayList(task_state.ThinkingBlock) = .empty;
+    errdefer {
+        for (thinking.items) |*block| projection.freeText(&block.text);
+        thinking.deinit(projection.allocator);
+    }
+    try thinking.ensureTotalCapacity(projection.allocator, wire.thinking.len);
+    for (wire.thinking) |saved| {
+        const block = thinking.addOneAssumeCapacity();
+        block.* = .{ .order = saved.order, .after_output_count = saved.after_output_count, .elapsed_ms = saved.elapsed_ms, .bytes = saved.bytes, .truncated = saved.truncated, .redacted = saved.redacted };
+        try projection.appendText(&block.text, saved.text, task_state.thinking_block_limit);
+        block.text.committed_len = block.text.list.items.len;
+        block.redacted = block.redacted or !std.mem.eql(u8, saved.text, block.visible());
+    }
     const execution_model = try projection.copy(
         wire.execution_model,
         projection.limits.max_execution_model_bytes,
@@ -2425,6 +2468,7 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         .submitted_at_unix_ms = wire.submitted_at_unix_ms,
         .finished_at_unix_ms = wire.finished_at_unix_ms,
         .active_phase = .queued,
+        .thinking = thinking,
         .tools = tools,
         .file_change_observation = if (wire.file_change_observation) |value|
             if (interrupted)
@@ -2646,6 +2690,7 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
         .route_digest = [_]u8{0} ** task_state.tool_route_digest_bytes,
         .id = id,
         .order = wire.order,
+        .after_output_count = wire.after_output_count,
         .name = name,
         .input = input,
         .progress = progress,
@@ -2994,6 +3039,8 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
         deinitRestoredTool(projection, tool);
     }
     projection.allocator.free(run.tools);
+    for (run.thinking.items) |*block| projection.freeText(&block.text);
+    run.thinking.deinit(projection.allocator);
     for (run.file_changes) |*entry| {
         const change = &(entry.* orelse continue);
         deinitRestoredFileChange(projection, change);
@@ -4088,7 +4135,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         // validateActivityIdentities, which can allocate and report memory.
         for (run.tools) |tool| {
             if (!validText(tool.id, limits.max_tool_field_bytes, false) or
-                tool.order == 0 or
+                tool.order == 0 or (tool.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
                 !validText(tool.name, limits.max_tool_field_bytes, false) or
                 !validText(tool.input, limits.max_tool_field_bytes, true) or
                 !validText(tool.progress, limits.max_tool_field_bytes, true) or
@@ -4282,6 +4329,14 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     }
     for (task.runs) |run| {
         var max_activity_order: u64 = 0;
+        var thinking_bytes: usize = 0;
+        for (run.thinking) |block| {
+            if (block.after_output_count > limits.max_commentary_segments_per_run + 1 or block.order <= max_activity_order or block.bytes == 0 or block.bytes < block.text.len or
+                !validText(block.text, task_state.thinking_block_limit, true)) return error.Invalid;
+            max_activity_order = block.order;
+            thinking_bytes += block.text.len;
+            if (thinking_bytes > task_state.thinking_run_limit) return error.Invalid;
+        }
         for (run.tools) |tool| max_activity_order = @max(max_activity_order, tool.order);
         for (task.ui_history) |record| {
             if (record.run_id == run.id)

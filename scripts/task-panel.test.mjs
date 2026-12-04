@@ -7818,7 +7818,7 @@ async function renderAppFixture(
       ),
     fileChangeDiff: (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
-    readRunTools: (taskId, runId, afterOrder) =>
+    readRunProcess: (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
         snapshot.tasks.find((task) => task.id === taskId)?.runs ?? [],
         snapshot.securityEpoch ?? "1",

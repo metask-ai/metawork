@@ -14,6 +14,7 @@ const fixture = JSON.parse(
 );
 function tool(order, overrides = {}) {
   return {
+    afterOutputCount: 0,
     bash: null,
     presentation: null,
     errorDetail: null,
@@ -43,7 +44,7 @@ function host(state, { toolPageSize = 64, toolRevision = () => "1" } = {}) {
     scopes,
     toolRequests,
     async invoke(command, payload) {
-      if (command === "metawork.tasks.tools") {
+      if (command === "metawork.tasks.process") {
         toolRequests.push(payload);
         const run = state.tasks
           .find((task) => task.id === payload.taskId)
@@ -59,7 +60,7 @@ function host(state, { toolPageSize = 64, toolRevision = () => "1" } = {}) {
           securityEpoch: "1",
           revision: toolRevision(),
           total: String(run?.tools?.length ?? 0),
-          tools,
+          entries: tools,
           nextAfterOrder:
             after.length > tools.length ? tools.at(-1).order : null,
         };

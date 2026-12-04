@@ -45,6 +45,7 @@ fn primaryNames(comptime table: []const u8) []const []const u8 {
     if (std.mem.eql(u8, table, "task_ui_history")) return &.{ "task_id", "request_id" };
     if (std.mem.eql(u8, table, "task_input_submissions")) return &.{ "task_id", "operation_id" };
     if (std.mem.eql(u8, table, "runs") or std.mem.eql(u8, table, "task_compacts")) return &.{ "task_id", "id" };
+    if (std.mem.eql(u8, table, "run_thinking")) return &.{ "task_id", "run_id", "activity_order" };
     return &.{ "task_id", "run_id", "id" };
 }
 
@@ -460,6 +461,9 @@ fn build(allocator: std.mem.Allocator, state: wire.StateWire, preserved: wire.Pr
     for (state.tasks) |task| for (task.runs, 0..) |run, position| {
         try writeRun(&batch, run, task.id, position);
     };
+    for (state.tasks) |task| for (task.runs) |run| for (run.thinking, 0..) |v, position| {
+        try batch.add("run_thinking", .{ .task_id = try batch.u(task.id), .run_id = try batch.u(run.id), .activity_order = try batch.u(v.order), .ordinal = try ordinal(position), .after_output_count = try integer(v.after_output_count), .text = b(v.text), .redacted = boolean(v.redacted), .truncated = boolean(v.truncated), .elapsed_ms = try batch.ou(v.elapsed_ms), .bytes = try batch.u(v.bytes) });
+    };
     for (state.tasks) |task| for (task.runs) |run| for (run.tools, 0..) |tool, position| {
         try writeTool(&batch, tool, task.id, run.id, position);
     };
@@ -549,7 +553,7 @@ pub fn loadPreserving(allocator: std.mem.Allocator, temporary: std.mem.Allocator
 fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database: sql.Database, limits: wire.Limits) !wire.StateWire {
     const roots = try query(allocator, database, "SELECT * FROM history_state", &.{});
     if (roots.values.items.len == 0) {
-        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
+        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
         if (try existing.row(0).i("total") != 0) return error.MissingState;
         return error.EmptyHistory;
     }
@@ -595,6 +599,12 @@ fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database
                 if (v.id != try inputs.row(i).u("id")) return error.Invalid;
             }
 
+            const blocks = try ordered(allocator, temporary, database, "run_thinking", run_params);
+            run.thinking = try allocator.alloc(wire.ThinkingWire, blocks.values.items.len);
+            for (run.thinking, 0..) |*value, child| {
+                const row = blocks.row(child);
+                value.* = .{ .order = try row.u("activity_order"), .after_output_count = std.math.cast(u32, try row.i("after_output_count")) orelse return error.Invalid, .text = try row.b("text"), .redacted = try row.boolean("redacted"), .truncated = try row.boolean("truncated"), .elapsed_ms = try row.ou("elapsed_ms"), .bytes = try row.u("bytes") };
+            }
             const tools = try ordered(allocator, temporary, database, "run_tools", run_params);
             run.tools = try allocator.alloc(wire.ToolWire, tools.values.items.len);
             for (run.tools, 0..) |*value, child| value.* = try readTool(tools.row(child));
@@ -828,6 +838,7 @@ fn readRun(row: Record) !wire.RunWire {
     v.usage.cache_read_input_tokens = try row.u("cache_read_input_tokens");
     v.usage.cache_creation_input_tokens = try row.u("cache_creation_input_tokens");
     v.tools = &.{};
+    v.thinking = &.{};
     v.file_changes = if (v.file_change_observation == null) null else &.{};
     v.outputs = try row.json([]wire.OutputWire, "outputs_json");
     v.updated_output_ids = try row.json([]const [32]u8, "updated_output_ids_json");
@@ -836,6 +847,7 @@ fn readRun(row: Record) !wire.RunWire {
 
 fn writeTool(batch: *Batch, v: wire.ToolWire, task_id: u64, run_id: u64, position: usize) !void {
     try batch.add("run_tools", .{
+        .after_output_count = if (v.after_output_count) |n| try integer(n) else sql.Value.null_value,
         .task_id = try batch.u(task_id),
         .run_id = try batch.u(run_id),
         .ordinal = try ordinal(position),
@@ -858,6 +870,7 @@ fn writeTool(batch: *Batch, v: wire.ToolWire, task_id: u64, run_id: u64, positio
 
 fn readTool(row: Record) !wire.ToolWire {
     var v: wire.ToolWire = undefined;
+    v.after_output_count = if (try row.oi("after_output_count")) |n| std.math.cast(u32, n) orelse return error.Invalid else null;
     v.order = try row.u("activity_order");
     v.id = try row.b("id");
     v.name = try row.b("name");
@@ -944,10 +957,11 @@ comptime {
     if (std.meta.fields(wire.TaskWire).len != 30) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error is a nullable typed JSON value read and written with its Run.
-    if (std.meta.fields(wire.RunWire).len != 36) @compileError("Review every history SQL field mapping after RunWire changes");
+    if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
-    if (std.meta.fields(wire.ToolWire).len != 14) @compileError("Review every history SQL field mapping after ToolWire changes");
+    if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");
+    if (std.meta.fields(wire.ThinkingWire).len != 7) @compileError("Review history thinking field mapping");
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");
     // task_ui_history.payload stores the complete typed record, including review.

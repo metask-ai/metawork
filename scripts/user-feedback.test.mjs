@@ -109,7 +109,7 @@ function run(id) {
     id,
     input: { kind: "text", text: `ask ${id}`, redacted: false },
     additionalInputs: [],
-    toolLog: { count: "0", revision: "0", runningName: null },
+    toolLog: { count: "0", revision: "0" },
     output: { commentary: [], response: `answer ${id}`, provisional: "" },
   };
 }

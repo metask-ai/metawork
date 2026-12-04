@@ -20,6 +20,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 15, .name = "task_handoff", .sql = @embedFile("migrations/0015_task_handoff.sql") },
     .{ .version = 16, .name = "run_cause_account_logout", .sql = @embedFile("migrations/0016_run_cause_account_logout.sql") },
     .{ .version = 17, .name = "attachment_original_identity", .sql = @embedFile("migrations/0017_attachment_original_identity.sql") },
+    .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
 };
 
 pub const codec = @import("codec.zig");

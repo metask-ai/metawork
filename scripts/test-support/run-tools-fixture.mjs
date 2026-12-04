@@ -1,3 +1,4 @@
+import { processToolKinds } from "../../frontend/src/bridge/contracts.ts";
 // Renderer fixtures still describe a Run's Tool records as `tools`. The task
 // page carries only their summary and file references, and the records arrive
 // in pages. These helpers derive both the way the Host does.
@@ -21,8 +22,18 @@ function byOrder(left, right) {
 }
 
 /** The Run as a task page carries it: summary and references, no records. */
+function fixtureKind(name) {
+  const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  return processToolKinds.includes(kind) ? kind : "other";
+}
+
 export function withToolSummary(run) {
   const tools = [...(run.tools ?? [])].sort(byOrder);
+  const counts = {};
+  for (const tool of tools) {
+    const kind = fixtureKind(tool.name);
+    counts[kind] = (counts[kind] ?? 0) + 1;
+  }
   const running = tools.filter((tool) => tool.state === "running");
   const media = [];
   const candidates = [];
@@ -52,11 +63,37 @@ export function withToolSummary(run) {
   const derived = run.tools !== undefined || !run.toolLog;
   return {
     ...run,
+    process: derived
+      ? {
+          revision: recordsRevision(tools),
+          segments: tools.length
+            ? [
+                {
+                  afterOutputCount: 0,
+                  firstOrder: tools[0].order,
+                  lastOrder: tools.at(-1).order,
+                  tools: counts,
+                  failed: tools.filter((tool) => tool.state === "failed")
+                    .length,
+                  thinking: 0,
+                  runningCount: running.length,
+                  running: running.length
+                    ? {
+                        order: running[0].order,
+                        kind: fixtureKind(running[0].name),
+                        target: running[0].name,
+                        startedAtMs: null,
+                      }
+                    : null,
+                },
+              ]
+            : [],
+        }
+      : (run.process ?? { revision: "0", segments: [] }),
     toolLog: derived
       ? {
           count: String(tools.length),
           revision: recordsRevision(tools),
-          runningName: running.length === 1 ? running[0].name : null,
         }
       : run.toolLog,
     fileReferences:
@@ -110,7 +147,7 @@ export function runToolsLoaderFor(runs, securityEpoch = "1") {
       securityEpoch,
       revision: run ? withToolSummary(run).toolLog.revision : "0",
       total: String(run?.tools?.length ?? 0),
-      tools,
+      entries: tools,
       nextAfterOrder: null,
     };
   };

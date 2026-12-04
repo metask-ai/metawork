@@ -93,8 +93,11 @@ import {
   type RunActivity,
   type RunView,
   type RunToolLog,
+  type RunProcess,
+  type ThinkingView,
+  processToolKinds,
   type RunFileReferences,
-  type RunToolsPage,
+  type RunProcessPage,
   type InstructionUse,
   type RunInstructions,
   type GlobalInstructionsView,
@@ -2388,6 +2391,7 @@ function decodeToolEntry(
   const transportTruncated =
     paged && Object.hasOwn(record(value, path), "transportTruncated");
   const item = object(value, path, [
+    "afterOutputCount",
     ...(transportTruncated ? ["transportTruncated"] : []),
     "bash",
     "presentation",
@@ -2448,6 +2452,10 @@ function decodeToolEntry(
   if (bash !== null && bash.command !== null && item.inputTruncated === true)
     fail(path, "truncated tool input cannot expose a Bash command");
   return {
+    afterOutputCount:
+      item.afterOutputCount === null
+        ? null
+        : processAnchor(item.afterOutputCount, path),
     bash,
     presentation,
     errorDetail,
@@ -2906,15 +2914,131 @@ function decodeSubmittedAtUnixMs(value: unknown, path: string): string | null {
     fail(path, "expected a displayable non-zero Unix millisecond timestamp");
   return submittedAtUnixMs;
 }
+function processAnchor(value: unknown, path: string) {
+  const n = nonNegativeNumber(value, path);
+  if (n > maxCommentarySegmentsPerRun + 1)
+    fail(path, "anchor exceeds output capacity");
+  return n;
+}
+
+function decodeRunProcess(value: unknown, path: string): RunProcess {
+  const hasLive = Object.hasOwn(record(value, path), "thinkingLive");
+  const obj = object(value, path, [
+    "revision",
+    "segments",
+    ...(hasLive ? ["thinkingLive"] : []),
+  ]);
+  let previous = 0n;
+  const segments = arrayValue(obj.segments, path, (v, p) => {
+    const s = object(v, p, [
+      "afterOutputCount",
+      "firstOrder",
+      "lastOrder",
+      "tools",
+      "failed",
+      "thinking",
+      "runningCount",
+      "running",
+    ]);
+    const firstOrder = positiveU64WireId(s.firstOrder, p);
+    const lastOrder = positiveU64WireId(s.lastOrder, p);
+    if (
+      BigInt(firstOrder) <= previous ||
+      BigInt(lastOrder) < BigInt(firstOrder)
+    )
+      fail(p, "process segments must follow activity order");
+    previous = BigInt(lastOrder);
+    const tools: RunProcess["segments"][number]["tools"] = {};
+    for (const [key, count] of Object.entries(record(s.tools, p))) {
+      const kind = enumValue(key, p, processToolKinds);
+      tools[kind] = nonNegativeNumber(count, p);
+      if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
+    }
+    const r =
+      s.running === null
+        ? null
+        : object(s.running, p, ["order", "kind", "target", "startedAtMs"]);
+    const running =
+      r === null
+        ? null
+        : {
+            order: positiveU64WireId(r.order, p),
+            kind: enumValue(r.kind, p, processToolKinds),
+            target: stringValue(r.target, p),
+            startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
+          };
+    const runningCount = nonNegativeNumber(s.runningCount, p);
+    if (
+      (running === null) !== (runningCount === 0) ||
+      (running &&
+        (BigInt(running.order) < BigInt(firstOrder) ||
+          BigInt(running.order) > BigInt(lastOrder) ||
+          !tools[running.kind]))
+    )
+      fail(p, "invalid running tool");
+    return {
+      afterOutputCount: processAnchor(s.afterOutputCount, p),
+      firstOrder,
+      lastOrder,
+      tools,
+      failed: nonNegativeNumber(s.failed, p),
+      thinking: nonNegativeNumber(s.thinking, p),
+      runningCount,
+      running,
+    };
+  });
+  const result: RunProcess = { revision: wireId(obj.revision, path), segments };
+  if (hasLive) {
+    const live = object(obj.thinkingLive, path, [
+      "order",
+      "tail",
+      "startedAtMs",
+    ]);
+    result.thinkingLive = {
+      order: positiveU64WireId(live.order, path),
+      tail: stringValue(live.tail, path),
+      startedAtMs: decodeSubmittedAtUnixMs(live.startedAtMs, path),
+    };
+  }
+  return result;
+}
+
+function decodeProcessEntry(
+  value: unknown,
+  path: string,
+): ToolView | ThinkingView {
+  if (record(value, path).kind !== "thinking")
+    return decodeToolEntry(value, path, true);
+  const cut = Object.hasOwn(record(value, path), "transportTruncated");
+  const b = object(value, path, [
+    "kind",
+    "order",
+    "afterOutputCount",
+    "text",
+    "redacted",
+    "truncated",
+    "elapsedMs",
+    ...(cut ? ["transportTruncated"] : []),
+  ]);
+  if (cut && b.transportTruncated !== true)
+    fail(path, "expected transportTruncated true");
+  return {
+    kind: "thinking",
+    order: positiveU64WireId(b.order, path),
+    afterOutputCount: processAnchor(b.afterOutputCount, path),
+    text: stringValue(b.text, path),
+    redacted: booleanValue(b.redacted, path),
+    truncated: booleanValue(b.truncated, path),
+    elapsedMs: b.elapsedMs === null ? null : wireId(b.elapsedMs, path),
+    ...(cut ? { transportTruncated: true as const } : {}),
+  };
+}
+
 function decodeRunToolLog(value: unknown, path: string): RunToolLog {
-  const item = object(value, path, ["count", "revision", "runningName"]);
+  const item = object(value, path, ["count", "revision"]);
   return {
     count: wireId(item.count, `${path}.count`),
     revision: wireId(item.revision, `${path}.revision`),
-    runningName:
-      item.runningName === null
-        ? null
-        : stringValue(item.runningName, `${path}.runningName`),
   };
 }
 function decodeRunFileReferences(
@@ -2944,12 +3068,12 @@ function decodeRunFileReferences(
     linksComplete: booleanValue(item.linksComplete, `${path}.linksComplete`),
   };
 }
-/** One page of `metawork.tasks.tools`, in activity order after `afterOrder`. */
-export function decodeRunToolsPage(
+/** One page of `metawork.tasks.process`, in activity order after `afterOrder`. */
+export function decodeRunProcessPage(
   value: unknown,
   afterOrder: string,
-): RunToolsPage {
-  const path = "$runTools";
+): RunProcessPage {
+  const path = "$runProcess";
   const item = object(value, path, [
     "generation",
     "requestId",
@@ -2957,26 +3081,29 @@ export function decodeRunToolsPage(
     "securityEpoch",
     "revision",
     "total",
-    "tools",
+    "entries",
     "nextAfterOrder",
   ]);
   const state = enumValue(item.state, `${path}.state`, [
     "ready",
     "missing",
   ] as const);
-  const tools = arrayValue(item.tools, `${path}.tools`, (entry, entryPath) =>
-    decodeToolEntry(entry, entryPath, true),
+  const entries = arrayValue(
+    item.entries,
+    path + ".entries",
+    decodeProcessEntry,
   );
-  if (state === "missing" && tools.length !== 0)
+  if (state === "missing" && entries.length !== 0)
     fail(path, "a missing Run carries no Tool records");
   let previous = BigInt(afterOrder);
   const ids = new Set<string>();
-  for (const tool of tools) {
+  for (const tool of entries) {
     const order = BigInt(tool.order);
     if (order <= previous)
       fail(path, "Tool records follow activity order after the cursor");
-    if (ids.has(tool.id)) fail(path, "Tool identities are unique in a page");
-    ids.add(tool.id);
+    if ("id" in tool && ids.has(tool.id))
+      fail(path, "Tool identities are unique in a page");
+    if ("id" in tool) ids.add(tool.id);
     previous = order;
   }
   const nextAfterOrder =
@@ -2985,7 +3112,7 @@ export function decodeRunToolsPage(
       : positiveWireId(item.nextAfterOrder, `${path}.nextAfterOrder`);
   if (
     nextAfterOrder !== null &&
-    (tools.length === 0 || tools.at(-1)!.order !== nextAfterOrder)
+    (entries.length === 0 || entries.at(-1)!.order !== nextAfterOrder)
   )
     fail(path, "a continued page ends at its cursor");
   return {
@@ -2995,7 +3122,7 @@ export function decodeRunToolsPage(
     securityEpoch: positiveWireId(item.securityEpoch, `${path}.securityEpoch`),
     revision: wireId(item.revision, `${path}.revision`),
     total: wireId(item.total, `${path}.total`),
-    tools,
+    entries,
     nextAfterOrder,
   };
 }
@@ -3097,6 +3224,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "terminal",
     "usage",
     "toolLog",
+    "process",
     ...(fileReferences ? ["fileReferences"] : []),
     "fileChanges",
     "outputs",
@@ -3229,6 +3357,7 @@ function decodeRun(value: unknown, path: string): RunView {
       cacheRead: wireId(usage.cacheRead, `${path}.usage.cacheRead`),
       cacheCreation: wireId(usage.cacheCreation, `${path}.usage.cacheCreation`),
     },
+    process: decodeRunProcess(item.process, path + ".process"),
     toolLog: decodeRunToolLog(item.toolLog, `${path}.toolLog`),
     ...(fileReferences
       ? {

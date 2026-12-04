@@ -31,18 +31,18 @@ const emptyExpandedToolIds: ReadonlySet<string> = new Set();
 
 function toolActivityMessage(name: string | null): MessageId | null {
   switch (name) {
-    case "Read":
-    case "Glob":
-    case "Grep":
-    case "WebSearch":
-    case "WebFetch":
+    case "read":
+    case "glob":
+    case "grep":
+    case "web_search":
+    case "web_fetch":
       return "run.activity.inspecting_workspace";
-    case "Write":
-    case "Edit":
+    case "write":
+    case "edit":
       return "run.activity.updating_content";
-    case "Bash":
-    case "BashOutput":
-    case "KillShell":
+    case "bash":
+    case "bash_output":
+    case "kill_shell":
       return "run.activity.running_operation";
     default:
       return null;

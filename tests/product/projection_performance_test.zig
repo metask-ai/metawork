@@ -197,7 +197,7 @@ fn measureFixture(comptime fixture: Fixture) !void {
                     const run_id = try std.fmt.parseInt(u64, run.object.get("id").?.string, 10);
                     const page_output = try std.testing.allocator.alloc(u8, tool_page_bytes);
                     defer std.testing.allocator.free(page_output);
-                    var tools = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, (try runtime.writeToolPage(page_output, 1, run_id, 0)).json, .{});
+                    var tools = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, (try runtime.writeProcessPage(page_output, 1, run_id, 0)).json, .{});
                     defer tools.deinit();
                     const bash = tools.value.array.items[0].object.get("bash").?.object;
                     if (sparse) try std.testing.expectEqual(@as(usize, 65_000), bash.get("command").?.string.len);
@@ -234,7 +234,7 @@ fn measureFixture(comptime fixture: Fixture) !void {
             var page_bytes: usize = 0;
             for (&page_times) |*elapsed| {
                 const start = std.Io.Timestamp.now(std.testing.io, .awake);
-                const page = try runtime.writeToolPage(page_output, 1, run_id, 0);
+                const page = try runtime.writeProcessPage(page_output, 1, run_id, 0);
                 elapsed.* = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
                 page_bytes = page.json.len;
             }

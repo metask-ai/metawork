@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { JSDOM } from "jsdom";
 
-import { decodeRunToolsPage } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeRunProcessPage } from "../frontend/src/bridge/decode-contracts.ts";
 import {
   RunToolsCache,
   runToolsKey,
@@ -30,6 +30,7 @@ test.afterEach(() => cleanup());
 
 function tool(order, state = "completed", overrides = {}) {
   return {
+    afterOutputCount: 0,
     bash: null,
     presentation: null,
     errorDetail: null,
@@ -59,20 +60,20 @@ function page(tools, overrides = {}) {
     securityEpoch: "1",
     revision: "4",
     total: "3",
-    tools,
+    entries: tools,
     nextAfterOrder: null,
     ...overrides,
   };
 }
 
 test("Tool pages decode strictly in activity order after their cursor", () => {
-  const decoded = decodeRunToolsPage(
+  const decoded = decodeRunProcessPage(
     page([tool(2), tool(3, "completed", { transportTruncated: true })], {
       nextAfterOrder: "3",
     }),
     "1",
   );
-  assert.equal(decoded.tools[1].transportTruncated, true);
+  assert.equal(decoded.entries[1].transportTruncated, true);
   assert.equal(decoded.nextAfterOrder, "3");
   for (const invalid of [
     page([tool(1)]),
@@ -83,11 +84,37 @@ test("Tool pages decode strictly in activity order after their cursor", () => {
     page([tool(2, "completed", { transportTruncated: false })]),
     page([tool(2)], { extra: true }),
   ])
-    assert.throws(() => decodeRunToolsPage(invalid, "1"));
+    assert.throws(() => decodeRunProcessPage(invalid, "1"));
   assert.deepEqual(
-    decodeRunToolsPage(page([], { state: "missing", total: "0" }), "0").tools,
+    decodeRunProcessPage(page([], { state: "missing", total: "0" }), "0")
+      .entries,
     [],
   );
+});
+
+test("process pages interleave thinking and tools with a single cursor", () => {
+  const block = {
+    kind: "thinking",
+    order: "3",
+    afterOutputCount: 1,
+    text: "safe",
+    redacted: true,
+    truncated: false,
+    elapsedMs: "12",
+  };
+  const records = [tool(2), block, tool(5, "running", { afterOutputCount: 2 })];
+  assert.deepEqual(
+    decodeRunProcessPage(page(records, { nextAfterOrder: "5" }), "1").entries,
+    records,
+  );
+  for (const invalid of [
+    { ...block, order: "2" },
+    { ...block, afterOutputCount: null },
+    { ...block, elapsedMs: 12 },
+    { ...block, transportTruncated: false },
+    { ...block, kind: "unknown" },
+  ])
+    assert.throws(() => decodeRunProcessPage(page([tool(2), invalid]), "1"));
 });
 
 function deferred() {
@@ -226,7 +253,7 @@ function hookProps(overrides = {}) {
     taskId: "1",
     runId: "1",
     securityEpoch: "1",
-    toolLog: { count: "2", revision: "4", runningName: null },
+    toolLog: { count: "2", revision: "4" },
     expanded: true,
     active: true,
     cache: undefined,
@@ -333,7 +360,7 @@ test("details show more records on request and retry a failed read", async () =>
   const { result } = renderRunTools(
     hookProps({
       loader,
-      toolLog: { count: "3", revision: "4", runningName: null },
+      toolLog: { count: "3", revision: "4" },
     }),
   );
   await waitFor(() => assert.equal(result.current.status, "ready"));

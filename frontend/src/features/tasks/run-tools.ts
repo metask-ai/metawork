@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type {
   RunToolLog,
-  RunToolsPage,
+  RunProcessPage,
   ToolView,
 } from "../../bridge/contracts.ts";
 
@@ -10,7 +10,7 @@ export type RunToolsLoader = (
   taskId: string,
   runId: string,
   afterOrder: string,
-) => Promise<RunToolsPage>;
+) => Promise<RunProcessPage>;
 
 /**
  * The pages of one Run read so far, in activity order. `nextAfterOrder` is
@@ -148,7 +148,9 @@ export class RunToolsCache {
           missing = true;
           break;
         }
-        pages.push(...page.tools);
+        pages.push(
+          ...page.entries.filter((entry): entry is ToolView => "id" in entry),
+        );
         next = page.nextAfterOrder;
         if (
           next === null ||

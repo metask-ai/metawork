@@ -184,7 +184,7 @@ function FeedbackDialog({
               request.task.id,
               (scope) => client.fetchSnapshot(scope),
               (taskId, runId, after) =>
-                client.readRunTools(taskId, runId, after),
+                client.readRunProcess(taskId, runId, after),
             )
           : null;
       const report: FeedbackReport = {

@@ -1,5 +1,5 @@
 import type {
-  RunToolsPage,
+  RunProcessPage,
   RunView,
   ToolView,
   ViewScope,
@@ -21,7 +21,7 @@ export type ToolReader = (
   taskId: string,
   runId: string,
   afterOrder: string,
-) => Promise<RunToolsPage>;
+) => Promise<RunProcessPage>;
 
 async function readTools(
   read: ToolReader,
@@ -33,7 +33,9 @@ async function readTools(
   for (;;) {
     const page = await read(taskId, runId, cursor);
     if (page.state === "missing") return tools;
-    tools.push(...page.tools);
+    tools.push(
+      ...page.entries.filter((entry): entry is ToolView => "id" in entry),
+    );
     if (page.nextAfterOrder === null) return tools;
     cursor = page.nextAfterOrder;
   }

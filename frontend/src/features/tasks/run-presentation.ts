@@ -149,7 +149,8 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
         (!responseVisible && !generatedVideoVisible)),
     runningToolName:
       activity?.kind === "executing_tools" && activity.inFlight === "1"
-        ? run.toolLog.runningName
+        ? (run.process.segments.find((s) => s.runningCount === 1)?.running
+            ?.kind ?? null)
         : null,
   };
 }

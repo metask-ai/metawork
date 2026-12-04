@@ -28,7 +28,7 @@ const file_action_timer_id: u64 = 0x4d574f55;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
 /// The identity fields and the success envelope fit in the remainder.
-const run_tools_page_bytes: usize = native_sdk.bridge.max_result_bytes - 4 * 1024;
+const run_process_page_bytes: usize = native_sdk.bridge.max_result_bytes - 4 * 1024;
 const max_preview_in_flight: usize = 8;
 const max_diff_in_flight: usize = 8;
 const max_attachment_in_flight: usize = 4;
@@ -622,7 +622,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[18] = .{ .name = commands.mcp_verify_add_http_draft, .context = self, .invoke_fn = verifyAndAddMcpHttpDraft };
         self.registered_async_handlers[19] = .{ .name = commands.media_preview, .context = self, .invoke_fn = mediaPreview };
         self.registered_async_handlers[20] = .{ .name = commands.add_project, .context = self, .invoke_fn = chooseWorkspace };
-        self.registered_async_handlers[21] = .{ .name = commands.read_run_tools, .context = self, .invoke_fn = readRunTools };
+        self.registered_async_handlers[21] = .{ .name = commands.read_run_process, .context = self, .invoke_fn = readRunProcess };
         self.registered_async_handlers[22] = .{ .name = commands.inbox_read_conversation, .context = self, .invoke_fn = readInboxConversation };
         self.registered_async_handlers[23] = .{ .name = commands.inbox_read_task, .context = self, .invoke_fn = readInboxTask };
         self.registered_async_handlers[24] = .{ .name = commands.inbox_open_file, .context = self, .invoke_fn = openInboxFile };
@@ -1718,7 +1718,7 @@ pub const Dispatcher = struct {
         return .{ .generation = generation, .preview_id = preview_id };
     }
 
-    fn readRunTools(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
+    fn readRunProcess(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         self.respondRunTools(invocation, responder) catch {
             // A malformed, stale or unauthorized request learns nothing about history.
@@ -1730,7 +1730,7 @@ pub const Dispatcher = struct {
     fn respondRunTools(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        var parsed = try handlers.parsePayload(handlers.RunToolsRequest, invocation.request.payload);
+        var parsed = try handlers.parsePayload(handlers.RunProcessRequest, invocation.request.payload);
         defer parsed.deinit();
         try self.requireWindow(invocation.source.window_id);
         if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
@@ -1745,13 +1745,13 @@ pub const Dispatcher = struct {
         const after_order = try handlers.parseWireId(parsed.value.afterOrder);
         if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        const page_buffer = try self.allocator.alloc(u8, run_tools_page_bytes);
+        const page_buffer = try self.allocator.alloc(u8, run_process_page_bytes);
         defer self.allocator.free(page_buffer);
-        const page = try control.writeToolPage(page_buffer, task_id, run_id, after_order);
+        const page = try control.writeProcessPage(page_buffer, task_id, run_id, after_order);
         const result = try self.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
         defer self.allocator.free(result);
         var writer = std.Io.Writer.fixed(result);
-        try writer.print("{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"{s}\",\"securityEpoch\":\"{d}\",\"revision\":\"{d}\",\"total\":\"{d}\",\"tools\":", .{
+        try writer.print("{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"{s}\",\"securityEpoch\":\"{d}\",\"revision\":\"{d}\",\"total\":\"{d}\",\"entries\":", .{
             generation,
             request_id,
             @tagName(page.state),
@@ -7711,9 +7711,9 @@ test "Tool page command answers the bound connection with one bounded page" {
             if (self.response) |bytes| std.testing.allocator.free(bytes);
         }
         fn invoke(self: *@This(), native: native_sdk.bridge.Dispatcher, payload: []const u8, window_id: u64) !void {
-            const handler = native.async_registry.find(commands.read_run_tools).?;
+            const handler = native.async_registry.find(commands.read_run_process).?;
             const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = window_id };
-            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "tools-test", .command = commands.read_run_tools, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "tools-test", .command = commands.read_run_process, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
         }
         fn result(self: *@This()) !std.json.Parsed(std.json.Value) {
             return std.json.parseFromSlice(std.json.Value, std.testing.allocator, self.response.?, .{});
@@ -7760,7 +7760,7 @@ test "Tool page command answers the bound connection with one bounded page" {
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&epoch, "{d}", .{control.projectionSecurityEpoch()}), value.get("securityEpoch").?.string);
         try std.testing.expectEqualStrings("1", value.get("total").?.string);
         try std.testing.expect(value.get("nextAfterOrder").? == .null);
-        const tools = value.get("tools").?.array.items;
+        const tools = value.get("entries").?.array.items;
         try std.testing.expectEqual(@as(usize, 1), tools.len);
         try std.testing.expectEqualStrings("file-3-1-1-1", tools[0].object.get("fileRefs").?.array.items[0].object.get("id").?.string);
     }
@@ -7783,7 +7783,7 @@ test "Tool page command answers the bound connection with one bounded page" {
         defer parsed.deinit();
         const value = parsed.value.object.get("result").?.object;
         try std.testing.expectEqualStrings("missing", value.get("state").?.string);
-        try std.testing.expectEqual(@as(usize, 0), value.get("tools").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 0), value.get("entries").?.array.items.len);
     }
     // Another window or a stale generation is not the bound connection.
     try capture.invoke(native, "{\"generation\":\"1\",\"requestId\":\"3\",\"taskId\":\"3\",\"runId\":\"7\",\"afterOrder\":\"0\"}", 4);

@@ -910,6 +910,7 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
 test("typed Bash presentation rejects contradictory or malformed detail", () => {
   const candidate = clone(fixture);
   const tool = {
+    afterOutputCount: 0,
     id: "bash-detail",
     order: "1",
     name: "Bash",
@@ -1009,6 +1010,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     const candidate = clone(fixture);
     candidate.tasks[0].runs[0].tools = [
       {
+        afterOutputCount: null,
         id: "tool-1",
         order: "1",
         name,
@@ -1034,6 +1036,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
   const mismatch = clone(fixture);
   mismatch.tasks[0].runs[0].tools = [
     {
+      afterOutputCount: null,
       id: "tool-1",
       order: "1",
       name: "Read",
@@ -1503,6 +1506,7 @@ test("file references expose only preview identity and presentation", () => {
   const referenced = clone(fixture);
   referenced.tasks[0].runs[0].tools = [
     {
+      afterOutputCount: null,
       id: "tool-1",
       order: "1",
       name: "Read",
@@ -3393,6 +3397,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
 
   // Tool records arrive in pages; the page decoder holds the record rules.
   const mismatchedToolFailure = {
+    afterOutputCount: 0,
     id: "tool-mismatch",
     order: "1",
     name: "Bash",
@@ -3690,6 +3695,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   );
 
   const firstDuplicateTool = {
+    afterOutputCount: null,
     id: "tool-1",
     order: "1",
     name: "Read",
@@ -4485,6 +4491,7 @@ test("presentation anchors are strict and lossless for both messages and generat
     presentationOrder: "18446744073709551614",
   };
   const tool = {
+    afterOutputCount: null,
     id: "tool-1",
     order: "1",
     name: "Read",

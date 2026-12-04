@@ -548,6 +548,7 @@ export type ToolPresentation =
       } | null;
     };
 export type ToolView = {
+  afterOutputCount: number | null;
   bash: {
     command: string | null;
     description: string | null;
@@ -582,7 +583,55 @@ export type ToolView = {
 export type RunToolLog = {
   count: string;
   revision: string;
-  runningName: string | null;
+};
+export const processToolKinds = [
+  "read",
+  "write",
+  "edit",
+  "glob",
+  "grep",
+  "bash",
+  "bash_output",
+  "kill_shell",
+  "web_search",
+  "web_fetch",
+  "view_image",
+  "generate_image",
+  "generate_video",
+  "deliver_file",
+  "skill",
+  "mcp",
+  "other",
+] as const;
+export type ProcessToolKind = (typeof processToolKinds)[number];
+export type RunProcess = {
+  revision: string;
+  segments: {
+    afterOutputCount: number;
+    firstOrder: string;
+    lastOrder: string;
+    tools: Partial<Record<ProcessToolKind, number>>;
+    failed: number;
+    thinking: number;
+    runningCount: number;
+    running: {
+      order: string;
+      kind: ProcessToolKind;
+      target: string;
+      startedAtMs: string | null;
+    } | null;
+  }[];
+  thinkingLive?: { order: string; tail: string; startedAtMs: string | null };
+};
+export type ThinkingView = {
+  kind: "thinking";
+  order: string;
+  afterOutputCount: number;
+  text: string;
+  truncated: boolean;
+  redacted: boolean;
+  elapsedMs: string | null;
+  transportTruncated?: true;
 };
 /**
  * Range pages only. `media` holds every Host-generated image and video;
@@ -594,14 +643,14 @@ export type RunFileReferences = {
   links: FileReferenceView[];
   linksComplete: boolean;
 };
-export type RunToolsPage = {
+export type RunProcessPage = {
   generation: string;
   requestId: string;
   state: "ready" | "missing";
   securityEpoch: string;
   revision: string;
   total: string;
-  tools: ToolView[];
+  entries: (ToolView | ThinkingView)[];
   nextAfterOrder: string | null;
 };
 export type RunPhase =
@@ -1116,6 +1165,7 @@ export type RunView = {
     cacheCreation: string;
   };
   toolLog: RunToolLog;
+  process: RunProcess;
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
   outputs: DeliveredOutputView[];
