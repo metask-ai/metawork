@@ -1,3 +1,4 @@
+import { sameSnapshotValue } from "./snapshot-value.ts";
 import type { WorkbenchSnapshot } from "../bridge/contracts.ts";
 import { emptyViewVersions, initialViewScope } from "../bridge/contracts.ts";
 import { selectableTask } from "./task-visibility.ts";
@@ -196,6 +197,11 @@ export const initialWorkbenchState: WorkbenchState = {
   draftOpen: false,
   draftProjectId: null,
 };
+function reuseSnapshotValue<T>(previous: T | undefined, received: T): T {
+  return previous !== undefined && sameSnapshotValue(previous, received)
+    ? previous
+    : received;
+}
 export function workbenchReducer(
   state: WorkbenchState,
   action: WorkbenchAction,
@@ -255,6 +261,7 @@ export function workbenchReducer(
     // Retain only explicitly fetched Runs of this Task. Current header and
     // current Run always come from this commit, including during history reads.
     const previous =
+      state.snapshot.taskPage?.task.id === page.task.id &&
       state.snapshot.securityEpoch === snapshot.securityEpoch &&
       state.snapshot.historyEpoch === snapshot.historyEpoch
         ? state.snapshot.tasks.find((task) => task.id === page.task.id)
@@ -275,15 +282,35 @@ export function workbenchReducer(
         .filter((run) => confirmed.has(run.id))
         .map((run) => [run.id, run]),
     );
-    for (const run of snapshot.historyPage?.runs ?? []) runs.set(run.id, run);
-    for (const run of page.task.runs) runs.set(run.id, run);
+    for (const run of [
+      ...(snapshot.historyPage?.runs ?? []),
+      ...page.task.runs,
+    ]) {
+      // A confirmed version may still have freshly sampled elapsed time,
+      // Task-wide edit admission or file availability on a fetched page.
+      if (!sameSnapshotValue(runs.get(run.id), run)) runs.set(run.id, run);
+    }
     let first = page.runManifest.length;
     while (first > 0 && runs.has(page.runManifest[first - 1]!.id)) first--;
     snapshot = {
       ...snapshot,
+      // The context block is decoded again even when its installation cards
+      // haven't changed. Keep their render callback stable on Run-only updates.
+      mcpInstallation: reuseSnapshotValue(
+        previous && state.snapshot.mcpInstallation,
+        snapshot.mcpInstallation,
+      ),
       tasks: [
         {
           ...page.task,
+          inputSubmissions: reuseSnapshotValue(
+            previous?.inputSubmissions,
+            page.task.inputSubmissions,
+          ),
+          uiHistory: reuseSnapshotValue(
+            previous?.uiHistory,
+            page.task.uiHistory,
+          ),
           runs: page.runManifest.slice(first).map((run) => runs.get(run.id)!),
         },
       ],

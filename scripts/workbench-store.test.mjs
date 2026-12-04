@@ -419,6 +419,16 @@ test("loaded history survives streaming only while Host confirms its exact Run c
   );
   const streamed = accept(loaded, page({ history: false }));
   assert.equal(streamed.snapshot.tasks[0].runs[0], older);
+  // Returning the same version on the current page can still refresh
+  // Task-wide permissions, file availability or the live elapsed time.
+  const fresh = page({ history: false });
+  fresh.taskPage.task.runs = [structuredClone(latest)];
+  assert.equal(accept(loaded, fresh).snapshot.tasks[0].runs[1], latest);
+  fresh.taskPage.task.runs = [{ ...latest, editAdmitted: true }];
+  assert.equal(
+    accept(loaded, fresh).snapshot.tasks[0].runs[1].editAdmitted,
+    true,
+  );
   for (const changed of [
     { historyEpoch: "2" },
     { securityEpoch: "2" },

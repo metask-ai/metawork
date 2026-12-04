@@ -6,7 +6,8 @@
 //   $env:METAWORK_STREAMING_TIMING_ONLY = '1'
 //   $env:METAWORK_STREAMING_TIMING_ROUNDS = '3'
 //   node scripts/run-agentcore-vertical-windows.mjs
-// Set METAWORK_STREAMING_TIMING_ROUNDS to '1' for a single A/B/C review round.
+// Set METAWORK_STREAMING_TIMING_ROUNDS to '1' for a single review round.
+// METAWORK_STREAMING_TIMING_HISTORY_ONLY=1 measures just the B/C/D tables.
 //
 // macOS one-round self-check, from a clean checkout:
 //   npm ci
@@ -72,9 +73,20 @@ const mixed = Array.from({ length: 450 }, (_, index) =>
   .join("")
   .slice(0, 32_768);
 const cases = [
-  { id: "table", text: table, loadedRuns: 0 },
-  { id: "mixed", text: mixed, loadedRuns: 0 },
-  { id: "history-table", text: table, loadedRuns: historyRunCount },
+  { id: "table", text: table, historyRuns: 0, loadedRuns: 0 },
+  { id: "mixed", text: mixed, historyRuns: 0, loadedRuns: 0 },
+  {
+    id: "history-table",
+    text: table,
+    historyRuns: historyRunCount,
+    loadedRuns: historyRunCount,
+  },
+  {
+    id: "latest-page-table",
+    text: table,
+    historyRuns: historyRunCount,
+    loadedRuns: 4,
+  },
 ];
 
 async function git(cwd, ...args) {
@@ -181,7 +193,7 @@ function prepareResponses(selectedCases, textSse, textSseFromChunks) {
           sent.push(performance.timeOrigin + performance.now());
       },
     };
-    const history = Array.from({ length: scenario.loadedRuns }, (_, index) =>
+    const history = Array.from({ length: scenario.historyRuns }, (_, index) =>
       textSse(`history-${index + 1}`, mixed.slice(0, historyCharacters)),
     );
     return { sent, responses: [...history, streaming] };
@@ -299,7 +311,11 @@ async function launch({
       stageAgentCoreRuntimeAssets(bundle, fixture),
       stageRenderer(renderer.dist, join(fixture, "frontend", "dist"), probe, {
         receipt: `http://127.0.0.1:${server.address().port}${receiptPath}`,
-        cases: selectedCases.map(({ id, loadedRuns }) => ({ id, loadedRuns })),
+        cases: selectedCases.map(({ id, historyRuns, loadedRuns }) => ({
+          id,
+          historyRuns,
+          loadedRuns,
+        })),
       }),
     ]);
     const env = { ...process.env };
@@ -406,7 +422,9 @@ function summarize(scenario, sample, sent) {
   });
   return {
     input: scenario.id === "mixed" ? "mixed" : "table",
+    historyRuns: scenario.historyRuns,
     loadedRuns: sample.loadedRuns,
+    pagingMs: sample.pagingMs,
     front,
     back,
   };
@@ -422,41 +440,48 @@ function median(values) {
 }
 
 function summarizeRounds(rounds) {
-  return rounds[0].cases.map(({ group, input, loadedRuns }, index) => {
-    const selected = rounds.map((round) => round.cases[index]);
-    const halfMedian = (half) =>
-      Object.fromEntries(
-        ["frames", "duplicateTimestampPairs", "p95Ms", "maxMs"].map(
-          (metric) => [
-            metric,
-            median(selected.map((sample) => sample[half][metric])),
-          ],
-        ),
-      );
-    return {
-      group,
-      input,
-      loadedRuns,
-      front: halfMedian("front"),
-      back: halfMedian("back"),
-    };
-  });
+  return rounds[0].cases.map(
+    ({ group, input, historyRuns, loadedRuns }, index) => {
+      const selected = rounds.map((round) => round.cases[index]);
+      const halfMedian = (half) =>
+        Object.fromEntries(
+          ["frames", "duplicateTimestampPairs", "p95Ms", "maxMs"].map(
+            (metric) => [
+              metric,
+              median(selected.map((sample) => sample[half][metric])),
+            ],
+          ),
+        );
+      return {
+        group,
+        input,
+        historyRuns,
+        loadedRuns,
+        pagingMs:
+          selected[0].pagingMs === null
+            ? null
+            : median(selected.map((sample) => sample.pagingMs)),
+        front: halfMedian("front"),
+        back: halfMedian("back"),
+      };
+    },
+  );
 }
 
 function printTable(rounds, medians) {
   console.log(
-    "| Round | Group | Input | Loaded Runs | Front frames | Front P95 (ms) | Front max (ms) | Back frames | Back P95 (ms) | Back max (ms) |",
+    "| Round | Group | Input | Loaded Runs | Front frames | Front P95 (ms) | Front max (ms) | Back frames | Back P95 (ms) | Back max (ms) | Paging (ms) |",
   );
   console.log(
-    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   );
   for (const { number, cases } of [
     ...rounds,
     { number: "Median", cases: medians },
   ])
-    for (const { group, input, loadedRuns, front, back } of cases)
+    for (const { group, input, loadedRuns, front, back, pagingMs } of cases)
       console.log(
-        `| ${number} | ${group} | ${input} | ${loadedRuns} | ${front.frames} | ${front.p95Ms.toFixed(2)} | ${front.maxMs.toFixed(2)} | ${back.frames} | ${back.p95Ms.toFixed(2)} | ${back.maxMs.toFixed(2)} |`,
+        `| ${number} | ${group} | ${input} | ${loadedRuns} | ${front.frames} | ${front.p95Ms.toFixed(2)} | ${front.maxMs.toFixed(2)} | ${back.frames} | ${back.p95Ms.toFixed(2)} | ${back.maxMs.toFixed(2)} | ${pagingMs?.toFixed(0) ?? "—"} |`,
       );
 }
 
@@ -508,17 +533,21 @@ export async function runStreamingTimingVertical({
     join(cache, "streaming-timing-baseline-"),
   );
   try {
-    const { dist: baselineDist, ...baselineSource } = await buildBaseline(
-      root,
-      baselineDirectory,
-      sourceCommit,
-    );
+    const historyOnly =
+      process.env.METAWORK_STREAMING_TIMING_HISTORY_ONLY === "1";
+    const baseline = historyOnly
+      ? null
+      : await buildBaseline(root, baselineDirectory, sourceCommit);
     const probe = await buildProbe(root);
     const rounds = [];
     for (let number = 1; number <= roundCount; number++) {
       const results = [];
-      for (const group of ["A", "B"]) {
-        const selectedCases = group === "A" ? cases.slice(0, 2) : cases;
+      for (const [group, selectedCases] of [
+        ...(historyOnly ? [] : [["A", cases.slice(0, 2)]]),
+        ["B", cases.slice(0, historyOnly ? 1 : 2)],
+        ["C", [cases[2]]],
+        ["D", [cases[3]]],
+      ]) {
         const { streams, responses } = prepareResponses(
           selectedCases,
           textSse,
@@ -533,13 +562,13 @@ export async function runStreamingTimingVertical({
           probe,
           selectedCases,
           provider,
-          renderer: { dist: group === "A" ? baselineDist : currentDist },
+          renderer: { dist: group === "A" ? baseline.dist : currentDist },
         });
         assert.equal(provider.served, responses.length);
         assert.equal(samples.length, selectedCases.length);
         for (const [index, scenario] of selectedCases.entries()) {
           results.push({
-            group: scenario.loadedRuns ? "C" : group,
+            group,
             ...summarize(scenario, samples[index], streams[index].sent),
           });
         }
@@ -557,9 +586,12 @@ export async function runStreamingTimingVertical({
       },
       host,
       renderers: {
-        A: baselineSource,
+        ...(baseline && {
+          A: { sourceCommit, sourceTree: baseline.sourceTree, revertedMerge },
+        }),
         B: { sourceCommit },
         C: { sourceCommit },
+        D: { sourceCommit },
       },
       provider: { chunkCharacters, chunkIntervalMs },
       startedAt: stamp,

@@ -96,6 +96,18 @@ for (const [index, loss] of losses.entries()) {
     index === 0 ? (process.platform === "win32" ? 1 : 9) : 0,
   );
 }
+const completed = ui.find(
+  (r) => r.event === "run.finished" && r.fields.outcome === "completed",
+);
+assert(completed);
+const started = ui.find(
+  (r) =>
+    r.event === "run.started" &&
+    r.fields.task_id === completed.fields.task_id &&
+    r.fields.run_id === completed.fields.run_id,
+);
+assert(started && started.seq < completed.seq);
+assert.equal(started.fields.process_number, 1);
 assert(
   execution.some(
     (r) =>

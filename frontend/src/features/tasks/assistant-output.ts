@@ -1,3 +1,4 @@
+import { sameSnapshotValue } from "../../workbench/snapshot-value.ts";
 import type {
   AdditionalInputView,
   DeliveredOutputView,
@@ -5,6 +6,7 @@ import type {
   WaitingInputView,
   FileReferenceView,
   TaskView,
+  RunView,
 } from "../../bridge/contracts.ts";
 import { deriveRunPresentation } from "./run-presentation.ts";
 import { transferredRunIds } from "../../workbench/run-input.ts";
@@ -19,6 +21,25 @@ export type AssistantOutputPart = {
   disposition: AssistantOutputDisposition;
 };
 
+type ReadingInputRun = Pick<
+  RunView,
+  "id" | "input" | "submission" | "submittedAtUnixMs" | "editAdmitted"
+> & { hasAdditionalInputs: boolean };
+export function readingInputRun(run: RunView): ReadingInputRun {
+  const { id, input, submission, submittedAtUnixMs, editAdmitted } = run;
+  return {
+    id,
+    input,
+    submission,
+    submittedAtUnixMs,
+    editAdmitted,
+    hasAdditionalInputs: run.additionalInputs.length > 0,
+  };
+}
+export type ReadingSubmission = WaitingInputView & {
+  executed?: ReadingInputRun;
+};
+
 export type RunReadingEntry =
   | {
       kind: "assistant";
@@ -27,7 +48,7 @@ export type RunReadingEntry =
       redacted: boolean;
     }
   | { kind: "input"; identity: string; input: AdditionalInputView }
-  | { kind: "submission"; identity: string; input: WaitingInputView }
+  | { kind: "submission"; identity: string; input: ReadingSubmission }
   | { kind: "image"; identity: string; reference: FileReferenceView }
   | { kind: "video"; identity: string; reference: FileReferenceView }
   | { kind: "files"; identity: string; outputs: DeliveredOutputView[] }
@@ -72,10 +93,79 @@ function maxOrder(current: bigint, value: string | null | undefined) {
   return value && BigInt(value) > current ? BigInt(value) : current;
 }
 
+function runPlan(
+  run: RunView,
+  submissions: readonly ReadingSubmission[],
+  local: readonly LocalReadingInput[],
+  showRoot: boolean,
+) {
+  const presentation = deriveRunPresentation(run);
+  const entries = deriveRunReadingFlow(
+    run.id,
+    run.output,
+    run.additionalInputs,
+    submissions,
+    run.fileReferences?.media ?? [],
+    local,
+  );
+  const boundary = presentation.active
+    ? entries.length
+    : entries.reduce(
+        (last, entry, index) =>
+          entry.kind === "assistant" ||
+          entry.kind === "image" ||
+          entry.kind === "video"
+            ? index + 1
+            : last,
+        0,
+      );
+  const outputs = undisplayedOutputs(run.outputs, entries);
+  entries.splice(
+    boundary,
+    0,
+    ...(outputs.length > 0
+      ? [{ kind: "files" as const, identity: `${run.id}:files`, outputs }]
+      : []),
+    { kind: "supplement", identity: `${run.id}:supplement` },
+  );
+  return { run, presentation, entries, showRoot, submissions, local };
+}
+
+export type RunReadingPlan = ReturnType<typeof runPlan>;
+export type ReadingPlanCache = WeakMap<RunView, RunReadingPlan>;
+
+function sameMembers<T>(
+  left: readonly T[],
+  right: readonly T[],
+  equal: (a: T, b: T) => boolean = Object.is,
+) {
+  return (
+    left.length === right.length &&
+    left.every((item, index) => equal(item, right[index]!))
+  );
+}
+function groupAtRun<T>(
+  items: readonly T[],
+  anchor: (item: T) => string | null,
+) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = anchor(item);
+    if (key === null) continue;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
+}
+const noSubmissions: readonly ReadingSubmission[] = [];
+const noLocal: readonly LocalReadingInput[] = [];
+
 /** Range association never hides a root unless another visible entry owns it. */
 export function deriveTaskReadingPlan(
   task: TaskView,
   local: readonly LocalReadingInput[] = [],
+  cache?: ReadingPlanCache,
 ) {
   const ids = new Set(task.runs.map((run) => run.id));
   const transferred = transferredRunIds(task.runs);
@@ -89,7 +179,7 @@ export function deriveTaskReadingPlan(
       run.submission ? [run.submission.operationId] : [],
     ),
   );
-  const submissions = [
+  const submissions: ReadingSubmission[] = [
     ...task.inputSubmissions.filter(
       (input) =>
         !rootOperations.has(input.submission.operationId) &&
@@ -101,6 +191,7 @@ export function deriveTaskReadingPlan(
       !additional.has(run.submission.operationId)
         ? [
             {
+              executed: readingInputRun(run),
               submission: run.submission,
               input: run.input,
               state: "interrupted" as const,
@@ -154,51 +245,34 @@ export function deriveTaskReadingPlan(
         before.push(entry);
       else after.push(entry);
     }
+  const byRun = groupAtRun(
+    submissions,
+    (input) => input.submission.anchorRunId,
+  );
+  const localByRun = groupAtRun(
+    pending,
+    (input) => input.anchor.anchorRunId ?? task.runs[0]?.id ?? null,
+  );
   const runs = task.runs.map((run) => {
-    const presentation = deriveRunPresentation(run);
-    const entries = deriveRunReadingFlow(
-      run.id,
-      run.output,
-      run.additionalInputs,
-      submissions.filter((input) => input.submission.anchorRunId === run.id),
-      run.fileReferences?.media ?? [],
-      pending.filter(
-        (input) =>
-          input.anchor.anchorRunId === run.id ||
-          (input.anchor.anchorRunId === null && run === task.runs[0]),
-      ),
-    );
-    const boundary = presentation.active
-      ? entries.length
-      : entries.reduce(
-          (last, entry, index) =>
-            entry.kind === "assistant" ||
-            entry.kind === "image" ||
-            entry.kind === "video"
-              ? index + 1
-              : last,
-          0,
-        );
-    const outputs = undisplayedOutputs(run.outputs, entries);
-    entries.splice(
-      boundary,
-      0,
-      ...(outputs.length > 0
-        ? [{ kind: "files" as const, identity: `${run.id}:files`, outputs }]
-        : []),
-      { kind: "supplement", identity: `${run.id}:supplement` },
-    );
-    return {
-      run,
-      presentation,
-      entries,
-      showRoot:
-        !transferred.has(run.id) &&
-        !(run.submission && additional.has(run.submission.operationId)) &&
-        !(run.submission?.anchorRunId && ids.has(run.submission.anchorRunId)),
-    };
+    const anchored = byRun.get(run.id) ?? noSubmissions;
+    const localInputs = localByRun.get(run.id) ?? noLocal;
+    const showRoot =
+      !transferred.has(run.id) &&
+      !(run.submission && additional.has(run.submission.operationId)) &&
+      !(run.submission?.anchorRunId && ids.has(run.submission.anchorRunId));
+    const previous = cache?.get(run);
+    if (
+      previous &&
+      previous.showRoot === showRoot &&
+      sameMembers(previous.submissions, anchored, sameSnapshotValue) &&
+      sameMembers(previous.local, localInputs)
+    )
+      return previous;
+    const next = runPlan(run, anchored, localInputs, showRoot);
+    cache?.set(run, next);
+    return next;
   });
-  return { task, before, runs, after };
+  return { before, runs, after, transferred };
 }
 
 /**

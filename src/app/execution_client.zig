@@ -121,6 +121,12 @@ const Allocating = Error || std.mem.Allocator.Error;
 /// dead process handed out are never handed out again.
 pub const generation_span = execution_host.generation_span;
 
+/// Identify the producer even after its process has been replaced.
+pub fn processNumberForSession(session_id: u64) ?u32 {
+    if (session_id == 0) return null;
+    return std.math.cast(u32, execution_host.processNumber(session_id));
+}
+
 /// The UI pump's limits: the in-process defaults, with each Session allowed
 /// the whole pump, because the credit is granted for the pump as a whole.
 fn pumpLimits(session_slots: usize) event_pump.Limits {

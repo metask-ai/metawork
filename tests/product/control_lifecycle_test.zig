@@ -2148,6 +2148,55 @@ const TaskModelsVault = struct {
     }
 };
 
+test "run.started omits credential-shaped model IDs and keeps qualified model IDs" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.started" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, configuration);
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(root, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try std.testing.expect(control.createCustomProviderWithCredential("fixture-key", .{
+        .display_name = "Fixture",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://fixture.example.com/v1/responses",
+    }).accepted);
+    const workspace = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(workspace);
+    const secret = "sk-private-log-sentinel";
+    const safe_model = "openai/gpt-4.1";
+    for ([_][]const u8{ "vendor/" ++ secret, safe_model }, 0..) |model_id, i| {
+        const probe = try configureTaskRebindModel(&control, model_id);
+        const ready = control.modelsView().custom_providers[0];
+        const task_id = try control.createTaskInWorkspace(workspace, epoch, .{
+            .target = probe.model,
+            .expected_source_generation = ready.source_generation,
+            .expected_catalog_generation = ready.catalog_generation,
+        }, null, null, .{ .interactive = .manual });
+        const run_id = try runPreparedTask(&control, task_id, .{ .text = "private-log-sentinel input" });
+        try std.testing.expectEqualStrings(model_id, control.testTaskConst(task_id).?.durable.runs[0].?.execution_model);
+        try std.testing.expectEqual(i + 1, records.count);
+        const expected_model: ?struct { id: []const u8, protocol: []const u8 } = if (std.mem.eql(u8, model_id, safe_model))
+            .{ .id = safe_model, .protocol = "openai_responses" }
+        else
+            null;
+        try std.testing.expect(std.mem.indexOf(u8, records.entries[i].fields.json(), secret) == null);
+        try records.expect(i, .@"run.started", .info, .{ .task_id = task_id, .run_id = run_id, .model = expected_model, .source = "custom_provider", .entry = "text", .permission_profile = "approval_required" });
+    }
+}
+
 test "new Task model selection uses the full custom connection with or without a default" {
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});
@@ -7427,6 +7476,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
+    var records: product_control.TestSupport.RunLog = .{};
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -7440,6 +7490,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         },
         .{
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+            .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
             .task_persistence = task_persistence.capability(),
@@ -7470,6 +7521,12 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         error.QueueFull,
         workbench.runScheduledTaskNow(schedule_id, 1),
     );
+    try std.testing.expectEqual(4, records.count);
+    for ([_]u64{ running_task, queued_task, 3 }, 0..) |id, i| {
+        const run = &workbench.testTask(id).?.durable.runs[0].?;
+        try records.expect(i, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
+    }
+    try records.expect(3, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
@@ -7855,6 +7912,43 @@ test "asynchronous Task deletion commit failure retains an unarchived record" {
     );
 }
 
+test "run.stop_requested is absent when deleting a Task whose last Run completed" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .outcome = "completed", .interruption = "none" });
+
+    records.only = .@"run.stop_requested";
+    records.count = 0;
+    try scenario.control.deleteTask(scenario.task_id);
+    try waitTaskDeleted(&scenario.control, scenario.task_id);
+    try std.testing.expectEqual(0, records.count);
+}
+
+test "run.stop_requested records the first reason once for a running Run" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    try std.testing.expectEqual(.running, task_state.runPhase(&task.durable.runs[0].?));
+    try scenario.control.cancel(scenario.task_id, run_id);
+    try scenario.control.cancel(scenario.task_id, run_id);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .reason = "user_cancel" });
+    try std.testing.expect(std.mem.indexOf(u8, records.entries[0].fields.json(), "\"origin\"") == null);
+}
+
 test "Task deletion releases an idle Session without blocking the caller" {
     fake_core.reset();
     fake_core.setNextPlan(.controlled);
@@ -7892,18 +7986,21 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
-    }, productControlConfiguration());
+    }, configuration);
     defer workbench.deinit();
     try installControlExecution(&workbench);
 
     const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
     const workspace_id = try workbench.taskWorkspaceId(task_id);
-    _ = try runPreparedTask(
+    const run_id = try runPreparedTask(
         &workbench,
         task_id,
         .{ .text = "stop when the workspace is removed" },
@@ -7912,6 +8009,8 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
 
     try workbench.removeWorkspace(workspace_id);
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"interrupted\"");
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = task_id, .run_id = run_id, .reason = "session_close" });
     try waitControlSnapshot(&workbench, "\"lifecycle\":\"open\"");
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
@@ -11235,6 +11334,26 @@ fn expectFakeConversation(index: usize, message_count: usize) !void {
     try std.testing.expectEqual(message_count, session.message_count);
 }
 
+test "a refused edit logs the recorded rewind position without the edited text" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.rewind_position_rejected" };
+    var config = productControlConfiguration();
+    config.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(config, 2, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+
+    fake_core.forceNextRewindStatus(wire.STATUS_NOT_USER_MESSAGE);
+    const result = try scenario.control.editTaskInput("edit-refused", scenario.task_id, run_id, .{ .text = "private-log-sentinel" });
+    try std.testing.expectEqual(.accepted, result.outcome);
+    try std.testing.expectEqual(.rewind_position_rejected, findSubmission(task, "edit-refused").?.reason.?);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.rewind_position_rejected", .@"error", .{ .task_id = scenario.task_id, .position = 1, .refusal = "not_user_message", .source = "core", .origin = "internal", .message_count = 2, .compact_boundary = 0 });
+}
+
 test "an edited message rewinds the Conversation and reruns in its place" {
     const scenario = try ReviewScenario.initForInput(.controlled);
     defer scenario.deinit();
@@ -13413,6 +13532,8 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     try files.tmp.dir.createDirPath(std.testing.io, InstructionFiles.global_path);
     try files.write(InstructionFiles.project_path, "caf\xe9");
     var configuration = productControlConfiguration();
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.instructions_update_failed" };
+    configuration.log_sink = records.sink();
     configuration.directories.canonical_user_home = files.home;
     var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
@@ -13455,6 +13576,8 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
     fake_core.unlock();
     const failed = try runInstructionTurn(&workbench, task_id, "update failed");
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.instructions_update_failed", .warn, .{ .task_id = task_id, .origin = "internal", .@"error" = "InstructionsUpdateFailed" });
     try std.testing.expectEqual(task_state.product_instructions.State.update_failed, failed.instructions.?.global.state);
     try std.testing.expectEqual(task_state.product_instructions.State.not_installed, failed.instructions.?.project.?.state);
     try std.testing.expect(std.meta.eql(kept, instructionProfile()));

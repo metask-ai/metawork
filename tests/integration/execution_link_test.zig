@@ -554,16 +554,43 @@ test "a peer built from other sources is refused, and does not keep running" {
     try std.testing.expect(again != null);
 }
 
+// Events can arrive from either the owner thread or a process observer.
+const EventRecorder = struct {
+    event: log.Event,
+    mutex: std.Io.Mutex = .init,
+    observed: Observation = .{},
+
+    const Observation = struct {
+        count: usize = 0,
+        level: log.Level = undefined,
+        fields: log.Fields = undefined,
+    };
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        const self: *EventRecorder = @ptrCast(@alignCast(context));
+        if (event != self.event) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.observed = .{ .count = self.observed.count + 1, .level = level, .fields = fields.* };
+    }
+
+    fn snapshot(self: *EventRecorder) Observation {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.observed;
+    }
+};
+
 test "the execution owner records the identity mismatch of a replaced binary" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
-    var capture: log.TestCapture = .{ .event = .@"execution.start_failed" };
+    var capture: EventRecorder = .{ .event = .@"execution.start_failed" };
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{fixture}, fixture_message_limits, null);
     defer owner.deinit();
     owner.options.identity.version = "replaced";
-    owner.options.log_sink = capture.sink();
+    owner.options.log_sink = log.testing.sink(&capture, EventRecorder.collect);
     try std.testing.expectError(error.DependencyUnreachable, owner.runtimePort().querySkillCatalog(.{
         .canonical_user_home = ".",
         .target = .management,
@@ -786,8 +813,8 @@ test "a Run crosses into the execution process and its events arrive ahead of it
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--text-events", "--slow-events" }, fixture_message_limits, null);
-    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
-    owner.options.log_sink = losses.sink();
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
+    owner.options.log_sink = log.testing.sink(&losses, EventRecorder.collect);
     defer owner.deinit();
     {
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
@@ -977,7 +1004,7 @@ test "a Skill selected with attachments crosses into the execution process as th
     }
 }
 
-fn expectLoss(capture: *log.TestCapture, level: log.Level, reason: []const u8, deadline_ms: ?i64) !void {
+fn expectLoss(capture: *EventRecorder, level: log.Level, reason: []const u8, deadline_ms: ?i64) !void {
     const observation = capture.snapshot();
     try std.testing.expectEqual(1, observation.count);
     try std.testing.expectEqual(level, observation.level);
@@ -1011,11 +1038,11 @@ test "a refused outbound call and an oversized inbound response record distinct 
 
     for ([_]enum { call_failed, protocol_violation }{ .call_failed, .protocol_violation }) |reason| {
         var wake: Wake = .{};
-        var losses: log.TestCapture = .{ .event = .@"execution.lost" };
+        var losses: EventRecorder = .{ .event = .@"execution.lost" };
         var owner: execution_client.Owner = undefined;
         try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
         defer owner.deinit();
-        owner.options.log_sink = losses.sink();
+        owner.options.log_sink = log.testing.sink(&losses, EventRecorder.collect);
         switch (reason) {
             .call_failed => owner.options.queue_limits.data_bytes = 1,
             .protocol_violation => owner.options.message_limits.response = 1,
@@ -1035,8 +1062,8 @@ test "a process killed under a running Task leaves Product up and the cut Run in
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--hold-runs" }, fixture_message_limits, null);
-    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
-    owner.options.log_sink = losses.sink();
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
+    owner.options.log_sink = log.testing.sink(&losses, EventRecorder.collect);
     defer owner.deinit();
     {
         var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
@@ -1212,6 +1239,8 @@ fn restartWithLogging(launch: @import("app_logging").Launch) !void {
     defer history.deinit();
     {
         var configuration = lifecycle.productControlConfiguration();
+        configuration.log_sink = @import("app_logging").sink();
+        configuration.process_number_for_session = execution_client.processNumberForSession;
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
         configuration.task_persistence = history.capability();
         configuration.directories.canonical_user_home = home;
@@ -1366,7 +1395,7 @@ test "a responsive execution process survives a two-hour jump before its next he
             resumed.store(true, .release);
         }
     };
-    var gaps: log.TestCapture = .{ .event = .@"app.timer_gap" };
+    var gaps: EventRecorder = .{ .event = .@"app.timer_gap" };
     var vtable = io.vtable.*;
     vtable.now = Clock.now;
     const fixture = try fixturePath();
@@ -1379,7 +1408,7 @@ test "a responsive execution process survives a two-hour jump before its next he
         .queue_limits = .{},
         .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
         .wake = wake.notifier(),
-        .log_sink = gaps.sink(),
+        .log_sink = log.testing.sink(&gaps, EventRecorder.collect),
         .after_start = .{ .context = null, .call_fn = Clock.jump },
     });
     defer owner.deinit();
@@ -1417,7 +1446,7 @@ test "a process that stops answering is given up within the deadline, and a call
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
-    var losses: log.TestCapture = .{ .event = .@"execution.lost" };
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
     const deadline_ms: u64 = 300;
     try owner.init(io, allocator, .{
         .identity = matching_identity,
@@ -1426,7 +1455,7 @@ test "a process that stops answering is given up within the deadline, and a call
         .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
         .wake = wake.notifier(),
         .heartbeat_interval_ms = 50,
-        .log_sink = losses.sink(),
+        .log_sink = log.testing.sink(&losses, EventRecorder.collect),
         .heartbeat_deadline_ms = deadline_ms,
     });
     defer owner.deinit();
@@ -1630,8 +1659,8 @@ test "a process that dies on every start is not started again on every ask" {
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--no-runtime" }, fixture_message_limits, null);
-    var holds: log.TestCapture = .{ .event = .@"execution.start_held" };
-    owner.options.log_sink = holds.sink();
+    var holds: EventRecorder = .{ .event = .@"execution.start_held" };
+    owner.options.log_sink = log.testing.sink(&holds, EventRecorder.collect);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
