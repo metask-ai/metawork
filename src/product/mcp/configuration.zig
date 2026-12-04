@@ -3079,6 +3079,22 @@ pub const ManagementPort = struct {
         self: *ManagementPort,
         replacement: std.json.Parsed(RegistryWire),
     ) void {
+        if (self.coordinator.log_sink) |sink| {
+            const before = if (self.desired) |registry| registry.value.servers else &.{};
+            const after = replacement.value.servers;
+            for (after) |server| {
+                const fields = .{ .mcp_server_id = log.OpaqueId.mcpServer(server.id) };
+                if (findServer(before, server.id)) |old| {
+                    if (serverEnabled(old) == serverEnabled(server)) continue;
+                    if (serverEnabled(server))
+                        sink.record(.info, .@"mcp.server_enabled", fields)
+                    else
+                        sink.record(.info, .@"mcp.server_disabled", fields);
+                } else sink.record(.info, .@"mcp.server_added", fields);
+            }
+            for (before) |server| if (findServer(after, server.id) == null)
+                sink.record(.info, .@"mcp.server_removed", .{ .mcp_server_id = log.OpaqueId.mcpServer(server.id) });
+        }
         self.oauth_schedule.reconcile(replacement.value);
         if (self.desired) |*registry| registry.deinit();
         self.desired = replacement;
@@ -7795,6 +7811,8 @@ test "typed management creates approved enabled servers with an empty allowlist"
         },
         .unchanged, .rejected => return error.TestUnexpectedResult,
     }
+    var records: log.testing.Records = .{};
+    management.coordinator.log_sink = records.sink();
     var preparation = try management.prepareCreateHttpServer(0, .{
         .display_name = "Remote",
         .url = "https://mcp.example.test/rpc",
@@ -7827,6 +7845,20 @@ test "typed management creates approved enabled servers with an empty allowlist"
     }
     try std.testing.expectEqual(@as(usize, 1), fake.registry_commits);
     try std.testing.expectEqual(@as(?u64, 1), management.inspect().desired_generation);
+    const id = "mcp-abababababababababab";
+    try records.expect(0, .@"mcp.server_added", .info, .{ .mcp_server_id = id });
+    for ([_]bool{ false, true }, 1..) |enabled, generation| {
+        var change = try management.prepareSetServerEnabled(generation, .{ .server_id = id, .enabled = enabled });
+        defer change.deinit();
+        try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&change.prepared));
+        try records.expect(generation, if (enabled) .@"mcp.server_enabled" else .@"mcp.server_disabled", .info, .{ .mcp_server_id = id });
+        try std.testing.expect((try management.prepareSetServerEnabled(generation + 1, .{ .server_id = id, .enabled = enabled })) == .unchanged);
+    }
+    var removal = try management.prepareRemoveServer(3, id);
+    defer removal.deinit();
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&removal.prepared));
+    try records.expect(3, .@"mcp.server_removed", .info, .{ .mcp_server_id = id });
+    try std.testing.expectEqual(4, records.count);
 }
 
 test "static secret rotation preserves approval and requires Runtime replacement" {
