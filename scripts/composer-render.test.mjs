@@ -331,6 +331,7 @@ function renderCompletedSurface(
         },
       },
       createElement(TaskContent, {
+        synchronized: true,
         task: withToolSummaries(task),
         runToolsCache: runToolsCacheFor(task),
         revision: "1",

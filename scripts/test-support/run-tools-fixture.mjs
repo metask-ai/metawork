@@ -23,12 +23,15 @@ function byOrder(left, right) {
 
 /** The Run as a task page carries it: summary and references, no records. */
 function fixtureKind(name) {
+  if (name.startsWith("mcp__")) return "mcp";
   const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
   return processToolKinds.includes(kind) ? kind : "other";
 }
 
 export function withToolSummary(run) {
-  const tools = [...(run.tools ?? [])].sort(byOrder);
+  const tools = (run.tools ?? [])
+    .map((tool, i) => ({ ...tool, order: tool.order ?? String(i + 1) }))
+    .sort(byOrder);
   const segments = [];
   for (let start = 0; start < tools.length; start += 20) {
     const group = tools.slice(start, start + 20);
@@ -37,10 +40,15 @@ export function withToolSummary(run) {
       const kind = fixtureKind(tool.name);
       counts[kind] = (counts[kind] ?? 0) + 1;
     }
-    const running = group.filter((tool) => tool.state === "running");
+    const open = group.filter((tool) => tool.state === "running");
+    const running = run.terminal ? [] : open;
     const describe = (tool) => ({
       kind: fixtureKind(tool.name),
-      target: tool.name,
+      target:
+        tool.presentation?.target ??
+        tool.bash?.description ??
+        tool.bash?.command ??
+        null,
     });
     segments.push({
       afterOutputCount: 0,
@@ -49,6 +57,7 @@ export function withToolSummary(run) {
       tools: counts,
       firstTool: describe(group[0]),
       failed: group.filter((tool) => tool.state === "failed").length,
+      unfinished: run.terminal ? open.length : 0,
       thinking: 0,
       thinkingElapsedMs: "0",
       runningCount: running.length,
@@ -88,6 +97,7 @@ export function withToolSummary(run) {
   // Host's. The listed records stay on the object for the page cache.
   const derived = run.tools !== undefined || !run.toolLog;
   return {
+    elapsedMs: null,
     ...run,
     process: derived
       ? {
@@ -127,13 +137,23 @@ export function runToolsCacheFor(task, securityEpoch) {
   const cache = new RunToolsCache();
   for (const run of task?.runs ?? []) {
     if (!run.tools?.length) continue;
-    cache.set(runToolsKey(task.id, run.id, securityEpoch), {
-      revision: withToolSummary(run).toolLog.revision,
-      tools: [...run.tools].sort(byOrder),
-      nextAfterOrder: null,
-      status: "ready",
-      readWhileActive: false,
-    });
+    const { process } = withToolSummary(run);
+    for (const segment of process.segments) {
+      cache.set(
+        runToolsKey(task.id, run.id, securityEpoch) + ":" + segment.firstOrder,
+        {
+          revision: process.revision,
+          status: "ready",
+          entries: [...run.tools]
+            .sort(byOrder)
+            .filter(
+              (tool) =>
+                BigInt(tool.order) >= BigInt(segment.firstOrder) &&
+                BigInt(tool.order) <= BigInt(segment.lastOrder),
+            ),
+        },
+      );
+    }
   }
   return cache;
 }

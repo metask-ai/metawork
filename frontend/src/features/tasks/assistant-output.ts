@@ -3,6 +3,8 @@ import type {
   AdditionalInputView,
   DeliveredOutputView,
   RunOutput,
+  RunProcess,
+  UiRecord,
   WaitingInputView,
   FileReferenceView,
   TaskView,
@@ -40,7 +42,11 @@ export type ReadingSubmission = WaitingInputView & {
   executed?: ReadingInputRun;
 };
 
+export type ProcessSegment = RunProcess["segments"][number];
 export type RunReadingEntry =
+  | { kind: "group"; identity: string; segment: ProcessSegment }
+  | { kind: "review"; identity: string; record: UiRecord }
+  | { kind: "pending"; identity: string }
   | {
       kind: "assistant";
       identity: string;
@@ -70,7 +76,7 @@ export function localReadingAnchor(
   sequence: number,
 ): LocalReadingInput["anchor"] {
   const run = task?.runs.at(-1);
-  let frontier = 0n;
+  let frontier = BigInt(run?.process?.segments.at(-1)?.lastOrder ?? "0");
   for (const item of task?.inputSubmissions ?? [])
     frontier = maxOrder(frontier, item.submission.presentationOrder);
   for (const record of task?.runs ?? []) {
@@ -98,6 +104,8 @@ function runPlan(
   submissions: readonly ReadingSubmission[],
   local: readonly LocalReadingInput[],
   showRoot: boolean,
+  reviews: readonly UiRecord[],
+  pendingOrder: string | null,
 ) {
   const presentation = deriveRunPresentation(run);
   const entries = deriveRunReadingFlow(
@@ -107,6 +115,9 @@ function runPlan(
     submissions,
     run.fileReferences?.media ?? [],
     local,
+    run.process.segments,
+    reviews,
+    pendingOrder,
   );
   const boundary = presentation.active
     ? entries.length
@@ -114,7 +125,9 @@ function runPlan(
         (last, entry, index) =>
           entry.kind === "assistant" ||
           entry.kind === "image" ||
-          entry.kind === "video"
+          entry.kind === "video" ||
+          entry.kind === "group" ||
+          entry.kind === "review"
             ? index + 1
             : last,
         0,
@@ -123,12 +136,80 @@ function runPlan(
   entries.splice(
     boundary,
     0,
-    ...(outputs.length > 0
+    ...(outputs.length > 0 || run.fileChanges
       ? [{ kind: "files" as const, identity: `${run.id}:files`, outputs }]
       : []),
     { kind: "supplement", identity: `${run.id}:supplement` },
   );
-  return { run, presentation, entries, showRoot, submissions, local };
+  return {
+    run,
+    presentation,
+    entries,
+    flow: foldProcessEntries(entries, run),
+    showRoot,
+    submissions,
+    local,
+    reviews,
+    pendingOrder,
+  };
+}
+
+export type ProcessFold = {
+  kind: "fold";
+  identity: string;
+  entries: RunReadingEntry[];
+  count: number;
+  last: boolean;
+};
+
+export function foldProcessEntries(
+  entries: RunReadingEntry[],
+  run: RunView,
+): (RunReadingEntry | ProcessFold)[] {
+  if (run.phase !== "completed" || !run.process.segments.length) return entries;
+  const flow: (RunReadingEntry | ProcessFold)[] = [];
+  let fold: ProcessFold | undefined;
+  let lastFold: ProcessFold | undefined;
+  let beforeAnswer = true;
+  for (const entry of entries) {
+    if (
+      entry.kind === "assistant" &&
+      entry.parts.some(
+        (part) =>
+          part.disposition === "final" || part.disposition === "partial",
+      )
+    )
+      beforeAnswer = false;
+    if (
+      beforeAnswer &&
+      (entry.kind === "group" ||
+        entry.kind === "assistant" ||
+        entry.kind === "review")
+    ) {
+      if (!fold) {
+        fold = {
+          kind: "fold",
+          identity: "fold:" + entry.identity,
+          entries: [],
+          count: 0,
+          last: false,
+        };
+        flow.push(fold);
+        lastFold = fold;
+      }
+      fold.entries.push(entry);
+      if (entry.kind === "group")
+        fold.count += Object.values(entry.segment.tools).reduce(
+          (sum, n) => sum + n,
+          0,
+        );
+    } else {
+      fold = undefined;
+      flow.push(entry);
+    }
+  }
+  if (lastFold) lastFold.last = true;
+  return flow;
 }
 
 export type RunReadingPlan = ReturnType<typeof runPlan>;
@@ -158,6 +239,7 @@ function groupAtRun<T>(
   }
   return groups;
 }
+const noReviews: readonly UiRecord[] = [];
 const noSubmissions: readonly ReadingSubmission[] = [];
 const noLocal: readonly LocalReadingInput[] = [];
 
@@ -253,7 +335,14 @@ export function deriveTaskReadingPlan(
     pending,
     (input) => input.anchor.anchorRunId ?? task.runs[0]?.id ?? null,
   );
+  const reviewsByRun = groupAtRun(
+    task.uiHistory ?? [],
+    (record) => record.runId,
+  );
   const runs = task.runs.map((run) => {
+    const reviews = reviewsByRun.get(run.id) ?? noReviews;
+    const pendingOrder =
+      task.pendingUi?.runId === run.id ? task.pendingUi.order : null;
     const anchored = byRun.get(run.id) ?? noSubmissions;
     const localInputs = localByRun.get(run.id) ?? noLocal;
     const showRoot =
@@ -264,11 +353,20 @@ export function deriveTaskReadingPlan(
     if (
       previous &&
       previous.showRoot === showRoot &&
+      previous.pendingOrder === pendingOrder &&
+      sameMembers(previous.reviews, reviews, sameSnapshotValue) &&
       sameMembers(previous.submissions, anchored, sameSnapshotValue) &&
       sameMembers(previous.local, localInputs)
     )
       return previous;
-    const next = runPlan(run, anchored, localInputs, showRoot);
+    const next = runPlan(
+      run,
+      anchored,
+      localInputs,
+      showRoot,
+      reviews,
+      pendingOrder,
+    );
     cache?.set(run, next);
     return next;
   });
@@ -304,6 +402,9 @@ export function deriveRunReadingFlow(
   submissions: readonly WaitingInputView[] = [],
   media: readonly FileReferenceView[] = [],
   local: readonly LocalReadingInput[] = [],
+  segments: readonly ProcessSegment[] = [],
+  reviews: readonly UiRecord[] = [],
+  pendingOrder: string | null = null,
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
   const entries: RunReadingEntry[] = [];
@@ -319,6 +420,20 @@ export function deriveRunReadingFlow(
       parts: parts.slice(start, end),
       redacted: false,
     };
+    if (
+      segments.length &&
+      lastAssistant.parts.length > 1 &&
+      lastAssistant.parts.at(-1)?.disposition !== "commentary"
+    ) {
+      const answer = lastAssistant.parts.pop()!;
+      entries.push(lastAssistant);
+      lastAssistant = {
+        kind: "assistant",
+        identity: answer.identity,
+        parts: [answer],
+        redacted: false,
+      };
+    }
     entries.push(lastAssistant);
     start = end;
   }
@@ -330,9 +445,46 @@ export function deriveRunReadingFlow(
     entry: RunReadingEntry;
   };
   const messages: Positioned[] = [
+    ...segments.map((segment, index) => ({
+      anchor: segment.afterOutputCount,
+      order: BigInt(segment.firstOrder),
+      localSequence: 0,
+      index,
+      entry: {
+        kind: "group" as const,
+        identity: runId + ":group:" + segment.firstOrder,
+        segment,
+      },
+    })),
+    ...reviews.map((record, index) => ({
+      anchor: 0,
+      order: BigInt(record.order),
+      localSequence: 0,
+      index,
+      entry: {
+        kind: "review" as const,
+        identity: runId + ":review:" + record.requestId,
+        record,
+      },
+    })),
+    ...(pendingOrder === null
+      ? []
+      : [
+          {
+            anchor: parts.length,
+            order: BigInt(pendingOrder),
+            localSequence: 0,
+            index: 0,
+            entry: { kind: "pending" as const, identity: runId + ":pending" },
+          },
+        ]),
     ...inputs.map((input, index) => ({
       anchor: input.afterOutputCount,
-      order: BigInt(input.submission?.presentationOrder ?? 0),
+      order: BigInt(
+        input.submission?.presentationOrder ??
+          (segments.length ? input.order : null) ??
+          0,
+      ),
       localSequence: 0,
       index,
       entry: {
@@ -391,7 +543,10 @@ export function deriveRunReadingFlow(
   const pendingMedia: RunReadingEntry[] = [];
   for (const message of messages) {
     prefixMax = Math.max(prefixMax, message.anchor);
-    if (message.entry.kind === "image" || message.entry.kind === "video") {
+    if (
+      !segments.length &&
+      (message.entry.kind === "image" || message.entry.kind === "video")
+    ) {
       pendingMedia.push(message.entry);
       continue;
     }

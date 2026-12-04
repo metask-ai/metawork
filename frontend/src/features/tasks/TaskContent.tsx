@@ -73,7 +73,12 @@ import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
-import { RunProcess } from "./RunProcess.tsx";
+import {
+  RunProcess,
+  RunStage,
+  RunElapsed,
+  formatElapsedDuration,
+} from "./RunProcess.tsx";
 import { RunToolsCache, type RunToolsLoader } from "./run-tools.ts";
 import { RunFileChangesSummary } from "./RunFileChanges.tsx";
 import {
@@ -83,14 +88,10 @@ import {
   type ReadingSubmission,
   type ReadingPlanCache,
   type RunReadingPlan,
+  type ProcessFold,
   type RunReadingEntry,
 } from "./assistant-output.ts";
-import {
-  formatRunTimestamp,
-  observeRunProcessDisclosure,
-  toggleRunProcessDisclosure,
-  type RunProcessDisclosure,
-} from "./run-presentation.ts";
+import { formatRunTimestamp } from "./run-presentation.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -172,7 +173,7 @@ function restoreReadingAnchor(viewport: HTMLDivElement, saved: ReadingState) {
 export function createTaskReadingMemory() {
   const memory = {
     reading: new Map<string, ReadingState>(),
-    processDisclosure: new Map<string, RunProcessDisclosure>(),
+    processDisclosure: new Map<string, boolean>(),
     toolDisclosure: new Map<string, ReadonlySet<string>>(),
   };
   return {
@@ -635,7 +636,7 @@ export function TaskContent({
   task,
   renderRunSupplement,
   snapshotReceivedAt,
-  synchronized,
+  synchronized = true,
   requestingStop,
   revision,
   composerHasDraft,
@@ -742,16 +743,6 @@ export function TaskContent({
   const plan = task
     ? deriveTaskReadingPlan(task, localSubmissions, planCache)
     : null;
-  const reviews = useMemo(() => {
-    const byRun = new Map<string, UiRecord[]>();
-    for (const record of task?.uiHistory ?? []) {
-      if (record.answeredBy !== "reviewer" && record.review == null) continue;
-      const records = byRun.get(record.runId);
-      if (records) records.push(record);
-      else byRun.set(record.runId, [record]);
-    }
-    return byRun;
-  }, [task?.uiHistory]);
   const taskId = task?.id;
   const taskTitle = task?.title ?? "";
   const retryDisabled =
@@ -1399,7 +1390,6 @@ export function TaskContent({
               hasOutputs={
                 firstOutputRunId !== null && BigInt(run.id) >= firstOutputRunId
               }
-              reviewRecords={reviews.get(run.id) ?? emptyReviews}
               pendingUi={
                 isCurrent &&
                 task.pendingUi &&
@@ -1511,7 +1501,6 @@ type RunExchangeProps = Pick<
   latestCopyable: boolean;
   latestInput: boolean;
   hasOutputs: boolean;
-  reviewRecords: readonly UiRecord[];
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
@@ -1528,7 +1517,6 @@ type RunExchangeProps = Pick<
   followDeferredOutput: () => void;
 };
 
-const emptyReviews: readonly UiRecord[] = [];
 const RunExchange = memo(function RunExchange({
   synchronized,
   requestingStop,
@@ -1559,7 +1547,6 @@ const RunExchange = memo(function RunExchange({
   latestCopyable,
   latestInput,
   hasOutputs,
-  reviewRecords,
   pendingUi,
   reviewingPermission,
   retryDisabled,
@@ -1719,40 +1706,32 @@ const RunExchange = memo(function RunExchange({
     };
   };
   const disclosureKey = `${taskId}:${run.id}`;
-  const disclosure = observeRunProcessDisclosure(
-    processDisclosure.get(disclosureKey),
-  );
-  processDisclosure.set(disclosureKey, disclosure);
   const expandedToolIds =
     toolDisclosure.get(disclosureKey) ?? emptyToolDisclosure;
-  function setProcessExpanded(expanded: boolean) {
-    processDisclosure.set(disclosureKey, toggleRunProcessDisclosure(expanded));
-    setDisclosureRevision((value) => value + 1);
-  }
+  const touchedKey = disclosureKey + ":opened";
   function setToolExpanded(toolId: string, expanded: boolean) {
-    const next = new Set(toolDisclosure.get(disclosureKey) ?? []);
+    const next = new Set(expandedToolIds);
     if (expanded) next.add(toolId);
     else next.delete(toolId);
+    if (expanded && presentation.active)
+      processDisclosure.set(touchedKey, true);
     toolDisclosure.set(disclosureKey, next);
     setDisclosureRevision((value) => value + 1);
   }
-  const approvedReviews = reviewRecords.filter(
-    (record) =>
-      record.state === "allowed_once" && record.answeredBy === "reviewer",
-  );
-  const approvalHistory =
-    approvedReviews.length > 0 ? (
-      <details className="projection-note">
-        <summary>
-          {t("approval.review_approved_count", {
-            count: formatInteger(locale, approvedReviews.length),
-          })}
-        </summary>
-        {approvedReviews.map((record) => (
-          <PermissionReviewRecord key={record.requestId} record={record} />
-        ))}
-      </details>
-    ) : null;
+  function toggle(key: string, open: boolean) {
+    processDisclosure.set(disclosureKey + ":" + key, open);
+    if (open && presentation.active) processDisclosure.set(touchedKey, true);
+    setDisclosureRevision((value) => value + 1);
+  }
+  const segments = run.process.segments;
+  let current: RunView["process"]["segments"][number] | undefined;
+  let lastToolGroup: typeof current;
+  for (const segment of segments) {
+    if (segment.runningCount) current = segment;
+    if (segment.firstTool) lastToolGroup = segment;
+  }
+  const live = run.process.thinkingLive;
+  const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
       {renderRunSupplement?.({
@@ -1760,74 +1739,16 @@ const RunExchange = memo(function RunExchange({
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
-      {presentation.active && (
-        <RunProcess
-          presentation={presentation}
-          toolSource={{
-            loader: loadRunTools,
-            taskId,
-            runId: run.id,
-            securityEpoch,
-            toolLog: run.toolLog,
-            cache: toolsCache,
-          }}
-          approvalHistory={approvalHistory}
-          reviewingPermission={reviewingPermission}
-          fileChanges={fileChangesEnabled ? run.fileChanges : null}
-          elapsedMs={run.elapsedMs}
-          snapshotReceivedAt={snapshotReceivedAt}
-          synchronized={synchronized}
-          requestingStop={requestingStop}
-          expanded={disclosure.expanded}
-          onExpandedChange={setProcessExpanded}
-          expandedToolIds={expandedToolIds}
-          onToolExpandedChange={setToolExpanded}
-          onReviewFileChanges={(displayPath, opener) =>
-            onReviewFileChanges(taskId, run.id, opener, displayPath)
-          }
-        />
-      )}
-      {pendingUi && <div className="ai-exchange-intervention">{pendingUi}</div>}
-      {reviewRecords
-        .filter(
-          (record) =>
-            record.state !== "allowed_once" || record.answeredBy !== "reviewer",
-        )
-        .map((record) => (
-          <PermissionReviewRecord key={record.requestId} record={record} />
-        ))}
-      {fileChangesEnabled && run.fileChanges && (
-        <RunFileChangesSummary
-          fileChanges={run.fileChanges}
-          onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
-        />
-      )}
+      {presentation.active &&
+        ((!current && !live) || !synchronized || requestingStop) && (
+          <RunStage
+            presentation={presentation}
+            synchronized={synchronized}
+            requestingStop={requestingStop}
+            reviewingPermission={reviewingPermission}
+          />
+        )}
       {!responseInfoAt && outputsEntry}
-      {!presentation.active && (
-        <RunProcess
-          presentation={presentation}
-          toolSource={{
-            loader: loadRunTools,
-            taskId,
-            runId: run.id,
-            securityEpoch,
-            toolLog: run.toolLog,
-            cache: toolsCache,
-          }}
-          approvalHistory={approvalHistory}
-          reviewingPermission={false}
-          fileChanges={fileChangesEnabled ? run.fileChanges : null}
-          elapsedMs={run.elapsedMs}
-          synchronized={synchronized}
-          expanded={disclosure.expanded}
-          onExpandedChange={setProcessExpanded}
-          expandedToolIds={expandedToolIds}
-          onToolExpandedChange={setToolExpanded}
-          onReviewFileChanges={(displayPath, opener) =>
-            onReviewFileChanges(taskId, run.id, opener, displayPath)
-          }
-        />
-      )}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -1914,166 +1835,288 @@ const RunExchange = memo(function RunExchange({
       )}
     </>
   );
+  function renderEntry(entry: RunReadingEntry | ProcessFold): ReactNode {
+    if (entry.kind === "fold") {
+      const open =
+        processDisclosure.get(disclosureKey + ":" + entry.identity) ??
+        processDisclosure.get(touchedKey) ??
+        false;
+      return (
+        <section
+          className="run-process run-process-fold"
+          key={entry.identity}
+          data-expanded={open}
+        >
+          <button
+            type="button"
+            className="run-process-header focus-ring"
+            aria-expanded={open}
+            onClick={() => toggle(entry.identity, !open)}
+          >
+            <Icon name="chevron" />
+            <strong>
+              {t(entry.last ? "process.complete" : "process.process")}
+            </strong>
+            {entry.last && run.elapsedMs != null && (
+              <small>
+                {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
+              </small>
+            )}
+            <small>
+              {t(entry.count === 1 ? "process.step" : "process.steps", {
+                n: entry.count,
+              })}
+            </small>
+          </button>
+          {open && (
+            <div className="run-process-body">
+              {entry.entries.map(renderEntry)}
+            </div>
+          )}
+        </section>
+      );
+    }
+    if (entry.kind === "group") {
+      const { segment } = entry;
+      const groupKey =
+        stopped && segment === lastToolGroup
+          ? entry.identity + ":terminal"
+          : entry.identity;
+      const open =
+        processDisclosure.get(disclosureKey + ":" + groupKey) ??
+        (stopped && segment === lastToolGroup);
+      return (
+        <RunProcess
+          key={entry.identity}
+          segment={segment}
+          current={current === segment}
+          synchronized={synchronized}
+          terminal={!presentation.active}
+          live={
+            live &&
+            BigInt(live.order) >= BigInt(segment.firstOrder) &&
+            BigInt(live.order) <= BigInt(segment.lastOrder)
+              ? live
+              : undefined
+          }
+          toolSource={{
+            loader: loadRunTools,
+            cache: toolsCache,
+            taskId,
+            runId: run.id,
+            securityEpoch,
+            revision: run.process.revision,
+          }}
+          expanded={open}
+          onExpandedChange={(value) => toggle(groupKey, value)}
+          fileChanges={fileChangesEnabled ? run.fileChanges : null}
+          expandedToolIds={expandedToolIds}
+          onToolExpandedChange={setToolExpanded}
+          onReviewFileChanges={(path, opener) =>
+            onReviewFileChanges(taskId, run.id, opener, path)
+          }
+        />
+      );
+    }
+    if (entry.kind === "review")
+      return (
+        <PermissionReviewRecord key={entry.identity} record={entry.record} />
+      );
+    if (entry.kind === "pending")
+      return (
+        pendingUi && (
+          <div key={entry.identity} className="ai-exchange-intervention">
+            {pendingUi}
+          </div>
+        )
+      );
+    return entry.kind === "submission" ? (
+      renderSubmission(entry.input)
+    ) : entry.kind === "input" ? (
+      <AdditionalInput
+        key={entry.identity}
+        input={entry.input}
+        submittedTime={formatRunTimestamp(
+          locale,
+          entry.input.submission?.receivedAtUnixMs ?? null,
+          nowUnixMs,
+        )}
+        latest={
+          latestInput && entry.input.id === run.additionalInputs.at(-1)?.id
+        }
+        resend={
+          entry.input.retryAvailable && onRetryInput && onDiscardInputRetry
+            ? {
+                retryDisabled,
+                discardDisabled: !synchronized,
+                onRetry: () => onRetryInput(taskId, entry.input.operationId),
+                onDiscard: () =>
+                  onDiscardInputRetry(taskId, entry.input.operationId),
+              }
+            : undefined
+        }
+      />
+    ) : entry.kind === "local" ? (
+      <Fragment key={entry.identity}>
+        {localNodes?.get(entry.operationId)}
+      </Fragment>
+    ) : entry.kind === "image" ? (
+      <Message
+        role="assistant"
+        key={entry.identity}
+        data-reading-id={entry.identity}
+      >
+        <ReplyImage
+          target={{
+            kind: "reference",
+            taskId,
+            runId: run.id,
+            fileReferenceId: entry.reference.id,
+          }}
+          displayPath={entry.reference.displayPath}
+          enabled={Boolean(synchronized && !responseDisabled)}
+          load={loadFilePreview}
+          describe={describeFile}
+          onOpen={(opener) =>
+            onPreviewFile(taskId, run.id, entry.reference, opener)
+          }
+        />
+        {entry.identity === responseInfoAt && responseFooter}
+      </Message>
+    ) : entry.kind === "video" ? (
+      videoPreviewLoader && (
+        <Message
+          role="assistant"
+          key={entry.identity}
+          data-reading-id={entry.identity}
+        >
+          <ReplyVideo
+            target={{
+              kind: "reference",
+              taskId,
+              runId: run.id,
+              fileReferenceId: entry.reference.id,
+            }}
+            displayPath={entry.reference.displayPath}
+            load={videoPreviewLoader}
+            describe={describeFile}
+          />
+          {entry.identity === responseInfoAt && responseFooter}
+        </Message>
+      )
+    ) : entry.kind === "files" ? (
+      ((outputsEnabled && entry.outputs.length > 0) ||
+        (fileChangesEnabled && run.fileChanges)) && (
+        <Message
+          role="assistant"
+          key={entry.identity}
+          data-reading-id={entry.identity}
+        >
+          <section
+            className="run-deliverables"
+            aria-label={t("process.deliverables")}
+          >
+            {outputsEnabled && entry.outputs.length > 0 && (
+              <RunFiles
+                taskId={taskId}
+                runId={run.id}
+                outputs={entry.outputs}
+                enabled={Boolean(synchronized && !responseDisabled)}
+                describe={describeFile}
+                load={loadFilePreview}
+                onOpen={
+                  onPreviewWorkspaceFile &&
+                  ((path, opener) =>
+                    onPreviewWorkspaceFile(taskId, path, opener))
+                }
+              />
+            )}
+            {fileChangesEnabled && run.fileChanges && (
+              <RunFileChangesSummary
+                fileChanges={run.fileChanges}
+                onReview={(opener) =>
+                  onReviewFileChanges(taskId, run.id, opener)
+                }
+              />
+            )}
+          </section>
+          {entry.identity === responseInfoAt && responseFooter}
+        </Message>
+      )
+    ) : entry.kind === "supplement" ? (
+      <Fragment key={entry.identity}>{supplement}</Fragment>
+    ) : entry.parts.some((part) => part.content) || entry.redacted ? (
+      <Fragment key={entry.identity}>
+        <Message role="assistant" className="run-assistant-output">
+          <FileMenuScope resetKey={`${taskId}:${entry.identity}`}>
+            {entry.parts
+              .filter((part) => part.content)
+              .map((part) => {
+                const streaming = part.disposition === "provisional";
+                const response =
+                  part.disposition === "final" ||
+                  part.disposition === "partial";
+                return (
+                  <ReplyMarkdown
+                    className={`assistant-output-part ${
+                      response ? "agent-response" : "run-commentary-item"
+                    }`}
+                    data-reading-id={part.identity}
+                    data-output-identity={part.identity}
+                    data-output-disposition={part.disposition}
+                    key={part.identity}
+                    references={streaming ? undefined : references}
+                    localLinks={streaming ? undefined : localLinks}
+                    interactive={!streaming}
+                    webLink={streaming ? undefined : webLink}
+                    streaming={streaming}
+                    onStreamingCommit={followDeferredOutput}
+                    codeCopy={
+                      response && responseCopyable
+                        ? {
+                            label: t("copy.code"),
+                            copiedLabel: t("copy.copied"),
+                            failedLabel: t("copy.failed"),
+                            onCopy: copyCodeText,
+                          }
+                        : undefined
+                    }
+                  >
+                    {part.content}
+                  </ReplyMarkdown>
+                );
+              })}
+          </FileMenuScope>
+          {entry.redacted && (
+            <p className="projection-note">{t("privacy.sensitive_hidden")}</p>
+          )}
+          {entry.identity === responseInfoAt && responseFooter}
+        </Message>
+      </Fragment>
+    ) : null;
+  }
   return (
     <section className="ai-exchange" data-run-id={run.id}>
       {showRoot && renderRunInput(readingInputRun(run))}
       <div className="run-reading-flow">
-        {readingFlow.map((entry) =>
-          entry.kind === "submission" ? (
-            renderSubmission(entry.input)
-          ) : entry.kind === "input" ? (
-            <AdditionalInput
-              key={entry.identity}
-              input={entry.input}
-              submittedTime={formatRunTimestamp(
-                locale,
-                entry.input.submission?.receivedAtUnixMs ?? null,
-                nowUnixMs,
-              )}
-              latest={
-                latestInput &&
-                entry.input.id === run.additionalInputs.at(-1)?.id
-              }
-              resend={
-                entry.input.retryAvailable &&
-                onRetryInput &&
-                onDiscardInputRetry
-                  ? {
-                      retryDisabled,
-                      discardDisabled: !synchronized,
-                      onRetry: () =>
-                        onRetryInput(taskId, entry.input.operationId),
-                      onDiscard: () =>
-                        onDiscardInputRetry(taskId, entry.input.operationId),
-                    }
-                  : undefined
-              }
+        {presentation.active &&
+          run.elapsedMs != null &&
+          snapshotReceivedAt != null && (
+            <RunElapsed
+              elapsedMs={run.elapsedMs}
+              receivedAt={snapshotReceivedAt}
+              synchronized={synchronized}
             />
-          ) : entry.kind === "local" ? (
-            <Fragment key={entry.identity}>
-              {localNodes?.get(entry.operationId)}
-            </Fragment>
-          ) : entry.kind === "image" ? (
-            <Message
-              role="assistant"
-              key={entry.identity}
-              data-reading-id={entry.identity}
-            >
-              <ReplyImage
-                target={{
-                  kind: "reference",
-                  taskId,
-                  runId: run.id,
-                  fileReferenceId: entry.reference.id,
-                }}
-                displayPath={entry.reference.displayPath}
-                enabled={Boolean(synchronized && !responseDisabled)}
-                load={loadFilePreview}
-                describe={describeFile}
-                onOpen={(opener) =>
-                  onPreviewFile(taskId, run.id, entry.reference, opener)
-                }
-              />
-              {entry.identity === responseInfoAt && responseFooter}
-            </Message>
-          ) : entry.kind === "video" ? (
-            videoPreviewLoader && (
-              <Message
-                role="assistant"
-                key={entry.identity}
-                data-reading-id={entry.identity}
-              >
-                <ReplyVideo
-                  target={{
-                    kind: "reference",
-                    taskId,
-                    runId: run.id,
-                    fileReferenceId: entry.reference.id,
-                  }}
-                  displayPath={entry.reference.displayPath}
-                  load={videoPreviewLoader}
-                  describe={describeFile}
-                />
-                {entry.identity === responseInfoAt && responseFooter}
-              </Message>
-            )
-          ) : entry.kind === "files" ? (
-            outputsEnabled && (
-              <Message
-                role="assistant"
-                key={entry.identity}
-                data-reading-id={entry.identity}
-              >
-                <RunFiles
-                  taskId={taskId}
-                  runId={run.id}
-                  outputs={entry.outputs}
-                  enabled={Boolean(synchronized && !responseDisabled)}
-                  describe={describeFile}
-                  load={loadFilePreview}
-                  onOpen={
-                    onPreviewWorkspaceFile &&
-                    ((path, opener) =>
-                      onPreviewWorkspaceFile(taskId, path, opener))
-                  }
-                />
-                {entry.identity === responseInfoAt && responseFooter}
-              </Message>
-            )
-          ) : entry.kind === "supplement" ? (
-            <Fragment key={entry.identity}>{supplement}</Fragment>
-          ) : entry.parts.some((part) => part.content) || entry.redacted ? (
-            <Fragment key={entry.identity}>
-              <Message role="assistant" className="run-assistant-output">
-                <FileMenuScope resetKey={`${taskId}:${entry.identity}`}>
-                  {entry.parts
-                    .filter((part) => part.content)
-                    .map((part) => {
-                      const streaming = part.disposition === "provisional";
-                      const response =
-                        part.disposition === "final" ||
-                        part.disposition === "partial";
-                      return (
-                        <ReplyMarkdown
-                          className={`assistant-output-part ${
-                            response ? "agent-response" : "run-commentary-item"
-                          }`}
-                          data-reading-id={part.identity}
-                          data-output-identity={part.identity}
-                          data-output-disposition={part.disposition}
-                          key={part.identity}
-                          references={streaming ? undefined : references}
-                          localLinks={streaming ? undefined : localLinks}
-                          interactive={!streaming}
-                          webLink={streaming ? undefined : webLink}
-                          streaming={streaming}
-                          onStreamingCommit={followDeferredOutput}
-                          codeCopy={
-                            response && responseCopyable
-                              ? {
-                                  label: t("copy.code"),
-                                  copiedLabel: t("copy.copied"),
-                                  failedLabel: t("copy.failed"),
-                                  onCopy: copyCodeText,
-                                }
-                              : undefined
-                          }
-                        >
-                          {part.content}
-                        </ReplyMarkdown>
-                      );
-                    })}
-                </FileMenuScope>
-                {entry.redacted && (
-                  <p className="projection-note">
-                    {t("privacy.sensitive_hidden")}
-                  </p>
-                )}
-                {entry.identity === responseInfoAt && responseFooter}
-              </Message>
-            </Fragment>
-          ) : null,
+          )}
+        {stopped && (
+          <div className="run-terminal-heading">
+            {t(`task.phase.${run.phase}` as MessageId)}
+            {run.elapsedMs != null &&
+              " · " +
+                formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
+          </div>
         )}
+        {plan.flow.map(renderEntry)}
       </div>
     </section>
   );

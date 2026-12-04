@@ -17,8 +17,6 @@ export type RunPresentation = {
   active: boolean;
   activity: RunActivity | null;
   responseVisible: boolean;
-  processVisible: boolean;
-  processCanCollapse: boolean;
   showTerminalNotice: boolean;
   runningToolName: string | null;
 };
@@ -132,15 +130,11 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
   const generatedVideoVisible = (run.fileReferences?.media ?? []).some(
     (reference) => reference.generatedVideo,
   );
-  // Tool records are read in pages; the summary says whether there are any.
-  const processCanCollapse = run.toolLog.count !== "0";
 
   return {
     active,
     activity,
     responseVisible,
-    processVisible: active || processCanCollapse,
-    processCanCollapse,
     showTerminalNotice:
       run.terminal !== null &&
       (run.terminal.recordingIncomplete ||
@@ -153,21 +147,4 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
             ?.kind ?? null)
         : null,
   };
-}
-
-export type RunProcessDisclosure = {
-  expanded: boolean;
-};
-
-export function observeRunProcessDisclosure(
-  current: RunProcessDisclosure | undefined,
-): RunProcessDisclosure {
-  if (current) return current;
-  return { expanded: false };
-}
-
-export function toggleRunProcessDisclosure(
-  expanded: boolean,
-): RunProcessDisclosure {
-  return { expanded };
 }

@@ -3040,6 +3040,40 @@ summary::-webkit-details-marker {
   color: var(--ui-content-muted);
 }
 
+.run-thinking-text {
+  max-height: 9rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+  font: inherit;
+  color: var(--ui-content-muted);
+}
+.run-live-thinking,
+.run-terminal-heading {
+  font-size: var(--text-control);
+  color: var(--ui-content-muted);
+}
+.run-process-fold > button.run-process-header {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-start;
+}
+.run-process-fold > button > svg {
+  width: 14px;
+  height: 14px;
+}
+.run-process-fold[data-expanded="true"] > button > svg {
+  transform: rotate(90deg);
+}
+.run-deliverables {
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.run-commentary-item {
+  color: var(--ui-content-muted);
+}
 .run-process-header {
   display: grid;
   width: 100%;
@@ -3080,6 +3114,15 @@ button.run-process-header:hover {
     var(--ui-content-muted)
   );
   animation: ai-activity-pulse 1.5s ease-in-out infinite;
+}
+
+.run-process-group[data-active="true"] .run-process-mark {
+  width: 10px;
+  height: 10px;
+  background: transparent;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: task-signal-spin 1s linear infinite;
 }
 
 .run-process-heading {
@@ -7779,6 +7822,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 @media (prefers-reduced-motion: reduce) {
   .ai-activity-mark,
+  .run-process-group[data-active="true"] .run-process-mark,
   .run-process-mark {
     animation: none;
   }
