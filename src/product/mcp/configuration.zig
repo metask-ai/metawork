@@ -6005,7 +6005,11 @@ pub const FileStore = struct {
     /// Only pending intent is active recovery input. Finished records are
     /// diagnostic evidence and never grant credential use or deletion.
     pub fn resumeQuarantine(self: *FileStore, allocator: std.mem.Allocator, empty_registry: []const u8) FileStoreError!bool {
-        const root = (try self.openQuarantine()) orelse return false;
+        return try self.resumeQuarantineScope(allocator, empty_registry) != null;
+    }
+
+    pub fn resumeQuarantineScope(self: *FileStore, allocator: std.mem.Allocator, empty_registry: []const u8) FileStoreError!?QuarantineScope {
+        const root = (try self.openQuarantine()) orelse return null;
         defer root.close(self.io);
         var selected: ?QuarantineScope = null;
         inline for (std.meta.tags(QuarantineScope)) |scope| {
@@ -6023,9 +6027,9 @@ pub const FileStore = struct {
                 }
             }
         }
-        const scope = selected orelse return false;
+        const scope = selected orelse return null;
         try self.finishQuarantine(allocator, root, scope, empty_registry);
-        return true;
+        return scope;
     }
 
     pub fn quarantine(self: *FileStore, allocator: std.mem.Allocator, scope: QuarantineScope, empty_registry: []const u8) FileStoreError!void {
