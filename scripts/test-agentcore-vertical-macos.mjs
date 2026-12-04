@@ -835,6 +835,7 @@ desktopVertical: try {
       input: { kind: "text", text: "private-log-sentinel input" },
     });
     assert.equal(sent.outcome, "accepted");
+    await waitForUiEvent("run.finished", runTimeoutMs);
     const run = await poll(
       async () => {
         if (provider.error) throw provider.error;
@@ -854,6 +855,7 @@ desktopVertical: try {
       .trimEnd()
       .split("\n")
       .map((line) => JSON.parse(line));
+    await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
     assert.ok(rows.every((row) => row.level === "info"));
     assert.doesNotMatch(
       log,
@@ -869,7 +871,6 @@ desktopVertical: try {
     assert.equal(finished[0].fields.task_id, Number(taskId));
     assert.equal(finished[0].fields.tool_calls, 1);
     assert.equal(finished[0].fields.tool_failures, 0);
-    await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
     const stores = rows.filter((row) => row.event === "storage.opened");
     assert.deepEqual(stores.map((row) => row.fields.store).sort(), [
       "attachments",
@@ -2843,6 +2844,29 @@ function startApplication({ installProvider = true } = {}) {
   });
 }
 
+function readUiLog() {
+  const logDir =
+    process.platform === "win32"
+      ? join(platformHome, automationDataDirectoryName, "Logs")
+      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
+  return readFile(join(logDir, "ui.log"), "utf8");
+}
+
+function waitForUiEvent(event, timeout) {
+  return poll(
+    async () => {
+      const lines = (await readUiLog()).split("\n");
+      // Only complete JSONL records are visible to a concurrent reader.
+      return lines
+        .slice(0, -1)
+        .map(JSON.parse)
+        .find((row) => row.pid === app.pid && row.event === event);
+    },
+    timeout,
+    event,
+  );
+}
+
 async function stopApplication(label) {
   // Exercise the product's explicit Quit route on both platforms. The
   // built-in window Bridge is intentionally disabled, and closing a main
@@ -2851,11 +2875,7 @@ async function stopApplication(label) {
   const final = await withTimeout(exited, commandTimeoutMs, label);
   if (final.code !== 0 || final.signal !== null)
     throw new Error(`app exited abnormally: ${JSON.stringify(final)}`);
-  const logDir =
-    process.platform === "win32"
-      ? join(platformHome, automationDataDirectoryName, "Logs")
-      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
-  const log = await readFile(join(logDir, "ui.log"), "utf8");
+  const log = await readUiLog();
   const exits = log
     .trimEnd()
     .split("\n")
@@ -4579,6 +4599,8 @@ async function probeWindowsWebViewFocusWithColdProfileRetry() {
 }
 
 async function waitForBridge() {
+  if (process.env.METAWORK_RUN_LOG_EVIDENCE)
+    await waitForUiEvent("bridge.connected", commandTimeoutMs);
   if (approvalOnly) {
     const webview = await connectTestWebView(chromeProbePort);
     try {
