@@ -1750,7 +1750,7 @@ test "repository commits only changed rows and keeps witness atomic" {
     var changed = try repository.prepare(state, .{}, @splat(3));
     defer changed.deinit();
     try std.testing.expectEqual(@as(usize, 1), changed.changed_rows);
-    database.test_hooks.fail_before_commit = true;
+    database.test_hooks.commit_failure = error.IoFailed;
     try std.testing.expectEqual(sql.MutationOutcome.definite_io_failure, repository.commit(&changed));
     try std.testing.expectEqual(@as(u64, 2), (try schema.repository.readWitness(database.capability())).generation);
     try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&changed));
@@ -1847,7 +1847,7 @@ test "repository skips body-only position writes and vacates all swapped batches
         }
     }
     try std.testing.expect(vacates >= 2);
-    database.test_hooks.fail_before_commit = true;
+    database.test_hooks.commit_failure = error.IoFailed;
     try std.testing.expectEqual(sql.MutationOutcome.definite_io_failure, repository.commit(&swapped));
     const old = try history.load(a, database.capability());
     try std.testing.expectEqualStrings(previous_first, old.tasks[0].runs[0].tools[0].id);
@@ -2002,7 +2002,7 @@ test "repository deletes Task descendants and backfills a previously failed chan
     state.tasks[0].title = "not lost after disk failure";
     var failed = try repository.prepare(state, .{}, @splat(2));
     defer failed.deinit();
-    database.test_hooks.fail_before_commit = true;
+    database.test_hooks.commit_failure = error.IoFailed;
     try std.testing.expectEqual(sql.MutationOutcome.definite_io_failure, repository.commit(&failed));
     state.default_approval_mode = "full_access";
     var catchup = try repository.prepare(state, .{}, @splat(3));
@@ -2034,7 +2034,7 @@ test "repository preserves witness atomicity beyond 128 retained-record statemen
     defer prepared.deinit();
     try std.testing.expect(prepared.mutations.len > sql.Limits.exec_statements);
     try std.testing.expect(prepared.chunks.len > 1);
-    database.test_hooks.fail_before_commit = true;
+    database.test_hooks.commit_failure = error.IoFailed;
     try std.testing.expectEqual(sql.MutationOutcome.definite_io_failure, repository.commit(&prepared));
     try std.testing.expectEqual(@as(u64, 0), (try schema.repository.readWitness(database.capability())).generation);
     try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&prepared));

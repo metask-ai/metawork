@@ -822,7 +822,7 @@ test "SQLite history failed reopen and explicit publication both allow a new Tas
         if (recovering) {
             try std.testing.expectEqual(wire.Commit.committed, recoverFixture(&store, before));
         } else {
-            store.database.?.test_hooks.fail_before_commit = true;
+            store.database.?.test_hooks.commit_failure = error.IoFailed;
             try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, before, false));
             try std.testing.expect(store.requires_reopen);
         }
@@ -968,10 +968,10 @@ test "SQLite history confirms unknown without replay and backfills failed unrela
     var bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     state.tasks[0].title = "pending change";
-    store.database.?.test_hooks.fail_before_commit = true;
+    store.database.?.test_hooks.commit_failure = error.IoFailed;
     bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
-    store.database.?.test_hooks.fail_before_commit = false;
+    store.database.?.test_hooks.commit_failure = null;
     try std.testing.expect(store.refreshConfirmed());
     state.tasks[1].title = "unrelated change";
     store.database.?.test_hooks.lose_ack_after_commit = true;
@@ -1713,7 +1713,7 @@ test "SQLite large single Task backfills beyond batch bytes and recovers above 3
         defer decoded.deinit();
         try std.testing.expect(!decoded.degraded);
         try std.testing.expectEqual(@as(usize, 136), decoded.value.tasks[0].runs.len);
-        store.database.?.test_hooks.fail_before_commit = true;
+        store.database.?.test_hooks.commit_failure = error.IoFailed;
         try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
         // One unrelated receipt change must carry every previously failed Run.
         state.tasks[0].completion_seen_run_id = 136;
