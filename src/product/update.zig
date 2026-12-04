@@ -20,7 +20,23 @@ pub const Limits = struct {
     /// exists to avoid, so a host that stays unreachable returns to the
     /// ordinary interval rather than asking every five minutes forever.
     pub const retry_attempts = 3;
+    pub const installer_bytes = 2 * 1024 * 1024 * 1024;
+    pub const installer_signature_text = 88;
 };
+
+/// The Ed25519 key official installers are signed with. Empty until the
+/// release owner provisions it, which keeps in-app installation closed.
+pub const installer_public_key: ?[32]u8 = decodeKey(std.mem.trim(u8, @embedFile("update_public_key.txt"), " \r\n"));
+
+fn decodeKey(comptime text: []const u8) ?[32]u8 {
+    if (text.len == 0) return null;
+    var key: [32]u8 = undefined;
+    const decoder = std.base64.standard.Decoder;
+    if ((decoder.calcSizeForSlice(text) catch @compileError("invalid installer public key")) != key.len)
+        @compileError("invalid installer public key");
+    decoder.decode(&key, text) catch @compileError("invalid installer public key");
+    return key;
+}
 
 fn Text(comptime capacity: usize) type {
     return struct {
@@ -71,9 +87,16 @@ pub const Target = struct {
     arch: enum { arm64, x64 },
 };
 
+pub const Installer = struct {
+    url: Url,
+    size: u64,
+    signature: [64]u8,
+};
+
 pub const Release = struct {
     version: Version,
     download: ?Url,
+    installer: ?Installer = null,
 };
 
 pub fn validDownloadUrl(value: []const u8) bool {
@@ -128,6 +151,18 @@ pub fn parseManifest(allocator: std.mem.Allocator, bytes: []const u8, target: Ta
     const downloads = root.get("downloads") orelse return error.InvalidManifest;
     if (version != .string or downloads != .object) return error.InvalidManifest;
     var release: Release = .{ .version = try Version.parse(version.string), .download = null };
+    if (root.get("installers")) |installers| {
+        if (installers != .object) return error.InvalidManifest;
+        if (installers.object.get("windows")) |platform| {
+            if (platform != .object) return error.InvalidManifest;
+            inline for (.{ "arm64", "x64" }) |arch| {
+                if (platform.object.get(arch)) |entry| {
+                    const installer = try parseInstaller(entry);
+                    if (target.os == .windows and std.mem.eql(u8, arch, @tagName(target.arch))) release.installer = installer;
+                }
+            }
+        }
+    }
     inline for (.{ "macos", "windows" }) |os| {
         if (downloads.object.get(os)) |platform| {
             if (platform != .object) return error.InvalidManifest;
@@ -141,6 +176,19 @@ pub fn parseManifest(allocator: std.mem.Allocator, bytes: []const u8, target: Ta
         }
     }
     return release;
+}
+
+fn parseInstaller(entry: std.json.Value) error{InvalidManifest}!Installer {
+    if (entry != .object or entry.object.count() != 3) return error.InvalidManifest;
+    const url = entry.object.get("url") orelse return error.InvalidManifest;
+    const size = entry.object.get("size") orelse return error.InvalidManifest;
+    const signature = entry.object.get("signature") orelse return error.InvalidManifest;
+    if (url != .string or !validDownloadUrl(url.string)) return error.InvalidManifest;
+    if (size != .integer or size.integer <= 0 or size.integer > Limits.installer_bytes) return error.InvalidManifest;
+    if (signature != .string or signature.string.len != Limits.installer_signature_text) return error.InvalidManifest;
+    var installer: Installer = .{ .url = try .init(url.string), .size = @intCast(size.integer), .signature = undefined };
+    std.base64.standard.Decoder.decode(&installer.signature, signature.string) catch return error.InvalidManifest;
+    return installer;
 }
 
 pub const CheckState = enum { unchecked, checking, succeeded, failed, unavailable };
@@ -184,6 +232,9 @@ comptime {
 pub const DownloadState = enum { idle, checking, opened, failed };
 pub const DownloadError = enum { none, stale_version, missing_download, invalid_link, network, timeout, browser_unavailable, unavailable };
 pub const HeadResult = enum { accessible, unsupported, invalid_link, network, timeout };
+pub const InstallState = enum { idle, downloading, ready, launching, failed };
+pub const InstallError = enum { none, stale_version, network, timeout, verification_failed, storage, launch_failed, unavailable };
+pub const InstallResult = enum { ready, network, timeout, verification_failed, storage };
 pub const CommandOutcome = enum { accepted, rejected, unavailable };
 
 pub fn headResult(status: u16) HeadResult {
@@ -205,8 +256,12 @@ pub const View = struct {
     downloadAvailable: bool,
     downloadState: DownloadState,
     downloadError: DownloadError,
+    installAvailable: bool,
+    installState: InstallState,
+    installError: InstallError,
 };
 pub const DownloadPreparation = struct { id: u64, version: Version, url: Url };
+pub const InstallPreparation = struct { id: u64, version: Version, installer: Installer, key: [32]u8 };
 /// `diagnostic` exists only when the request itself failed; a rejected status
 /// or an unusable manifest body is a completed request with no such evidence.
 pub const CheckFailure = struct { kind: CheckError, diagnostic: ?CheckDiagnostic = null };
@@ -225,6 +280,10 @@ pub const Management = struct {
     complete_download_fn: *const fn (*anyopaque, u64, HeadResult) ?Url,
     browser_result_fn: *const fn (*anyopaque, bool) void,
     cancel_download_fn: *const fn (*anyopaque) void,
+    begin_install_fn: *const fn (*anyopaque, []const u8) ?InstallPreparation,
+    complete_install_fn: *const fn (*anyopaque, u64, InstallResult) void,
+    begin_launch_fn: *const fn (*anyopaque, []const u8) ?Version,
+    launch_result_fn: *const fn (*anyopaque, bool) void,
     stop_fn: *const fn (*anyopaque) void,
 };
 
@@ -246,6 +305,11 @@ pub const Runtime = struct {
     check_failures: u8 = 0,
     download_state: DownloadState = .idle,
     download_error: DownloadError = .none,
+    installer_key: ?[32]u8 = installer_public_key,
+    install: ?InstallPreparation = null,
+    prepared: ?Version = null,
+    install_state: InstallState = .idle,
+    install_error: InstallError = .none,
 
     pub fn init(current: []const u8, target: Target) error{InvalidManifest}!Runtime {
         return .{ .current = try Version.parse(current), .target = target };
@@ -292,6 +356,10 @@ pub const Runtime = struct {
                 self.download_error = .none;
                 self.check_failures = 0;
                 if (self.download == null) self.download_state = .idle;
+                if (self.prepared) |prepared| if (!std.mem.eql(u8, prepared.text.slice(), release.version.text.slice())) {
+                    self.prepared = null;
+                    if (self.install_state != .launching) self.install_state = .idle;
+                };
                 break :wait Limits.interval_ms;
             },
             .failed => |failure| wait: {
@@ -321,7 +389,74 @@ pub const Runtime = struct {
             .downloadAvailable = self.available and newer and self.release.?.download != null,
             .downloadState = self.download_state,
             .downloadError = self.download_error,
+            .installAvailable = self.available and newer and self.installer() != null,
+            .installState = self.install_state,
+            .installError = self.install_error,
         };
+    }
+
+    fn installer(self: *const Runtime) ?Installer {
+        if (self.target.os != .windows or self.installer_key == null) return null;
+        return (self.release orelse return null).installer;
+    }
+
+    fn latest(self: *const Runtime, expected_version: []const u8) ?Release {
+        const release = self.release orelse return null;
+        if (!release.version.newerThan(self.current) or !std.mem.eql(u8, expected_version, release.version.text.slice())) return null;
+        return release;
+    }
+
+    /// Starts downloading the installer the user asked for. One download at a
+    /// time, and only for the release the user saw.
+    pub fn beginInstall(self: *Runtime, expected_version: []const u8) ?InstallPreparation {
+        if (!self.available or self.install != null or self.install_state == .launching) return null;
+        const release = self.latest(expected_version) orelse return null;
+        const installer_value = self.installer() orelse return null;
+        if (self.prepared != null or self.sequence == std.math.maxInt(u64)) return null;
+        self.sequence += 1;
+        const preparation: InstallPreparation = .{ .id = self.sequence, .version = release.version, .installer = installer_value, .key = self.installer_key.? };
+        self.install = preparation;
+        self.install_state = .downloading;
+        self.install_error = .none;
+        return preparation;
+    }
+
+    pub fn completeInstall(self: *Runtime, id: u64, result: InstallResult) void {
+        const pending = self.install orelse return;
+        if (!self.available or pending.id != id) return;
+        self.install = null;
+        const current = self.latest(pending.version.text.slice());
+        self.install_error = if (current == null) .stale_version else switch (result) {
+            .ready => .none,
+            .network => .network,
+            .timeout => .timeout,
+            .verification_failed => .verification_failed,
+            .storage => .storage,
+        };
+        if (self.install_error != .none) {
+            self.install_state = .failed;
+            return;
+        }
+        self.prepared = pending.version;
+        self.install_state = .ready;
+    }
+
+    /// Authorizes running the verified installer for exactly the version the
+    /// user confirmed; the application quits once it has started.
+    pub fn beginLaunch(self: *Runtime, expected_version: []const u8) ?Version {
+        if (!self.available or self.install_state != .ready) return null;
+        const prepared = self.prepared orelse return null;
+        const release = self.latest(expected_version) orelse return null;
+        if (!std.mem.eql(u8, prepared.text.slice(), release.version.text.slice())) return null;
+        self.install_state = .launching;
+        return prepared;
+    }
+
+    pub fn launchResult(self: *Runtime, started: bool) void {
+        if (!self.available or self.install_state != .launching or started) return;
+        self.prepared = null;
+        self.install_state = .failed;
+        self.install_error = .launch_failed;
     }
 
     pub fn beginDownload(self: *Runtime, expected_version: []const u8) ?DownloadPreparation {
@@ -390,6 +525,10 @@ pub const Runtime = struct {
         self.check_error = .none;
         self.check_diagnostic = null;
         self.cancelDownload();
+        self.install = null;
+        self.prepared = null;
+        self.install_state = .idle;
+        self.install_error = .none;
     }
 };
 
@@ -640,4 +779,114 @@ test "updates actual Host encoding matches the independent URL-free Renderer fix
     const json = try std.json.Stringify.valueAlloc(std.testing.allocator, runtime.view(), .{});
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(std.mem.trim(u8, @embedFile("update.fixture"), "\r\n"), json);
+}
+
+const test_seed = [_]u8{7} ** 32;
+
+fn signedManifest(buffer: []u8, installer_bytes: []const u8, size: u64) ![]const u8 {
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(test_seed);
+    const signature = try pair.sign(installer_bytes, null);
+    var text: [Limits.installer_signature_text]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&text, &signature.toBytes());
+    return std.fmt.bufPrint(buffer, "{{\"version\":\"0.2.10\",\"downloads\":{{}},\"installers\":{{\"windows\":{{\"x64\":{{\"url\":\"https://downloads.metask-ai.com/metawork/x64.exe\",\"size\":{d},\"signature\":\"{s}\"}}}}}}}}", .{ size, text });
+}
+
+fn windowsRuntime() !Runtime {
+    var runtime = try Runtime.init("0.2.7", .{ .os = .windows, .arch = .x64 });
+    runtime.installer_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(test_seed)).public_key.toBytes();
+    runtime.start(1000, false);
+    var buffer: [1024]u8 = undefined;
+    const id = runtime.beginCheck().?;
+    try std.testing.expect(runtime.completeCheck(2000, id, .{ .release = try parseManifest(std.testing.allocator, try signedManifest(&buffer, "installer", 9), runtime.target) }));
+    return runtime;
+}
+
+test "updates read signed installers for the running Windows target only and ignore them elsewhere" {
+    var buffer: [1024]u8 = undefined;
+    const manifest = try signedManifest(&buffer, "installer", 9);
+    const windows = try parseManifest(std.testing.allocator, manifest, .{ .os = .windows, .arch = .x64 });
+    try std.testing.expectEqual(@as(u64, 9), windows.installer.?.size);
+    try std.testing.expectEqualStrings("https://downloads.metask-ai.com/metawork/x64.exe", windows.installer.?.url.slice());
+    try std.testing.expect((try parseManifest(std.testing.allocator, manifest, .{ .os = .windows, .arch = .arm64 })).installer == null);
+    try std.testing.expect((try parseManifest(std.testing.allocator, manifest, .{ .os = .macos, .arch = .x64 })).installer == null);
+    const signature = "A" ** (Limits.installer_signature_text - 2) ++ "==";
+    for ([_][]const u8{
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":[]}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":7}}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://evil.test/a.exe\",\"size\":9,\"signature\":\"" ++ signature ++ "\"}}}}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":0,\"signature\":\"" ++ signature ++ "\"}}}}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":9,\"signature\":\"short\"}}}}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":9}}}}",
+        "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":9,\"signature\":\"" ++ signature ++ "\",\"sha\":1}}}}",
+    }) |bytes| try std.testing.expectError(error.InvalidManifest, parseManifest(std.testing.allocator, bytes, .{ .os = .windows, .arch = .x64 }));
+}
+
+test "updates offer in-app installation only on Windows with a provisioned key" {
+    var runtime = try windowsRuntime();
+    try std.testing.expect(runtime.view().installAvailable);
+    runtime.installer_key = null;
+    try std.testing.expect(!runtime.view().installAvailable);
+    try std.testing.expect(runtime.beginInstall("0.2.10") == null);
+    var macos = try startedRuntime(false);
+    macos.installer_key = [_]u8{1} ** 32;
+    try installFixture(&macos);
+    try std.testing.expect(!macos.view().installAvailable);
+    try std.testing.expect(macos.beginInstall("0.2.10") == null);
+}
+
+test "updates prepare one installer for the confirmed version and launch it once" {
+    var runtime = try windowsRuntime();
+    try std.testing.expect(runtime.beginInstall("0.2.9") == null);
+    const pending = runtime.beginInstall("0.2.10").?;
+    try std.testing.expect(runtime.beginInstall("0.2.10") == null);
+    try std.testing.expectEqual(InstallState.downloading, runtime.view().installState);
+    try std.testing.expect(runtime.beginLaunch("0.2.10") == null);
+    runtime.completeInstall(pending.id + 1, .ready);
+    try std.testing.expectEqual(InstallState.downloading, runtime.view().installState);
+    runtime.completeInstall(pending.id, .ready);
+    try std.testing.expectEqual(InstallState.ready, runtime.view().installState);
+    try std.testing.expect(runtime.beginInstall("0.2.10") == null);
+    try std.testing.expect(runtime.beginLaunch("0.2.9") == null);
+    try std.testing.expectEqualStrings("0.2.10", runtime.beginLaunch("0.2.10").?.text.slice());
+    try std.testing.expect(runtime.beginLaunch("0.2.10") == null);
+    runtime.launchResult(false);
+    try std.testing.expectEqual(InstallError.launch_failed, runtime.view().installError);
+    try std.testing.expect(runtime.beginInstall("0.2.10") != null);
+}
+
+test "updates map installer failures and discard a prepared installer a newer release replaces" {
+    for ([_]InstallResult{ .network, .timeout, .verification_failed, .storage }, [_]InstallError{ .network, .timeout, .verification_failed, .storage }) |result, expected| {
+        var runtime = try windowsRuntime();
+        const pending = runtime.beginInstall("0.2.10").?;
+        runtime.completeInstall(pending.id, result);
+        try std.testing.expectEqual(InstallState.failed, runtime.view().installState);
+        try std.testing.expectEqual(expected, runtime.view().installError);
+    }
+    var runtime = try windowsRuntime();
+    const pending = runtime.beginInstall("0.2.10").?;
+    runtime.completeInstall(pending.id, .ready);
+    const check = runtime.beginCheck().?;
+    try std.testing.expect(runtime.completeCheck(3000, check, .{ .release = .{ .version = try Version.parse("0.2.11"), .download = null } }));
+    try std.testing.expectEqual(InstallState.idle, runtime.view().installState);
+    try std.testing.expect(runtime.beginLaunch("0.2.11") == null);
+    var stale = try windowsRuntime();
+    const old = stale.beginInstall("0.2.10").?;
+    const newer = stale.beginCheck().?;
+    try std.testing.expect(stale.completeCheck(3000, newer, .{ .release = .{ .version = try Version.parse("0.2.11"), .download = null } }));
+    stale.completeInstall(old.id, .ready);
+    try std.testing.expectEqual(InstallError.stale_version, stale.view().installError);
+    stale.stop();
+    try std.testing.expectEqual(InstallState.idle, stale.view().installState);
+    try std.testing.expect(stale.beginInstall("0.2.11") == null);
+}
+
+test "updates verify an installer signed by the release signing script" {
+    const manifest =
+        \\{"version":"0.2.10","downloads":{},"installers":{"windows":{"x64":{"url":"https://downloads.metask-ai.com/metawork/x64.exe","size":9,"signature":"Y3FVZ+LHNPKsXhigzTSsUoY6riDTj/7QegE0xH818xiukjONZ3Bj4IBJ5pT9+m9KQs+pz7ODnO6wQkWDbBxADg=="}}}}
+    ;
+    const installer = (try parseManifest(std.testing.allocator, manifest, .{ .os = .windows, .arch = .x64 })).installer.?;
+    var key: [32]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&key, "7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E=");
+    const Ed25519 = std.crypto.sign.Ed25519;
+    try Ed25519.Signature.fromBytes(installer.signature).verify("installer", try Ed25519.PublicKey.fromBytes(key));
 }

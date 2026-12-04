@@ -44,6 +44,8 @@ const agent_link = @import("metawork_agent_link");
 const event_pump = @import("event_pump");
 const app_stores = @import("app/stores.zig");
 const app_window = @import("app/window.zig");
+const builtin = @import("builtin");
+const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
 const update_http = @import("app/update_http_transport.zig");
@@ -218,6 +220,7 @@ const App = struct {
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
+    installer_directory: []const u8 = "",
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
@@ -470,9 +473,11 @@ const App = struct {
                 .management = control_storage.updateManagement(),
                 .transport = self.update_transport.?.transport(),
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller },
+                .installer_directory = self.installer_directory,
             };
             self.updates.?.start(product_identity.automatic_update_checks);
-            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload });
+            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
 
             // The MetaTeam inbox reads through the installed MetaTeam MCP
             // connection's device key, which never leaves this coordinator.
@@ -522,6 +527,29 @@ const App = struct {
     fn requestUpdateDownload(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestDownload(expected_version) else .unavailable;
+    }
+    fn requestUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.requestInstall(expected_version) else .unavailable;
+    }
+    fn requestUpdateRestart(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.requestRestart(expected_version) else .unavailable;
+    }
+    /// The installer outlives this process: it waits for the window to exit,
+    /// replaces the installation and starts the new version.
+    fn launchUpdateInstaller(context: ?*anyopaque, path: []const u8) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        if (builtin.os.tag != .windows) return error.Unsupported;
+        _ = try process_spawn.spawn(self.io, .{
+            .argv = &.{ path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        self.exit_reason = .user_quit;
+        if (self.single_instance) |coordinator| coordinator.stopIngress();
+        try self.platform.requestExplicitQuit();
     }
     fn openUpdateWebsite(context: *anyopaque) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1194,6 +1222,9 @@ pub fn run(init: std.process.Init) !void {
     stores_state.init(init.io, std.heap.c_allocator, &paths_state);
     defer stores_state.deinit();
     app.inbox_directory = paths_state.dataDir();
+    const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
+    defer std.heap.c_allocator.free(installer_directory);
+    app.installer_directory = installer_directory;
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before

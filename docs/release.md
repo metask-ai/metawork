@@ -29,4 +29,21 @@
 }
 ```
 
+Windows 应用内安装还需要可选的 `installers` 字段，每个 Windows 架构一项，结构见 [Product 更新合同](product-architecture.md#应用内安装windows)。`installers` 是旧客户端忽略的扩展字段，`downloads` 保持原样。发布者在持有签名私钥的机器上，对最终上传的、已 Authenticode 签名的安装器逐个运行：
+
+```bash
+node scripts/sign-update-installer.mjs metawork-0.2.13-windows-x64.exe "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-x64.exe?release=0.2.13&rev=20261116"
+```
+
+脚本输出 `{ url, size, signature }`，原样填入 `installers.windows.<arch>`。私钥是 Sparkle `generate_keys` 写入登录钥匙串的 Ed25519 seed（服务 `https://sparkle-project.org`、账户 `ed25519`）；不在 macOS 上签名时，用 `METAWORK_UPDATE_SIGNING_SEED_FILE` 指向只含 base64 seed 的文件。私钥不得进入仓库、命令参数或日志。脚本在签名前核对私钥与 `src/product/update_public_key.txt` 一致，不一致即失败。签名之后安装器字节不得再改变，否则客户端会拒绝它。
+
+```json
+"installers": {
+  "windows": {
+    "x64": { "url": "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-x64.exe?release=0.2.13&rev=20261116", "size": 123456789, "signature": "<base64>" },
+    "arm64": { "url": "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-arm64.exe?release=0.2.13&rev=20261116", "size": 123456789, "signature": "<base64>" }
+  }
+}
+```
+
 产物目录为 `https://downloads.metask-ai.com/metawork/v<version>/`。客户端校验清单及官方目标地址的规则见 [Product 更新合同](product-architecture.md#28-版本提醒与下载交接)。上传后从客户端使用的公开地址读回清单，核对版本和四个下载地址。遇到缓存的旧清单时，按响应的 `Cache-Control` 等待后再核对；已记录的托管配置为 `public, max-age=300, s-maxage=600`。

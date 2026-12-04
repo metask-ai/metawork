@@ -137,6 +137,17 @@ export type UpdateViewWire = {
     | "timeout"
     | "browser_unavailable"
     | "unavailable";
+  installAvailable: boolean;
+  installState: "idle" | "downloading" | "ready" | "launching" | "failed";
+  installError:
+    | "none"
+    | "stale_version"
+    | "network"
+    | "timeout"
+    | "verification_failed"
+    | "storage"
+    | "launch_failed"
+    | "unavailable";
 };
 export function decodeUpdateViewWire(
   value: unknown,
@@ -151,6 +162,9 @@ export function decodeUpdateViewWire(
     "downloadAvailable",
     "downloadState",
     "downloadError",
+    "installAvailable",
+    "installState",
+    "installError",
   ]);
   return {
     checkState: enumValue(item.checkState, path + ".checkState", [
@@ -230,6 +244,27 @@ export function decodeUpdateViewWire(
       "network",
       "timeout",
       "browser_unavailable",
+      "unavailable",
+    ] as const),
+    installAvailable: booleanValue(
+      item.installAvailable,
+      path + ".installAvailable",
+    ),
+    installState: enumValue(item.installState, path + ".installState", [
+      "idle",
+      "downloading",
+      "ready",
+      "launching",
+      "failed",
+    ] as const),
+    installError: enumValue(item.installError, path + ".installError", [
+      "none",
+      "stale_version",
+      "network",
+      "timeout",
+      "verification_failed",
+      "storage",
+      "launch_failed",
       "unavailable",
     ] as const),
   };

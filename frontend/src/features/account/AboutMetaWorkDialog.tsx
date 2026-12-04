@@ -88,6 +88,15 @@ export function AboutMetaWorkDialog({
                 <small>{t("updates.package_missing")}</small>
               )}
               {preparing && <small>{t("updates.preparing")}</small>}
+              {updates.installState === "downloading" && (
+                <small>{t("updates.installing_download")}</small>
+              )}
+              {updates.installState === "ready" && (
+                <small>{t("updates.install_ready")}</small>
+              )}
+              {updates.installState === "launching" && (
+                <small>{t("updates.install_launching")}</small>
+              )}
               {updates.downloadState === "opened" && (
                 <small>{t("updates.browser_opened")}</small>
               )}
@@ -105,7 +114,25 @@ export function AboutMetaWorkDialog({
               </DiagnosticDisclosure>
             )}
             <div className="about-update-actions">
-              {updates.downloadAvailable && (
+              {updates.installAvailable && (
+                <Button
+                  type="button"
+                  size="md"
+                  disabled={busy || checking}
+                  onClick={() =>
+                    void act(
+                      updates.installState === "ready" ? "restart" : "install",
+                    )
+                  }
+                >
+                  {t(
+                    updates.installState === "ready"
+                      ? "updates.restart_to_install"
+                      : "updates.install",
+                  )}
+                </Button>
+              )}
+              {updates.downloadAvailable && !updates.installAvailable && (
                 <Button
                   type="button"
                   size="md"

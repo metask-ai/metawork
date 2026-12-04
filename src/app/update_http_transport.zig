@@ -21,13 +21,51 @@ pub const Transport = struct {
     /// `diagnostic` receives the execution evidence when the request itself
     /// failed, and stays null when a response arrived.
     perform_fn: *const fn (*anyopaque, Request, []u8, *const Cancellation, *?update.CheckDiagnostic) Error!Response,
+    /// Streams an official installer into `sink` and returns the HTTP status;
+    /// only a 200 body is written.
+    download_fn: *const fn (*anyopaque, update.Url, *std.Io.Writer, *const Cancellation) Error!u16,
 };
 
 pub const Adapter = struct {
     http: *http.Engine,
 
     pub fn transport(self: *Adapter) Transport {
-        return .{ .context = self, .perform_fn = perform };
+        return .{ .context = self, .perform_fn = perform, .download_fn = download };
+    }
+
+    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *const Cancellation) Error!u16 {
+        const self: *Adapter = @ptrCast(@alignCast(context));
+        if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (!update.validDownloadUrl(url.slice())) return error.InvalidResponse;
+        return self.downloadAt(url.slice(), sink, cancellation, .fromSeconds(30 * 60));
+    }
+
+    fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *const Cancellation, timeout: std.Io.Duration) Error!u16 {
+        const result = self.http.run(.{
+            .consumer = .update,
+            .isolation = .public,
+            .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
+            .cancellation = .atomic(&cancellation.state),
+        }, fetchInto, .{ url, sink });
+        return switch (result.outcome) {
+            .completed => |status| status catch |err| mapError(err),
+            .failed => |err| mapError(err),
+        };
+    }
+
+    fn fetchInto(operation: *http.Operation, url: []const u8, sink: *std.Io.Writer) http.Error!u16 {
+        const uri = std.Uri.parse(url) catch return operation.fail(error.InvalidRequest);
+        var request = try operation.open(.GET, uri, .{ .standard_headers = .{ .accept_encoding = .{ .override = "identity" } }, .headers = &.{
+            .{ .name = "Cache-Control", .value = "no-cache" },
+        } });
+        defer request.deinit();
+        try request.send(null);
+        var response = try request.receiveHead();
+        const status: u16 = @intFromEnum(response.head.status);
+        if (status != 200) return status;
+        if (response.head.content_encoding != .identity) return operation.fail(error.InvalidResponse);
+        try request.stream(&response, sink);
+        return status;
     }
 
     fn perform(context: *anyopaque, request: Request, output: []u8, cancellation: *const Cancellation, diagnostic: *?update.CheckDiagnostic) Error!Response {
@@ -301,4 +339,52 @@ test "updates report where a real check stopped and why" {
     try std.testing.expectError(error.Network, adapter.performAt(url, false, &buffer, &cancellation, .fromSeconds(5), &handshake));
     try std.testing.expectEqual(Phase.connect, handshake.?.phase);
     try std.testing.expect(handshake.?.cause == .tls_failed or handshake.?.cause == .connect_failed);
+}
+
+test "updates HTTP streams an installer body and refuses an untrusted one" {
+    const Server = struct {
+        listener: *std.Io.net.Server,
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn serve(self: *@This()) !void {
+            var connection = try self.listener.accept(std.testing.io);
+            defer connection.close(std.testing.io);
+            var reads: [4096]u8 = undefined;
+            var writes: [4096]u8 = undefined;
+            var reader = connection.reader(std.testing.io, &reads);
+            var writer = connection.writer(std.testing.io, &writes);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            try request.respond("installer bytes", .{ .keep_alive = false });
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(std.testing.io);
+    var server: Server = .{ .listener = &listener };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/setup.exe", .{listener.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, threaded.io());
+    defer engine.deinit();
+    var adapter: Adapter = .{ .http = &engine };
+    var cancellation: Cancellation = .{ .io = threaded.io() };
+    var buffer: [64]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&buffer);
+    const status = adapter.downloadAt(url, &sink, &cancellation, .fromSeconds(5));
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    try std.testing.expectEqual(@as(u16, 200), try status);
+    try std.testing.expectEqualStrings("installer bytes", sink.buffered());
+
+    var bad_url: update.Url = .{ .len = "https://evil.test/setup.exe".len };
+    @memcpy(bad_url.bytes[0..bad_url.len], "https://evil.test/setup.exe");
+    try std.testing.expectError(error.InvalidResponse, adapter.transport().download_fn(&adapter, bad_url, &sink, &cancellation));
 }

@@ -16,7 +16,60 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-const Work = union(enum) { check: update.CheckPreparation, download: update.DownloadPreparation };
+/// Starts the verified installer and quits the application.
+pub const Launcher = struct {
+    context: ?*anyopaque,
+    launch_fn: *const fn (?*anyopaque, []const u8) anyerror!void,
+};
+
+const Work = union(enum) { check: update.CheckPreparation, download: update.DownloadPreparation, install: update.InstallPreparation };
+
+fn installerName(buffer: []u8, version: *const update.Version) []const u8 {
+    return std.fmt.bufPrint(buffer, "metawork-{s}-setup.exe", .{version.text.slice()}) catch unreachable;
+}
+
+/// Writes the installer to its file while it arrives and checks it against
+/// the size and signature the manifest promised, so nothing unverified is
+/// ever given the installer's name.
+const InstallerSink = struct {
+    interface: std.Io.Writer,
+    file: std.Io.File.Writer,
+    verifier: std.crypto.sign.Ed25519.Verifier,
+    expected: u64,
+    written: u64 = 0,
+    oversized: bool = false,
+    storage_failed: bool = false,
+
+    fn consume(self: *InstallerSink, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len > self.expected - self.written) {
+            self.oversized = true;
+            return error.WriteFailed;
+        }
+        self.verifier.update(bytes);
+        self.file.interface.writeAll(bytes) catch {
+            self.storage_failed = true;
+            return error.WriteFailed;
+        };
+        self.written += bytes.len;
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *InstallerSink = @alignCast(@fieldParentPtr("interface", writer));
+        try self.consume(writer.buffered());
+        writer.end = 0;
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.consume(bytes);
+            total += bytes.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.consume(last);
+            total += last.len;
+        }
+        return total;
+    }
+};
 const Job = struct {
     allocator: std.mem.Allocator,
     transport: http.Transport,
@@ -28,6 +81,8 @@ const Job = struct {
     thread: ?std.Thread = null,
     check_completion: update.CheckCompletion = .{ .failed = .{ .kind = .unavailable } },
     head_result: update.HeadResult = .network,
+    install_result: update.InstallResult = .network,
+    directory: []const u8,
     /// Execution evidence for this attempt, absent once a response arrived.
     diagnostic: ?update.CheckDiagnostic = null,
 
@@ -40,6 +95,10 @@ const Job = struct {
         const request: http.Request = switch (self.work) {
             .check => .manifest,
             .download => |value| .{ .download = value.url },
+            .install => |value| {
+                self.install_result = self.prepare(value);
+                return;
+            },
         };
         const response = self.transport.perform_fn(self.transport.context, request, &buffer, &self.cancellation, &self.diagnostic) catch |err| {
             self.check_completion = .{ .failed = .{ .kind = switch (err) {
@@ -61,7 +120,46 @@ const Job = struct {
                 self.check_completion = .{ .release = release };
             },
             .download => self.prechecked(response.status),
+            .install => unreachable,
         }
+    }
+
+    /// Replaces whatever an earlier download left with the installer for
+    /// this version, published under its name only once fully verified.
+    fn prepare(self: *Job, input: update.InstallPreparation) update.InstallResult {
+        const io = self.cancellation.io;
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteTree(io, self.directory) catch return .storage;
+        var directory = cwd.createDirPathOpen(io, self.directory, .{}) catch return .storage;
+        defer directory.close(io);
+        var name_buffer: [update.Limits.version_bytes + 32]u8 = undefined;
+        var atomic = directory.createFileAtomic(io, installerName(&name_buffer, &input.version), .{ .replace = true }) catch return .storage;
+        defer atomic.deinit(io);
+        const Ed25519 = std.crypto.sign.Ed25519;
+        const key = Ed25519.PublicKey.fromBytes(input.key) catch return .verification_failed;
+        var file_buffer: [64 * 1024]u8 = undefined;
+        var sink_buffer: [16 * 1024]u8 = undefined;
+        var sink: InstallerSink = .{
+            .interface = .{ .vtable = &.{ .drain = InstallerSink.drain }, .buffer = &sink_buffer },
+            .file = atomic.file.writer(io, &file_buffer),
+            .verifier = Ed25519.Signature.fromBytes(input.installer.signature).verifier(key) catch return .verification_failed,
+            .expected = input.installer.size,
+        };
+        const status = self.transport.download_fn(self.transport.context, input.installer.url, &sink.interface, &self.cancellation) catch |err| {
+            if (sink.storage_failed) return .storage;
+            if (sink.oversized) return .verification_failed;
+            return if (err == error.Timeout) .timeout else .network;
+        };
+        if (status != 200) {
+            std.log.scoped(.metawork).warn("update installer consumer=update status={d}", .{status});
+            return .network;
+        }
+        sink.interface.flush() catch return if (sink.storage_failed) .storage else .verification_failed;
+        sink.file.interface.flush() catch return .storage;
+        if (sink.written != sink.expected) return .verification_failed;
+        sink.verifier.verify() catch return .verification_failed;
+        atomic.replace(io) catch return .storage;
+        return .ready;
     }
 
     /// A check the server answered with something this client cannot use. The
@@ -115,9 +213,13 @@ pub const Coordinator = struct {
     management: update.Management,
     transport: http.Transport,
     host: Host,
+    launcher: Launcher,
     check: ?*Job = null,
     download: ?*Job = null,
+    install: ?*Job = null,
     stopped: bool = true,
+    /// Where the verified installer is kept; owned by Application.
+    installer_directory: []const u8,
 
     fn now(self: *const Coordinator) u64 {
         return self.host.now_ns_fn(self.host.context) / std.time.ns_per_ms;
@@ -137,7 +239,7 @@ pub const Coordinator = struct {
     fn startJob(self: *Coordinator, work: Work) !*Job {
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn };
+        job.* = .{ .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn, .directory = self.installer_directory };
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         return job;
     }
@@ -173,6 +275,37 @@ pub const Coordinator = struct {
         return if (self.stopped) .unavailable else .accepted;
     }
 
+    pub fn requestInstall(self: *Coordinator, expected_version: []const u8) Outcome {
+        self.assertMain();
+        if (self.stopped) return .unavailable;
+        if (self.install) |job|
+            return if (std.mem.eql(u8, expected_version, job.work.install.version.text.slice())) .accepted else .rejected;
+        const input = self.management.begin_install_fn(self.management.context, expected_version) orelse return .rejected;
+        self.install = self.startJob(.{ .install = input }) catch {
+            self.management.complete_install_fn(self.management.context, input.id, .storage);
+            return .unavailable;
+        };
+        self.reconcileTimer();
+        return if (self.stopped) .unavailable else .accepted;
+    }
+
+    /// Runs the installer prepared for exactly this version. On success the
+    /// Host is already quitting so the installer can replace the files.
+    pub fn requestRestart(self: *Coordinator, expected_version: []const u8) Outcome {
+        self.assertMain();
+        if (self.stopped) return .unavailable;
+        const version = self.management.begin_launch_fn(self.management.context, expected_version) orelse return .rejected;
+        var name_buffer: [update.Limits.version_bytes + 32]u8 = undefined;
+        const path = std.fs.path.join(self.allocator, &.{ self.installer_directory, installerName(&name_buffer, &version) }) catch {
+            self.management.launch_result_fn(self.management.context, false);
+            return .unavailable;
+        };
+        defer self.allocator.free(path);
+        const started = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
+        self.management.launch_result_fn(self.management.context, started);
+        return if (started) .accepted else .unavailable;
+    }
+
     pub fn openWebsite(self: *Coordinator) bool {
         self.assertMain();
         if (self.stopped) return false;
@@ -204,6 +337,12 @@ pub const Coordinator = struct {
             job.destroy();
             self.download = null;
         };
+        if (self.install) |job| if (job.finished.load(.acquire)) {
+            job.join();
+            self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
+            job.destroy();
+            self.install = null;
+        };
         self.reconcileTimer();
     }
 
@@ -219,7 +358,7 @@ pub const Coordinator = struct {
 
     fn reconcileTimer(self: *Coordinator) void {
         if (self.stopped) return;
-        const busy = self.check != null or self.download != null;
+        const busy = self.check != null or self.download != null or self.install != null;
         const next = self.management.next_check_fn(self.management.context);
         const ms: u64 = if (busy) 50 else if (next) |at| @max(1, at -| self.now()) else {
             self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
@@ -238,16 +377,12 @@ pub const Coordinator = struct {
         self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
         if (self.check) |job| job.cancellation.cancel();
         if (self.download) |job| job.cancellation.cancel();
-        if (self.check) |job| {
+        if (self.install) |job| job.cancellation.cancel();
+        inline for (.{ &self.check, &self.download, &self.install }) |slot| if (slot.*) |job| {
             job.join();
             job.destroy();
-        }
-        if (self.download) |job| {
-            job.join();
-            job.destroy();
-        }
-        self.check = null;
-        self.download = null;
+            slot.* = null;
+        };
     }
 };
 
@@ -270,6 +405,11 @@ const TestHost = struct {
     block_download: bool = false,
     block_check: bool = false,
     body: []const u8 = "{\"version\":\"0.2.8\",\"downloads\":{\"macos\":{\"arm64\":\"https://downloads.metask-ai.com/metawork/new.dmg?release=0.2.8\"}}}",
+    installer_body: []const u8 = "installer",
+    launched: usize = 0,
+    launch_fails: bool = false,
+    last_launch: [512]u8 = undefined,
+    last_launch_len: usize = 0,
 
     fn init() !TestHost {
         return .{ .state = try update.Runtime.init("0.2.7", .{ .os = .macos, .arch = .arm64 }), .main_thread = std.Thread.getCurrentId() };
@@ -305,6 +445,34 @@ const TestHost = struct {
     }
     fn cancel(context: *anyopaque) void {
         owner(context).state.cancelDownload();
+    }
+    fn beginInstall(context: *anyopaque, version: []const u8) ?update.InstallPreparation {
+        return owner(context).state.beginInstall(version);
+    }
+    fn completeInstall(context: *anyopaque, id: u64, result: update.InstallResult) void {
+        owner(context).state.completeInstall(id, result);
+    }
+    fn beginLaunch(context: *anyopaque, version: []const u8) ?update.Version {
+        return owner(context).state.beginLaunch(version);
+    }
+    fn launchResult(context: *anyopaque, started: bool) void {
+        owner(context).state.launchResult(started);
+    }
+    fn launch(context: ?*anyopaque, path: []const u8) !void {
+        const self = owner(context.?);
+        if (self.launch_fails) return error.InjectedLaunchFailure;
+        self.launched += 1;
+        @memcpy(self.last_launch[0..path.len], path);
+        self.last_launch_len = path.len;
+    }
+    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *const http.Cancellation) http.Error!u16 {
+        _ = url;
+        _ = cancellation;
+        const self = owner(context);
+        _ = self.requests.fetchAdd(1, .release);
+        sink.writeAll(self.installer_body) catch return error.InvalidResponse;
+        sink.flush() catch return error.InvalidResponse;
+        return 200;
     }
     fn stop(context: *anyopaque) void {
         owner(context).state.stop();
@@ -351,12 +519,15 @@ const TestHost = struct {
         return .{ .status = self.check_status, .body_len = self.body.len };
     }
     fn coordinator(self: *TestHost) Coordinator {
-        return .{ .allocator = std.testing.allocator, .io = std.testing.io, .management = .{ .context = self, .start_fn = start, .next_check_fn = next, .begin_check_fn = beginCheck, .complete_check_fn = completeCheck, .begin_download_fn = beginDownload, .complete_download_fn = completeDownload, .browser_result_fn = browserResult, .cancel_download_fn = cancel, .stop_fn = stop }, .transport = .{ .context = self, .perform_fn = perform }, .host = .{ .context = self, .now_ns_fn = now, .wake_fn = wake, .start_timer_fn = arm, .cancel_timer_fn = disarm, .open_fn = open, .on_main_thread_fn = onMain } };
+        return self.coordinatorAt("");
+    }
+    fn coordinatorAt(self: *TestHost, directory: []const u8) Coordinator {
+        return .{ .allocator = std.testing.allocator, .io = std.testing.io, .installer_directory = directory, .management = .{ .context = self, .start_fn = start, .next_check_fn = next, .begin_check_fn = beginCheck, .complete_check_fn = completeCheck, .begin_download_fn = beginDownload, .complete_download_fn = completeDownload, .browser_result_fn = browserResult, .cancel_download_fn = cancel, .begin_install_fn = beginInstall, .complete_install_fn = completeInstall, .begin_launch_fn = beginLaunch, .launch_result_fn = launchResult, .stop_fn = stop }, .transport = .{ .context = self, .perform_fn = perform, .download_fn = download }, .host = .{ .context = self, .now_ns_fn = now, .wake_fn = wake, .start_timer_fn = arm, .cancel_timer_fn = disarm, .open_fn = open, .on_main_thread_fn = onMain }, .launcher = .{ .context = self, .launch_fn = launch } };
     }
     fn settle(coordinator_value: *Coordinator) !void {
         for (0..1000) |_| {
             coordinator_value.drain();
-            if (coordinator_value.check == null and coordinator_value.download == null) return;
+            if (coordinator_value.check == null and coordinator_value.download == null and coordinator_value.install == null) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         return error.UpdateDidNotSettle;
@@ -549,4 +720,88 @@ test "updates record a download precheck the server answered but which rules the
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(update.DownloadError.network, host.state.view().downloadError);
     try std.testing.expectEqual(@as(usize, 0), host.opened);
+}
+
+fn signedWindowsHost(installer: []const u8, signed: []const u8, size: usize) !TestHost {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const pair = try Ed25519.KeyPair.generateDeterministic([_]u8{3} ** 32);
+    var signature: [update.Limits.installer_signature_text]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&signature, &(try pair.sign(signed, null)).toBytes());
+    var host: TestHost = .{ .state = try update.Runtime.init("0.2.7", .{ .os = .windows, .arch = .x64 }), .main_thread = std.Thread.getCurrentId(), .installer_body = installer };
+    host.state.installer_key = pair.public_key.toBytes();
+    var manifest: [1024]u8 = undefined;
+    host.body = try std.fmt.bufPrint(&manifest, "{{\"version\":\"0.2.8\",\"downloads\":{{}},\"installers\":{{\"windows\":{{\"x64\":{{\"url\":\"https://downloads.metask-ai.com/metawork/setup.exe\",\"size\":{d},\"signature\":\"{s}\"}}}}}}}}", .{ size, signature });
+    host.state.start(0, false);
+    const id = host.state.beginCheck().?;
+    _ = host.state.completeCheck(0, id, .{ .release = try update.parseManifest(std.testing.allocator, host.body, host.state.target) });
+    return host;
+}
+
+test "updates keep only a fully verified installer and launch it for the confirmed version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ root, "updates" });
+    defer std.testing.allocator.free(directory);
+
+    var host = try signedWindowsHost("installer", "installer", 9);
+    var coordinator = host.coordinatorAt(directory);
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try tmp.dir.createDirPath(std.testing.io, "updates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates/metawork-0.2.6-setup.exe", .data = "old" });
+    try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(update.InstallState.ready, host.state.view().installState);
+    var saved: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("installer", try tmp.dir.readFile(std.testing.io, "updates/metawork-0.2.8-setup.exe", &saved));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates/metawork-0.2.6-setup.exe", .{}));
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(@as(usize, 1), host.launched);
+    try std.testing.expect(std.mem.endsWith(u8, host.last_launch[0..host.last_launch_len], "metawork-0.2.8-setup.exe"));
+    try std.testing.expectEqual(update.InstallState.launching, host.state.view().installState);
+}
+
+test "updates refuse a tampered, truncated or oversized installer and never name it" {
+    const cases = [_]struct { body: []const u8, signed: []const u8, size: usize }{
+        .{ .body = "tampered!", .signed = "installer", .size = 9 },
+        .{ .body = "install", .signed = "installer", .size = 9 },
+        .{ .body = "installer+", .signed = "installer", .size = 9 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(root);
+        const directory = try std.fs.path.join(std.testing.allocator, &.{ root, "updates" });
+        defer std.testing.allocator.free(directory);
+        var host = try signedWindowsHost(case.body, case.signed, case.size);
+        var coordinator = host.coordinatorAt(directory);
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+        try TestHost.settle(&coordinator);
+        try std.testing.expectEqual(update.InstallError.verification_failed, host.state.view().installError);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates/metawork-0.2.8-setup.exe", .{}));
+        try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
+        try std.testing.expectEqual(@as(usize, 0), host.launched);
+    }
+}
+
+test "updates report a launch failure and keep the application running" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var host = try signedWindowsHost("installer", "installer", 9);
+    host.launch_fails = true;
+    var coordinator = host.coordinatorAt(root);
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
 }

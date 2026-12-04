@@ -52,6 +52,9 @@ export const initialWorkbenchState: WorkbenchState = {
       downloadAvailable: false,
       downloadState: "idle",
       downloadError: "none",
+      installAvailable: false,
+      installState: "idle",
+      installError: "none",
     },
     inbox: {
       accountScope: null,
