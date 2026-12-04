@@ -1,3 +1,4 @@
+/* CI demonstration: this change only touches a Renderer stylesheet. */
 .inbox-unread-badge {
   display: inline-grid;
   min-width: 18px;
