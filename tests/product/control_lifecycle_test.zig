@@ -7521,12 +7521,13 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         error.QueueFull,
         workbench.runScheduledTaskNow(schedule_id, 1),
     );
-    try std.testing.expectEqual(4, records.count);
+    try std.testing.expectEqual(5, records.count);
+    try records.expect(0, .@"storage.opened", .info, .{ .store = "schedules", .migrations_applied = 0 });
     for ([_]u64{ running_task, queued_task, 3 }, 0..) |id, i| {
         const run = &workbench.testTask(id).?.durable.runs[0].?;
-        try records.expect(i, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
+        try records.expect(i + 1, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
     }
-    try records.expect(3, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
+    try records.expect(4, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
