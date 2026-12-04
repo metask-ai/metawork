@@ -1734,6 +1734,7 @@ test("the files of a reply follow its last output and come before what supplemen
       linksComplete: true,
     },
     toolLog: { count: "0", revision: "0" },
+    process: { revision: "0", segments: [] },
     fileChanges: null,
     outputs: [
       output("1", "a.png"),

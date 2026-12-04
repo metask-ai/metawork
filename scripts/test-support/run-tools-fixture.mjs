@@ -22,7 +22,7 @@ function byOrder(left, right) {
 }
 
 /** The Run as a task page carries it: summary and references, no records. */
-function fixtureKind(name) {
+function fixtureKind(name = "") {
   if (name.startsWith("mcp__")) return "mcp";
   const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
   return processToolKinds.includes(kind) ? kind : "other";

@@ -3060,12 +3060,11 @@ summary::-webkit-details-marker {
   justify-content: flex-start;
 }
 .run-process-fold > button > svg {
-  transform: rotate(-90deg);
   width: 14px;
   height: 14px;
 }
-.run-process-fold[data-expanded="true"] > button > svg {
-  transform: none;
+.run-process-fold[data-expanded="false"] > button > svg {
+  transform: rotate(-90deg);
 }
 .run-deliverables {
   border: 1px solid var(--ui-border);
