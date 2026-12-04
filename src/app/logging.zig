@@ -145,6 +145,10 @@ pub fn installExecution(init: std.process.Init) void {
     install(.execution, .{ .directory = directory orelse return, .session = session orelse return });
 }
 
+pub fn sink() ?log.Sink {
+    return if (installed.load(.acquire)) engine.sink() else null;
+}
+
 pub fn record(comptime event: log.Event, values: anytype) void {
     if (installed.load(.acquire)) engine.sink().record(.info, event, values);
 }

@@ -2725,7 +2725,7 @@ test("Product Task kernels have one physical home without taking the executor", 
   assert.match(taskState, /pub const Task = struct/);
   assert.match(taskState, /pub fn applyEvent\(/);
   assert.match(taskState, /pub fn markTerminalRunsBeforeEventDrain\(/);
-  assert.match(taskState, /pub fn finalizeMarkedTerminalRunsAfterEventDrain\(/);
+  assert.match(taskState, /pub fn finalizeMarkedTerminalRunAfterEventDrain\(/);
   assert.match(taskState, /pub fn compactProjectionFacts\(/);
   for (const consumer of [taskPolicy, taskPersistence, taskView]) {
     assert.match(consumer, /task_state\.compactProjectionFacts\(/);

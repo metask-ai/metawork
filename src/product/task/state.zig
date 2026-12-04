@@ -1220,6 +1220,8 @@ pub const RunRecord = struct {
     usage: UsageView = .{},
     /// Details enrich the Core retry phase; notices never establish a phase.
     retry_observation: RetryObservation = .{},
+    /// Notices received, including those drained after worker publication.
+    provider_retries: u32 = 0,
     /// Latest monotonic Agent execution observation. These fields are
     /// runtime-only: an interrupted process never persists in-flight state.
     agent_phase: ?agent.RunStatePhase = null,
@@ -1940,54 +1942,50 @@ pub fn excludeRunFromConversation(task: *Task, run: *RunRecord) void {
     }
 }
 
-pub fn finalizeMarkedTerminalRunsAfterEventDrain(
+pub fn finalizeMarkedTerminalRunAfterEventDrain(
     task: *Task,
+    run: *RunRecord,
     finished_at_ms: ?u64,
     finished_at_unix_ms: ?u64,
 ) bool {
-    var changed = false;
-    for (task.durable.runs) |*entry| {
-        const run = &(entry.* orelse continue);
-        if (!run.terminal_event_drain_marked) continue;
-        std.debug.assert(terminalPayload(run) != null);
-        if (run.execution) |execution| if (!execution.terminal_receipts.isEmpty()) continue;
-        run.terminal_event_drain_marked = false;
-        if (run.output_segment_open or
-            run.output_continued_group != null or
-            run.output_segment.list.items.len != 0 or
-            run.output_continued.list.items.len != 0)
-        {
-            run.output_segment_open = false;
-            run.output_continued_group = null;
-            clearTrackedText(&run.output_segment);
-            clearTrackedText(&run.output_continued);
-            run.output_segment_redacted = false;
-            run.output_continued_redacted = false;
-        }
-        freezeRunElapsedMs(run, finished_at_ms);
-        if (terminalPayload(run).?.exclude_on_product_terminal and run.coverage == .pending)
-            excludeRunFromConversation(task, run);
-        run.noteProjectionChange();
-        run.event_stream_finalized = true;
-        if (run.finished_at_unix_ms == null)
-            run.finished_at_unix_ms = if (finished_at_unix_ms) |value|
-                if (value > 0 and value <= max_displayable_unix_ms) value else null
-            else
-                null;
-        run.assistant.committed_len = run.assistant.list.items.len;
-        if (run.assistant_output_start == null and run.commentary_count != 0) {
-            std.debug.assert(run.commentary_ends.len >= run.commentary_count);
-            run.commentary_ends[run.commentary_count - 1] =
-                @intCast(run.assistant.committed_len);
-        }
-        if (run.file_change_observation == .collecting and
-            run.pending_file_change_artifacts == 0)
-        {
-            run.file_change_observation = finalizedFileChangeObservation(run);
-        }
-        changed = true;
+    if (!run.terminal_event_drain_marked) return false;
+    std.debug.assert(terminalPayload(run) != null);
+    if (run.execution) |execution| if (!execution.terminal_receipts.isEmpty()) return false;
+    run.terminal_event_drain_marked = false;
+    if (run.output_segment_open or
+        run.output_continued_group != null or
+        run.output_segment.list.items.len != 0 or
+        run.output_continued.list.items.len != 0)
+    {
+        run.output_segment_open = false;
+        run.output_continued_group = null;
+        clearTrackedText(&run.output_segment);
+        clearTrackedText(&run.output_continued);
+        run.output_segment_redacted = false;
+        run.output_continued_redacted = false;
     }
-    return changed;
+    freezeRunElapsedMs(run, finished_at_ms);
+    if (terminalPayload(run).?.exclude_on_product_terminal and run.coverage == .pending)
+        excludeRunFromConversation(task, run);
+    run.noteProjectionChange();
+    run.event_stream_finalized = true;
+    if (run.finished_at_unix_ms == null)
+        run.finished_at_unix_ms = if (finished_at_unix_ms) |value|
+            if (value > 0 and value <= max_displayable_unix_ms) value else null
+        else
+            null;
+    run.assistant.committed_len = run.assistant.list.items.len;
+    if (run.assistant_output_start == null and run.commentary_count != 0) {
+        std.debug.assert(run.commentary_ends.len >= run.commentary_count);
+        run.commentary_ends[run.commentary_count - 1] =
+            @intCast(run.assistant.committed_len);
+    }
+    if (run.file_change_observation == .collecting and
+        run.pending_file_change_artifacts == 0)
+    {
+        run.file_change_observation = finalizedFileChangeObservation(run);
+    }
+    return true;
 }
 
 pub fn recordEventProjectionFailure(run: *RunRecord) bool {
@@ -2488,6 +2486,7 @@ pub fn applyEvent(
             };
         },
         .retry_notice => |retry| {
+            run.provider_retries +|= 1;
             if (terminalPayload(run) != null or run.core_activity_degraded or run.agent_phase != .retrying) {
                 run.agent_observation_degraded = true;
                 return .unchanged;
@@ -2947,8 +2946,9 @@ test "event drain withholds terminal facts and assistant suffix until finalizati
     }
     try std.testing.expect(markTerminalRunsBeforeEventDrain(&task));
     try std.testing.expectEqual(ModelActivity.none, run.model_activity);
-    try std.testing.expect(finalizeMarkedTerminalRunsAfterEventDrain(
+    try std.testing.expect(finalizeMarkedTerminalRunAfterEventDrain(
         &task,
+        run,
         900,
         1_000,
     ));
@@ -3031,14 +3031,14 @@ test "event drain applies Conversation exclusion even after queued cancellation 
         try std.testing.expect(productTerminalFacts(run) == null);
         try std.testing.expect(markTerminalRunsBeforeEventDrain(&task));
         try std.testing.expectEqual(ConversationCoverage.pending, run.coverage);
-        try std.testing.expect(finalizeMarkedTerminalRunsAfterEventDrain(&task, null, null));
+        try std.testing.expect(finalizeMarkedTerminalRunAfterEventDrain(&task, run, null, null));
         try std.testing.expectEqual(
             if (exclude) ConversationCoverage.excluded else ConversationCoverage.pending,
             run.coverage,
         );
         try std.testing.expectEqual(RunPhase.cancelled, runPhase(run));
         try std.testing.expect(!markTerminalRunsBeforeEventDrain(&task));
-        try std.testing.expect(!finalizeMarkedTerminalRunsAfterEventDrain(&task, null, null));
+        try std.testing.expect(!finalizeMarkedTerminalRunAfterEventDrain(&task, run, null, null));
         try std.testing.expectEqual(
             if (exclude) ConversationCoverage.excluded else ConversationCoverage.pending,
             run.coverage,
@@ -3097,8 +3097,9 @@ test "event drain advances the final commentary boundary with the committed suff
     run.terminal_publication.store(.published, .release);
 
     try std.testing.expect(markTerminalRunsBeforeEventDrain(&task));
-    try std.testing.expect(finalizeMarkedTerminalRunsAfterEventDrain(
+    try std.testing.expect(finalizeMarkedTerminalRunAfterEventDrain(
         &task,
+        run,
         null,
         null,
     ));
@@ -3160,8 +3161,9 @@ test "event drain does not infer Core protocol faults from local retained state"
         run.terminal_publication.store(.published, .release);
 
         try std.testing.expect(markTerminalRunsBeforeEventDrain(&task));
-        try std.testing.expect(finalizeMarkedTerminalRunsAfterEventDrain(
+        try std.testing.expect(finalizeMarkedTerminalRunAfterEventDrain(
             &task,
+            run,
             null,
             null,
         ));

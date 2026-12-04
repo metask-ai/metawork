@@ -730,6 +730,7 @@ desktopVertical: try {
     });
   }
   if (
+    !process.env.METAWORK_RUN_LOG_EVIDENCE &&
     !skillAutoRefreshOnly &&
     !activeInputOnly &&
     !boundaryOnly &&
@@ -784,6 +785,96 @@ desktopVertical: try {
       `Workspace choice was not committed to the product snapshot: ${JSON.stringify(afterChoose.workspaces)}`,
     );
   const expectedWorkspaceEpoch = selectedWorkspace.epoch;
+  if (process.env.METAWORK_RUN_LOG_EVIDENCE) {
+    const catalog = await poll(
+      async () => {
+        const workspace = (await snapshot()).workspaces.find(
+          (w) => w.id === workspaceId,
+        );
+        return workspace?.skillCatalog?.availability === "ready"
+          ? workspace.skillCatalog
+          : null;
+      },
+      commandTimeoutMs,
+      "workspace catalog",
+    );
+    const created = await invokeBridge("metawork.tasks.create", {
+      projectId: null,
+      workspace: { kind: "manual", workspaceId, expectedWorkspaceEpoch },
+      modelSelection: fixtureModelSelection(await snapshot()),
+      expectedSkillCatalogRevision: catalog.revision,
+      expectedSkillSelectionRevision: catalog.selectionRevision,
+      approvalMode: "manual",
+    });
+    assert.equal(created.accepted, true);
+    const taskId = created.taskId;
+    await invokeBridge("metawork.tasks.rename", {
+      taskId,
+      title: "private-log-sentinel title",
+    });
+    provider.enqueue(
+      toolSse("log-read", "read-1", "Read", { file_path: fixturePath }),
+      (payload) => {
+        const result = payload.messages
+          .at(-1)
+          .content.find(
+            (part) =>
+              part.type === "tool_result" && part.tool_use_id === "read-1",
+          );
+        assert.ok(result && !result.is_error);
+        assert.match(
+          JSON.stringify(result.content),
+          /agentcore-vertical-before/,
+        );
+        return textSse("log-final", "private-log-sentinel reply");
+      },
+    );
+    const sent = await invokeBridge("metawork.tasks.sendInput", {
+      taskId,
+      operationId: "run-log-check",
+      input: { kind: "text", text: "private-log-sentinel input" },
+    });
+    assert.equal(sent.outcome, "accepted");
+    const run = await poll(
+      async () => {
+        if (provider.error) throw provider.error;
+        const task = (
+          await snapshot({ taskId, includeManagement: false })
+        ).tasks.find((t) => t.id === taskId);
+        return task?.activeOperation === null && task.runs[0]?.terminal
+          ? task.runs[0]
+          : null;
+      },
+      runTimeoutMs,
+      "tool Run terminal",
+    );
+    assert.equal(run.terminal.outcome, "completed");
+    const log = await stopApplication("Run logging desktop verification");
+    const rows = log
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.ok(rows.every((row) => row.level === "info"));
+    assert.doesNotMatch(
+      log,
+      /private-log-sentinel|agentcore-vertical-before|fixture\.txt|metawork-agentcore-vertical-fixture-key/,
+    );
+    const started = rows.filter((row) => row.event === "run.started");
+    const finished = rows.filter((row) => row.event === "run.finished");
+    assert.equal(started.length, 1);
+    assert.equal(finished.length, 1);
+    assert.equal(started[0].fields.task_id, Number(taskId));
+    assert.equal(started[0].fields.run_id, Number(run.id));
+    assert.equal(finished[0].fields.run_id, Number(run.id));
+    assert.equal(finished[0].fields.task_id, Number(taskId));
+    assert.equal(finished[0].fields.tool_calls, 1);
+    assert.equal(finished[0].fields.tool_failures, 0);
+    await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
+    process.stdout.write(
+      "Clean desktop Run logged one successful Read and explicit Quit.\n",
+    );
+    break desktopVertical;
+  }
   if (executionLinkOnly) {
     const evidencePath =
       process.env.METAWORK_EXECUTION_LINK_EVIDENCE ??
@@ -2742,6 +2833,7 @@ async function stopApplication(label) {
     ["user_quit"],
     label,
   );
+  return log;
 }
 
 async function probeUnifiedAttachmentInputs() {
