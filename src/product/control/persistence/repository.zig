@@ -233,6 +233,7 @@ fn vacateOrder(a: std.mem.Allocator, rows: []const codec.Row) !sql.Mutation {
 const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records" };
 
 pub const Prepared = struct {
+    failure_cause: ?anyerror = null,
     arena: *std.heap.ArenaAllocator,
     next_index: ?*Index,
     previous: Witness,
@@ -392,8 +393,9 @@ pub const Repository = struct {
     }
 
     pub fn commit(self: *Repository, prepared: *Prepared) sql.MutationOutcome {
+        prepared.failure_cause = null;
         if (!Witness.eql(prepared.previous, self.witness)) return .conflict;
-        const result = self.database.mutateChunks(prepared.chunks);
+        const result = self.database.mutateChunksReporting(prepared.chunks, &prepared.failure_cause);
         if (result == .committed) self.accept(prepared);
         return result;
     }

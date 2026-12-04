@@ -7,11 +7,13 @@ const backend = @import("connection.zig");
 const c = backend.c;
 const Connection = backend.Connection;
 
+pub const Report = struct { version: u32, applied: u32 };
+
 pub fn apply(
     allocator: std.mem.Allocator,
     connection: *Connection,
     migrations: []const sql.Migration,
-) backend.OpenError!u32 {
+) backend.OpenError!Report {
     connection.setAuthorizer(backend.internalTransactionAuthorizer) catch |err|
         return migrationFailure(err);
     connection.execRaw("BEGIN IMMEDIATE;") catch |err|
@@ -36,10 +38,10 @@ pub fn apply(
         _ = connection.rollbackConfirmed();
         return error.MigrationOutcomeUnknown;
     }
-    return @intCast(applied);
+    return applied;
 }
 
-fn applyPending(allocator: std.mem.Allocator, connection: *Connection, migrations: []const sql.Migration) backend.OpenError!usize {
+fn applyPending(allocator: std.mem.Allocator, connection: *Connection, migrations: []const sql.Migration) backend.OpenError!Report {
     connection.setAuthorizer(backend.metadataAuthorizer) catch |err|
         return migrationFailure(err);
     connection.execRaw(
@@ -66,7 +68,7 @@ fn applyPending(allocator: std.mem.Allocator, connection: *Connection, migration
     const applied = try verifyPrefix(connection, migrations);
     if (applied != migrations.len) return error.Corrupt;
 
-    return applied;
+    return .{ .version = @intCast(applied), .applied = @intCast(applied - persisted) };
 }
 
 fn verifyPrefix(

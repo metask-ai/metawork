@@ -1183,6 +1183,7 @@ const EventFeed = struct {
 };
 
 pub const Coordinator = struct {
+    log_sink: ?@import("metawork_log_contract").Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     management: inbox.Management,
@@ -1273,8 +1274,8 @@ pub const Coordinator = struct {
 
     fn openMirror(self: *Coordinator) void {
         const opened: ?cache.Opened = switch (self.mirror_place orelse .memory) {
-            .directory => |directory| if (self.mirror.reopened >= reopen_limit) cache.openMemory(self.io, self.allocator) else cache.open(self.io, self.allocator, directory),
-            .memory => cache.openMemory(self.io, self.allocator),
+            .directory => |directory| if (self.mirror.reopened >= reopen_limit) cache.openMemory(self.io, self.allocator, self.log_sink) else cache.open(self.io, self.allocator, directory, self.log_sink),
+            .memory => cache.openMemory(self.io, self.allocator, self.log_sink),
         };
         if (opened) |value| {
             self.mirror.database = value.database;

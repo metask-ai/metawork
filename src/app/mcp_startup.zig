@@ -1,3 +1,4 @@
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const agent = @import("metawork_agent");
@@ -46,7 +47,9 @@ pub fn emptyRuntimeManifest(
 pub fn prepare(
     store: ?*mcp_configuration.FileStore,
     credential_store_optional: ?*mcp_platform.CredentialStore,
+    sink: ?log.Sink,
 ) !Preparation {
+    errdefer |err| log.storageOpenFailed(sink, .mcp_configuration, err);
     const configuration_store = store orelse
         return .{
             .preparation = try mcp_configuration.prepare(
@@ -68,16 +71,24 @@ pub fn prepare(
     }, configuration_limits) catch unreachable;
     _ = configuration_store.resumeQuarantine(std.heap.c_allocator, empty_registry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return quarantineFailure(err),
+        else => {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
+            return quarantineFailure(err);
+        },
     };
-    var diagnostic: mcp_configuration.RecoveryDiagnostic = if (configuration_store.hasQuarantine() catch
-        return unavailable(.read_failed, .recovery_required, .read_failed))
+    var diagnostic: mcp_configuration.RecoveryDiagnostic = if (configuration_store.hasQuarantine() catch |err| {
+        log.storageOpenFailed(sink, .mcp_configuration, err);
+        return unavailable(.read_failed, .recovery_required, .read_failed);
+    })
         .quarantined_credentials_retained
     else
         .none;
-    var restored_bytes = configuration_store.loadAlloc(std.heap.c_allocator) catch |err| switch (err) {
+    var restored_bytes = configuration_store.loadAllocWithCause(std.heap.c_allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return unavailable(.read_failed, .recovery_required, .read_failed),
+        else => {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
+            return unavailable(.read_failed, .recovery_required, .read_failed);
+        },
     };
     defer if (restored_bytes) |bytes| std.heap.c_allocator.free(bytes);
     var registry_corrupt = false;
@@ -89,6 +100,7 @@ pub fn prepare(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
+                log.storageOpenFailed(sink, .mcp_configuration, err);
                 registry_corrupt = true;
                 break :registry null;
             },
@@ -100,6 +112,7 @@ pub fn prepare(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
+                log.storageOpenFailed(sink, .mcp_configuration, err);
                 registry_corrupt = true;
                 break :registry null;
             },
@@ -114,7 +127,10 @@ pub fn prepare(
         }
         configuration_store.quarantine(std.heap.c_allocator, .registry, empty_registry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return quarantineFailure(err),
+            else => {
+                log.storageOpenFailed(sink, .mcp_configuration, err);
+                return quarantineFailure(err);
+            },
         };
         try replaceRestoredBytes(&restored_bytes, empty_registry);
         restored_registry = try mcp_configuration.decode(std.heap.c_allocator, restored_bytes.?, configuration_limits);
@@ -132,11 +148,13 @@ pub fn prepare(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PersistenceOutcomeUnknown => {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
             recovery_failed = true;
             management_health = .outcome_unknown;
             diagnostic = .journal_recovery_failed;
         },
         error.TransactionCorrupt, error.TransactionGenerationMismatch, error.TransactionRegistryMismatch => {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
             const isolated = quarantineJournal(configuration_store, empty_registry) catch |quarantine_err| switch (quarantine_err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return quarantineFailure(quarantine_err),
@@ -150,11 +168,13 @@ pub fn prepare(
             }
         },
         else => {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
             recovery_failed = true;
             management_health = .recovery_required;
             diagnostic = .journal_recovery_failed;
         },
     };
+    var migrations_applied: u32 = 0;
     if (!recovery_failed and restored_bytes != null and source_schema_version != mcp_configuration.schema_version) {
         var migrated = mcp_configuration.decode(
             std.heap.c_allocator,
@@ -175,12 +195,15 @@ pub fn prepare(
             migrated.value,
             configuration_limits,
         ) catch unreachable;
-        configuration_store.commit(migrated_bytes) catch |err| {
+        if (configuration_store.commitWithCause(migrated_bytes)) |_| {
+            migrations_applied = 1;
+        } else |err| {
+            log.storageOpenFailed(sink, .mcp_configuration, err);
             management_health = if (err == error.PersistenceOutcomeUnknown)
                 .outcome_unknown
             else
                 .recovery_required;
-        };
+        }
         try replaceRestoredBytes(&restored_bytes, migrated_bytes);
     }
     if (!recovery_failed and restored_bytes != null) {
@@ -246,6 +269,7 @@ pub fn prepare(
         credential_store.resolver(),
         configuration_limits,
     );
+    if (management_health == .ready and !recovery_failed) log.storageOpened(sink, .mcp_configuration, mcp_configuration.schema_version, migrations_applied);
     preparation.recovery_diagnostic = diagnostic;
     return .{
         .preparation = preparation,
@@ -369,7 +393,7 @@ test "MCP startup classifies registry and journal together without deleting quar
         Probe.deletions = 0;
         harness.runtime.options.platform.services.delete_credential_fn = Probe.remove;
         for (0..2) |_| {
-            var restored = try prepare(&store, &credentials);
+            var restored = try prepare(&store, &credentials, null);
             defer restored.preparation.deinit();
             try std.testing.expectEqual(case.diagnostic, restored.preparation.recovery_diagnostic);
             try std.testing.expectEqual(case.generation, restored.preparation.generation());
@@ -405,7 +429,7 @@ test "MCP startup does not turn read failure into empty configuration" {
     defer lock.close(std.testing.io);
     try tmp.dir.createDir(std.testing.io, mcp_configuration.file_name, .default_dir);
     var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = mcp_platform.quarantineMove() };
-    var restored = try prepare(&store, null);
+    var restored = try prepare(&store, null, null);
     defer restored.preparation.deinit();
     try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .read_failed }, restored.preparation.state);
     try std.testing.expectEqual(mcp_configuration.RecoveryDiagnostic.read_failed, restored.preparation.recovery_diagnostic);
@@ -423,7 +447,7 @@ test "MCP startup keeps the supported schema one migration policy" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
-    var restored = try prepare(&store, &credentials);
+    var restored = try prepare(&store, &credentials, null);
     defer restored.preparation.deinit();
     try std.testing.expectEqual(@as(?u64, 7), restored.preparation.generation());
     try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
@@ -470,14 +494,14 @@ test "MCP startup keeps quarantine write failure and unknown outcome unavailable
         store.quarantine_move = .{ .move_fn = Probe.move };
         vtable.fileSync = Probe.sync;
         store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-        var failed = try prepare(&store, &credentials);
+        var failed = try prepare(&store, &credentials, null);
         defer failed.preparation.deinit();
         try std.testing.expect(failed.preparation.state == .unavailable);
         try std.testing.expectEqual(if (unknown) mcp_configuration.StoreHealth.outcome_unknown else .recovery_required, failed.management_health);
         try std.testing.expectEqual(if (unknown) mcp_configuration.RecoveryDiagnostic.quarantine_outcome_unknown else .quarantine_failed, failed.preparation.recovery_diagnostic);
         store.io = std.testing.io;
         store.quarantine_move = mcp_platform.quarantineMove();
-        var recovered = try prepare(&store, &credentials);
+        var recovered = try prepare(&store, &credentials, null);
         defer recovered.preparation.deinit();
         try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, recovered.management_health);
         try std.testing.expectEqual(@as(?u64, 1), recovered.preparation.generation());

@@ -6,10 +6,12 @@ const automation_api = @import("metawork_automation");
 pub const Adapter = struct {
     runtime: automation_api.Runtime,
     real_native_dialogs: bool = false,
+    storage_fixture: bool = false,
 
     pub fn init(env_map: *std.process.Environ.Map) Adapter {
         return .{
             .runtime = automation_api.Runtime.init(env_map),
+            .storage_fixture = automation_api.enabled and std.mem.eql(u8, env_map.get("METAWORK_AUTOMATION_STORAGE") orelse "", "1"),
             .real_native_dialogs = if (automation_api.enabled)
                 std.mem.eql(u8, env_map.get("METAWORK_AUTOMATION_NATIVE_DIALOGS") orelse "", "1")
             else

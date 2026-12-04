@@ -1597,6 +1597,7 @@ pub const Runtime = struct {
             io,
             std.Thread.getCurrentId(),
         );
+        custom_providers.log_sink = configuration.log_sink;
         errdefer custom_providers.deinit();
         const canonical_user_home = if (configuration.directories.canonical_user_home) |home| home_copy: {
             if (home.len == 0 or !std.fs.path.isAbsolute(home) or
@@ -1622,7 +1623,11 @@ pub const Runtime = struct {
             limits.max_workspace_bytes,
             .{
                 .system_path = configuration.directories.automatic_workspace_system_root,
-                .store = if (configuration.directories.automatic_workspace_configuration_store) |store| store.persistence() else null,
+                .store = if (configuration.directories.automatic_workspace_configuration_store) |store| persistence: {
+                    var capability = store.persistence();
+                    capability.log_sink = configuration.log_sink;
+                    break :persistence capability;
+                } else null,
                 .testing_root = configuration.directories.testing_automatic_workspace_root,
             },
         );
@@ -1633,6 +1638,7 @@ pub const Runtime = struct {
             .max_file_bytes = limits.max_attachment_file_bytes,
             .max_staged_bytes = limits.max_staged_attachment_bytes,
         }, configuration.attachment_store, configuration.attachment_images, configuration.attachment_archive_tool);
+        attachments.log_sink = configuration.log_sink;
         errdefer attachments.deinit();
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
@@ -1652,6 +1658,7 @@ pub const Runtime = struct {
             .max_items = limits.max_scheduled_tasks,
             .max_projection_bytes = limits.max_scheduled_task_projection_bytes,
         }, .{
+            .log_sink = configuration.log_sink,
             .timer = configuration.schedule_timer,
             .persistence = configuration.schedule_persistence,
             .notifier = configuration.schedule_notifier,
@@ -1752,6 +1759,7 @@ pub const Runtime = struct {
             configured_skill_ports,
             .{
                 .state = .{
+                    .log_sink = configuration.log_sink,
                     .management = configuration.skill_management,
                     .enablement = configuration.skill_enablement,
                 },
@@ -1829,7 +1837,7 @@ pub const Runtime = struct {
             if (configuration.task_persistence.restore_fn) |restore| {
                 const loaded = restore(configuration.task_persistence.context) catch |err| failed: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    control.task_persistence_health = .corrupt;
+                    control.setTaskPersistenceHealth(.corrupt, .unknown);
                     break :failed null;
                 };
                 if (loaded) |value| {
@@ -1838,7 +1846,7 @@ pub const Runtime = struct {
                     control.restoreTaskState(&recovered) catch |err| {
                         control.clearRestoredTaskStateNoFail();
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        control.task_persistence_health = .corrupt;
+                        control.setTaskPersistenceHealth(.corrupt, .unknown);
                     };
                 }
             }
@@ -4947,7 +4955,7 @@ pub const Runtime = struct {
             if (transaction.created) |*created| created.task.reveal();
             self.finishHandoff(transaction, outcome == .committed);
             self.pending_handoff = null;
-            self.task_persistence_health = if (outcome == .committed) .ready else .write_failed;
+            self.setTaskPersistenceHealth(if (outcome == .committed) .ready else .write_failed, .unknown);
             self.bumpRevision();
         }
         return true;
@@ -5012,10 +5020,10 @@ pub const Runtime = struct {
                     self.approval_history_dirty = true;
                 }
                 if (completion.readback or result == .committed)
-                    self.task_persistence_health = .ready
+                    self.setTaskPersistenceHealth(.ready, .unknown)
                 else {
                     self.approval_history_dirty = true;
-                    self.markTaskPersistenceWriteFailed();
+                    self.markTaskPersistenceWriteFailed(completion.failure_origin);
                 }
             },
             .outcome_unknown => {
@@ -5024,20 +5032,20 @@ pub const Runtime = struct {
                     self.approval_history_unknown = completion.token;
                 }
                 self.approval_history_dirty = true;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
             },
         } else if (!completion.readback) {
             self.approval_history_dirty = true;
-            if (!self.shutting_down) self.markTaskPersistenceWriteFailed();
+            if (!self.shutting_down) self.markTaskPersistenceWriteFailed(.unknown);
         }
     }
 
-    fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth) void {
+    fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         switch (health) {
-            .ready => self.task_persistence_health = .ready,
-            .write_failed => self.markTaskPersistenceWriteFailed(),
-            .outcome_unknown => self.task_persistence_health = .outcome_unknown,
+            .ready => self.setTaskPersistenceHealth(.ready, .unknown),
+            .write_failed => self.markTaskPersistenceWriteFailed(origin),
+            .outcome_unknown => self.setTaskPersistenceHealth(.outcome_unknown, .unknown),
         }
     }
 
@@ -5103,7 +5111,7 @@ pub const Runtime = struct {
         {
             self.queueApprovalProjection(false) catch |err| switch (err) {
                 error.QueueFull, error.TaskBusy => {},
-                else => self.markTaskPersistenceWriteFailed(),
+                else => self.markTaskPersistenceWriteFailed(.unknown),
             };
         }
     }
@@ -5414,16 +5422,16 @@ pub const Runtime = struct {
             if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
             var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
             switch (self.task_persistence.commitConfirmed(&candidate)) {
-                .committed => self.task_persistence_health = .ready,
+                .committed => self.setTaskPersistenceHealth(.ready, .unknown),
                 .failed => {
-                    self.markTaskPersistenceWriteFailed();
+                    self.markTaskPersistenceWriteFailed(candidate.failure_origin);
                     return error.TaskPersistenceFailed;
                 },
                 .outcome_unknown => {
                     self.approval_history_unknown = candidate.token orelse return error.TaskPersistenceFailed;
                     rollback = false;
                     self.approval_history_dirty = true;
-                    self.task_persistence_health = .outcome_unknown;
+                    self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                     self.bumpRevision();
                     return error.TaskPersistenceOutcomeUnknown;
                 },
@@ -6122,7 +6130,7 @@ pub const Runtime = struct {
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         return switch (if (resolved_pending) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.recover(&candidate)) {
             .committed => recovered: {
-                self.task_persistence_health = .ready;
+                self.setTaskPersistenceHealth(.ready, .unknown);
                 self.approval_history_dirty = false;
                 self.bumpRevision();
                 break :recovered .recovered;
@@ -6130,7 +6138,7 @@ pub const Runtime = struct {
             .failed => .failed,
             .outcome_unknown => unknown: {
                 self.ordinary_history_unknown = candidate.token;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                 self.bumpRevision();
                 break :unknown .outcome_unknown;
             },
@@ -8858,7 +8866,7 @@ pub const Runtime = struct {
             recovered.value.next_task_recent_order,
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
-            self.task_persistence_health = .degraded;
+            self.setTaskPersistenceHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
     }
 
@@ -9396,16 +9404,23 @@ pub const Runtime = struct {
             => {},
             else => {
                 if (self.task_persistence_health.operational()) {
-                    self.task_persistence_health = .write_failed;
+                    self.setTaskPersistenceHealth(.write_failed, .unknown);
                     self.bumpRevision();
                 }
             },
         };
     }
 
-    fn markTaskPersistenceWriteFailed(self: *Runtime) void {
+    fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
+        const previous = self.task_persistence_health;
+        if (previous == health) return;
+        self.task_persistence_health = health;
+        if (origin) |cause| product_log.storageHealthChanged(self.log_sink, .history, previous, health, cause);
+    }
+
+    fn markTaskPersistenceWriteFailed(self: *Runtime, origin: ?product_log.Origin) void {
         if (self.task_persistence_health == .write_failed) return;
-        self.task_persistence_health = .write_failed;
+        self.setTaskPersistenceHealth(.write_failed, origin);
         self.bumpRevision();
     }
 
@@ -9419,6 +9434,14 @@ pub const Runtime = struct {
         purpose: HistoryWritePurpose,
     ) Error!void {
         return self.commitTaskHistory(checkpoint_override, purpose, null);
+    }
+
+    fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
+        if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
+            .scope = failure.scope,
+            .code = failure.code,
+            .origin = product_log.Origin.internal,
+        });
     }
 
     fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
@@ -9440,22 +9463,19 @@ pub const Runtime = struct {
         self.syncHistoryCredentials(null, null);
         if (!self.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
         var scratch = self.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
-            self.markTaskPersistenceWriteFailed();
+            self.markTaskPersistenceWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);
             return err;
         };
         defer scratch.deinit();
         if (transaction) |tx| tx.plan.project(scratch.state.tasks);
         const persistence_limits = self.taskPersistenceLimits();
         if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
-            if (!builtin.is_test) std.log.scoped(.metawork).err(
-                "Task history invariant rejected scope={s} entity_id={d} code={s}",
-                .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) },
-            );
-            self.markTaskPersistenceWriteFailed();
+            self.recordHistoryInvariantRejected(failure);
+            self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
         if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
-            self.markTaskPersistenceWriteFailed();
+            self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
@@ -9465,18 +9485,18 @@ pub const Runtime = struct {
             .committed => {
                 self.approval_history_dirty = false;
                 if (self.task_persistence_health != .ready) {
-                    self.task_persistence_health = .ready;
+                    self.setTaskPersistenceHealth(.ready, .unknown);
                     self.bumpRevision();
                 }
             },
             .failed => {
-                if (!builtin.is_test) if (candidate.failure) |failure| std.log.scoped(.metawork).err("Task history invariant rejected scope={s} entity_id={d} code={s}", .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) });
-                self.markTaskPersistenceWriteFailed();
+                if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
+                self.markTaskPersistenceWriteFailed(if (candidate.failure != null) .internal else candidate.failure_origin);
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
                 self.ordinary_history_unknown = candidate.token;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                 self.bumpRevision();
                 return error.TaskPersistenceOutcomeUnknown;
             },
@@ -9825,7 +9845,12 @@ pub const Runtime = struct {
         self.task_persistence.security_epoch = status.epoch;
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
-        if (!status.ready and self.task_persistence_health != .outcome_unknown) self.markTaskPersistenceWriteFailed();
+        if (!status.ready and self.task_persistence_health != .outcome_unknown) {
+            // The snapshot historically projects write_failed here even when
+            // the initial open failed. No credential write was attempted then.
+            const initial_failure = status.restore_failed and self.task_persistence_health == .read_failed;
+            self.markTaskPersistenceWriteFailed(if (initial_failure) null else .unknown);
+        }
     }
 
     fn invalidateProjectionSecurity(self: *Runtime) void {
@@ -9844,7 +9869,7 @@ pub const Runtime = struct {
     /// not shown.
     fn redactAllProductProjectionsNoFail(self: *Runtime, credential: []const u8) bool {
         if (credential.len == 0) return false;
-        self.task_runtime.redactPreservedHistory(credential) catch self.markTaskPersistenceWriteFailed();
+        self.task_runtime.redactPreservedHistory(credential) catch self.markTaskPersistenceWriteFailed(.unknown);
         var rewrote = self.redactWorkspaceProjectionsNoFail(credential);
         rewrote = self.redactCatalogProjectionsNoFail(credential) or rewrote;
         rewrote = self.schedule.redactInMemoryNoFail(
@@ -12868,53 +12893,7 @@ fn testPermissionRequest(tool_name: []const u8, arguments_json: []const u8) life
     };
 }
 
-const TestRunLog = struct {
-    const log = @import("metawork_log_contract");
-    const Entry = struct { event: log.Event, level: log.Level, fields: log.Fields };
-    entries: [8]Entry = undefined,
-    only: ?log.Event = null,
-    count: usize = 0,
-
-    pub fn sink(self: *@This()) log.Sink {
-        return log.testing.sink(self, collect);
-    }
-
-    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
-        const self: *@This() = @ptrCast(@alignCast(context));
-        if (self.only) |filter| if (event != filter) return;
-        if (self.count < self.entries.len)
-            self.entries[self.count] = .{ .event = event, .level = level, .fields = fields.* };
-        self.count += 1;
-    }
-
-    pub fn expect(self: *const @This(), index: usize, event: log.Event, level: log.Level, expected: anytype) !void {
-        try std.testing.expect(index < self.count and index < self.entries.len);
-        const entry = &self.entries[index];
-        try std.testing.expectEqual(event, entry.event);
-        try std.testing.expectEqual(level, entry.level);
-        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
-        defer parsed.deinit();
-        try std.testing.expect(parsed.value.object.count() <= 20);
-        for ([_][]const u8{ "private-log-sentinel", "https://", "http://", "Bearer ", "sk-", "SECRET-KEY", "/Users/", "/home/", "/tmp/", "@example.", "Project rule." }) |forbidden| {
-            try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), forbidden) == null);
-        }
-        // Only scalar counts/flags and null can go unasserted. A new string
-        // (or a nested payload) must match an explicitly expected fixture value.
-        var it = parsed.value.object.iterator();
-        while (it.next()) |field| switch (field.value_ptr.*) {
-            .integer, .bool, .null => {},
-            else => try std.testing.expect(std.meta.stringToEnum(std.meta.FieldEnum(@TypeOf(expected)), field.key_ptr.*) != null),
-        };
-        inline for (std.meta.fields(@TypeOf(expected))) |field| {
-            const actual = parsed.value.object.get(field.name) orelse return error.MissingLogField;
-            const wanted = try std.json.Stringify.valueAlloc(std.testing.allocator, @field(expected, field.name), .{});
-            defer std.testing.allocator.free(wanted);
-            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
-            defer std.testing.allocator.free(encoded);
-            try std.testing.expectEqualStrings(wanted, encoded);
-        }
-    }
-};
+const TestRunLog = product_log.testing.Records;
 
 test "run.finished records the final provider failure after drain exactly once" {
     var records: TestRunLog = .{};
@@ -14652,7 +14631,8 @@ test "Task persistence failure publishes metadata and retries the next save" {
         .storage = persistence_storage,
         .result = .failed,
     };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"storage.health_changed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
@@ -14662,10 +14642,16 @@ test "Task persistence failure publishes metadata and retries the next save" {
         control.testTaskSlots()[0].?.durable.title,
     );
     try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.task_persistence_health);
+    try control.renameTask(3, "still failing");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "unknown" });
     persistence.result = .committed;
     try control.renameTask(3, "saved on retry");
     try std.testing.expectEqualStrings("saved on retry", control.testTaskSlots()[0].?.durable.title);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try control.renameTask(3, "saved again");
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
 }
 
 test "ordinary unknown retains original token and backfills newer memory only after confirmation" {
@@ -14740,7 +14726,8 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     );
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TestTaskPersistence{ .storage = persistence_storage };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.history_invariant_rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
@@ -14759,6 +14746,8 @@ test "Task invariant rejection preserves the last good persistence candidate" {
         error.TaskStoreEncodeFailed,
         control.commitTaskState(),
     );
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.history_invariant_rejected", .@"error", .{ .scope = "state", .code = "invalid_workbench_state", .origin = "internal" });
     try std.testing.expectEqual(committed_count, persistence.commits);
     try std.testing.expectEqual(committed_len, persistence.len);
     try std.testing.expectEqualSlices(

@@ -2,6 +2,7 @@
 //! The registry contains product configuration and credential locators only;
 //! credential material is resolved by a separate Host capability.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
@@ -469,6 +470,7 @@ pub const StoreHealth = enum {
 pub const PersistenceEffect = enum {
     committed,
     failed,
+    environment_failed,
     outcome_unknown,
 };
 
@@ -560,7 +562,13 @@ pub const MutationCommit = enum {
 /// owns the registry bytes; callers retain candidate secret storage, which is
 /// securely zeroed on every return path.
 pub const TransactionCoordinator = struct {
+    log_sink: ?log.Sink = null,
     health: StoreHealth = .ready,
+
+    fn setHealth(self: *TransactionCoordinator, health: StoreHealth, origin: log.Origin) void {
+        log.storageHealthChanged(self.log_sink, .mcp_configuration, self.health, health, origin);
+        self.health = health;
+    }
 
     pub fn commit(
         self: *TransactionCoordinator,
@@ -597,9 +605,9 @@ pub const TransactionCoordinator = struct {
 
         switch (persistence.commitJournal(journal_bytes)) {
             .committed => {},
-            .failed => return .not_saved,
+            .failed, .environment_failed => return .not_saved,
             .outcome_unknown => {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown, .unknown);
                 return .not_saved_recovery_required;
             },
         }
@@ -614,28 +622,29 @@ pub const TransactionCoordinator = struct {
         }
         switch (persistence.commitRegistry(registry_bytes)) {
             .committed => {},
-            .failed => return self.recoverBase(
+            .failed, .environment_failed => return self.recoverBase(
                 persistence,
                 credentials,
                 plan.transaction.candidate_locators,
             ),
             .outcome_unknown => {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown, .unknown);
                 return .registry_outcome_unknown;
             },
         }
         if (!deleteAll(credentials, plan.transaction.retired_locators)) {
-            self.health = .recovery_required;
+            self.setHealth(.recovery_required, .unknown);
             return .saved_recovery_required;
         }
-        return switch (persistence.clearJournal()) {
+        const cleanup = persistence.clearJournal();
+        return switch (cleanup) {
             .committed => .saved,
-            .failed => blocked: {
-                self.health = .recovery_required;
+            .failed, .environment_failed => blocked: {
+                self.setHealth(.recovery_required, if (cleanup == .environment_failed) .environment else .unknown);
                 break :blocked .saved_recovery_required;
             },
             .outcome_unknown => blocked: {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown, .unknown);
                 break :blocked .saved_recovery_required;
             },
         };
@@ -648,17 +657,18 @@ pub const TransactionCoordinator = struct {
         candidate_locators: []const []const u8,
     ) MutationCommit {
         if (!deleteAll(credentials, candidate_locators)) {
-            self.health = .recovery_required;
+            self.setHealth(.recovery_required, .unknown);
             return .not_saved_recovery_required;
         }
-        return switch (persistence.clearJournal()) {
+        const cleanup = persistence.clearJournal();
+        return switch (cleanup) {
             .committed => .not_saved,
-            .failed => blocked: {
-                self.health = .recovery_required;
+            .failed, .environment_failed => blocked: {
+                self.setHealth(.recovery_required, if (cleanup == .environment_failed) .environment else .unknown);
                 break :blocked .not_saved_recovery_required;
             },
             .outcome_unknown => blocked: {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown, .unknown);
                 break :blocked .not_saved_recovery_required;
             },
         };
@@ -898,6 +908,7 @@ pub const SetAllowedToolsInput = struct {
 };
 
 pub const ManagementConfiguration = struct {
+    log_sink: ?log.Sink = null,
     persistence: MutationPersistence,
     credentials: CredentialEffects,
     locator_generator: FreshLocatorGenerator = .{},
@@ -1277,7 +1288,7 @@ pub const ManagementPort = struct {
             .credentials = configuration.credentials,
             .locator_generator = configuration.locator_generator,
             .identity_generator = configuration.identity_generator,
-            .coordinator = .{ .health = health },
+            .coordinator = .{ .health = health, .log_sink = configuration.log_sink },
             .oauth_schedule = oauth_schedule,
         };
     }
@@ -2837,9 +2848,9 @@ pub const ManagementPort = struct {
                 self.replaceDesired(prepared.plan.takeTarget());
                 break :saved .saved;
             },
-            .failed => .rejected,
+            .failed, .environment_failed => .rejected,
             .outcome_unknown => unknown: {
-                self.coordinator.health = .outcome_unknown;
+                self.coordinator.setHealth(.outcome_unknown, .unknown);
                 break :unknown .indeterminate;
             },
         };
@@ -5871,6 +5882,10 @@ pub const FileStore = struct {
         return self.loadNamedAlloc(allocator, file_name, max_store_bytes);
     }
 
+    pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
+        return self.readNamed(allocator, file_name, max_store_bytes);
+    }
+
     pub fn loadTransactionAlloc(
         self: *FileStore,
         allocator: std.mem.Allocator,
@@ -5884,34 +5899,53 @@ pub const FileStore = struct {
         name: []const u8,
         max_bytes: usize,
     ) FileStoreError!?[]u8 {
+        return self.readNamed(allocator, name, max_bytes) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
+    fn readNamed(
+        self: *FileStore,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        max_bytes: usize,
+    ) !?[]u8 {
         const file = no_follow_file.open(self.dir, self.io, name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
-            else => return error.ReadFailed,
+            else => return err,
         };
         defer file.close(self.io);
-        const metadata = file.stat(self.io) catch return error.ReadFailed;
+        const metadata = try file.stat(self.io);
         if (metadata.kind != .file) return error.ReadFailed;
         const length = metadata.size;
         if (length > max_bytes) return error.ReadFailed;
         const bytes = try allocator.alloc(u8, @intCast(length));
         errdefer allocator.free(bytes);
-        const read = file.readPositionalAll(self.io, bytes, 0) catch
-            return error.ReadFailed;
+        const read = try file.readPositionalAll(self.io, bytes, 0);
         if (read != length) return error.ReadFailed;
         return bytes;
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
+        self.commitWithCause(bytes) catch |err| return narrowWriteFailure(err);
+    }
+
+    pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        return self.commitNamed(bytes, file_name, ".registry");
+        try self.writeNamed(self.dir, bytes, file_name, ".registry");
     }
 
     pub fn commitTransaction(self: *FileStore, bytes: []const u8) FileStoreError!void {
+        self.commitTransactionWithCause(bytes) catch |err| return narrowWriteFailure(err);
+    }
+
+    fn commitTransactionWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_transaction_bytes) return error.WriteFailed;
-        return self.commitNamed(bytes, transaction_file_name, ".transaction");
+        try self.writeNamed(self.dir, bytes, transaction_file_name, ".transaction");
     }
 
     pub fn mutationPersistence(self: *FileStore) MutationPersistence {
@@ -5925,9 +5959,13 @@ pub const FileStore = struct {
     }
 
     pub fn clearTransaction(self: *FileStore) FileStoreError!void {
+        self.clearTransactionWithCause() catch |err| return narrowWriteFailure(err);
+    }
+
+    fn clearTransactionWithCause(self: *FileStore) !void {
         self.dir.deleteFile(self.io, transaction_file_name) catch |err| switch (err) {
             error.FileNotFound => return,
-            else => return error.WriteFailed,
+            else => return err,
         };
         // Replaying credential cleanup is idempotent. Windows cannot fsync the
         // containing directory, so a crash may leave the journal to be replayed
@@ -6132,10 +6170,6 @@ pub const FileStore = struct {
         return true;
     }
 
-    fn commitNamed(self: *FileStore, bytes: []const u8, target_name: []const u8, temp_prefix: []const u8) FileStoreError!void {
-        return self.commitNamedIn(self.dir, bytes, target_name, temp_prefix);
-    }
-
     fn commitNamedIn(
         self: *FileStore,
         dir: std.Io.Dir,
@@ -6143,59 +6177,67 @@ pub const FileStore = struct {
         target_name: []const u8,
         temp_prefix: []const u8,
     ) FileStoreError!void {
+        self.writeNamed(dir, bytes, target_name, temp_prefix) catch |err| return narrowWriteFailure(err);
+    }
+
+    fn narrowWriteFailure(err: anyerror) FileStoreError {
+        return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
+    }
+
+    fn writeNamed(
+        self: *FileStore,
+        dir: std.Io.Dir,
+        bytes: []const u8,
+        target_name: []const u8,
+        temp_prefix: []const u8,
+    ) !void {
         var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var name_storage: [64]u8 = undefined;
         var writer = std.Io.Writer.fixed(&name_storage);
-        writer.print("{s}.{s}.tmp", .{ temp_prefix, random_hex }) catch
-            return error.WriteFailed;
+        try writer.print("{s}.{s}.tmp", .{ temp_prefix, random_hex });
         const temp_name = writer.buffered();
-        const file = dir.createFile(self.io, temp_name, .{
+        const file = try dir.createFile(self.io, temp_name, .{
             .exclusive = true,
             .permissions = privateFilePermissions(),
             .resolve_beneath = true,
-        }) catch return error.WriteFailed;
+        });
         var file_open = true;
         var temp_exists = true;
         defer {
             if (file_open) file.close(self.io);
             if (temp_exists) dir.deleteFile(self.io, temp_name) catch {};
         }
-        file.writeStreamingAll(self.io, bytes) catch return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        dir.rename(temp_name, dir, target_name, self.io) catch
-            return error.WriteFailed;
+        try dir.rename(temp_name, dir, target_name, self.io);
         temp_exists = false;
         if (!self.syncCommitDir(dir, target_name)) return error.PersistenceOutcomeUnknown;
     }
 
+    fn persistenceFailure(err: anyerror) PersistenceEffect {
+        if (err == error.PersistenceOutcomeUnknown) return .outcome_unknown;
+        return if (log.storageFailureOrigin(err) == .environment) .environment_failed else .failed;
+    }
+
     fn commitJournalEffect(context: ?*anyopaque, bytes: []const u8) PersistenceEffect {
         const self: *FileStore = @ptrCast(@alignCast(context orelse return .failed));
-        self.commitTransaction(bytes) catch |err| return switch (err) {
-            error.PersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
+        self.commitTransactionWithCause(bytes) catch |err| return persistenceFailure(err);
         return .committed;
     }
 
     fn commitRegistryEffect(context: ?*anyopaque, bytes: []const u8) PersistenceEffect {
         const self: *FileStore = @ptrCast(@alignCast(context orelse return .failed));
-        self.commit(bytes) catch |err| return switch (err) {
-            error.PersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
+        self.commitWithCause(bytes) catch |err| return persistenceFailure(err);
         return .committed;
     }
 
     fn clearJournalEffect(context: ?*anyopaque) PersistenceEffect {
         const self: *FileStore = @ptrCast(@alignCast(context orelse return .failed));
-        self.clearTransaction() catch |err| return switch (err) {
-            error.PersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
+        self.clearTransactionWithCause() catch |err| return persistenceFailure(err);
         return .committed;
     }
 
@@ -7426,6 +7468,15 @@ test "transaction coordinator freezes the store at every uncertain boundary" {
 }
 
 test "file store mutation persistence commits target and clears the journal" {
+    try verifyFileStoreMutation(false);
+}
+
+test "a denied journal removal reports one environmental health transition after registry commit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try verifyFileStoreMutation(true);
+}
+
+fn verifyFileStoreMutation(deny_cleanup: bool) !void {
     const Credentials = struct {
         fn probe(_: ?*anyopaque, _: []const u8) CredentialPresence {
             return .missing;
@@ -7473,24 +7524,51 @@ test "file store mutation persistence commits target and clears the journal" {
     var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
     defer store.lock_file.close(std.testing.io);
     try store.commit(base_bytes);
-    var coordinator: TransactionCoordinator = .{};
-    try std.testing.expectEqual(
-        MutationCommit.saved,
-        try coordinator.commit(
-            std.testing.allocator,
-            store.mutationPersistence(),
-            Credentials.effects(),
-            &plan,
-            &.{},
-            test_limits,
-        ),
-    );
+    var records: log.testing.Records = .{};
+    var coordinator: TransactionCoordinator = .{ .log_sink = records.sink() };
+    var persistence = store.mutationPersistence();
+    if (deny_cleanup) {
+        if (builtin.os.tag == .windows) unreachable;
+        // A privileged test runner may bypass directory permissions.
+        {
+            try tmp.dir.setFilePermissions(std.testing.io, ".", .fromMode(0o500), .{});
+            defer tmp.dir.setFilePermissions(std.testing.io, ".", .fromMode(0o700), .{}) catch unreachable;
+            if (tmp.dir.createFile(std.testing.io, "probe", .{})) |file| {
+                file.close(std.testing.io);
+                return error.SkipZigTest;
+            } else |err| try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
+            try std.testing.expectEqual(PersistenceEffect.environment_failed, persistence.commitJournal("journal"));
+            try std.testing.expectEqual(PersistenceEffect.environment_failed, persistence.commitRegistry("registry"));
+        }
+        const Permission = struct {
+            fn clear(context: ?*anyopaque) PersistenceEffect {
+                if (builtin.os.tag == .windows) unreachable;
+                const files: *FileStore = @ptrCast(@alignCast(context.?));
+                files.dir.setFilePermissions(files.io, ".", .fromMode(0o500), .{}) catch unreachable;
+                defer files.dir.setFilePermissions(files.io, ".", .fromMode(0o700), .{}) catch unreachable;
+                return FileStore.clearJournalEffect(context);
+            }
+        };
+        persistence.clear_journal_fn = Permission.clear;
+    }
+    const result = try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits);
+    if (deny_cleanup) {
+        try std.testing.expectEqual(MutationCommit.saved_recovery_required, result);
+        try std.testing.expectEqual(MutationCommit.blocked, try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits));
+        try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "mcp_configuration", .from = "ready", .to = "recovery_required", .origin = "environment" });
+        try std.testing.expectEqual(1, records.count);
+    } else {
+        try std.testing.expectEqual(MutationCommit.saved, result);
+        try std.testing.expectEqual(0, records.count);
+    }
     const saved = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(saved);
     var decoded_saved = try decode(std.testing.allocator, saved, test_limits);
     defer decoded_saved.deinit();
     try std.testing.expectEqual(@as(u64, 2), decoded_saved.value.generation);
-    try std.testing.expect((try store.loadTransactionAlloc(std.testing.allocator)) == null);
+    const journal = try store.loadTransactionAlloc(std.testing.allocator);
+    defer if (journal) |bytes| std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(deny_cleanup, journal != null);
 }
 
 test "management port owns fresh locators and keeps Runtime replacement pending" {
