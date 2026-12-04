@@ -4211,6 +4211,180 @@ test "a new Task names its AgentCore saved session before any Run and the Run wr
     try std.testing.expectEqual(@as(usize, 2), saved_messages);
 }
 
+const SavedSessionScenario = struct {
+    home: [:0]u8,
+    checkpoint_tmp: std.testing.TmpDir,
+    checkpoint_store: product_task.checkpoint_store.FileStore,
+    persistence_storage: []u8,
+    persistence: TaskPersistenceProbe,
+    runtime: *lifecycle.Runtime,
+    runtime_live: bool = true,
+    control: product_control.Runtime,
+    control_live: bool = true,
+
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
+
+    /// In place, because the Product Runtime keeps pointers into the stores.
+    fn init(self: *SavedSessionScenario) !void {
+        fake_core.reset();
+        self.home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(self.home);
+        self.checkpoint_tmp = std.testing.tmpDir(.{});
+        errdefer self.checkpoint_tmp.cleanup();
+        var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root_len = try self.checkpoint_tmp.dir.realPath(std.testing.io, &root_storage);
+        self.checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, root_storage[0..root_len]);
+        errdefer self.checkpoint_store.deinit();
+        self.persistence_storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        errdefer std.testing.allocator.free(self.persistence_storage);
+        self.persistence = .{ .storage = self.persistence_storage };
+        self.runtime_live = false;
+        self.control_live = false;
+        try self.start(self.persistence.capability());
+    }
+
+    fn start(self: *SavedSessionScenario, task_persistence: product_task.history.Capability) !void {
+        self.runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        self.runtime_live = true;
+        var configuration = productControlConfiguration();
+        configuration.new_task_conversation = .saved_session;
+        configuration.directories.canonical_user_home = self.home;
+        configuration.task_persistence = task_persistence;
+        configuration.checkpoint_store = .{ .file_store = &self.checkpoint_store };
+        self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), limits, configuration);
+        self.control_live = true;
+        try installControlExecution(&self.control);
+    }
+
+    fn stop(self: *SavedSessionScenario) void {
+        if (self.control_live) {
+            self.control.shutdownExecutor();
+            self.control.deinit();
+            self.control_live = false;
+        }
+        if (self.runtime_live) {
+            shutdownTestComposition(self.runtime) catch unreachable;
+            deinitTestComposition(self.runtime);
+            self.runtime_live = false;
+        }
+    }
+
+    /// Ends the process and starts another over the history it left.
+    fn restart(self: *SavedSessionScenario) ![]u8 {
+        const left = try std.testing.allocator.dupe(u8, self.history());
+        errdefer std.testing.allocator.free(left);
+        self.stop();
+        fake_core.restartProcess();
+        try self.start(self.persistence.capabilityRestored(left));
+        const workspace = try self.control.openWorkspace(productControlTaskInput());
+        try settleWorkspaceSkillQueries(&self.control, workspace);
+        return left;
+    }
+
+    fn deinit(self: *SavedSessionScenario) void {
+        self.stop();
+        std.testing.allocator.free(self.persistence_storage);
+        self.checkpoint_store.deinit();
+        self.checkpoint_tmp.cleanup();
+        std.testing.allocator.free(self.home);
+    }
+
+    fn history(self: *const SavedSessionScenario) []const u8 {
+        return self.persistence_storage[0..self.persistence.len];
+    }
+
+    fn saved(index: usize) fixture.FakeSavedSession {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return fake_core.saved_sessions[index];
+    }
+};
+
+test "a saved-session Task covers its Run without a checkpoint and reopens its saved session after a restart" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const task_id = try scenario.control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+    try std.testing.expectEqual(@as(u64, 1), try runPreparedTask(&scenario.control, task_id, .{ .text = "kept in the saved session" }));
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+
+    // The record names the saved session and has no blob; nothing was exported.
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"checkpoint\":{\"blob\":null,\"session\":{\"logical_session_id\":\"000000000000000000000001\",\"last_run_id\":1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":1,\"coverage\":\"covered\"") != null);
+    {
+        fake_core.lock();
+        defer fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_exports);
+    }
+    try std.testing.expectEqual(@as(usize, 2), SavedSessionScenario.saved(0).message_count);
+
+    const before = try scenario.restart();
+    defer std.testing.allocator.free(before);
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
+    _ = try scenario.control.restoreTaskConversation(task_id, try scenario.control.taskBindingEpoch(task_id));
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationAvailable\":true");
+    {
+        // AgentCore read the Conversation back from the saved session.
+        fake_core.lock();
+        defer fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_opens);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_restores);
+    }
+    try std.testing.expect(SavedSessionScenario.saved(0).held);
+
+    // The next Run appends to the same session and is covered the same way.
+    try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&scenario.control, task_id, .{ .text = "continued after the restart" }));
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"logical_session_id\":\"000000000000000000000001\",\"last_run_id\":2,");
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":2,\"coverage\":\"covered\"") != null);
+    try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
+}
+
+test "a saved session that falls behind leaves its Run pending until a later one is confirmed" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const task_id = try scenario.control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+
+    // AgentCore fails to write the session and does not say so.
+    fake_core.saved_session_write_failures.store(1, .release);
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "not written" });
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"checkpoint_attempt\":\"io_failed\"");
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":1,\"coverage\":\"pending\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"checkpoint\":null") != null);
+
+    // The next write holds the whole Conversation, so both Runs are covered.
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "written with the first" });
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":1,\"coverage\":\"covered\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":2,\"coverage\":\"covered\"") != null);
+    try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
+}
+
+test "a saved-session Task that never ran is given a new saved session after a restart" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const task_id = try scenario.control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"000000000000000000000001\"");
+
+    // AgentCore writes a session with its first Run, so there is none to open.
+    const before = try scenario.restart();
+    defer std.testing.allocator.free(before);
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
+    _ = try scenario.control.restoreTaskConversation(task_id, try scenario.control.taskBindingEpoch(task_id));
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationAvailable\":true");
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"000000000000000000000002\"");
+    {
+        fake_core.lock();
+        defer fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_opens);
+    }
+
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "first turn of the new session" });
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"logical_session_id\":\"000000000000000000000002\",\"last_run_id\":1,");
+    try std.testing.expectEqual(@as(usize, 2), SavedSessionScenario.saved(1).message_count);
+}
+
 test "Run checkpoint commits immutable blob before durable descriptor" {
     fake_core.reset();
     const runtime = try createTestComposition(.{

@@ -696,6 +696,18 @@ pub const FakeCore = struct {
         self.* = .{};
     }
 
+    /// A new process: what the fake held in memory is gone, and the saved
+    /// sessions remain, as files do. Session ids keep counting, because the
+    /// real ones never repeat.
+    pub fn restartProcess(self: *FakeCore) void {
+        const saved_sessions = self.saved_sessions;
+        const session_created = self.session_created;
+        self.* = .{};
+        self.saved_sessions = saved_sessions;
+        self.session_created = session_created;
+        for (&self.saved_sessions) |*entry| entry.held = false;
+    }
+
     pub fn setNextPlan(self: *FakeCore, plan: Plan) void {
         self.lock();
         self.next_plan = plan;
