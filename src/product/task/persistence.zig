@@ -2922,7 +2922,7 @@ pub fn parseEnum(comptime T: type, value: []const u8) ?T {
     return std.meta.stringToEnum(T, value);
 }
 
-fn persistedTerminalRunPhase(value: []const u8) bool {
+pub fn persistedTerminalRunPhase(value: []const u8) bool {
     const phase = parseEnum(task_state.RunPhase, value) orelse return false;
     return task_state.isTerminalPhase(phase);
 }

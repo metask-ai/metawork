@@ -6217,6 +6217,10 @@ export function decodeUpdateView(value: unknown) {
     (result.downloadAvailable && !result.updateAvailable)
   )
     fail(path, "inconsistent release availability");
+  if ((result.installState === "failed") !== (result.installError !== "none"))
+    fail(path, "inconsistent install outcome");
+  if (result.installAvailable && !result.updateAvailable)
+    fail(path, "inconsistent install availability");
   return result;
 }
 /** `metawork.inbox.retry`, `metawork.inbox.loadEarlier` and `metawork.inbox.markRead` answer alike. */

@@ -133,6 +133,9 @@ function identityElement(callbacks, accountView = account, locale = "en-US") {
         downloadAvailable: false,
         downloadState: "idle",
         downloadError: "none",
+        installAvailable: false,
+        installState: "idle",
+        installError: "none",
       },
       updateControls: {
         disabled: false,

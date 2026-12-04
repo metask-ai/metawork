@@ -5933,6 +5933,16 @@ export default function App() {
       await refreshSnapshot();
       return result.outcome === "accepted";
     },
+    install: async (version) => {
+      const result = await client.prepareUpdateInstall(version);
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
+    restart: async (version) => {
+      const result = await client.restartToInstallUpdate(version);
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
     website: async () =>
       (await client.openUpdateWebsite()).outcome === "opened",
   };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const product_log = @import("metawork_log_contract");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
@@ -469,6 +470,8 @@ pub const SkillImportSourceKind = skill_runtime.SourceKind;
 pub const skillImportReason = skill_runtime.importReason;
 
 pub const Configuration = struct {
+    log_sink: ?product_log.Sink = null,
+    process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
     change_notifier: ChangeNotifier = .{},
@@ -1466,6 +1469,7 @@ pub const Runtime = struct {
     workspace: product_workspace.Runtime,
     attachments: product_attachment.Runtime,
     task_runtime: task_runtime.Runtime,
+    log_sink: ?product_log.Sink,
     task_persistence: TaskPersistence,
     task_persistence_health: TaskPersistenceHealth,
     approval_syncing: bool = false,
@@ -1632,6 +1636,8 @@ pub const Runtime = struct {
         errdefer attachments.deinit();
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
+        product_tasks.log_sink = configuration.log_sink;
+        product_tasks.process_number_for_session = configuration.process_number_for_session;
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)
@@ -1780,6 +1786,7 @@ pub const Runtime = struct {
             .workspace = workspace,
             .attachments = attachments,
             .task_runtime = product_tasks,
+            .log_sink = configuration.log_sink,
             .task_persistence = configuration.task_persistence,
             .task_persistence_health = task_persistence_health,
             .checkpoint_store = configuration.checkpoint_store.file_store,
@@ -6681,10 +6688,24 @@ pub const Runtime = struct {
             envelope,
             self.taskEventEffects(),
         ) catch |err| {
-            if (self.task_runtime.takeEventRejectionDiagnostic(envelope.session_id, envelope.run_id)) |rejection|
-                std.log.scoped(.metawork).warn("task.event_rejection session_id={d} run_id={d} core_manifest_sha256={s} facts={any}", .{
-                    envelope.session_id, envelope.run_id, lifecycle.core_manifest_sha256, rejection,
+            if (self.task_runtime.takeEventRejectionDiagnostic(envelope.session_id, envelope.run_id)) |rejection| {
+                if (self.log_sink) |sink| sink.record(.warn, .@"task.event_rejection", .{
+                    .session_id = envelope.session_id,
+                    .run_id = envelope.run_id,
+                    .core_manifest_sha256 = product_log.literal(lifecycle.core_manifest_sha256),
+                    .event = rejection.event,
+                    .failure = rejection.failure,
+                    .segment_index = if (rejection.observed_segment) |v| v.index else null,
+                    .segment_turn = if (rejection.observed_segment) |v| v.turn else null,
+                    .segment_group = if (rejection.observed_segment) |v| v.group else null,
+                    .segment_bytes = if (rejection.observed_segment) |v| v.bytes else null,
+                    .text_bytes = rejection.text_bytes,
+                    .input_id = if (rejection.input_adoption) |v| v.id else null,
+                    .input_sequence = if (rejection.input_adoption) |v| v.sequence else null,
+                    .input_turn = if (rejection.input_adoption) |v| v.turn else null,
+                    .origin = product_log.Origin.internal,
                 });
+            }
             return @errorCast(err);
         };
         switch (outcome) {
@@ -6692,10 +6713,11 @@ pub const Runtime = struct {
             .late_terminal => |late| {
                 // A late event cannot change a published product terminal, and
                 // is not by itself proof of an AgentCore contract violation.
-                if (builtin.mode == .Debug) std.log.scoped(.metawork).warn(
-                    "control.late_terminal_event task_id={d} run_id={d} count={d}",
-                    .{ late.task_id, envelope.run_id, late.count },
-                );
+                if (self.log_sink) |sink| sink.record(.debug, .@"control.late_terminal_event", .{
+                    .task_id = late.task_id,
+                    .run_id = envelope.run_id,
+                    .count = late.count,
+                });
             },
             .applied => |application| {
                 if (application.durable_boundary) self.commitTaskStateNoFail();
@@ -8840,6 +8862,7 @@ pub const Runtime = struct {
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
             self.task_persistence_health = .degraded;
+        self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
     }
 
     fn retainRestoredWorkspace(self: *Runtime, recovered: *const task_persistence.RecoveredState, index: usize) Error!void {
@@ -10715,7 +10738,7 @@ pub const Runtime = struct {
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .stop_fn = updateStop };
+        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
     }
 
     fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
@@ -10760,6 +10783,30 @@ pub const Runtime = struct {
     fn updateCancelDownload(context: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.updates.cancelDownload();
+        self.updateChanged();
+    }
+    fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return null;
+        const result = self.updates.beginInstall(expected_version);
+        self.updateChanged();
+        return result;
+    }
+    fn updateCompleteInstall(context: *anyopaque, id: u64, result: update.InstallResult) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        self.updates.completeInstall(id, result);
+        self.updateChanged();
+    }
+    fn updateBeginLaunch(context: *anyopaque, expected_version: []const u8) ?update.Version {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return null;
+        const result = self.updates.beginLaunch(expected_version);
+        self.updateChanged();
+        return result;
+    }
+    fn updateLaunchResult(context: *anyopaque, started: bool) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        self.updates.launchResult(started);
         self.updateChanged();
     }
     fn updateStop(context: *anyopaque) void {
@@ -10853,7 +10900,8 @@ test "updates Control publishes committed facts through the canonical live conte
     try std.testing.expectEqualStrings("999.0.0", view.get("latestVersion").?.string);
     try std.testing.expect(view.get("updateAvailable").?.bool);
     try std.testing.expect(!view.get("downloadAvailable").?.bool);
-    try std.testing.expectEqual(@as(usize, 8), view.count());
+    try std.testing.expectEqual(@as(usize, 11), view.count());
+    try std.testing.expect(!view.get("installAvailable").?.bool);
     try std.testing.expectEqual(std.json.Value.null, view.get("checkDiagnostic").?);
     const failed = management.begin_check_fn(management.context).?;
     management.complete_check_fn(management.context, 50_000, failed.id, .{ .failed = .{
@@ -10867,6 +10915,7 @@ test "updates Control publishes committed facts through the canonical live conte
 }
 
 pub const TestSupport = if (builtin.is_test) struct {
+    pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
@@ -12822,6 +12871,191 @@ fn testPermissionRequest(tool_name: []const u8, arguments_json: []const u8) life
     };
 }
 
+const TestRunLog = struct {
+    const log = @import("metawork_log_contract");
+    const Entry = struct { event: log.Event, level: log.Level, fields: log.Fields };
+    entries: [8]Entry = undefined,
+    only: ?log.Event = null,
+    count: usize = 0,
+
+    pub fn sink(self: *@This()) log.Sink {
+        return log.testing.sink(self, collect);
+    }
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (self.only) |filter| if (event != filter) return;
+        if (self.count < self.entries.len)
+            self.entries[self.count] = .{ .event = event, .level = level, .fields = fields.* };
+        self.count += 1;
+    }
+
+    pub fn expect(self: *const @This(), index: usize, event: log.Event, level: log.Level, expected: anytype) !void {
+        try std.testing.expect(index < self.count and index < self.entries.len);
+        const entry = &self.entries[index];
+        try std.testing.expectEqual(event, entry.event);
+        try std.testing.expectEqual(level, entry.level);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.count() <= 20);
+        for ([_][]const u8{ "private-log-sentinel", "https://", "http://", "Bearer ", "sk-", "SECRET-KEY", "/Users/", "/home/", "/tmp/", "@example.", "Project rule." }) |forbidden| {
+            try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), forbidden) == null);
+        }
+        // Only scalar counts/flags and null can go unasserted. A new string
+        // (or a nested payload) must match an explicitly expected fixture value.
+        var it = parsed.value.object.iterator();
+        while (it.next()) |field| switch (field.value_ptr.*) {
+            .integer, .bool, .null => {},
+            else => try std.testing.expect(std.meta.stringToEnum(std.meta.FieldEnum(@TypeOf(expected)), field.key_ptr.*) != null),
+        };
+        inline for (std.meta.fields(@TypeOf(expected))) |field| {
+            const actual = parsed.value.object.get(field.name) orelse return error.MissingLogField;
+            const wanted = try std.json.Stringify.valueAlloc(std.testing.allocator, @field(expected, field.name), .{});
+            defer std.testing.allocator.free(wanted);
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
+            defer std.testing.allocator.free(encoded);
+            try std.testing.expectEqualStrings(wanted, encoded);
+        }
+    }
+};
+
+test "run.finished records the final provider failure after drain exactly once" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    const model = try control.allocator.create(task_test_state.RunModelError);
+    run.model_error_storage = model;
+    model.* = .{ .source = .metask, .detail = try lifecycle.ModelError.init(.{
+        .run_id = run.id,
+        .category = .payment_required,
+        .http_status = 402,
+        .code = "insufficient_balance",
+        .message = "private-log-sentinel",
+        .type = "private-log-sentinel",
+        .request_id = "req-balance-42",
+        .attempts = 3,
+        .retry = .not_retryable,
+    }) };
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .provider_failure, .reusable, "private-log-sentinel", false));
+    run.terminal_payload.model_error = model;
+    control.markTerminalRunsBeforeEventDrain();
+    try std.testing.expectEqual(0, records.count);
+    finalizeTestTerminalDrain(&control);
+    finalizeTestTerminalEvents(&control);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.finished", .@"error", .{
+        .task_id = 3,
+        .run_id = run.id,
+        .outcome = "failed",
+        .cause = "provider_failure",
+        .interruption = "none",
+        .origin = "external_service",
+        .model_error_category = "payment_required",
+        .model_error_http_status = 402,
+        .model_error_request_id = "req-balance-42",
+        .model_error_attempts = 3,
+        .model_error_source = "metask",
+        .model_error_retry = "not_retryable",
+    });
+}
+
+test "run.finished identifies unsupported image input as a user error" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .image_input_unsupported, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try records.expect(0, .@"run.finished", .@"error", .{ .outcome = "failed", .interruption = "none", .cause = "image_input_unsupported", .origin = "user" });
+}
+
+test "run.finished attributes a Core resource limit to the internal budget" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .failed, .failed, .resource_limit, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try records.expect(0, .@"run.finished", .@"error", .{ .outcome = "failed", .interruption = "none", .cause = "resource_limit", .origin = "internal" });
+}
+
+test "history interruption logging tolerates missing restored Run slots" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    var scratch = try control.buildTaskStateWire();
+    defer scratch.deinit();
+    const task = control.testTask(3).?;
+    const original = task.durable.runs;
+    defer task.durable.runs = original;
+    var empty_slot = [_]?TestRunRecord{null};
+    task.durable.runs = &empty_slot;
+    control.task_runtime.recordLoadInterruptions(scratch.state.tasks);
+    task.durable.runs = &.{};
+    control.task_runtime.recordLoadInterruptions(scratch.state.tasks);
+    try std.testing.expectEqual(0, records.count);
+}
+
+test "run.finished counts retry notices drained before a successful completion" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    control.markTerminalRunsBeforeEventDrain();
+    for (0..2) |_| {
+        var notice = try testEnvelope(task.runtime.routeId(), run.id,
+            \\{"retry_notice":{"attempt":1,"max":3,"delay_ms":100}}
+        );
+        defer notice.deinit();
+        try control.applyEvent(&notice);
+    }
+    finalizeTestTerminalDrain(&control);
+    try records.expect(0, .@"run.finished", .info, .{ .outcome = "completed", .interruption = "none", .provider_retries = 2, .origin = null });
+}
+
+test "run.finished distinguishes user close from a lost execution process" {
+    for ([_]bool{ false, true }) |lost| {
+        var records: TestRunLog = .{};
+        var control = try testRuntimeWith(.{ .log_sink = records.sink(), .process_number_for_session = struct {
+            fn number(session_id: u64) ?u32 {
+                return if (session_id == 97) 5 else null;
+            }
+        }.number });
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        task.runtime.attached().?.binding = task_test_agent_session.Binding.testFixture(97);
+        const run = &task.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, .interrupted, .interrupted, .session_close, if (lost) .poisoned else .closing, "", false));
+        if (lost) {
+            const model = try control.allocator.create(task_test_state.RunModelError);
+            run.model_error_storage = model;
+            model.* = .{ .detail = try lifecycle.ModelError.init(.{
+                .run_id = run.id,
+                .message = "private-log-sentinel",
+                .category = .connection,
+                .retry = .retryable,
+                .attempts = 2,
+                .request_id = "sk-private-log-sentinel",
+            }) };
+            run.terminal_payload.model_error = model;
+        }
+        run.terminal_payload.event_delivery_lost = lost;
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(&control);
+        detachTaskForTest(&control, control.testTask(3).?);
+        if (lost) {
+            try std.testing.expectEqual(2, records.count);
+            try records.expect(1, .@"run.finished_model_error", .@"error", .{ .task_id = 3, .run_id = run.id, .origin = "unknown", .model_error_retry = "retryable", .model_error_category = "connection", .model_error_request_id = null });
+            try records.expect(0, .@"run.finished", .@"error", .{ .outcome = "interrupted", .cause = "session_close", .interruption = "execution_lost", .origin = "unknown", .process_number = 5 });
+        } else {
+            try records.expect(0, .@"run.finished", .info, .{ .outcome = "interrupted", .cause = "session_close", .interruption = "task_close", .origin = "user" });
+        }
+    }
+}
+
 fn finalizeTestTerminalEvents(control: *Runtime) void {
     control.markTerminalRunsBeforeEventDrain();
     finalizeTestTerminalDrain(control);
@@ -13836,6 +14070,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
 }
 
 test "Task state round trip restores product history without fabricating a Session" {
+    var records: TestRunLog = .{};
     const persistence_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TestTaskPersistence{ .storage = persistence_storage };
@@ -13956,10 +14191,12 @@ test "Task state round trip restores product history without fabricating a Sessi
             test_agent_port,
             testLimits(),
             .{
+                .log_sink = records.sink(),
                 .task_persistence = persistence.capability(terminal_bytes),
             },
         );
         defer terminal_restore.deinit();
+        try std.testing.expectEqual(0, records.count);
         const terminal_task = terminal_restore.testTask(3) orelse
             return error.TestUnexpectedResult;
         const terminal_run = findRun(terminal_task.durable.runs, 7) orelse
@@ -14114,12 +14351,16 @@ test "Task state round trip restores product history without fabricating a Sessi
         test_agent_port,
         testLimits(),
         .{
+            .log_sink = records.sink(),
             .task_persistence = persistence.capability(
                 source_history,
             ),
         },
     );
     defer restored.deinit();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.runs_interrupted_on_load", .warn, .{ .count = 1, .origin = "unknown" });
+    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!task.runtime.hasAttachedSession());
     try std.testing.expect(task.runtime.executionConst() == null);
@@ -18721,7 +18962,8 @@ test "protocol retry is replaced by the next forward activity" {
 }
 
 test "Conversation context observation survives Runs and clears with attachment" {
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"run.context_compacted" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
@@ -18750,6 +18992,12 @@ test "Conversation context observation survives Runs and clears with attachment"
     );
     defer compacting.deinit();
     try control.applyEvent(&compacting);
+    var invalid = try testEnvelope(route, run.id,
+        \\{"auto_compact":{"dropped":0,"kept":4,"before_tokens":70,"after_tokens":110}}
+    );
+    defer invalid.deinit();
+    try control.applyEvent(&invalid);
+    try std.testing.expectEqual(0, records.count);
     var compacted = try testEnvelope(
         route,
         run.id,
@@ -18757,6 +19005,8 @@ test "Conversation context observation survives Runs and clears with attachment"
     );
     defer compacted.deinit();
     try control.applyEvent(&compacted);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8 });
     try std.testing.expect(task.conversation_observation.pressure == null);
     try std.testing.expectEqual(
         @as(u64, 70),
@@ -22509,8 +22759,28 @@ test "Runtime product tool identities remain unique after raw ID redaction" {
     try std.testing.expect(!std.mem.eql(u8, &first.route_digest, &second.route_digest));
 }
 
+test "control.late_terminal_event encodes only routing facts for a late private chunk" {
+    var records: TestRunLog = .{ .only = .@"control.late_terminal_event" };
+    var observer = records.sink();
+    observer.include_debug = true;
+    var control = try testRuntimeWith(.{ .log_sink = observer });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    var late = try testEnvelope(task.runtime.routeId(), run.id,
+        \\{"text_chunk":"private-log-sentinel Bearer sk-private-log-sentinel"}
+    );
+    defer late.deinit();
+    try control.applyEvent(&late);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"control.late_terminal_event", .debug, .{ .task_id = task.durable.id, .run_id = run.id, .count = 1 });
+}
+
 test "assistant credential redaction finalizes ordinary chunks without rescanning history" {
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"control.late_terminal_event" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     const assistant = &control.testTaskSlots()[0].?.durable.runs[0].?.assistant;
 
@@ -22591,6 +22861,7 @@ test "assistant credential redaction finalizes ordinary chunks without rescannin
     const revision_before_late_event = control.revision;
     const late_count_before = control.task_runtime.late_terminal_event_count;
     try control.applyEvent(&late_event);
+    try std.testing.expectEqual(0, records.count); // Debug details stay off disk.
     try std.testing.expectEqual(late_count_before + 1, control.task_runtime.late_terminal_event_count);
     try std.testing.expectEqual(revision_before_late_event, control.revision);
     try std.testing.expect(
@@ -23450,7 +23721,8 @@ test "tool projection truncates on UTF-8 boundaries and records bounded UI histo
 }
 
 test "Runtime rejects cross-session routes and usage overflow" {
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.event_rejection" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
 
     var foreign_session = try testEnvelope(4, 7, "{\"text_chunk\":\"wrong\"}");
@@ -23467,6 +23739,8 @@ test "Runtime rejects cross-session routes and usage overflow" {
     var overflow = try testEnvelope(3, 7, "{\"usage\":{\"input_tokens\":1}}");
     defer overflow.deinit();
     try std.testing.expectError(error.InvalidUsage, control.applyEvent(&overflow));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.event_rejection", .warn, .{ .session_id = 3, .run_id = 7, .event = "usage", .failure = "InvalidUsage", .origin = "internal", .core_manifest_sha256 = lifecycle.core_manifest_sha256 });
 }
 
 test "MCP runtime OAuth failure durably reauthorizes and preserves scope step-up" {
@@ -25637,7 +25911,7 @@ test "terminal receipt tail is adopted before completion and deduplicates queued
     control.limits.max_projection_bytes = control.projection_bytes;
     try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
     control.markTerminalRunsBeforeEventDrain();
-    try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunsAfterEventDrain(task, null, null));
+    try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, null, null));
     try std.testing.expect(!run.event_stream_finalized);
     finalizeTestTerminalDrain(&control);
     try std.testing.expect(run.execution.?.terminal_receipts.isEmpty());

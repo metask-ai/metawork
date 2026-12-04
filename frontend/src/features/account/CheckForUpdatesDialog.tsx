@@ -36,9 +36,19 @@ export function CheckForUpdatesDialog({
   function message() {
     if (checking) return t("updates.checking");
     const error =
-      lastAction === "download" ? actions.errorMessage : commandError;
+      lastAction === "download" ||
+      lastAction === "install" ||
+      lastAction === "restart" ||
+      updates.installState === "failed"
+        ? actions.errorMessage
+        : commandError;
     if (error) return error;
     if (checkFailed) return t("updates.check_failed");
+    if (updates.installState === "downloading")
+      return t("updates.installing_download");
+    if (updates.installState === "ready") return t("updates.install_ready");
+    if (updates.installState === "launching")
+      return t("updates.install_launching");
     if (lastAction === "download") {
       if (
         actions.pending === "download" ||
@@ -103,7 +113,23 @@ export function CheckForUpdatesDialog({
                 {t("updates.retry")}
               </Button>
             )}
-            {version && (
+            {version && updates.installAvailable && (
+              <Button
+                disabled={busy}
+                onClick={() =>
+                  void act(
+                    updates.installState === "ready" ? "restart" : "install",
+                  )
+                }
+              >
+                {t(
+                  updates.installState === "ready"
+                    ? "updates.restart_to_install"
+                    : "updates.install",
+                )}
+              </Button>
+            )}
+            {version && !updates.installAvailable && (
               <Button
                 disabled={busy}
                 onClick={() => void act(website ? "website" : "download")}
