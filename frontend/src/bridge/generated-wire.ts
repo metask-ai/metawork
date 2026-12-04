@@ -13,6 +13,44 @@ import {
 export const maxSnapshotBytes = 67108864;
 export const maxSnapshotChunkBytes = 262144;
 export const maxSnapshotPreparationSteps = 8;
+export const rendererLocationFiles = [
+  "main",
+  "index",
+  "index.dom",
+  "react-dom",
+  "syntax-highlight",
+  "server.browser",
+  "bootstrap.ts",
+  "main.tsx",
+  "App.tsx",
+] as const;
+export const rendererErrorKinds = [
+  "error",
+  "unhandledrejection",
+  "render",
+  "module",
+] as const;
+export const rendererStandardErrorNames = [
+  "Unknown",
+  "Error",
+  "SyntaxError",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "AbortError",
+  "DOMException",
+] as const;
+export const rendererOwnedErrorNames = [
+  "AttachmentCleanupError",
+  "BridgeCommandTimeoutError",
+  "PreviewCapacityError",
+  "PreviewImageSecurityError",
+  "RendererBridgeContractError",
+  "WorkbenchScopeSupersededError",
+] as const;
 export const approvalFailureReasons = [
   "cancelled",
   "busy",

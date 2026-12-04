@@ -11,13 +11,16 @@ async function records(role, filename) {
     .map((line) => {
       assert(Buffer.byteLength(line) + 1 <= 4096);
       const row = JSON.parse(line);
-      assert.equal(row.proc, role);
+      const renderer = row.event === "renderer.error";
+      if (renderer) assert.equal(role, "ui");
+      assert.equal(row.proc, renderer ? "renderer" : role);
       if (role === "execution")
         assert.equal(filename, `execution.${row.pid}.log`);
       assert.equal(new Date(row.ts).toISOString(), row.ts);
       assert.match(row.session, /^[0-9a-f]{32}$/);
       assert(Number.isInteger(row.pid) && row.pid > 0);
-      assert(Number.isInteger(row.tid) && row.tid > 0);
+      if (renderer) assert.equal(row.tid, 0);
+      else assert(Number.isInteger(row.tid) && row.tid > 0);
       assert(["info", "warn", "error"].includes(row.level));
       let privacyInput = line;
       if (row.event === "log.header") {
@@ -35,7 +38,7 @@ async function records(role, filename) {
       }
       assert.doesNotMatch(
         privacyInput,
-        /private-log-sentinel|typed event|Say something else|https?:[/][/]|[\w.-]+@[\w.-]+|(?:[a-z0-9-]+\.)+(?:invalid|test|com|net|org)\b|(?:\b\d{1,3}\.){3}\d{1,3}\b|(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private)\/)|\+?\b1\d{10}\b|\bBearer\s+|\bsk-[\w-]+/i,
+        /private-log-sentinel|maximum-task-|typed event|Say something else|https?:[/][/]|[\w.-]+@[\w.-]+|(?:[a-z0-9-]+\.)+(?:invalid|test|com|net|org)\b|(?:\b\d{1,3}\.){3}\d{1,3}\b|(?:[A-Za-z]:\\|\/(?:Users|home|tmp|private)\/)|\+?\b1\d{10}\b|\bBearer\s+|\bsk-[\w-]+/i,
       );
       return row;
     });
@@ -50,6 +53,87 @@ async function records(role, filename) {
 }
 
 const ui = await records("ui", "ui.log");
+if (process.argv[4] === "--renderer") {
+  const errors = ui.filter((row) => row.event === "renderer.error");
+  assert.equal(errors.length, 24);
+  for (const row of errors) {
+    assert.equal(row.level, "error");
+    assert.equal(row.fields.origin, "internal");
+  }
+  assert.equal(errors[0].fields.repeat_count, 0);
+  assert.equal(errors[20].fields.repeat_count, 99);
+  assert.deepEqual(errors[20].fields.location, errors[0].fields.location);
+  assert.deepEqual(errors[21].fields, {
+    origin: "internal",
+    overflow_count: 3,
+  });
+  assert.deepEqual(errors[0].fields.location, {
+    file: "main",
+    line: 12,
+    column: 4,
+  });
+  assert(errors.slice(0, 20).every((row) => row.fields.message === null));
+  assert.equal(errors[22].fields.message, "a".repeat(511));
+  assert.equal(errors[22].fields.message_bytes, 514);
+  assert.equal(errors[22].fields.truncated, true);
+  assert.deepEqual(errors[23].fields, {
+    origin: "internal",
+    kind: "unhandledrejection",
+    location: null,
+    repeat_count: 1,
+  });
+  process.exit(0);
+}
+if (process.argv[4] === "--bridge") {
+  const actual = ui
+    .slice(1)
+    .map(({ event, level, fields }) => [event, level, fields]);
+  const connection = (outcome, generation) => [
+    outcome === "disconnected" ? "bridge.disconnected" : "bridge.connected",
+    generation === null ? "error" : "info",
+    {
+      ...(generation === null && { origin: "internal" }),
+      window_id: 1,
+      generation,
+      outcome,
+    },
+  ];
+  const failed = (command, error, origin = "internal") => [
+    "bridge.command_failed",
+    "error",
+    { origin, command, error },
+  ];
+  const workspace = (reason, path) => [
+    "workspace.open_failed",
+    "error",
+    { origin: "environment", reason, path },
+  ];
+  assert.deepEqual(actual, [
+    ["app.started", "info", {}],
+    connection("identity_mismatch", null),
+    connection("revision_mismatch", null),
+    connection("connected", 1),
+    connection("disconnected", 1),
+    connection("connected", 2),
+    failed("metawork.workspaces.open", "InvalidBridgeId"),
+    workspace("system_open_failed", {
+      bytes: Buffer.byteLength("/tmp/metawork-test"),
+      non_ascii: false,
+      spaces: false,
+      location: "workspace",
+      over_limit: false,
+    }),
+    failed("metawork.feedback.submit", "InvalidBridgePayload"),
+    failed("metawork.workspaces.choose", "AccessDenied", "environment"),
+    [
+      "bridge.wake_schedule_failed",
+      "error",
+      { origin: "internal", error: "InjectedWakeFailure" },
+    ],
+    connection("disconnected", 2),
+  ]);
+  process.exit(0);
+}
 const executionFiles = (await readdir(process.argv[2])).filter((name) =>
   /^execution\.\d+\.log$/.test(name),
 );

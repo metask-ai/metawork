@@ -46,14 +46,29 @@ export function useAutosizeTextarea(
   useEffect(() => {
     const textarea = ref.current;
     if (!visible || !textarea) return;
-    const resize = () => resizeTextarea(textarea);
+    let frame: number | null = null;
+    let width: number | undefined;
+    const scheduleResize = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        resizeTextarea(textarea);
+      });
+    };
     const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(([entry]) => {
+            if (entry.contentRect.width === width) return;
+            width = entry.contentRect.width;
+            scheduleResize();
+          });
     observer?.observe(textarea);
-    window.addEventListener("resize", resize);
+    window.addEventListener("resize", scheduleResize);
     return () => {
       observer?.disconnect();
-      window.removeEventListener("resize", resize);
+      window.removeEventListener("resize", scheduleResize);
+      if (frame !== null) window.cancelAnimationFrame(frame);
     };
   }, [ref, visible]);
 }
