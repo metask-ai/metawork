@@ -295,19 +295,24 @@ fn recordQuarantine(sink: ?log.Sink, scope: mcp_configuration.QuarantineScope) v
     if (sink) |observer| observer.record(.warn, .@"storage.quarantined", .{ .store = log.Store.mcp_configuration, .kind = scope, .origin = log.Origin.unknown });
 }
 
+fn diagnosticSchemaVersion(comptime T: type, bytes: []const u8) !T {
+    const parsed = try std.json.parseFromSlice(struct { schema_version: T }, std.heap.c_allocator, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.schema_version;
+}
+
 fn logSchemaFailure(sink: ?log.Sink, bytes: []const u8, version: ?u8, supported: u8, failure: anyerror) void {
     const observer = sink orelse return;
     const future = if (version) |v| v > supported else probe: {
-        // Recovery uses the u8 wire schema. A larger integer can still identify
-        // a future format for diagnostics, even when it exceeds machine integers.
-        const Header = struct { schema_version: std.json.Value };
-        const parsed = std.json.parseFromSlice(Header, std.heap.c_allocator, bytes, .{ .ignore_unknown_fields = true }) catch break :probe false;
-        defer parsed.deinit();
-        break :probe switch (parsed.value.schema_version) {
-            .integer => |v| v > supported,
-            .number_string => |raw| raw[0] != '-' and std.json.isNumberFormattedLikeAnInteger(raw),
-            else => false,
+        // Use the wire decoder's integer coercion, including decimals and exponents.
+        const decoded = diagnosticSchemaVersion(i64, bytes) catch |err| {
+            if (err != error.Overflow) break :probe false;
+            // The integer decoder checked integrality before reporting overflow.
+            // Only the sign of an out-of-range version matters here.
+            const wide = diagnosticSchemaVersion(f128, bytes) catch break :probe false;
+            break :probe wide > 0;
         };
+        break :probe decoded > supported;
     };
     log.storageOpenFailed(observer, .mcp_configuration, if (future) error.VersionUnknown else failure);
 }
@@ -394,7 +399,7 @@ test "MCP startup classifies registry and journal together without deleting quar
     const journal = "{\"schema_version\":1,\"base_generation\":0,\"target_generation\":1,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}";
     const Case = struct {
         registry: ?[]const u8,
-        transaction: []const u8,
+        transaction: ?[]const u8,
         generation: ?u64,
         ready: bool = true,
         isolated: bool = true,
@@ -409,6 +414,8 @@ test "MCP startup classifies registry and journal together without deleting quar
         .{ .registry = null, .transaction = "{\"schema_version\":1,\"base_generation\":5,\"target_generation\":6,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}", .generation = null },
         .{ .registry = "{\"schema_version\":256,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = 1, .future_version = true },
         .{ .registry = current, .transaction = "{\"schema_version\":256}", .generation = 4, .future_version = true },
+        .{ .registry = "{\"schema_version\":256.0,\"generation\":4,\"servers\":[]}", .transaction = null, .generation = 1, .future_version = true },
+        .{ .registry = current, .transaction = "{\"schema_version\":256.0,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[],\"retired_locators\":[]}", .generation = 4, .future_version = true },
         .{ .registry = "{\"schema_version\":4,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
         .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
     }) |case| {
@@ -423,7 +430,7 @@ test "MCP startup classifies registry and journal together without deleting quar
                 file.close(std.testing.io);
             } else try store.commit(bytes);
         }
-        try store.commitTransaction(case.transaction);
+        if (case.transaction) |bytes| try store.commitTransaction(bytes);
         const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
         defer harness.destroy(std.testing.allocator);
         var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
@@ -460,7 +467,7 @@ test "MCP startup classifies registry and journal together without deleting quar
         }
         const remaining = try store.loadTransactionAlloc(std.testing.allocator);
         defer if (remaining) |bytes| std.testing.allocator.free(bytes);
-        if (case.isolated) try std.testing.expect(remaining == null) else try std.testing.expectEqualStrings(case.transaction, remaining.?);
+        if (case.isolated) try std.testing.expect(remaining == null) else try std.testing.expectEqualStrings(case.transaction.?, remaining.?);
         const secret = credentials.resolveSecret(std.testing.allocator, "orphan");
         try std.testing.expect(secret == .value);
         defer {
@@ -612,5 +619,42 @@ test "MCP startup keeps quarantine write failure and unknown outcome unavailable
         try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, recovered.management_health);
         try std.testing.expectEqual(@as(?u64, 1), recovered.preparation.generation());
         try std.testing.expectEqual(mcp_configuration.RecoveryDiagnostic.quarantined_credentials_retained, recovered.preparation.recovery_diagnostic);
+    }
+}
+
+test "MCP wire decoders accept integral decimal schema versions" {
+    const allocator = std.testing.allocator;
+    var supported_registry = try mcp_configuration.decode(
+        allocator,
+        "{\"schema_version\":3.0,\"generation\":4,\"oauth_operation\":null,\"servers\":[]}",
+        configuration_limits,
+    );
+    defer supported_registry.deinit();
+    try std.testing.expectEqual(3, supported_registry.value.schema_version);
+
+    var supported_journal = try mcp_configuration.decodeTransaction(
+        allocator,
+        "{\"schema_version\":1.0,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[],\"retired_locators\":[]}",
+        configuration_limits,
+    );
+    defer supported_journal.deinit();
+    try std.testing.expectEqual(1, supported_journal.value.schema_version);
+}
+
+test "MCP startup schema diagnostics use the integer decoder's numeric precision" {
+    const Case = struct { version: []const u8, future: bool };
+    inline for ([_]Case{
+        .{ .version = "2.56e2", .future = true },
+        .{ .version = "9223372036854775808", .future = true },
+        .{ .version = "-9223372036854775809", .future = false },
+        .{ .version = "256.000000000000000001", .future = false },
+    }) |case| {
+        var records: log.testing.Records = .{};
+        logSchemaFailure(records.sink(), "{\"schema_version\":" ++ case.version ++ "}", null, mcp_configuration.schema_version, error.RegistryCorrupt);
+        try records.expect(0, .@"storage.open_failed", .@"error", .{
+            .store = "mcp_configuration",
+            .@"error" = if (case.future) "VersionUnknown" else "RegistryCorrupt",
+            .origin = if (case.future) "user" else "unknown",
+        });
     }
 }
