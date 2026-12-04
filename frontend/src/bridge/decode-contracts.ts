@@ -2937,6 +2937,8 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       "tools",
       "failed",
       "thinking",
+      "firstTool",
+      "thinkingElapsedMs",
       "runningCount",
       "running",
     ]);
@@ -2954,6 +2956,22 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       tools[kind] = nonNegativeNumber(count, p);
       if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
     }
+    const toolCount = Object.values(tools).reduce((sum, n) => sum + n, 0);
+    const first =
+      s.firstTool === null ? null : object(s.firstTool, p, ["kind", "target"]);
+    const firstTool =
+      first === null
+        ? null
+        : {
+            kind: enumValue(first.kind, p, processToolKinds),
+            target: stringValue(first.target, p),
+          };
+    if (
+      toolCount > 20 ||
+      (firstTool === null) !== (toolCount === 0) ||
+      (firstTool && !tools[firstTool.kind])
+    )
+      fail(p, "invalid process group");
     const r =
       s.running === null
         ? null
@@ -2969,6 +2987,7 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
     if (
+      runningCount > toolCount ||
       (running === null) !== (runningCount === 0) ||
       (running &&
         (BigInt(running.order) < BigInt(firstOrder) ||
@@ -2983,6 +3002,8 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       tools,
       failed: nonNegativeNumber(s.failed, p),
       thinking: nonNegativeNumber(s.thinking, p),
+      firstTool,
+      thinkingElapsedMs: nullableWireId(s.thinkingElapsedMs, p),
       runningCount,
       running,
     };
@@ -2992,11 +3013,13 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     const live = object(obj.thinkingLive, path, [
       "order",
       "tail",
+      "elapsedMs",
       "startedAtMs",
     ]);
     result.thinkingLive = {
       order: positiveU64WireId(live.order, path),
       tail: stringValue(live.tail, path),
+      elapsedMs: nullableWireId(live.elapsedMs, path),
       startedAtMs: decodeSubmittedAtUnixMs(live.startedAtMs, path),
     };
   }

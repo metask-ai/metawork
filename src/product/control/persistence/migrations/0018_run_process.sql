@@ -11,8 +11,8 @@ WHEN NEW.after_output_count IS NOT NULL AND
 BEGIN SELECT RAISE(ABORT, 'invalid tool anchor'); END;
 
 CREATE TABLE run_thinking (
-    task_id BLOB NOT NULL,
-    run_id BLOB NOT NULL,
+    task_id BLOB NOT NULL CHECK(typeof(task_id)='blob' AND length(task_id)=8 AND task_id<>X'0000000000000000'),
+    run_id BLOB NOT NULL CHECK(typeof(run_id)='blob' AND length(run_id)=8 AND run_id<>X'0000000000000000'),
     activity_order BLOB NOT NULL CHECK(typeof(activity_order)='blob' AND length(activity_order)=8 AND activity_order<>X'0000000000000000'),
     ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal BETWEEN 0 AND 4294967295),
     after_output_count INTEGER NOT NULL CHECK(typeof(after_output_count)='integer' AND after_output_count BETWEEN 0 AND 4294967295),

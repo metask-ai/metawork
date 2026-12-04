@@ -661,6 +661,37 @@ function terminal(outcome, cause = null, diagnosticDisposition = "absent") {
   };
 }
 
+test("collapsed process groups require bounded tool counts, the first target and sampled thinking duration", () => {
+  const view = productViewFixture(fixture);
+  const group = {
+    afterOutputCount: 0,
+    firstOrder: "1",
+    lastOrder: "21",
+    tools: { read: 20 },
+    firstTool: { kind: "read", target: "x.md" },
+    failed: 0,
+    thinking: 1,
+    thinkingElapsedMs: "5000",
+    runningCount: 0,
+    running: null,
+  };
+  const process = view.taskPage.task.runs[0].process;
+  process.segments = [group];
+  assert.deepEqual(
+    decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
+    [group],
+  );
+  for (const change of [
+    { tools: { read: 21 } },
+    { firstTool: null },
+    { firstTool: { kind: "edit", target: "x.md" } },
+    { thinkingElapsedMs: 5000 },
+  ]) {
+    process.segments = [{ ...group, ...change }];
+    assert.throws(() => decodeScopedSnapshot(view));
+  }
+});
+
 test("Task navigation requires a known signal consistent with the frozen page", () => {
   const value = productViewFixture(fixture);
   assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "running");

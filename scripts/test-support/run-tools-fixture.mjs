@@ -29,12 +29,38 @@ function fixtureKind(name) {
 
 export function withToolSummary(run) {
   const tools = [...(run.tools ?? [])].sort(byOrder);
-  const counts = {};
-  for (const tool of tools) {
-    const kind = fixtureKind(tool.name);
-    counts[kind] = (counts[kind] ?? 0) + 1;
+  const segments = [];
+  for (let start = 0; start < tools.length; start += 20) {
+    const group = tools.slice(start, start + 20);
+    const counts = {};
+    for (const tool of group) {
+      const kind = fixtureKind(tool.name);
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+    const running = group.filter((tool) => tool.state === "running");
+    const describe = (tool) => ({
+      kind: fixtureKind(tool.name),
+      target: tool.name,
+    });
+    segments.push({
+      afterOutputCount: 0,
+      firstOrder: group[0].order,
+      lastOrder: group.at(-1).order,
+      tools: counts,
+      firstTool: describe(group[0]),
+      failed: group.filter((tool) => tool.state === "failed").length,
+      thinking: 0,
+      thinkingElapsedMs: "0",
+      runningCount: running.length,
+      running: running.length
+        ? {
+            ...describe(running[0]),
+            order: running[0].order,
+            startedAtMs: null,
+          }
+        : null,
+    });
   }
-  const running = tools.filter((tool) => tool.state === "running");
   const media = [];
   const candidates = [];
   for (const tool of tools)
@@ -66,28 +92,7 @@ export function withToolSummary(run) {
     process: derived
       ? {
           revision: recordsRevision(tools),
-          segments: tools.length
-            ? [
-                {
-                  afterOutputCount: 0,
-                  firstOrder: tools[0].order,
-                  lastOrder: tools.at(-1).order,
-                  tools: counts,
-                  failed: tools.filter((tool) => tool.state === "failed")
-                    .length,
-                  thinking: 0,
-                  runningCount: running.length,
-                  running: running.length
-                    ? {
-                        order: running[0].order,
-                        kind: fixtureKind(running[0].name),
-                        target: running[0].name,
-                        startedAtMs: null,
-                      }
-                    : null,
-                },
-              ]
-            : [],
+          segments,
         }
       : (run.process ?? { revision: "0", segments: [] }),
     toolLog: derived

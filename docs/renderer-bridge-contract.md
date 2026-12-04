@@ -147,9 +147,25 @@ Run terminal cause `approval_mode_change` 表示该 Run 因跨 Core profile 的�
 
 每个 Task 精确发布 `context = { pressure, lastAutoCompact }`。pressure 为 null，或 `{ sourceRunId, currentTokens, warningThreshold, autoCompactThreshold, blockingLimit, severity }`；lastAutoCompact 为 null，或 `{ sourceRunId, dropped, kept, beforeTokens, afterTokens }`。所有计量使用 canonical decimal wire integer，sourceRunId 必须引用同一 Task 的 Run history；threshold 顺序、severity 与 token 数必须一致。context 属于当前 attached Conversation，可跨同一 Session 的 Run 保留，但 Task detach/replacement/restart 后两项均为空，且 detached Task 不得发布 observation。该 surface 不运输 raw CoreEvent tag、transition sequence、private reasoning、provider diagnostic 或 `file_changes`。
 
-Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者为十进制 u64 字符串。`process = { revision, segments, thinkingLive? }` 描述工具和思考的顺序。它的 revision 在过程明细或实时状态变化时推进，与[过程明细命令](#process-page-command)同源。
+Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者为十进制 u64 字符串。仅消费工具的缓存使用此版本。
 
-每个 segment 包含 `{ afterOutputCount, firstOrder, lastOrder, tools, failed, thinking, running, runningCount }`。afterOutputCount 是此前的输出段数，firstOrder / lastOrder 为 Run 活动序号（十进制 u64 字符串）。说明、用户插话、审批卡片和生成媒体划分段落。缺失锚点的旧工具归入最后一段说明之后。tools 对象按首次出现顺序列出各类别的正整数计数，类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | mcp | other`。failed、thinking、runningCount 分别计数失败工具、思考块、与最新 Core 在途列表匹配的活动工具。`running` 为 null 或该列表中本段第一项的 `{ order, kind, target, startedAtMs }`，target 最长 1 KiB。实时思考才携带 `thinkingLive = { order, tail, startedAtMs }`，tail 为脱敏后末尾至多 8 KiB 的完整 UTF-8 文本。startedAtMs 为可空的 Unix 毫秒字符串。
+`process = { revision, segments, thinkingLive? }` 描述工具和思考的顺序。`revision` 与[过程明细命令](#process-page-command)同源。过程明细、运行状态或分组边界变化时推进版本，包括用户插话和审批卡改变分组。块已截断后，单纯丢弃后续 chunk 保持当前版本。
+
+每个 segment 是可独立折叠的一组。说明、用户插话、审批卡片和生成媒体划分段落。每组累计到第 20 个工具调用时结束，下一个条目另起一组。思考块不占调用名额。
+
+| 字段 | 含义 |
+| --- | --- |
+| `afterOutputCount` | 此前的输出段数。旧工具缺失锚点时归入最后一段说明之后。 |
+| `firstOrder`、`lastOrder` | 组内首尾条目的 Run 活动序号，均为十进制 u64 字符串。 |
+| `tools` | 按首次出现顺序列出各类别的正整数计数。 |
+| `firstTool` | 组内首个工具的 `{ kind, target }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。 |
+| `failed`、`thinking` | 失败工具数和思考块数。 |
+| `thinkingElapsedMs` | 组内思考块时长之和，使用十进制毫秒字符串。无思考时为 `"0"`，任一块缺少时钟数据时为 null。 |
+| `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, startedAtMs }`。组内没有活动工具时分别为 0 和 null。 |
+
+工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | mcp | other`。
+
+当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs, elapsedMs }`。tail 为脱敏后末尾至多 8 KiB 的完整 UTF-8 文本。startedAtMs 是可空的 Unix 毫秒字符串，elapsedMs 是可空的采样时长。Host 从首个 chunk 计至最近一个已留存的 chunk，收尾使用最后一个到达的 chunk 时间。Core 静默期间状态以最近可观察事件为准，界面使用采样时长。
 
 taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { media, links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`media` 是该 Run 全部 Host 生图与生视频引用，从不截断；`links` 是其余带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接与成果锚点只从 `fileReferences` 解析，不等待 Tool 页。
 
@@ -241,7 +257,7 @@ Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason 
 
 `metawork.tasks.process` 是 revision 1 command catalog 中的异步 command，按 Run 活动序号混排读取工具与思考块。request 精确为 `{ generation, requestId, taskId, runId, afterOrder }`，五个字段都是 canonical decimal `u64` string。`requestId` 非零，只用于让响应对应请求：读取是幂等的，共用一个连接的调用方各自计数，Host 不比较它们；`afterOrder = "0"` 表示从头读，否则只读 activity order 大于它的记录。Task 与 Run 必须是当前连接可投影的 Task 及其可投影 Run。
 
-响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
+响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。1 MiB 上限包含文本缓冲区的预留容量。共享历史预算不足时，Host 将可选思考内容标为 truncated，继续记录 Run。最终正文以 continued 续写时，思考锚点排在待合并文字之前。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
 
 单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
 

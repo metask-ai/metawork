@@ -613,6 +613,8 @@ export type RunProcess = {
     tools: Partial<Record<ProcessToolKind, number>>;
     failed: number;
     thinking: number;
+    firstTool: { kind: ProcessToolKind; target: string } | null;
+    thinkingElapsedMs: string | null;
     runningCount: number;
     running: {
       order: string;
@@ -621,7 +623,12 @@ export type RunProcess = {
       startedAtMs: string | null;
     } | null;
   }[];
-  thinkingLive?: { order: string; tail: string; startedAtMs: string | null };
+  thinkingLive?: {
+    order: string;
+    tail: string;
+    startedAtMs: string | null;
+    elapsedMs: string | null;
+  };
 };
 export type ThinkingView = {
   kind: "thinking";

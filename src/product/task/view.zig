@@ -123,6 +123,10 @@ pub const TextProjection = struct {
         []const u8,
     ) Error!bool,
 
+    // Include enough bytes before the tail to recognize a secret straddling
+    // its UTF-8 boundary. Test projections without a bound scan all text.
+    credential_span_fn: ?*const fn (*const anyopaque) usize = null,
+
     fn containsSensitive(self: TextProjection, value: []const u8) bool {
         return self.contains_sensitive_fn(self.context, value);
     }
@@ -1348,6 +1352,14 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) []co
     };
 }
 
+fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
+    defer scratch.clear();
+    const target = runningTarget(tool, scratch.allocator());
+    var end = @min(target.len, 1024);
+    while (end < target.len and target[end] & 0xc0 == 0x80) end -= 1;
+    try text.writeJson(w, if (text.containsSensitive(target)) "***" else target[0..end]);
+}
+
 const ProcessSegment = struct {
     anchor: u32 = 0,
     first: u64 = 0,
@@ -1357,25 +1369,30 @@ const ProcessSegment = struct {
     kind_count: usize = 0,
     failed: usize = 0,
     thinking: usize = 0,
+    thinking_elapsed_ms: ?u64 = 0,
+    tool_count: usize = 0,
+    first_tool: ?*const ToolProjection = null,
     running: ?*const ToolProjection = null,
     running_count: usize = 0,
     running_index: usize = std.math.maxInt(usize),
 
-    fn write(self: *const ProcessSegment, w: *std.Io.Writer, text: TextProjection) Error!void {
+    fn write(self: *const ProcessSegment, w: *std.Io.Writer, text: TextProjection, scratch: *JsonScratch) Error!void {
         w.print("{{\"afterOutputCount\":{d},\"firstOrder\":\"{d}\",\"lastOrder\":\"{d}\",\"tools\":{{", .{ self.anchor, self.first, self.last }) catch return error.SnapshotTooLarge;
         for (self.kinds[0..self.kind_count], 0..) |kind, i| {
             w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(kind), self.tools.get(kind) }) catch return error.SnapshotTooLarge;
         }
-        w.print("}},\"failed\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
+        w.writeAll("},\"firstTool\":") catch return error.SnapshotTooLarge;
+        if (self.first_tool) |tool| {
+            w.print("{{\"kind\":\"{s}\",\"target\":", .{@tagName(toolKind(tool.name))}) catch return error.SnapshotTooLarge;
+            try writeProcessTarget(w, text, tool, scratch);
+            w.writeByte('}') catch return error.SnapshotTooLarge;
+        } else w.writeAll("null") catch return error.SnapshotTooLarge;
+        w.writeAll(",\"thinkingElapsedMs\":") catch return error.SnapshotTooLarge;
+        try writeInputId(w, self.thinking_elapsed_ms);
+        w.print(",\"failed\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
         if (self.running) |tool| {
             w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
-            var buffer: [128 * 1024]u8 = undefined;
-            var scratch = JsonScratch.init(&buffer);
-            defer scratch.clear();
-            const target = runningTarget(tool, scratch.allocator());
-            var end = @min(target.len, 1024);
-            while (end < target.len and target[end] & 0xc0 == 0x80) end -= 1;
-            try text.writeJson(w, if (text.containsSensitive(target)) "***" else target[0..end]);
+            try writeProcessTarget(w, text, tool, scratch);
             w.writeAll(",\"startedAtMs\":") catch return error.SnapshotTooLarge;
             try writeInputId(w, tool.started_at_ms);
             w.writeByte('}') catch return error.SnapshotTooLarge;
@@ -1384,14 +1401,13 @@ const ProcessSegment = struct {
     }
 };
 
-fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, active: bool, scratch: std.mem.Allocator) Error!void {
-    var entries = try ProcessEntry.collect(scratch, run, task);
-    defer entries.deinit(scratch);
+fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, active: bool, entries: []const ProcessEntry) Error!usize {
     var count: usize = 0;
+    var target_buffer: [128 * 1024]u8 = undefined;
+    var target_scratch = JsonScratch.init(&target_buffer);
     var segment: ProcessSegment = .{};
     var boundary = false;
-    w.print(",\"process\":{{\"revision\":\"{d}\",\"segments\":[", .{run.processRevision()}) catch return error.SnapshotTooLarge;
-    for (entries.items) |entry| {
+    for (entries) |entry| {
         const anchor = switch (entry) {
             .boundary => {
                 boundary = true;
@@ -1400,8 +1416,8 @@ fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_st
             .tool => |t| t.after_output_count orelse @as(u32, @intCast(run.commentary_count)),
             .thinking => |b| b.after_output_count,
         };
-        if (segment.first != 0 and (boundary or segment.anchor != anchor)) {
-            try segment.write(w, text);
+        if (segment.first != 0 and (boundary or segment.anchor != anchor or segment.tool_count == 20)) {
+            try segment.write(w, text, &target_scratch);
             w.writeByte(',') catch return error.SnapshotTooLarge;
             segment = .{};
         }
@@ -1412,6 +1428,8 @@ fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_st
         switch (entry) {
             .tool => |tool| {
                 count += 1;
+                segment.tool_count += 1;
+                if (segment.first_tool == null) segment.first_tool = tool;
                 const kind = toolKind(tool.name);
                 if (segment.tools.get(kind) == 0) {
                     segment.kinds[segment.kind_count] = kind;
@@ -1429,11 +1447,25 @@ fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_st
                     break;
                 };
             },
-            .thinking => segment.thinking += 1,
+            .thinking => |block| {
+                segment.thinking += 1;
+                segment.thinking_elapsed_ms = if (segment.thinking_elapsed_ms != null and block.elapsed_ms != null)
+                    segment.thinking_elapsed_ms.? +| block.elapsed_ms.?
+                else
+                    null;
+            },
             .boundary => unreachable,
         }
     }
-    if (segment.first != 0) try segment.write(w, text);
+    if (segment.first != 0) try segment.write(w, text, &target_scratch);
+    return count;
+}
+
+fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, active: bool, scratch: std.mem.Allocator) Error!void {
+    var entries = try ProcessEntry.collect(scratch, run, task);
+    defer entries.deinit(scratch);
+    w.print(",\"process\":{{\"revision\":\"{d}\",\"segments\":[", .{run.processRevision()}) catch return error.SnapshotTooLarge;
+    const count = if (entries.items.len != 0) try writeProcessSegments(w, text, run, active, entries.items) else 0;
     w.writeByte(']') catch return error.SnapshotTooLarge;
     if (active and run.thinking_open) {
         const block = run.thinking.items[run.thinking.items.len - 1];
@@ -1442,8 +1474,12 @@ fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_st
         while (start < value.len and value[start] & 0xc0 == 0x80) start += 1;
         w.print(",\"thinkingLive\":{{\"order\":\"{d}\",\"startedAtMs\":", .{block.order}) catch return error.SnapshotTooLarge;
         try writeInputId(w, block.started_at_ms);
+        w.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
+        try writeInputId(w, block.elapsed_ms);
         w.writeAll(",\"tail\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(w, if (text.containsSensitive(value)) "***" else value[start..]);
+        const span = if (text.credential_span_fn) |get| get(text.context) else value.len;
+        const scan_start = start -| (span -| 1);
+        try text.writeJson(w, if (text.containsSensitive(value[scan_start..])) "***" else value[start..]);
         w.writeByte('}') catch return error.SnapshotTooLarge;
     }
     w.print("}},\"toolLog\":{{\"count\":\"{d}\",\"revision\":\"{d}\"}}", .{ count, run.tool_revision }) catch return error.SnapshotTooLarge;

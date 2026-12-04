@@ -2424,10 +2424,12 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         thinking.deinit(projection.allocator);
     }
     try thinking.ensureTotalCapacity(projection.allocator, wire.thinking.len);
+    var thinking_capacity: usize = 0;
     for (wire.thinking) |saved| {
         const block = thinking.addOneAssumeCapacity();
         block.* = .{ .order = saved.order, .after_output_count = saved.after_output_count, .elapsed_ms = saved.elapsed_ms, .bytes = saved.bytes, .truncated = saved.truncated, .redacted = saved.redacted };
-        try projection.appendText(&block.text, saved.text, task_state.thinking_block_limit);
+        try projection.appendText(&block.text, saved.text, saved.text.len);
+        thinking_capacity += block.text.list.capacity;
         block.text.committed_len = block.text.list.items.len;
         block.redacted = block.redacted or !std.mem.eql(u8, saved.text, block.visible());
     }
@@ -2469,6 +2471,7 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         .finished_at_unix_ms = wire.finished_at_unix_ms,
         .active_phase = .queued,
         .thinking = thinking,
+        .thinking_capacity = thinking_capacity,
         .tools = tools,
         .file_change_observation = if (wire.file_change_observation) |value|
             if (interrupted)

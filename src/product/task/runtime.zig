@@ -2646,11 +2646,12 @@ pub const Runtime = struct {
             }
         };
         submission.presentation_order = if (submission.anchor_run_id) |id|
-            try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?, effects.run_clock.now())
+            try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?)
         else
             try task.durable.takePresentationOrder();
         if (retired) |index| {
             var previous = task.input_submissions.orderedRemove(index);
+            invalidateSubmissionBoundary(task, previous.submission);
             self.releaseSubmissionPayload(&previous);
             self.releaseRetryInput(task_id, &previous, effects.release);
             deinitRunInput(self, effects.release, &previous.input);
@@ -3125,6 +3126,13 @@ pub const Runtime = struct {
         return changed;
     }
 
+    fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submission) void {
+        if (submission.anchor_run_id) |id| if (task_state.findRun(task.durable.runs, id)) |run| {
+            run.process_state_revision +%= 1;
+            run.noteProjectionChange();
+        };
+    }
+
     /// An edited message takes the place of every turn after it, so the
     /// messages the user had queued behind those turns were written for a
     /// Conversation that is about to go away. They leave the record outright
@@ -3143,6 +3151,7 @@ pub const Runtime = struct {
             if (index == keep) continue;
             if (task.input_submissions.items[index].state != .waiting) continue;
             var record = task.input_submissions.orderedRemove(index);
+            invalidateSubmissionBoundary(task, record.submission);
             self.releaseSubmissionPayload(&record);
             self.releaseRetryInput(task_id, &record, effects);
             deinitRunInput(self, effects, &record.input);
@@ -3192,6 +3201,7 @@ pub const Runtime = struct {
                 if (additional.id == id) additional.submission = record.submission;
             };
         } else {
+            invalidateSubmissionBoundary(task, record.submission);
             run.submission = record.submission;
             // Messages accepted before the first Run existed keep their
             // relative position after this root and before its first output.
@@ -3200,6 +3210,7 @@ pub const Runtime = struct {
                 if (later.submission.anchor_run_id == null) {
                     later.submission.anchor_run_id = run_id;
                     later.submission.after_output_count = 0;
+                    invalidateSubmissionBoundary(task, later.submission);
                 }
             }
         }
@@ -7965,7 +7976,7 @@ pub const Runtime = struct {
     /// Reconciles Task-owned Session observations and immutable Run/Compact
     /// terminal facts. It performs no cross-owner effect and does not touch
     /// persistence, revision publication, Workspace, Skill or MCP authority.
-    pub fn syncOperationRecords(self: *Runtime, events: EventDrainStatus, now_ms: ?u64) LifecycleSync {
+    pub fn syncOperationRecords(self: *Runtime, events: EventDrainStatus) LifecycleSync {
         var result: LifecycleSync = .{};
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
@@ -8002,11 +8013,15 @@ pub const Runtime = struct {
             };
             const pending_request_id = if (pending) |value| value.request_id else 0;
             if (task.runtime.pending_ui_request_id != pending_request_id) {
+                if (task.runtime.pending_ui_order != 0) {
+                    if (task_state.findRun(task.durable.runs, task.runtime.active_run_id)) |previous_run|
+                        previous_run.noteProcessBoundary();
+                }
                 task.runtime.pending_ui_request_id = pending_request_id;
                 task.runtime.pending_ui_order = 0;
                 if (pending) |observation| {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
-                        if (pending_run.finishThinking(now_ms)) pending_run.noteProjectionChange();
+                        pending_run.noteProcessBoundary();
                         task.runtime.pending_ui_order = takeActivityOrder(pending_run);
                     }
                 }
@@ -8922,7 +8937,7 @@ pub const Runtime = struct {
         result.mcp_refresh_needed = recovery.mcp_refresh_needed;
 
         result.changed = self.requestPermissionStops() or result.changed;
-        const operations = self.syncOperationRecords(effects.events, effects.now_ms);
+        const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
         result.durable_changed = operations.durable_changed or result.durable_changed;
         result.changed = self.syncCheckpointPostprocesses(effects.checkpoint) or result.changed;
@@ -9369,11 +9384,11 @@ fn writePendingUiProjection(
 
 // Inline media and submitted messages have a Task-wide presentation identity.
 // Reserve their position in both clocks so they also delimit Run process segments.
-fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord, now_ms: ?u64) error{ProjectionCapacity}!u64 {
+fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
     task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     const order = try task.durable.takePresentationOrder();
     run.next_activity_order = order + 1;
-    if (run.finishThinking(now_ms)) run.noteProjectionChange();
+    run.noteProcessBoundary();
     return order;
 }
 
@@ -9810,7 +9825,7 @@ fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView,
                 const source = for (task.durable.runs) |*entry| {
                     if (entry.*) |*run| if (run.generation == run_generation) break run;
                 } else return error.ToolCapacity;
-                owned.presentation_anchor = .{ .after_output_count = source.outputPartCount(), .presentation_order = takeRunPresentationOrder(task, source, context.effects.now_ms) catch return error.ToolCapacity };
+                owned.presentation_anchor = .{ .after_output_count = source.outputPartCount(), .presentation_order = takeRunPresentationOrder(task, source) catch return error.ToolCapacity };
             }
         }
         candidate.file_refs.?[index] = owned;
@@ -11952,6 +11967,7 @@ fn pushUiRecord(
             task.durable.runs,
             stored.run_id,
         ) orelse unreachable;
+        run_record.noteProcessBoundary();
         stored.order = takeActivityOrder(run_record);
     }
     task.durable.ui_history[task.durable.ui_history_next] = stored;
@@ -13528,6 +13544,7 @@ test "generated image acceptance shares submission order and refresh preserves i
     var runs = [_]?task_state.RunRecord{.{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} }};
     const task = runtime.find(1).?;
     task.durable.runs = &runs;
+    const revision_before_input = runs[0].?.processRevision();
     const before = try runtime.receiveInput(1, "before", .{ .text = "first" }, projection.effects());
     var context: EventContext = .{ .runtime = &runtime, .effects = .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 } };
     var tool: task_state.ToolView = .{ .route_digest = @splat(0), .id = @constCast("tool"), .order = 100, .name = @constCast("image"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed, .file_refs = null };
@@ -13540,7 +13557,10 @@ test "generated image acceptance shares submission order and refresh preserves i
     // References are allocated for their count, not for the per-tool ceiling.
     try std.testing.expectEqual(@as(usize, 1), tool.file_refs.?.len);
     const original = tool.file_refs.?[0].?.presentation_anchor.?;
+    try std.testing.expect(runs[0].?.processRevision() > revision_before_input);
+    const image_revision = runs[0].?.processRevision();
     const after = try runtime.receiveInput(1, "after", .{ .text = "make blue" }, projection.effects());
+    try std.testing.expect(runs[0].?.processRevision() > image_revision);
     try std.testing.expect(before.presentation_order.? < original.presentation_order);
     try std.testing.expect(original.presentation_order < after.presentation_order.?);
     runs[0].?.commentary_count = 2;

@@ -350,6 +350,7 @@ pub const ThinkingBlock = struct {
     segment_index: ?u32 = null,
     started_at_ms: ?u64 = null,
     started_monotonic_ms: ?u64 = null,
+    last_chunk_ms: ?u64 = null,
     elapsed_ms: ?u64 = null,
     text: TrackedText = .{},
     // Core withdraws original bytes, including credentials and omitted bytes.
@@ -1152,6 +1153,7 @@ pub const RunRecord = struct {
     process_state_revision: u64 = 0,
     thinking: std.ArrayList(ThinkingBlock) = .empty,
     thinking_open: bool = false,
+    thinking_capacity: usize = 0,
     segment_index: ?u32 = null,
     in_flight: std.ArrayList([tool_route_digest_bytes]u8) = .empty,
 
@@ -1299,10 +1301,10 @@ pub const RunRecord = struct {
         return self.tool_revision +% self.process_state_revision;
     }
 
-    pub fn finishThinking(self: *RunRecord, now: ?u64) bool {
+    pub fn finishThinking(self: *RunRecord) bool {
         if (!self.thinking_open) return false;
         const block = &self.thinking.items[self.thinking.items.len - 1];
-        if (now) |end| if (block.started_monotonic_ms) |start| {
+        if (block.last_chunk_ms) |end| if (block.started_monotonic_ms) |start| {
             block.elapsed_ms = end -| start;
         };
         // Never publish a possibly sensitive suffix that stopped mid-credential.
@@ -1317,6 +1319,11 @@ pub const RunRecord = struct {
         self.thinking_open = false;
         self.process_state_revision +%= 1;
         return true;
+    }
+
+    pub fn noteProcessBoundary(self: *RunRecord) void {
+        if (!self.finishThinking()) self.process_state_revision +%= 1;
+        self.noteProjectionChange();
     }
 
     /// Main-thread observable changes only. Zero is a permanent exhausted
@@ -2017,7 +2024,7 @@ pub fn finalizeMarkedTerminalRunAfterEventDrain(
         run.output_segment_redacted = false;
         run.output_continued_redacted = false;
     }
-    _ = run.finishThinking(finished_at_ms);
+    _ = run.finishThinking();
     freezeRunElapsedMs(run, finished_at_ms);
     if (terminalPayload(run).?.exclude_on_product_terminal and run.coverage == .pending)
         excludeRunFromConversation(task, run);
@@ -2405,7 +2412,7 @@ pub fn applyEvent(
         else => {},
     };
     switch (event) {
-        .text_chunk, .output_segment_begin, .output_segment_end, .tool_start, .input_adopted => _ = run.finishThinking(projection.now_ms),
+        .text_chunk, .output_segment_begin, .output_segment_end, .tool_start, .input_adopted => _ = run.finishThinking(),
         else => {},
     }
     var durable_boundary = false;
@@ -2424,6 +2431,7 @@ pub fn applyEvent(
                 record.state = .adopted;
                 record.order = run.next_activity_order;
                 run.next_activity_order += 1;
+                run.process_state_revision +%= 1;
                 found = true;
                 break;
             };
@@ -2432,8 +2440,10 @@ pub fn applyEvent(
         },
         .thinking_chunk => |text| {
             if (text.len == 0) return .unchanged;
+            const previous_revision = run.process_state_revision;
             try appendThinking(projection, run, text);
-            _ = observeModelActivity(run, .thinking);
+            const activity = observeModelActivity(run, .thinking);
+            if (previous_revision == run.process_state_revision) return activity;
         },
         .thinking_discarded => |withdrawn| {
             // The ABI names all chunks of this attempt. Validate before mutation.
@@ -2448,6 +2458,7 @@ pub fn applyEvent(
                 if (run.thinking.items[i].segment_index != withdrawn.index) continue;
                 if (i + 1 == run.thinking.items.len) run.thinking_open = false;
                 var block = run.thinking.orderedRemove(i);
+                run.thinking_capacity -= block.text.list.capacity;
                 projection.free_text_fn(projection.context, &block.text);
             }
             run.process_state_revision +%= 1;
@@ -2604,7 +2615,7 @@ pub fn applyEvent(
             };
             try run.in_flight.ensureTotalCapacity(projection.allocator, in_flight);
             if (state.phase != .generating or (run.agent_phase == .generating and state.turn != run.agent_turn))
-                _ = run.finishThinking(projection.now_ms);
+                _ = run.finishThinking();
             if (run.core_activity_degraded or state.phase != .generating or
                 run.agent_phase != .generating or run.agent_turn != state.turn)
                 run.model_activity = .none;
@@ -2763,7 +2774,7 @@ pub fn applyEvent(
         .stream_done => {
             const previous = currentActivity(run);
             run.model_activity = .none;
-            if (run.finishThinking(projection.now_ms)) return .{ .applied = .{ .durable_boundary = true } };
+            if (run.finishThinking()) return .{ .applied = .{ .durable_boundary = true } };
             return activityChange(run, previous);
         },
     }
@@ -2776,7 +2787,7 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
         if (run.next_activity_order == std.math.maxInt(u64)) return error.ProjectionCapacity;
         try run.thinking.append(projection.allocator, .{
             .order = run.next_activity_order,
-            .after_output_count = run.outputPartCount(),
+            .after_output_count = if (run.output_continued_group != null) @intCast(run.commentary_count) else run.outputPartCount(),
             .segment_index = run.segment_index,
             .started_at_ms = projection.unix_ms,
             .started_monotonic_ms = projection.now_ms,
@@ -2786,13 +2797,31 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
         _ = run.thinking.pop();
     };
     const block = &run.thinking.items[run.thinking.items.len - 1];
-    var used: usize = 0;
-    for (run.thinking.items) |entry| used += entry.text.list.items.len;
-    var keep = if (block.truncated) 0 else @min(text.len, thinking_block_limit - block.text.list.items.len, thinking_run_limit - used);
-    while (keep != 0 and keep < text.len and text[keep] & 0xc0 == 0x80) keep -= 1;
-    if (keep != 0) block.redacted = (try projection.append_assistant_fn(projection.context, &block.text, text[0..keep], thinking_block_limit, run.initial_credentials[0])) or block.redacted;
+    block.last_chunk_ms = projection.now_ms orelse block.last_chunk_ms;
     block.bytes +|= text.len;
-    block.truncated = block.truncated or keep < text.len;
+    if (block.truncated) return;
+    const capacity = block.text.list.capacity;
+    const block_max = @min(thinking_block_limit, capacity + thinking_run_limit - run.thinking_capacity);
+    var keep = @min(text.len, block_max - block.text.list.items.len);
+    while (keep != 0 and keep < text.len and text[keep] & 0xc0 == 0x80) keep -= 1;
+    if (keep != 0) {
+        // Start small blocks at their actual size. Amortize later growth within
+        // the Run's remaining allocation budget, including spare capacity.
+        const desired = @min(block_max, @max(block.text.list.items.len + keep, capacity + capacity / 2));
+        const redacted = projection.append_assistant_fn(projection.context, &block.text, text[0..keep], desired, run.initial_credentials[0]) catch |err| switch (err) {
+            error.ProjectionCapacity => limited: {
+                keep = 0;
+                break :limited false;
+            },
+            else => return err,
+        };
+        run.thinking_capacity += block.text.list.capacity - capacity;
+        block.redacted = block.redacted or redacted;
+    }
+    block.truncated = keep < text.len;
+    if (block.last_chunk_ms) |end| if (block.started_monotonic_ms) |start| {
+        block.elapsed_ms = end -| start;
+    };
     if (fresh) run.next_activity_order += 1;
     run.thinking_open = true;
     run.process_state_revision +%= 1;

@@ -10212,8 +10212,23 @@ pub const Runtime = struct {
                 .context = self,
                 .contains_fn = liveViewContains,
                 .match_end_fn = liveViewMatchEnd,
+                .credential_span_fn = liveViewCredentialSpan,
             } },
         };
+    }
+
+    fn liveViewCredentialSpan(context: *const anyopaque) usize {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        const Visitor = struct {
+            fn visit(ptr: *anyopaque, credential: []const u8) std.mem.Allocator.Error!void {
+                const longest: *usize = @ptrCast(@alignCast(ptr));
+                longest.* = @max(longest.*, credential.len);
+            }
+        };
+        var longest: usize = 0;
+        self.visitOwnerCredentials(&longest, Visitor.visit) catch unreachable;
+        self.task_runtime.visitExecutionCredentials(&longest, Visitor.visit) catch unreachable;
+        return longest;
     }
 
     fn liveViewContains(context: *const anyopaque, value: []const u8) bool {
@@ -17852,6 +17867,38 @@ test "process segments anchor tools after commentary and match parallel Core ids
     try std.testing.expectEqual(2, entries[1].object.get("afterOutputCount").?.integer);
 }
 
+test "45 continuous tools expose the running call in the third compact group" {
+    var limits = testLimits();
+    limits.max_history_bytes = 1024 * 1024;
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    // The leading thinking block shares the first group without consuming a tool slot.
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"choose\"}");
+    for (1..45) |i| try applyLongRunTool(&control, 3, 7, i, "ok", false);
+    try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"last\",\"name\":\"Edit\",\"input\":\"{\\\"file_path\\\":\\\"x.md\\\"}\"}}");
+    try applyProcessFixture(&control, "{\"run_state\":{\"run_id\":7,\"transition_seq\":1,\"phase\":\"executing_tools\",\"turn\":1,\"tool_calls\":45,\"in_flight_tools\":[{\"tool_call_id\":\"last\",\"name\":\"Edit\"}]}}");
+    var storage: [128 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
+    try std.testing.expectEqual(3, segments.len);
+    for (segments, 0..) |segment, i| {
+        const group = segment.object;
+        try std.testing.expectEqual(if (i == 2) @as(i64, 4) else 20, group.get("tools").?.object.get("read").?.integer);
+        try std.testing.expectEqual(@intFromBool(i == 0), group.get("thinking").?.integer);
+        try std.testing.expectEqualStrings("read", group.get("firstTool").?.object.get("kind").?.string);
+        try std.testing.expectEqual(@intFromBool(i == 2), group.get("runningCount").?.integer);
+        if (i != 2) try std.testing.expect(group.get("running").? == .null);
+    }
+    const last = segments[2].object;
+    try std.testing.expectEqualStrings("42", last.get("firstOrder").?.string);
+    try std.testing.expectEqualStrings("46", last.get("lastOrder").?.string);
+    try std.testing.expectEqual(1, last.get("tools").?.object.get("edit").?.integer);
+    try std.testing.expectEqualStrings("46", last.get("running").?.object.get("order").?.string);
+    try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
+}
+
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
     var control = try testRuntime();
     defer control.deinit();
@@ -17863,6 +17910,65 @@ test "tools reserve the continued output slot before a withheld suffix becomes v
     try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"one\",\"name\":\"Read\",\"input\":\"{}\"}}");
     try std.testing.expectEqual(@as(?u32, 1), run.tools[0].?.after_output_count);
     try std.testing.expectEqual(0, run.output_continued.committed_len);
+}
+
+test "thinking uses chunk clocks and anchors before a continued final response" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const Clock = struct {
+        fn now(context: ?*anyopaque) ?u64 {
+            const time: *u64 = @ptrCast(@alignCast(context.?));
+            return time.*;
+        }
+    };
+    var now: u64 = 1000;
+    control.run_clock = .{ .context = &now, .now_ms_fn = Clock.now };
+    try applyProcessFixture(&control, "{\"output_segment_begin\":{\"index\":0,\"turn\":1,\"group\":0}}");
+    try applyProcessFixture(&control, "{\"text_chunk\":\"first\"}");
+    try applyProcessFixture(&control, "{\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"continued\",\"bytes\":5}}");
+    try applyProcessFixture(&control, "{\"output_segment_begin\":{\"index\":1,\"turn\":1,\"group\":0}}");
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"a\"}");
+    now += 5000;
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"b\"}");
+    now += 35000;
+    try applyProcessFixture(&control, "{\"text_chunk\":\"last\"}");
+    try applyProcessFixture(&control, "{\"output_segment_end\":{\"index\":1,\"turn\":1,\"group\":0,\"disposition\":\"final\",\"bytes\":4}}");
+    var storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const group = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
+    try std.testing.expectEqual(0, group.get("afterOutputCount").?.integer);
+    try std.testing.expect(group.get("firstTool").? == .null);
+    try std.testing.expectEqualStrings("5000", group.get("thinkingElapsedMs").?.string);
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try std.testing.expectEqual(@as(?u64, 5000), run.thinking.items[0].elapsed_ms);
+}
+
+test "live thinking masks a late credential split by the tail window" {
+    var control = try testRuntime();
+    defer control.deinit();
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"edge-secret" ++ "x" ** 8187 ++ "\"}");
+    try TestSupport.installFixtureCredential(&control, "edge-secret");
+    var storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, view, "\"tail\":\"***\"") != null);
+}
+
+test "optional thinking truncates on shared capacity and discarded chunks leave its revision alone" {
+    var control = try testRuntime();
+    defer control.deinit();
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"x\"}");
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try std.testing.expectEqual(1, run.thinking_capacity);
+    control.limits.max_history_bytes = control.projection_bytes;
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"more\"}");
+    try std.testing.expect(run.thinking.items[0].truncated);
+    const revision = run.processRevision();
+    try applyProcessFixture(&control, "{\"thinking_chunk\":\"still more\"}");
+    try std.testing.expectEqual(revision, run.processRevision());
+    try std.testing.expectEqualStrings("x", run.thinking.items[0].visible());
+    try std.testing.expect(run.event_projection_failure == null);
 }
 
 test "withdrawn thinking removes all original bytes across redacted and truncated blocks" {
@@ -17904,6 +18010,7 @@ test "withdrawn thinking removes all original bytes across redacted and truncate
     var size: usize = 0;
     for (run.thinking.items) |block| size += block.visible().len;
     try std.testing.expectEqual(task_test_state.thinking_run_limit, size);
+    try std.testing.expect(run.thinking_capacity <= task_test_state.thinking_run_limit);
     try std.testing.expect(run.thinking.items[run.thinking.items.len - 1].truncated);
 }
 
@@ -23049,11 +23156,15 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         defer parsed.deinit();
         const process = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("process").?;
         const segments = process.object.get("segments").?.array.items;
-        try std.testing.expectEqual(1, segments.len);
-        try std.testing.expectEqual(1000, segments[0].object.get("tools").?.object.get("read").?.integer);
+        try std.testing.expectEqual(50, segments.len);
+        for (segments, 0..) |segment, i| {
+            try std.testing.expectEqual(20, segment.object.get("tools").?.object.get("read").?.integer);
+            try std.testing.expectEqual(i * 20 + 1, try std.fmt.parseInt(usize, segment.object.get("firstOrder").?.string, 10));
+            try std.testing.expectEqual((i + 1) * 20, try std.fmt.parseInt(usize, segment.object.get("lastOrder").?.string, 10));
+        }
         const summary = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
         defer std.testing.allocator.free(summary);
-        try std.testing.expect(summary.len < 256);
+        try std.testing.expect(summary.len < 256 * segments.len);
         for ([_]usize{ 33, 1000 }) |position| {
             const entry = records.entry(position);
             var expected: [32]u8 = undefined;
