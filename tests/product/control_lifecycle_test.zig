@@ -7937,7 +7937,7 @@ test "run.stop_requested records the first reason once for a running Run" {
     var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
-    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    const scenario = try ReviewScenario.initApproval(configuration, 1, .controlled, true, .manual, "\"currentRunPhase\":\"running\"");
     defer scenario.deinit();
     defer fake_core.releaseControlled();
     const task = scenario.control.testTask(scenario.task_id).?;
