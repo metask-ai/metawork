@@ -3151,6 +3151,7 @@ fn wireAgentCore(
     app.addImport("app_execution_server", app_execution_server);
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_update", product_update);
+    app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);

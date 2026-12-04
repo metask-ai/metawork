@@ -10735,7 +10735,7 @@ pub const Runtime = struct {
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .stop_fn = updateStop };
+        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
     }
 
     fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
@@ -10780,6 +10780,30 @@ pub const Runtime = struct {
     fn updateCancelDownload(context: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.updates.cancelDownload();
+        self.updateChanged();
+    }
+    fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return null;
+        const result = self.updates.beginInstall(expected_version);
+        self.updateChanged();
+        return result;
+    }
+    fn updateCompleteInstall(context: *anyopaque, id: u64, result: update.InstallResult) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        self.updates.completeInstall(id, result);
+        self.updateChanged();
+    }
+    fn updateBeginLaunch(context: *anyopaque, expected_version: []const u8) ?update.Version {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return null;
+        const result = self.updates.beginLaunch(expected_version);
+        self.updateChanged();
+        return result;
+    }
+    fn updateLaunchResult(context: *anyopaque, started: bool) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        self.updates.launchResult(started);
         self.updateChanged();
     }
     fn updateStop(context: *anyopaque) void {
@@ -10873,7 +10897,8 @@ test "updates Control publishes committed facts through the canonical live conte
     try std.testing.expectEqualStrings("999.0.0", view.get("latestVersion").?.string);
     try std.testing.expect(view.get("updateAvailable").?.bool);
     try std.testing.expect(!view.get("downloadAvailable").?.bool);
-    try std.testing.expectEqual(@as(usize, 8), view.count());
+    try std.testing.expectEqual(@as(usize, 11), view.count());
+    try std.testing.expect(!view.get("installAvailable").?.bool);
     try std.testing.expectEqual(std.json.Value.null, view.get("checkDiagnostic").?);
     const failed = management.begin_check_fn(management.context).?;
     management.complete_check_fn(management.context, 50_000, failed.id, .{ .failed = .{
