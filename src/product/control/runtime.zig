@@ -24686,7 +24686,7 @@ test "MCP startup activation failure stays globally unavailable without inventin
         control.createTaskInWorkspace(1, 1, try TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }),
     );
     mcp_testing.state(&control.mcp.?).activation_failed = false;
-    blocked_job.outcome = .unavailable;
+    blocked_job.outcome = .{ .unavailable = .{ .activation = .refresh_failed } };
     blocked_job.state.store(.completed, .release);
     control.syncLifecycle();
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
@@ -24706,7 +24706,7 @@ test "MCP startup activation failure stays globally unavailable without inventin
         .allowlists = &.{},
         .build_admission = false,
         .state = .init(.completed),
-        .outcome = .unavailable,
+        .outcome = .{ .unavailable = .{ .activation = .refresh_failed } },
     };
     mcp_testing.state(&control.mcp.?).activation_failed = false;
     mcp_testing.state(&control.mcp.?).refresh_request_generation = 3;
