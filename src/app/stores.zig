@@ -10,41 +10,9 @@ const product_task = @import("metawork_product_task");
 const history_store = @import("history_store.zig");
 const app_paths = @import("paths.zig");
 
-fn openFailureOrigin(err: anyerror) log.Origin {
-    return switch (err) {
-        error.StorageFull,
-        error.NoSpaceLeft,
-        error.DiskQuota,
-        error.Busy,
-        error.WriterAlreadyActive,
-        error.DirectoryUnavailable,
-        error.PathUnavailable,
-        error.OpenFailed,
-        error.AccessDenied,
-        error.PermissionDenied,
-        error.ReadOnlyFileSystem,
-        error.DeviceBusy,
-        error.FileNotFound,
-        error.NotDir,
-        => .environment,
-        error.VersionUnknown => .user,
-        error.InvalidMigrations, error.MigrationFailed, error.InvalidTarget, error.OutOfMemory => .internal,
-        error.Corrupt, error.MigrationMismatch, error.MigrationOutcomeUnknown, error.ProfileMismatch => .unknown,
-        else => .unknown,
-    };
-}
-
-fn recordOpenFailure(sink: ?log.Sink, store: log.Store, err: anyerror) void {
-    if (sink) |observer| observer.record(.@"error", .@"storage.open_failed", .{
-        .store = store,
-        .@"error" = err,
-        .origin = openFailureOrigin(err),
-    });
-}
-
 fn openedOrNull(sink: ?log.Sink, store: log.Store, result: anytype) ?@typeInfo(@TypeOf(result)).error_union.payload {
     return result catch |err| {
-        recordOpenFailure(sink, store, err);
+        log.storageOpenFailed(sink, store, err);
         return null;
     };
 }
@@ -95,7 +63,7 @@ pub const Stores = struct {
         self.task_restored_history = if (self.task) |*store|
             store.load(allocator) catch |err| failed: {
                 self.task_restore_failed = true;
-                recordOpenFailure(sink, .history, err);
+                log.storageOpenFailed(sink, .history, err);
                 break :failed null;
             }
         else
@@ -121,9 +89,9 @@ pub const Stores = struct {
         ));
         self.scheduled_task_restore_failed = self.scheduled_task == null;
         self.scheduled_task_restored_bytes = if (self.scheduled_task) |*store|
-            store.loadAlloc(allocator) catch |err| failed: {
+            store.loadAllocWithCause(allocator) catch |err| failed: {
                 self.scheduled_task_restore_failed = true;
-                recordOpenFailure(sink, .schedules, err);
+                log.storageOpenFailed(sink, .schedules, err);
                 break :failed null;
             }
         else
@@ -135,9 +103,9 @@ pub const Stores = struct {
         ));
         self.skill_management_restore_failed = self.skill_management == null;
         self.skill_management_restored_bytes = if (self.skill_management) |*store|
-            store.loadAlloc(allocator) catch |err| failed: {
+            store.loadAllocWithCause(allocator) catch |err| failed: {
                 self.skill_management_restore_failed = true;
-                recordOpenFailure(sink, .skills, err);
+                log.storageOpenFailed(sink, .skills, err);
                 break :failed null;
             }
         else
@@ -149,13 +117,25 @@ pub const Stores = struct {
         ));
         self.skill_enablement_restore_failed = self.skill_enablement == null;
         self.skill_enablement_restored_bytes = if (self.skill_enablement) |*store|
-            store.loadAlloc(allocator) catch |err| failed: {
+            store.loadAllocWithCause(allocator) catch |err| failed: {
                 self.skill_enablement_restore_failed = true;
-                recordOpenFailure(sink, .skills, err);
+                log.storageOpenFailed(sink, .skills, err);
                 break :failed null;
             }
         else
             null;
+
+        if (self.automatic_workspace_configuration != null) log.storageOpened(sink, .workbench_config, @import("metawork_product_workspace").automatic_root_configuration.schema_version, 0);
+        if (!self.task_restore_failed) {
+            const history = &self.task.?;
+            log.storageOpened(sink, .history, history.database.?.schemaVersion(), history.initial_migrations_applied);
+        }
+        if (self.checkpoint != null) log.storageOpened(sink, .checkpoints, null, 0);
+        if (self.attachments != null) log.storageOpened(sink, .attachments, null, 0);
+        if (self.file_change != null) log.storageOpened(sink, .file_changes, null, 0);
+        if (!self.scheduled_task_restore_failed) log.storageOpened(sink, .schedules, schedule_persistence.schema_version, 0);
+        if (!self.skill_management_restore_failed and !self.skill_enablement_restore_failed)
+            log.storageOpened(sink, .skills, skill_management.schema_version, 0);
     }
 
     pub fn deinit(self: *Stores) void {
@@ -189,9 +169,9 @@ pub fn commitScheduledTaskStore(
     const store: *schedule_persistence.FileStore = @ptrCast(
         @alignCast(context orelse return .failed),
     );
-    store.commit(bytes) catch |err| return switch (err) {
+    store.commitWithCause(bytes) catch |err| return switch (err) {
         error.PersistenceOutcomeUnknown => .outcome_unknown,
-        else => .failed,
+        else => if (log.storageFailureOrigin(err) == .environment) .environment_failed else .failed,
     };
     return .committed;
 }
@@ -203,9 +183,9 @@ pub fn recoverScheduledTaskStore(
     const store: *schedule_persistence.FileStore = @ptrCast(
         @alignCast(context orelse return .failed),
     );
-    store.recover(bytes) catch |err| return switch (err) {
+    store.recoverWithCause(bytes) catch |err| return switch (err) {
         error.PersistenceOutcomeUnknown => .outcome_unknown,
-        else => .failed,
+        else => if (log.storageFailureOrigin(err) == .environment) .environment_failed else .failed,
     };
     return .committed;
 }
@@ -250,6 +230,13 @@ pub fn recoverTaskStore(
     return store.recover(candidate);
 }
 
+fn initTestPaths(paths: *app_paths.Paths, root: []const u8) !void {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    for ([_][]const u8{ "HOME", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME" }) |key| try env.put(key, root);
+    try paths.init(std.testing.io, std.testing.allocator, &env, root);
+}
+
 test "SQLite history startup reports incompatible migrations and preserves failed restore health" {
     const sqlite = @import("metawork_storage_sqlite");
     const sql = @import("metawork_storage_sql");
@@ -267,11 +254,8 @@ test "SQLite history startup reports incompatible migrations and preserves faile
         defer temporary.cleanup();
         const root = try temporary.dir.realPathFileAlloc(io, ".", a);
         defer a.free(root);
-        var env = std.process.Environ.Map.init(a);
-        defer env.deinit();
-        for ([_][]const u8{ "HOME", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME" }) |key| try env.put(key, root);
         var paths: app_paths.Paths = undefined;
-        try paths.init(io, a, &env, root);
+        try initTestPaths(&paths, root);
         defer paths.deinit();
 
         try std.Io.Dir.cwd().createDirPath(io, paths.workbenchDir());
@@ -280,7 +264,7 @@ test "SQLite history startup reports incompatible migrations and preserves faile
         const db = try sqlite.Database.create(io, a, .{ .file = path }, case.migrations);
         try db.destroy();
 
-        var records: product_control.TestSupport.RunLog = .{};
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"storage.open_failed" };
         var stores: Stores = undefined;
         stores.init(io, a, &paths, records.sink());
         defer stores.deinit();
@@ -288,8 +272,9 @@ test "SQLite history startup reports incompatible migrations and preserves faile
         try std.testing.expectEqual(case.err == error.VersionUnknown, stores.task.?.incompatible);
         const control = try a.create(product_control.Runtime);
         defer a.destroy(control);
+        var health: product_control.TestSupport.RunLog = .{ .only = .@"storage.health_changed" };
         try product_control.TestSupport.initHistoryFixture(a, control, .{}, .{
-            .log_sink = records.sink(),
+            .log_sink = health.sink(),
             .task_persistence = .{
                 .enabled = stores.task != null,
                 .context = &stores,
@@ -299,9 +284,59 @@ test "SQLite history startup reports incompatible migrations and preserves faile
             },
         });
         defer control.deinit();
+        try std.testing.expectEqual(@as(usize, 0), health.count);
         try std.testing.expectEqual(.read_failed, control.task_persistence_health);
         try std.testing.expect(!control.task_persistence_health.operational());
         try std.testing.expectEqual(@as(usize, 1), records.count);
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "history", .@"error" = @errorName(case.err), .origin = @tagName(case.origin) });
+    }
+}
+
+test "SQLite history records applied migrations and attributes a failed commit to the disk" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var paths: app_paths.Paths = undefined;
+    try initTestPaths(&paths, root);
+    defer paths.deinit();
+    const version = product_control.history_migrations.len;
+    for ([_]usize{ version, 0 }) |applied| {
+        var opened: log.testing.Records = .{ .only = .@"storage.opened" };
+        var stores: Stores = undefined;
+        stores.init(std.testing.io, a, &paths, opened.sink());
+        defer stores.deinit();
+        var history_count: usize = 0;
+        for (opened.entries[0..opened.count], 0..) |entry, i| {
+            if (std.mem.indexOf(u8, entry.fields.json(), "\"history\"") != null) {
+                try opened.expect(i, .@"storage.opened", .info, .{ .store = "history", .schema_version = version, .migrations_applied = applied });
+                history_count += 1;
+            }
+        }
+        try std.testing.expectEqual(1, history_count);
+        if (applied != 0) continue;
+
+        var changes: log.testing.Records = .{ .only = .@"storage.health_changed" };
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try product_control.TestSupport.initHistoryFixture(a, control, .{}, .{
+            .log_sink = changes.sink(),
+            .task_persistence = .{
+                .enabled = true,
+                .context = &stores,
+                .restore_fn = takeTaskRestore,
+                .generation_commit_fn = commitTaskStoreGeneration,
+                .credentials_fn = taskStoreCredentials,
+            },
+        });
+        defer control.deinit();
+        stores.task.?.database.?.test_hooks.commit_failure = error.StorageFull;
+        _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+        try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+        try changes.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "environment" });
+        _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+        try changes.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
+        try std.testing.expectEqual(2, changes.count);
     }
 }

@@ -2,6 +2,7 @@
 //! The registry contains product configuration and credential locators only;
 //! credential material is resolved by a separate Host capability.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
@@ -560,7 +561,13 @@ pub const MutationCommit = enum {
 /// owns the registry bytes; callers retain candidate secret storage, which is
 /// securely zeroed on every return path.
 pub const TransactionCoordinator = struct {
+    log_sink: ?log.Sink = null,
     health: StoreHealth = .ready,
+
+    fn setHealth(self: *TransactionCoordinator, health: StoreHealth) void {
+        log.storageHealthChanged(self.log_sink, .mcp_configuration, self.health, health, .unknown);
+        self.health = health;
+    }
 
     pub fn commit(
         self: *TransactionCoordinator,
@@ -599,7 +606,7 @@ pub const TransactionCoordinator = struct {
             .committed => {},
             .failed => return .not_saved,
             .outcome_unknown => {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown);
                 return .not_saved_recovery_required;
             },
         }
@@ -620,22 +627,22 @@ pub const TransactionCoordinator = struct {
                 plan.transaction.candidate_locators,
             ),
             .outcome_unknown => {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown);
                 return .registry_outcome_unknown;
             },
         }
         if (!deleteAll(credentials, plan.transaction.retired_locators)) {
-            self.health = .recovery_required;
+            self.setHealth(.recovery_required);
             return .saved_recovery_required;
         }
         return switch (persistence.clearJournal()) {
             .committed => .saved,
             .failed => blocked: {
-                self.health = .recovery_required;
+                self.setHealth(.recovery_required);
                 break :blocked .saved_recovery_required;
             },
             .outcome_unknown => blocked: {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown);
                 break :blocked .saved_recovery_required;
             },
         };
@@ -648,17 +655,17 @@ pub const TransactionCoordinator = struct {
         candidate_locators: []const []const u8,
     ) MutationCommit {
         if (!deleteAll(credentials, candidate_locators)) {
-            self.health = .recovery_required;
+            self.setHealth(.recovery_required);
             return .not_saved_recovery_required;
         }
         return switch (persistence.clearJournal()) {
             .committed => .not_saved,
             .failed => blocked: {
-                self.health = .recovery_required;
+                self.setHealth(.recovery_required);
                 break :blocked .not_saved_recovery_required;
             },
             .outcome_unknown => blocked: {
-                self.health = .outcome_unknown;
+                self.setHealth(.outcome_unknown);
                 break :blocked .not_saved_recovery_required;
             },
         };
@@ -898,6 +905,7 @@ pub const SetAllowedToolsInput = struct {
 };
 
 pub const ManagementConfiguration = struct {
+    log_sink: ?log.Sink = null,
     persistence: MutationPersistence,
     credentials: CredentialEffects,
     locator_generator: FreshLocatorGenerator = .{},
@@ -1277,7 +1285,7 @@ pub const ManagementPort = struct {
             .credentials = configuration.credentials,
             .locator_generator = configuration.locator_generator,
             .identity_generator = configuration.identity_generator,
-            .coordinator = .{ .health = health },
+            .coordinator = .{ .health = health, .log_sink = configuration.log_sink },
             .oauth_schedule = oauth_schedule,
         };
     }
@@ -2839,7 +2847,7 @@ pub const ManagementPort = struct {
             },
             .failed => .rejected,
             .outcome_unknown => unknown: {
-                self.coordinator.health = .outcome_unknown;
+                self.coordinator.setHealth(.outcome_unknown);
                 break :unknown .indeterminate;
             },
         };

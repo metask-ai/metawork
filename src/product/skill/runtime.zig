@@ -954,10 +954,7 @@ pub const Runtime = struct {
             var candidate_owned = true;
             defer if (candidate_owned) candidate.deinit();
             if (!candidate.retire(workspace_id)) break :enablement_store;
-            self.commitEnablementCandidate(&candidate) catch |err| {
-                self.noteEnablementPersistenceFailure(err, budget);
-                break :enablement_store;
-            };
+            self.commitEnablementCandidate(&candidate, budget) catch break :enablement_store;
             candidate_owned = false;
             changed = true;
         }
@@ -965,7 +962,7 @@ pub const Runtime = struct {
             if (self.state.transactions) |*transactions| {
                 const retired = transactions.retire(workspace_id) catch |err| blk: {
                     if (err == error.PersistenceFailed or err == error.PersistenceOutcomeUnknown)
-                        self.state.management_health = policy.managementHealthAfterPersistenceFailure(err);
+                        self.state.setManagementHealth(policy.managementHealthAfterPersistenceFailure(err), err);
                     break :blk true;
                 };
                 changed = retired or changed;
@@ -1522,10 +1519,7 @@ pub const Runtime = struct {
             ),
         }
 
-        self.commitEnablementCandidate(&store_candidate) catch |err| {
-            self.noteEnablementPersistenceFailure(err, budget);
-            return err;
-        };
+        try self.commitEnablementCandidate(&store_candidate, budget);
         store_candidate_owned = false;
         for (authority_candidates.items) |*item| {
             const authority = &item.control.slot.committed;
@@ -1544,7 +1538,7 @@ pub const Runtime = struct {
     ) void {
         comptime std.debug.assert(builtin.is_test);
         self.state.enablement_file_store = file_store;
-        self.state.enablement_health = .ready;
+        self.state.setEnablementHealth(.ready, null);
     }
 
     pub fn testSetManagementHealth(
@@ -1569,7 +1563,7 @@ pub const Runtime = struct {
         budget: ProjectionBudget,
     ) void {
         comptime std.debug.assert(builtin.is_test);
-        self.noteEnablementPersistenceFailure(err, budget);
+        self.noteEnablementPersistenceFailure(err, err, budget);
     }
 
     pub fn testInstallPersonalSnapshot(
@@ -1738,17 +1732,24 @@ pub const Runtime = struct {
     fn commitEnablementCandidate(
         self: *Runtime,
         candidate: *enablement.Store,
+        budget: ProjectionBudget,
     ) (enablement.Error || enablement.FileStoreError)!void {
-        const file_store = self.state.enablement_file_store orelse
+        const file_store = self.state.enablement_file_store orelse {
+            self.noteEnablementPersistenceFailure(error.WriteFailed, error.WriteFailed, budget);
             return error.WriteFailed;
+        };
         const output = try self.allocator.alloc(u8, enablement.max_store_bytes);
         defer self.allocator.free(output);
         const bytes = try enablement.encode(output, candidate);
-        try file_store.commit(bytes);
+        file_store.commitWithCause(bytes) catch |cause| {
+            const err: enablement.FileStoreError = if (cause == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
+            self.noteEnablementPersistenceFailure(err, cause, budget);
+            return err;
+        };
         self.state.enablement_store.deinit();
         self.state.enablement_store = candidate.*;
         candidate.* = undefined;
-        self.state.enablement_health = .ready;
+        self.state.setEnablementHealth(.ready, null);
     }
 
     fn managementContext(self: *Runtime) management_runtime.Context {
@@ -1896,13 +1897,14 @@ pub const Runtime = struct {
     fn noteEnablementPersistenceFailure(
         self: *Runtime,
         err: anyerror,
+        cause: anyerror,
         budget: ProjectionBudget,
     ) void {
         // Allocation/encoding can fail before FileStore.commit is attempted.
         // Those errors say nothing about canonical persistence health.
         if (err != error.WriteFailed and err != error.PersistenceOutcomeUnknown) return;
         const decision = policy.enablementPersistenceFailure(err);
-        self.state.enablement_health = decision.health;
+        self.state.setEnablementHealth(decision.health, cause);
         if (!decision.invalidate_authorities) return;
         self.invalidateControlWithBudget(&self.state.catalog, budget);
         for (self.workspaces) |*entry| if (entry.*) |*workspace|

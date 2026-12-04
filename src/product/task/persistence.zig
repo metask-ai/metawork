@@ -68,7 +68,10 @@ pub const HeaderScope = struct {
     created_workspace: ?u64 = null,
 };
 
+pub const FailureOrigin = @import("metawork_log_contract").Origin;
+
 pub const Candidate = struct {
+    failure_origin: FailureOrigin = .unknown,
     value: StateWire,
     header_scope: ?HeaderScope = null,
     preserved: PreservedFrames = .{},
@@ -209,12 +212,14 @@ pub const Capability = struct {
     }
 
     pub fn commit(self: Capability, candidate: *Candidate) Commit {
+        candidate.failure_origin = .unknown;
         if (!self.enabled) return .failed;
         if (self.generation_commit_fn) |commit_generation| return commit_generation(self.context, candidate, self.security_epoch, false);
         return self.commit_fn(self.context, candidate);
     }
 
     pub fn commitConfirmed(self: Capability, candidate: *Candidate) Commit {
+        candidate.failure_origin = .unknown;
         if (!self.enabled) return .failed;
         if (self.generation_commit_fn) |commit_generation| return commit_generation(self.context, candidate, self.security_epoch, true);
         return self.confirmed_commit_fn(self.context, candidate);
@@ -226,6 +231,7 @@ pub const Capability = struct {
     }
 
     pub fn recover(self: Capability, candidate: *Candidate) Commit {
+        candidate.failure_origin = .unknown;
         if (!self.enabled) return .failed;
         return self.recover_fn(self.context, candidate);
     }

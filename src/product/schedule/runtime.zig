@@ -4,6 +4,7 @@
 //! occurrence transitions. Cross-aggregate Task launch and terminal lookup
 //! remain callback-scoped Product Control orchestration.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
@@ -50,7 +51,7 @@ pub const Limits = struct {
     max_projection_bytes: usize,
 };
 
-pub const PersistenceCommit = enum { committed, failed, outcome_unknown };
+pub const PersistenceCommit = enum { committed, failed, environment_failed, outcome_unknown };
 
 pub const Persistence = struct {
     context: ?*anyopaque = null,
@@ -116,7 +117,7 @@ fn bootstrapStore(
         const bytes = try persistence.encode(output, &empty);
         health.* = switch (persistence_capability.recover(bytes)) {
             .committed => .ready,
-            .failed => .write_failed,
+            .failed, .environment_failed => .write_failed,
             .outcome_unknown => .outcome_unknown,
         };
         return empty;
@@ -177,6 +178,7 @@ fn noNotification(_: ?*anyopaque, _: Notification) bool {
 }
 
 pub const Configuration = struct {
+    log_sink: ?log.Sink = null,
     timer: Timer = .{},
     persistence: Persistence = .{},
     notifier: Notifier = .{},
@@ -356,6 +358,7 @@ pub const TaskEffects = struct {
 };
 
 pub const Runtime = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     store: state.Store,
     timer: Timer,
@@ -390,6 +393,7 @@ pub const Runtime = struct {
             .store = store,
             .timer = configuration.timer,
             .persistence = configuration.persistence,
+            .log_sink = configuration.log_sink,
             .persistence_health = health,
             .notifier = configuration.notifier,
         };
@@ -416,6 +420,11 @@ pub const Runtime = struct {
 
     pub fn timerEnabled(self: *const Runtime) bool {
         return self.timer.enabled;
+    }
+
+    fn setPersistenceHealth(self: *Runtime, health: PersistenceHealth, origin: log.Origin) void {
+        log.storageHealthChanged(self.log_sink, .schedules, self.persistence_health, health, origin);
+        self.persistence_health = health;
     }
 
     pub fn persistenceHealth(self: *const Runtime) PersistenceHealth {
@@ -447,14 +456,14 @@ pub const Runtime = struct {
         if (redaction.contains(bytes)) return .failed;
         switch (self.persistence.recover(bytes)) {
             .committed => {
-                self.persistence_health = .ready;
+                self.setPersistenceHealth(.ready, .unknown);
                 self.replace(&candidate);
                 owned = false;
                 return .recovered;
             },
-            .failed => return .failed,
+            .failed, .environment_failed => return .failed,
             .outcome_unknown => {
-                self.persistence_health = .outcome_unknown;
+                self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
                 return .outcome_unknown;
             },
@@ -853,7 +862,7 @@ pub const Runtime = struct {
     fn stopForOccurrenceCapacity(self: *Runtime, id: u64, redaction: Redaction) void {
         self.timer.cancelCurrent();
         var candidate = self.store.clone(self.allocator) catch {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             return;
         };
@@ -862,7 +871,7 @@ pub const Runtime = struct {
         candidate.markNeedsAttention(candidate.find(id) orelse return, .capacity_reached);
         self.commitCandidate(&candidate, redaction) catch {
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             return;
@@ -883,7 +892,7 @@ pub const Runtime = struct {
             // Retain its identity in memory while persistence health keeps all
             // further automatic triggers fail closed.
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             self.timer.cancelCurrent();
@@ -1230,7 +1239,7 @@ pub const Runtime = struct {
         } else false;
         if (!interrupted) return false;
         var candidate = self.store.clone(self.allocator) catch {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             return false;
         };
@@ -1239,7 +1248,7 @@ pub const Runtime = struct {
         if (!candidate.interruptClaimedOccurrences()) return false;
         self.commitCandidate(&candidate, redaction) catch {
             if (self.persistence_health == .ready) {
-                self.persistence_health = .write_failed;
+                self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
             return false;
@@ -1382,21 +1391,22 @@ pub const Runtime = struct {
         defer self.allocator.free(output);
         const bytes = try persistence.encode(output, candidate);
         if (redaction.contains(bytes)) {
-            self.persistence_health = .write_failed;
+            self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
             self.timer.cancelCurrent();
             return error.ScheduledTaskPersistenceFailed;
         }
-        switch (self.persistence.commit(bytes)) {
+        const outcome = self.persistence.commit(bytes);
+        switch (outcome) {
             .committed => {},
-            .failed => {
-                self.persistence_health = .write_failed;
+            .failed, .environment_failed => {
+                self.setPersistenceHealth(.write_failed, if (outcome == .environment_failed) .environment else .unknown);
                 self.changed = true;
                 self.timer.cancelCurrent();
                 return error.ScheduledTaskPersistenceFailed;
             },
             .outcome_unknown => {
-                self.persistence_health = .outcome_unknown;
+                self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
                 self.timer.cancelCurrent();
                 return error.ScheduledTaskPersistenceOutcomeUnknown;
@@ -1970,7 +1980,7 @@ test "full protected history stops without eviction or an overdue timer retry" {
                 try std.testing.expectEqual(Health.needs_attention, retained.health);
                 try std.testing.expectEqual(FailureReason.capacity_reached, retained.failure_reason.?);
             },
-            .failed => try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth()),
+            .failed, .environment_failed => try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth()),
             .outcome_unknown => try std.testing.expectEqual(PersistenceHealth.outcome_unknown, runtime.persistenceHealth()),
         }
     }

@@ -2239,6 +2239,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_runtime.addImport("metawork_log_contract", metawork_log_contract);
     models_runtime.addImport("no_follow_file", no_follow_file);
     models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
@@ -2327,6 +2328,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_attachment.addImport("metawork_log_contract", metawork_log_contract);
     product_attachment.addImport("no_follow_file", no_follow_file);
     const image_png = b.createModule(.{ .root_source_file = b.path("src/image/png.zig"), .target = target, .optimize = root_module.optimize });
     image_png.addImport("image_container", image_container);
@@ -2425,6 +2427,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_schedule_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_schedule_runtime.addImport("no_follow_file", no_follow_file);
     product_schedule_runtime.addImport("product_schedule_state", product_schedule_state);
     product_schedule_runtime.addImport("product_schedule_persistence", product_schedule_persistence);
@@ -2460,6 +2463,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    task_persistence.addImport("metawork_log_contract", metawork_log_contract);
     task_persistence.addImport("no_follow_file", no_follow_file);
     const checkpoint_store = b.createModule(.{
         .root_source_file = b.path("src/product/task/checkpoint_store.zig"),
@@ -2502,6 +2506,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_skill_state.addImport("metawork_log_contract", metawork_log_contract);
     product_skill_state.addImport("metawork_agent_contract", agent_contract);
     product_skill_state.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_state.addImport("product_skill_enablement", skill_enablement);
@@ -2777,6 +2782,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    mcp_configuration.addImport("metawork_log_contract", metawork_log_contract);
     mcp_configuration.addImport("no_follow_file", no_follow_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);

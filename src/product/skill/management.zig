@@ -552,6 +552,7 @@ pub const Transactions = struct {
     allocator: std.mem.Allocator,
     inventory: Inventory,
     persistence: *FileStore,
+    persist_cause: ?anyerror = null,
     recovery_fault: if (builtin.is_test) RecoveryFault else void =
         if (builtin.is_test) .none else {},
     rename_fault: if (builtin.is_test) RenameFault else void =
@@ -920,14 +921,18 @@ pub const Transactions = struct {
     }
 
     fn persist(self: *Transactions) Error!void {
+        self.persist_cause = null;
         // The in-memory phase may already have advanced. Failure to prepare
         // its commit must freeze this store just like a definite write failure.
         const output = self.allocator.alloc(u8, max_store_bytes) catch return error.PersistenceFailed;
         defer self.allocator.free(output);
         const bytes = encode(output, &self.inventory) catch return error.PersistenceFailed;
-        self.persistence.commit(bytes) catch |err| return switch (err) {
-            error.PersistenceOutcomeUnknown => error.PersistenceOutcomeUnknown,
-            else => error.PersistenceFailed,
+        self.persistence.commitWithCause(bytes) catch |err| {
+            self.persist_cause = err;
+            return switch (err) {
+                error.PersistenceOutcomeUnknown => error.PersistenceOutcomeUnknown,
+                else => error.PersistenceFailed,
+            };
         };
     }
 };
@@ -976,24 +981,38 @@ pub const FileStore = struct {
     }
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
+        return self.loadAllocWithCause(allocator) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
+    pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
         const file = no_follow_file.open(self.dir, self.io, file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
-            else => return error.ReadFailed,
+            else => return err,
         };
         defer file.close(self.io);
-        const length = file.length(self.io) catch return error.ReadFailed;
+        const length = try file.length(self.io);
         if (length == 0 or length > max_store_bytes) return error.ReadFailed;
         const bytes = try allocator.alloc(u8, @intCast(length));
         errdefer allocator.free(bytes);
-        const read = file.readPositionalAll(self.io, bytes, 0) catch return error.ReadFailed;
+        const read = try file.readPositionalAll(self.io, bytes, 0);
         if (read != length) return error.ReadFailed;
         return bytes;
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
+        self.commitWithCause(bytes) catch |err| return switch (err) {
+            error.PersistenceOutcomeUnknown => error.PersistenceOutcomeUnknown,
+            else => error.WriteFailed,
+        };
+    }
+
+    pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
         if (builtin.is_test) switch (self.commit_fault) {
             .none => {},
@@ -1001,30 +1020,28 @@ pub const FileStore = struct {
             .outcome_unknown => return error.PersistenceOutcomeUnknown,
         };
         var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [64]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        name_writer.print(".skill-management.{s}.tmp", .{random_hex}) catch
-            return error.WriteFailed;
+        try name_writer.print(".skill-management.{s}.tmp", .{random_hex});
         const temp_name = name_writer.buffered();
-        const file = self.dir.createFile(self.io, temp_name, .{
+        const file = try self.dir.createFile(self.io, temp_name, .{
             .exclusive = true,
             .permissions = privateFilePermissions(),
             .resolve_beneath = true,
-        }) catch return error.WriteFailed;
+        });
         var file_open = true;
         var temp_exists = true;
         defer {
             if (file_open) file.close(self.io);
             if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
         }
-        file.writeStreamingAll(self.io, bytes) catch return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        self.dir.rename(temp_name, self.dir, file_name, self.io) catch
-            return error.WriteFailed;
+        try self.dir.rename(temp_name, self.dir, file_name, self.io);
         temp_exists = false;
         if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
     }

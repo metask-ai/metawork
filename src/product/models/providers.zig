@@ -4,6 +4,7 @@
 //! account is derived from the public provider identity; neither credential
 //! bytes nor a separate platform locator enter this registry or its views.
 
+pub const schema_version: u32 = 3;
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
@@ -953,7 +954,7 @@ pub fn encodeAlloc(
         .display_name = if (registry.default_display_name.len == 0) null else registry.default_display_name,
     } else null;
     const wire: CanonicalWire = .{
-        .schema = 3,
+        .schema = schema_version,
         .metask = metask,
         .default_selection = default_selection,
         .selection_revision = registry.selection_revision,
@@ -985,7 +986,7 @@ pub fn decode(
     };
     defer parsed.deinit();
     const wire = parsed.value;
-    if (wire.schema != 3 or
+    if (wire.schema != schema_version or
         wire.custom_providers.len > contract.Limits.custom_provider_entries or
         wire.pending_credential_deletions.len > max_pending_credential_deletions)
         return error.InvalidData;
@@ -1291,22 +1292,32 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) (FileStoreError || std.mem.Allocator.Error)!?[]u8 {
+        return self.loadAllocWithCause(allocator) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            else => error.ReadFailed,
+        };
+    }
+
+    pub fn loadAllocWithCause(
+        self: *FileStore,
+        allocator: std.mem.Allocator,
+    ) !?[]u8 {
         const file = no_follow_file.open(self.dir, self.io, store_file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
-            else => return error.ReadFailed,
+            else => return err,
         };
         defer file.close(self.io);
-        const length = file.length(self.io) catch return error.ReadFailed;
+        const length = try file.length(self.io);
         if (length > max_store_bytes) return error.TooLarge;
         // An empty file is read, and decodes as nothing this version knows.
         const bytes = try allocator.alloc(u8, @intCast(length));
         if (bytes.len == 0) return bytes;
         errdefer allocator.free(bytes);
-        const read = file.readPositionalAll(self.io, bytes, 0) catch
-            return error.ReadFailed;
+        const read = try file.readPositionalAll(self.io, bytes, 0);
         if (read != bytes.len) return error.ReadFailed;
         return bytes;
     }

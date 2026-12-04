@@ -280,6 +280,7 @@ const App = struct {
         const startup_preparation = try mcp_startup.prepare(
             self.mcp_configuration_store,
             if (self.mcp_credential_store) |*store| store else null,
+            self.control_configuration.log_sink,
         );
         var preparation = startup_preparation.preparation;
         if (preparation.recovery_diagnostic != .none)
@@ -321,6 +322,7 @@ const App = struct {
                 .locator_generator = self.mcp_credential_store.?.locatorGenerator(),
                 .identity_generator = self.mcp_credential_store.?.serverIdentityGenerator(),
                 .limits = mcp_startup.configuration_limits,
+                .log_sink = configuration.log_sink,
                 .initial_health = startup_preparation.management_health,
                 .runtime_manifest = &runtime_manifest,
             } else null,
@@ -479,23 +481,7 @@ const App = struct {
             self.updates.?.start(product_identity.automatic_update_checks);
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
 
-            // The MetaTeam inbox reads through the installed MetaTeam MCP
-            // connection's device key, which never leaves this coordinator.
-            self.inbox_transport = .{ .http = self.completion_transport.http };
-            self.inbox_source = .{ .port = control_storage.mcpManagementPort(), .credential_store = &self.mcp_credential_store.? };
-            self.inbox = .{
-                .allocator = std.heap.c_allocator,
-                .io = self.io,
-                .management = control_storage.inboxManagement(),
-                .mirror_place = if (self.inbox_directory) |directory| .{ .directory = directory } else .memory,
-                .transport = self.inbox_transport.?.transport(),
-                .retire_fn = inbox_http.Adapter.retire,
-                .retire_context = &self.inbox_transport.?,
-                .source = self.inbox_source.?.source(),
-                .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
-            };
-            self.inbox.?.start(native_runtime.app_active);
-            self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
+            self.startInbox(control_storage, native_runtime.app_active);
 
             self.feedback_transport = .{ .http = self.completion_transport.http };
             self.feedback = .{
@@ -516,8 +502,33 @@ const App = struct {
             };
             self.feedback.?.setCrash(self.crash_summary);
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
+        } else if (self.automation.storage_fixture and self.automation.active()) {
+            // The vertical supplies a fresh profile with no MCP connections.
+            self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
+        const host = self.platform.dispatcherPlatform();
+        // The MetaTeam inbox reads through the installed MetaTeam MCP
+        // connection's device key, which never leaves this coordinator.
+        self.inbox_transport = .{ .http = self.completion_transport.http };
+        self.inbox_source = .{ .port = control_storage.mcpManagementPort(), .credential_store = &self.mcp_credential_store.? };
+        self.inbox = .{
+            .log_sink = self.control_configuration.log_sink,
+            .allocator = std.heap.c_allocator,
+            .io = self.io,
+            .management = control_storage.inboxManagement(),
+            .mirror_place = if (self.inbox_directory) |directory| .{ .directory = directory } else .memory,
+            .transport = self.inbox_transport.?.transport(),
+            .retire_fn = inbox_http.Adapter.retire,
+            .retire_context = &self.inbox_transport.?,
+            .source = self.inbox_source.?.source(),
+            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
+        };
+        self.inbox.?.start(active);
+        self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
     }
 
     fn requestUpdateCheck(context: *anyopaque) product_update.CommandOutcome {

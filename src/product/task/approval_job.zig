@@ -122,6 +122,11 @@ pub const Job = struct {
         return record;
     }
 
+    pub fn historyFailureOrigin(self: *const Job) persistence.FailureOrigin {
+        if (self.work != .history or self.work.history.input != .candidate) return .unknown;
+        return self.work.history.input.candidate.candidate.failure_origin;
+    }
+
     pub fn historyToken(self: *const Job) ?persistence.CommitToken {
         if (self.work != .history) return null;
         return switch (self.work.history.input) {

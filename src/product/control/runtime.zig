@@ -1597,6 +1597,7 @@ pub const Runtime = struct {
             io,
             std.Thread.getCurrentId(),
         );
+        custom_providers.log_sink = configuration.log_sink;
         errdefer custom_providers.deinit();
         const canonical_user_home = if (configuration.directories.canonical_user_home) |home| home_copy: {
             if (home.len == 0 or !std.fs.path.isAbsolute(home) or
@@ -1633,6 +1634,7 @@ pub const Runtime = struct {
             .max_file_bytes = limits.max_attachment_file_bytes,
             .max_staged_bytes = limits.max_staged_attachment_bytes,
         }, configuration.attachment_store, configuration.attachment_images, configuration.attachment_archive_tool);
+        attachments.log_sink = configuration.log_sink;
         errdefer attachments.deinit();
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
@@ -1652,6 +1654,7 @@ pub const Runtime = struct {
             .max_items = limits.max_scheduled_tasks,
             .max_projection_bytes = limits.max_scheduled_task_projection_bytes,
         }, .{
+            .log_sink = configuration.log_sink,
             .timer = configuration.schedule_timer,
             .persistence = configuration.schedule_persistence,
             .notifier = configuration.schedule_notifier,
@@ -1752,6 +1755,7 @@ pub const Runtime = struct {
             configured_skill_ports,
             .{
                 .state = .{
+                    .log_sink = configuration.log_sink,
                     .management = configuration.skill_management,
                     .enablement = configuration.skill_enablement,
                 },
@@ -5015,7 +5019,7 @@ pub const Runtime = struct {
                     self.setTaskPersistenceHealth(.ready, .unknown)
                 else {
                     self.approval_history_dirty = true;
-                    self.markTaskPersistenceWriteFailed(.unknown);
+                    self.markTaskPersistenceWriteFailed(completion.failure_origin);
                 }
             },
             .outcome_unknown => {
@@ -5032,11 +5036,11 @@ pub const Runtime = struct {
         }
     }
 
-    fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth) void {
+    fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         switch (health) {
             .ready => self.setTaskPersistenceHealth(.ready, .unknown),
-            .write_failed => self.markTaskPersistenceWriteFailed(.unknown),
+            .write_failed => self.markTaskPersistenceWriteFailed(origin),
             .outcome_unknown => self.setTaskPersistenceHealth(.outcome_unknown, .unknown),
         }
     }
@@ -5416,7 +5420,7 @@ pub const Runtime = struct {
             switch (self.task_persistence.commitConfirmed(&candidate)) {
                 .committed => self.setTaskPersistenceHealth(.ready, .unknown),
                 .failed => {
-                    self.markTaskPersistenceWriteFailed(.unknown);
+                    self.markTaskPersistenceWriteFailed(candidate.failure_origin);
                     return error.TaskPersistenceFailed;
                 },
                 .outcome_unknown => {
@@ -9407,16 +9411,7 @@ pub const Runtime = struct {
         const previous = self.task_persistence_health;
         if (previous == health) return;
         self.task_persistence_health = health;
-        if (self.log_sink) |sink| sink.record(switch (health) {
-            .ready => .info,
-            .degraded => .warn,
-            .read_failed, .write_failed, .corrupt, .outcome_unknown, .unavailable => .@"error",
-        }, .@"storage.health_changed", .{
-            .store = product_log.Store.history,
-            .from = previous,
-            .to = health,
-            .origin = origin,
-        });
+        product_log.storageHealthChanged(self.log_sink, .history, previous, health, origin);
     }
 
     fn markTaskPersistenceWriteFailed(self: *Runtime, origin: product_log.Origin) void {
@@ -9435,6 +9430,14 @@ pub const Runtime = struct {
         purpose: HistoryWritePurpose,
     ) Error!void {
         return self.commitTaskHistory(checkpoint_override, purpose, null);
+    }
+
+    fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
+        if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
+            .scope = failure.scope,
+            .code = failure.code,
+            .origin = product_log.Origin.internal,
+        });
     }
 
     fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
@@ -9463,10 +9466,7 @@ pub const Runtime = struct {
         if (transaction) |tx| tx.plan.project(scratch.state.tasks);
         const persistence_limits = self.taskPersistenceLimits();
         if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
-            if (!builtin.is_test) std.log.scoped(.metawork).err(
-                "Task history invariant rejected scope={s} entity_id={d} code={s}",
-                .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) },
-            );
+            self.recordHistoryInvariantRejected(failure);
             self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
@@ -9486,8 +9486,8 @@ pub const Runtime = struct {
                 }
             },
             .failed => {
-                if (!builtin.is_test) if (candidate.failure) |failure| std.log.scoped(.metawork).err("Task history invariant rejected scope={s} entity_id={d} code={s}", .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) });
-                self.markTaskPersistenceWriteFailed(if (candidate.failure != null) .internal else .unknown);
+                if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
+                self.markTaskPersistenceWriteFailed(if (candidate.failure != null) .internal else candidate.failure_origin);
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
@@ -12884,53 +12884,7 @@ fn testPermissionRequest(tool_name: []const u8, arguments_json: []const u8) life
     };
 }
 
-const TestRunLog = struct {
-    const log = @import("metawork_log_contract");
-    const Entry = struct { event: log.Event, level: log.Level, fields: log.Fields };
-    entries: [8]Entry = undefined,
-    only: ?log.Event = null,
-    count: usize = 0,
-
-    pub fn sink(self: *@This()) log.Sink {
-        return log.testing.sink(self, collect);
-    }
-
-    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
-        const self: *@This() = @ptrCast(@alignCast(context));
-        if (self.only) |filter| if (event != filter) return;
-        if (self.count < self.entries.len)
-            self.entries[self.count] = .{ .event = event, .level = level, .fields = fields.* };
-        self.count += 1;
-    }
-
-    pub fn expect(self: *const @This(), index: usize, event: log.Event, level: log.Level, expected: anytype) !void {
-        try std.testing.expect(index < self.count and index < self.entries.len);
-        const entry = &self.entries[index];
-        try std.testing.expectEqual(event, entry.event);
-        try std.testing.expectEqual(level, entry.level);
-        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
-        defer parsed.deinit();
-        try std.testing.expect(parsed.value.object.count() <= 20);
-        for ([_][]const u8{ "private-log-sentinel", "https://", "http://", "Bearer ", "sk-", "SECRET-KEY", "/Users/", "/home/", "/tmp/", "@example.", "Project rule." }) |forbidden| {
-            try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), forbidden) == null);
-        }
-        // Only scalar counts/flags and null can go unasserted. A new string
-        // (or a nested payload) must match an explicitly expected fixture value.
-        var it = parsed.value.object.iterator();
-        while (it.next()) |field| switch (field.value_ptr.*) {
-            .integer, .bool, .null => {},
-            else => try std.testing.expect(std.meta.stringToEnum(std.meta.FieldEnum(@TypeOf(expected)), field.key_ptr.*) != null),
-        };
-        inline for (std.meta.fields(@TypeOf(expected))) |field| {
-            const actual = parsed.value.object.get(field.name) orelse return error.MissingLogField;
-            const wanted = try std.json.Stringify.valueAlloc(std.testing.allocator, @field(expected, field.name), .{});
-            defer std.testing.allocator.free(wanted);
-            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
-            defer std.testing.allocator.free(encoded);
-            try std.testing.expectEqualStrings(wanted, encoded);
-        }
-    }
-};
+const TestRunLog = product_log.testing.Records;
 
 test "run.finished records the final provider failure after drain exactly once" {
     var records: TestRunLog = .{};
@@ -14763,7 +14717,8 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     );
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TestTaskPersistence{ .storage = persistence_storage };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.history_invariant_rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
@@ -14782,6 +14737,8 @@ test "Task invariant rejection preserves the last good persistence candidate" {
         error.TaskStoreEncodeFailed,
         control.commitTaskState(),
     );
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.history_invariant_rejected", .@"error", .{ .scope = "state", .code = "invalid_workbench_state", .origin = "internal" });
     try std.testing.expectEqual(committed_count, persistence.commits);
     try std.testing.expectEqual(committed_len, persistence.len);
     try std.testing.expectEqualSlices(

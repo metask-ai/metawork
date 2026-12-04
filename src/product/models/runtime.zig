@@ -1,5 +1,6 @@
 //! Product Models runtime owned by Product Control.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
@@ -316,6 +317,7 @@ pub const Runtime = struct {
     /// models.json can be trusted and written: the Custom Providers and the
     /// starting preference stand on it. Nothing Metask does reads it.
     store_healthy: bool = false,
+    log_sink: ?log.Sink = null,
     credential_vault: ?ports.CredentialVault = null,
     /// Where the Metask credential of the moment comes from, beside the vault.
     /// Read once per resolution; Models keeps no Metask token.
@@ -1255,7 +1257,7 @@ pub const Runtime = struct {
                     return .rejected(.persistence_unavailable);
             }
             self.registry.replace(&restored);
-            self.store_healthy = true;
+            self.setStoreHealthy(true);
             // The catalog never depended on this file. Its record is not
             // written back yet: an older version's generation in it is for
             // the adoption that follows a reset to find.
@@ -1322,7 +1324,7 @@ pub const Runtime = struct {
             return .rejected(.persistence_unavailable);
         }
         self.registry.replace(&candidate);
-        self.store_healthy = true;
+        self.setStoreHealthy(true);
         self.reset_notice = if (retained) .credentials_retained else .none;
         self.drainCredentialCleanup();
         return .acceptedResult();
@@ -1651,13 +1653,20 @@ pub const Runtime = struct {
             .committed => {},
             .not_committed => return .rejected(.persistence_unavailable),
             .unresolved => {
-                if (class == .authority) self.store_healthy = false;
+                if (class == .authority) self.setStoreHealthy(false);
                 return .rejected(.persistence_unavailable);
             },
         }
         self.registry.replace(candidate);
         if (drain_cleanup) self.drainCredentialCleanup();
         return .acceptedResult();
+    }
+
+    fn setStoreHealthy(self: *Runtime, healthy: bool) void {
+        const from: contract.PersistenceHealth = if (self.store_healthy) .ready else .recovery_required;
+        const to: contract.PersistenceHealth = if (healthy) .ready else .recovery_required;
+        log.storageHealthChanged(self.log_sink, .models, from, to, .unknown);
+        self.store_healthy = healthy;
     }
 
     fn restore(self: *Runtime, absolute_directory: []const u8) void {
@@ -1668,9 +1677,14 @@ pub const Runtime = struct {
         empty.deinit();
         self.metask_source = null;
         self.reset_notice = .none;
-        self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch return;
+        self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
+            return;
+        };
         self.store_healthy = true;
-        const bytes_optional = self.store.?.loadAlloc(self.allocator) catch {
+        defer if (self.store_healthy) log.storageOpened(self.log_sink, .models, registry_impl.schema_version, 0);
+        const bytes_optional = self.store.?.loadAllocWithCause(self.allocator) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
             self.store_healthy = false;
             return;
         };
@@ -1679,13 +1693,16 @@ pub const Runtime = struct {
             return;
         };
         defer self.allocator.free(bytes);
-        var restored = registry_impl.decode(self.allocator, bytes) catch {
+        var restored = registry_impl.decode(self.allocator, bytes) catch |err| {
             if (registry_impl.isRetiredCanonical(self.allocator, bytes)) {
-                if (!self.installEmpty(&self.store.?, .{ .retired = bytes }).accepted)
+                if (!self.installEmpty(&self.store.?, .{ .retired = bytes }).accepted) {
                     self.store_healthy = false;
+                    log.storageOpenFailed(self.log_sink, .models, error.WriteFailed);
+                }
                 return;
             }
             self.store_healthy = false;
+            log.storageOpenFailed(self.log_sink, .models, err);
             return;
         };
         self.installRestored(&restored);
@@ -1693,7 +1710,8 @@ pub const Runtime = struct {
 
     fn installRestored(self: *Runtime, restored: *registry_impl.Registry) void {
         if (restored.reconcileInterruptedTests()) {
-            const reconciled = registry_impl.encodeAlloc(self.allocator, restored) catch {
+            const reconciled = registry_impl.encodeAlloc(self.allocator, restored) catch |err| {
+                log.storageOpenFailed(self.log_sink, .models, err);
                 self.store_healthy = false;
                 self.registry.replace(restored);
                 restored.deinit();
@@ -1701,6 +1719,7 @@ pub const Runtime = struct {
             };
             defer self.allocator.free(reconciled);
             if (commitCanonical(self.allocator, &self.store.?, reconciled) != .committed) {
+                log.storageOpenFailed(self.log_sink, .models, error.WriteFailed);
                 self.store_healthy = false;
             }
         }
@@ -1713,12 +1732,14 @@ pub const Runtime = struct {
     fn initializeEmptyStore(self: *Runtime) void {
         var empty = registry_impl.Registry.init(self.allocator);
         defer empty.deinit();
-        const encoded = registry_impl.encodeAlloc(self.allocator, &empty) catch {
+        const encoded = registry_impl.encodeAlloc(self.allocator, &empty) catch |err| {
+            log.storageOpenFailed(self.log_sink, .models, err);
             self.store_healthy = false;
             return;
         };
         defer self.allocator.free(encoded);
         if (commitCanonical(self.allocator, &self.store.?, encoded) != .committed) {
+            log.storageOpenFailed(self.log_sink, .models, error.WriteFailed);
             self.store_healthy = false;
             return;
         }
@@ -2944,11 +2965,15 @@ test "Models reset replaces damaged canonical bytes with current empty schema" {
 
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+    var records: log.testing.Records = .{};
+    runtime.log_sink = records.sink();
     try runtime.start(directory_storage[0..directory_len], vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
     }
+    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "InvalidData", .origin = "unknown" });
+    try std.testing.expectEqual(1, records.count);
     try std.testing.expect(!runtime.store_healthy);
     try std.testing.expectEqual(
         contract.PersistenceHealth.recovery_required,
@@ -2956,6 +2981,8 @@ test "Models reset replaces damaged canonical bytes with current empty schema" {
     );
     try std.testing.expect(runtime.resetStore().accepted);
     try std.testing.expect(runtime.store_healthy);
+    try records.expect(1, .@"storage.health_changed", .info, .{ .store = "models", .from = "recovery_required", .to = "ready", .origin = "unknown" });
+    try std.testing.expectEqual(2, records.count);
     try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
     try std.testing.expectEqual(@as(usize, 0), runtime.views().len);
     try std.testing.expect(runtime.view().default_selection == null);
