@@ -2152,6 +2152,7 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
     const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     dispatcher.stopIngress();
     logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--renderer");
@@ -2174,6 +2175,7 @@ fn scanBridgeLogs(path: []const u8, mode: []const u8) !void {
 
 test "Bridge diagnostics record connection outcomes and Host failures through registered commands" {
     const Host = struct {
+        expected: []const u8,
         var fail_wake = false;
         fn wake(_: ?*anyopaque) !void {
             if (fail_wake) return error.InjectedWakeFailure;
@@ -2181,10 +2183,14 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
         fn open(_: ?*anyopaque, _: []const u8) bridge_api.DirectoryOpenResult {
             return .{ .system_open_failed = error.InjectedOpenFailure };
         }
+        fn denyDialog(_: ?*anyopaque, _: u64, _: u64, _: product_control.NativeDialog.Options, _: *const product_control.NativeDialog.Completion) !u64 {
+            return error.AccessDenied;
+        }
         fn respond(ctx: *anyopaque, _: native_sdk.bridge.Source, response: []const u8) !void {
-            const received: *bool = @ptrCast(@alignCast(ctx));
-            received.* = std.mem.indexOf(u8, response, "\"code\":\"handler_failed\"") != null and
-                std.mem.indexOf(u8, response, "Feedback was not sent") != null;
+            const host: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"code\":\"handler_failed\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, response, host.expected) != null);
+            host.expected = "";
         }
         fn request(native: native_sdk.BridgeDispatcher, comptime command: []const u8, comptime payload: []const u8, expected: []const u8) !void {
             var output: [4096]u8 = undefined;
@@ -2206,9 +2212,10 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     var port = platform.dispatcherPlatform();
     port.wake_fn = Host.wake;
     port.open_directory_fn = Host.open;
+    port.request_dialog_fn = Host.denyDialog;
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
-    try product_control.TestSupport.maximumSmallFixture(control);
+    try std.testing.expectEqual(1, try product_control.TestSupport.busyScheduleFixture(control));
     defer control.deinit();
     var dispatcher = try bridge_api.Dispatcher.init(std.testing.allocator, control, undefined, undefined, port, .{}, 1);
     defer dispatcher.deinit();
@@ -2220,19 +2227,26 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     const valid = "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}";
     try Host.request(native, commands.connect, valid, "\"generation\":\"1\"");
     try Host.request(native, commands.connect, valid, "\"generation\":\"2\"");
+    try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"1\",\"expectedEpoch\":\"1\"}", "\"message\":\"TaskBusy\"");
     try Host.request(native, "private-log-sentinel", "{}", "\"ok\":false");
     try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"0\",\"expectedWorkspaceEpoch\":\"1\"}", "handler_failed");
     try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"7\"}", "workspace_unavailable");
     try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\"}", "system_open_failed");
-    var received = false;
+    var host = Host{ .expected = "Feedback was not sent" };
     const submit = native.async_registry.find("metawork.feedback.submit").?;
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 1 };
-    try submit.invoke_fn(submit.context, .{ .request = .{ .id = "1", .command = submit.name, .payload = "{\"private-log-sentinel\":true}" }, .source = source }, .{ .context = &received, .source = source, .respond_fn = Host.respond });
-    try std.testing.expect(received);
+    try submit.invoke_fn(submit.context, .{ .request = .{ .id = "1", .command = submit.name, .payload = "{\"private-log-sentinel\":true}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
+    try std.testing.expectEqualStrings("", host.expected);
+    host.expected = "AccessDenied";
+    const choose = native.async_registry.find("metawork.workspaces.choose").?;
+    try choose.invoke_fn(choose.context, .{ .request = .{ .id = "2", .command = choose.name, .payload = "{}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
+    try std.testing.expectEqualStrings("", host.expected);
     Host.fail_wake = true;
     defer Host.fail_wake = false;
-    try Host.request(native, commands.rename_task, "{\"taskId\":\"1\",\"title\":\"private-log-sentinel\"}", "\"renamed\":true");
+    try Host.request(native, commands.rename_task, "{\"taskId\":\"3\",\"title\":\"private-log-sentinel\"}", "\"renamed\":true");
     try Host.request(native, commands.disconnect, "{\"generation\":\"2\"}", "\"detached\":true");
+    dispatcher.stopIngress();
+    try Host.request(native, "metawork.scheduledTasks.runNow", "{}", "\"message\":\"BridgeStopping\"");
     logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--bridge");
 }

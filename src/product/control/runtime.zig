@@ -10979,6 +10979,31 @@ pub const TestSupport = if (builtin.is_test) struct {
     pub fn maximumToolFixture(control: *Runtime) !void {
         return maximumProjectionFixtureWithTools(control, true, .{});
     }
+    /// A submitted Schedule occurrence bound to the fixture's still-active Run.
+    pub fn busyScheduleFixture(control: *Runtime) !u64 {
+        try initTestRuntimeWithLimits(control, testLimits(), .{});
+        errdefer control.deinit();
+        const clock = struct {
+            fn now(_: ?*anyopaque) ?u64 {
+                return 1000;
+            }
+        };
+        control.schedule.timer = .{ .enabled = true, .now_unix_seconds = clock.now };
+        const id = try control.schedule.store.create(.{
+            .title = "Scheduled run",
+            .binding = .{ .model_ref = .{ .source_id = "metask", .model_id = "fixture-model" }, .source_generation = 1, .protocol = .openai_chat_completions },
+            .permission_profile = .approval_required,
+            .input = "Inspect",
+            .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2000, .every_seconds = 3600 } },
+        }, 1000);
+        const item = control.schedule.store.find(id).?;
+        const task = control.testTaskSlots()[0].?;
+        std.debug.assert(control.task_runtime.taskHasActiveOperation(task.durable.id));
+        try control.schedule.store.claim(item, 1000, 1000, .manual);
+        try control.schedule.store.finalizeClaimSubmitted(item, 1000, .manual, task.durable.id);
+        return id;
+    }
+
     pub fn maximumSmallFixture(control: *Runtime) !void {
         return maximumProjectionFixtureWithTools(control, true, .{ .max_tasks = 1, .max_runs_per_task = 1 });
     }

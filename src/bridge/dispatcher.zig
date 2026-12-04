@@ -467,8 +467,9 @@ pub const Dispatcher = struct {
     }
 
     fn recordCommandFailure(self: *Dispatcher, name: commands.Name, err: anyerror) void {
-        if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
-            .origin = log.Origin.internal,
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"bridge.command_failed", .{
+            .origin = commandFailureOrigin(name, err) orelse return,
             .command = name,
             .@"error" = err,
         });
@@ -3980,8 +3981,10 @@ pub const Dispatcher = struct {
         const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
         if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
         const workbench = try self.requireProductControl();
-        const directory = workbench.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch
-            return self.workspaceOpenFailed("workspace_unavailable", null);
+        const directory = workbench.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch |err| switch (err) {
+            error.UnknownWorkspace, error.WorkspaceEpochMismatch, error.ExecutorShuttingDown, error.WorkspaceUnavailable => return "{\"opened\":false,\"reason\":\"workspace_unavailable\"}",
+            else => return err,
+        };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
             .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
@@ -3989,11 +3992,11 @@ pub const Dispatcher = struct {
         };
     }
 
-    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: ?[]const u8) []const u8 {
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
         if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
             .origin = log.Origin.environment,
             .reason = log.literal(reason),
-            .path = if (directory) |path| log.PathFeatures.init(path, .workspace, path.len >= std.Io.Dir.max_path_bytes) else @as(?log.PathFeatures, null),
+            .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
         });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
     }
@@ -6528,6 +6531,71 @@ fn encodeExecutionResult(
         .{ result.accepted, error_code },
     ) catch return error.NoSpaceLeft;
     return writer.buffered();
+}
+
+/// Some public commands deliver domain outcomes through the SDK's
+/// handler_failed envelope. Classify those at the boundary that owns the mapping.
+fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
+    switch (err) {
+        error.BridgeStopping, error.ExecutorShuttingDown, error.DialogCancelled => return null,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.ReadOnlyFileSystem,
+        error.DiskQuota,
+        error.FileNotFound,
+        error.NotDir,
+        error.SymLinkLoop,
+        error.NameTooLong,
+        error.DeviceBusy,
+        error.InputOutput,
+        error.SystemResources,
+        => return .environment,
+        else => {},
+    }
+    return switch (name) {
+        @field(commands.Name, commands.run_scheduled_task_now) => switch (err) {
+            error.TaskBusy,
+            error.ExecutionUnavailable,
+            error.ExecutionGenerationMismatch,
+            error.ModelSelectionChanged,
+            error.BindingEpochMismatch,
+            error.BridgeCallbackCapacity,
+            error.ScheduledOccurrenceCapacity,
+            error.TaskCapacity,
+            error.WorkspaceCapacity,
+            error.SessionCapacity,
+            error.RunCapacity,
+            error.RunGenerationExhausted,
+            error.ProjectionCapacity,
+            error.QueueFull,
+            error.OutOfMemory,
+            error.ScheduleTimerUnavailable,
+            error.WorkspaceUnavailable,
+            error.InvalidWorkspace,
+            error.UnknownWorkspace,
+            error.WorkspaceIdentityUntrusted,
+            error.WorkspaceRemovalInProgress,
+            error.ScheduledTaskPersistenceUnavailable,
+            error.ScheduledTaskPersistenceFailed,
+            error.TaskPersistenceFailed,
+            error.ScheduledTaskEpochMismatch,
+            error.UnknownScheduledTask,
+            error.ScheduledTaskNeedsAttention,
+            => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
+            error.WorkspaceDirectoryCapacity, error.WorkspaceCapacity, error.ProjectionCapacity, error.WorkspaceRemovalInProgress => null,
+            // Product maps an inaccessible or disappeared selection to InvalidWorkspace.
+            error.InvalidWorkspace, error.DirectoryUnavailable, error.DialogFailed => .environment,
+            else => .internal,
+        },
+        @field(commands.Name, commands.update_scheduled_task), @field(commands.Name, commands.delete_scheduled_task), @field(commands.Name, commands.set_scheduled_task_enabled) => switch (err) {
+            error.ScheduledTaskEpochMismatch, error.UnknownScheduledTask, error.ScheduledTaskNeedsAttention => null,
+            else => .internal,
+        },
+        else => .internal,
+    };
 }
 
 fn taskCreateRejection(err: anyerror) ?[]const u8 {

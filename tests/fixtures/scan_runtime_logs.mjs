@@ -55,7 +55,7 @@ async function records(role, filename) {
 const ui = await records("ui", "ui.log");
 if (process.argv[4] === "--renderer") {
   const errors = ui.filter((row) => row.event === "renderer.error");
-  assert.equal(errors.length, 23);
+  assert.equal(errors.length, 24);
   for (const row of errors) {
     assert.equal(row.level, "error");
     assert.equal(row.fields.origin, "internal");
@@ -73,9 +73,15 @@ if (process.argv[4] === "--renderer") {
     column: 4,
   });
   assert(errors.slice(0, 20).every((row) => row.fields.message === null));
-  assert.equal(errors.at(-1).fields.message, "a".repeat(511));
-  assert.equal(errors.at(-1).fields.message_bytes, 514);
-  assert.equal(errors.at(-1).fields.truncated, true);
+  assert.equal(errors[22].fields.message, "a".repeat(511));
+  assert.equal(errors[22].fields.message_bytes, 514);
+  assert.equal(errors[22].fields.truncated, true);
+  assert.deepEqual(errors[23].fields, {
+    origin: "internal",
+    kind: "unhandledrejection",
+    location: null,
+    repeat_count: 1,
+  });
   process.exit(0);
 }
 if (process.argv[4] === "--bridge") {
@@ -92,10 +98,10 @@ if (process.argv[4] === "--bridge") {
       outcome,
     },
   ];
-  const failed = (command, error) => [
+  const failed = (command, error, origin = "internal") => [
     "bridge.command_failed",
     "error",
-    { origin: "internal", command, error },
+    { origin, command, error },
   ];
   const workspace = (reason, path) => [
     "workspace.open_failed",
@@ -110,15 +116,15 @@ if (process.argv[4] === "--bridge") {
     connection("disconnected", 1),
     connection("connected", 2),
     failed("metawork.workspaces.open", "InvalidBridgeId"),
-    workspace("workspace_unavailable", null),
     workspace("system_open_failed", {
-      bytes: Buffer.byteLength("/maximum-task-1"),
+      bytes: Buffer.byteLength("/tmp/metawork-test"),
       non_ascii: false,
       spaces: false,
       location: "workspace",
       over_limit: false,
     }),
     failed("metawork.feedback.submit", "InvalidBridgePayload"),
+    failed("metawork.workspaces.choose", "AccessDenied", "environment"),
     [
       "bridge.wake_schedule_failed",
       "error",
