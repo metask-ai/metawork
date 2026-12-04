@@ -798,16 +798,37 @@ desktopVertical: try {
       commandTimeoutMs,
       "workspace catalog",
     );
+    const before = await snapshot();
+    assert.ok(!before.tasks.some((task) => task.workspaceId === workspaceId));
     const created = await invokeBridge("metawork.tasks.create", {
       projectId: null,
       workspace: { kind: "manual", workspaceId, expectedWorkspaceEpoch },
-      modelSelection: fixtureModelSelection(await snapshot()),
+      modelSelection: fixtureModelSelection(before),
       expectedSkillCatalogRevision: catalog.revision,
       expectedSkillSelectionRevision: catalog.selectionRevision,
       approvalMode: "auto_review",
     });
-    assert.equal(created.accepted, true);
-    const taskId = created.taskId;
+    if (created !== null) assert.equal(created.accepted, true);
+    // The macOS SDK shares its last response with the live Renderer. Reconcile
+    // the single mutation against this initially empty Workspace.
+    const task = await poll(
+      async () => {
+        const tasks = (await snapshot()).tasks.filter(
+          (item) => item.workspaceId === workspaceId,
+        );
+        assert.ok(tasks.length <= 1);
+        return tasks[0] ?? null;
+      },
+      commandTimeoutMs,
+      "logging Task creation",
+    );
+    const taskId = task.id;
+    const bindingEpoch = task.binding?.epoch;
+    assert.ok(isWireId(taskId) && isWireId(bindingEpoch));
+    if (created !== null) {
+      assert.equal(created.taskId, taskId);
+      assert.equal(created.bindingEpoch, bindingEpoch);
+    }
     await invokeBridge("metawork.tasks.rename", {
       taskId,
       title: "private-log-sentinel title",
@@ -837,7 +858,7 @@ desktopVertical: try {
       operationId: "run-log-check",
       input: { kind: "text", text: "private-log-sentinel input" },
     });
-    assert.equal(sent.outcome, "accepted");
+    if (sent !== null) assert.equal(sent.outcome, "accepted");
     const run = await poll(
       async () => {
         if (provider.error) throw provider.error;
@@ -854,26 +875,24 @@ desktopVertical: try {
     assert.equal(run.terminal.outcome, "completed");
     const compact = await invokeBridge("metawork.tasks.compact", {
       taskId,
-      expectedBindingEpoch: created.bindingEpoch,
+      expectedBindingEpoch: bindingEpoch,
     });
-    assert.equal(compact.accepted, true);
-    await poll(
+    if (compact !== null) assert.equal(compact.accepted, true);
+    const compactTerminal = await poll(
       async () => {
         const task = (
           await snapshot({ taskId, includeManagement: false })
         ).tasks.find((t) => t.id === taskId);
-        return (
-          task?.activeOperation == null &&
-          task?.compacts.some(
-            (c) =>
-              c.operationId === compact.operationId &&
-              ["compacted", "no_change"].includes(c.phase),
-          )
-        );
+        if (!task || task.activeOperation !== null) return null;
+        return task.compacts.find((c) => c.afterRunId === run.id) ?? null;
       },
       runTimeoutMs,
       "manual compaction terminal",
     );
+    assert.ok(["compacted", "no_change"].includes(compactTerminal.phase));
+    assert.ok(isWireId(compactTerminal.operationId));
+    if (compact !== null)
+      assert.equal(compact.operationId, compactTerminal.operationId);
     const log = await stopApplication("Run logging desktop verification");
     const rows = log
       .trimEnd()
@@ -901,7 +920,10 @@ desktopVertical: try {
         "permission.answered",
         { answered_by: "reviewer", choice: "allow_once" },
       ],
-      ["task.compact_finished", { compact_seq: Number(compact.operationId) }],
+      [
+        "task.compact_finished",
+        { compact_seq: Number(compactTerminal.operationId) },
+      ],
     ]) {
       const matching = rows.filter(
         (r) => r.event === event && r.fields.task_id === Number(taskId),
