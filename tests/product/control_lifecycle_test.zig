@@ -8799,6 +8799,31 @@ test "manual compact records a Core abort and a closing Session at their causal 
     }
 }
 
+test "manual compact records a Session closing between admission and Core execution" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    var vtable: lifecycle.SessionPort.VTable = undefined;
+    const scenario = try ReviewScenario.initApproval(configuration, 1, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
+    defer scenario.deinit();
+    try waitControlSnapshot(&scenario.control, "\"compactBlocker\":null");
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const port = &task.runtime.live().?.binding.owner.?.session;
+    vtable = port.vtable.*;
+    vtable.execute_prepared_compact = struct {
+        fn execute(context: ?*anyopaque, id: u64) lifecycle.Error!lifecycle.CompactTerminalResult {
+            const session: *lifecycle.Session = @ptrCast(@alignCast(context.?));
+            try session.cancelPreparedCompact(id);
+            return error.SessionClosing;
+        }
+    }.execute;
+    port.vtable = &vtable;
+    const id = try scenario.control.compactTaskAtBinding(scenario.task_id, task.durable.binding_epoch);
+    try waitControlSnapshot(&scenario.control, "\"phase\":\"failed\"");
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.compact_finished", .info, .{ .task_id = scenario.task_id, .compact_seq = id, .phase = "failed", .cause = "session_close", .origin = "user" });
+}
+
 test "Product Control compact cancellation and Task deletion wait for the Agent terminal result" {
     fake_core.reset();
     const runtime = try createTestComposition(.{
