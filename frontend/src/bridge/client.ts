@@ -1,3 +1,4 @@
+import { MetaWorkError } from "./metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
 import type { SkillImportTarget, SkillImportEffect } from "./contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
@@ -156,11 +157,15 @@ const saveOnlyFileStates = new Set<FileActionState>([
   "target_changed",
   "cleanup_failed",
 ]);
-export class BridgeCommandTimeoutError extends Error {
+export class BridgeCommandTimeoutError extends MetaWorkError {
   readonly command: string;
   readonly timeoutMs: number;
   constructor(command: string, timeoutMs: number) {
-    super(`Native Host command timed out after ${timeoutMs} ms: ${command}`);
+    super(
+      "BridgeCommandTimeoutError",
+      `Native Host command timed out after ${timeoutMs} ms: ${command}`,
+      Object.values(commands).some((known) => known === command),
+    );
     this.name = "BridgeCommandTimeoutError";
     this.command = command;
     this.timeoutMs = timeoutMs;

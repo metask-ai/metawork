@@ -1,4 +1,9 @@
-export class PreviewCapacityError extends Error {}
+import { MetaWorkError } from "./metawork-error.ts";
+export class PreviewCapacityError extends MetaWorkError {
+  constructor() {
+    super("PreviewCapacityError", "", true);
+  }
+}
 const abortError = () => new DOMException("Preview cancelled", "AbortError");
 function check(signal: AbortSignal) {
   if (signal.aborted) throw abortError();

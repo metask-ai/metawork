@@ -34,11 +34,21 @@ export async function generateRendererWire({
   await mkdir(path.join(globalCache, "tmp"), { recursive: true });
   const { stdout } = await promisify(execFile)(
     "zig",
-    rendererWireBuildArguments(globalCache, target),
+    [...rendererWireBuildArguments(globalCache, target), "--", "--modules"],
     { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, signal },
   );
-  const expected = await format(stdout, { parser: "typescript" });
-  const actual = await readFile(destination, "utf8").catch((error) => {
+  const { wire, locations } = JSON.parse(stdout);
+  await updateModule(
+    path.join(root, "frontend/generated-renderer-locations.ts"),
+    locations,
+    check,
+  );
+  await updateModule(destination, wire, check);
+}
+
+async function updateModule(file, source, check) {
+  const expected = await format(source, { parser: "typescript" });
+  const actual = await readFile(file, "utf8").catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
@@ -47,10 +57,10 @@ export async function generateRendererWire({
     throw new Error(
       "Generated Renderer wire is stale; regenerate with npm run build:debug or npm run dev.",
     );
-  const temporary = `${destination}.${process.pid}.tmp`;
+  const temporary = `${file}.${process.pid}.tmp`;
   try {
     await writeFile(temporary, expected);
-    await rename(temporary, destination);
+    await rename(temporary, file);
   } finally {
     await rm(temporary, { force: true });
   }

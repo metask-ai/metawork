@@ -1,7 +1,12 @@
+import { MetaWorkError } from "./metawork-error.ts";
 import type { FilePreviewImage, PreviewMediaType } from "./contracts.ts";
 import { Slots, PreviewCapacityError } from "./preview-slots.ts";
 
-export class PreviewImageSecurityError extends Error {}
+export class PreviewImageSecurityError extends MetaWorkError {
+  constructor() {
+    super("PreviewImageSecurityError", "", true);
+  }
+}
 
 // Shared by ordinary images and document pages in this Renderer connection.
 // Owns encoded bytes and explicit DOM decode admission, not browser workers.

@@ -3,6 +3,8 @@
 //! encoding, and the only Bridge -> Product Control calls.
 
 const std = @import("std");
+const log = @import("metawork_log_contract");
+const renderer_errors = @import("renderer_errors.zig");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
@@ -25,6 +27,7 @@ const notification_text = @import("notification_text.zig");
 const product_handler_count = commands.product.len;
 const async_product_handler_count = 29;
 const file_action_timer_id: u64 = 0x4d574f55;
+const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
 /// The identity fields and the success envelope fit in the remainder.
@@ -269,6 +272,7 @@ const PendingDialog = struct {
     request: [native_sdk.bridge.max_id_bytes]u8 = undefined,
     request_len: usize = 0,
     continuation: DialogContinuation = undefined,
+    command: commands.Name = undefined,
 };
 const McpDraftReply = struct {
     responder: native_sdk.bridge.AsyncResponder,
@@ -396,6 +400,8 @@ pub const Dispatcher = struct {
     registered_async_handlers: [async_product_handler_count]native_sdk.bridge.AsyncHandler = undefined,
     preview_in_flight: [max_preview_in_flight]PreviewInFlight = @splat(.{}),
     next_preview_completion_id: u64 = 1,
+    log_sink: ?log.Sink = null,
+    renderer_error_window: renderer_errors.Window = .{},
     renderer_locale: ?notification_text.Locale = null,
     preview_high_water: u64 = 0,
     preview_grants: [product_control.max_file_preview_media]?PreviewGrant = @splat(null),
@@ -436,7 +442,7 @@ pub const Dispatcher = struct {
         self.stopIngress();
         self.callbacks.assertQuiescent();
         self.cancelPreviewConnection();
-        self.delivery.breakConnection(self.transport());
+        self.disconnectDelivery();
         self.grants.invalidate();
         self.invalidateSkillPreparation();
         self.releaseAllAttachmentGrants();
@@ -462,6 +468,43 @@ pub const Dispatcher = struct {
         self.updates_host = host;
     }
 
+    fn recordCommandFailure(self: *Dispatcher, name: commands.Name, err: anyerror) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"bridge.command_failed", .{
+            .origin = commandFailureOrigin(name, err) orelse return,
+            .command = name,
+            .@"error" = err,
+        });
+    }
+
+    fn syncHandler(comptime name: commands.Name, comptime handler: native_sdk.bridge.HandlerFn) native_sdk.bridge.HandlerFn {
+        return struct {
+            fn invoke(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+                return handler(context, invocation, output) catch |err| {
+                    const self: *Dispatcher = @ptrCast(@alignCast(context));
+                    self.recordCommandFailure(name, err);
+                    return err;
+                };
+            }
+        }.invoke;
+    }
+
+    fn failAsync(self: *Dispatcher, name: commands.Name, responder: native_sdk.bridge.AsyncResponder, id: []const u8, err: anyerror, message: ?[]const u8) void {
+        self.recordCommandFailure(name, err);
+        responder.fail(id, .handler_failed, message orelse @errorName(err)) catch {};
+    }
+
+    // Keep the public rejection text while recording the underlying Zig error.
+    fn asyncHandler(self: *Dispatcher, comptime name: []const u8, comptime handler: anytype, comptime message: ?[]const u8) native_sdk.bridge.AsyncHandler {
+        return .{ .name = name, .context = self, .invoke_fn = struct {
+            fn invoke(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
+                const dispatcher: *Dispatcher = @ptrCast(@alignCast(context));
+                handler(dispatcher, invocation, responder) catch |err|
+                    dispatcher.failAsync(@field(commands.Name, name), responder, invocation.request.id, err, message);
+            }
+        }.invoke };
+    }
+
     /// Registers the complete product command table. Automation may change
     /// authority in controlled builds, but it does not add a parallel protocol.
     pub fn register(
@@ -474,6 +517,7 @@ pub const Dispatcher = struct {
         }{
             .{ .name = commands.ping, .function = ping },
             .{ .name = commands.ping_ack, .function = acknowledgeEvent },
+            .{ .name = commands.report_renderer_error, .function = reportRendererError },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.feedback_stage, .function = stageFeedback },
             .{ .name = commands.connect, .function = connectEvents },
@@ -586,7 +630,7 @@ pub const Dispatcher = struct {
         inline for (product_specs, 0..) |spec, index| self.registered_handlers[index] = .{
             .name = spec.name,
             .context = self,
-            .invoke_fn = spec.function,
+            .invoke_fn = syncHandler(@field(commands.Name, spec.name), spec.function),
         };
         self.registered_async_handlers[0] = .{
             .name = commands.preview_file,
@@ -598,41 +642,37 @@ pub const Dispatcher = struct {
             .context = self,
             .invoke_fn = diffFile,
         };
-        self.registered_async_handlers[2] = .{
-            .name = commands.choose_attachments,
-            .context = self,
-            .invoke_fn = chooseAttachments,
-        };
+        self.registered_async_handlers[2] = self.asyncHandler(commands.choose_attachments, chooseAttachmentsChecked, null);
         self.registered_async_handlers[3] = .{
             .name = commands.add_dropped_attachments,
             .context = self,
             .invoke_fn = addDroppedAttachments,
         };
-        self.registered_async_handlers[4] = .{ .name = commands.begin_attachment_add, .context = self, .invoke_fn = beginAttachmentAdd };
-        self.registered_async_handlers[5] = .{ .name = commands.append_attachment_add, .context = self, .invoke_fn = appendAttachmentAdd };
-        self.registered_async_handlers[6] = .{ .name = commands.finish_attachment_add, .context = self, .invoke_fn = finishAttachmentAdd };
-        self.registered_async_handlers[7] = .{ .name = commands.cancel_attachment_add, .context = self, .invoke_fn = cancelAttachmentAdd };
-        self.registered_async_handlers[8] = .{ .name = commands.release_preview, .context = self, .invoke_fn = releasePreview };
-        self.registered_async_handlers[9] = .{ .name = commands.file_action, .context = self, .invoke_fn = fileAction };
-        self.registered_async_handlers[26] = .{ .name = commands.register_output, .context = self, .invoke_fn = registerOutput };
+        self.registered_async_handlers[4] = self.asyncHandler(commands.begin_attachment_add, beginAttachmentAddChecked, null);
+        self.registered_async_handlers[5] = self.asyncHandler(commands.append_attachment_add, appendAttachmentAddChecked, null);
+        self.registered_async_handlers[6] = self.asyncHandler(commands.finish_attachment_add, finishAttachmentAddChecked, null);
+        self.registered_async_handlers[7] = self.asyncHandler(commands.cancel_attachment_add, cancelAttachmentAddChecked, null);
+        self.registered_async_handlers[8] = self.asyncHandler(commands.release_preview, releasePreviewChecked, "Invalid preview release");
+        self.registered_async_handlers[9] = self.asyncHandler(commands.file_action, beginFileAction, "File action rejected");
+        self.registered_async_handlers[26] = self.asyncHandler(commands.register_output, beginOutputRegistration, "Output registration rejected");
         self.registered_async_handlers[27] = .{ .name = commands.describe_file, .context = self, .invoke_fn = describeFile };
         self.registered_async_handlers[10] = .{ .name = commands.list_directory, .context = self, .invoke_fn = listDirectory };
-        self.registered_async_handlers[12] = .{ .name = commands.choose_workspace, .context = self, .invoke_fn = chooseWorkspace };
-        self.registered_async_handlers[13] = .{ .name = commands.choose_automatic_workspace_root, .context = self, .invoke_fn = chooseAutomaticWorkspaceRoot };
-        self.registered_async_handlers[14] = .{ .name = commands.choose_skill_import, .context = self, .invoke_fn = chooseSkillImport };
-        self.registered_async_handlers[15] = .{ .name = commands.export_skill, .context = self, .invoke_fn = exportSkill };
-        self.registered_async_handlers[16] = .{ .name = commands.mcp_approve_connection, .context = self, .invoke_fn = approveMcpConnection };
-        self.registered_async_handlers[17] = .{ .name = commands.mcp_probe_http_draft, .context = self, .invoke_fn = probeMcpHttpDraft };
-        self.registered_async_handlers[18] = .{ .name = commands.mcp_verify_add_http_draft, .context = self, .invoke_fn = verifyAndAddMcpHttpDraft };
+        self.registered_async_handlers[12] = self.asyncHandler(commands.choose_workspace, chooseWorkspaceChecked, null);
+        self.registered_async_handlers[13] = self.asyncHandler(commands.choose_automatic_workspace_root, chooseAutomaticRootChecked, null);
+        self.registered_async_handlers[14] = self.asyncHandler(commands.choose_skill_import, chooseSkillImportChecked, null);
+        self.registered_async_handlers[15] = self.asyncHandler(commands.export_skill, exportSkillChecked, null);
+        self.registered_async_handlers[16] = self.asyncHandler(commands.mcp_approve_connection, beginMcpApproval, null);
+        self.registered_async_handlers[17] = self.asyncHandler(commands.mcp_probe_http_draft, beginMcpHttpDraft, null);
+        self.registered_async_handlers[18] = self.asyncHandler(commands.mcp_verify_add_http_draft, beginMcpDraftAdd, null);
         self.registered_async_handlers[19] = .{ .name = commands.media_preview, .context = self, .invoke_fn = mediaPreview };
-        self.registered_async_handlers[20] = .{ .name = commands.add_project, .context = self, .invoke_fn = chooseWorkspace };
-        self.registered_async_handlers[21] = .{ .name = commands.read_run_tools, .context = self, .invoke_fn = readRunTools };
-        self.registered_async_handlers[22] = .{ .name = commands.inbox_read_conversation, .context = self, .invoke_fn = readInboxConversation };
-        self.registered_async_handlers[23] = .{ .name = commands.inbox_read_task, .context = self, .invoke_fn = readInboxTask };
-        self.registered_async_handlers[24] = .{ .name = commands.inbox_open_file, .context = self, .invoke_fn = openInboxFile };
-        self.registered_async_handlers[25] = .{ .name = commands.inbox_send, .context = self, .invoke_fn = sendInboxMessage };
-        self.registered_async_handlers[11] = .{ .name = commands.inbox_list_people, .context = self, .invoke_fn = listInboxPeople };
-        self.registered_async_handlers[28] = .{ .name = commands.feedback_submit, .context = self, .invoke_fn = submitFeedback };
+        self.registered_async_handlers[20] = self.asyncHandler(commands.add_project, chooseWorkspaceChecked, null);
+        self.registered_async_handlers[21] = self.asyncHandler(commands.read_run_tools, respondRunTools, "Tool records are unavailable");
+        self.registered_async_handlers[22] = self.asyncHandler(commands.inbox_read_conversation, beginInboxConversation, "Inbox messages are unavailable");
+        self.registered_async_handlers[23] = self.asyncHandler(commands.inbox_read_task, beginInboxTask, "Inbox task details are unavailable");
+        self.registered_async_handlers[24] = self.asyncHandler(commands.inbox_open_file, beginInboxFileOpen, "Inbox files are unavailable");
+        self.registered_async_handlers[25] = self.asyncHandler(commands.inbox_send, beginInboxSend, "Inbox message was not sent");
+        self.registered_async_handlers[11] = self.asyncHandler(commands.inbox_list_people, beginInboxPeople, "Inbox members are unavailable");
+        self.registered_async_handlers[28] = self.asyncHandler(commands.feedback_submit, beginFeedback, "Feedback was not sent");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -642,6 +682,10 @@ pub const Dispatcher = struct {
 
     pub fn stopIngress(self: *Dispatcher) void {
         self.callbacks.stopIngress();
+        if (self.renderer_error_window.len != 0) {
+            self.platform.cancel_timer_fn(self.platform.context, renderer_errors_timer_id) catch {};
+            self.renderer_error_window.flush(self.log_sink.?);
+        }
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.settleDialogs();
@@ -675,6 +719,20 @@ pub const Dispatcher = struct {
         self.mcp_management_host = host;
     }
 
+    fn recordDisconnect(self: *Dispatcher, generation: u64, window: native_sdk.platform.WindowId) void {
+        if (self.log_sink) |sink| sink.record(.info, .@"bridge.disconnected", .{
+            .window_id = window,
+            .generation = generation,
+            .outcome = .disconnected,
+        });
+    }
+
+    fn disconnectDelivery(self: *Dispatcher) void {
+        if (self.delivery.connectedGeneration()) |generation|
+            self.recordDisconnect(generation, self.delivery.connectedWindow().?);
+        self.delivery.breakConnection(self.transport());
+    }
+
     pub fn breakConnection(self: *Dispatcher) void {
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
@@ -684,7 +742,7 @@ pub const Dispatcher = struct {
         self.cancelFileActionConnection();
         self.cancelPreviewConnection();
         if (self.control) |control| control.cancelSnapshot();
-        self.delivery.breakConnection(self.transport());
+        self.disconnectDelivery();
         self.grants.invalidate();
         self.invalidateSkillPreparation();
         self.releaseAllAttachmentGrants();
@@ -732,6 +790,15 @@ pub const Dispatcher = struct {
     }
 
     pub fn onTimer(self: *Dispatcher, timer_id: u64) bool {
+        if (timer_id == renderer_errors_timer_id) {
+            const window = &self.renderer_error_window;
+            if (window.len != 0) {
+                const remaining = window.deadline_ns -| self.now();
+                if (remaining == 0) window.flush(self.log_sink.?) else self.platform.start_timer_fn(self.platform.context, timer_id, remaining, false) catch {};
+            }
+            // The caller publishes Product changes only for timers that need it.
+            return false;
+        }
         if (timer_id == file_action_timer_id) {
             if (self.control) |control| control.drainFileActions(self.fileActionSink());
             self.updateFileActionTimer();
@@ -847,6 +914,40 @@ pub const Dispatcher = struct {
         );
     }
 
+    fn reportRendererError(context: *anyopaque, invocation: native_sdk.bridge.Invocation, _: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireBootstrapWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        var parsed = try handlers.parsePayload(renderer_errors.Report, invocation.request.payload);
+        defer parsed.deinit();
+        try parsed.value.validate();
+        if (self.log_sink) |sink| {
+            const now_ns = self.now();
+            const window = &self.renderer_error_window;
+            if (window.len != 0 and now_ns >= window.deadline_ns) window.flush(sink);
+            if (window.len == 0) {
+                const interval = std.time.ns_per_min;
+                window.deadline_ns = now_ns +| interval;
+                // Arrival of the next report and shutdown also drain an expired
+                // window if the platform cannot schedule its one-shot timer.
+                self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
+            }
+            window.add(sink, parsed.value);
+        }
+        return "{}";
+    }
+
+    fn recordConnectMismatch(self: *Dispatcher, window: native_sdk.platform.WindowId, outcome: enum { identity_mismatch, revision_mismatch }) void {
+        if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.connected", .{
+            .origin = log.Origin.internal,
+            .window_id = window,
+            .generation = @as(?u64, null),
+            .outcome = outcome,
+        });
+    }
+
     fn connectEvents(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -862,6 +963,7 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.contractId, commands.contract_id)) {
             self.breakConnection();
+            self.recordConnectMismatch(invocation.source.window_id, .identity_mismatch);
             return std.fmt.bufPrint(
                 output,
                 "{{\"accepted\":false,\"contractId\":\"{s}\",\"contractRevision\":{d},\"generation\":null,\"error\":\"identity_mismatch\"}}",
@@ -870,6 +972,7 @@ pub const Dispatcher = struct {
         }
         if (parsed.value.contractRevision != commands.contract_revision) {
             self.breakConnection();
+            self.recordConnectMismatch(invocation.source.window_id, .revision_mismatch);
             return std.fmt.bufPrint(
                 output,
                 "{{\"accepted\":false,\"contractId\":\"{s}\",\"contractRevision\":{d},\"generation\":null,\"error\":\"revision_mismatch\"}}",
@@ -882,7 +985,9 @@ pub const Dispatcher = struct {
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.settleDialogs();
         self.cancelFileActionConnection();
+        const previous = self.delivery.connectedGeneration();
         const generation = try self.delivery.connect(invocation.source.window_id, self.transport());
+        if (previous) |old| self.recordDisconnect(old, invocation.source.window_id);
         self.deliverNotificationTask() catch {};
         self.preview_high_water = 0;
         self.file_action_high_water = 0;
@@ -895,6 +1000,7 @@ pub const Dispatcher = struct {
             "{{\"accepted\":true,\"contractId\":\"{s}\",\"contractRevision\":{d},\"generation\":\"{d}\",\"error\":null,\"attachmentInput\":{{\"mode\":\"{s}\",\"maxChunkBytes\":\"{d}\"}}}}",
             .{ commands.contract_id, commands.contract_revision, generation, @tagName(self.platform.attachment_input), attachment_chunk_bytes },
         );
+        if (self.log_sink) |sink| sink.record(.info, .@"bridge.connected", .{ .window_id = invocation.source.window_id, .generation = generation, .outcome = .connected });
         // Notification texts can arrive during bootstrap, before this connection.
         if (self.renderer_locale) |locale| self.reportDisplayLanguage(locale);
         return response;
@@ -1008,13 +1114,6 @@ pub const Dispatcher = struct {
             generation == 0 or
             generation != self.window_chrome_generation)
             return error.StaleWindowChromeDocument;
-    }
-
-    fn submitFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginFeedback(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Feedback was not sent") catch {};
-        };
     }
 
     fn beginFeedback(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -1179,14 +1278,6 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
     }
 
-    fn readInboxConversation(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginInboxConversation(invocation, responder) catch {
-            // A malformed or unanswerable request learns nothing about messages.
-            responder.fail(invocation.request.id, .handler_failed, "Inbox messages are unavailable") catch {};
-        };
-    }
-
     fn beginInboxConversation(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
@@ -1213,13 +1304,6 @@ pub const Dispatcher = struct {
         if (!host.read_conversation_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
     }
 
-    fn readInboxTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginInboxTask(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Inbox task details are unavailable") catch {};
-        };
-    }
-
     fn beginInboxTask(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
@@ -1237,13 +1321,6 @@ pub const Dispatcher = struct {
             .task = parsed.value.taskId,
         };
         if (!host.read_task_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
-    }
-
-    fn sendInboxMessage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginInboxSend(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Inbox message was not sent") catch {};
-        };
     }
 
     fn beginInboxSend(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -1269,13 +1346,6 @@ pub const Dispatcher = struct {
         if (!host.send_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
     }
 
-    fn listInboxPeople(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginInboxPeople(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Inbox members are unavailable") catch {};
-        };
-    }
-
     fn beginInboxPeople(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
@@ -1289,13 +1359,6 @@ pub const Dispatcher = struct {
         const host = self.inbox_host orelse return error.InvalidBridgePayload;
         const request: inbox.PeopleRequest = .{ .binding = try handlers.parseWireId(parsed.value.binding), .request_id = request_id };
         if (!host.list_people_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
-    }
-
-    fn openInboxFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginInboxFileOpen(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Inbox files are unavailable") catch {};
-        };
     }
 
     fn beginInboxFileOpen(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -1508,20 +1571,6 @@ pub const Dispatcher = struct {
         std.base64.standard.Encoder.encodeWriter(&writer, chunk) catch return error.NoSpaceLeft;
         writer.writeAll("\"}") catch return error.NoSpaceLeft;
         return writer.buffered();
-    }
-
-    fn fileAction(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginFileAction(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "File action rejected") catch {};
-        };
-    }
-
-    fn registerOutput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginOutputRegistration(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Output registration rejected") catch {};
-        };
     }
 
     fn requireFileActionConnection(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, generation: u64, operation: u64) !void {
@@ -1746,13 +1795,6 @@ pub const Dispatcher = struct {
         return .{ .generation = generation, .preview_id = preview_id };
     }
 
-    fn readRunTools(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.respondRunTools(invocation, responder) catch {
-            // A malformed, stale or unauthorized request learns nothing about history.
-            responder.fail(invocation.request.id, .handler_failed, "Tool records are unavailable") catch {};
-        };
-    }
     /// One page is formatted synchronously and bounded by its source budget;
     /// the encoded page leaves room for the identity fields and the envelope.
     fn respondRunTools(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -1956,12 +1998,6 @@ pub const Dispatcher = struct {
         var buffer: [180]u8 = undefined;
         const response = std.fmt.bufPrint(&buffer, "{{\"generation\":\"{d}\",\"previewId\":\"{d}\",\"released\":true}}", .{ generation, preview_id }) catch unreachable;
         responder.success(id, response) catch {};
-    }
-    fn releasePreview(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.releasePreviewChecked(invocation, responder) catch {
-            responder.fail(invocation.request.id, .handler_failed, "Invalid preview release") catch {};
-        };
     }
     fn releasePreviewChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
@@ -2497,13 +2533,6 @@ pub const Dispatcher = struct {
         }
         return output[0..used];
     }
-    fn beginAttachmentAdd(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        beginAttachmentAddChecked(context, invocation, responder) catch |err| {
-            // Async admission rejection is a command failure, not an SDK event
-            // callback failure that stops the background host.
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn beginAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -2664,13 +2693,6 @@ pub const Dispatcher = struct {
             else => .read_failed,
         };
     }
-    fn appendAttachmentAdd(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        appendAttachmentAddChecked(context, invocation, responder) catch |err| {
-            // Async admission rejection is a command failure, not an SDK event
-            // callback failure that stops the background host.
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn appendAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -2716,13 +2738,6 @@ pub const Dispatcher = struct {
         };
         (try self.requireProductControl()).appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
             self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
-        };
-    }
-    fn finishAttachmentAdd(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        finishAttachmentAddChecked(context, invocation, responder) catch |err| {
-            // Async admission rejection is a command failure, not an SDK event
-            // callback failure that stops the background host.
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
         };
     }
     fn finishAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2811,13 +2826,6 @@ pub const Dispatcher = struct {
         const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"cleaned\",\"released\":{}}}", .{released}) catch unreachable;
         responder.success(id, value) catch {};
     }
-    fn cancelAttachmentAdd(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
-        cancelAttachmentAddChecked(context, invocation, responder) catch |err| {
-            // Async admission rejection is a command failure, not an SDK event
-            // callback failure that stops the background host.
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn cancelAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -2845,13 +2853,6 @@ pub const Dispatcher = struct {
             return;
         };
         respondAddCancel(responder, invocation.request.id, true, released);
-    }
-
-    fn chooseAttachments(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.chooseAttachmentsChecked(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
     }
 
     fn chooseAttachmentsChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -3871,7 +3872,7 @@ pub const Dispatcher = struct {
         const entry = for (&self.dialogs) |*slot| {
             if (!slot.active) break slot;
         } else return error.DialogQueueFull;
-        entry.* = .{ .active = true, .id = self.next_dialog_id, .window = invocation.source.window_id, .generation = generation, .responder = responder, .request_len = invocation.request.id.len, .continuation = continuation };
+        entry.* = .{ .active = true, .id = self.next_dialog_id, .window = invocation.source.window_id, .generation = generation, .responder = responder, .request_len = invocation.request.id.len, .command = std.meta.stringToEnum(commands.Name, invocation.request.command).?, .continuation = continuation };
         self.next_dialog_id += 1;
         @memcpy(entry.request[0..entry.request_len], invocation.request.id);
         return entry;
@@ -3892,7 +3893,7 @@ pub const Dispatcher = struct {
             const owned = entry.*;
             entry.active = false;
             defer self.releaseDialogInput(owned);
-            owned.responder.fail(owned.request[0..owned.request_len], .handler_failed, @errorName(err)) catch {};
+            self.failAsync(owned.command, owned.responder, owned.request[0..owned.request_len], err, null);
         };
     }
 
@@ -3905,6 +3906,7 @@ pub const Dispatcher = struct {
                 if (self.mcp_management_host) |host| host.cancel_approval_fn(host.context, owned.handle);
             } else self.platform.cancel_dialog_fn(self.platform.context, owned.handle);
             self.releaseDialogInput(owned);
+            // Teardown intentionally cancels outstanding requests.
             owned.responder.fail(owned.request[0..owned.request_len], .handler_failed, "DialogCancelled") catch {};
         }
     }
@@ -3987,12 +3989,6 @@ pub const Dispatcher = struct {
         owned.responder.success(owned.request[0..owned.request_len], encoded) catch {};
     }
 
-    fn chooseWorkspace(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.chooseWorkspaceChecked(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn chooseWorkspaceChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         try self.requireWindow(invocation.source.window_id);
         self.grants.invalidate();
@@ -4013,18 +4009,23 @@ pub const Dispatcher = struct {
         const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
         if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
         const workbench = try self.requireProductControl();
-        const directory = workbench.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch |err|
-            return workspaceOpenFailed("workspace_unavailable", err);
+        const directory = workbench.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch |err| switch (err) {
+            error.UnknownWorkspace, error.WorkspaceEpochMismatch, error.ExecutorShuttingDown, error.WorkspaceUnavailable => return "{\"opened\":false,\"reason\":\"workspace_unavailable\"}",
+            else => return err,
+        };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
-            .directory_unavailable => |err| workspaceOpenFailed("directory_unavailable", err),
-            .system_open_failed => |err| workspaceOpenFailed("system_open_failed", err),
+            .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
+            .system_open_failed => self.workspaceOpenFailed("system_open_failed", directory),
         };
     }
 
-    fn workspaceOpenFailed(comptime reason: []const u8, err: anyerror) []const u8 {
-        // Workspace roots are user paths; the reason and error name are enough.
-        std.log.scoped(.metawork).warn("workspace directory open failed: reason=" ++ reason ++ " error={s}", .{@errorName(err)});
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
+        if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
+            .origin = log.Origin.environment,
+            .reason = log.literal(reason),
+            .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
+        });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
     }
 
@@ -4080,12 +4081,6 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
     }
 
-    fn chooseAutomaticWorkspaceRoot(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.chooseAutomaticRootChecked(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn chooseAutomaticRootChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         const expected = try parseAutomaticWorkspaceRootMutation(invocation.request.payload);
         const root = (try self.requireProductControl()).automaticWorkspaceRootConfiguration();
@@ -5026,12 +5021,6 @@ pub const Dispatcher = struct {
         }
     }
 
-    fn chooseSkillImport(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.chooseSkillImportChecked(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn chooseSkillImportChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         try self.requireWindow(invocation.source.window_id);
         var parsed = try handlers.parsePayload(handlers.SkillImportChoice, invocation.request.payload);
@@ -5182,12 +5171,6 @@ pub const Dispatcher = struct {
         );
     }
 
-    fn exportSkill(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.exportSkillChecked(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn exportSkillChecked(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var parsed = try handlers.parsePayload(handlers.SkillIdentity, invocation.request.payload);
         defer parsed.deinit();
@@ -5325,13 +5308,6 @@ pub const Dispatcher = struct {
         return self.finishMcpCreate(workbench, output, outcome);
     }
 
-    fn probeMcpHttpDraft(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMcpHttpDraft(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
-
     fn beginMcpHttpDraft(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
@@ -5371,13 +5347,6 @@ pub const Dispatcher = struct {
         var buffer: [64]u8 = undefined;
         const response = std.fmt.bufPrint(&buffer, "{{\"outcome\":\"{s}\"}}", .{outcome}) catch unreachable;
         pending.success(response);
-    }
-
-    fn verifyAndAddMcpHttpDraft(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMcpDraftAdd(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
     }
 
     fn beginMcpDraftAdd(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -5547,12 +5516,6 @@ pub const Dispatcher = struct {
         return self.finishMcpMutation(workbench, output, outcome);
     }
 
-    fn approveMcpConnection(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMcpApproval(invocation, responder) catch |err| {
-            responder.fail(invocation.request.id, .handler_failed, @errorName(err)) catch {};
-        };
-    }
     fn beginMcpApproval(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         try self.requireWindow(invocation.source.window_id);
         var parsed = try handlers.parsePayload(handlers.McpServerIdentity, invocation.request.payload);
@@ -5586,7 +5549,7 @@ pub const Dispatcher = struct {
             const owned = entry.*;
             entry.active = false;
             defer self.releaseDialogInput(owned);
-            owned.responder.fail(owned.request[0..owned.request_len], .handler_failed, @errorName(err)) catch {};
+            self.failAsync(owned.command, owned.responder, owned.request[0..owned.request_len], err, null);
         };
     }
     fn approvalResultChecked(self: *Dispatcher, id: u64, result: McpApproval.Result) !void {
@@ -6478,10 +6441,9 @@ pub const Dispatcher = struct {
     }
 
     fn notifyCommitted(self: *Dispatcher) void {
-        self.platform.wake_fn(self.platform.context) catch |err|
-            std.log.scoped(.metawork).warn("committed Workbench mutation could not schedule a UI wake: {s}", .{
-                @errorName(err),
-            });
+        self.platform.wake_fn(self.platform.context) catch |err| {
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.wake_schedule_failed", .{ .origin = log.Origin.internal, .@"error" = err });
+        };
     }
 
     fn now(self: *const Dispatcher) u64 {
@@ -6597,6 +6559,65 @@ fn encodeExecutionResult(
         .{ result.accepted, error_code },
     ) catch return error.NoSpaceLeft;
     return writer.buffered();
+}
+
+/// Some public commands deliver domain outcomes through the SDK's
+/// handler_failed envelope. Classify those at the boundary that owns the mapping.
+fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
+    switch (err) {
+        error.BridgeStopping, error.ExecutorShuttingDown, error.DialogCancelled => return null,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.ReadOnlyFileSystem,
+        error.DiskQuota,
+        error.FileNotFound,
+        error.NotDir,
+        error.SymLinkLoop,
+        error.NameTooLong,
+        error.DeviceBusy,
+        error.InputOutput,
+        error.SystemResources,
+        => return .environment,
+        else => {},
+    }
+    return switch (name) {
+        @field(commands.Name, commands.run_scheduled_task_now) => switch (err) {
+            error.TaskBusy,
+            error.ExecutionUnavailable,
+            error.ExecutionGenerationMismatch,
+            error.ModelSelectionChanged,
+            error.BindingEpochMismatch,
+            error.BridgeCallbackCapacity,
+            error.ScheduledOccurrenceCapacity,
+            error.TaskCapacity,
+            error.WorkspaceCapacity,
+            error.SessionCapacity,
+            error.RunCapacity,
+            error.ScheduleTimerUnavailable,
+            error.WorkspaceUnavailable,
+            error.InvalidWorkspace,
+            error.UnknownWorkspace,
+            error.WorkspaceIdentityUntrusted,
+            error.WorkspaceRemovalInProgress,
+            error.ScheduledTaskPersistenceUnavailable,
+            error.ScheduledTaskEpochMismatch,
+            error.UnknownScheduledTask,
+            error.ScheduledTaskNeedsAttention,
+            => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
+            error.WorkspaceDirectoryCapacity, error.WorkspaceCapacity, error.ProjectionCapacity, error.WorkspaceRemovalInProgress => null,
+            // Product maps an inaccessible or disappeared selection to InvalidWorkspace.
+            error.InvalidWorkspace, error.DirectoryUnavailable, error.DialogFailed => .environment,
+            else => .internal,
+        },
+        @field(commands.Name, commands.update_scheduled_task), @field(commands.Name, commands.delete_scheduled_task), @field(commands.Name, commands.set_scheduled_task_enabled) => switch (err) {
+            error.ScheduledTaskEpochMismatch, error.UnknownScheduledTask, error.ScheduledTaskNeedsAttention => null,
+            else => .internal,
+        },
+        else => .internal,
+    };
 }
 
 fn taskCreateRejection(err: anyerror) ?[]const u8 {
@@ -10565,6 +10586,21 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
     }
 }
 
+test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    for ([_]anyerror{
+        error.OutOfMemory,
+        error.QueueFull,
+        error.ProjectionCapacity,
+        error.RunGenerationExhausted,
+        error.TaskPersistenceFailed,
+        error.ScheduledTaskPersistenceFailed,
+    }) |err| {
+        try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(run_now, err));
+    }
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(run_now, error.TaskBusy));
+}
+
 test "Scheduled Task Bridge admits calendars and preserves epoch protection" {
     const Host = struct {
         fn wake(_: ?*anyopaque) !void {}
@@ -11151,7 +11187,9 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     _ = try boundary.delivery.connect(3, boundary.transport());
     var output: [4096]u8 = undefined;
     const choose = "{\"kind\":\"directory\",\"target\":{\"kind\":\"personal\",\"workspaceId\":null,\"expectedWorkspaceEpoch\":null,\"installId\":null}}";
-    try Dispatcher.chooseSkillImport(&boundary, Host.invocation(commands.choose_skill_import, choose), host.responder());
+    const native = boundary.register(@import("policy.zig").product(.release));
+    const chooser = native.async_registry.find(commands.choose_skill_import).?;
+    try chooser.invoke_fn(chooser.context, Host.invocation(commands.choose_skill_import, choose), host.responder());
     try std.testing.expectEqual(@as(usize, 0), host.response_len);
     host.finish();
     const prepared = host.response[0..host.response_len];
@@ -11176,7 +11214,7 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     try std.testing.expect(std.mem.indexOf(u8, replay, "\"reason\":\"invalid_preview\"") != null);
     // A later preparation cannot revoke the already published transaction.
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: another\ndescription: Another\n---\nHello.\n" });
-    try Dispatcher.chooseSkillImport(&boundary, Host.invocation(commands.choose_skill_import, choose), host.responder());
+    try chooser.invoke_fn(chooser.context, Host.invocation(commands.choose_skill_import, choose), host.responder());
     host.finish();
     const grant = boundary.skill_grants.grant.?;
     boundary.breakConnection();
@@ -11189,7 +11227,7 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     for (0..80) |_| {
         _ = try boundary.delivery.connect(3, boundary.transport());
         host.response_len = 0;
-        try Dispatcher.chooseSkillImport(&boundary, Host.invocation(commands.choose_skill_import, choose), host.responder());
+        try chooser.invoke_fn(chooser.context, Host.invocation(commands.choose_skill_import, choose), host.responder());
         try std.testing.expectEqual(@as(usize, 0), host.response_len);
         boundary.breakConnection();
         const responses = host.responses;
