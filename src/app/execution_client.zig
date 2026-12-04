@@ -2496,6 +2496,10 @@ fn sessionConversationBounds(context: ?*anyopaque) Error!surface.ConversationBou
     return sessionCall(remoteOf(context), .conversation_bounds, Error, .{});
 }
 
+fn sessionSavedSessionState(context: ?*anyopaque) Error!surface.SavedSessionState {
+    return sessionCall(remoteOf(context), .saved_session_state, Error, .{});
+}
+
 fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64) Error!surface.RewindOutcome {
     return sessionCall(remoteOf(context), .rewind_to_user_message, Error, .{ .position = position });
 }
@@ -2738,6 +2742,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .snapshot = sessionSnapshot,
     .update_permission_mode = sessionUpdatePermissionMode,
     .conversation_bounds = sessionConversationBounds,
+    .saved_session_state = sessionSavedSessionState,
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_instructions = sessionSetInstructions,
     .update_credential = sessionUpdateCredential,

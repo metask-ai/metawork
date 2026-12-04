@@ -299,6 +299,20 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| multimodal_run.addArgs(args);
     b.step("test-agent-multimodal", "Run Agent multimodal acceptance against the provider fixture")
         .dependOn(&multimodal_run.step);
+    const saved_session_probe = b.addExecutable(.{
+        .name = "metawork-agent-saved-session-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/probes/agent-saved-session-test.zig"),
+            .target = test_modules.agent.resolved_target,
+            .optimize = test_modules.agent.optimize,
+            .link_libc = bundle.link_libc,
+        }),
+    });
+    saved_session_probe.root_module.addImport("metawork_agent", test_modules.agent);
+    const saved_session_run = b.addRunArtifact(saved_session_probe);
+    if (b.args) |args| saved_session_run.addArgs(args);
+    b.step("test-agent-saved-session", "Run Agent saved session acceptance against the provider fixture")
+        .dependOn(&saved_session_run.step);
     addMcpConnectorTests(b, test_modules, bundle.link_libc);
     addMcpStdioTests(b, test_modules, bundle.link_libc);
     addMcpHttpTests(b, test_modules, bundle.link_libc);

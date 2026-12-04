@@ -89,6 +89,7 @@ pub const Method = enum(u16) {
     refresh_skill_catalog = 41,
     skill_policy_matches = 42,
     set_instructions = 43,
+    saved_session_state = 44,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -432,6 +433,7 @@ fn MethodRequest(comptime method: Method) type {
         .clear_skill_policy,
         .snapshot,
         .conversation_bounds,
+        .saved_session_state,
         .prepare_compact,
         .pending_ui_observation,
         .permission_stop_request,
@@ -501,6 +503,7 @@ fn MethodResponse(comptime method: Method) type {
         .snapshot => surface.SessionSnapshot,
         .update_permission_mode => surface.PermissionModeUpdate,
         .conversation_bounds => surface.ConversationBounds,
+        .saved_session_state => surface.SavedSessionState,
         .rewind_to_user_message => surface.RewindOutcome,
         .set_instructions => surface.InstructionsApplied,
         .prepare_run, .prepare_compact => u64,
@@ -686,6 +689,7 @@ pub fn openOptionsToWire(
         else
             null,
         .operation_id_floor = value.operation_id_floor,
+        .saved_session = value.saved_session,
     };
 }
 
@@ -727,6 +731,7 @@ pub fn openOptionsFromWire(
             .skill_policy = value.skill_policy,
             .mcp_selection = selection,
             .operation_id_floor = value.operation_id_floor,
+            .saved_session = value.saved_session,
         },
         .selection = selection,
     };

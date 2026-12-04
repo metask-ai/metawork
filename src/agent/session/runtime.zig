@@ -267,6 +267,12 @@ pub const Runtime = struct {
             };
         errdefer mcp_servers.deinit();
         mcp_servers.attach(&runtime_config);
+        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+        settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+        if (limits.state_root.len != 0) {
+            settings.state_dir = sdk.bytesView(limits.state_root);
+            runtime_config.settings = &settings;
+        }
         var diagnostic = emptyOwnedBytes();
         var runtime: ?*wire.RuntimeHandle = null;
         const status = api.runtime().create()(&runtime_config, null, &runtime, &diagnostic);
@@ -1091,6 +1097,18 @@ pub const Runtime = struct {
         // User instructions arrive through the idle setter before the first
         // Run; a fresh Session starts from the base profile alone.
         config.prompt_profile = &prompt_profile.base_profile;
+        switch (options.saved_session) {
+            .none => {},
+            .create => config.persist_transcript = 1,
+            .open => |*saved_id| {
+                config.persist_transcript = 1;
+                config.saved_session_id = sdk.bytesView(saved_id.slice());
+                // AgentCore gives the Session the saved id; every later
+                // report of it is held to this one.
+                session.core_session_identity = boundIdentity(saved_id.slice());
+            },
+        }
+        session.saved = options.saved_session != .none;
 
         var diagnostic = emptyOwnedBytes();
         var raw_session: ?*wire.SessionHandle = null;
@@ -1111,6 +1129,21 @@ pub const Runtime = struct {
             return switch (typed_status) {
                 .mcp_not_refreshed => error.McpNotRefreshed,
                 .invalid_mcp_selection => error.InvalidMcpSelection,
+                // Everything else in the config was validated above and is
+                // what a fresh Session is created with, so for an open
+                // these two are about the saved session itself.
+                .invalid_argument => if (options.saved_session == .open)
+                    error.SavedSessionNotFound
+                else
+                    error.CoreCallFailed,
+                .logical_session_conflict => if (options.saved_session == .open)
+                    error.LogicalSessionConflict
+                else
+                    error.CoreCallFailed,
+                .invalid_state => if (options.saved_session != .none)
+                    error.SavedSessionStoreUnavailable
+                else
+                    error.CoreCallFailed,
                 else => error.CoreCallFailed,
             };
         }
@@ -1134,7 +1167,8 @@ pub const Runtime = struct {
         try checkpoint.validateLimits(options.checkpoint_limits);
         model_binding.validate(binding, .optional_sdk_default) catch
             return error.CoreCallFailed;
-        if (!std.mem.eql(u8, binding.target.model, options.expectation.model) or
+        if (session_options.saved_session != .none or
+            !std.mem.eql(u8, binding.target.model, options.expectation.model) or
             options.expectation.logical_session_id.len == 0 or
             options.expectation.logical_session_id.len > max_core_session_id_bytes or
             options.expectation.checkpoint_generation == 0 or
@@ -1264,14 +1298,7 @@ pub const Runtime = struct {
         self.active_restore_calls += 1;
         self.sessions_mutex.unlock(self.io);
 
-        var identity = CoreSessionIdentity{ .bound = .{
-            .len = options.expectation.logical_session_id.len,
-            .bytes = [_]u8{0} ** max_core_session_id_bytes,
-        } };
-        @memcpy(
-            identity.bound.bytes[0..options.expectation.logical_session_id.len],
-            options.expectation.logical_session_id,
-        );
+        const identity = boundIdentity(options.expectation.logical_session_id);
         session.* = .{
             .agent_runtime = self,
             .id = route_id,
@@ -1753,6 +1780,15 @@ fn allocateMcpOwnerId() Error!u64 {
         } else return current;
     }
     return error.McpRuntimeIdentityExhausted;
+}
+
+fn boundIdentity(session_id: []const u8) CoreSessionIdentity {
+    var identity = CoreSessionIdentity{ .bound = .{
+        .len = session_id.len,
+        .bytes = [_]u8{0} ** max_core_session_id_bytes,
+    } };
+    @memcpy(identity.bound.bytes[0..session_id.len], session_id);
+    return identity;
 }
 
 fn secureZero(bytes: []u8) void {
