@@ -2183,6 +2183,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_contract.addImport("metask_transport", metask_transport);
     metask_transport.addImport("metawork_log_contract", metawork_log_contract);
     metask_client.addImport("metask_transport", metask_transport);
     metask_client.addImport("metawork_account_contract", account_contract);

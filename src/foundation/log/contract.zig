@@ -25,6 +25,8 @@ pub const Event = enum {
     @"account.attempt_finished",
     @"account.credential_rejected",
     @"account.revoke_failed",
+    @"models.catalog_refreshed",
+    @"models.source_changed",
     @"storage.opened",
     @"storage.quarantined",
     @"task.history_invariant_rejected",

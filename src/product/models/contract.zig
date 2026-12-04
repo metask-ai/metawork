@@ -239,7 +239,29 @@ pub const CatalogRequestStart = struct {
 };
 
 /// How one catalog request failed, by Models' own classification.
+pub const CatalogError = error{
+    /// 401: the token was refused. Account decides what that means; the
+    /// catalog is only tried again.
+    Unauthorized,
+    /// 403: the account may not use this, whatever its token.
+    Forbidden,
+    RateLimited,
+    ServiceUnavailable,
+    Cancelled,
+    DeadlineExceeded,
+    ProtocolInvalid,
+    CatalogTooLarge,
+    CatalogFieldTooLarge,
+    ModelNotFound,
+    SourceCandidateInvalid,
+    OutOfMemory,
+};
+
+pub const CatalogHttp = @import("metask_transport").Observation;
+
 pub const CatalogFailure = struct {
+    cause: ?CatalogError = null,
+    http: CatalogHttp = .{},
     code: ModelsError,
     /// Worth a second try a moment later.
     retryable: bool,

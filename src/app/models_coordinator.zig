@@ -199,6 +199,7 @@ const CatalogJob = struct {
         ) catch |err| {
             // What it means for the next try is Models' to say.
             self.failure = models_metask.failure(err);
+            self.failure.http = session.http;
             // The gateway's reason is not parsed: Account asks Metask itself.
             if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other, .catalog);
             return;
@@ -724,7 +725,7 @@ test "a catalog refused for its token is worth a second try, one refused for the
         }
         fn modelsHttp(context: *anyopaque, _: metask_transport.Request, _: []u8) metask_transport.TransportError!metask_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .status = self.status, .body = "" };
+            return .{ .status = self.status, .body = "", .request_id = metask_transport.RequestId.init("gw-catalog") };
         }
         fn notDue(_: *anyopaque, _: u64) bool {
             return false;
@@ -753,6 +754,7 @@ test "a catalog refused for its token is worth a second try, one refused for the
         // to try again is Models' to decide from its classification.
         try std.testing.expectEqual(@as(models_contract.ModelsError, if (status == 401) .catalog_unavailable else .account_suspended), fixture.failed.?.code);
         try std.testing.expectEqual(status == 401, fixture.failed.?.retryable);
+        try std.testing.expectEqualStrings("gw-catalog", fixture.failed.?.http.request_id.?.bytes());
         // Account hears of the refused token, with the generation it was.
         try std.testing.expectEqual(@as(?u64, if (status == 401) 3 else null), fixture.reported);
     }
