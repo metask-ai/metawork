@@ -105,7 +105,7 @@ pub fn prepare(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.storageOpenFailed(sink, .mcp_configuration, err);
+                logSchemaFailure(sink, bytes, null, mcp_configuration.schema_version, err);
                 registry_corrupt = true;
                 break :registry null;
             },
@@ -117,7 +117,7 @@ pub fn prepare(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.storageOpenFailed(sink, .mcp_configuration, if (source_schema_version.? > mcp_configuration.schema_version) error.VersionUnknown else err);
+                logSchemaFailure(sink, bytes, source_schema_version, mcp_configuration.schema_version, err);
                 registry_corrupt = true;
                 break :registry null;
             },
@@ -295,6 +295,23 @@ fn recordQuarantine(sink: ?log.Sink, scope: mcp_configuration.QuarantineScope) v
     if (sink) |observer| observer.record(.warn, .@"storage.quarantined", .{ .store = log.Store.mcp_configuration, .kind = scope, .origin = log.Origin.unknown });
 }
 
+fn logSchemaFailure(sink: ?log.Sink, bytes: []const u8, version: ?u8, supported: u8, failure: anyerror) void {
+    const observer = sink orelse return;
+    const future = if (version) |v| v > supported else probe: {
+        // Recovery uses the u8 wire schema. A larger integer can still identify
+        // a future format for diagnostics, even when it exceeds machine integers.
+        const Header = struct { schema_version: std.json.Value };
+        const parsed = std.json.parseFromSlice(Header, std.heap.c_allocator, bytes, .{ .ignore_unknown_fields = true }) catch break :probe false;
+        defer parsed.deinit();
+        break :probe switch (parsed.value.schema_version) {
+            .integer => |v| v > supported,
+            .number_string => |raw| raw[0] != '-' and std.json.isNumberFormattedLikeAnInteger(raw),
+            else => false,
+        };
+    };
+    log.storageOpenFailed(observer, .mcp_configuration, if (future) error.VersionUnknown else failure);
+}
+
 fn quarantineJournal(store: *mcp_configuration.FileStore, empty_registry: []const u8, sink: ?log.Sink, recovery_error: anyerror) !bool {
     const bytes = (try store.loadTransactionAlloc(std.heap.c_allocator)) orelse {
         log.storageOpenFailed(sink, .mcp_configuration, recovery_error);
@@ -305,7 +322,7 @@ fn quarantineJournal(store: *mcp_configuration.FileStore, empty_registry: []cons
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
-    log.storageOpenFailed(sink, .mcp_configuration, if (version != null and version.? > mcp_configuration.transaction_schema_version) error.VersionUnknown else recovery_error);
+    logSchemaFailure(sink, bytes, version, mcp_configuration.transaction_schema_version, recovery_error);
     if (version) |value| if (value != mcp_configuration.transaction_schema_version) return false;
     try store.quarantine(std.heap.c_allocator, .journal, empty_registry);
     return true;
@@ -381,6 +398,7 @@ test "MCP startup classifies registry and journal together without deleting quar
         generation: ?u64,
         ready: bool = true,
         isolated: bool = true,
+        future_version: bool = false,
         diagnostic: mcp_configuration.RecoveryDiagnostic = .quarantined_credentials_retained,
     };
     for ([_]Case{
@@ -389,8 +407,10 @@ test "MCP startup classifies registry and journal together without deleting quar
         .{ .registry = current, .transaction = "{broken-journal\r\n", .generation = 4 },
         .{ .registry = current, .transaction = journal, .generation = 4 },
         .{ .registry = null, .transaction = "{\"schema_version\":1,\"base_generation\":5,\"target_generation\":6,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}", .generation = null },
-        .{ .registry = "{\"schema_version\":4,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .diagnostic = .unrecognized_format },
-        .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = null, .ready = false, .isolated = false, .diagnostic = .unrecognized_format },
+        .{ .registry = "{\"schema_version\":256,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = 1, .future_version = true },
+        .{ .registry = current, .transaction = "{\"schema_version\":256}", .generation = 4, .future_version = true },
+        .{ .registry = "{\"schema_version\":4,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
+        .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -414,15 +434,16 @@ test "MCP startup classifies registry and journal together without deleting quar
         for (0..2) |boot| {
             var records: log.testing.Records = .{};
             var restored = try prepare(&store, &credentials, records.sink());
+            defer restored.preparation.deinit();
+            if (case.future_version and (!case.isolated or boot == 0))
+                try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "mcp_configuration", .@"error" = "VersionUnknown", .origin = "user" });
             if (!case.isolated) {
                 try std.testing.expectEqual(1, records.count);
-                try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "mcp_configuration", .@"error" = "VersionUnknown", .origin = "user" });
             } else if (boot == 0) {
                 try records.expect(1, .@"storage.quarantined", .warn, .{ .store = "mcp_configuration", .kind = if (case.generation == 1) "registry" else "journal", .origin = "unknown" });
             } else {
                 try records.expect(0, .@"mcp.startup_recovery", .warn, .{ .diagnostic = "quarantined_credentials_retained", .origin = "unknown" });
             }
-            defer restored.preparation.deinit();
             try std.testing.expectEqual(case.diagnostic, restored.preparation.recovery_diagnostic);
             try std.testing.expectEqual(case.generation, restored.preparation.generation());
             try std.testing.expectEqual(if (case.ready) mcp_configuration.StoreHealth.ready else .recovery_required, restored.management_health);
