@@ -804,7 +804,7 @@ desktopVertical: try {
       modelSelection: fixtureModelSelection(await snapshot()),
       expectedSkillCatalogRevision: catalog.revision,
       expectedSkillSelectionRevision: catalog.selectionRevision,
-      approvalMode: "manual",
+      approvalMode: "auto_review",
     });
     assert.equal(created.accepted, true);
     const taskId = created.taskId;
@@ -826,8 +826,11 @@ desktopVertical: try {
           JSON.stringify(result.content),
           /agentcore-vertical-before/,
         );
-        return textSse("log-final", "private-log-sentinel reply");
+        return toolSse("log-review", "bash-1", "Bash", {
+          command: "echo private-log-sentinel > log-review-fixture.txt",
+        });
       },
+      textSse("log-final", "private-log-sentinel reply"),
     );
     const sent = await invokeBridge("metawork.tasks.sendInput", {
       taskId,
@@ -849,6 +852,28 @@ desktopVertical: try {
       "tool Run terminal",
     );
     assert.equal(run.terminal.outcome, "completed");
+    const compact = await invokeBridge("metawork.tasks.compact", {
+      taskId,
+      expectedBindingEpoch: created.bindingEpoch,
+    });
+    assert.equal(compact.accepted, true);
+    await poll(
+      async () => {
+        const task = (
+          await snapshot({ taskId, includeManagement: false })
+        ).tasks.find((t) => t.id === taskId);
+        return (
+          task?.activeOperation == null &&
+          task?.compacts.some(
+            (c) =>
+              c.operationId === compact.operationId &&
+              ["compacted", "no_change"].includes(c.phase),
+          )
+        );
+      },
+      runTimeoutMs,
+      "manual compaction terminal",
+    );
     const log = await stopApplication("Run logging desktop verification");
     const rows = log
       .trimEnd()
@@ -867,11 +892,30 @@ desktopVertical: try {
     assert.equal(started[0].fields.run_id, Number(run.id));
     assert.equal(finished[0].fields.run_id, Number(run.id));
     assert.equal(finished[0].fields.task_id, Number(taskId));
-    assert.equal(finished[0].fields.tool_calls, 1);
+    assert.equal(finished[0].fields.tool_calls, 2);
+    assert.equal(finished[0].fields.permission_asks, 1);
+    assert.equal(finished[0].fields.permission_auto_allowed, 1);
+    for (const [event, expected] of [
+      ["permission.review_finished", { outcome: "allow_once" }],
+      [
+        "permission.answered",
+        { answered_by: "reviewer", choice: "allow_once" },
+      ],
+      ["task.compact_finished", { compact_seq: Number(compact.operationId) }],
+    ]) {
+      const matching = rows.filter(
+        (r) => r.event === event && r.fields.task_id === Number(taskId),
+      );
+      assert.equal(matching.length, 1, event);
+      for (const [key, value] of Object.entries(expected))
+        assert.equal(matching[0].fields[key], value, event);
+      if (event !== "permission.answered")
+        assert.ok(Number.isInteger(matching[0].fields.duration_ms));
+    }
     assert.equal(finished[0].fields.tool_failures, 0);
     await writeFile(process.env.METAWORK_RUN_LOG_EVIDENCE, log);
     process.stdout.write(
-      "Clean desktop Run logged one successful Read and explicit Quit.\n",
+      "Clean desktop session logged Read, automatic Bash approval, manual compaction and Quit.\n",
     );
     break desktopVertical;
   }
@@ -4708,7 +4752,17 @@ function createProvider(
             response.end("synthetic service unavailable");
             return;
           }
-          if (review.evidence.user_intent === "input-review-constraint") {
+          const logReview =
+            process.env.METAWORK_RUN_LOG_EVIDENCE &&
+            review.evidence.user_intent === "private-log-sentinel input";
+          if (logReview) {
+            assert.equal(
+              review.evidence.request.arguments.command,
+              "echo private-log-sentinel > log-review-fixture.txt",
+            );
+          } else if (
+            review.evidence.user_intent === "input-review-constraint"
+          ) {
             inputReviewRequests++;
             assert.equal(
               inputReviewRequests,
@@ -4755,7 +4809,7 @@ function createProvider(
               "current request was automatically reviewed twice",
             );
           }
-          if (!readability) {
+          if (!readability && !logReview) {
             await new Promise((resolve) => {
               releaseReview = resolve;
             });
