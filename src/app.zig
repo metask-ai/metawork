@@ -473,8 +473,9 @@ const App = struct {
                 .management = control_storage.updateManagement(),
                 .transport = self.update_transport.?.transport(),
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
-                .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller },
+                .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
+                .macos = if (builtin.os.tag == .macos) native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version) else null,
             };
             self.updates.?.start(product_identity.automatic_update_checks);
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
@@ -545,6 +546,10 @@ const App = struct {
             .stdout = .ignore,
             .stderr = .ignore,
         });
+        try quitForUpdate(context);
+    }
+    fn quitForUpdate(context: ?*anyopaque) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context.?));
         self.exit_reason = .user_quit;
         if (self.single_instance) |coordinator| coordinator.stopIngress();
         try self.platform.requestExplicitQuit();

@@ -52,6 +52,12 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
       ),
     ),
     executable: "arm64",
+    updateArchivePath: fileURLToPath(
+      new URL(
+        `../zig-out/package/${artifactStem}-macos-arm64.zip`,
+        import.meta.url,
+      ),
+    ),
     targetId: "aarch64-macos",
   });
   assert.equal(
