@@ -859,46 +859,39 @@ desktopVertical: try {
       input: { kind: "text", text: "private-log-sentinel input" },
     });
     if (sent !== null) assert.equal(sent.outcome, "accepted");
-    const run = await poll(
-      async () => {
-        if (provider.error) throw provider.error;
-        const task = (
-          await snapshot({ taskId, includeManagement: false })
-        ).tasks.find((t) => t.id === taskId);
-        return task?.activeOperation === null && task.runs[0]?.terminal
-          ? task.runs[0]
-          : null;
-      },
-      runTimeoutMs,
-      "tool Run terminal",
-    );
-    assert.equal(run.terminal.outcome, "completed");
+    // Observe worker completion through the durable checkpoint. Polling the
+    // Renderer's single snapshot slot during a Run can invalidate its read.
+    const terminalId = (kind) =>
+      poll(
+        async () => {
+          if (provider.error) throw provider.error;
+          const anchor = (await readCheckpointHealth(taskId))?.checkpoint
+            ?.anchor;
+          return anchor?.terminal.kind === kind &&
+            String(anchor.binding_epoch) === bindingEpoch
+            ? String(anchor.terminal.id)
+            : null;
+        },
+        runTimeoutMs,
+        kind + " checkpoint",
+      );
+    const runId = await terminalId("run");
     const compact = await invokeBridge("metawork.tasks.compact", {
       taskId,
       expectedBindingEpoch: bindingEpoch,
     });
     if (compact !== null) assert.equal(compact.accepted, true);
-    const compactTerminal = await poll(
-      async () => {
-        const task = (
-          await snapshot({ taskId, includeManagement: false })
-        ).tasks.find((t) => t.id === taskId);
-        if (!task || task.activeOperation !== null) return null;
-        return task.compacts.find((c) => c.afterRunId === run.id) ?? null;
-      },
-      runTimeoutMs,
-      "manual compaction terminal",
-    );
-    assert.ok(["compacted", "no_change"].includes(compactTerminal.phase));
-    assert.ok(isWireId(compactTerminal.operationId));
-    if (compact !== null)
-      assert.equal(compact.operationId, compactTerminal.operationId);
+    const compactId = await terminalId("compact");
+    if (compact !== null) assert.equal(compact.operationId, compactId);
     const log = await stopApplication("Run logging desktop verification");
     const rows = log
       .trimEnd()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.ok(rows.every((row) => row.level === "info"));
+    assert.deepEqual(
+      rows.filter((r) => r.level !== "info").map((r) => [r.event, r.level]),
+      [],
+    );
     assert.doesNotMatch(
       log,
       /private-log-sentinel|agentcore-vertical-before|fixture\.txt|metawork-agentcore-vertical-fixture-key/,
@@ -908,9 +901,10 @@ desktopVertical: try {
     assert.equal(started.length, 1);
     assert.equal(finished.length, 1);
     assert.equal(started[0].fields.task_id, Number(taskId));
-    assert.equal(started[0].fields.run_id, Number(run.id));
-    assert.equal(finished[0].fields.run_id, Number(run.id));
+    assert.equal(started[0].fields.run_id, Number(runId));
+    assert.equal(finished[0].fields.run_id, Number(runId));
     assert.equal(finished[0].fields.task_id, Number(taskId));
+    assert.equal(finished[0].fields.outcome, "completed");
     assert.equal(finished[0].fields.tool_calls, 2);
     assert.equal(finished[0].fields.permission_asks, 1);
     assert.equal(finished[0].fields.permission_auto_allowed, 1);
@@ -920,10 +914,7 @@ desktopVertical: try {
         "permission.answered",
         { answered_by: "reviewer", choice: "allow_once" },
       ],
-      [
-        "task.compact_finished",
-        { compact_seq: Number(compactTerminal.operationId) },
-      ],
+      ["task.compact_finished", { compact_seq: Number(compactId) }],
     ]) {
       const matching = rows.filter(
         (r) => r.event === event && r.fields.task_id === Number(taskId),
@@ -931,6 +922,10 @@ desktopVertical: try {
       assert.equal(matching.length, 1, event);
       for (const [key, value] of Object.entries(expected))
         assert.equal(matching[0].fields[key], value, event);
+      if (event === "task.compact_finished")
+        assert.ok(
+          ["compacted", "no_change"].includes(matching[0].fields.phase),
+        );
       if (event !== "permission.answered")
         assert.ok(Number.isInteger(matching[0].fields.duration_ms));
     }
@@ -3688,6 +3683,19 @@ async function expectBridgeFailure(command, payload, context) {
 }
 
 async function snapshot(options) {
+  if (process.env.METAWORK_RUN_LOG_EVIDENCE) {
+    // Both clients use the same SDK response file. Let the Renderer finish its
+    // startup or post-mutation reads before the probe requests its setup view.
+    await poll(
+      async () => {
+        const latest = await stat(join(automationDir, "bridge-response.txt"));
+        return Date.now() - latest.mtimeMs >= 500;
+      },
+      commandTimeoutMs,
+      "Renderer setup reads",
+    );
+    options = { ...options, includeManagement: false };
+  }
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await readSnapshot(options);
