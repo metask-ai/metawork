@@ -536,17 +536,16 @@ const Generation = struct {
 
     watch: ?std.Thread = null,
     watch_stop: std.Io.Event = .unset,
-    /// When the process last answered a ping, on the awake clock.
+    /// When the process last answered a ping, on the boot clock (includes suspend).
     answered_ms: std.atomic.Value(i64) = .init(0),
-    /// When it started, on the same clock.
+    /// When it started, on the awake clock used by the restart policy.
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
     spawned_unix_ms: i64 = 0,
 
     fn start(owner: *Owner, number: u32) ?*Generation {
-        const start_ms = now(owner.io);
         var failure: execution_host.StartFailure = .resource_unavailable;
-        const generation = startProcess(owner, number, &failure) orelse {
+        return startProcess(owner, number, &failure) orelse {
             if (owner.options.log_sink) |sink| {
                 const origin: log.Origin = switch (failure) {
                     .link_unavailable, .resource_unavailable => .internal,
@@ -570,15 +569,10 @@ const Generation = struct {
             }
             return null;
         };
-        if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
-            .process_number = number,
-            .pid = generation.host.pid,
-            .startup_ms = now(owner.io) - start_ms,
-        });
-        return generation;
     }
 
     fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
+        const start_ms = now(owner.io);
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
@@ -648,6 +642,11 @@ const Generation = struct {
         }
         self.host.settle = .{ .context = self, .settle_fn = settleReader };
         self.started_ms = now(owner.io);
+        if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
+            .process_number = number,
+            .pid = self.host.pid,
+            .startup_ms = self.started_ms - start_ms,
+        });
         self.reader = std.Thread.spawn(
             .{ .stack_size = channel.io_thread_stack_bytes },
             readerMain,

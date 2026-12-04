@@ -79,11 +79,13 @@ for (const [index, loss] of losses.entries()) {
   const [started] = forProcess("execution.started");
   assert.equal(forProcess("execution.started").length, 1);
   assert.equal(started.level, "info");
+  assert(started.seq < loss.seq);
   assert.equal(started.fields.pid, loss.fields.pid);
   assert(started.fields.startup_ms >= 0);
   const [reaped] = forProcess("execution.reaped");
   assert.equal(forProcess("execution.reaped").length, 1);
   assert.equal(reaped.level, "info");
+  assert(loss.seq < reaped.seq);
   assert.equal(reaped.fields.terminated_by_us, false, JSON.stringify(reaped));
   assert.equal(
     reaped.fields.exit_kind,
