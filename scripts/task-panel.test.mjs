@@ -11421,3 +11421,15 @@ test("stopped, interrupted and failed runs show the last tool group expanded", (
     cleanup();
   }
 });
+
+test("an empty, completely observed change set leaves the reply footer with the answer", () => {
+  const value = run({
+    fileChanges: { observation: "complete", changes: [] },
+    output: { ...run().output, response: "Verified", responseKind: "final" },
+  });
+  const view = render(taskContentElement(task({ runs: [value] })));
+  assert.equal(view.container.querySelector(".run-deliverables"), null);
+  assert.ok(
+    view.container.querySelector('[data-role="assistant"].message-info-bar'),
+  );
+});

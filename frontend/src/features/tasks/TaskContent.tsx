@@ -90,6 +90,7 @@ import {
   type RunReadingPlan,
   type ProcessFold,
   type RunReadingEntry,
+  hasVisibleFileChanges,
 } from "./assistant-output.ts";
 import { formatRunTimestamp } from "./run-presentation.ts";
 import {
@@ -1620,12 +1621,15 @@ const RunExchange = memo(function RunExchange({
           ),
       )
     : -1;
+  const changesVisible =
+    fileChangesEnabled && hasVisibleFileChanges(run.fileChanges);
   let responseInfoAt = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
       if (
         entry.kind === "image" ||
-        (entry.kind === "files" && outputsEnabled) ||
+        (entry.kind === "files" &&
+          ((outputsEnabled && entry.outputs.length > 0) || changesVisible)) ||
         (entry.kind === "video" && videoPreviewLoader)
       )
         responseInfoAt = entry.identity;
@@ -2005,8 +2009,7 @@ const RunExchange = memo(function RunExchange({
         </Message>
       )
     ) : entry.kind === "files" ? (
-      ((outputsEnabled && entry.outputs.length > 0) ||
-        (fileChangesEnabled && run.fileChanges)) && (
+      ((outputsEnabled && entry.outputs.length > 0) || changesVisible) && (
         <Message
           role="assistant"
           key={entry.identity}
@@ -2031,7 +2034,7 @@ const RunExchange = memo(function RunExchange({
                 }
               />
             )}
-            {fileChangesEnabled && run.fileChanges && (
+            {changesVisible && (
               <RunFileChangesSummary
                 fileChanges={run.fileChanges}
                 onReview={(opener) =>

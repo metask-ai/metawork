@@ -648,7 +648,7 @@ export function RunProcess({
                       <>
                         <button
                           type="button"
-                          className="run-process-tool focus-ring"
+                          className="run-process-tool run-process-thought-toggle focus-ring"
                           aria-expanded={expandedToolIds.has(
                             "thought:" + entry.order,
                           )}

@@ -3,6 +3,7 @@ import type {
   AdditionalInputView,
   DeliveredOutputView,
   RunOutput,
+  RunFileChanges,
   RunProcess,
   UiRecord,
   WaitingInputView,
@@ -99,6 +100,15 @@ function maxOrder(current: bigint, value: string | null | undefined) {
   return value && BigInt(value) > current ? BigInt(value) : current;
 }
 
+export function hasVisibleFileChanges(
+  changes: RunFileChanges | null | undefined,
+): changes is RunFileChanges {
+  return (
+    !!changes &&
+    (changes.changes.length > 0 || changes.observation === "incomplete")
+  );
+}
+
 function runPlan(
   run: RunView,
   submissions: readonly ReadingSubmission[],
@@ -136,7 +146,7 @@ function runPlan(
   entries.splice(
     boundary,
     0,
-    ...(outputs.length > 0 || run.fileChanges
+    ...(outputs.length > 0 || hasVisibleFileChanges(run.fileChanges)
       ? [{ kind: "files" as const, identity: `${run.id}:files`, outputs }]
       : []),
     { kind: "supplement", identity: `${run.id}:supplement` },

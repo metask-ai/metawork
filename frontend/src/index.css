@@ -3060,11 +3060,12 @@ summary::-webkit-details-marker {
   justify-content: flex-start;
 }
 .run-process-fold > button > svg {
+  transform: rotate(-90deg);
   width: 14px;
   height: 14px;
 }
 .run-process-fold[data-expanded="true"] > button > svg {
-  transform: rotate(90deg);
+  transform: none;
 }
 .run-deliverables {
   border: 1px solid var(--ui-border);
@@ -3165,7 +3166,10 @@ button.run-process-header:hover {
   transition: transform 140ms ease;
 }
 
-.run-process[data-expanded="true"] .run-process-chevron svg {
+.run-process[data-expanded="true"]
+  > .run-process-header
+  .run-process-chevron
+  svg {
   transform: rotate(180deg);
 }
 
@@ -3178,6 +3182,11 @@ button.run-process-header:hover {
   padding: 0;
   border-top: 1px solid var(--ui-border);
   list-style: none;
+}
+
+.run-process-tools .run-process-thought-toggle {
+  display: flex;
+  align-items: center;
 }
 
 .run-process-tools-status {
