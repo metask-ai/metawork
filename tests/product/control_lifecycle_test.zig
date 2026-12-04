@@ -1167,7 +1167,11 @@ test "Task permission review carries earlier user authorization into a continuat
 
 test "Task permission review submits only once decisions and sanitizes reviewer attribution" {
     for ([_]bool{ false, true }) |denied| {
-        const scenario = try ReviewScenario.init();
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        configuration.run_clock.now_ms_fn = operationLogClock;
+        const scenario = try ReviewScenario.initWithConfiguration(configuration);
         defer scenario.deinit();
         var preparation = try scenario.prepare();
         defer preparation.deinit();
@@ -1180,6 +1184,7 @@ test "Task permission review submits only once decisions and sanitizes reviewer 
         try std.testing.expectEqual(@as(product_task.testing.state_module.UiRecordState, if (denied) .denied else .allowed_once), record.state);
         try std.testing.expectEqualStrings("bounded *** operation", record.reviewReason().?);
         try std.testing.expect(record.redacted);
+        try records.expect(0, .@"permission.answered", .info, .{ .task_id = scenario.task_id, .run_id = preparation.identity.run_id, .answered_by = "reviewer", .choice = if (denied) @as([]const u8, "deny_once") else "allow_once", .tool_namespace = "builtin", .source = "callback" });
         try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 1), commit.calls);
     }
@@ -1198,7 +1203,11 @@ test "Task permission review failures and needs-user retain the original manual 
         .{ .outcome = reviewSuggestion(.needs_user, "Evidence fixture-secret is missing."), .cause = .reviewer_concern },
     }) |case| {
         const outcome = case.outcome;
-        const scenario = try ReviewScenario.init();
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        configuration.run_clock.now_ms_fn = operationLogClock;
+        const scenario = try ReviewScenario.initWithConfiguration(configuration);
         defer scenario.deinit();
         var preparation = try scenario.prepare();
         defer preparation.deinit();
@@ -1222,6 +1231,8 @@ test "Task permission review failures and needs-user retain the original manual 
         try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .allow_once });
         const record = &task.durable.ui_history[0].?;
         try std.testing.expectEqual(.user, record.answered_by.?);
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"permission.answered", .info, .{ .answered_by = "user", .choice = "allow_once", .tool_namespace = "builtin", .source = "callback" });
         try std.testing.expect(record.reviewReason() == null);
         try std.testing.expectEqual(case.cause, record.review.?.cause.?);
         try std.testing.expectEqualStrings(if (outcome == .failure) "failed" else "needs_user", @tagName(record.review.?.outcome));
@@ -4267,7 +4278,10 @@ test "restart recovery revalidates live authority and continues the same Convers
         .max_sessions = 1,
     });
     runtime_live = true;
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
     var second_configuration = productControlConfiguration();
+    second_configuration.log_sink = records.sink();
+    second_configuration.run_clock.now_ms_fn = operationLogClock;
     second_configuration.directories.canonical_user_home = home;
     second_configuration.task_persistence = persistence.capabilityRestored(restart_history);
     second_configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
@@ -4379,6 +4393,8 @@ test "restart recovery revalidates live authority and continues the same Convers
         "\"id\":\"1\"",
         "\"activeOperation\":null",
     );
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"task.recovery_finished", .info, .{ .task_id = task_id, .attempt_seq = 3, .mode = "checkpoint", .outcome = "recovered", .failure = null, .origin = null, .duration_ms = 0 });
     try std.testing.expectEqual(@as(u64, 2), try restored.taskBindingEpoch(task_id));
     try std.testing.expectEqual(@as(u64, 2), restored.testTask(task_id).?.durable.checkpoint.?.anchor.binding_epoch);
     try std.testing.expectEqual(
@@ -8201,6 +8217,10 @@ test "Product Control cancel of a completed Run is an idempotent no-op" {
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
 }
 
+fn operationLogClock(_: ?*anyopaque) ?u64 {
+    return 1000;
+}
+
 test "Product Control manual compact uses the active operation lane and appends history" {
     fake_core.reset();
     const runtime = try createTestComposition(.{
@@ -8212,6 +8232,10 @@ test "Product Control manual compact uses the active operation lane and appends 
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.run_clock.now_ms_fn = operationLogClock;
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -8223,7 +8247,7 @@ test "Product Control manual compact uses the active operation lane and appends 
             .max_runs_per_task = 1,
             .max_compacts_per_task = 2,
         },
-        productControlConfiguration(),
+        configuration,
     );
     defer workbench.deinit();
     try installControlExecution(&workbench);
@@ -8254,6 +8278,8 @@ test "Product Control manual compact uses the active operation lane and appends 
     _ = try workbench.compactTaskAtBinding(task_id, 1);
     try waitTaskSnapshot(&workbench, "\"operationId\":\"3\"", "\"phase\":\"compacted\"");
 
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(0, .@"task.compact_finished", .info, .{ .task_id = task_id, .compact_seq = 1, .phase = "compacted", .origin = null, .cause = null, .before_tokens = 100, .after_tokens = 40, .duration_ms = 0 });
     var storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&storage);
     try std.testing.expect(std.mem.indexOf(
@@ -8358,7 +8384,10 @@ test "compact queue rejection persists a legal terminal record and returns its o
     );
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
     var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.run_clock.now_ms_fn = operationLogClock;
     configuration.task_persistence = persistence.capability();
     const runtime = try createTestComposition(.{
         .worker_count = 1,
@@ -8400,6 +8429,8 @@ test "compact queue rejection persists a legal terminal record and returns its o
 
     const operation_id = try workbench.compactTaskAtBinding(compact_task, 1);
     try std.testing.expectEqual(@as(u64, 1), operation_id);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.compact_finished", .@"error", .{ .task_id = compact_task, .compact_seq = operation_id, .phase = "failed", .cause = "resource_limit", .origin = "internal", .duration_ms = 0 });
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
@@ -13283,7 +13314,10 @@ test "Session pressure never cancels busy work or automatically retries a failed
     const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(storage);
     var history = TaskPersistenceProbe{ .storage = storage };
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.create_rejected" };
     var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.run_clock.now_ms_fn = operationLogClock;
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -13327,6 +13361,7 @@ test "Session pressure never cancels busy work or automatically retries a failed
     task.durable.runs[0].?.input_continuation_pending = false;
     fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
     try std.testing.expectError(error.SessionReleasing, control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control)));
+    try records.expect(2, .@"task.create_rejected", .warn, .{ .workspace_kind = "manual", .reason = "SessionReleasing", .origin = "internal" });
     for (0..5000) |_| {
         control.syncLifecycle();
         if (task.runtime.close_failed) break;

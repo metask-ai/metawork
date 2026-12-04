@@ -4268,7 +4268,29 @@ pub const Runtime = struct {
         }
     }
 
+    fn recordCreateRejected(self: *Runtime, err: Error, kind: std.meta.Tag(TaskWorkspaceRequest), selection: NewTaskModelSelectionInput) void {
+        const sink = self.log_sink orelse return;
+        const anticipated: ?product_log.Origin = switch (err) {
+            error.SessionReleasing, error.SessionReleaseFailed, error.SessionCapacity, error.ExecutionInUse, error.CatalogLoading, error.TaskCapacity, error.ProjectionCapacity => .internal,
+            error.ExecutorShuttingDown, error.HandoffConflict, error.ProjectUnavailable, error.WorkspaceEpochMismatch, error.UnknownWorkspace, error.WorkspaceRemovalInProgress, error.ModelSelectionChanged, error.StaleCatalog => .user,
+            error.InvalidWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .environment,
+            error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.ScheduledTaskPersistenceUnavailable, error.ScheduledTaskPersistenceFailed, error.ScheduledTaskPersistenceOutcomeUnknown, error.CatalogUnavailable => .unknown,
+            error.ExecutionUnavailable => if (std.mem.eql(u8, selection.target.source_id, models_contract.metask_source_id))
+                if (self.metaskGate(self.metaskUse())) |gate| switch (gate) {
+                    .stop => .user,
+                    .catalog_failed => .external_service,
+                    .account_wait => if (self.account_projection.view().cannot_reach) .environment else .internal,
+                    .catalog_loading, .absent, .ready => .internal,
+                } else .internal
+            else
+                .internal,
+            else => null,
+        };
+        sink.record(if (anticipated != null) .warn else .@"error", .@"task.create_rejected", .{ .workspace_kind = kind, .reason = err, .origin = anticipated orelse .internal });
+    }
+
     pub fn createTask(self: *Runtime, input: TaskCreateInput, model_selection: NewTaskModelSelectionInput) Error!u64 {
+        errdefer |err| self.recordCreateRejected(err, .manual, model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4286,6 +4308,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
     ) Error!u64 {
+        errdefer |err| self.recordCreateRejected(err, .manual, model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         return self.createTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, .{ .existing = workspace_id });
@@ -4300,6 +4323,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
     ) Error!u64 {
+        errdefer |err| self.recordCreateRejected(err, std.meta.activeTag(request), model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         try self.validateProject(project_id);
@@ -5122,11 +5146,17 @@ pub const Runtime = struct {
         return self.admitTaskRun(task_id, binding_epoch, input);
     }
 
+    fn recordInputRejected(self: *Runtime, task_id: u64, action: enum { send, edit, retry }, reason: task_runtime.SendInputReason) void {
+        if (self.log_sink) |sink| sink.record(if (reason == .admission_failed or reason == .rewind_position_rejected) .@"error" else .warn, .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = task_runtime.Runtime.inputFailureOrigin(reason) });
+    }
+
     pub fn sendInput(self: *Runtime, operation_id: []const u8, task_id: u64, input: TaskRunInput) Error!SendInputResult {
+        errdefer |err| self.recordInputRejected(task_id, .send, sendInputRejection(err));
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .send, result.reason.?);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         self.receiveTaskInput(task_id, operation_id, input, null) catch |err| {
@@ -5149,10 +5179,12 @@ pub const Runtime = struct {
         run_id: u64,
         input: TaskRunInput,
     ) Error!SendInputResult {
+        errdefer |err| self.recordInputRejected(task_id, .edit, sendInputRejection(err));
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .edit, result.reason.?);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         self.receiveEditedTaskInput(task_id, operation_id, run_id, input) catch |err| {
@@ -5197,12 +5229,14 @@ pub const Runtime = struct {
     }
 
     pub fn retryTaskInput(self: *Runtime, task_id: u64, original: []const u8, operation_id: []const u8) Error!SendInputResult {
+        errdefer |err| self.recordInputRejected(task_id, .retry, sendInputRejection(err));
         if (self.containsKnownCredential(operation_id) or self.containsKnownCredential(original) or
             operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         self.reapTaskInputResources();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len), .reason = .invalid_input };
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .retry, result.reason.?);
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         var ids: [product_attachment.max_files_per_message]u64 = undefined;
         var retried_as: ?task_runtime.Submission = null;
@@ -26913,8 +26947,28 @@ test "Product view search continues across unrelated Product revisions and expir
     try std.testing.expect(changed.value.object.get("searchIndex").?.object.get("stale").?.bool);
 }
 
+test "Product logs task and input admission failures at the caller boundary" {
+    var records: TestRunLog = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    records.only = .@"task.create_rejected";
+    control.task_runtime.next_task_id = std.math.maxInt(u64);
+    try std.testing.expectError(error.TaskIdentityExhausted, control.createTaskInWorkspace(1, 1, try TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }));
+    try records.expect(0, .@"task.create_rejected", .@"error", .{ .workspace_kind = "manual", .reason = "TaskIdentityExhausted", .origin = "internal" });
+    records.only = .@"input.rejected";
+    const input: TaskRunInput = .{ .multimodal = .{ .text = "private-log-sentinel", .attachment_ids = &.{} } };
+    const sent = try control.sendInput("private-log-sentinel", 3, input);
+    try std.testing.expectEqual(.admission_failed, sent.reason.?);
+    try records.expect(1, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "admission_failed", .origin = "internal" });
+    _ = try control.editTaskInput("edit", 3, 7, input);
+    try records.expect(2, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
+    _ = try control.retryTaskInput(3, "absent", "retry");
+    try records.expect(3, .@"input.rejected", .warn, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+}
+
 test "Product view queued recovery failure preserves the shared Session blocker fixture" {
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"input.failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     const index = control.testTask(3).?.input_submissions.items.len;
     _ = try control.task_runtime.receiveInput(3, "pressure-send", .{ .text = "Keep my draft" }, control.taskRuntimeOperationEffects());
@@ -26924,6 +26978,7 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     record.submission.anchor_run_id = null;
     record.submission.after_output_count = 0;
     control.task_runtime.failWaitingInput(3, index, sendInputRejection(error.SessionReleaseFailed), 7);
+    try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .reason = "session_close_failed", .origin = "internal", .blocking_task_id = 7 });
     var output: [96 * 1024]u8 = undefined;
     const encoded = try control.writeViewFixture(&output, .{ .task_id = 3 });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});

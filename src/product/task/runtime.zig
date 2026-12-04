@@ -460,6 +460,11 @@ pub const RunClock = struct {
         return if (self.now_ms_fn) |now_fn| now_fn(self.context) else null;
     }
 
+    fn elapsed(self: RunClock, started_ms: ?u64) ?u64 {
+        const start = started_ms orelse return null;
+        return (self.now() orelse return null) -| start;
+    }
+
     pub fn nowUnixMs(self: RunClock) ?u64 {
         const value = if (self.now_unix_ms_fn) |now_fn|
             now_fn(self.context) orelse return null
@@ -1037,6 +1042,7 @@ pub const PreparedCompact = struct {
                 false,
                 true,
             );
+            self.runtime.recordCompactFinished(self.task.durable.id, compact, task_state.compactTerminalPayload(compact).?);
             compact.terminal_observed = true;
             self.task.runtime.active_operation = .none;
             self.active = false;
@@ -1111,7 +1117,9 @@ pub const PreparedUiResponse = struct {
             return err;
         };
         const review = &self.task.runtime.permission_review;
-        const answered_by = self.task.durable.ui_history[self.history_slot].?.answered_by;
+        const record = &self.task.durable.ui_history[self.history_slot].?;
+        self.runtime.recordPermissionAnswer(self.task.durable.id, record);
+        const answered_by = record.answered_by;
         review.sequence_run_id = self.run_id;
         review.consecutive_denials = if (answered_by == .reviewer and self.response.permission == .deny_once)
             (if (self.previous_review_state.sequence_run_id == self.run_id) self.previous_review_state.consecutive_denials else 0) + 1
@@ -3186,6 +3194,16 @@ pub const Runtime = struct {
         return changed or continuation_changed;
     }
 
+    pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
+        return switch (reason) {
+            .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
+            .models_catalog_failed => .external_service,
+            .workspace_unavailable, .metask_connection_unavailable => .environment,
+            .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
+            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
+        };
+    }
+
     pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, reason: SendInputReason, blocking_task_id: ?u64) void {
         std.debug.assert((reason == .session_close_failed) == (blocking_task_id != null));
         std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
@@ -3196,6 +3214,7 @@ pub const Runtime = struct {
         self.input_failure_changed = true;
         record.reason = reason;
         record.blocking_task_id = blocking_task_id;
+        if (self.log_sink) |sink| sink.record(.@"error", .@"input.failed", .{ .task_id = task_id, .reason = reason, .blocking_task_id = blocking_task_id, .origin = inputFailureOrigin(reason) });
         if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
         self.releaseSubmissionPayload(record);
     }
@@ -3882,6 +3901,28 @@ pub const Runtime = struct {
         };
     }
 
+    fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
+        const sink = self.log_sink orelse return;
+        const origin: ?log.Origin = if (terminal.cause) |cause| switch (cause) {
+            .user_cancel, .account_logout, .session_close, .app_shutdown => .user,
+            .resource_limit, .agent_failure, .dependency_contract_failure => .internal,
+        } else if (terminal.phase == .degraded or terminal.phase == .failed) .unknown else null;
+        sink.record(switch (terminal.phase) {
+            .failed => .@"error",
+            .degraded => .warn,
+            else => .info,
+        }, .@"task.compact_finished", .{
+            .task_id = task_id,
+            .compact_seq = compact.id,
+            .phase = terminal.phase,
+            .cause = terminal.cause,
+            .origin = origin,
+            .before_tokens = terminal.before_context_tokens,
+            .after_tokens = terminal.after_context_tokens,
+            .duration_ms = self.log_clock.elapsed(compact.log_started_ms),
+        });
+    }
+
     pub fn startCompact(
         self: *Runtime,
         task_id: u64,
@@ -3909,6 +3950,7 @@ pub const Runtime = struct {
         task.durable.compacts[slot] = .{
             .id = operation_id,
             .after_run_id = after_run_id,
+            .log_started_ms = if (self.log_sink != null) self.log_clock.now() else null,
             .terminal_diagnostic = diagnostic,
             .redaction_secret = execution.projectedKey(),
         };
@@ -4034,6 +4076,25 @@ pub const Runtime = struct {
         return cancelCompactRecord(self, task, compact, origin, effects);
     }
 
+    fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
+        const sink = self.log_sink orelse return;
+        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled };
+        sink.record(.info, .@"permission.answered", .{
+            .task_id = task_id,
+            .run_id = record.run_id,
+            .answered_by = record.answered_by,
+            .choice = @as(Choice, switch (record.state) {
+                .allowed_once => .allow_once,
+                .allowed_always => .allow_session,
+                .denied => .deny_once,
+                .denied_session => .deny_session,
+                .cancelled => .cancelled,
+            }),
+            .tool_namespace = record.log_namespace,
+            .source = @as(agent.PermissionDecisionSource, .callback),
+        });
+    }
+
     pub fn cancelRun(
         self: *Runtime,
         task_id: u64,
@@ -4062,7 +4123,8 @@ pub const Runtime = struct {
             task.runtime.permission_review.invalidate();
             run_record.terminal_observed = true;
             if (record) |value| switch (pushUiRecord(task, value)) {
-                .inserted, .already_resolved => {},
+                .inserted => self.recordPermissionAnswer(task_id, &value),
+                .already_resolved => {},
                 .identity_collision => {
                     identity_collision = true;
                     failUiRequestIdentityCollision(task, &access, run_id);
@@ -4076,7 +4138,8 @@ pub const Runtime = struct {
         if (!stopping) return continuation_cancelled;
         task.runtime.permission_review.invalidate();
         if (record) |value| switch (pushUiRecord(task, value)) {
-            .inserted, .already_resolved => {},
+            .inserted => self.recordPermissionAnswer(task_id, &value),
+            .already_resolved => {},
             .identity_collision => failUiRequestIdentityCollision(task, &access, run_id),
         };
         task.runtime.cancel_requested = true;
@@ -4285,7 +4348,7 @@ pub const Runtime = struct {
             .origin = result.origin(),
             .sub_reason = result.sub_reason,
             .http_status = result.http_status,
-            .duration_ms = if (observation.started_ms) |start| if (self.log_clock.now()) |end| end -| start else null else null,
+            .duration_ms = self.log_clock.elapsed(observation.started_ms),
             .tool_namespace = observation.tool_namespace,
         });
     }
@@ -4671,7 +4734,8 @@ pub const Runtime = struct {
         if (closeReady(task))
             try startCloseWorker(task, effects.worker.notifier, retrying);
         if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
-            .inserted, .already_resolved => {},
+            .inserted => self.recordPermissionAnswer(task.durable.id, &record),
+            .already_resolved => {},
             .identity_collision => if (observation_access) |*access|
                 failUiRequestIdentityCollision(task, access, record.run_id),
         };
@@ -7907,6 +7971,7 @@ pub const Runtime = struct {
             }
         }
         task.runtime.active_operation = .{ .restore = .{ .id = attempt_id } };
+        job.log_started_ms = if (self.log_sink != null) self.log_clock.now() else null;
         task.runtime.restore_job = job;
         task.runtime.last_restore_failure = null;
         input.executor.enqueue(
@@ -8152,6 +8217,7 @@ pub const Runtime = struct {
                         );
                         if (terminal.exclude_on_product_terminal and compact.coverage == .pending)
                             compact.coverage = .excluded;
+                        self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
                     }
                     task.runtime.active_operation = .none;
@@ -8450,11 +8516,33 @@ pub const Runtime = struct {
         const continued = job.rebind != null and job.rebind.?.phase == .restoring_target and
             task.runtime.executionConst() != null and
             task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
+        const attempt_id = job.attempt.attempt_id;
+        const mode: enum { fresh, checkpoint, rebind } = if (job.rebind != null) .rebind else if (job.attempt.checkpoint != null) .checkpoint else .fresh;
+        const started_ms = job.log_started_ms;
         task.runtime.restore_job = null;
         task.runtime.active_operation = .none;
         if (!job.deinit()) {
             self.recovery_poisoned = true;
             task.runtime.last_restore_failure = .candidate_cleanup_failed;
+        }
+        if (self.log_sink) |sink| {
+            const failure = task.runtime.last_restore_failure;
+            const origin: ?log.Origin = if (failure) |reason| switch (reason) {
+                .cancelled => .user,
+                .checkpoint_io => .environment,
+                .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
+                .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
+            } else null;
+            const outcome: enum { recovered, cancelled, failed } = if (failure == .cancelled) .cancelled else if (failure != null) .failed else .recovered;
+            sink.record(if (outcome == .failed) .@"error" else .info, .@"task.recovery_finished", .{
+                .task_id = task.durable.id,
+                .attempt_seq = attempt_id,
+                .mode = mode,
+                .outcome = outcome,
+                .failure = failure,
+                .origin = origin,
+                .duration_ms = self.log_clock.elapsed(started_ms),
+            });
         }
         if (continuation) |source_id| {
             const source = task_state.findRun(task.durable.runs, source_id) orelse unreachable;
@@ -11959,6 +12047,7 @@ fn fillUiRecord(
     permission: agent.PermissionRequest,
     secrets: []const []const u8,
 ) void {
+    record.log_namespace = permission.tool.namespace;
     if (permission.request_id.len <= task_state.permission_summary_field_capacity) {
         @memcpy(
             record.agent_request_id[0..permission.request_id.len],

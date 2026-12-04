@@ -1304,6 +1304,7 @@ pub const RunRecord = struct {
 };
 
 pub const CompactRecord = struct {
+    log_started_ms: ?u64 = null,
     id: u64,
     coverage: ConversationCoverage = .pending,
     after_run_id: u64,
@@ -1340,6 +1341,7 @@ pub const UiRecord = struct {
     run_id: u64,
     order: u64 = 0,
     kind: UiRecordKind,
+    log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
     answered_by: ?enum { user, reviewer } = null,
     review: ?Review = null,

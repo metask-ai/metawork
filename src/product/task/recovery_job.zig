@@ -388,6 +388,7 @@ pub const State = enum(u8) {
 pub const BindingCommit = enum { not_started, pending, committed, failed, outcome_unknown };
 
 pub const Job = struct {
+    log_started_ms: ?u64 = null,
     allocator: std.mem.Allocator,
     runtime: agent.RuntimePort,
     store: ?*checkpoint_store.FileStore,
