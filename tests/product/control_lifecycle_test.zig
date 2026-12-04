@@ -9639,16 +9639,18 @@ test "fresh attach preserves Product Run and UI request allocation floors" {
         persistence_storage[0..persistence.len],
     );
     defer std.testing.allocator.free(killed_history);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        killed_history,
-        "\"id\":1,\"coverage\":\"pending\"",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        killed_history,
-        "\"ui_history\":[{\"request_id\":1,\"run_id\":1",
-    ) != null);
+    {
+        var saved = try product_task.history.decode(std.testing.allocator, killed_history, product_control.persistenceLimits(.{}, 16));
+        defer saved.deinit();
+        const task = saved.value.tasks[0];
+        try std.testing.expectEqual(@as(u64, 1), task.runs[0].id);
+        try std.testing.expectEqualStrings("pending", task.runs[0].coverage);
+        try std.testing.expectEqual(@as(usize, 1), task.ui_history.len);
+        const receipt = task.ui_history[0];
+        try std.testing.expectEqual(@as(u64, 1), receipt.request_id);
+        try std.testing.expectEqual(task.runs[0].id, receipt.run_id);
+        try std.testing.expect(receipt.after_output_count != null);
+    }
     first.shutdownExecutor();
     first.deinit();
     first_live = false;

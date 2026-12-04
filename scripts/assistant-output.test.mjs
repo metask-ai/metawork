@@ -43,6 +43,32 @@ test("submission anchors interleave ordinary input without fragmenting adjacent 
   assert.deepEqual(readingOrder(out, [input("1", 0)]), ["user:1", [0, 1, 2]]);
 });
 
+test("approval keeps its own output slot when commentary follows before the next tool", () => {
+  const out = output({
+    commentary: ["Before approval", "Before Bash"],
+    responseKind: "final",
+    response: "Done",
+  });
+  const flow = deriveRunReadingFlow(
+    "7",
+    out,
+    [],
+    [],
+    [],
+    [],
+    [{ firstOrder: "2", afterOutputCount: 2 }],
+    [{ requestId: "1", order: "1", afterOutputCount: 1 }],
+  );
+  assert.deepEqual(
+    flow.map((entry) =>
+      entry.kind === "assistant"
+        ? entry.parts.map((part) => part.content)
+        : entry.kind,
+    ),
+    [["Before approval"], "review", ["Before Bash"], "group", ["Done"]],
+  );
+});
+
 test("discarded tails and decreasing anchors cannot reverse user submissions", () => {
   const inputs = [input("1", 1), input("2", 0), input("3", 257)];
   assert.deepEqual(readingOrder(output(), inputs), [
@@ -234,7 +260,7 @@ function flowLabels(flow) {
   );
 }
 function projectedRun(id, overrides = {}) {
-  return withToolSummary({
+  const view = withToolSummary({
     id,
     submission: null,
     phase: "completed",
@@ -247,6 +273,8 @@ function projectedRun(id, overrides = {}) {
     output: output({ response: "done", responseKind: "final" }),
     ...overrides,
   });
+  if (overrides.media) view.fileReferences.media = overrides.media;
+  return view;
 }
 
 test("an accepted image stays before the interjection when later output arrives, without adoption order", () => {
@@ -313,7 +341,7 @@ test("generated media follows its assistant text in streaming and terminal Runs"
   for (const responseKind of ["final", "partial"]) {
     const run = projectedRun("7", {
       output: output({ commentary, response: "Done", responseKind }),
-      tools: [{ fileRefs: previews }],
+      media: previews,
       additionalInputs: [positionedInput("1", 2, "3")],
     });
     assert.deepEqual(
@@ -353,7 +381,7 @@ test("local confirmation keeps its logical position and operation identity besid
     phase: "running",
     terminal: null,
     output: output({ commentary: ["original"] }),
-    tools: [{ fileRefs: [ref] }],
+    media: [ref],
   });
   const task = { runs: [run], inputSubmissions: [] };
   const local = { operationId: "send-1", anchor: localReadingAnchor(task, 0) };
@@ -408,7 +436,7 @@ test("legacy images follow Run text and precede details and old or new continuat
         responseKind: "final",
       }),
       additionalInputs: [input("1", 1)],
-      tools: [{ fileRefs: pictures }],
+      media: pictures,
     });
     const next = projectedRun("8", {
       submission: {
@@ -449,9 +477,7 @@ test("legacy image-only Runs place the image and details before trailing input",
       projectedRun("7", {
         output: output(),
         additionalInputs: [input("1", 0)],
-        tools: [
-          { fileRefs: [{ ...image("old", 0, "1"), presentationAnchor: null }] },
-        ],
+        media: [{ ...image("old", 0, "1"), presentationAnchor: null }],
       }),
     ],
   });
@@ -460,4 +486,45 @@ test("legacy image-only Runs place the image and details before trailing input",
     "supplement",
     "user:1",
   ]);
+});
+
+test("a user interjection stays visible between two completed process folds", () => {
+  const r = projectedRun("7", {
+    output: output({
+      commentary: ["Checking", "Resuming"],
+      response: "Ready",
+      responseKind: "final",
+    }),
+    additionalInputs: [positionedInput("1", 1, "2")],
+  });
+  const segment = (order, anchor) => ({
+    firstOrder: order,
+    lastOrder: order,
+    afterOutputCount: anchor,
+    tools: { read: 1 },
+    firstTool: { kind: "read", target: null },
+    failed: 0,
+    unfinished: 0,
+    thinking: 0,
+    thinkingElapsedMs: "0",
+    running: null,
+    runningCount: 0,
+  });
+  r.process.segments = [segment("1", 1), segment("3", 2)];
+  const { flow } = deriveTaskReadingPlan({ runs: [r], inputSubmissions: [] })
+    .runs[0];
+  assert.deepEqual(
+    flow.map((entry) => entry.kind),
+    ["fold", "input", "fold", "assistant", "supplement"],
+  );
+  assert.deepEqual(
+    flow
+      .filter((entry) => entry.kind === "fold")
+      .map(({ count, last }) => ({ count, last })),
+    [
+      { count: 1, last: false },
+      { count: 1, last: true },
+    ],
+  );
+  assert.equal(flow[3].parts[0].content, "Ready");
 });

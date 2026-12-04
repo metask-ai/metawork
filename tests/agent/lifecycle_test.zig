@@ -5966,7 +5966,7 @@ fn expectMetaWorkProfile(profile: fixture.FakePromptProfile) !void {
     // constraints on Windows builds, then the global instructions guidance and
     // the result guidance on every build.
     const downloads: usize = if (builtin.target.os.tag == .windows) 1 else 0;
-    try std.testing.expectEqual(@as(usize, 2) + downloads + 2, profile.count);
+    try std.testing.expectEqual(@as(usize, 2) + downloads + 3, profile.count);
     try std.testing.expectEqualStrings("metacodes:identity", profile.sectionId(0));
     try std.testing.expectEqualStrings("metacodes:subagent", profile.sectionId(1));
     for (0..2) |i| {
@@ -5998,8 +5998,9 @@ fn expectMetaWorkProfile(profile: fixture.FakePromptProfile) !void {
     try std.testing.expectEqual(wire.PROMPT_OP_ADD, profile.ops[instructions]);
     try std.testing.expectEqual(@as(i64, 1150), profile.orders[instructions]);
     try std.testing.expect(std.mem.indexOf(u8, profile.sectionText(instructions), "~/.metawork/AGENTS.md") != null);
-    // The result guidance: the last ADD, on every platform.
+    // The file delivery and final reply guidance are shared by every platform.
     const outputs = instructions + 1;
+    try std.testing.expectEqualStrings("host:final-reply", profile.sectionId(outputs + 1));
     try std.testing.expectEqualStrings("host:outputs", profile.sectionId(outputs));
     try std.testing.expectEqual(wire.PROMPT_OP_ADD, profile.ops[outputs]);
     try std.testing.expectEqual(@as(i64, 1200), profile.orders[outputs]);

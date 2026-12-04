@@ -1,48 +1,36 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import type {
   RunActivity,
   RunFileChanges,
-  RunToolLog,
+  ProcessToolKind,
+  RunProcess as ProcessView,
+  ThinkingView,
   ToolView,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
-import {
-  useRunTools,
-  type RunToolsCache,
-  type RunToolsLoader,
-} from "./run-tools.ts";
+import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
+import type { ProcessSegment } from "./assistant-output.ts";
+import { processToolKinds } from "../../bridge/contracts.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
-
-/** Where a Run's paged Tool records come from. */
-export type RunToolSource = {
-  loader?: RunToolsLoader;
-  taskId: string;
-  runId: string;
-  securityEpoch?: string;
-  toolLog: RunToolLog;
-  cache?: RunToolsCache;
-};
-
-const emptyExpandedToolIds: ReadonlySet<string> = new Set();
 
 function toolActivityMessage(name: string | null): MessageId | null {
   switch (name) {
-    case "Read":
-    case "Glob":
-    case "Grep":
-    case "WebSearch":
-    case "WebFetch":
+    case "read":
+    case "glob":
+    case "grep":
+    case "web_search":
+    case "web_fetch":
       return "run.activity.inspecting_workspace";
-    case "Write":
-    case "Edit":
+    case "write":
+    case "edit":
       return "run.activity.updating_content";
-    case "Bash":
-    case "BashOutput":
-    case "KillShell":
+    case "bash":
+    case "bash_output":
+    case "kill_shell":
       return "run.activity.running_operation";
     default:
       return null;
@@ -110,17 +98,6 @@ function activityDetail(
     );
   }
   return null;
-}
-
-function toolStateMessage(tool: ToolView): MessageId {
-  switch (tool.state) {
-    case "running":
-      return "inspector.tool.running";
-    case "completed":
-      return "inspector.tool.completed";
-    case "failed":
-      return "inspector.tool.failed";
-  }
 }
 
 function toolDetailAvailable(tool: ToolView): boolean {
@@ -217,6 +194,7 @@ function toolSummary(tool: ToolView): string | null {
   const summary =
     (tool.name === "ViewImage" && tool.progress) ||
     tool.bash?.description ||
+    tool.bash?.command ||
     fileNames ||
     toolPresentationSummary(tool) ||
     tool.progress;
@@ -278,7 +256,7 @@ function ProcessHeader({
   );
 }
 
-function RunElapsed({
+export function RunElapsed({
   elapsedMs,
   receivedAt,
   synchronized,
@@ -308,7 +286,7 @@ function RunElapsed({
   );
 }
 
-function formatElapsedDuration(
+export function formatElapsedDuration(
   locale: I18nValue["locale"],
   seconds: bigint,
 ): string {
@@ -317,12 +295,14 @@ function formatElapsedDuration(
 
 function ProcessTool({
   tool,
+  terminal,
   fileChanges,
   expanded,
   onExpandedChange,
   onReviewFileChanges,
 }: {
   tool: ToolView;
+  terminal: boolean;
   fileChanges: RunFileChanges | null;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
@@ -331,18 +311,29 @@ function ProcessTool({
     opener: HTMLButtonElement,
   ) => void;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const detailId = useId();
   const elapsed = BigInt(tool.elapsedMs);
   const hasDetails = toolDetailAvailable(tool);
   const auditPath = fileMutationAuditPath(tool, fileChanges);
   const summary = toolSummary(tool);
+  const kind = tool.presentation?.kind ?? kindForName(tool.name);
+  const incomplete = terminal && tool.state === "running";
+  const verb = incomplete
+    ? t("process.incomplete")
+    : t(keyFor(kind, tool.state));
+  const failure =
+    tool.state === "failed"
+      ? tool.bash?.result
+        ? t("process.exit", { code: tool.bash.result.exitCode })
+        : tool.errorDetail?.split(/\r?\n/)[0]
+      : null;
   const content = (
     <>
       <span className="run-process-tool-mark" aria-hidden="true" />
       <span className="run-process-tool-label">
-        <span className="run-process-tool-name">{tool.name}</span>
-        {auditPath && onReviewFileChanges ? (
+        <span className="run-process-tool-name">{verb}</span>
+        {auditPath && onReviewFileChanges && !hasDetails ? (
           <button
             type="button"
             className="run-process-tool-audit-link focus-ring"
@@ -360,14 +351,19 @@ function ProcessTool({
         ) : null}
       </span>
       <span className="run-process-tool-meta">
-        <span>{t(toolStateMessage(tool))}</span>
-        {tool.state !== "running" && elapsed > 0n && (
-          <span>
-            {t("inspector.tool.elapsed", {
-              duration: formatInteger(locale, elapsed),
-            })}
-          </span>
-        )}
+        {tool.presentation?.kind === "edit" &&
+          tool.presentation.lineChanges && (
+            <span>
+              +{tool.presentation.lineChanges.added} −
+              {tool.presentation.lineChanges.removed}
+            </span>
+          )}
+        {failure && !expanded && <span>{failure}</span>}
+        {tool.state !== "running" &&
+          elapsed > 0n &&
+          (kind === "bash" || elapsed >= 1000n) && (
+            <span>{durationLabel(elapsed, t)}</span>
+          )}
         {hasDetails && (
           <span className="run-process-tool-chevron" aria-hidden="true">
             <Icon name="chevron" />
@@ -378,14 +374,14 @@ function ProcessTool({
   );
 
   return (
-    <li data-state={tool.state}>
+    <li data-state={incomplete ? "unfinished" : tool.state}>
       {hasDetails ? (
         <button
           type="button"
           className="run-process-tool focus-ring"
           aria-label={t("run.process.toggle_tool", { name: tool.name })}
           aria-expanded={expanded}
-          aria-controls={detailId}
+          aria-controls={expanded ? detailId : undefined}
           onClick={() => onExpandedChange(!expanded)}
         >
           {content}
@@ -398,168 +394,286 @@ function ProcessTool({
   );
 }
 
-export function RunProcess({
+function kindForName(name: string): ProcessToolKind {
+  if (name.startsWith("mcp__")) return "mcp";
+  const normalized = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  return processToolKinds.find((kind) => kind === normalized) ?? "other";
+}
+function keyFor(
+  kind: ProcessToolKind,
+  state: "completed" | "failed" | "running" | "count" | "one",
+): MessageId {
+  return `process.${kind}.${state}`;
+}
+function targetLabel(kind: ProcessToolKind, target: string | null) {
+  if (kind === "web_fetch" && target) {
+    try {
+      return new URL(target).hostname || target;
+    } catch {
+      return target;
+    }
+  }
+  if (kind === "mcp")
+    return target?.replace(/^mcp__/, "").replaceAll("__", " · ");
+  return target;
+}
+function thoughtLabel(ms: string | null, t: I18nValue["t"]) {
+  if (ms === null) return t("process.thought_unknown");
+  return t("process.thought", { time: durationLabel(BigInt(ms), t) });
+}
+function durationLabel(ms: bigint, t: I18nValue["t"]) {
+  const n = ms / 1000n;
+  if (n === 0n) return t("process.less_second");
+  if (n === 1n) return t("process.one_second");
+  return t("process.seconds", { n: String(n) });
+}
+function RunningToolTime({
+  startedAtMs,
+  kind,
+}: {
+  startedAtMs: string;
+  kind: ProcessToolKind;
+}) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = BigInt(now) - BigInt(startedAtMs);
+  if (elapsed < 0n || (kind !== "bash" && elapsed < 1000n)) return null;
+  return (
+    <small className="run-process-elapsed" aria-live="off">
+      {durationLabel(elapsed, t)}
+    </small>
+  );
+}
+function groupTitle(s: ProcessSegment, current: boolean, t: I18nValue["t"]) {
+  const kinds = Object.keys(s.tools) as ProcessToolKind[];
+  const count = Object.values(s.tools).reduce((a, b) => a + b, 0);
+  if (!count) return thoughtLabel(s.thinkingElapsedMs, t);
+  if (current && s.running)
+    return [
+      t(keyFor(s.running.kind, "running")),
+      targetLabel(s.running.kind, s.running.target),
+      s.runningCount > 1 && t("process.parallel", { n: s.runningCount }),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  if (s.failed || s.unfinished || s.runningCount)
+    return [
+      t(count === 1 ? "process.one_call" : "process.calls", { n: count }),
+      s.failed && t("process.failed", { n: s.failed }),
+      s.unfinished && t("process.unfinished", { n: s.unfinished }),
+      s.runningCount && t("process.parallel", { n: s.runningCount }),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  if (count === 1 && s.firstTool?.target)
+    return [
+      t(keyFor(s.firstTool.kind, "completed")),
+      targetLabel(s.firstTool.kind, s.firstTool.target),
+    ].join(" ");
+  if (count === 1) return t("process.one_call");
+  if (kinds.length > 2) return t("process.kinds", { n: kinds.length });
+  return kinds
+    .map((kind) =>
+      t(keyFor(kind, s.tools[kind] === 1 ? "one" : "count"), {
+        n: s.tools[kind]!,
+      }),
+    )
+    .join(" · ");
+}
+function ThinkingText({ entry }: { entry: ThinkingView }) {
+  const { t } = useI18n();
+  return (
+    <>
+      <pre className="run-thinking-text">{entry.text}</pre>
+      {(entry.truncated || entry.transportTruncated) && (
+        <small>{t("process.truncated")}</small>
+      )}
+    </>
+  );
+}
+function LiveThinking({ tail }: { tail: string }) {
+  const { t } = useI18n();
+  const ref = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const node = ref.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [tail]);
+  return (
+    <div className="run-live-thinking">
+      <strong>{t("process.thinking")}</strong>
+      <pre className="run-thinking-text" ref={ref}>
+        {tail}
+      </pre>
+    </div>
+  );
+}
+export function RunStage({
   presentation,
-  toolSource,
+  synchronized,
+  requestingStop,
   reviewingPermission,
-  approvalHistory = null,
-  fileChanges = null,
-  elapsedMs = null,
-  snapshotReceivedAt = null,
-  synchronized = true,
-  requestingStop = false,
-  expanded,
-  onExpandedChange,
-  expandedToolIds = emptyExpandedToolIds,
-  onToolExpandedChange = () => {},
-  onReviewFileChanges,
 }: {
   presentation: RunPresentation;
-  toolSource: RunToolSource;
+  synchronized: boolean;
+  requestingStop: boolean;
   reviewingPermission: boolean;
-  approvalHistory?: ReactNode;
-  fileChanges?: RunFileChanges | null;
-  elapsedMs?: string | null;
-  snapshotReceivedAt?: number | null;
-  synchronized?: boolean;
-  requestingStop?: boolean;
-  expanded: boolean;
-  onExpandedChange: (expanded: boolean) => void;
-  expandedToolIds?: ReadonlySet<string>;
-  onToolExpandedChange?: (toolId: string, expanded: boolean) => void;
-  onReviewFileChanges?: (
-    displayPath: string,
-    opener: HTMLButtonElement,
-  ) => void;
 }) {
-  const { locale, t } = useI18n();
-  const bodyId = useId();
-  // Only the open details read records, and only the pages read are shown.
-  const runTools = useRunTools(
-    toolSource.loader,
-    toolSource.taskId,
-    toolSource.runId,
-    toolSource.securityEpoch,
-    toolSource.toolLog,
-    expanded && presentation.processCanCollapse,
-    presentation.active,
-    toolSource.cache,
-  );
-  if (!presentation.processVisible && !approvalHistory) return null;
-
+  const { t, locale } = useI18n();
   const activity = presentation.activity;
-  const unsynchronized = presentation.active && !synchronized;
-  const stopPending =
-    presentation.active && requestingStop && activity?.kind !== "stopping";
-  const title = unsynchronized
+  if (!activity) return null;
+  const title = !synchronized
     ? t("run.activity.unsynchronized")
-    : stopPending
+    : requestingStop && activity.kind !== "stopping"
       ? t("run.activity.requesting_stop")
-      : activity?.kind === "waiting_user" && reviewingPermission
+      : activity.kind === "waiting_user" && reviewingPermission
         ? t("task.phase.reviewing")
-        : activity
-          ? t(
-              activityMessage(activity, presentation.runningToolName),
-              activity.kind === "executing_tools" && activity.inFlight !== null
-                ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
-                : undefined,
-            )
-          : t("run.process.title");
-  const detail =
-    unsynchronized || stopPending
-      ? null
-      : activity
-        ? activityDetail(activity, locale, t)
-        : null;
-  const collapsible =
-    presentation.processCanCollapse || Boolean(approvalHistory);
-  const showBody = expanded && collapsible;
-
+        : t(
+            activityMessage(activity, presentation.runningToolName),
+            activity.kind === "executing_tools" && activity.inFlight !== null
+              ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
+              : undefined,
+          );
+  return (
+    <section className="run-process run-stage" data-active={synchronized}>
+      <ProcessHeader
+        active={synchronized}
+        title={title}
+        detail={
+          synchronized && !requestingStop && activityDetail(activity, locale, t)
+        }
+        elapsed={null}
+        collapsible={false}
+        expanded={false}
+        controls=""
+        onToggle={() => {}}
+      />
+    </section>
+  );
+}
+export function RunProcess({
+  segment,
+  toolSource,
+  current = false,
+  synchronized = true,
+  terminal = false,
+  live,
+  expanded,
+  onExpandedChange,
+  expandedToolIds,
+  onToolExpandedChange,
+  fileChanges = null,
+  onReviewFileChanges,
+}: {
+  segment: ProcessSegment;
+  toolSource: RunToolSource;
+  current?: boolean;
+  synchronized?: boolean;
+  terminal?: boolean;
+  live?: ProcessView["thinkingLive"];
+  expanded: boolean;
+  onExpandedChange: (open: boolean) => void;
+  expandedToolIds: ReadonlySet<string>;
+  onToolExpandedChange: (id: string, open: boolean) => void;
+  fileChanges?: RunFileChanges | null;
+  onReviewFileChanges?: (path: string, opener: HTMLButtonElement) => void;
+}) {
+  const { t } = useI18n();
+  const bodyId = useId();
+  const onlyLive = !!live && !segment.firstTool && segment.thinking === 1;
+  const { page, retry } = useProcessGroup(
+    toolSource,
+    segment,
+    expanded && !onlyLive,
+  );
+  if (onlyLive) return <LiveThinking tail={live.tail} />;
   return (
     <section
-      className="run-process"
-      data-active={presentation.active && synchronized}
-      data-expanded={showBody}
+      className="run-process run-process-group"
+      data-active={current}
+      data-expanded={expanded}
+      data-first-order={segment.firstOrder}
     >
       <ProcessHeader
-        active={presentation.active && synchronized}
-        title={title}
-        detail={detail}
+        title={groupTitle(segment, current, t)}
+        detail={null}
         elapsed={
-          presentation.active &&
-          elapsedMs !== null &&
-          snapshotReceivedAt !== null ? (
-            <RunElapsed
-              elapsedMs={elapsedMs}
-              receivedAt={snapshotReceivedAt}
-              synchronized={synchronized}
+          current && synchronized && segment.running?.startedAtMs ? (
+            <RunningToolTime
+              startedAtMs={segment.running.startedAtMs}
+              kind={segment.running.kind}
             />
-          ) : !presentation.active && elapsedMs !== null ? (
-            <small className="run-process-elapsed" aria-live="off">
-              {t("run.process.elapsed", {
-                duration: formatElapsedDuration(
-                  locale,
-                  BigInt(elapsedMs) / 1000n,
-                ),
-              })}
-            </small>
           ) : null
         }
-        collapsible={collapsible}
-        expanded={showBody}
+        active={current}
+        collapsible
+        expanded={expanded}
         controls={bodyId}
-        onToggle={() => onExpandedChange(!showBody)}
+        onToggle={() => onExpandedChange(!expanded)}
       />
-      {showBody && (
-        <div className="run-process-body" id={bodyId}>
-          {runTools.tools.length > 0 && (
-            <ul className="run-process-tools">
-              {runTools.tools.map((tool) => (
-                <ProcessTool
-                  key={`tool-${tool.id}`}
-                  tool={tool}
-                  fileChanges={fileChanges}
-                  expanded={expandedToolIds.has(tool.id)}
-                  onExpandedChange={(nextExpanded) =>
-                    onToolExpandedChange(tool.id, nextExpanded)
-                  }
-                  onReviewFileChanges={onReviewFileChanges}
-                />
-              ))}
-            </ul>
-          )}
-          {runTools.status === "loading" && runTools.tools.length === 0 && (
-            <p className="run-process-tools-status" role="status">
-              {t("run.process.tools_loading")}
-            </p>
-          )}
-          {runTools.status === "error" && (
-            <p className="run-process-tools-status" role="alert">
+      {expanded && (
+        <div id={bodyId} className="run-process-body">
+          {!page || page.status === "loading" ? (
+            <p role="status">{t("run.process.tools_loading")}</p>
+          ) : page.status === "error" ? (
+            <p role="alert">
               {t("run.process.tools_failed")}{" "}
-              <button
-                type="button"
-                className="run-process-tools-action"
-                onClick={runTools.retry}
-              >
+              <button type="button" onClick={retry}>
                 {t("run.process.tools_retry")}
               </button>
             </p>
+          ) : (
+            <ul className="run-process-tools">
+              {page.entries.map((entry) =>
+                "id" in entry ? (
+                  <ProcessTool
+                    key={entry.order}
+                    tool={entry}
+                    terminal={terminal}
+                    fileChanges={fileChanges}
+                    expanded={expandedToolIds.has(entry.id)}
+                    onExpandedChange={(open) =>
+                      onToolExpandedChange(entry.id, open)
+                    }
+                    onReviewFileChanges={onReviewFileChanges}
+                  />
+                ) : entry.order === live?.order ? null : (
+                  <li key={entry.order}>
+                    {segment.thinking === 1 && !segment.firstTool ? (
+                      <ThinkingText entry={entry} />
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="run-process-tool run-process-thought-toggle focus-ring"
+                          aria-expanded={expandedToolIds.has(
+                            "thought:" + entry.order,
+                          )}
+                          onClick={() =>
+                            onToolExpandedChange(
+                              "thought:" + entry.order,
+                              !expandedToolIds.has("thought:" + entry.order),
+                            )
+                          }
+                        >
+                          {thoughtLabel(entry.elapsedMs, t)}
+                        </button>
+                        {expandedToolIds.has("thought:" + entry.order) && (
+                          <ThinkingText entry={entry} />
+                        )}
+                      </>
+                    )}
+                  </li>
+                ),
+              )}
+            </ul>
           )}
-          {runTools.hasMore && runTools.status !== "error" && (
-            <button
-              type="button"
-              className="run-process-tools-action"
-              disabled={runTools.status === "loading"}
-              onClick={runTools.loadMore}
-            >
-              {t("run.process.tools_more", {
-                count: formatInteger(locale, runTools.remaining),
-              })}
-            </button>
-          )}
-          {approvalHistory}
         </div>
       )}
+      {live && <LiveThinking tail={live.tail} />}
     </section>
   );
 }

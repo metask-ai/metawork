@@ -215,6 +215,8 @@ pub const State = struct {
     worker_leases: worker_lease.WorkerLeaseSet = .{},
     pending_ui_request_id: u64 = 0,
     pending_ui_order: u64 = 0,
+    /// Captured with pending_ui_order. Only read while its request/order matches.
+    pending_ui_after_output_count: ?u32 = null,
     permission_review: PermissionReviewState = .{},
     active_run_id: u64 = 0,
     active_operation: ActiveOperation = .none,

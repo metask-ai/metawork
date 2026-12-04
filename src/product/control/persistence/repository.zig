@@ -230,7 +230,7 @@ fn vacateOrder(a: std.mem.Allocator, rows: []const codec.Row) !sql.Mutation {
 }
 
 // Parent order is also the inverse physical-delete order.
-const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records" };
+const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_thinking", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records" };
 
 pub const Prepared = struct {
     failure_cause: ?anyerror = null,

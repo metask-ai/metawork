@@ -1,5 +1,5 @@
 import {
-  decodeRunToolsPage,
+  decodeRunProcessPage,
   decodeWorkbenchSnapshot,
 } from "../../frontend/src/bridge/decode-contracts.ts";
 import { productViewFixture } from "./product-view-fixture.mjs";
@@ -7,9 +7,9 @@ import { initialViewScope } from "../../frontend/src/bridge/contracts.ts";
 
 const wireFields = { deriveTaskActions: false };
 
-/** Decodes listed Tool records the way a page of `metawork.tasks.tools` is. */
+/** Decodes listed Tool records the way a page of `metawork.tasks.process` is. */
 export function decodeRunToolsFixture(tools) {
-  return decodeRunToolsPage(
+  return decodeRunProcessPage(
     {
       generation: "1",
       requestId: "1",
@@ -17,11 +17,11 @@ export function decodeRunToolsFixture(tools) {
       securityEpoch: "1",
       revision: "1",
       total: String(tools.length),
-      tools,
+      entries: tools,
       nextAfterOrder: null,
     },
     "0",
-  ).tools;
+  ).entries;
 }
 
 // The aggregate fixture keeps its own Run shape: records listed as `tools`
@@ -30,6 +30,8 @@ function restoreRun(decoded, source) {
   const run = { ...decoded };
   if (!source) return run;
   if (!("fileReferences" in source)) delete run.fileReferences;
+  if ("process" in source) run.process = source.process;
+  else delete run.process;
   if ("toolLog" in source) run.toolLog = source.toolLog;
   else delete run.toolLog;
   if ("tools" in source) run.tools = decodeRunToolsFixture(source.tools);

@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "after_output_count", .version = 18 },
     .{ .column = "model_error_json", .version = 2 },
     .{ .column = "conversation_position", .version = 10 },
     .{ .column = "superseded_by_run_id", .version = 10 },
@@ -105,6 +106,37 @@ fn insertAtVersion(
         } });
     }
     try std.testing.expectEqual(sql.MutationOutcome.committed, database.mutate(mutations.items));
+}
+
+test "v17 tool anchors stay unknown and new process rows round trip" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temp.dir);
+    const state = try history.fixture(a);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..17]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 17);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const run = &state.tasks[0].runs[0];
+    try std.testing.expect(run.tools[0].after_output_count == null);
+    var blocks = [_]history.wire.ThinkingWire{.{ .order = run.next_activity_order, .after_output_count = 0, .text = "sanitized ***", .bytes = 16, .elapsed_ms = 27, .redacted = true, .truncated = false }};
+    run.next_activity_order += 1;
+    run.thinking = &blocks;
+    run.tools[0].after_output_count = 0;
+    var tx = try repo.prepare(state, .{}, @splat(1));
+    defer tx.deinit();
+    try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    try expectSame(a, db.capability(), state);
 }
 
 test "handoff headers migrate without inventing links and persist with the local task" {
@@ -1151,7 +1183,7 @@ test "history schema creates every business table without bootstrapping business
     defer database.destroy() catch unreachable;
     try std.testing.expectEqual(schema.migrations.len, database.schemaVersion());
     for ([_][]const u8{
-        "history_state", "workspaces", "tasks", "runs", "run_tools", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records",
+        "history_state", "workspaces", "tasks", "runs", "run_tools", "run_thinking", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records",
     }) |name| {
         const query = try std.fmt.allocPrint(std.testing.allocator, "SELECT COUNT(*) FROM {s}", .{name});
         defer std.testing.allocator.free(query);

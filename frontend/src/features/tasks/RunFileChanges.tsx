@@ -4,6 +4,8 @@ import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 
+import { hasVisibleFileChanges } from "./assistant-output.ts";
+
 export function RunFileChangesSummary({
   fileChanges,
   onReview,
@@ -15,11 +17,7 @@ export function RunFileChangesSummary({
   const uniqueFiles = new Set(
     fileChanges.changes.map((change) => change.displayPath),
   ).size;
-  if (
-    fileChanges.changes.length === 0 &&
-    fileChanges.observation !== "incomplete"
-  )
-    return null;
+  if (!hasVisibleFileChanges(fileChanges)) return null;
 
   const fileCount = formatInteger(locale, BigInt(uniqueFiles));
   const fileCountMessage = t(

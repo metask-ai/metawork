@@ -123,6 +123,8 @@ pub const FileChangeDiffEffects = struct {
     }
 };
 pub const EventEffects = struct {
+    now_ms: ?u64 = null,
+    unix_ms: ?u64 = null,
     text: TextProjection,
     file_change_diff: FileChangeDiffEffects,
     max_assistant_message_bytes: usize,
@@ -1284,6 +1286,7 @@ pub const RecoverySync = struct {
 };
 
 pub const LifecycleEffects = struct {
+    now_ms: ?u64 = null,
     events: EventDrainStatus,
     /// Only after admission is closed and both executors have joined. The
     /// existing close owner joins and consumes each rebind close exactly once.
@@ -1358,12 +1361,12 @@ pub const ProjectionEffects = struct {
     }
 };
 
-pub const ToolPageState = enum { ready, missing };
+pub const ProcessPageState = enum { ready, missing };
 
 /// One page of a Run's Tool records. `json` is the encoded array inside the
 /// caller's output; `next_after_order` continues the read when not null.
-pub const ToolPage = struct {
-    state: ToolPageState,
+pub const ProcessPage = struct {
+    state: ProcessPageState,
     json: []const u8 = "[]",
     revision: u64 = 0,
     total: u64 = 0,
@@ -1432,6 +1435,10 @@ const EventContext = struct {
 
     fn projection(self: *EventContext) EventProjection {
         return EventProjection{
+            .allocator = self.runtime.allocator,
+            .now_ms = self.effects.now_ms,
+            .unix_ms = self.effects.unix_ms,
+            .free_text_fn = freeEventText,
             .context = self,
             .max_assistant_message_bytes = self.effects.max_assistant_message_bytes,
             .max_commentary_segments_per_run = self.effects.max_commentary_segments_per_run,
@@ -2682,7 +2689,7 @@ pub const Runtime = struct {
         errdefer deinitRunInput(self, effects.release, &safe);
         try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
         errdefer effects.text.releaseBytes(task_state.additional_input_projection_bytes);
-        var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = try task.durable.takePresentationOrder() };
+        var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = null };
         @memcpy(submission.operation_id[0..operation_id.len], operation_id);
         for (task.durable.runs) |entry| if (entry) |run| {
             if (run.id > (submission.anchor_run_id orelse 0)) {
@@ -2690,8 +2697,13 @@ pub const Runtime = struct {
                 submission.after_output_count = run.outputPartCount();
             }
         };
+        submission.presentation_order = if (submission.anchor_run_id) |id|
+            try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?)
+        else
+            try task.durable.takePresentationOrder();
         if (retired) |index| {
             var previous = task.input_submissions.orderedRemove(index);
+            invalidateSubmissionBoundary(task, previous.submission);
             self.releaseSubmissionPayload(&previous);
             self.releaseRetryInput(task_id, &previous, effects.release);
             deinitRunInput(self, effects.release, &previous.input);
@@ -3175,6 +3187,13 @@ pub const Runtime = struct {
         return changed;
     }
 
+    fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submission) void {
+        if (submission.anchor_run_id) |id| if (task_state.findRun(task.durable.runs, id)) |run| {
+            run.process_state_revision +%= 1;
+            run.noteProjectionChange();
+        };
+    }
+
     /// An edited message takes the place of every turn after it, so the
     /// messages the user had queued behind those turns were written for a
     /// Conversation that is about to go away. They leave the record outright
@@ -3193,6 +3212,7 @@ pub const Runtime = struct {
             if (index == keep) continue;
             if (task.input_submissions.items[index].state != .waiting) continue;
             var record = task.input_submissions.orderedRemove(index);
+            invalidateSubmissionBoundary(task, record.submission);
             self.releaseSubmissionPayload(&record);
             self.releaseRetryInput(task_id, &record, effects);
             deinitRunInput(self, effects, &record.input);
@@ -3277,6 +3297,7 @@ pub const Runtime = struct {
                 if (additional.id == id) additional.submission = record.submission;
             };
         } else {
+            invalidateSubmissionBoundary(task, record.submission);
             run.submission = record.submission;
             // Messages accepted before the first Run existed keep their
             // relative position after this root and before its first output.
@@ -3285,6 +3306,7 @@ pub const Runtime = struct {
                 if (later.submission.anchor_run_id == null) {
                     later.submission.anchor_run_id = run_id;
                     later.submission.after_output_count = 0;
+                    invalidateSubmissionBoundary(task, later.submission);
                 }
             }
         }
@@ -7336,6 +7358,7 @@ pub const Runtime = struct {
                 .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
                 .catalog = effects.catalog,
+                .scratch = self.allocator,
                 .pending_ui = .{
                     .context = &pending_ui_context,
                     .write_fn = writePendingUiProjection,
@@ -7487,13 +7510,10 @@ pub const Runtime = struct {
         return .{ .start = start, .end = end, .next_before_run_id = if (older) oldest_shown else null };
     }
 
-    /// Writes the Tool records of one projected Run after `after_order`, in
-    /// activity order, as a JSON array into `output`. The page stops before a
-    /// record that would overflow `output`, or once `source_budget` source
-    /// bytes were formatted, and always carries a remaining record: one that
-    /// cannot fit alone is sent with its progress, content and then input left
-    /// out and is marked as cut for transport. Storage never changes.
-    pub fn writeToolPage(
+    /// Writes tools and thinking after the cursor in activity order. Stop at
+    /// the source budget or the output limit. A single oversized entry omits
+    /// its text fields and carries a transport truncation flag for the reader.
+    pub fn writeProcessPage(
         self: *const Runtime,
         allocator: std.mem.Allocator,
         output: []u8,
@@ -7502,29 +7522,12 @@ pub const Runtime = struct {
         run_id: u64,
         after_order: u64,
         source_budget: usize,
-    ) task_view.Error!ToolPage {
+    ) task_view.Error!ProcessPage {
         const task = self.findConst(task_id) orelse return .{ .state = .missing };
         const run = task_state.findRun(task.durable.runs, run_id) orelse return .{ .state = .missing };
         if (!task_policy.runProjected(task, run)) return .{ .state = .missing };
-        var indices: std.ArrayList(usize) = .empty;
-        defer indices.deinit(allocator);
-        var total: u64 = 0;
-        for (run.tools, 0..) |entry, index| {
-            const tool = entry orelse continue;
-            total += 1;
-            if (tool.order > after_order) try indices.append(allocator, index);
-        }
-        // Slots follow creation order, except history written while receipts
-        // could still displace records; sort only when the order is broken.
-        const ByOrder = struct {
-            tools: []const ?task_state.ToolView,
-            fn lessThan(context: @This(), left: usize, right: usize) bool {
-                return context.tools[left].?.order < context.tools[right].?.order;
-            }
-        };
-        const by_order: ByOrder = .{ .tools = run.tools };
-        if (!std.sort.isSorted(usize, indices.items, by_order, ByOrder.lessThan))
-            std.mem.sort(usize, indices.items, by_order, ByOrder.lessThan);
+        var entries = try task_view.ProcessEntry.collect(allocator, run, null);
+        defer entries.deinit(allocator);
         if (output.len < 2) return error.SnapshotTooLarge;
         // Reserve the closing bracket so a full page always closes.
         var writer = std.Io.Writer.fixed(output[0 .. output.len - 1]);
@@ -7532,9 +7535,9 @@ pub const Runtime = struct {
         var written: usize = 0;
         var source_bytes: usize = 0;
         var next_after_order: ?u64 = null;
-        for (indices.items, 0..) |index, position| {
-            const tool = &run.tools[index].?;
-            const previous_order = if (position != 0) run.tools[indices.items[position - 1]].?.order else after_order;
+        var previous_order = after_order;
+        for (entries.items) |entry| {
+            if (entry.order() <= after_order) continue;
             if (written != 0 and source_bytes >= source_budget) {
                 next_after_order = previous_order;
                 break;
@@ -7542,7 +7545,12 @@ pub const Runtime = struct {
             const mark = writer.end;
             const fitted = fitted: {
                 if (written != 0) writer.writeByte(',') catch break :fitted false;
-                task_view.writeToolPageEntry(&writer, text, tool, false) catch |err| switch (err) {
+                const result = switch (entry) {
+                    .tool => |tool| task_view.writeToolPageEntry(&writer, text, tool, false),
+                    .thinking => |block| task_view.writeThinking(&writer, text, block, false),
+                    .boundary => unreachable,
+                };
+                result catch |err| switch (err) {
                     error.SnapshotTooLarge => break :fitted false,
                     else => return err,
                 };
@@ -7554,17 +7562,26 @@ pub const Runtime = struct {
                     next_after_order = previous_order;
                     break;
                 }
-                try writeTransportCutToolEntry(&writer, text, tool);
+                switch (entry) {
+                    .tool => |tool| try writeTransportCutToolEntry(&writer, text, tool),
+                    .thinking => |block| try task_view.writeThinking(&writer, text, block, true),
+                    .boundary => unreachable,
+                }
             }
             written += 1;
-            source_bytes += toolSourceBytes(tool);
+            previous_order = entry.order();
+            source_bytes += switch (entry) {
+                .tool => |tool| toolSourceBytes(tool),
+                .thinking => |block| block.visible().len,
+                .boundary => unreachable,
+            };
         }
         output[writer.end] = ']';
         return .{
             .state = .ready,
             .json = output[0 .. writer.end + 1],
-            .revision = run.tool_revision,
-            .total = total,
+            .revision = run.processRevision(),
+            .total = entries.items.len,
             .next_after_order = next_after_order,
         };
     }
@@ -7596,6 +7613,7 @@ pub const Runtime = struct {
                 effects.now_ms,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+                self.allocator,
                 self.allocator,
             );
         }
@@ -7644,6 +7662,7 @@ pub const Runtime = struct {
             .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
             .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
             .catalog = effects.catalog,
+            .scratch = self.allocator,
             .pending_ui = .{ .context = &pending_ui_context, .write_fn = writePendingUiProjection },
             .run_start = start,
             .run_end = end,
@@ -8219,12 +8238,18 @@ pub const Runtime = struct {
             };
             const pending_request_id = if (pending) |value| value.request_id else 0;
             if (task.runtime.pending_ui_request_id != pending_request_id) {
+                if (task.runtime.pending_ui_order != 0) {
+                    if (task_state.findRun(task.durable.runs, task.runtime.active_run_id)) |previous_run|
+                        previous_run.noteProcessBoundary();
+                }
                 task.runtime.pending_ui_request_id = pending_request_id;
                 task.runtime.pending_ui_order = 0;
                 if (pending) |observation| {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
                         pending_run.permission_asks +|= 1;
+                        pending_run.noteProcessBoundary();
                         task.runtime.pending_ui_order = takeActivityOrder(pending_run);
+                        task.runtime.pending_ui_after_output_count = pending_run.outputPartCount();
                     }
                 }
                 result.changed = true;
@@ -9484,6 +9509,8 @@ fn redactTaskProjection(
             _ = effects.redact(record.operation_id[0..record.operation_id_len], credential);
             if (record.submission) |*submission| _ = effects.redact(submission.operation_id[0..submission.operation_id_len], credential);
         };
+        for (run.thinking.items) |*block|
+            block.redacted = effects.redact(block.text.list.items, credential) or block.redacted;
         run.assistant_redacted = effects.redact(
             run.assistant.list.items,
             credential,
@@ -9659,11 +9686,27 @@ fn writePendingUiProjection(
     ) catch |err| return err;
 }
 
+// Inline media and submitted messages have a Task-wide presentation identity.
+// Reserve their position in both clocks so they also delimit Run process segments.
+fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+    task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
+    const order = try task.durable.takePresentationOrder();
+    run.next_activity_order = order + 1;
+    run.noteProcessBoundary();
+    return order;
+}
+
 fn takeActivityOrder(run: *task_state.RunRecord) u64 {
     const order = run.next_activity_order;
     std.debug.assert(order != std.math.maxInt(u64));
     run.next_activity_order += 1;
     return order;
+}
+
+fn freeEventText(raw_context: *anyopaque, target: *task_state.TrackedText) void {
+    const context: *EventContext = @ptrCast(@alignCast(raw_context));
+    context.effects.text.releaseBytes(target.list.capacity);
+    target.list.deinit(context.runtime.allocator);
 }
 
 fn appendEventAssistant(
@@ -10086,7 +10129,7 @@ fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView,
                 const source = for (task.durable.runs) |*entry| {
                     if (entry.*) |*run| if (run.generation == run_generation) break run;
                 } else return error.ToolCapacity;
-                owned.presentation_anchor = .{ .after_output_count = source.outputPartCount(), .presentation_order = task.durable.takePresentationOrder() catch return error.ToolCapacity };
+                owned.presentation_anchor = .{ .after_output_count = source.outputPartCount(), .presentation_order = takeRunPresentationOrder(task, source) catch return error.ToolCapacity };
             }
         }
         candidate.file_refs.?[index] = owned;
@@ -12222,6 +12265,7 @@ fn pushUiRecord(
         task.runtime.pending_ui_order != 0)
     {
         stored.order = task.runtime.pending_ui_order;
+        stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
     } else {
@@ -12229,7 +12273,9 @@ fn pushUiRecord(
             task.durable.runs,
             stored.run_id,
         ) orelse unreachable;
+        run_record.noteProcessBoundary();
         stored.order = takeActivityOrder(run_record);
+        stored.after_output_count = run_record.outputPartCount();
     }
     task.durable.ui_history[task.durable.ui_history_next] = stored;
     task.durable.ui_history_next += 1;
@@ -12323,6 +12369,9 @@ fn deinitRun(
         effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
     };
     self.allocator.free(run.additional_inputs);
+    for (run.thinking.items) |*block| releaseTrackedText(self, effects, &block.text);
+    run.thinking.deinit(self.allocator);
+    run.in_flight.deinit(self.allocator);
     releaseTrackedText(self, effects, &run.assistant);
     releaseTrackedText(self, effects, &run.output_segment);
     releaseTrackedText(self, effects, &run.output_continued);
@@ -13802,6 +13851,7 @@ test "generated image acceptance shares submission order and refresh preserves i
     var runs = [_]?task_state.RunRecord{.{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} }};
     const task = runtime.find(1).?;
     task.durable.runs = &runs;
+    const revision_before_input = runs[0].?.processRevision();
     const before = try runtime.receiveInput(1, "before", .{ .text = "first" }, projection.effects());
     var context: EventContext = .{ .runtime = &runtime, .effects = .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 } };
     var tool: task_state.ToolView = .{ .route_digest = @splat(0), .id = @constCast("tool"), .order = 100, .name = @constCast("image"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed, .file_refs = null };
@@ -13814,7 +13864,10 @@ test "generated image acceptance shares submission order and refresh preserves i
     // References are allocated for their count, not for the per-tool ceiling.
     try std.testing.expectEqual(@as(usize, 1), tool.file_refs.?.len);
     const original = tool.file_refs.?[0].?.presentation_anchor.?;
+    try std.testing.expect(runs[0].?.processRevision() > revision_before_input);
+    const image_revision = runs[0].?.processRevision();
     const after = try runtime.receiveInput(1, "after", .{ .text = "make blue" }, projection.effects());
+    try std.testing.expect(runs[0].?.processRevision() > image_revision);
     try std.testing.expect(before.presentation_order.? < original.presentation_order);
     try std.testing.expect(original.presentation_order < after.presentation_order.?);
     runs[0].?.commentary_count = 2;

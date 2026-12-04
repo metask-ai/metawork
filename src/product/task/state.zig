@@ -341,7 +341,31 @@ pub const FileChangeView = struct {
     redacted: bool = false,
 };
 
+pub const thinking_block_limit = 256 * 1024;
+pub const thinking_run_limit = 1024 * 1024;
+
+pub const ThinkingBlock = struct {
+    order: u64,
+    after_output_count: u32,
+    segment_index: ?u32 = null,
+    started_at_ms: ?u64 = null,
+    started_monotonic_ms: ?u64 = null,
+    last_chunk_ms: ?u64 = null,
+    elapsed_ms: ?u64 = null,
+    text: TrackedText = .{},
+    // Core withdraws original bytes, including credentials and omitted bytes.
+    bytes: u64 = 0,
+    redacted: bool = false,
+    truncated: bool = false,
+
+    pub fn visible(self: *const ThinkingBlock) []const u8 {
+        return self.text.list.items[0..self.text.committed_len];
+    }
+};
+
 pub const ToolView = struct {
+    after_output_count: ?u32 = null,
+    started_at_ms: ?u64 = null,
     /// One-way correlation key for Agent event correlation. The raw tool ID is
     /// never retained in product history.
     route_digest: [tool_route_digest_bytes]u8,
@@ -1126,6 +1150,13 @@ pub const RunRecord = struct {
     /// Advances whenever a Tool record of this Run is created or changes, so a
     /// paged read of the records can tell it is stale. Runtime-only.
     tool_revision: u64 = 0,
+    process_state_revision: u64 = 0,
+    thinking: std.ArrayList(ThinkingBlock) = .empty,
+    thinking_open: bool = false,
+    thinking_capacity: usize = 0,
+    segment_index: ?u32 = null,
+    in_flight: std.ArrayList([tool_route_digest_bytes]u8) = .empty,
+
     /// Never encoded in history or reconstructed from a checkpoint.
     image_execution: ?OwnedImageExecution = null,
     video_execution: ?OwnedVideoExecution = null,
@@ -1268,6 +1299,35 @@ pub const RunRecord = struct {
     pending_termination: std.atomic.Value(PendingInterruption) = .init(.none),
     checkpoint: CheckpointPostprocess = .{},
 
+    pub fn processRevision(self: *const RunRecord) u64 {
+        return self.tool_revision +% self.process_state_revision;
+    }
+
+    pub fn finishThinking(self: *RunRecord) bool {
+        if (!self.thinking_open) return false;
+        const block = &self.thinking.items[self.thinking.items.len - 1];
+        if (block.last_chunk_ms) |end| if (block.started_monotonic_ms) |start| {
+            block.elapsed_ms = end -| start;
+        };
+        // Never publish a possibly sensitive suffix that stopped mid-credential.
+        if (block.text.committed_len != block.text.list.items.len) {
+            const suffix = block.text.list.items[block.text.committed_len..];
+            const marker_len = @min(3, suffix.len);
+            @memset(suffix[0..marker_len], '*');
+            block.text.committed_len += marker_len;
+            block.text.list.shrinkRetainingCapacity(block.text.committed_len);
+            block.redacted = true;
+        }
+        self.thinking_open = false;
+        self.process_state_revision +%= 1;
+        return true;
+    }
+
+    pub fn noteProcessBoundary(self: *RunRecord) void {
+        if (!self.finishThinking()) self.process_state_revision +%= 1;
+        self.noteProjectionChange();
+    }
+
     /// Main-thread observable changes only. Zero is a permanent exhausted
     /// identity, never an ABA restart; the projection writer fails closed.
     pub fn noteProjectionChange(self: *RunRecord) void {
@@ -1296,7 +1356,7 @@ pub const RunRecord = struct {
     /// while a credential-sensitive suffix is withheld.
     pub fn outputPartCount(self: *const RunRecord) u32 {
         const tail = self.assistant_output_kind != null or
-            self.output_continued.committed_len != 0 or
+            self.output_continued.list.items.len != 0 or
             self.output_segment.committed_len != 0 or self.provisionalRedacted() or
             (!self.output_segment_open and self.output_segment.list.items.len != 0);
         return @intCast(self.commentary_count + @intFromBool(tail));
@@ -1340,6 +1400,7 @@ pub const UiRecord = struct {
     request_id: u64,
     run_id: u64,
     order: u64 = 0,
+    after_output_count: ?u32 = null,
     kind: UiRecordKind,
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
@@ -1968,6 +2029,7 @@ pub fn finalizeMarkedTerminalRunAfterEventDrain(
         run.output_segment_redacted = false;
         run.output_continued_redacted = false;
     }
+    _ = run.finishThinking();
     freezeRunElapsedMs(run, finished_at_ms);
     if (terminalPayload(run).?.exclude_on_product_terminal and run.coverage == .pending)
         excludeRunFromConversation(task, run);
@@ -2027,6 +2089,10 @@ pub const TextProjectionResult = struct {
 /// credential sanitizer. Task state owns event semantics; this capability only
 /// performs memory mechanics and never retains Task, Run, or Agent values.
 pub const EventProjection = struct {
+    allocator: std.mem.Allocator,
+    unix_ms: ?u64,
+    now_ms: ?u64,
+    free_text_fn: *const fn (*anyopaque, *TrackedText) void,
     context: *anyopaque,
     retain_generated_media_fn: *const fn (*anyopaque, *RunRecord, []const u8, []const u8, u64, GeneratedMedia) EventProjectionError!*ToolView,
     record_output_fn: ?*const fn (*anyopaque, *RunRecord, *const agent.FileDeliveryReceipt) EventProjectionError!void = null,
@@ -2350,9 +2416,13 @@ pub fn applyEvent(
         },
         else => {},
     };
+    switch (event) {
+        .text_chunk, .output_segment_begin, .output_segment_end, .tool_start, .input_adopted => _ = run.finishThinking(),
+        else => {},
+    }
     var durable_boundary = false;
     switch (event) {
-        .prompt_manifest, .model_error, .thinking_discarded => return .unchanged,
+        .prompt_manifest, .model_error => return .unchanged,
         .goal_updated => return .unknown,
         .input_adopted => |input| {
             var found = false;
@@ -2366,13 +2436,39 @@ pub fn applyEvent(
                 record.state = .adopted;
                 record.order = run.next_activity_order;
                 run.next_activity_order += 1;
+                run.process_state_revision +%= 1;
                 found = true;
                 break;
             };
             if (!found) return error.InvalidInputRecord;
             durable_boundary = true;
         },
-        .thinking_chunk => |text| return if (text.len == 0) .unchanged else observeModelActivity(run, .thinking),
+        .thinking_chunk => |text| {
+            if (text.len == 0) return .unchanged;
+            const previous_revision = run.process_state_revision;
+            try appendThinking(projection, run, text);
+            const activity = observeModelActivity(run, .thinking);
+            if (previous_revision == run.process_state_revision) return activity;
+        },
+        .thinking_discarded => |withdrawn| {
+            // The ABI names all chunks of this attempt. Validate before mutation.
+            var bytes: u64 = 0;
+            for (run.thinking.items) |block| {
+                if (block.segment_index == withdrawn.index) bytes += block.bytes;
+            }
+            if (bytes != withdrawn.bytes) _ = recordEventProjectionFailure(run);
+            var i = run.thinking.items.len;
+            while (i != 0) {
+                i -= 1;
+                if (run.thinking.items[i].segment_index != withdrawn.index) continue;
+                if (i + 1 == run.thinking.items.len) run.thinking_open = false;
+                var block = run.thinking.orderedRemove(i);
+                run.thinking_capacity -= block.text.list.capacity;
+                projection.free_text_fn(projection.context, &block.text);
+            }
+            run.process_state_revision +%= 1;
+            durable_boundary = true;
+        },
         .text_chunk => |text| {
             if (run.output_segment_open) {
                 if (!run.output_segment_incomplete and !run.output_continued_incomplete) {
@@ -2408,6 +2504,10 @@ pub fn applyEvent(
                 tool_event.name,
                 tool_event.input,
             );
+            if (tool.after_output_count == null) {
+                tool.after_output_count = run.outputPartCount();
+                tool.started_at_ms = projection.unix_ms;
+            }
             tool.state = .running;
             run.tool_revision +%= 1;
             checkCoreToolCount(run);
@@ -2518,6 +2618,9 @@ pub fn applyEvent(
             const in_flight = std.math.cast(u32, state.in_flight_tools.len) orelse {
                 return degradeCoreActivity(run);
             };
+            try run.in_flight.ensureTotalCapacity(projection.allocator, in_flight);
+            if (state.phase != .generating or (run.agent_phase == .generating and state.turn != run.agent_turn))
+                _ = run.finishThinking();
             if (run.core_activity_degraded or state.phase != .generating or
                 run.agent_phase != .generating or run.agent_turn != state.turn)
                 run.model_activity = .none;
@@ -2527,6 +2630,15 @@ pub fn applyEvent(
             run.agent_phase = state.phase;
             run.agent_turn = state.turn;
             run.agent_tool_calls = state.tool_calls;
+            var changed = run.in_flight.items.len != in_flight;
+            const previous_len = run.in_flight.items.len;
+            run.in_flight.items.len = in_flight;
+            for (state.in_flight_tools, 0..) |tool, i| {
+                const digest = toolRouteDigest(tool.tool_call_id);
+                if (i >= previous_len or !std.mem.eql(u8, &run.in_flight.items[i], &digest)) changed = true;
+                run.in_flight.items[i] = digest;
+            }
+            if (changed) run.process_state_revision +%= 1;
             run.agent_in_flight_tools = in_flight;
             run.core_activity_degraded = false;
         },
@@ -2550,6 +2662,7 @@ pub fn applyEvent(
                 try commitPendingOutput(projection, run, .commentary, true);
             if (run.output_segment_incomplete) _ = recordEventProjectionFailure(run);
             run.output_segment_incomplete = false;
+            run.segment_index = segment.index;
             run.output_segment_open = true;
             run.model_activity = .none;
         },
@@ -2562,6 +2675,7 @@ pub fn applyEvent(
                 return .{ .applied = .{ .durable_boundary = true } };
             }
             var retention_failure: ?EventProjectionError = null;
+            defer run.segment_index = null;
             defer run.output_segment_open = false;
             switch (segment.disposition) {
                 .discarded => {
@@ -2665,10 +2779,57 @@ pub fn applyEvent(
         .stream_done => {
             const previous = currentActivity(run);
             run.model_activity = .none;
+            if (run.finishThinking()) return .{ .applied = .{ .durable_boundary = true } };
             return activityChange(run, previous);
         },
     }
     return .{ .applied = .{ .durable_boundary = durable_boundary } };
+}
+
+fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8) EventProjectionError!void {
+    const fresh = !run.thinking_open;
+    if (fresh) {
+        if (run.next_activity_order == std.math.maxInt(u64)) return error.ProjectionCapacity;
+        try run.thinking.append(projection.allocator, .{
+            .order = run.next_activity_order,
+            .after_output_count = @intCast(run.commentary_count + @intFromBool(run.assistant_output_kind != null)),
+            .segment_index = run.segment_index,
+            .started_at_ms = projection.unix_ms,
+            .started_monotonic_ms = projection.now_ms,
+        });
+    }
+    errdefer if (fresh) {
+        _ = run.thinking.pop();
+    };
+    const block = &run.thinking.items[run.thinking.items.len - 1];
+    block.last_chunk_ms = projection.now_ms orelse block.last_chunk_ms;
+    block.bytes +|= text.len;
+    if (block.truncated) return;
+    const capacity = block.text.list.capacity;
+    const block_max = @min(thinking_block_limit, capacity + thinking_run_limit - run.thinking_capacity);
+    var keep = @min(text.len, block_max - block.text.list.items.len);
+    while (keep != 0 and keep < text.len and text[keep] & 0xc0 == 0x80) keep -= 1;
+    if (keep != 0) {
+        // Start small blocks at their actual size. Amortize later growth within
+        // the Run's remaining allocation budget, including spare capacity.
+        const desired = @min(block_max, @max(block.text.list.items.len + keep, capacity + capacity / 2));
+        const redacted = projection.append_assistant_fn(projection.context, &block.text, text[0..keep], desired, run.initial_credentials[0]) catch |err| switch (err) {
+            error.ProjectionCapacity => limited: {
+                keep = 0;
+                break :limited false;
+            },
+            else => return err,
+        };
+        run.thinking_capacity += block.text.list.capacity - capacity;
+        block.redacted = block.redacted or redacted;
+    }
+    block.truncated = keep < text.len;
+    if (block.last_chunk_ms) |end| if (block.started_monotonic_ms) |start| {
+        block.elapsed_ms = end -| start;
+    };
+    if (fresh) run.next_activity_order += 1;
+    run.thinking_open = true;
+    run.process_state_revision +%= 1;
 }
 
 // Trusted receipts are accepted by applyEvent before these optional details.

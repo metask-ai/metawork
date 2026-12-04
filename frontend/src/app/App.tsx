@@ -1235,7 +1235,7 @@ export default function App() {
   }
   const loadRunTools = useCallback(
     (taskId: string, runId: string, afterOrder: string) =>
-      client.readRunTools(taskId, runId, afterOrder),
+      client.readRunProcess(taskId, runId, afterOrder),
     [client],
   );
   function openFilePreview(

@@ -8,6 +8,12 @@ const view_cache = @import("view_cache.zig");
 const ViewRequest = @import("view_request.zig").Request;
 const Error = view_plan.Error || view_cache.Error || product_task.ProjectionError;
 
+fn longestCredential(values: []const []const u8) usize {
+    var longest: usize = 0;
+    for (values) |known| longest = @max(longest, known.len);
+    return longest;
+}
+
 pub const Credentials = struct {
     allocator: std.mem.Allocator,
     values: std.ArrayList([]const u8) = .empty,
@@ -41,6 +47,11 @@ pub const Credentials = struct {
         return if (end == 0) null else end;
     }
 
+    fn credentialSpan(context: *const anyopaque) usize {
+        const self: *const Credentials = @ptrCast(@alignCast(context));
+        return longestCredential(self.values.items);
+    }
+
     /// Writes directly with this collected set, matching it exactly as a
     /// frozen snapshot read does.
     pub fn text(self: *const Credentials, allocator: std.mem.Allocator) Text {
@@ -48,6 +59,7 @@ pub const Credentials = struct {
             .context = self,
             .contains_fn = containsCallback,
             .match_end_fn = matchEndCallback,
+            .credential_span_fn = credentialSpan,
         } } };
     }
 
@@ -379,6 +391,7 @@ pub const Text = struct {
     source: union(enum) {
         live: struct {
             context: *const anyopaque,
+            credential_span_fn: *const fn (*const anyopaque) usize,
             contains_fn: *const fn (*const anyopaque, []const u8) bool,
             match_end_fn: *const fn (*const anyopaque, []const u8, usize) ?usize,
         },
@@ -481,10 +494,19 @@ pub const Text = struct {
         self.writeJson(writer, value) catch return error.SnapshotTooLarge;
     }
 
+    fn credentialSpan(context: *const anyopaque) usize {
+        const self: *const Text = @ptrCast(@alignCast(context));
+        switch (self.source) {
+            .live => |live| return live.credential_span_fn(live.context),
+            .frozen => |frozen| return longestCredential(frozen.credentials),
+        }
+    }
+
     pub fn task(self: *const Text) product_task.ProjectionText {
         return .{
             .context = self,
             .contains_sensitive_fn = containsCallback,
+            .credential_span_fn = credentialSpan,
             .write_json_fn = writeCallback,
             .write_json_output_fn = writeTaskViewJsonOutput,
             .write_json_parts_fn = writeTaskViewJsonParts,

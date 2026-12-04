@@ -14,7 +14,7 @@ import {
   type FeedbackResult,
 } from "./feedback.ts";
 import {
-  decodeRunToolsPage,
+  decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
@@ -31,7 +31,7 @@ import type {
   HostSignal,
   FileAction,
   FileActionState,
-  RunToolsPage,
+  RunProcessPage,
   ViewScope,
   McpHttpConnectionInput,
   McpHttpDraftHeader,
@@ -190,7 +190,7 @@ export class BridgeClient {
     | undefined;
   private nextReceiveBatch = 1n;
   private nextFileOperation = 1n;
-  private nextRunToolsRequest = 1n;
+  private nextRunProcessRequest = 1n;
   private nextInboxRequest = 1n;
   private nextFeedbackRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
@@ -315,7 +315,7 @@ export class BridgeClient {
     };
     this.nextReceiveBatch = 1n;
     this.nextFileOperation = 1n;
-    this.nextRunToolsRequest = 1n;
+    this.nextRunProcessRequest = 1n;
     return result.generation;
   }
   async disconnect(generation: string) {
@@ -705,21 +705,21 @@ export class BridgeClient {
    * One page of a Run's Tool records after `afterOrder`. The response must
    * answer this connection and request; the caller compares its security epoch.
    */
-  async readRunTools(
+  async readRunProcess(
     taskId: string,
     runId: string,
     afterOrder: string,
-  ): Promise<RunToolsPage> {
+  ): Promise<RunProcessPage> {
     const connection = this.attachmentConnection;
     if (!connection) throw new Error("Host connection is unavailable");
-    if (this.nextRunToolsRequest > 18446744073709551615n)
+    if (this.nextRunProcessRequest > 18446744073709551615n)
       throw new Error("Tool page request identity exhausted");
     const key = {
       generation: connection.generation,
-      requestId: String(this.nextRunToolsRequest++),
+      requestId: String(this.nextRunProcessRequest++),
     };
-    const page = decodeRunToolsPage(
-      await this.invoke(commands.readRunTools, {
+    const page = decodeRunProcessPage(
+      await this.invoke(commands.readRunProcess, {
         ...key,
         taskId,
         runId,

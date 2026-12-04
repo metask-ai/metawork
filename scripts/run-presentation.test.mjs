@@ -5,8 +5,6 @@ import {
   deriveRunPresentation,
   formatRunFinishedTime,
   runElapsedSeconds,
-  observeRunProcessDisclosure,
-  toggleRunProcessDisclosure,
 } from "../frontend/src/features/tasks/run-presentation.ts";
 import { withToolSummary } from "./test-support/run-tools-fixture.mjs";
 
@@ -115,8 +113,6 @@ test("active Runs always derive one safe current activity without opening techni
   );
   assert.equal(presentation.active, true);
   assert.deepEqual(presentation.activity, { kind: "waiting_user" });
-  assert.equal(presentation.processVisible, true);
-  assert.equal(presentation.processCanCollapse, false);
 });
 
 test("commentary remains narrative content instead of technical process evidence", () => {
@@ -133,8 +129,6 @@ test("commentary remains narrative content instead of technical process evidence
       activity: { kind: "thinking" },
     }),
   );
-  assert.equal(presentation.processVisible, true);
-  assert.equal(presentation.processCanCollapse, false);
   assert.deepEqual(presentation.activity, { kind: "thinking" });
 });
 
@@ -145,13 +139,12 @@ test("presentation reads the Tool summary without deriving activity from records
       tools: [tool("later", "2"), tool("current", "1", "running")],
     }),
   );
-  assert.equal(presentation.processCanCollapse, true);
   assert.equal("tools" in presentation, false);
   assert.deepEqual(presentation.activity, {
     kind: "executing_tools",
     inFlight: "1",
   });
-  assert.equal(presentation.runningToolName, "Tool current");
+  assert.equal(presentation.runningToolName, "other");
 
   const ambiguous = deriveRunPresentation(
     run({
@@ -204,8 +197,6 @@ test("successful final response retains Tool evidence without a duplicate notice
       tools: [tool("read", "1")],
     }),
   );
-  assert.equal(presentation.processVisible, true);
-  assert.equal(presentation.processCanCollapse, true);
   assert.equal(presentation.showTerminalNotice, false);
 });
 
@@ -236,7 +227,6 @@ test("failure, missing response, and partial response keep truthful terminal tre
       terminal: terminal("failed", "agent_failure"),
     }),
   );
-  assert.equal(failed.processVisible, false);
   assert.equal(failed.showTerminalNotice, true);
 
   const partial = deriveRunPresentation(
@@ -256,96 +246,4 @@ test("failure, missing response, and partial response keep truthful terminal tre
   );
   assert.equal(partial.responseVisible, true);
   assert.equal(partial.showTerminalNotice, true);
-});
-
-test("technical process remains available after a Tool-bearing Run completes", () => {
-  const active = deriveRunPresentation(
-    run({
-      activity: { kind: "executing_tools", inFlight: "1" },
-      tools: [tool("read", "1", "running")],
-    }),
-  );
-  const terminalPresentation = deriveRunPresentation(
-    run({
-      phase: "completed",
-      output: {
-        commentary: ["Worked"],
-        response: "Done",
-        responseKind: "final",
-        provisional: "",
-        redacted: false,
-        provisionalRedacted: false,
-      },
-      activity: null,
-      terminal: terminal("completed"),
-      tools: [tool("read", "1")],
-    }),
-  );
-  assert.equal(active.processVisible, true);
-  assert.equal(active.processCanCollapse, true);
-  assert.equal(terminalPresentation.processVisible, true);
-  assert.equal(terminalPresentation.processCanCollapse, true);
-});
-
-test("Run disclosure remains collapsed unless the user explicitly opens it", () => {
-  const active = observeRunProcessDisclosure(undefined);
-  assert.deepEqual(active, { expanded: false });
-  assert.equal(observeRunProcessDisclosure(active).expanded, false);
-
-  const manual = toggleRunProcessDisclosure(true);
-  assert.deepEqual(observeRunProcessDisclosure(manual), {
-    expanded: true,
-  });
-  assert.equal(observeRunProcessDisclosure(manual).expanded, true);
-});
-
-test("adoption facts do not create user message entries in the technical process", () => {
-  const message = {
-    id: "1",
-    operationId: "input-1",
-    text: "constraint",
-    afterOutputCount: 0,
-    redacted: false,
-    state: "adopted",
-    sequence: 1,
-    adoptedTurn: 2,
-    order: "2",
-  };
-  const presentation = deriveRunPresentation(
-    run({
-      additionalInputs: [
-        message,
-        {
-          ...message,
-          id: "2",
-          operationId: "input-2",
-          sequence: 2,
-          adoptedTurn: null,
-          order: null,
-        },
-        {
-          ...message,
-          id: "3",
-          operationId: "input-3",
-          sequence: 3,
-          state: "unadopted",
-          adoptedTurn: null,
-          order: null,
-        },
-      ],
-      tools: [tool("before", "1"), tool("after", "3")],
-    }),
-  );
-  assert.equal("inputs" in presentation, false);
-  const withoutTools = deriveRunPresentation(
-    run({
-      phase: "completed",
-      terminal: terminal("completed"),
-      additionalInputs: [message],
-      tools: [],
-    }),
-  );
-  assert.equal(withoutTools.processCanCollapse, false);
-  assert.equal(withoutTools.processVisible, false);
-  assert.equal(presentation.processCanCollapse, true);
 });

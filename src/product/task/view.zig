@@ -123,6 +123,10 @@ pub const TextProjection = struct {
         []const u8,
     ) Error!bool,
 
+    // Include enough bytes before the tail to recognize a secret straddling
+    // its UTF-8 boundary. Test projections without a bound scan all text.
+    credential_span_fn: ?*const fn (*const anyopaque) usize = null,
+
     fn containsSensitive(self: TextProjection, value: []const u8) bool {
         return self.contains_sensitive_fn(self.context, value);
     }
@@ -216,6 +220,7 @@ pub const FileOpen = struct {
 };
 
 pub const Input = struct {
+    scratch: std.mem.Allocator,
     now_ms: ?u64 = null,
     task: *const task_state.Task,
     recovery: task_recovery.Projection,
@@ -706,6 +711,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
             input.now_ms,
             input.output_path_validator,
             input.file_open,
+            input.scratch,
             input.file_references,
         );
     }
@@ -1057,6 +1063,7 @@ pub fn writeRun(
     now_ms: ?u64,
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
     file_open: ?FileOpen,
+    scratch_allocator: std.mem.Allocator,
     /// Range pages pass a scratch allocator and carry the Run's file
     /// reference index; whole-history projections leave it out.
     file_references: ?std.mem.Allocator,
@@ -1139,7 +1146,7 @@ pub fn writeRun(
         run.usage.cache_read_input_tokens,
         run.usage.cache_creation_input_tokens,
     }) catch return error.SnapshotTooLarge;
-    try writeRunToolLog(writer, text_projection, run);
+    try writeRunProcess(writer, text_projection, task, run, terminal == null, scratch_allocator);
     if (file_references) |scratch| try writeRunFileReferences(writer, text_projection, run, scratch);
     writer.writeAll(",\"fileChanges\":") catch return error.SnapshotTooLarge;
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
@@ -1247,23 +1254,246 @@ pub const run_file_link_source_bytes: usize = 256 * 1024;
 /// Charged per link for its keys and markers on top of its text.
 const file_link_entry_bytes: usize = 64;
 
-/// The Run's Tool records stay out of the task page. What the page still
-/// needs is their count, a revision that makes paged reads stale, and the
-/// name of the one record in flight for the live status line.
-fn writeRunToolLog(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord) Error!void {
-    var count: u64 = 0;
-    var running: ?*const task_state.ToolView = null;
-    var running_count: usize = 0;
-    for (run.tools) |*entry| if (entry.*) |*tool| {
-        count += 1;
-        if (tool.state == .running) {
-            running_count += 1;
-            running = tool;
+pub const ProcessEntry = union(enum) {
+    tool: *const ToolProjection,
+    thinking: *const task_state.ThinkingBlock,
+    boundary: u64,
+
+    pub fn order(self: ProcessEntry) u64 {
+        return switch (self) {
+            .tool => |t| t.order,
+            .thinking => |b| b.order,
+            .boundary => |n| n,
+        };
+    }
+
+    fn before(_: void, a: ProcessEntry, b: ProcessEntry) bool {
+        return a.order() < b.order();
+    }
+
+    pub fn collect(scratch: std.mem.Allocator, run: *const task_state.RunRecord, task: ?*const task_state.Task) !std.ArrayList(ProcessEntry) {
+        var items: std.ArrayList(ProcessEntry) = .empty;
+        errdefer items.deinit(scratch);
+        for (run.tools) |*slot| if (slot.*) |*tool| {
+            try items.append(scratch, .{ .tool = tool });
+            if (task != null) if (tool.file_refs) |refs| for (refs) |ref| {
+                if (ref != null and ref.?.generated()) if (ref.?.presentation_anchor) |a|
+                    try items.append(scratch, .{ .boundary = a.presentation_order });
+            };
+        };
+        for (run.thinking.items) |*block| try items.append(scratch, .{ .thinking = block });
+        if (task) |owner| {
+            for (owner.input_submissions.items) |message| try addSubmissionBoundary(&items, scratch, run.id, message.submission);
+            for (run.additional_inputs) |message| if (message) |input| {
+                if (input.submission) |sub| try addSubmissionBoundary(&items, scratch, run.id, sub) else if (input.order) |order_value| try items.append(scratch, .{ .boundary = order_value });
+            };
+            for (owner.durable.ui_history) |record| if (record != null and record.?.run_id == run.id)
+                try items.append(scratch, .{ .boundary = record.?.order });
+            if (owner.runtime.active_run_id == run.id and owner.runtime.pending_ui_order != 0)
+                try items.append(scratch, .{ .boundary = owner.runtime.pending_ui_order });
         }
+        if (!std.sort.isSorted(ProcessEntry, items.items, {}, before)) std.mem.sort(ProcessEntry, items.items, {}, before);
+        return items;
+    }
+
+    fn addSubmissionBoundary(items: *std.ArrayList(ProcessEntry), scratch: std.mem.Allocator, run_id: u64, sub: task_state.Submission) !void {
+        if (sub.anchor_run_id == run_id) if (sub.presentation_order) |n| try items.append(scratch, .{ .boundary = n });
+    }
+};
+
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, mcp, other };
+
+fn toolKind(name: []const u8) ToolKind {
+    const builtins = std.StaticStringMap(ToolKind).initComptime(.{
+        .{ "Read", .read },
+        .{ "Write", .write },
+        .{ "Edit", .edit },
+        .{ "Glob", .glob },
+        .{ "Grep", .grep },
+        .{ "Bash", .bash },
+        .{ "BashOutput", .bash_output },
+        .{ "KillShell", .kill_shell },
+        .{ "WebSearch", .web_search },
+        .{ "WebFetch", .web_fetch },
+        .{ "ViewImage", .view_image },
+        .{ "GenerateImage", .generate_image },
+        .{ "GenerateVideo", .generate_video },
+        .{ "DeliverFile", .deliver_file },
+        .{ "Skill", .skill },
+    });
+    if (builtins.get(name)) |kind| return kind;
+    return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
+}
+
+fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]const u8 {
+    if (tool.input_truncated or tool.input.len > 128 * 1024) return null;
+    const parse = struct {
+        fn field(comptime T: type, comptime name: []const u8, a: std.mem.Allocator, t: *const ToolProjection) ?[]const u8 {
+            const args = std.json.parseFromSliceLeaky(T, a, t.input, .{ .ignore_unknown_fields = true }) catch return null;
+            return @field(args, name);
+        }
+    }.field;
+    return switch (toolKind(tool.name)) {
+        .bash => blk: {
+            const args = std.json.parseFromSliceLeaky(BashInput, allocator, tool.input, .{ .ignore_unknown_fields = true }) catch return null;
+            if (args.description) |description| if (description.len != 0) break :blk description;
+            break :blk args.command;
+        },
+        .read => parse(ReadInput, "file_path", allocator, tool),
+        .write, .edit => parse(FileMutationInput, "file_path", allocator, tool),
+        .view_image, .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool),
+        .glob => parse(GlobInput, "pattern", allocator, tool),
+        .grep => parse(GrepInput, "pattern", allocator, tool),
+        .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
+        .web_search => parse(WebSearchInput, "query", allocator, tool),
+        .web_fetch => parse(WebFetchInput, "url", allocator, tool),
+        .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        .other, .mcp => tool.name,
+        .generate_image, .generate_video => null,
     };
-    writer.print(",\"toolLog\":{{\"count\":\"{d}\",\"revision\":\"{d}\",\"runningName\":", .{ count, run.tool_revision }) catch return error.SnapshotTooLarge;
-    if (running_count == 1) try text.writeJson(writer, running.?.name) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
+    defer scratch.clear();
+    const target = runningTarget(tool, scratch.allocator()) orelse return w.writeAll("null") catch error.SnapshotTooLarge;
+    if (target.len == 0) return w.writeAll("null") catch error.SnapshotTooLarge;
+    var end = @min(target.len, 1024);
+    while (end < target.len and target[end] & 0xc0 == 0x80) end -= 1;
+    try text.writeJson(w, if (text.containsSensitive(target)) "***" else target[0..end]);
+}
+
+const ProcessSegment = struct {
+    anchor: u32 = 0,
+    first: u64 = 0,
+    last: u64 = 0,
+    tools: std.EnumArray(ToolKind, u32) = .initFill(0),
+    kinds: [std.meta.fields(ToolKind).len]ToolKind = undefined,
+    kind_count: usize = 0,
+    failed: usize = 0,
+    thinking: usize = 0,
+    thinking_elapsed_ms: ?u64 = 0,
+    tool_count: usize = 0,
+    unfinished: usize = 0,
+    first_tool: ?*const ToolProjection = null,
+    running: ?*const ToolProjection = null,
+    running_count: usize = 0,
+    running_index: usize = std.math.maxInt(usize),
+
+    fn write(self: *const ProcessSegment, w: *std.Io.Writer, text: TextProjection, scratch: *JsonScratch) Error!void {
+        w.print("{{\"afterOutputCount\":{d},\"firstOrder\":\"{d}\",\"lastOrder\":\"{d}\",\"tools\":{{", .{ self.anchor, self.first, self.last }) catch return error.SnapshotTooLarge;
+        for (self.kinds[0..self.kind_count], 0..) |kind, i| {
+            w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(kind), self.tools.get(kind) }) catch return error.SnapshotTooLarge;
+        }
+        w.writeAll("},\"firstTool\":") catch return error.SnapshotTooLarge;
+        if (self.first_tool) |tool| {
+            w.print("{{\"kind\":\"{s}\",\"target\":", .{@tagName(toolKind(tool.name))}) catch return error.SnapshotTooLarge;
+            try writeProcessTarget(w, text, tool, scratch);
+            w.writeByte('}') catch return error.SnapshotTooLarge;
+        } else w.writeAll("null") catch return error.SnapshotTooLarge;
+        w.writeAll(",\"thinkingElapsedMs\":") catch return error.SnapshotTooLarge;
+        try writeInputId(w, self.thinking_elapsed_ms);
+        w.print(",\"failed\":{d},\"unfinished\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.unfinished, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
+        if (self.running) |tool| {
+            w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
+            try writeProcessTarget(w, text, tool, scratch);
+            w.writeAll(",\"startedAtMs\":") catch return error.SnapshotTooLarge;
+            try writeInputId(w, tool.started_at_ms);
+            w.writeByte('}') catch return error.SnapshotTooLarge;
+        } else w.writeAll("null") catch return error.SnapshotTooLarge;
+        w.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+};
+
+fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, active: bool, entries: []const ProcessEntry) Error!usize {
+    var count: usize = 0;
+    var target_buffer: [128 * 1024]u8 = undefined;
+    var target_scratch = JsonScratch.init(&target_buffer);
+    var segment: ProcessSegment = .{};
+    var boundary = false;
+    for (entries) |entry| {
+        const anchor = switch (entry) {
+            .boundary => {
+                boundary = true;
+                continue;
+            },
+            .tool => |t| t.after_output_count orelse @as(u32, @intCast(run.commentary_count)),
+            .thinking => |b| b.after_output_count,
+        };
+        if (segment.first != 0 and (boundary or segment.anchor != anchor or segment.tool_count == 20)) {
+            try segment.write(w, text, &target_scratch);
+            w.writeByte(',') catch return error.SnapshotTooLarge;
+            segment = .{};
+        }
+        boundary = false;
+        segment.anchor = anchor;
+        segment.last = entry.order();
+        if (segment.first == 0) segment.first = entry.order();
+        switch (entry) {
+            .tool => |tool| {
+                count += 1;
+                segment.tool_count += 1;
+                if (segment.first_tool == null) segment.first_tool = tool;
+                const kind = toolKind(tool.name);
+                if (segment.tools.get(kind) == 0) {
+                    segment.kinds[segment.kind_count] = kind;
+                    segment.kind_count += 1;
+                }
+                segment.tools.getPtr(kind).* += 1;
+                if (tool.state == .failed) segment.failed += 1;
+                if (!active and tool.state == .running) segment.unfinished += 1;
+                if (active and tool.state == .running) for (run.in_flight.items, 0..) |digest, i| {
+                    if (!std.mem.eql(u8, &digest, &tool.route_digest)) continue;
+                    segment.running_count += 1;
+                    if (i < segment.running_index) {
+                        segment.running = tool;
+                        segment.running_index = i;
+                    }
+                    break;
+                };
+            },
+            .thinking => |block| {
+                segment.thinking += 1;
+                segment.thinking_elapsed_ms = if (segment.thinking_elapsed_ms != null and block.elapsed_ms != null)
+                    segment.thinking_elapsed_ms.? +| block.elapsed_ms.?
+                else
+                    null;
+            },
+            .boundary => unreachable,
+        }
+    }
+    if (segment.first != 0) try segment.write(w, text, &target_scratch);
+    return count;
+}
+
+fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, active: bool, scratch: std.mem.Allocator) Error!void {
+    var entries = try ProcessEntry.collect(scratch, run, task);
+    defer entries.deinit(scratch);
+    w.print(",\"process\":{{\"revision\":\"{d}\",\"segments\":[", .{run.processRevision()}) catch return error.SnapshotTooLarge;
+    const count = if (entries.items.len != 0) try writeProcessSegments(w, text, run, active, entries.items) else 0;
+    w.writeByte(']') catch return error.SnapshotTooLarge;
+    if (active and run.thinking_open) {
+        const block = run.thinking.items[run.thinking.items.len - 1];
+        const value = block.visible();
+        var start = value.len -| 8192;
+        while (start < value.len and value[start] & 0xc0 == 0x80) start += 1;
+        w.print(",\"thinkingLive\":{{\"order\":\"{d}\",\"startedAtMs\":", .{block.order}) catch return error.SnapshotTooLarge;
+        try writeInputId(w, block.started_at_ms);
+        w.writeAll(",\"tail\":") catch return error.SnapshotTooLarge;
+        const span = if (text.credential_span_fn) |get| get(text.context) else value.len;
+        const scan_start = start -| (span -| 1);
+        try text.writeJson(w, if (text.containsSensitive(value[scan_start..])) "***" else value[start..]);
+        w.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+    w.print("}},\"toolLog\":{{\"count\":\"{d}\",\"revision\":\"{d}\"}}", .{ count, run.tool_revision }) catch return error.SnapshotTooLarge;
+}
+
+pub fn writeThinking(w: *std.Io.Writer, text: TextProjection, block: *const task_state.ThinkingBlock, cut: bool) Error!void {
+    w.print("{{\"kind\":\"thinking\",\"order\":\"{d}\",\"afterOutputCount\":{d},\"redacted\":{},\"truncated\":{},\"elapsedMs\":", .{ block.order, block.after_output_count, block.redacted or text.containsSensitive(block.visible()), block.truncated }) catch return error.SnapshotTooLarge;
+    try writeInputId(w, block.elapsed_ms);
+    if (cut) w.writeAll(",\"transportTruncated\":true") catch return error.SnapshotTooLarge;
+    w.writeAll(",\"text\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(w, if (cut) "" else block.visible());
+    w.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// The reading flow anchors every generated image and video, so `media`
@@ -1343,6 +1573,8 @@ fn writeToolStage(writer: *std.Io.Writer, text_projection: TextProjection, tool:
             try text_projection.writeJson(writer, tool.id);
             writer.print(",\"order\":\"{d}\"", .{tool.order}) catch
                 return error.SnapshotTooLarge;
+            writer.writeAll(",\"afterOutputCount\":") catch return error.SnapshotTooLarge;
+            if (tool.after_output_count) |n| writer.print("{d}", .{n}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
             writer.writeAll(",\"name\":") catch return error.SnapshotTooLarge;
             try text_projection.writeJson(writer, tool.name);
         },
@@ -1650,6 +1882,26 @@ fn writeToolPresentation(
         else
             "{\"kind\":\"edit\",\"target\":") catch return error.SnapshotTooLarge;
         try text.writeJson(writer, value.file_path);
+        if (kind == .Edit and tool.state == .completed and !tool.redacted and !tool.content_truncated and tool.content.len <= scratch.len) {
+            allocator.clear();
+            const result = std.json.parseFromSliceLeaky(struct { gitDiff: []const u8 }, allocator.allocator(), tool.content, options) catch null;
+            if (result) |edit| if (text.containsSensitive(edit.gitDiff)) {
+                redacted = true;
+            } else {
+                var lines = std.mem.splitScalar(u8, edit.gitDiff, '\n');
+                var in_hunk = false;
+                var added: usize = 0;
+                var removed: usize = 0;
+                while (lines.next()) |line| {
+                    if (std.mem.startsWith(u8, line, "@@ ")) in_hunk = true else if (in_hunk and line.len > 0) switch (line[0]) {
+                        '+' => added += 1,
+                        '-' => removed += 1,
+                        else => {},
+                    };
+                }
+                if (in_hunk) writer.print(",\"lineChanges\":{{\"added\":{d},\"removed\":{d}}}", .{ added, removed }) catch return error.SnapshotTooLarge;
+            };
+        }
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
@@ -2013,6 +2265,7 @@ fn writeUiHistory(
             @tagName(record.state),
         }) catch return error.SnapshotTooLarge;
         try text.writeJson(writer, record.detailSlice());
+        if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
         if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;

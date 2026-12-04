@@ -124,9 +124,11 @@ const { TaskPanel, taskPanelTabLabels } = await vite.ssrLoadModule(
 const { WorkspaceFileTree, useWorkspaceFileTree } = await vite.ssrLoadModule(
   "/src/features/workspaces/WorkspaceFileTree.tsx",
 );
-const { RunProcess } = await vite.ssrLoadModule(
-  "/src/features/tasks/RunProcess.tsx",
-);
+const {
+  RunProcess: ProcessGroup,
+  RunStage,
+  RunElapsed,
+} = await vite.ssrLoadModule("/src/features/tasks/RunProcess.tsx");
 const { deriveRunPresentation } = await vite.ssrLoadModule(
   "/src/features/tasks/run-presentation.ts",
 );
@@ -221,14 +223,48 @@ function run(overrides = {}) {
 function runProcessProps(value) {
   const shaped = withToolSummary(value);
   return {
+    segment: shaped.process.segments[0],
     presentation: deriveRunPresentation(shaped),
     toolSource: {
       taskId: "1",
       runId: value.id,
-      toolLog: shaped.toolLog,
+      revision: shaped.process.revision,
       cache: runToolsCacheFor({ id: "1", runs: [value] }),
     },
   };
+}
+
+function RunProcess(props) {
+  const {
+    segment,
+    presentation,
+    elapsedMs,
+    snapshotReceivedAt,
+    synchronized = true,
+  } = props;
+  return createElement(
+    "div",
+    null,
+    presentation.active &&
+      elapsedMs != null &&
+      snapshotReceivedAt != null &&
+      createElement(RunElapsed, {
+        elapsedMs,
+        receivedAt: snapshotReceivedAt,
+        synchronized,
+      }),
+    segment &&
+      createElement(ProcessGroup, {
+        expandedToolIds: new Set(),
+        onToolExpandedChange() {},
+        ...props,
+        terminal: !presentation.active,
+        current: !!segment.running,
+      }),
+    presentation.active &&
+      (!segment?.running || !synchronized || props.requestingStop) &&
+      createElement(RunStage, { ...props, synchronized }),
+  );
 }
 
 function technicalTool(overrides = {}) {
@@ -590,8 +626,8 @@ test("WebSearch keeps its useful summary without exposing provider protocol deta
   render(runProcessElement(value));
 
   assert.ok(screen.getByText("Hangzhou weather forecast"));
-  assert.ok(screen.getByText("Completed"));
-  assert.ok(screen.getByText("13,127 ms"));
+  assert.ok(screen.getByText("Searched the web"));
+  assert.ok(screen.getByText("13 seconds"));
   assert.equal(
     screen.queryByRole("button", {
       name: "Show or hide details for WebSearch",
@@ -894,7 +930,7 @@ test("Task only renders a permission card when the current request needs a user"
   }
 });
 
-test("automatic approvals are grouped inside the Run process while denials stay inline", () => {
+test("permission records appear in order with reasons collapsed", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = ["allowed_once", "allowed_once", "denied"].map(
     (state, index) => ({
@@ -918,77 +954,35 @@ test("automatic approvals are grouped inside the Run process while denials stay 
     }),
   );
   for (const locale of ["en-US", "zh-CN"]) {
-    for (const value of [waiting, run()]) {
-      const { container } = render(
-        taskContentElement(
-          task({
-            approvalMode: "auto_review",
-            currentRunId: value.id,
-            currentRunPhase: value.phase,
-            runs: [value],
-            uiHistory: [
-              ...records,
-              { ...records[0], requestId: "user-history", answeredBy: "user" },
-              {
-                ...records[0],
-                requestId: "other-run-history",
-                runId: "other-run",
-              },
-            ],
-          }),
-          "1",
-          {},
-          locale,
-        ),
-      );
-      const process = container.querySelector(".run-process-header");
-      assert.equal(process.getAttribute("aria-expanded"), "false");
-      assert.equal(
-        container.querySelectorAll("details.projection-note").length,
-        1,
-      );
-      const denial = container.querySelector("details.projection-note");
-      assert.equal(denial.hasAttribute("open"), false);
-      assert.ok(
-        denial
-          .querySelector("summary")
-          .textContent.includes(translate(locale, "ui.state.denied")),
-      );
-      assert.equal(
-        denial.querySelector("p").textContent,
-        records[2].reviewReason,
-      );
-      assert.equal(container.querySelector(".ai-intervention"), null);
-
-      fireEvent.click(process);
-      const group = container.querySelector(".run-process-body > details");
-      assert.equal(group.hasAttribute("open"), false);
-      assert.equal(
-        group.querySelector("summary").textContent,
-        translate(locale, "approval.review_approved_count", { count: "2" }),
-      );
-      const approvals = group.querySelectorAll("details.projection-note");
-      assert.equal(approvals.length, 2);
-      for (const [index, review] of approvals.entries()) {
-        assert.equal(review.hasAttribute("open"), false);
-        const summary = review.querySelector("summary").textContent;
-        assert.ok(
-          summary.includes(translate(locale, "approval.answered_by_reviewer")),
-        );
-        assert.ok(summary.includes(translate(locale, "ui.state.allowed_once")));
-        assert.equal(summary.includes("Bash"), index === 0);
-        assert.equal(
-          review.querySelector("p").textContent,
-          records[index].reviewReason,
-        );
-      }
-      assert.ok(
-        !container.textContent.includes(
-          "permission-arguments-must-not-be-replayed",
-        ),
-      );
-      cleanup();
-    }
+    const view = render(
+      taskContentElement(
+        task({ runs: [waiting], uiHistory: records }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    const items = [
+      ...view.container.querySelectorAll("details.projection-note"),
+    ];
+    assert.equal(items.length, 3);
+    assert.equal(
+      items[0].querySelector("summary").textContent,
+      locale === "zh-CN"
+        ? "自动评审 · Bash · 已允许一次"
+        : "Automatic review · Bash · Allowed once",
+    );
+    assert.deepEqual(
+      items.map((item) => item.querySelector("p").textContent),
+      records.map((record) => record.reviewReason),
+    );
+    assert.ok(items.every((item) => !item.open));
+    assert.ok(
+      !view.container.textContent.includes(
+        "permission-arguments-must-not-be-replayed",
+      ),
+    );
+    cleanup();
   }
 });
 
@@ -2346,7 +2340,7 @@ test("Markdown file links follow Workspace availability without remounting outpu
   ]);
 });
 
-test("live revisions extend the narrative while replacing one bottom status in place", () => {
+test("live revisions replace the fallback stage with the active tool group", () => {
   const activeRun = run({
     phase: "running",
     terminal: null,
@@ -2366,8 +2360,7 @@ test("live revisions extend the narrative while replacing one bottom status in p
     runs: [activeRun],
   });
   const view = render(taskContentElement(activeTask));
-  const statusSurface = document.querySelector(".run-process");
-  assert.ok(statusSurface);
+  assert.ok(document.querySelector(".run-stage"));
   assert.ok(screen.getByText("Thinking"));
 
   view.rerender(
@@ -2400,10 +2393,11 @@ test("live revisions extend the narrative while replacing one bottom status in p
   );
 
   assert.equal(document.querySelectorAll(".run-process").length, 1);
-  assert.equal(document.querySelector(".run-process"), statusSurface);
+  assert.ok(document.querySelector(".run-process-group[data-active=true]"));
+  assert.equal(document.querySelector(".run-stage"), null);
   assert.equal(document.querySelectorAll(".run-commentary-item").length, 2);
   assert.ok(screen.getByText("The structure is clear; now updating it."));
-  assert.ok(screen.getByRole("button", { name: "Running an operation" }));
+  assert.ok(screen.getByRole("button", { name: "Running" }));
   assert.equal(screen.queryByText("Bash"), null);
 });
 
@@ -2489,7 +2483,7 @@ test("Run status keeps technical Tool details behind nested disclosures", async 
   );
 
   const header = screen.getByRole("button", {
-    name: /Inspecting the workspace/,
+    name: /^Reading/,
   });
   assert.equal(header.getAttribute("aria-expanded"), "true");
   assert.equal(screen.queryByText("two files", { selector: "strong" }), null);
@@ -2541,7 +2535,7 @@ test("Tool disclosures expand independently and survive Work process collapse", 
 
   render(localizedView(createElement(Harness)));
   const process = screen.getByRole("button", {
-    name: "Processing 1 tool call",
+    name: /files read|file read/,
   });
   await user.click(process);
   await user.click(
@@ -2611,14 +2605,13 @@ test("terminal Run keeps Tool process evidence behind a collapsed summary", () =
   const markup = renderToStaticMarkup(
     runProcessElement(value, { expanded: false }),
   );
-  assert.match(markup, /Execution details/);
-  assert.match(markup, /Turn time 0:12/);
+  assert.match(markup, /2 calls · 1 failed/);
   assert.doesNotMatch(markup, /run-process-tools/);
 
   const untimedMarkup = renderToStaticMarkup(
     runProcessElement({ ...value, elapsedMs: null }, { expanded: false }),
   );
-  assert.match(untimedMarkup, /Execution details/);
+  assert.match(untimedMarkup, /2 calls · 1 failed/);
   assert.doesNotMatch(untimedMarkup, /Turn time/);
 });
 
@@ -2647,11 +2640,11 @@ test("technical process disclosure remains user-controlled across revisions and 
   });
   const view = render(taskContentElement(active));
   let disclosure = screen.getByRole("button", {
-    name: "Generating content",
+    name: "Reading",
   });
   assert.equal(disclosure.getAttribute("aria-expanded"), "false");
   await user.click(disclosure);
-  disclosure = screen.getByRole("button", { name: "Generating content" });
+  disclosure = screen.getByRole("button", { name: "Reading" });
   assert.equal(disclosure.getAttribute("aria-expanded"), "true");
 
   view.rerender(
@@ -2671,16 +2664,13 @@ test("technical process disclosure remains user-controlled across revisions and 
       "2",
     ),
   );
-  disclosure = screen.getByRole("button", { name: "Generating content" });
+  disclosure = screen.getByRole("button", { name: "Reading" });
   assert.equal(disclosure.getAttribute("aria-expanded"), "true");
 
   view.rerender(taskContentElement(task({ id: "task-b" }), "3"));
-  assert.equal(
-    screen.queryByRole("button", { name: "Generating content" }),
-    null,
-  );
+  assert.equal(screen.queryByRole("button", { name: "Reading" }), null);
   view.rerender(taskContentElement(active, "4"));
-  disclosure = screen.getByRole("button", { name: "Generating content" });
+  disclosure = screen.getByRole("button", { name: "Reading" });
   assert.equal(disclosure.getAttribute("aria-expanded"), "true");
 });
 
@@ -2724,11 +2714,11 @@ test("successful terminal keeps commentary and collapsed technical process visib
   view.rerender(taskContentElement(completed, "2"));
   assert.equal(
     screen
-      .getByRole("button", { name: /^Execution details/ })
+      .getByRole("button", { name: /^Completed/ })
       .getAttribute("aria-expanded"),
     "false",
   );
-  assert.ok(screen.getByText("Working through the task"));
+  assert.equal(screen.queryByText("Working through the task"), null);
   assert.ok(screen.getByText("Final response"));
   assert.equal(
     document.querySelector(".message-info-bar[data-role=assistant]")
@@ -2760,9 +2750,7 @@ test("terminal transition preserves an explicitly expanded Tool detail", async (
       }),
     ),
   );
-  await user.click(
-    screen.getByRole("button", { name: /Inspecting the workspace/ }),
-  );
+  await user.click(screen.getByRole("button", { name: /^Reading/ }));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
   );
@@ -2871,11 +2859,11 @@ test("the outputs entry follows the reply content and precedes its info bar and 
   const info = view.container.querySelector(
     '.message-info-bar[data-role="assistant"]',
   );
-  const details = screen.getByText("Execution details");
+  const details = view.container.querySelector(".run-process-fold");
   assert.equal(entry.nextElementSibling, info);
   assert.ok(entry.previousElementSibling?.querySelector("[data-output-id]"));
   assert.ok(
-    info.compareDocumentPosition(details) &
+    details.compareDocumentPosition(info) &
       dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 1);
@@ -3214,11 +3202,11 @@ test("terminal transition preserves reading position and collapses technical det
   );
   assert.equal(
     screen
-      .getByRole("button", { name: /^Execution details/ })
+      .getByRole("button", { name: /^Completed/ })
       .getAttribute("aria-expanded"),
     "false",
   );
-  assert.ok(screen.getByText("Evidence the reader is reviewing"));
+  assert.equal(screen.queryByText("Evidence the reader is reviewing"), null);
   assert.ok(screen.getByRole("button", { name: "Jump to latest" }));
 });
 
@@ -3267,7 +3255,8 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
-  fireEvent.click(document.querySelector(".run-process-header"));
+  fireEvent.click(document.querySelector(".run-process-fold > button"));
+  fireEvent.click(document.querySelector(".run-process-group > button"));
   fireEvent.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
   );
@@ -3668,9 +3657,7 @@ test("Tool summary expands its exact inline details", async () => {
     ],
   });
   render(taskContentElement(value));
-  await user.click(
-    screen.getByRole("button", { name: "Running an operation" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Running" }));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Bash" }),
   );
@@ -4967,6 +4954,15 @@ test("tool activity describes open calls without inferring execution from Tool r
     [null, ["Read"], "Processing tool calls", "正在处理工具调用"],
     [null, [], "Processing tool calls", "正在处理工具调用"],
   ];
+  function groupLabel(names, locale) {
+    const kind = names[0].startsWith("mcp__")
+      ? "mcp"
+      : names[0].replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+    const title = translate(locale, "process." + kind + ".running");
+    return names.length > 1
+      ? title + " " + translate(locale, "process.parallel", { n: names.length })
+      : title;
+  }
   for (const [inFlight, names, english, chinese] of cases) {
     const value = run({
       phase: "running",
@@ -4998,7 +4994,7 @@ test("tool activity describes open calls without inferring execution from Tool r
       );
       assert.equal(
         view.container.querySelector(".run-process-heading strong").textContent,
-        expected,
+        names.length ? groupLabel(names, locale) : expected,
       );
       view.rerender(
         localizedView(
@@ -5013,7 +5009,8 @@ test("tool activity describes open calls without inferring execution from Tool r
         ),
       );
       assert.equal(
-        view.container.querySelector(".run-process-heading strong").textContent,
+        view.container.querySelector(".run-stage .run-process-heading strong")
+          .textContent,
         locale === "zh-CN" ? "状态尚未同步" : "Status not synchronized",
       );
       view.unmount();
@@ -5182,16 +5179,13 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
     /<button[^>]*>.*File changes.*Review changes.*<\/button>/,
   );
   assert.ok(
-    visible.indexOf('class="message-info-bar" data-role="assistant"') <
-      visible.indexOf(">File changes<"),
-  );
-  assert.match(visible, />Execution details</);
-  assert.match(visible, />Turn time 0:12</);
-  assert.ok(
     visible.indexOf(">File changes<") <
-      visible.indexOf(">Execution details<") &&
-      visible.indexOf('class="message-info-bar" data-role="assistant"') <
-        visible.indexOf(">Execution details<"),
+      visible.indexOf('class="message-info-bar" data-role="assistant"'),
+  );
+  assert.match(visible, /run-process-fold/);
+  assert.match(visible, />0:12</);
+  assert.ok(
+    visible.indexOf("run-process-fold") < visible.indexOf(">File changes<"),
   );
 
   const incomplete = task({
@@ -7818,7 +7812,7 @@ async function renderAppFixture(
       ),
     fileChangeDiff: (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
-    readRunTools: (taskId, runId, afterOrder) =>
+    readRunProcess: (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
         snapshot.tasks.find((task) => task.id === taskId)?.runs ?? [],
         snapshot.securityEpoch ?? "1",
@@ -10513,7 +10507,7 @@ test("a reply shows each of its files once, before what supplements it, and repe
   assert.equal(footers.length, 1);
   const details = content.querySelector(".run-process");
   assert.ok(
-    response.compareDocumentPosition(player) & Node.DOCUMENT_POSITION_FOLLOWING,
+    player.compareDocumentPosition(response) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.ok(
     player.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -10528,7 +10522,7 @@ test("a reply shows each of its files once, before what supplements it, and repe
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.ok(
-    footers[0].compareDocumentPosition(details) &
+    details.compareDocumentPosition(footers[0]) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.equal(
@@ -10579,10 +10573,13 @@ test("a reply shows each of its files once, before what supplements it, and repe
     },
   ]);
   const user = userEvent.setup({ document: dom.window.document });
-  await user.click(screen.getByRole("button", { name: /^Execution details/ }));
+  await user.click(screen.getByRole("button", { name: /^Completed/ }));
   const executionDetails = view.container.querySelector(".run-process-body");
   assert.ok(executionDetails);
   assert.equal(executionDetails.querySelector("[data-output-id]"), null);
+  await user.click(
+    executionDetails.querySelector(".run-process-group > button"),
+  );
   // A tool names the file it wrote; nothing there acts on it.
   assert.match(executionDetails.textContent, /clip\.mp4/);
   assert.doesNotMatch(executionDetails.textContent, /Open folder|Save as/);
@@ -11295,3 +11292,211 @@ for (const preparation of ["restore", "waiting-only"]) {
     assert.equal(stops.length, 1);
   });
 }
+
+function runWithProcess(segments, overrides = {}) {
+  const value = run(overrides);
+  delete value.tools;
+  value.process = { revision: "9", segments };
+  value.toolLog = {
+    count: String(
+      segments.reduce(
+        (count, s) => count + Object.values(s.tools).reduce((a, b) => a + b, 0),
+        0,
+      ),
+    ),
+    revision: "1",
+  };
+  return value;
+}
+const thoughtGroup = {
+  afterOutputCount: 0,
+  firstOrder: "1",
+  lastOrder: "1",
+  tools: {},
+  failed: 0,
+  unfinished: 0,
+  thinking: 1,
+  firstTool: null,
+  thinkingElapsedMs: "0",
+  runningCount: 0,
+  running: null,
+};
+// The manual approval receipt has activity order 1. Bash starts at order 2,
+// after the first commentary slot. Retained receipts can lack an output anchor.
+for (const afterOutputCount of [undefined, 1]) {
+  test(`expanded manual approval follows commentary and precedes Bash and final (anchor ${afterOutputCount ?? "legacy"})`, () => {
+    const commentary = "I will run the approval order fixture.";
+    const response = "Approval fixture completed.";
+    const r = runWithProcess(
+      [
+        {
+          ...thoughtGroup,
+          firstOrder: "2",
+          lastOrder: "2",
+          afterOutputCount: 1,
+          thinking: 0,
+          tools: { bash: 1 },
+          firstTool: { kind: "bash", target: "Run the approval order fixture" },
+        },
+      ],
+      { output: { ...run().output, commentary: [commentary], response } },
+    );
+    const receipt = {
+      requestId: "1",
+      runId: r.id,
+      order: "1",
+      state: "allowed_once",
+      answeredBy: "user",
+      permission: { toolName: "Bash" },
+      ...(afterOutputCount === undefined ? {} : { afterOutputCount }),
+    };
+    for (const [locale, label] of [
+      ["zh-CN", "人工审批记录 · Bash · 已允许一次"],
+      ["en-US", "Manual approval record · Bash · Allowed once"],
+    ]) {
+      const view = render(
+        taskContentElement(
+          task({ runs: [r], uiHistory: [receipt] }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      const fold = view.container.querySelector(".run-process-fold button");
+      assert.equal(fold.getAttribute("aria-expanded"), "false");
+      assert.equal(screen.queryByText(commentary), null);
+      assert.ok(screen.getByText(response));
+      fireEvent.click(fold);
+      const nodes = [
+        screen.getByText(commentary),
+        screen.getByText(label),
+        screen.getByText(/Run the approval order fixture/),
+        screen.getByText(response),
+      ];
+      for (let i = 1; i < nodes.length; i++)
+        assert.ok(
+          nodes[i - 1].compareDocumentPosition(nodes[i]) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+      cleanup();
+    }
+  });
+}
+test("thinking after text in the same final segment folds before the answer", () => {
+  const r = runWithProcess([thoughtGroup]);
+  const view = render(taskContentElement(task({ runs: [r] })));
+  const fold = view.container.querySelector(".run-process-fold button");
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.equal(screen.queryByText("Thought for less than 1 second"), null);
+  assert.ok(screen.getByText("Release is ready"));
+  fireEvent.click(fold);
+  assert.ok(
+    within(fold.parentElement).getByText("Thought for less than 1 second"),
+  );
+  assert.ok(
+    fold.compareDocumentPosition(screen.getByText("Release is ready")) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+});
+test("a tool started after final remains visible after the answer when the process folds", () => {
+  const late = {
+    ...thoughtGroup,
+    afterOutputCount: 1,
+    firstOrder: "2",
+    lastOrder: "2",
+    thinking: 0,
+    tools: { read: 1 },
+    firstTool: { kind: "read", target: "late.md" },
+  };
+  const r = runWithProcess([thoughtGroup, late]);
+  const view = render(taskContentElement(task({ runs: [r] })));
+  const fold = view.container.querySelector(".run-process-fold");
+  const tool = screen.getByRole("button", { name: "Read late.md" });
+  assert.equal(fold.contains(tool), false);
+  assert.ok(
+    screen.getByText("Release is ready").compareDocumentPosition(tool) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+});
+test("parallel groups expose the last active group and quiet thinking never displays a clock", () => {
+  const groups = [1, 21].map((n) => ({
+    ...thoughtGroup,
+    firstOrder: String(n),
+    lastOrder: String(n + 19),
+    tools: { read: 20 },
+    firstTool: { kind: "read", target: "first" },
+    thinking: 0,
+    runningCount: 1,
+    running: {
+      order: String(n),
+      kind: "read",
+      target: "active-" + n,
+      startedAtMs: null,
+    },
+  }));
+  const r = runWithProcess(groups, { phase: "running", terminal: null });
+  const view = render(
+    taskContentElement(task({ currentRunId: r.id, runs: [r] })),
+  );
+  assert.equal(
+    view.container.querySelectorAll(".run-process-group[data-active=true]")
+      .length,
+    1,
+  );
+  assert.ok(screen.getByText("Reading active-21"));
+  assert.equal(screen.queryByText("Reading active-1"), null);
+  const quiet = runWithProcess([thoughtGroup], {
+    phase: "running",
+    terminal: null,
+  });
+  quiet.process.thinkingLive = {
+    order: "1",
+    tail: "Considering both options",
+    startedAtMs: "1000",
+  };
+  view.rerender(
+    taskContentElement(task({ currentRunId: quiet.id, runs: [quiet] }), "2"),
+  );
+  const block = view.container.querySelector(".run-live-thinking");
+  assert.ok(within(block).getByText("Thinking"));
+  assert.ok(within(block).getByText("Considering both options"));
+  assert.doesNotMatch(block.textContent, /second|[0-9]/);
+});
+test("stopped, interrupted and failed runs show the last tool group expanded", () => {
+  for (const phase of ["stopped", "interrupted", "failed"]) {
+    const last = {
+      ...thoughtGroup,
+      firstOrder: "2",
+      lastOrder: "2",
+      tools: { edit: 1 },
+      firstTool: { kind: "edit", target: "file" },
+      thinking: 0,
+      unfinished: 1,
+    };
+    const r = runWithProcess([thoughtGroup, last], {
+      phase,
+      terminal: terminal(phase),
+    });
+    const view = render(taskContentElement(task({ runs: [r] })));
+    assert.equal(view.container.querySelector(".run-process-fold"), null);
+    assert.equal(
+      screen
+        .getByRole("button", { name: "1 call · 1 unfinished" })
+        .getAttribute("aria-expanded"),
+      "true",
+    );
+    cleanup();
+  }
+});
+
+test("an empty, completely observed change set leaves the reply footer with the answer", () => {
+  const value = run({
+    fileChanges: { observation: "complete", changes: [] },
+    output: { ...run().output, response: "Verified", responseKind: "final" },
+  });
+  const view = render(taskContentElement(task({ runs: [value] })));
+  assert.equal(view.container.querySelector(".run-deliverables"), null);
+  assert.ok(
+    view.container.querySelector('[data-role="assistant"].message-info-bar'),
+  );
+});

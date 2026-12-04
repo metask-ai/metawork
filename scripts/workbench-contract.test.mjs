@@ -661,6 +661,42 @@ function terminal(outcome, cause = null, diagnosticDisposition = "absent") {
   };
 }
 
+test("collapsed process groups require bounded tool counts, the first target and sampled thinking duration", () => {
+  const view = productViewFixture(fixture);
+  const group = {
+    afterOutputCount: 0,
+    firstOrder: "1",
+    lastOrder: "21",
+    tools: { read: 20 },
+    firstTool: { kind: "read", target: "x.md" },
+    failed: 0,
+    thinking: 1,
+    thinkingElapsedMs: "5000",
+    unfinished: 0,
+    runningCount: 0,
+    running: null,
+  };
+  const process = view.taskPage.task.runs[0].process;
+  process.segments = [group];
+  assert.deepEqual(
+    decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
+    [group],
+  );
+  for (const change of [
+    { tools: { read: 21 } },
+    { firstTool: null },
+    { firstTool: { kind: "edit", target: "x.md" } },
+    { thinkingElapsedMs: 5000 },
+    { thinking: 0 },
+    { failed: 21 },
+    { unfinished: 21 },
+    { tools: {}, firstTool: null, thinking: 0, thinkingElapsedMs: "0" },
+  ]) {
+    process.segments = [{ ...group, ...change }];
+    assert.throws(() => decodeScopedSnapshot(view));
+  }
+});
+
 test("Task navigation requires a known signal consistent with the frozen page", () => {
   const value = productViewFixture(fixture);
   assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "running");
@@ -910,6 +946,7 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
 test("typed Bash presentation rejects contradictory or malformed detail", () => {
   const candidate = clone(fixture);
   const tool = {
+    afterOutputCount: 0,
     id: "bash-detail",
     order: "1",
     name: "Bash",
@@ -1009,6 +1046,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     const candidate = clone(fixture);
     candidate.tasks[0].runs[0].tools = [
       {
+        afterOutputCount: null,
         id: "tool-1",
         order: "1",
         name,
@@ -1034,6 +1072,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
   const mismatch = clone(fixture);
   mismatch.tasks[0].runs[0].tools = [
     {
+      afterOutputCount: null,
       id: "tool-1",
       order: "1",
       name: "Read",
@@ -1503,6 +1542,7 @@ test("file references expose only preview identity and presentation", () => {
   const referenced = clone(fixture);
   referenced.tasks[0].runs[0].tools = [
     {
+      afterOutputCount: null,
       id: "tool-1",
       order: "1",
       name: "Read",
@@ -3393,6 +3433,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
 
   // Tool records arrive in pages; the page decoder holds the record rules.
   const mismatchedToolFailure = {
+    afterOutputCount: 0,
     id: "tool-mismatch",
     order: "1",
     name: "Bash",
@@ -3682,6 +3723,19 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     },
   });
   assert.doesNotThrow(() => decodeWorkbenchSnapshot(permissionHistory));
+  const approval = permissionHistory.tasks[0].uiHistory[0];
+  approval.afterOutputCount = 1;
+  assert.equal(
+    decodeWorkbenchSnapshot(permissionHistory).tasks[0].uiHistory[0]
+      .afterOutputCount,
+    1,
+  );
+  approval.afterOutputCount = -1;
+  assert.throws(
+    () => decodeWorkbenchSnapshot(permissionHistory),
+    /afterOutputCount/,
+  );
+  delete approval.afterOutputCount;
   permissionHistory.tasks[0].uiHistory[0].permission.requestId =
     "other-request";
   assert.throws(
@@ -3690,6 +3744,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   );
 
   const firstDuplicateTool = {
+    afterOutputCount: null,
     id: "tool-1",
     order: "1",
     name: "Read",
@@ -4485,6 +4540,7 @@ test("presentation anchors are strict and lossless for both messages and generat
     presentationOrder: "18446744073709551614",
   };
   const tool = {
+    afterOutputCount: null,
     id: "tool-1",
     order: "1",
     name: "Read",

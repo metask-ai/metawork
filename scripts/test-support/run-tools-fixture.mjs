@@ -1,3 +1,4 @@
+import { processToolKinds } from "../../frontend/src/bridge/contracts.ts";
 // Renderer fixtures still describe a Run's Tool records as `tools`. The task
 // page carries only their summary and file references, and the records arrive
 // in pages. These helpers derive both the way the Host does.
@@ -21,9 +22,54 @@ function byOrder(left, right) {
 }
 
 /** The Run as a task page carries it: summary and references, no records. */
+function fixtureKind(name = "") {
+  if (name.startsWith("mcp__")) return "mcp";
+  const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  return processToolKinds.includes(kind) ? kind : "other";
+}
+
 export function withToolSummary(run) {
-  const tools = [...(run.tools ?? [])].sort(byOrder);
-  const running = tools.filter((tool) => tool.state === "running");
+  const tools = (run.tools ?? [])
+    .map((tool, i) => ({ ...tool, order: tool.order ?? String(i + 1) }))
+    .sort(byOrder);
+  const segments = [];
+  for (let start = 0; start < tools.length; start += 20) {
+    const group = tools.slice(start, start + 20);
+    const counts = {};
+    for (const tool of group) {
+      const kind = fixtureKind(tool.name);
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+    const open = group.filter((tool) => tool.state === "running");
+    const running = run.terminal ? [] : open;
+    const describe = (tool) => ({
+      kind: fixtureKind(tool.name),
+      target:
+        tool.presentation?.target ??
+        tool.bash?.description ??
+        tool.bash?.command ??
+        null,
+    });
+    segments.push({
+      afterOutputCount: 0,
+      firstOrder: group[0].order,
+      lastOrder: group.at(-1).order,
+      tools: counts,
+      firstTool: describe(group[0]),
+      failed: group.filter((tool) => tool.state === "failed").length,
+      unfinished: run.terminal ? open.length : 0,
+      thinking: 0,
+      thinkingElapsedMs: "0",
+      runningCount: running.length,
+      running: running.length
+        ? {
+            ...describe(running[0]),
+            order: running[0].order,
+            startedAtMs: null,
+          }
+        : null,
+    });
+  }
   const media = [];
   const candidates = [];
   for (const tool of tools)
@@ -51,12 +97,18 @@ export function withToolSummary(run) {
   // Host's. The listed records stay on the object for the page cache.
   const derived = run.tools !== undefined || !run.toolLog;
   return {
+    elapsedMs: null,
     ...run,
+    process: derived
+      ? {
+          revision: recordsRevision(tools),
+          segments,
+        }
+      : (run.process ?? { revision: "0", segments: [] }),
     toolLog: derived
       ? {
           count: String(tools.length),
           revision: recordsRevision(tools),
-          runningName: running.length === 1 ? running[0].name : null,
         }
       : run.toolLog,
     fileReferences:
@@ -85,13 +137,23 @@ export function runToolsCacheFor(task, securityEpoch) {
   const cache = new RunToolsCache();
   for (const run of task?.runs ?? []) {
     if (!run.tools?.length) continue;
-    cache.set(runToolsKey(task.id, run.id, securityEpoch), {
-      revision: withToolSummary(run).toolLog.revision,
-      tools: [...run.tools].sort(byOrder),
-      nextAfterOrder: null,
-      status: "ready",
-      readWhileActive: false,
-    });
+    const { process } = withToolSummary(run);
+    for (const segment of process.segments) {
+      cache.set(
+        runToolsKey(task.id, run.id, securityEpoch) + ":" + segment.firstOrder,
+        {
+          revision: process.revision,
+          status: "ready",
+          entries: [...run.tools]
+            .sort(byOrder)
+            .filter(
+              (tool) =>
+                BigInt(tool.order) >= BigInt(segment.firstOrder) &&
+                BigInt(tool.order) <= BigInt(segment.lastOrder),
+            ),
+        },
+      );
+    }
   }
   return cache;
 }
@@ -108,9 +170,9 @@ export function runToolsLoaderFor(runs, securityEpoch = "1") {
       requestId: "1",
       state: run ? "ready" : "missing",
       securityEpoch,
-      revision: run ? withToolSummary(run).toolLog.revision : "0",
+      revision: run ? withToolSummary(run).process.revision : "0",
       total: String(run?.tools?.length ?? 0),
-      tools,
+      entries: tools,
       nextAfterOrder: null,
     };
   };
