@@ -892,9 +892,10 @@ desktopVertical: try {
       await verifyStorageFailures({
         dataRoot,
         fixtureRoot,
-        startApplication,
-        waitForBridge,
-        snapshot,
+        async openSnapshot() {
+          startApplication({ installProvider: false });
+          return waitForBridge();
+        },
         stopApplication,
         pid: () => app.pid,
         evidence: process.env.METAWORK_STORAGE_FAILURE_EVIDENCE,
@@ -2795,7 +2796,7 @@ desktopVertical: try {
   await removeWorkspaceWithRetry();
 }
 
-function startApplication() {
+function startApplication({ installProvider = true } = {}) {
   exitState = null;
   app = spawn(binary, [], {
     cwd: appCwd,
@@ -2813,7 +2814,9 @@ function startApplication() {
         attachmentJpegPath,
         attachmentLogPath,
       ].join("\n"),
-      METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: baseUrl,
+      METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: installProvider
+        ? baseUrl
+        : undefined,
       ...(chromeProbePort === null
         ? {}
         : {

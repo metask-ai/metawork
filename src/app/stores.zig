@@ -291,7 +291,7 @@ test "SQLite history startup reports incompatible migrations and preserves faile
         const view = try control.writeViewFixture(&buffer, .{});
         const snapshot = try std.json.parseFromSlice(std.json.Value, a, view, .{});
         defer snapshot.deinit();
-        const capabilities = snapshot.value.object.get("capabilities").?.object;
+        const capabilities = snapshot.value.object.get("context").?.object.get("capabilities").?.object;
         try std.testing.expect(!capabilities.get("taskHistoryPersistence").?.bool);
         try std.testing.expectEqualStrings("write_failed", capabilities.get("taskHistoryPersistenceHealth").?.string);
         try std.testing.expectEqual(@as(usize, 0), health.count);

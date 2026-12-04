@@ -16,9 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 export async function verifyStorageFailures({
   dataRoot,
   fixtureRoot,
-  startApplication,
-  waitForBridge,
-  snapshot,
+  openSnapshot,
   stopApplication,
   pid,
   evidence,
@@ -30,14 +28,8 @@ export async function verifyStorageFailures({
     await cp(clean, dataRoot, { recursive: true });
     try {
       await prepare();
-      startApplication();
-      await waitForBridge();
-      let state, log;
-      try {
-        state = await snapshot();
-      } finally {
-        log = await stopApplication(label);
-      }
+      const state = await openSnapshot();
+      const log = await stopApplication(label);
       const rows = log
         .trimEnd()
         .split("\n")
