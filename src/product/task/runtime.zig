@@ -4091,7 +4091,6 @@ pub const Runtime = struct {
                 .cancelled => .cancelled,
             }),
             .tool_namespace = record.log_namespace,
-            .source = @as(agent.PermissionDecisionSource, .callback),
         });
     }
 
@@ -8519,6 +8518,12 @@ pub const Runtime = struct {
             task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
         const attempt_id = job.attempt.attempt_id;
         const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
+        // A rejected rebind can finish before original-session restoration starts.
+        // The job owns that outcome until teardown; cleanup failures take precedence.
+        const rebind_failure: ?recovery_job.Failure = if (job.rebind) |rebind|
+            if (rebind.phase == .closing_original and job.cancellation.load(.acquire)) .cancelled else rebind.failure
+        else
+            null;
         const started_ms = job.log_started_ms;
         task.runtime.restore_job = null;
         task.runtime.active_operation = .none;
@@ -8527,7 +8532,7 @@ pub const Runtime = struct {
             task.runtime.last_restore_failure = .candidate_cleanup_failed;
         }
         if (self.log_sink) |sink| {
-            const failure = task.runtime.last_restore_failure;
+            const failure = task.runtime.last_restore_failure orelse rebind_failure;
             const origin: ?log.Origin = if (failure) |reason| switch (reason) {
                 .cancelled => .user,
                 .checkpoint_io => .environment,

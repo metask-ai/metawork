@@ -5149,7 +5149,13 @@ pub const Runtime = struct {
     }
 
     fn recordInputRejected(self: *Runtime, task_id: u64, action: enum { send, edit, retry }, reason: task_runtime.SendInputReason) void {
-        if (self.log_sink) |sink| sink.record(if (reason == .admission_failed or reason == .rewind_position_rejected) .@"error" else .warn, .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = task_runtime.Runtime.inputFailureOrigin(reason) });
+        const sink = self.log_sink orelse return;
+        const level: product_log.Level = switch (reason) {
+            .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
+            .session_releasing, .session_capacity, .binding_changed, .binding_unavailable, .models_catalog_loading, .models_catalog_failed, .metask_authorization_recovering, .metask_connection_unavailable, .workspace_unavailable, .task_busy, .catalog_loading, .catalog_unavailable, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .checkpoint_unavailable => .warn,
+            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
+        };
+        sink.record(level, .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = task_runtime.Runtime.inputFailureOrigin(reason) });
     }
 
     pub fn sendInput(self: *Runtime, operation_id: []const u8, task_id: u64, input: TaskRunInput) Error!SendInputResult {
@@ -26965,7 +26971,12 @@ test "Product logs task and input admission failures at the caller boundary" {
     _ = try control.editTaskInput("edit", 3, 7, input);
     try records.expect(2, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
     _ = try control.retryTaskInput(3, "absent", "retry");
-    try records.expect(3, .@"input.rejected", .warn, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+    try records.expect(3, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+    control.shutting_down = true;
+    defer control.shutting_down = false;
+    const stopped = try control.sendInput("shutdown", 3, .{ .text = "private-log-sentinel" });
+    try std.testing.expectEqual(.shutting_down, stopped.reason.?);
+    try records.expect(4, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
 }
 
 test "Product view queued recovery failure preserves the shared Session blocker fixture" {
