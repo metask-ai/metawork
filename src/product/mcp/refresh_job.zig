@@ -13,6 +13,11 @@ pub const State = enum(u8) {
     cancelled,
 };
 
+pub const Failure = union(enum) {
+    activation: agent.McpActivationUnavailableReason,
+    catalog_error: ports.CatalogError,
+};
+
 pub const Outcome = union(enum) {
     empty,
     retained,
@@ -20,7 +25,7 @@ pub const Outcome = union(enum) {
         activation: *agent.McpActivation,
         selection: ?*agent.McpSelection,
     },
-    unavailable,
+    unavailable: Failure,
 };
 
 pub const Job = struct {
@@ -32,7 +37,7 @@ pub const Job = struct {
     allowlists: []const agent.McpServerAllowlist,
     build_admission: bool,
     state: std.atomic.Value(State) = .init(.queued),
-    outcome: Outcome = .unavailable,
+    outcome: Outcome = .empty,
 
     pub fn executorJob(self: *Job) ports.Job {
         return .{
@@ -76,9 +81,9 @@ pub const Job = struct {
                         self.catalog.createAdmissionSelection(
                             activation,
                             self.allowlists,
-                        ) catch {
+                        ) catch |err| {
                             activation.deinit();
-                            break :activated .unavailable;
+                            break :activated .{ .unavailable = .{ .catalog_error = err } };
                         }
                     else
                         null;
@@ -87,10 +92,10 @@ pub const Job = struct {
                         .selection = selection,
                     } };
                 },
-                .unavailable => |reason| if (reason == .refresh_rejected) .retained else .unavailable,
+                .unavailable => |reason| if (reason == .refresh_rejected) .retained else .{ .unavailable = .{ .activation = reason } },
             }
-        else |_|
-            .unavailable;
+        else |err|
+            .{ .unavailable = .{ .catalog_error = err } };
         // Publication permits the consumer to reclaim the entire job.
         const notifier = self.notifier;
         self.state.store(.completed, .release);
@@ -113,7 +118,7 @@ pub const Job = struct {
 
 const TestHarness = struct {
     notifications: usize = 0,
-    outcome: agent.McpActivationOutcome = .empty,
+    outcome: ports.CatalogError!agent.McpActivationOutcome = .empty,
 
     fn activate(context: *anyopaque) ports.CatalogError!agent.McpActivationOutcome {
         const self: *TestHarness = @ptrCast(@alignCast(context));
@@ -220,6 +225,17 @@ test "Product MCP refresh job distinguishes pre-publication rejection from unkno
         defer job.deinit();
         job.executorJob().execute_fn(job);
         try std.testing.expectEqual(State.completed, job.state.load(.acquire));
-        try std.testing.expect(if (reason == .refresh_rejected) job.outcome == .retained else job.outcome == .unavailable);
+        if (reason == .refresh_rejected)
+            try std.testing.expect(job.outcome == .retained)
+        else
+            try std.testing.expectEqual(reason, job.outcome.unavailable.activation);
     }
+}
+
+test "refresh worker preserves the catalog port error" {
+    var harness = TestHarness{ .outcome = error.OutOfMemory };
+    const job = try harness.job();
+    defer job.deinit();
+    job.executorJob().execute_fn(job);
+    try std.testing.expectEqual(error.OutOfMemory, job.outcome.unavailable.catalog_error);
 }
