@@ -25,12 +25,14 @@ fn providerOrigin(category: agent.ModelError.Category) log.Origin {
     };
 }
 
-const Classification = struct { level: log.Level, origin: ?log.Origin };
+pub const Classification = struct { level: log.Level, origin: ?log.Origin, interruption: Interruption };
 
-fn classify(facts: state.ProductTerminalFacts, reason: Interruption, model: ?*const state.RunModelError) Classification {
-    if (facts.outcome == .completed) return .{ .level = .info, .origin = null };
-    if (facts.outcome == .stopped and facts.cause == .permission_required) return .{ .level = .info, .origin = null };
-    const cause = facts.cause orelse return .{ .level = .@"error", .origin = .unknown };
+pub fn classify(run: *const state.RunRecord, facts: state.ProductTerminalFacts, source: Finalization) Classification {
+    const reason: Interruption = if (source == .history_load) .previous_exit else interruption(run, facts.cause);
+    const model = run.terminal_payload.model_error;
+    if (facts.outcome == .completed) return .{ .interruption = reason, .level = .info, .origin = null };
+    if (facts.outcome == .stopped and facts.cause == .permission_required) return .{ .interruption = reason, .level = .info, .origin = null };
+    const cause = facts.cause orelse return .{ .interruption = reason, .level = .@"error", .origin = .unknown };
     const origin: log.Origin = switch (cause) {
         .session_close => if (reason == .execution_lost) .unknown else .user,
         .app_shutdown, .user_cancel, .approval_mode_change, .account_logout, .edit_and_rerun => .user,
@@ -50,14 +52,14 @@ fn classify(facts: state.ProductTerminalFacts, reason: Interruption, model: ?*co
         },
         else => false,
     };
-    return .{ .level = if (normal) .info else .@"error", .origin = origin };
+    return .{ .interruption = reason, .level = if (normal) .info else .@"error", .origin = origin };
 }
 
 pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRecord, source: Finalization, process_for_session: ?*const fn (u64) ?u32) void {
     const facts = state.productTerminalFacts(run).?;
-    const reason: Interruption = if (source == .history_load) .previous_exit else interruption(run, facts.cause);
     const model = run.terminal_payload.model_error;
-    const classification = classify(facts, reason, model);
+    const classification = classify(run, facts, source);
+    const reason = classification.interruption;
     var tool_calls: usize = 0;
     var tool_failures: usize = 0;
     for (run.tools) |*slot| if (slot.*) |*tool| {

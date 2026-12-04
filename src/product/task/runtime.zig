@@ -3147,7 +3147,7 @@ pub const Runtime = struct {
         /// Edited messages waiting for their own rewind. One of them is the
         /// reason the Run that just ended was stopped, so it waits for its
         /// turn instead of failing with it.
-        except_rewinds,
+        except_rewinds: *const task_state.RunRecord,
     };
 
     /// Freeze the current batch by changing its records, never a sticky Task flag.
@@ -3163,7 +3163,10 @@ pub const Runtime = struct {
             if (record.state != .waiting) continue;
             record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
             record.reason = reason;
-            if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason });
+            if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason }, switch (scope) {
+                .all => null,
+                .except_rewinds => |run| run,
+            });
             self.releaseSubmissionPayload(record);
             changed = true;
         }
@@ -3226,12 +3229,15 @@ pub const Runtime = struct {
         };
     }
 
-    fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure) void {
-        if (self.log_sink) |sink| sink.record(inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+    fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure, terminal_run: ?*const task_state.RunRecord) void {
+        const sink = self.log_sink orelse return;
+        const terminal = if (terminal_run) |run| run_logging.classify(run, task_state.productTerminalFacts(run).?, .live) else null;
+        sink.record(if (terminal) |value| value.level else inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
             .task_id = task_id,
+            .run_id = if (terminal_run) |run| @as(?u64, run.id) else null,
             .reason = failure.reason,
             .blocking_task_id = failure.blocking_task_id,
-            .origin = inputFailureOrigin(failure.reason),
+            .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason),
         });
     }
 
@@ -3247,7 +3253,7 @@ pub const Runtime = struct {
         self.input_failure_changed = true;
         record.reason = reason;
         record.blocking_task_id = blocking_task_id;
-        self.recordInputFailed(task_id, failure);
+        self.recordInputFailed(task_id, failure, null);
         if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
         self.releaseSubmissionPayload(record);
     }
@@ -8304,7 +8310,7 @@ pub const Runtime = struct {
                 // A Run this Task stopped to make room for an edited message
                 // does not retire that message: it is the reason the Run
                 // stopped, and it is still waiting for the rewind it carries.
-                _ = self.cancelWaitingInputs(task.durable.id, .admission_failed, .except_rewinds);
+                _ = self.cancelWaitingInputs(task.durable.id, .admission_failed, .{ .except_rewinds = run });
             }
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted and record.state != .transferred) {

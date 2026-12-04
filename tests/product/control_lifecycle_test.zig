@@ -8189,29 +8189,59 @@ test "Task deletion releases an idle Session without blocking the caller" {
     try std.testing.expectEqual(@as(usize, 1), destroyed);
 }
 
-test "a failed Run records each waiting message once when retiring the batch" {
-    var records: product_control.TestSupport.RunLog = .{ .only = .@"input.failed" };
-    var configuration = productControlConfiguration();
-    configuration.log_sink = records.sink();
-    const scenario = try ReviewScenario.initApproval(configuration, 2, .controlled_callback_failed, false, .manual, "\"currentRunPhase\":\"running\"");
-    defer scenario.deinit();
-    defer fake_core.releaseControlled();
-    const id = scenario.task_id;
-    const task = scenario.control.testTask(id).?;
-    const messages = [_][]const u8{ "first", "second" };
-    for (messages) |message| {
-        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, id, .{ .text = message })).outcome);
-        try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
-    }
-    fake_core.releaseControlled();
-    try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"failed\"");
-    scenario.control.syncLifecycle();
-    try std.testing.expectEqual(2, records.count);
-    for (messages, 0..) |message, index| {
-        const record = findSubmission(task, message).?;
-        try std.testing.expectEqual(.failed, record.state);
-        try std.testing.expectEqual(.admission_failed, record.reason.?);
-        try records.expect(index, .@"input.failed", .@"error", .{ .task_id = id, .reason = "admission_failed", .origin = "internal" });
+test "Run terminal classification follows each waiting message when retiring the batch" {
+    for ([_]fixture.Plan{ .controlled_callback_failed, .model_error_controlled, .controlled }) |plan| {
+        var records: product_control.TestSupport.RunLog = .{};
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, plan, false, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        // Keep both messages queued even if Core opens live input while
+        // Control is observing the active Run.
+        fake_core.forced_input_status = wire.STATUS_TOO_LATE;
+        defer fake_core.forced_input_status = null;
+        const id = scenario.task_id;
+        const task = scenario.control.testTask(id).?;
+        const run = &task.durable.runs[0].?;
+        const messages = [_][]const u8{ "first", "second" };
+        for (messages) |message| {
+            try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, id, .{ .text = message })).outcome);
+            try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
+        }
+        records.count = 0;
+        if (plan == .controlled) try scenario.control.cancel(id, run.id);
+        fake_core.releaseControlled();
+        try waitControlSnapshot(&scenario.control, "\"activeOperation\":null");
+        scenario.control.syncLifecycle();
+        const terminal = task_state.productTerminalFacts(run).?;
+        for (messages) |message| {
+            const record = findSubmission(task, message).?;
+            try std.testing.expectEqual(.failed, record.state);
+            try std.testing.expectEqual(.admission_failed, record.reason.?);
+        }
+        const level: @TypeOf(records.entries[0].level) = if (plan == .controlled) .info else .@"error";
+        const origin: []const u8 = switch (plan) {
+            .controlled => "user",
+            .model_error_controlled => "external_service",
+            .controlled_callback_failed => "internal",
+            else => unreachable,
+        };
+        var runs: usize = 0;
+        var failures: usize = 0;
+        for (records.entries[0..records.count], 0..) |entry, index| switch (entry.event) {
+            .@"run.finished" => {
+                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .origin = origin, .cause = @tagName(terminal.cause.?), .outcome = @tagName(terminal.outcome), .interruption = "none" });
+                runs += 1;
+            },
+            .@"input.failed" => {
+                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .reason = "admission_failed", .origin = origin });
+                failures += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(1, runs);
+        try std.testing.expectEqual(messages.len, failures);
     }
 }
 
