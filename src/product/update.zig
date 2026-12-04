@@ -24,8 +24,6 @@ pub const Limits = struct {
     pub const installer_signature_text = 88;
 };
 
-/// The Ed25519 key official installers are signed with. Empty until the
-/// release owner provisions it, which keeps in-app installation closed.
 pub const installer_public_key: ?[32]u8 = decodeKey(std.mem.trim(u8, @embedFile("update_public_key.txt"), " \r\n"));
 
 fn decodeKey(comptime text: []const u8) ?[32]u8 {
@@ -406,8 +404,6 @@ pub const Runtime = struct {
         return release;
     }
 
-    /// Starts downloading the installer the user asked for. One download at a
-    /// time, and only for the release the user saw.
     pub fn beginInstall(self: *Runtime, expected_version: []const u8) ?InstallPreparation {
         if (!self.available or self.install != null or self.install_state == .launching) return null;
         const release = self.latest(expected_version) orelse return null;
@@ -441,8 +437,6 @@ pub const Runtime = struct {
         self.install_state = .ready;
     }
 
-    /// Authorizes running the verified installer for exactly the version the
-    /// user confirmed; the application quits once it has started.
     pub fn beginLaunch(self: *Runtime, expected_version: []const u8) ?Version {
         if (!self.available or self.install_state != .ready) return null;
         const prepared = self.prepared orelse return null;

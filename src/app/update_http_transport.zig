@@ -21,8 +21,6 @@ pub const Transport = struct {
     /// `diagnostic` receives the execution evidence when the request itself
     /// failed, and stays null when a response arrived.
     perform_fn: *const fn (*anyopaque, Request, []u8, *const Cancellation, *?update.CheckDiagnostic) Error!Response,
-    /// Streams an official installer into `sink` and returns the HTTP status;
-    /// only a 200 body is written.
     download_fn: *const fn (*anyopaque, update.Url, *std.Io.Writer, *const Cancellation) Error!u16,
 };
 

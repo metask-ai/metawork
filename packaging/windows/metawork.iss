@@ -78,8 +78,6 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#AppBundleId}"; Flags: don
 
 [Run]
 Filename: "{app}\bin\{#AppExecutableName}.exe"; Description: "{cm:LaunchProgram,{#StringChange(AppDisplayName, '&', '&&')}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
-; An in-app update runs this installer silently with /RELAUNCH=1 after the
-; application has quit, so the new version starts again once it is in place.
 Filename: "{app}\bin\{#AppExecutableName}.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: RelaunchAfterUpdate
 
 [Code]

@@ -24,7 +24,6 @@ export function readPublicKey(file = publicKeyPath) {
   return key;
 }
 
-/** The private seed the Sparkle `generate_keys` tool keeps in the login keychain. */
 export function readKeychainSeed() {
   const text = execFileSync(
     "/usr/bin/security",

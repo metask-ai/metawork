@@ -536,8 +536,6 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestRestart(expected_version) else .unavailable;
     }
-    /// The installer outlives this process: it waits for the window to exit,
-    /// replaces the installation and starts the new version.
     fn launchUpdateInstaller(context: ?*anyopaque, path: []const u8) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context.?));
         if (builtin.os.tag != .windows) return error.Unsupported;

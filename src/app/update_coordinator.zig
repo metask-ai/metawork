@@ -16,7 +16,6 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-/// Starts the verified installer and quits the application.
 pub const Launcher = struct {
     context: ?*anyopaque,
     launch_fn: *const fn (?*anyopaque, []const u8) anyerror!void,
@@ -28,9 +27,6 @@ fn installerName(buffer: []u8, version: *const update.Version) []const u8 {
     return std.fmt.bufPrint(buffer, "metawork-{s}-setup.exe", .{version.text.slice()}) catch unreachable;
 }
 
-/// Writes the installer to its file while it arrives and checks it against
-/// the size and signature the manifest promised, so nothing unverified is
-/// ever given the installer's name.
 const InstallerSink = struct {
     interface: std.Io.Writer,
     file: std.Io.File.Writer,
@@ -124,8 +120,6 @@ const Job = struct {
         }
     }
 
-    /// Replaces whatever an earlier download left with the installer for
-    /// this version, published under its name only once fully verified.
     fn prepare(self: *Job, input: update.InstallPreparation) update.InstallResult {
         const io = self.cancellation.io;
         const cwd = std.Io.Dir.cwd();
@@ -218,7 +212,6 @@ pub const Coordinator = struct {
     download: ?*Job = null,
     install: ?*Job = null,
     stopped: bool = true,
-    /// Where the verified installer is kept; owned by Application.
     installer_directory: []const u8,
 
     fn now(self: *const Coordinator) u64 {
@@ -289,8 +282,6 @@ pub const Coordinator = struct {
         return if (self.stopped) .unavailable else .accepted;
     }
 
-    /// Runs the installer prepared for exactly this version. On success the
-    /// Host is already quitting so the installer can replace the files.
     pub fn requestRestart(self: *Coordinator, expected_version: []const u8) Outcome {
         self.assertMain();
         if (self.stopped) return .unavailable;
