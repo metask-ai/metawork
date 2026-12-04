@@ -83,7 +83,7 @@ pub fn prepare(
         .quarantined_credentials_retained
     else
         .none;
-    var restored_bytes = configuration_store.loadAlloc(std.heap.c_allocator) catch |err| switch (err) {
+    var restored_bytes = configuration_store.loadAllocWithCause(std.heap.c_allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             log.storageOpenFailed(sink, .mcp_configuration, err);
@@ -195,7 +195,7 @@ pub fn prepare(
             migrated.value,
             configuration_limits,
         ) catch unreachable;
-        if (configuration_store.commit(migrated_bytes)) |_| {
+        if (configuration_store.commitWithCause(migrated_bytes)) |_| {
             migrations_applied = 1;
         } else |err| {
             log.storageOpenFailed(sink, .mcp_configuration, err);

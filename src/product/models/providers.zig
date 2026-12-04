@@ -1077,11 +1077,16 @@ pub fn decode(
 /// Recognize only retired envelope versions. Current-format corruption keeps
 /// the ordinary recovery path; no retired records are replayed into live state.
 pub fn isRetiredCanonical(allocator: std.mem.Allocator, bytes: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    const schema = canonicalSchema(allocator, bytes) orelse return false;
+    return schema == 1 or schema == 2;
+}
+
+pub fn canonicalSchema(allocator: std.mem.Allocator, bytes: []const u8) ?i64 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const schema = parsed.value.object.get("schema") orelse return false;
-    return schema == .integer and (schema.integer == 1 or schema.integer == 2);
+    if (parsed.value != .object) return null;
+    const schema = parsed.value.object.get("schema") orelse return null;
+    return if (schema == .integer) schema.integer else null;
 }
 
 /// Retired metadata contributes cleanup obligations only. No provider, model,
@@ -1324,22 +1329,22 @@ pub const FileStore = struct {
 
     /// Preserve the exact canonical bytes before the normal atomic empty
     /// replacement. Failure leaves the original canonical available to retry.
-    pub fn quarantine(self: *FileStore, bytes: []const u8) FileStoreError!void {
+    pub fn quarantine(self: *FileStore, bytes: []const u8) !void {
         var storage: [80]u8 = undefined;
         const name = try self.quarantineName(&storage);
-        const file = self.dir.createFile(self.io, name, .{ .exclusive = true, .permissions = privateFilePermissions(), .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = try self.dir.createFile(self.io, name, .{ .exclusive = true, .permissions = privateFilePermissions(), .resolve_beneath = true });
         defer file.close(self.io);
-        file.writeStreamingAll(self.io, bytes) catch return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
         try self.syncDirectory();
     }
 
     /// Sets the canonical file aside unread, for one too large to read here,
     /// and returns the name it went under. Until the replacement commits
     /// there is no canonical: `restoreQuarantined` puts it back.
-    pub fn quarantineFile(self: *FileStore, storage: *[80]u8) FileStoreError![]const u8 {
+    pub fn quarantineFile(self: *FileStore, storage: *[80]u8) ![]const u8 {
         const name = try self.quarantineName(storage);
-        std.Io.Dir.rename(self.dir, store_file_name, self.dir, name, self.io) catch return error.WriteFailed;
+        try std.Io.Dir.rename(self.dir, store_file_name, self.dir, name, self.io);
         self.syncDirectory() catch |err| {
             self.restoreQuarantined(name);
             return err;
@@ -1354,20 +1359,24 @@ pub const FileStore = struct {
         self.syncDirectory() catch {};
     }
 
-    fn quarantineName(self: *FileStore, storage: *[80]u8) FileStoreError![]const u8 {
+    fn quarantineName(self: *FileStore, storage: *[80]u8) ![]const u8 {
         var random: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const hex = std.fmt.bytesToHex(random, .lower);
         return std.fmt.bufPrint(storage, ".models.{s}.quarantine", .{hex}) catch error.WriteFailed;
     }
 
-    fn syncDirectory(self: *FileStore) FileStoreError!void {
+    fn syncDirectory(self: *FileStore) !void {
         if (builtin.os.tag == .windows) return;
         const directory: std.Io.File = .{ .handle = self.dir.handle, .flags = .{ .nonblocking = false } };
-        directory.sync(self.io) catch return error.WriteFailed;
+        try directory.sync(self.io);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
+        self.commitWithCause(bytes) catch |err| return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
+    }
+
+    pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (builtin.is_test) switch (self.commit_fault) {
             .none => {},
             .write_failed => return error.WriteFailed,
@@ -1376,30 +1385,28 @@ pub const FileStore = struct {
         };
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
         var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_storage: [64]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_storage);
-        name_writer.print(".models.{s}.tmp", .{random_hex}) catch
-            return error.WriteFailed;
+        try name_writer.print(".models.{s}.tmp", .{random_hex});
         const temp_name = name_writer.buffered();
-        const file = self.dir.createFile(self.io, temp_name, .{
+        const file = try self.dir.createFile(self.io, temp_name, .{
             .exclusive = true,
             .permissions = privateFilePermissions(),
             .resolve_beneath = true,
-        }) catch return error.WriteFailed;
+        });
         var file_open = true;
         var temp_exists = true;
         defer {
             if (file_open) file.close(self.io);
             if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
         }
-        file.writeStreamingAll(self.io, bytes) catch return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
+        try file.writeStreamingAll(self.io, bytes);
+        try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        self.dir.rename(temp_name, self.dir, store_file_name, self.io) catch
-            return error.WriteFailed;
+        try self.dir.rename(temp_name, self.dir, store_file_name, self.io);
         temp_exists = false;
         if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
     }
