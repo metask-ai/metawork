@@ -6831,7 +6831,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expectError(error.TaskBusy, control.createHandoffTask(source, &instance, "busy", workspace, null, model, null, null, .manual));
     control.approval_history_unknown = null;
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"task.create_rejected", .warn, .{ .workspace_kind = "manual", .reason = "TaskBusy", .origin = "internal" });
+    try records.expect(0, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "TaskBusy", .origin = "internal" });
     persistence.result = .failed;
     try std.testing.expectError(error.TaskPersistenceFailed, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual));
     try std.testing.expect(try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1") == null);
@@ -8187,6 +8187,79 @@ test "Task deletion releases an idle Session without blocking the caller" {
     fake_core.unlock();
     try std.testing.expect(abort_calls <= 1);
     try std.testing.expectEqual(@as(usize, 1), destroyed);
+}
+
+test "a failed Run records each waiting message once when retiring the batch" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"input.failed" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initApproval(configuration, 2, .controlled_callback_failed, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const id = scenario.task_id;
+    const task = scenario.control.testTask(id).?;
+    const messages = [_][]const u8{ "first", "second" };
+    for (messages) |message| {
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, id, .{ .text = message })).outcome);
+        try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
+    }
+    fake_core.releaseControlled();
+    try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"failed\"");
+    scenario.control.syncLifecycle();
+    try std.testing.expectEqual(2, records.count);
+    for (messages, 0..) |message, index| {
+        const record = findSubmission(task, message).?;
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(.admission_failed, record.reason.?);
+        try records.expect(index, .@"input.failed", .@"error", .{ .task_id = id, .reason = "admission_failed", .origin = "internal" });
+    }
+}
+
+test "workspace removal reports the same user result for queued and newly submitted messages" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"input.failed" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initConfigured(configuration, 2, .ui_wait, false);
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const messages = [_][]const u8{ "first", "second" };
+    for (messages) |message| {
+        try std.testing.expectEqual(.accepted, (try control.sendInput(message, id, .{ .text = message })).outcome);
+        try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
+    }
+    // Keep the Workspace in its removing state across both Control calls.
+    var close_released: std.Io.Event = .unset;
+    fake_core.lock();
+    fake_core.session_destroy_probe = .{ .context = &close_released, .observe_fn = struct {
+        fn wait(context: *anyopaque) void {
+            const event: *std.Io.Event = @ptrCast(@alignCast(context));
+            event.waitUncancelable(std.testing.io);
+        }
+    }.wait };
+    fake_core.unlock();
+    defer {
+        close_released.set(std.testing.io);
+        fake_core.lock();
+        fake_core.session_destroy_probe = null;
+        fake_core.unlock();
+    }
+    try control.removeWorkspace(task.durable.workspace_id);
+    for (messages, 0..) |message, index| {
+        const record = findSubmission(task, message).?;
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(.workspace_removing, record.reason.?);
+        try records.expect(index, .@"input.failed", .info, .{ .task_id = id, .reason = "workspace_removing", .origin = "user" });
+    }
+    control.syncLifecycle();
+    try std.testing.expectEqual(2, records.count);
+    records.only = .@"input.rejected";
+    const rejected = try control.sendInput("late", id, .{ .text = "after removal started" });
+    try std.testing.expectEqual(.rejected, rejected.outcome);
+    try std.testing.expectEqual(.workspace_removing, rejected.reason.?);
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"input.rejected", .info, .{ .task_id = id, .action = "send", .reason = "workspace_removing", .origin = "user" });
 }
 
 test "Workspace removal interrupts live Runs without deleting Task history" {
@@ -13472,6 +13545,7 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     const task = control.testTask(id).?;
     try std.testing.expectError(error.SessionCapacity, control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control)));
+    try records.expect(0, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "SessionCapacity", .origin = "internal" });
     try std.testing.expect(task.runtime.hasAttachedSession());
     try std.testing.expect(!task.runtime.cancel_requested);
     try std.testing.expectEqual(run_id, task.runtime.active_operation.run);
@@ -13519,8 +13593,10 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try waitInitialTaskCatalog(&control, second);
     _ = try runPreparedTask(&control, second, .{ .text = "Occupy the only live Session." });
     try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    records = .{ .only = .@"input.failed" };
     try std.testing.expectEqual(.accepted, (try control.sendInput("busy-capacity", id, .{ .text = "Keep the unavailable draft." })).outcome);
     try std.testing.expectEqual(.session_capacity, task.input_submissions.items[0].reason.?);
+    try records.expect(0, .@"input.failed", .info, .{ .task_id = id, .reason = "session_capacity", .origin = "internal" });
     try std.testing.expect(task.input_submissions.items[0].blocking_task_id == null);
     fake_core.releaseControlled();
     const other = control.testTask(second).?;
@@ -13533,6 +13609,7 @@ test "Session pressure never cancels busy work or automatically retries a failed
     fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
     try std.testing.expectEqual(.accepted, (try control.sendInput("start-release", id, .{ .text = "Try releasing capacity." })).outcome);
     try std.testing.expectEqual(.session_releasing, task.input_submissions.items[1].reason.?);
+    try records.expect(1, .@"input.failed", .warn, .{ .task_id = id, .reason = "session_releasing", .origin = "internal" });
     for (0..5000) |_| {
         control.syncLifecycle();
         if (other.runtime.close_failed) break;
@@ -13543,6 +13620,8 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try std.testing.expectEqual(.failed, failed.state);
     try std.testing.expectEqual(.session_close_failed, failed.reason.?);
     try std.testing.expectEqual(second, failed.blocking_task_id.?);
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"input.failed", .@"error", .{ .task_id = id, .reason = "session_close_failed", .origin = "internal", .blocking_task_id = second });
     try std.testing.expect(failed.payload == null);
     try std.testing.expectEqual(run_id, task.durable.runs[0].?.id);
     try std.testing.expect(task.durable.runs[1] == null);

@@ -4287,7 +4287,12 @@ pub const Runtime = struct {
                 .internal,
             else => null,
         };
-        sink.record(if (anticipated != null) .warn else .@"error", .@"task.create_rejected", .{ .workspace_kind = kind, .reason = err, .origin = anticipated orelse .internal });
+        const level: product_log.Level = if (anticipated == null) .@"error" else if (anticipated == .user or err == error.TaskBusy) .info else switch (err) {
+            error.SessionCapacity, error.TaskCapacity, error.ProjectionCapacity, error.ExecutionInUse, error.CatalogLoading => .info,
+            error.SessionReleaseFailed, error.TaskPersistenceFailed, error.ScheduledTaskPersistenceFailed => .@"error",
+            else => .warn,
+        };
+        sink.record(level, .@"task.create_rejected", .{ .workspace_kind = kind, .reason = err, .origin = anticipated orelse .internal });
     }
 
     pub fn createTask(self: *Runtime, input: TaskCreateInput, model_selection: NewTaskModelSelectionInput) Error!u64 {
@@ -5148,26 +5153,23 @@ pub const Runtime = struct {
         return self.admitTaskRun(task_id, binding_epoch, input);
     }
 
-    fn recordInputRejected(self: *Runtime, task_id: u64, action: enum { send, edit, retry }, reason: task_runtime.SendInputReason) void {
+    fn recordInputRejected(self: *Runtime, task_id: u64, action: enum { send, edit, retry }, reason: task_runtime.SendInputReason, cause: ?anyerror) void {
         const sink = self.log_sink orelse return;
-        const level: product_log.Level = switch (reason) {
-            .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
-            .session_releasing, .session_capacity, .binding_changed, .binding_unavailable, .models_catalog_loading, .models_catalog_failed, .metask_authorization_recovering, .metask_connection_unavailable, .workspace_unavailable, .task_busy, .catalog_loading, .catalog_unavailable, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .checkpoint_unavailable => .warn,
-            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
-        };
-        sink.record(level, .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = task_runtime.Runtime.inputFailureOrigin(reason) });
+        sink.record(task_runtime.Runtime.inputFailureLevel(reason, cause), .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = task_runtime.Runtime.inputFailureOrigin(reason) });
     }
 
     pub fn sendInput(self: *Runtime, operation_id: []const u8, task_id: u64, input: TaskRunInput) Error!SendInputResult {
-        errdefer |err| self.recordInputRejected(task_id, .send, sendInputRejection(err));
+        errdefer |err| self.recordInputRejected(task_id, .send, sendInputRejection(err), err);
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
-        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .send, result.reason.?);
+        var rejection_error: ?anyerror = null;
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .send, result.reason.?, rejection_error);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         self.receiveTaskInput(task_id, operation_id, input, null) catch |err| {
+            rejection_error = err;
             result.reason = sendInputRejection(err);
             return result;
         };
@@ -5187,15 +5189,17 @@ pub const Runtime = struct {
         run_id: u64,
         input: TaskRunInput,
     ) Error!SendInputResult {
-        errdefer |err| self.recordInputRejected(task_id, .edit, sendInputRejection(err));
+        errdefer |err| self.recordInputRejected(task_id, .edit, sendInputRejection(err), err);
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
-        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .edit, result.reason.?);
+        var rejection_error: ?anyerror = null;
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .edit, result.reason.?, rejection_error);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         self.receiveEditedTaskInput(task_id, operation_id, run_id, input) catch |err| {
+            rejection_error = err;
             result.reason = sendInputRejection(err);
             return result;
         };
@@ -5237,14 +5241,15 @@ pub const Runtime = struct {
     }
 
     pub fn retryTaskInput(self: *Runtime, task_id: u64, original: []const u8, operation_id: []const u8) Error!SendInputResult {
-        errdefer |err| self.recordInputRejected(task_id, .retry, sendInputRejection(err));
+        errdefer |err| self.recordInputRejected(task_id, .retry, sendInputRejection(err), err);
         if (self.containsKnownCredential(operation_id) or self.containsKnownCredential(original) or
             operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         self.reapTaskInputResources();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len), .reason = .invalid_input };
-        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .retry, result.reason.?);
+        var rejection_error: ?anyerror = null;
+        defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .retry, result.reason.?, rejection_error);
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
         var ids: [product_attachment.max_files_per_message]u64 = undefined;
         var retried_as: ?task_runtime.Submission = null;
@@ -5290,6 +5295,7 @@ pub const Runtime = struct {
         };
         self.receiveTaskInput(task_id, operation_id, input, original) catch |err| {
             self.pruneInputRetries();
+            rejection_error = err;
             result.reason = sendInputRejection(err);
             return result;
         };
@@ -6569,10 +6575,11 @@ pub const Runtime = struct {
         };
     }
 
-    fn restoreWaitingInput(context: *anyopaque, task_id: u64, binding_epoch: u64) ?task_runtime.Runtime.WaitingInputEffects.RestoreFailure {
+    fn restoreWaitingInput(context: *anyopaque, task_id: u64, binding_epoch: u64) ?task_runtime.Runtime.WaitingInputEffects.Failure {
         const self: *Runtime = @ptrCast(@alignCast(context));
         _ = self.admitUserTaskConversationRestore(task_id, binding_epoch) catch |err| return .{
             .reason = sendInputRejection(err),
+            .cause = err,
             .blocking_task_id = if (err == error.SessionReleaseFailed) self.sessionReleaseFailureTaskId() else null,
         };
         return null;
@@ -6584,6 +6591,7 @@ pub const Runtime = struct {
             error.TaskBusy, error.CatalogLoading, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown => .retry,
             else => .{ .rejected = .{
                 .reason = sendInputRejection(err),
+                .cause = err,
                 .blocking_task_id = if (err == error.SessionReleaseFailed) self.sessionReleaseFailureTaskId() else null,
             } },
         };
@@ -22459,7 +22467,7 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     defer std.testing.allocator.free(converted);
     try std.testing.expectEqualSlices(u8, staged_jpeg, original);
     try std.testing.expectEqual(product_attachment.Format.png, product_attachment.detectFormat(converted).?);
-    control.task_runtime.failWaitingInput(3, 0, .admission_failed, null);
+    control.task_runtime.failWaitingInput(3, 0, .{ .reason = .admission_failed });
 
     Probe.reads.store(0, .monotonic);
     decodes = 0;
@@ -26972,11 +26980,37 @@ test "Product logs task and input admission failures at the caller boundary" {
     try records.expect(2, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
     _ = try control.retryTaskInput(3, "absent", "retry");
     try records.expect(3, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+    const selection = try TestSupport.fixtureModelSelection(&control);
     control.shutting_down = true;
     defer control.shutting_down = false;
     const stopped = try control.sendInput("shutdown", 3, .{ .text = "private-log-sentinel" });
     try std.testing.expectEqual(.shutting_down, stopped.reason.?);
     try records.expect(4, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
+    records.only = .@"task.create_rejected";
+    try std.testing.expectError(error.ExecutorShuttingDown, control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null }));
+    try records.expect(5, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "ExecutorShuttingDown", .origin = "user" });
+    try std.testing.expectEqual(6, records.count);
+}
+
+test "sendInput distinguishes allocation failure from a product capacity limit" {
+    var records: TestRunLog = .{ .only = .@"input.rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const original = control.task_runtime.allocator;
+    var failing = std.testing.FailingAllocator.init(original, .{ .fail_index = 0 });
+    control.task_runtime.allocator = failing.allocator();
+    defer control.task_runtime.allocator = original;
+    const result = try control.sendInput("oom", 3, .{ .text = "accepted payload needs allocation" });
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(.capacity_reached, result.reason.?);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "capacity_reached", .origin = "internal" });
+    control.task_runtime.allocator = original;
+    control.limits.max_pending_inputs_per_task = 0;
+    const limited = try control.sendInput("at-capacity", 3, .{ .text = "queue limit reached" });
+    try std.testing.expectEqual(.capacity_reached, limited.reason.?);
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"input.rejected", .info, .{ .task_id = 3, .action = "send", .reason = "capacity_reached", .origin = "internal" });
 }
 
 test "Product view queued recovery failure preserves the shared Session blocker fixture" {
@@ -26990,7 +27024,7 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     record.submission.presentation_order = null;
     record.submission.anchor_run_id = null;
     record.submission.after_output_count = 0;
-    control.task_runtime.failWaitingInput(3, index, sendInputRejection(error.SessionReleaseFailed), 7);
+    control.task_runtime.failWaitingInput(3, index, .{ .reason = sendInputRejection(error.SessionReleaseFailed), .blocking_task_id = 7 });
     try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .reason = "session_close_failed", .origin = "internal", .blocking_task_id = 7 });
     var output: [96 * 1024]u8 = undefined;
     const encoded = try control.writeViewFixture(&output, .{ .task_id = 3 });

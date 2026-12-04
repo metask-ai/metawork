@@ -2852,11 +2852,16 @@ pub const Runtime = struct {
     }
 
     pub const WaitingInputEffects = struct {
-        pub const RestoreFailure = struct { reason: SendInputReason, blocking_task_id: ?u64 = null };
-        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: RestoreFailure };
+        pub const Failure = struct {
+            reason: SendInputReason,
+            blocking_task_id: ?u64 = null,
+            // Preserve allocation failures behind the product's capacity_reached result.
+            cause: ?anyerror = null,
+        };
+        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: Failure };
 
         context: *anyopaque,
-        restore_fn: *const fn (*anyopaque, u64, u64) ?RestoreFailure,
+        restore_fn: *const fn (*anyopaque, u64, u64) ?Failure,
         run_fn: *const fn (*anyopaque, u64, u64, usize) RunAdmission,
         history_blocked_fn: *const fn (*anyopaque) bool,
         release: ReleaseEffects,
@@ -2889,20 +2894,20 @@ pub const Runtime = struct {
                 switch (self.inputAction(id)) {
                     .none, .wait => break,
                     .fail => |action| {
-                        self.failWaitingInput(id, action.index, action.reason, action.blocking_task_id);
+                        self.failWaitingInput(id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
                         effects.changed_fn(context);
                     },
                     .continuation => if (!effects.continue_fn(context, id)) break,
                     .submit => |action| {
                         if (effects.check_workspace_fn(context, task.durable.workspace_id, task.durable.workspace_epoch)) |reason| {
-                            self.failWaitingInput(id, action.index, reason, null);
+                            self.failWaitingInput(id, action.index, .{ .reason = reason });
                             effects.changed_fn(context);
                             continue;
                         }
                         const receipt = self.submitWaitingInput(id, action.index, action.run_id, effects.operation) catch |err| {
                             switch (err) {
                                 error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => break,
-                                else => self.failWaitingInput(id, action.index, effects.rejection_reason_fn(err), null),
+                                else => self.failWaitingInput(id, action.index, .{ .reason = effects.rejection_reason_fn(err), .cause = err }),
                             }
                             effects.changed_fn(context);
                             continue;
@@ -2950,10 +2955,10 @@ pub const Runtime = struct {
                         return false;
                     };
                     if (waited == epoch) return false;
-                    self.failWaitingInput(task_id, index, .metask_connection_unavailable, null);
+                    self.failWaitingInput(task_id, index, .{ .reason = .metask_connection_unavailable });
                     return true;
                 }
-                self.failWaitingInput(task_id, index, reason, null);
+                self.failWaitingInput(task_id, index, .{ .reason = reason });
                 return true;
             }
         }
@@ -2964,7 +2969,7 @@ pub const Runtime = struct {
                 .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
                     if (self.beginInputPreparation(task_id, index)) {
                         const failure = effects.restore_fn(effects.context, task_id, task.durable.binding_epoch) orelse return false;
-                        self.failWaitingInput(task_id, index, failure.reason, failure.blocking_task_id);
+                        self.failWaitingInput(task_id, index, failure);
                         return true;
                     }
                 },
@@ -2977,7 +2982,7 @@ pub const Runtime = struct {
                 .workspace_unavailable => .workspace_unavailable,
                 else => .binding_unavailable,
             } else .binding_unavailable;
-            self.failWaitingInput(task_id, index, reason, null);
+            self.failWaitingInput(task_id, index, .{ .reason = reason });
             return true;
         }
 
@@ -2994,7 +2999,7 @@ pub const Runtime = struct {
         switch (outcome) {
             .admitted => |id| self.finishWaitingInput(task_id, index, id, null, effects.release),
             .retry => return false,
-            .rejected => |failure| self.failWaitingInput(task_id, index, failure.reason, failure.blocking_task_id),
+            .rejected => |failure| self.failWaitingInput(task_id, index, failure),
         }
         return true;
     }
@@ -3158,6 +3163,7 @@ pub const Runtime = struct {
             if (record.state != .waiting) continue;
             record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
             record.reason = reason;
+            if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason });
             self.releaseSubmissionPayload(record);
             changed = true;
         }
@@ -3200,6 +3206,16 @@ pub const Runtime = struct {
         return changed or continuation_changed;
     }
 
+    pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
+        if (cause) |err| if (err == error.OutOfMemory) return .@"error";
+        return switch (reason) {
+            .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
+            .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
+            .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
+            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
+        };
+    }
+
     pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
         return switch (reason) {
             .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
@@ -3210,7 +3226,18 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, reason: SendInputReason, blocking_task_id: ?u64) void {
+    fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure) void {
+        if (self.log_sink) |sink| sink.record(inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+            .task_id = task_id,
+            .reason = failure.reason,
+            .blocking_task_id = failure.blocking_task_id,
+            .origin = inputFailureOrigin(failure.reason),
+        });
+    }
+
+    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: WaitingInputEffects.Failure) void {
+        const reason = failure.reason;
+        const blocking_task_id = failure.blocking_task_id;
         std.debug.assert((reason == .session_close_failed) == (blocking_task_id != null));
         std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
         const record = self.pendingInput(task_id, index) orelse return;
@@ -3220,7 +3247,7 @@ pub const Runtime = struct {
         self.input_failure_changed = true;
         record.reason = reason;
         record.blocking_task_id = blocking_task_id;
-        if (self.log_sink) |sink| sink.record(.@"error", .@"input.failed", .{ .task_id = task_id, .reason = reason, .blocking_task_id = blocking_task_id, .origin = inputFailureOrigin(reason) });
+        self.recordInputFailed(task_id, failure);
         if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
         self.releaseSubmissionPayload(record);
     }
@@ -3287,7 +3314,7 @@ pub const Runtime = struct {
             .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
             .rejected => switch (result.reason orelse .invalid_input) {
                 .run_changed, .run_not_ready, .run_stopping, .too_late, .task_busy => {},
-                else => self.failWaitingInput(task_id, index, result.reason orelse .invalid_input, null),
+                else => self.failWaitingInput(task_id, index, .{ .reason = result.reason orelse .invalid_input }),
             },
             .started => unreachable,
         }
@@ -13429,7 +13456,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
     lease.deinit();
     try std.testing.expectEqual(InputAction{ .start = 2 }, runtime.inputAction(1));
-    runtime.failWaitingInput(1, 2, .admission_failed, null);
+    runtime.failWaitingInput(1, 2, .{ .reason = .admission_failed });
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
 }
@@ -13643,7 +13670,7 @@ test "Task first root resolves only later unanchored messages without moving old
     var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
     defer projection.clear(&runtime);
     _ = try runtime.receiveInput(1, "earlier-failed", .{ .text = "old failure" }, projection.effects());
-    runtime.failWaitingInput(1, 0, .admission_failed, null);
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
     _ = try runtime.receiveInput(1, "first-root", .{ .text = "root" }, projection.effects());
     _ = try runtime.receiveInput(1, "later-message", .{ .text = "later" }, projection.effects());
     // Only identity and submission are observed by this ownership move.
@@ -13732,7 +13759,7 @@ test "Task known Session close failure ends the message instead of waiting forev
     const failure = runtime.inputAction(1).fail;
     try std.testing.expectEqual(.session_close_failed, failure.reason);
     try std.testing.expectEqual(@as(?u64, 1), failure.blocking_task_id);
-    runtime.failWaitingInput(1, failure.index, failure.reason, failure.blocking_task_id);
+    runtime.failWaitingInput(1, failure.index, .{ .reason = failure.reason, .blocking_task_id = failure.blocking_task_id });
     try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
