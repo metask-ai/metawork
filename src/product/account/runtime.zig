@@ -5,6 +5,7 @@
 //! selection, source resolution, and their persistence belong to Models.
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("metawork_log_contract");
 const contract = @import("metawork_account_contract");
 const state_impl = @import("account_state");
 const oauth = @import("account_oauth");
@@ -34,6 +35,17 @@ const masked_margin_seconds: i64 = 60;
 const confirm_delays_seconds = [_]i64{ 30, 60, 120, 300 };
 /// A 401 renews or verifies at most once in this interval, whichever it is.
 const unauthorized_interval_seconds: i64 = 60;
+
+fn failureOrigin(code: contract.ErrorCode) ?log.Origin {
+    return switch (code) {
+        .none => null,
+        .user_cancelled => .user,
+        .oauth_callback_rejected, .oauth_exchange_failed, .metask_unauthorized, .metask_token_invalid, .metask_rate_limited, .metask_service_unavailable, .metask_protocol_invalid, .metask_platform_unsupported => .external_service,
+        .deadline_exceeded, .oauth_browser_open_failed, .oauth_bind_failed => .environment,
+        .invalid_state, .operation_in_progress, .credential_store_read_failed, .credential_store_write_failed, .credential_store_delete_failed, .refresh_schedule_failed, .local_resource_exhausted, .generation_mismatch, .recovery_state_invalid => .internal,
+        .token_refresh_failed, .account_operation_failed => .unknown,
+    };
+}
 
 const Moment = credentials_impl.Moment;
 

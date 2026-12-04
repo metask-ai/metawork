@@ -19,7 +19,7 @@ pub const Adapter = struct {
     const renewal_connect_timeout: std.Io.Duration = .fromSeconds(15);
     const renewal_response_timeout: std.Io.Duration = .fromSeconds(15);
 
-    const FetchResult = http.Error!struct { status: u16, body_len: usize };
+    const FetchResult = http.Error!struct { status: u16, body_len: usize, request_id: ?metask_transport.RequestId = null };
 
     pub fn accountTransport(self: *Adapter) account_metask.Transport {
         return .{
@@ -94,6 +94,9 @@ pub const Adapter = struct {
             .budget = budgetFor(self.http.io, request),
             .cancellation = if (request.control) |control| http.Cancellation.atomic(&control.cancellation.state) else null,
         }, fetch, .{ request, response_buffer });
+        if (request.control) |control| if (control.observation) |observation| {
+            observation.http_request = result.http_request;
+        };
         const send_started = result.send == .may_have_been_sent;
         return switch (result.outcome) {
             .completed => |response| selectedFetch(request, response, response_buffer, send_started),
@@ -129,7 +132,7 @@ pub const Adapter = struct {
         if (request.kind != .refresh_token) if (request.control) |control| {
             if (control.cancellation.isCancelled()) return mapError(error.Cancelled, send_started);
         };
-        return .{ .status = completed.status, .body = response_buffer[0..completed.body_len] };
+        return .{ .request_id = completed.request_id, .status = completed.status, .body = response_buffer[0..completed.body_len] };
     }
 
     fn fetch(operation: *http.Operation, request: metask_transport.Request, response_buffer: []u8) FetchResult {
@@ -196,10 +199,10 @@ pub const Adapter = struct {
         } else if (request.bearer != null) {
             return operation.fail(error.InvalidRequest);
         }
-        return fetchHttp(operation, endpoint, method, headers[0..header_count], request.body, response_buffer);
+        return fetchHttp(operation, endpoint, method, headers[0..header_count], request.body, response_buffer, if (request.control) |c| c.observation else null);
     }
 
-    fn fetchHttp(operation: *http.Operation, endpoint: []const u8, method: std.http.Method, headers: []const std.http.Header, body: []const u8, output: []u8) FetchResult {
+    fn fetchHttp(operation: *http.Operation, endpoint: []const u8, method: std.http.Method, headers: []const std.http.Header, body: []const u8, output: []u8, observation: ?*metask_transport.Observation) FetchResult {
         const uri = std.Uri.parse(endpoint) catch return operation.fail(error.InvalidRequest);
         var request = try operation.open(method, uri, .{
             .headers = headers,
@@ -213,8 +216,18 @@ pub const Adapter = struct {
         defer request.deinit();
         try request.send(if (method == .POST) body else null);
         var response = try request.receiveHead();
+        var id: ?metask_transport.RequestId = null;
+        var headers_iter = response.head.iterateHeaders();
+        while (headers_iter.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "X-Metask-Request-Id")) {
+                id = metask_transport.RequestId.init(header.value);
+                break;
+            }
+        }
+        const status = @intFromEnum(response.head.status);
+        if (observation) |value| value.received(status, id);
         const bytes = try request.readAll(&response, output);
-        return .{ .status = @intFromEnum(response.head.status), .body_len = bytes.len };
+        return .{ .request_id = id, .status = status, .body_len = bytes.len };
     }
 };
 
@@ -256,7 +269,7 @@ test "Account DNS failure and connection refusal prove refresh was not sent" {
 
     vtable.netLookup = threaded.io().vtable.netLookup;
     vtable.netConnectIp = Failures.connect;
-    const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ "http://127.0.0.1:80/token", std.http.Method.POST, &.{}, "test-body", &buffer });
+    const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ "http://127.0.0.1:80/token", std.http.Method.POST, &.{}, "test-body", &buffer, null });
     const result = execution.outcome.completed;
     const send_started = execution.send == .may_have_been_sent;
     try std.testing.expectError(error.ConnectFailed, result);
@@ -366,7 +379,7 @@ test "Account HTTP send boundary preserves lost-response blocking and bounded re
                     .extra_headers = &.{.{ .name = "Content-Encoding", .value = "gzip" }},
                 });
             } else {
-                try request.respond(if (self.mode == .oversized) "123456789" else "{}", .{ .keep_alive = false });
+                try request.respond(if (self.mode == .oversized) "123456789" else "{}", .{ .keep_alive = false, .extra_headers = &.{.{ .name = "x-Metask-Request-ID", .value = "gw-407" }} });
             }
         }
     };
@@ -382,7 +395,7 @@ test "Account HTTP send boundary preserves lost-response blocking and bounded re
         engine.init(std.testing.allocator, std.testing.io);
         defer engine.deinit();
         var buffer: [2]u8 = undefined;
-        const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.POST, &.{}, "test-body", &buffer });
+        const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.POST, &.{}, "test-body", &buffer, null });
         const result = execution.outcome.completed;
         const send_started = execution.send == .may_have_been_sent;
         thread.join();
@@ -398,6 +411,7 @@ test "Account HTTP send boundary preserves lost-response blocking and bounded re
                 const response = try Adapter.selectedFetch(.{ .kind = .refresh_token, .principal = null }, result, &buffer, send_started);
                 try std.testing.expectEqual(@as(u16, 200), response.status);
                 try std.testing.expectEqualStrings("{}", response.body);
+                if (mode == .complete) try std.testing.expectEqualStrings("gw-407", response.request_id.?.bytes()) else try std.testing.expect(response.request_id == null);
             },
         }
     }
@@ -443,9 +457,9 @@ test "Account renewal goes out over a connection of its own, bounded in phases" 
     defer engine.deinit();
     var buffer: [8]u8 = undefined;
     // A connection left idle in the pool, which a renewal must not take.
-    const pooled = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.GET, &.{}, "", &buffer });
+    const pooled = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.GET, &.{}, "", &buffer, null });
     try std.testing.expectEqual(@as(u16, 200), (try pooled.outcome.completed).status);
-    const renewal = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = budget }, Adapter.fetchHttp, .{ endpoint, std.http.Method.POST, &.{}, "grant", &buffer });
+    const renewal = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = budget }, Adapter.fetchHttp, .{ endpoint, std.http.Method.POST, &.{}, "grant", &buffer, null });
     try std.testing.expectEqual(@as(u16, 200), (try renewal.outcome.completed).status);
     try std.testing.expect(!renewal.reused);
     try std.testing.expectEqual(@as(usize, 2), server.accepted.load(.acquire));
@@ -489,7 +503,7 @@ test "Account retire closes the principal's pooled connection only" {
     var adapter: Adapter = .{ .http = &engine };
     var buffer: [8]u8 = undefined;
     for ([_][]const u8{ "account-1", "account-2" }) |principal| {
-        const execution = engine.run(.{ .consumer = .metask, .isolation = Adapter.isolation(principal), .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.GET, &.{}, "", &buffer });
+        const execution = engine.run(.{ .consumer = .metask, .isolation = Adapter.isolation(principal), .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.GET, &.{}, "", &buffer, null });
         try std.testing.expectEqual(@as(u16, 200), (try execution.outcome.completed).status);
     }
     adapter.accountTransport().retire("account-1");
