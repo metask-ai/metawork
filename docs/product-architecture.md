@@ -468,6 +468,14 @@ manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, sign
 
 `restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。
 
+#### 应用内安装（macOS）
+
+manifest 可选的 `installers.macos.<arm64|x64>` 使用 Native SDK 原生的 `{ payload, signature }` 签名 envelope，每项不超过 32 KiB；`payload` 是标准 base64 编码的 SDK Release JSON，`signature` 是对解码后的 payload 的 Ed25519 签名。公钥与 Windows 共用唯一产品输入。Application worker 先通过 SDK 核验签名，再核对 Bundle ID、当前构建架构、用户确认的精确版本、官方 HTTPS 下载地址和安装包大小上限，任何一项不符都不得下载或暂存。没有本目标条目时保留浏览器下载。
+
+macOS Application 直接消费 SDK 公开 updater backend 的 stage、discard 与 prepare_restart 能力，不配置另一套自动检查或 SDK 退出安装策略。SDK 负责下载 ZIP、核对大小与 SHA-256、检查候选应用的 Bundle ID、版本和签名团队，并将 `.app` 暂存在当前应用旁。不可写目录、App Translocation 或非 `.app` 运行明确返回不可用，不提权、不换安装位置。worker 只有完成 SDK 校验且未取消才向 Product 报告 ready；SDK 下载取消与 worker join 纳入同一个 shutdown。
+
+两平台共用版本绑定和用户两次确认：先显式准备，再确认重启。macOS 重启前还须核对 SDK 当前暂存版本；SDK helper 启动失败不关闭应用。helper 成功启动后，Application 按正常退出路径停止执行进程，再由 SDK 等当前进程退出、替换应用并重新打开；替换或启动失败由 SDK 恢复旧应用。普通退出不启动 helper，并在 worker 结束后丢弃暂存包；启动时也清理上次未消费的暂存包。没有用户确认不得因普通退出安装更新。
+
 ### 2.9 用户指令
 
 Product 的用户指令模块（`src/product/instructions`）拥有两份用户指令文件的路径规则、读取与每轮报告；段的组合与安装归 Agent，见 [AgentCore 集成契约](agentcore-integration.md#用户指令段)。

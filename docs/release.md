@@ -47,3 +47,18 @@ node scripts/sign-update-installer.mjs metawork-0.2.13-windows-x64.exe "https://
 ```
 
 产物目录为 `https://downloads.metask-ai.com/metawork/v<version>/`。客户端校验清单及官方目标地址的规则见 [Product 更新合同](product-architecture.md#28-版本提醒与下载交接)。上传后从客户端使用的公开地址读回清单，核对版本和四个下载地址。遇到缓存的旧清单时，按响应的 `Cache-Control` 等待后再核对；已记录的托管配置为 `public, max-age=300, s-maxage=600`。
+
+## macOS 应用内更新
+
+正式 `npm run package:macos` 在 DMG 公证通过后，将 Apple ticket staple 到同一次构建的 `.app` 并验证，然后生成同架构的 `metawork-<version>-macos-<arm64|x64>.zip`。未签名打包只验证 `.app`，不产生正式更新 ZIP。保留 DMG 供新用户和旧客户端下载；两个架构的 ZIP 另行上传到同一版本的官方下载目录。
+
+对每个最终 ZIP 运行以下签名入口。脚本读取 `app.zon` 的产品 identity 与版本、已有更新公钥，调用锁定的 Native SDK `native update sign` 校验 ZIP 的 Bundle ID、版本和可执行文件架构，并生成带大小与 SHA-256 的签名 envelope。私钥与 Windows 共用，不生成或轮换密钥。
+
+```bash
+node scripts/sign-macos-update.mjs zig-out/package/metawork-0.3.2-macos-arm64.zip "https://downloads.metask-ai.com/metawork/v0.3.2/metawork-0.3.2-macos-arm64.zip?release=0.3.2&rev=20261204" macos-aarch64 --private-key ~/metawork-update.key
+node scripts/sign-macos-update.mjs zig-out/package/metawork-0.3.2-macos-x64.zip "https://downloads.metask-ai.com/metawork/v0.3.2/metawork-0.3.2-macos-x64.zip?release=0.3.2&rev=20261204" macos-x86_64 --private-key ~/metawork-update.key
+```
+
+将标准输出的 `{ payload, signature }` 分别原样填入 `installers.macos.arm64` 和 `installers.macos.x64`，与同版本的 Windows 条目、`downloads` 和 `version` 一次发布。每项 envelope 不超过 32 KiB，整个 manifest 不超过 64 KiB。签名后 ZIP 不得再改变。签名核验与安装授权边界见 [Product 更新合同](product-architecture.md#应用内安装macos)。
+
+只有产品更新公钥进入安装包。CI 私钥存放在 metawork 仓库 `release` Environment 的 `METAWORK_UPDATE_SIGNING_KEY` 加密 Secret 中（32 字节 seed 的 base64），本机备份按发布负责人要求保留；不得把私钥放进普通 Variables、Git、产物或日志。当前 release workflow 不消费该 Secret：正式 Apple 签名与公证仍在证书机执行，不能把未签名 CI 产物作为正式 ZIP 发布。
