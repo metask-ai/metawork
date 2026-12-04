@@ -283,8 +283,6 @@ const App = struct {
             self.control_configuration.log_sink,
         );
         var preparation = startup_preparation.preparation;
-        if (preparation.recovery_diagnostic != .none)
-            std.log.scoped(.metawork).warn("MCP startup recovery: {s}", .{@tagName(preparation.recovery_diagnostic)});
         var preparation_owned = true;
         defer if (preparation_owned) preparation.deinit();
         var runtime_manifest = try mcp_startup.emptyRuntimeManifest(std.heap.c_allocator);
@@ -367,6 +365,7 @@ const App = struct {
             mcp_management_host,
             mcp_host_environment,
         );
+        self.mcp_management.?.log_sink = configuration.log_sink;
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).attachMcpManagementHost(
             mcp_bridge_adapter.host(&self.mcp_management.?),
         );

@@ -2797,3 +2797,43 @@ test("MCP connector detail hides a stale failure while a new sign-in runs", () =
     null,
   );
 });
+
+test("MCP acceptance can submit connection test on a disabled saved server", async () => {
+  const calls = [];
+  render(
+    pageElement(
+      {
+        ...emptyManagement,
+        desiredGeneration: "2",
+        servers: [
+          {
+            ...servers[0],
+            authMode: "none",
+            authorizationStatus: "not_required",
+            desiredEnabled: false,
+            runtimeStatus: "disabled",
+            newTaskAccess: "unavailable",
+          },
+        ],
+      },
+      "",
+      {
+        onTest: async (...args) => {
+          calls.push(args);
+          return { outcome: "rejected" };
+        },
+      },
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
+  const button = dialog.getByRole("button", { name: "Test connection" });
+  assert.equal(button.disabled, false);
+  fireEvent.click(button);
+  assert.deepEqual(calls, [["2", servers[0].id]]);
+  await waitFor(
+    () =>
+      assert.match(dialog.getByRole("status").textContent, /cannot be tested/i),
+    { container: document.body },
+  );
+});

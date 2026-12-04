@@ -1046,6 +1046,11 @@ pub const Runtime = struct {
         self.finishConvergence();
         if (activation_failed and !self.shutting_down)
             _ = self.queueRefresh(.after_apply, false, false) catch self.armRefreshRetry();
+        if (self.ports.log_sink) |sink| sink.record(.info, .@"mcp.apply_finished", .{
+            .outcome = .applied,
+            .reason = if (activation_failed) @as(?enum { activation_unavailable }, .activation_unavailable) else null,
+            .origin = if (activation_failed) @as(?log.Origin, .unknown) else null,
+        });
         self.releaseBoundary();
         return true;
     }
@@ -1073,6 +1078,19 @@ pub const Runtime = struct {
         } else {
             self.expireAdmission();
         }
+        if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.apply_finished", .{
+            .outcome = switch (reason) {
+                .preparation => @as(enum { failed, rejected, unknown }, .failed),
+                .rejected => .rejected,
+                .unknown => .unknown,
+            },
+            .reason = reason,
+            .origin = switch (reason) {
+                .preparation => log.Origin.internal,
+                .rejected => .external_service,
+                .unknown => .unknown,
+            },
+        });
         if (targeted) self.finishConvergence();
         self.releaseBoundary();
         return true;
@@ -1180,6 +1198,17 @@ pub const Runtime = struct {
             if (old.attempt == observation.attempt and old.fact == observation.fact) return false;
             old.attempt = observation.attempt;
             old.fact = observation.fact;
+            const origin: ?log.Origin = switch (observation.fact) {
+                .pending, .spawned => null,
+                .executable_missing, .access_denied, .invalid_executable => .environment,
+                .spawn_failed, .host_resource_unavailable => .unknown,
+                .stdio_closed => .external_service,
+            };
+            if (origin) |failure_origin| if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.process_failed", .{
+                .mcp_server_id = log.OpaqueId.mcpServer(observation.server_id),
+                .fact = observation.fact,
+                .origin = failure_origin,
+            });
             self.markChanged();
             return true;
         }
@@ -3865,6 +3894,25 @@ test "whole refresh failure reports every lost server and preserves recovery acr
     try records.expect(5, .@"mcp.refresh_stats", .info, .{ .by_retry = 4, .by_user = 2, .succeeded = 2, .failed = 4, .server_count = 0 });
 }
 
+test "accepted MCP apply failures log once at Product settlement" {
+    var records: log.testing.Records = .{ .only = .@"mcp.apply_finished" };
+    var harness = TestHarness{};
+    var runtime = try testEmptyRuntime(&harness);
+    defer runtime.deinit();
+    runtime.ports.log_sink = records.sink();
+    for ([_]configuration.RuntimeApplyFailure{ .rejected, .preparation }, 0..) |reason, i| {
+        try std.testing.expect(try runtime.beginConfigurationApply(1));
+        try std.testing.expect(runtime.failConfigurationApply(1, reason));
+        try std.testing.expect(!runtime.failConfigurationApply(1, reason));
+        try records.expect(i, .@"mcp.apply_finished", .@"error", .{
+            .outcome = if (reason == .rejected) "rejected" else "failed",
+            .reason = @tagName(reason),
+            .origin = if (reason == .rejected) "external_service" else "internal",
+        });
+    }
+    try std.testing.expectEqual(2, records.count);
+}
+
 test "uncertain apply pauses once and idle shutdown emits no refresh stats" {
     var records: log.testing.Records = .{};
     var harness = TestHarness{};
@@ -3877,8 +3925,9 @@ test "uncertain apply pauses once and idle shutdown emits no refresh stats" {
     }
     harness.now_ms += 2 * std.time.ms_per_hour;
     runtime.beginShutdown();
-    try std.testing.expectEqual(1, records.count);
+    try std.testing.expectEqual(3, records.count);
     try records.expect(0, .@"mcp.refresh_paused", .@"error", .{ .reason = "apply_outcome_unknown", .failures = 0, .origin = "unknown" });
+    for (1..3) |i| try records.expect(i, .@"mcp.apply_finished", .@"error", .{ .outcome = "unknown", .reason = "unknown", .origin = "unknown" });
 }
 
 test "acceptance: refresh stats count a loaded server before its first catalog succeeds" {
@@ -3944,6 +3993,8 @@ test "acceptance: refresh stats count a loaded server before its first catalog s
     apply_completed = true;
     try std.testing.expect(runtime.state.management.?.runtime_manifest.?.entries[0].state == .loaded);
 
+    try records.expect(0, .@"mcp.apply_finished", .info, .{ .outcome = "applied", .reason = "activation_unavailable", .origin = "unknown" });
+    records.count = 0;
     harness.now_ms += std.time.ms_per_hour;
     try finishTestRefresh(&runtime, &harness, .{ .unavailable = .binding_mismatch });
     runtime.beginShutdown();
@@ -4585,6 +4636,8 @@ test "MCP process observations reject old attempts and changed sources" {
     defer runtime.deinit();
     const created = try runtime.createStdioServer(1, .{ .display_name = "Local", .command = "node" });
     const id = created.server_id.?;
+    var records: log.testing.Records = .{ .only = .@"mcp.process_failed" };
+    runtime.ports.log_sink = records.sink();
     const server = runtime.state.management.?.desiredRegistry().?.servers[1];
     var observation: configuration.ProcessObservation = .{ .server_id = &id, .source = configuration.runtimeDescriptorFingerprint(server), .attempt = 1, .fact = .pending };
     try std.testing.expect(try runtime.observeProcess(observation));
@@ -4600,6 +4653,8 @@ test "MCP process observations reject old attempts and changed sources" {
     observation.attempt = 2;
     observation.source = @splat(0);
     try std.testing.expect(!try runtime.observeProcess(observation));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.process_failed", .@"error", .{ .fact = "executable_missing", .origin = "environment", .mcp_server_id = @as([]const u8, &id) });
     try std.testing.expectEqual(configuration.ProcessFact.pending, runtime.state.process_observations.items[0].fact);
     observation.source = configuration.runtimeDescriptorFingerprint(server);
     try std.testing.expectEqual(.saved, try runtime.updateStdioConnection(2, .{ .server_id = &id, .display_name = "Local", .command = "other-node", .negotiation = "automatic", .timeout_ms = 30000, .auth_mode = .none }));

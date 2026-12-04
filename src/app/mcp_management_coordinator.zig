@@ -3,6 +3,7 @@
 //! credential submission, browser, loopback, bounded network workers and isolated
 //! connection-test Runtimes around the Product Control transaction seams.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const http_execution = @import("metawork_http_transport");
 const builtin = @import("builtin");
@@ -454,10 +455,68 @@ const Flow = struct {
     }
 };
 
+const ProbeResult = union(enum) {
+    connected,
+    empty,
+    server_unavailable,
+    unexpected_server_count,
+    preparation_failed,
+    worker_unavailable,
+    probe_error: anyerror,
+    activation: agent.McpActivationUnavailableReason,
+
+    fn failureOrigin(self: ProbeResult, http_status: u16) ?log.Origin {
+        if (self == .connected) return null;
+        if (http_status >= 500 or http_status == 401 or http_status == 403) return .external_service;
+        return switch (self) {
+            .connected => unreachable,
+            .unexpected_server_count, .worker_unavailable => .internal,
+            .probe_error => |err| if (err == error.OutOfMemory) .internal else .unknown,
+            .activation => |reason| switch (reason) {
+                .refresh_failed => .unknown,
+                .refresh_rejected, .resource_limit, .invalid_catalog, .generation_mismatch, .binding_mismatch, .invalid_selection => .internal,
+            },
+            .empty, .server_unavailable, .preparation_failed => .unknown,
+        };
+    }
+};
+
 const ConnectionTestResult = struct {
-    outcome: mcp_types.McpConnectionTestOutcome = .failed,
+    reason: ProbeResult = .preparation_failed,
     tool_count: u32 = 0,
     issue_count: u32 = 0,
+
+    fn outcome(self: ConnectionTestResult) mcp_types.McpConnectionTestOutcome {
+        return if (self.reason == .connected) .connected else .failed;
+    }
+};
+
+const ConnectionTestLog = struct {
+    target: std.meta.Tag(ConnectionTestJob.Target),
+    mcp_server_id: ?log.OpaqueId,
+    origin: ?log.Origin,
+    detection: ?std.meta.Tag(mcp_configuration.HttpDraftDetection) = null,
+    activation_reason: ?agent.McpActivationUnavailableReason = null,
+    @"error": ?anyerror = null,
+    http_status: ?u16 = null,
+    tool_count: u32 = 0,
+    issue_count: u32 = 0,
+
+    fn record(self: ConnectionTestLog, sink: ?log.Sink, level: log.Level, outcome: anytype, reason: anytype) void {
+        if (sink) |observer| observer.record(level, .@"mcp.connection_test_finished", .{
+            .target = self.target,
+            .mcp_server_id = self.mcp_server_id,
+            .outcome = outcome,
+            .reason = reason,
+            .detection = self.detection,
+            .activation_reason = self.activation_reason,
+            .@"error" = self.@"error",
+            .origin = self.origin,
+            .http_status = self.http_status,
+            .tool_count = self.tool_count,
+            .issue_count = self.issue_count,
+        });
+    }
 };
 
 const ConnectionTestJob = struct {
@@ -508,16 +567,19 @@ const ConnectionTestJob = struct {
                     activation.serverHealth()[0].state != .unavailable)
                 {
                     self.result = .{
-                        .outcome = .connected,
+                        .reason = .connected,
                         .tool_count = std.math.cast(u32, activation.catalogTools().len) orelse
                             std.math.maxInt(u32),
                         .issue_count = std.math.cast(u32, activation.catalogIssues().len) orelse
                             std.math.maxInt(u32),
                     };
+                } else {
+                    self.result.reason = if (activation.serverHealth().len == 1) .server_unavailable else .unexpected_server_count;
                 }
             },
-            .empty, .unavailable => {},
-        } else |_| {}
+            .empty => self.result.reason = .empty,
+            .unavailable => |reason| self.result.reason = .{ .activation = reason },
+        } else |err| self.result.reason = .{ .probe_error = err };
         self.input.?.deinit();
         self.input = null;
         self.authorizations.deinit();
@@ -526,8 +588,28 @@ const ConnectionTestJob = struct {
         self.host.notify();
     }
 
+    fn recordResult(self: *const ConnectionTestJob, sink: ?log.Sink) void {
+        const detection = if (self.target == .draft) std.meta.activeTag(self.detection) else null;
+        const detected = detection != null and detection.? != .failed;
+        const status = self.draft_http_observation.response_status.load(.monotonic);
+        const failed = self.result.outcome() == .failed and !detected;
+        const reason = self.result.reason;
+        const fields: ConnectionTestLog = .{
+            .target = std.meta.activeTag(self.target),
+            .mcp_server_id = if (self.target == .saved) log.OpaqueId.mcpServer(self.target.saved) else null,
+            .detection = detection,
+            .activation_reason = if (reason == .activation) reason.activation else null,
+            .@"error" = if (reason == .probe_error) @as(?anyerror, reason.probe_error) else null,
+            .origin = if (failed) reason.failureOrigin(status) else null,
+            .http_status = if (status != 0) @as(?u16, status) else null,
+            .tool_count = self.result.tool_count,
+            .issue_count = self.result.issue_count,
+        };
+        fields.record(sink, if (failed) .@"error" else .info, self.result.outcome(), if (reason != .connected) std.meta.activeTag(reason) else null);
+    }
+
     fn detectDraft(self: *ConnectionTestJob) mcp_configuration.HttpDraftDetection {
-        if (self.result.outcome == .connected) return .connected;
+        if (self.result.outcome() == .connected) return .connected;
         const status = self.draft_http_observation.status;
         if (status != 401 and status != 403) {
             const observation = &self.draft_http_observation;
@@ -781,6 +863,7 @@ const ConfirmationState = struct {
 };
 
 pub const Coordinator = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     control: control_ports.McpManagementPort,
@@ -860,6 +943,7 @@ pub const Coordinator = struct {
             expected_generation,
             server_id,
         )) orelse return .rejected;
+        errdefer self.recordAuthorization(server_id, .discovery, .{ .step = .discovery, .reason = .internal }, false);
         var start_owned = true;
         defer if (start_owned) start.deinit();
         errdefer if (start_owned) {
@@ -913,19 +997,25 @@ pub const Coordinator = struct {
         return outcome;
     }
 
+    fn declineSavedTest(self: *Coordinator, server_id: []const u8, outcome: ConnectionTestStartOutcome, reason: anytype, origin: ?log.Origin) ConnectionTestStartOutcome {
+        const fields: ConnectionTestLog = .{ .target = .saved, .mcp_server_id = log.OpaqueId.mcpServer(server_id), .origin = origin };
+        fields.record(self.log_sink, if (origin == null or origin == .user) .info else .@"error", outcome, reason);
+        return outcome;
+    }
+
     pub fn testConnection(
         self: *Coordinator,
         expected_generation: u64,
         server_id: []const u8,
     ) !ConnectionTestStartOutcome {
-        if (self.confirmation != null) return .busy;
-        if (self.stopping) return .unavailable;
+        if (self.confirmation != null) return self.declineSavedTest(server_id, .busy, .busy, null);
+        if (self.stopping) return self.declineSavedTest(server_id, .unavailable, .stopping, null);
         if (self.connection_test_job != null or self.configuration_apply_job != null or
-            self.flow != null) return .busy;
+            self.flow != null) return self.declineSavedTest(server_id, .busy, .busy, null);
         const inspection = self.control.inspectMcpDesiredConfiguration() orelse
-            return .unavailable;
+            return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         if (inspection.desired_generation != expected_generation)
-            return .stale_generation;
+            return self.declineSavedTest(server_id, .stale_generation, .stale_generation, null);
 
         const registry_storage = try self.allocator.alloc(
             u8,
@@ -935,7 +1025,7 @@ pub const Coordinator = struct {
         const registry_bytes = self.control.writeMcpDesiredConfiguration(
             expected_generation,
             registry_storage,
-        ) catch return .unavailable;
+        ) catch return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         var preparation = try mcp_configuration.prepare(
             self.allocator,
             registry_bytes,
@@ -945,7 +1035,7 @@ pub const Coordinator = struct {
             mcp_startup.configuration_limits,
         );
         defer preparation.deinit();
-        const registry = preparation.registry orelse return .unavailable;
+        const registry = preparation.registry orelse return self.declineSavedTest(server_id, .unavailable, .configuration_unavailable, .unknown);
         var selected_index: ?usize = null;
         for (registry.value.servers, 0..) |server, index| {
             if (std.mem.eql(u8, server.id, server_id)) {
@@ -953,11 +1043,13 @@ pub const Coordinator = struct {
                 break;
             }
         }
-        const index = selected_index orelse return .rejected;
-        switch (preparation.server_states[index]) {
+        const index = selected_index orelse return self.declineSavedTest(server_id, .rejected, .server_not_found, .unknown);
+        const eligibility = std.meta.activeTag(preparation.server_states[index]);
+        switch (eligibility) {
             .eligible => {},
-            .needs_authentication, .reauth_required => return .needs_authentication,
-            .disabled, .unapproved, .invalid_catalog => return .rejected,
+            .needs_authentication, .reauth_required => return self.declineSavedTest(server_id, .needs_authentication, eligibility, .user),
+            .disabled, .unapproved => return self.declineSavedTest(server_id, .rejected, eligibility, .user),
+            .invalid_catalog => return self.declineSavedTest(server_id, .rejected, eligibility, .unknown),
         }
         for (preparation.server_states, 0..) |*state, state_index| {
             if (state_index != index) state.* = .disabled;
@@ -1011,7 +1103,9 @@ pub const Coordinator = struct {
         // Diagnostic Runtimes do not borrow the formal Runtime's catalog budget.
         var test_environment = self.host_environment;
         test_environment.catalog_budget = null;
-        if (target == .draft) test_environment.draft_http_observation = &job.draft_http_observation;
+        job.draft_http_observation.detect_draft = target == .draft;
+        test_environment.draft_http_observation = &job.draft_http_observation;
+        defer if (!started) job.recordResult(self.log_sink);
         var runtime_build = mcp_platform.buildRuntime(self.io, self.allocator, preparation, test_environment) catch return .unavailable;
         defer runtime_build.deinit();
         job.input = runtime_build.input orelse return .unavailable;
@@ -1024,6 +1118,7 @@ pub const Coordinator = struct {
         };
         if (job.target == .saved) try self.control.beginMcpConnectionTest(job.target.saved);
         job.start() catch {
+            job.result.reason = .worker_unavailable;
             if (job.target == .saved) self.control.completeMcpConnectionTest(job.target.saved, .failed, 0, 0);
             return .unavailable;
         };
@@ -1085,7 +1180,7 @@ pub const Coordinator = struct {
         defer runtime_build.deinit();
         const empty_processes: mcp_platform.StdioObservations = .{ .allocator = self.allocator };
         for ((runtime_build.processes orelse empty_processes).slots) |slot| {
-            _ = try self.control.observeMcpProcess(slot.snapshot());
+            _ = try self.observeProcess(slot.snapshot());
         }
         var processes = try (self.active_processes orelse empty_processes).compose(runtime_build.processes orelse empty_processes, step.member_ids, step.candidate_id);
         var processes_owned = true;
@@ -1466,25 +1561,27 @@ pub const Coordinator = struct {
         }
     }
 
+    fn observeProcess(self: *Coordinator, observation: mcp_configuration.ProcessObservation) !bool {
+        return self.control.observeMcpProcess(observation) catch |err| {
+            if (self.log_sink) |sink| sink.record(.warn, .@"mcp.process_observation_unavailable", .{ .@"error" = err, .origin = log.Origin.internal });
+            return err;
+        };
+    }
+
     pub fn drain(self: *Coordinator) bool {
         var changed = self.drainInstallation() catch blk: {
             self.failInstallation(.invalid_request) catch {};
             break :blk true;
         };
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
-            changed = (self.control.observeMcpProcess(slot.snapshot()) catch |err| failed: {
-                std.log.scoped(.metawork).warn("MCP process observation unavailable: {s}", .{@errorName(err)});
-                break :failed false;
-            }) or changed;
+            changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
         };
 
         if (self.configuration_apply_job) |apply_job| {
             if (apply_job.finished.load(.acquire)) {
                 apply_job.join();
                 if (!self.stopping) for (apply_job.processes.slots) |slot| {
-                    _ = self.control.observeMcpProcess(slot.snapshot()) catch |err| {
-                        std.log.scoped(.metawork).warn("MCP process observation unavailable: {s}", .{@errorName(err)});
-                    };
+                    _ = self.observeProcess(slot.snapshot()) catch false;
                 };
                 switch (apply_job.result) {
                     .applied => |applied| {
@@ -1533,12 +1630,13 @@ pub const Coordinator = struct {
             if (test_job.finished.load(.acquire)) {
                 test_job.join();
                 self.connection_test_job = null;
+                test_job.recordResult(self.log_sink);
                 switch (test_job.target) {
-                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.outcome, test_job.result.tool_count, test_job.result.issue_count),
+                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.outcome(), test_job.result.tool_count, test_job.result.issue_count),
                     .draft => |draft| draft.complete(draft.context, if (self.stopping) .failed else test_job.detection),
                     .verified => |*draft| {
                         if (!self.stopping and draft.active(draft.context)) {
-                            const result: ?mcp_configuration.CreateResult = if (test_job.result.outcome == .connected)
+                            const result: ?mcp_configuration.CreateResult = if (test_job.result.outcome() == .connected)
                                 self.control.commit_http_draft_fn(self.control.context, draft.generation, &draft.mutation) catch mcp_configuration.CreateResult{ .outcome = .rejected }
                             else
                                 null;
@@ -2341,6 +2439,25 @@ pub const Coordinator = struct {
         flow.durable_request_started = false;
     }
 
+    fn recordAuthorization(self: *Coordinator, id: []const u8, step: FailureStep, failure: ?mcp_types.McpAuthorizationFailure, cancelled: bool) void {
+        const sink = self.log_sink orelse return;
+        const reason = if (failure) |value| value.reason else null;
+        const origin: ?log.Origin = if (reason) |value| switch (value) {
+            .internal => .internal,
+            .browser_unavailable, .invalid_callback, .network, .timed_out => .environment,
+            .http_status, .oauth_error, .invalid_response, .resource_mismatch, .unsupported_server => .external_service,
+        } else if (cancelled) .user else null;
+        const outcome: enum { failed, cancelled, succeeded } = if (reason != null) .failed else if (cancelled) .cancelled else .succeeded;
+        sink.record(if (reason != null) .@"error" else .info, .@"mcp.authorization_finished", .{
+            .mcp_server_id = log.OpaqueId.mcpServer(id),
+            .step = if (failure) |value| value.step else step,
+            .reason = reason,
+            .outcome = outcome,
+            .origin = origin,
+            .http_status = if (failure) |value| value.http_status else null,
+        });
+    }
+
     fn finishFlow(self: *Coordinator, flow: *Flow) void {
         if (self.confirmation) |pending| if (pending.kind == .oauth and std.mem.eql(u8, pending.kind.oauth, flow.start.operation_id)) self.cancelConfirmation();
         var requires_recovery = flow.durable_request_started;
@@ -2361,10 +2478,9 @@ pub const Coordinator = struct {
             null
         else
             flow.failure orelse .local(flow.step, .internal);
-        _ = self.control.finishMcpAuthorization(
-            flow.start.operation_id,
-            if (failure) |*value| value.view() else null,
-        );
+        const diagnostic = if (failure) |*value| value.view() else null;
+        self.recordAuthorization(flow.start.server_id, flow.step, diagnostic, flow.cancelling);
+        _ = self.control.finishMcpAuthorization(flow.start.operation_id, diagnostic);
         if (self.flow == flow) self.flow = null;
         if (!self.stopping) if (self.installation_server) |id| if (std.mem.eql(u8, &id, flow.start.server_id)) {
             if (self.control.installation(&id)) |observed| {
@@ -2488,7 +2604,7 @@ test "MCP durable request cleanup distinguishes pre-send cancellation" {
     try std.testing.expect(durableFailureRequiresRecovery(.outcome_unknown));
 }
 
-test "MCP configuration apply publishes failed when preparation cannot start" {
+test "MCP management reports apply preparation, probe and observation failures" {
     const Effects = struct {
         fn commit(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
             return .committed;
@@ -2592,7 +2708,9 @@ test "MCP configuration apply publishes failed when preparation cannot start" {
         std.testing.allocator,
         .{ .fail_index = 0 },
     );
-    var credential_store: mcp_platform.CredentialStore = undefined;
+    const harness = try @import("native_sdk").TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var credential_store: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
     var authorizations: mcp_platform.HttpAuthorizations = .{
         .allocator = std.testing.allocator,
     };
@@ -2630,6 +2748,66 @@ test "MCP configuration apply publishes failed when preparation cannot start" {
         try std.testing.expect(coordinator.configuration_apply_job == null);
         try std.testing.expect(!coordinator.apply_pending);
     }
+
+    const Probe = struct {
+        fn unavailable(_: ?*anyopaque, _: *agent.McpRuntimeInput) (agent.Error || std.mem.Allocator.Error)!agent.McpActivationOutcome {
+            return .{ .unavailable = .invalid_catalog };
+        }
+        fn observationUnavailable(_: *anyopaque, _: mcp_configuration.ProcessObservation) anyerror!bool {
+            return error.OutOfMemory;
+        }
+    };
+    coordinator.allocator = std.testing.allocator;
+    var http_engine: http_execution.Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    coordinator.host_environment.http_engine = &http_engine;
+    var agent_table = coordinator.agent.vtable.*;
+    agent_table.probe_mcp = Probe.unavailable;
+    coordinator.agent.vtable = &agent_table;
+    var records: log.testing.Records = .{};
+    coordinator.log_sink = records.sink();
+    const id = "mcp-5a5a5a5a5a5a5a5a5a5a";
+    try std.testing.expectEqual(.started, try coordinator.testConnection(1, id));
+    coordinator.connection_test_job.?.join();
+    try std.testing.expect(coordinator.drain());
+    try records.expect(0, .@"mcp.connection_test_finished", .@"error", .{
+        .target = "saved",
+        .mcp_server_id = id,
+        .outcome = "failed",
+        .detection = null,
+        .reason = "activation",
+        .activation_reason = "invalid_catalog",
+        .origin = "internal",
+        .@"error" = null,
+        .http_status = null,
+        .tool_count = 0,
+        .issue_count = 0,
+    });
+    coordinator.control.observe_process_fn = Probe.observationUnavailable;
+    try std.testing.expectError(error.OutOfMemory, coordinator.observeProcess(.{ .server_id = "private-log-sentinel", .source = @splat(0), .attempt = 1, .fact = .pending }));
+    try records.expect(1, .@"mcp.process_observation_unavailable", .warn, .{ .@"error" = "OutOfMemory", .origin = "internal" });
+    try std.testing.expectEqual(2, records.count);
+
+    // The details page can still request a connection test after a committed disable.
+    records.count = 0;
+    try std.testing.expectEqual(.saved, try workbench_owner.setMcpServerEnabled(1, .{ .server_id = id, .enabled = false }));
+    try std.testing.expectEqual(.rejected, try coordinator.testConnection(2, id));
+    try std.testing.expect(coordinator.connection_test_job == null);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"mcp.connection_test_finished", .info, .{
+        .target = "saved",
+        .mcp_server_id = id,
+        .outcome = "rejected",
+        .reason = "disabled",
+        .origin = "user",
+        .http_status = null,
+        .activation_reason = null,
+        .@"error" = null,
+        .detection = null,
+        .tool_count = 0,
+        .issue_count = 0,
+    });
 }
 
 test "MCP Application coordinator completes dynamic registration and OAuth loopback" {
@@ -2701,6 +2879,9 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
                 switch (self.registration_failure.load(.acquire)) {
                     1 => return error.CancelledBeforeSend,
                     2 => return error.Cancelled,
+                    3 => return .{ .status = 400, .content_type = "application/json", .body =
+                    \\{"error":"invalid_redirect_uri","error_description":"private-log-sentinel"}
+                    },
                     else => {},
                 }
                 return .{
@@ -2859,6 +3040,8 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
         },
         .{},
     );
+    var records: log.testing.Records = .{ .only = .@"mcp.authorization_finished" };
+    coordinator.log_sink = records.sink();
     coordinator.transport_override = .{ .context = &fake_http, .fetch_fn = FakeHttp.fetch };
     defer coordinator.deinit();
     try std.testing.expectEqual(
@@ -2982,6 +3165,40 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     _ = coordinator.drain();
     try std.testing.expectEqual(@as(usize, 2), host_context.opens);
     host_context.fail_open = false;
+    try std.testing.expectEqual(5, records.count);
+    try records.expect(4, .@"mcp.authorization_finished", .@"error", .{ .mcp_server_id = canonical_server_id, .step = "authorization", .reason = "browser_unavailable", .outcome = "failed", .http_status = null, .origin = "environment" });
+
+    fake_http.registration_failure.store(3, .release);
+    const rejected = try coordinator.authorizeOauth(coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?, cancelled_server_id);
+    try std.testing.expect(rejected == .started);
+    waitForCoordinatorJob(&coordinator);
+    _ = coordinator.drain();
+    host_context.finish();
+    waitForCoordinatorJob(&coordinator);
+    _ = coordinator.drain();
+    try std.testing.expect(coordinator.flow == null);
+    try records.expect(5, .@"mcp.authorization_finished", .@"error", .{ .mcp_server_id = cancelled_server_id, .step = "registration", .reason = "oauth_error", .outcome = "failed", .http_status = 400, .origin = "external_service" });
+    fake_http.registration_failure.store(0, .release);
+
+    const invalid = try coordinator.authorizeOauth(coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?, canonical_server_id);
+    try std.testing.expect(invalid == .started);
+    waitForCoordinatorJob(&coordinator);
+    _ = coordinator.drain();
+    host_context.finish();
+    for (0..mcp_oauth.Limits.callback_invalid_requests) |i| {
+        const bad = try sendTestCallback(&coordinator, "private-log-sentinel");
+        defer bad.close(std.testing.io);
+        var response: [256]u8 = undefined;
+        var reader = bad.reader(std.testing.io, &response);
+        if (i + 1 == mcp_oauth.Limits.callback_invalid_requests)
+            waitForCoordinatorJob(&coordinator)
+        else
+            try std.testing.expect(try reader.interface.discardRemaining() != 0);
+    }
+    waitForCoordinatorJob(&coordinator);
+    _ = coordinator.drain();
+    try std.testing.expect(coordinator.flow == null);
+    try records.expect(6, .@"mcp.authorization_finished", .@"error", .{ .mcp_server_id = canonical_server_id, .step = "authorization", .reason = "invalid_callback", .outcome = "failed", .http_status = null, .origin = "environment" });
 
     const shutdown_generation = coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?;
     const shutdown_start = try coordinator.authorizeOauth(shutdown_generation, uncertain_server_id);
@@ -2993,7 +3210,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     coordinator.shutdown();
     try std.testing.expect(coordinator.flow == null);
     try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
-    try std.testing.expectEqual(@as(usize, 6), host_context.confirmations.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 8), host_context.confirmations.load(.acquire));
 }
 
 fn waitForCoordinatorJob(coordinator: *Coordinator) void {
@@ -3014,9 +3231,9 @@ fn queryValue(url: []const u8, name: []const u8) ?[]const u8 {
 /// Plays the browser returning to the loopback listener with a code. The
 /// caller closes the stream once the callback job has finished, so the
 /// listener's reply never races a closed socket.
-fn sendTestCallback(coordinator: *Coordinator) !std.Io.net.Stream {
+fn sendTestCallback(coordinator: *Coordinator, override_state: ?[]const u8) !std.Io.net.Stream {
     const attempt = coordinator.flow.?.attempt.?;
-    const state = queryValue(attempt.authorizationUrl(), "state") orelse
+    const state = override_state orelse queryValue(attempt.authorizationUrl(), "state") orelse
         return error.TestUnexpectedResult;
     const redirect = attempt.redirectUri();
     const port_text = redirect["http://127.0.0.1:".len..std.mem.indexOfPos(u8, redirect, "http://127.0.0.1:".len, "/").?];
@@ -3211,6 +3428,8 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
         },
         .{},
     );
+    var records: log.testing.Records = .{ .only = .@"mcp.authorization_finished" };
+    coordinator.log_sink = records.sink();
     coordinator.transport_override = .{ .context = &suno, .fetch_fn = SunoLike.fetch };
     defer coordinator.deinit();
     const registry_storage = try std.testing.allocator.alloc(u8, mcp_configuration.max_store_bytes);
@@ -3227,7 +3446,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     try std.testing.expect(coordinator.drain());
     try std.testing.expect(std.mem.indexOf(u8, coordinator.flow.?.attempt.?.authorizationUrl(), all_scopes) != null);
     {
-        var stream = try sendTestCallback(&coordinator);
+        var stream = try sendTestCallback(&coordinator, null);
         defer stream.close(std.testing.io);
         waitForCoordinatorJob(&coordinator);
         try std.testing.expect(coordinator.drain());
@@ -3243,7 +3462,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     try std.testing.expect(coordinator.drain());
     host_context.finish();
     {
-        var stream = try sendTestCallback(&coordinator);
+        var stream = try sendTestCallback(&coordinator, null);
         defer stream.close(std.testing.io);
         waitForCoordinatorJob(&coordinator);
         try std.testing.expect(coordinator.drain());
@@ -3251,6 +3470,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     waitForCoordinatorJob(&coordinator);
     try std.testing.expect(coordinator.drain());
     try std.testing.expect(coordinator.flow == null);
+    try records.expect(1, .@"mcp.authorization_finished", .info, .{ .mcp_server_id = server_id, .step = "token_exchange", .reason = null, .outcome = "succeeded", .http_status = null, .origin = null });
     try std.testing.expectEqual(@as(usize, 1), suno.registrations.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), workbench_owner.mcp.?.state.authorization_failures.items.len);
     {
@@ -3440,7 +3660,7 @@ test "MCP Application coordinator signs in to an AceDataCloud-like server that n
     try std.testing.expect(coordinator.drain());
     try std.testing.expect(std.mem.indexOf(u8, coordinator.flow.?.attempt.?.authorizationUrl(), "&resource=https%3A%2F%2Fsuno.acedata.test%2F") != null);
     {
-        var stream = try sendTestCallback(&coordinator);
+        var stream = try sendTestCallback(&coordinator, null);
         defer stream.close(std.testing.io);
         waitForCoordinatorJob(&coordinator);
         try std.testing.expect(coordinator.drain());
