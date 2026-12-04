@@ -365,6 +365,7 @@ const App = struct {
             mcp_management_host,
             mcp_host_environment,
         );
+        self.mcp_management.?.log_sink = configuration.log_sink;
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).attachMcpManagementHost(
             mcp_bridge_adapter.host(&self.mcp_management.?),
         );
