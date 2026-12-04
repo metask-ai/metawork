@@ -2,8 +2,8 @@
 const std = @import("std");
 const log = @import("metawork_log_contract");
 
-const Kind = enum { @"error", unhandledrejection, render, module };
-const Name = enum {
+pub const Kind = enum { @"error", unhandledrejection, render, module };
+pub const Name = enum {
     Unknown,
     Error,
     SyntaxError,
@@ -22,10 +22,13 @@ const Name = enum {
     RendererBridgeContractError,
     WorkbenchScopeSupersededError,
 
-    fn publicMessage(self: Name) bool {
+    pub const Source = enum { standard, owned_private, owned_public };
+
+    pub fn source(self: Name) Source {
         return switch (self) {
-            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .WorkbenchScopeSupersededError => true,
-            else => false,
+            .Unknown, .Error, .SyntaxError, .TypeError, .RangeError, .ReferenceError, .URIError, .EvalError, .AggregateError, .AbortError, .DOMException => .standard,
+            .RendererBridgeContractError => .owned_private,
+            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .WorkbenchScopeSupersededError => .owned_public,
         };
     }
 };
@@ -39,7 +42,7 @@ pub const Report = struct {
 
     pub fn validate(value: Report) !void {
         if (value.message) |text| {
-            if (!value.name.publicMessage() or text.len > 512 or text.len > value.messageBytes or
+            if (value.name.source() != .owned_public or text.len > 512 or text.len > value.messageBytes or
                 (text.len < value.messageBytes and (value.messageBytes <= 512 or text.len < 509)) or
                 log.RendererText.init(text) == null) return error.InvalidBridgePayload;
         }

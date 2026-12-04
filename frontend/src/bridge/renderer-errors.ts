@@ -1,21 +1,13 @@
-import { rendererLocationFiles } from "./generated-wire.ts";
+import {
+  rendererLocationFiles,
+  rendererStandardErrorNames,
+  type rendererErrorKinds,
+} from "./generated-wire.ts";
 import { commands } from "./commands.ts";
 import { MetaWorkError, type OwnedErrorName } from "./metawork-error.ts";
 
-type Kind = "error" | "unhandledrejection" | "render" | "module";
-const standardNames = [
-  "Error",
-  "SyntaxError",
-  "TypeError",
-  "RangeError",
-  "ReferenceError",
-  "URIError",
-  "EvalError",
-  "AggregateError",
-  "AbortError",
-  "DOMException",
-] as const;
-type Name = OwnedErrorName | (typeof standardNames)[number] | "Unknown";
+type Kind = (typeof rendererErrorKinds)[number];
+type Name = OwnedErrorName | (typeof rendererStandardErrorNames)[number];
 type Position = { file: string; line: number; column: number };
 type Report = {
   kind: Kind;
@@ -106,7 +98,9 @@ function describe(
   const errorName =
     error && typeof error === "object" && "name" in error ? error.name : null;
   const name =
-    owned?.name ?? standardNames.find((n) => n === errorName) ?? "Unknown";
+    owned?.name ??
+    rendererStandardErrorNames.find((n) => n === errorName) ??
+    "Unknown";
   const approved = owned?.message;
   let publicMessage: string | null = null;
   if (approved != null && !/[\u0000-\u001f\u007f-\u009f]/u.test(approved)) {

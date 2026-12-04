@@ -4,6 +4,7 @@ const snapshot = @import("snapshot_contract");
 const task_view = @import("task_view_contract");
 const update = @import("product_update");
 const inbox = @import("product_inbox");
+const renderer_errors = @import("renderer_errors");
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
@@ -13,6 +14,9 @@ pub fn main(init: std.process.Init) !void {
     try writer.print("export const maxSnapshotBytes = {d};\nexport const maxSnapshotChunkBytes = {d};\n", .{ snapshot.max_snapshot_bytes, snapshot.chunk_bytes });
     try writer.print("export const maxSnapshotPreparationSteps = {d};\n", .{snapshot.max_preparation_steps});
     try emitEnumValues(@FieldType(@import("metawork_log_contract").RendererLocation, "file"), "rendererLocationFiles", writer);
+    try emitEnumValues(renderer_errors.Kind, "rendererErrorKinds", writer);
+    try emitRendererErrorNames(false, "rendererStandardErrorNames", writer);
+    try emitRendererErrorNames(true, "rendererOwnedErrorNames", writer);
     try emitEnumValues(task_view.ApprovalFailureReason, "approvalFailureReasons", writer);
     try emit(snapshot.SnapshotPreparing, "SnapshotPreparing", writer);
     try emit(snapshot.SnapshotDescriptor, "SnapshotDescriptor", writer);
@@ -31,6 +35,14 @@ fn emitEnumValues(comptime T: type, comptime name: []const u8, writer: *std.Io.W
     try writer.print("export const {s} = [", .{name});
     inline for (@typeInfo(T).@"enum".fields) |field|
         try writer.print("'{s}',", .{field.name});
+    try writer.writeAll("] as const;\n");
+}
+
+fn emitRendererErrorNames(comptime owned: bool, comptime name: []const u8, writer: *std.Io.Writer) !void {
+    try writer.print("export const {s} = [", .{name});
+    inline for (std.enums.values(renderer_errors.Name)) |value| {
+        if ((value.source() != .standard) == owned) try writer.print("'{s}',", .{@tagName(value)});
+    }
     try writer.writeAll("] as const;\n");
 }
 

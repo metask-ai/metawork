@@ -24,6 +24,33 @@ export const rendererLocationFiles = [
   "main.tsx",
   "App.tsx",
 ] as const;
+export const rendererErrorKinds = [
+  "error",
+  "unhandledrejection",
+  "render",
+  "module",
+] as const;
+export const rendererStandardErrorNames = [
+  "Unknown",
+  "Error",
+  "SyntaxError",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "AbortError",
+  "DOMException",
+] as const;
+export const rendererOwnedErrorNames = [
+  "AttachmentCleanupError",
+  "BridgeCommandTimeoutError",
+  "PreviewCapacityError",
+  "PreviewImageSecurityError",
+  "RendererBridgeContractError",
+  "WorkbenchScopeSupersededError",
+] as const;
 export const approvalFailureReasons = [
   "cancelled",
   "busy",

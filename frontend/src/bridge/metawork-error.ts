@@ -1,10 +1,6 @@
-export type OwnedErrorName =
-  | "AttachmentCleanupError"
-  | "BridgeCommandTimeoutError"
-  | "PreviewCapacityError"
-  | "PreviewImageSecurityError"
-  | "RendererBridgeContractError"
-  | "WorkbenchScopeSupersededError";
+import type { rendererOwnedErrorNames } from "./generated-wire.ts";
+
+export type OwnedErrorName = (typeof rendererOwnedErrorNames)[number];
 
 export abstract class MetaWorkError extends Error {
   readonly #logName: OwnedErrorName;
