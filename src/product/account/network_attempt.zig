@@ -115,6 +115,7 @@ pub const NetworkAttempt = struct {
     work: Work = .none,
     now_unix_seconds: i64 = 0,
     sink: ResultSink = undefined,
+    http: metask.Observation = .{},
     cancellation: metask.Cancellation = undefined,
     deadline: std.Io.Clock.Timestamp = undefined,
     /// 1 once the worker has published its result and is returning.
@@ -218,6 +219,7 @@ pub const NetworkAttempt = struct {
         const control: metask.RequestControl = .{
             .cancellation = &self.cancellation,
             .deadline = self.deadline,
+            .observation = &self.http,
         };
         switch (self.work) {
             .login_exchange => |*exchange| {

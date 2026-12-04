@@ -3125,6 +3125,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    account_coordinator.addImport("metawork_log_contract", metawork_log_contract);
     account_coordinator.addImport("metawork_account", account);
     account_coordinator.addImport("metawork_account_contract", account_contract);
     account_coordinator.addImport("metawork_product_control_ports", product_control_ports);

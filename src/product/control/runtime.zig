@@ -10567,7 +10567,7 @@ pub const Runtime = struct {
     fn reportRunUnauthorized(context: *anyopaque, generation: u64, code: ?[]const u8) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         const report = self.account_unauthorized orelse return;
-        report.report(generation, account_contract.Unauthorized.fromCode(code));
+        report.report(generation, account_contract.Unauthorized.fromCode(code), .run);
     }
 
     pub fn metaskCredentialRenewal(self: *Runtime) control_ports.MetaskCredentialRenewal {
@@ -19779,7 +19779,7 @@ test "a Metask Run that ended with 401 tells Account what Metask said" {
         calls: usize = 0,
         generation: u64 = 0,
         kind: account_contract.Unauthorized = .other,
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.calls += 1;
             self.generation = generation;

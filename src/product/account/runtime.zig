@@ -47,6 +47,51 @@ fn failureOrigin(code: contract.ErrorCode) ?log.Origin {
     };
 }
 
+const Renewal = enum { keep, reset, token, retry_fixed, retry_backoff };
+const AttemptAction = enum {
+    begin_login,
+    cancel_operation,
+    retry_refresh,
+    refresh_summary,
+    open_recharge,
+    logout,
+    refresh_token,
+    load_identity,
+
+    fn command(action: contract.AccountCommand) AttemptAction {
+        return switch (action) {
+            inline else => |tag| @field(AttemptAction, @tagName(tag)),
+        };
+    }
+};
+
+const AttemptLog = struct {
+    seq: u64,
+    start: std.Io.Clock.Timestamp,
+    action: AttemptAction,
+
+    fn finish(self: AttemptLog, runtime: *Runtime, code: contract.ErrorCode, renewal: Renewal, http: metask_client.Observation) void {
+        const sink = runtime.log_sink orelse return;
+        const outcome = Runtime.attemptOutcome(code);
+        const level: log.Level = switch (outcome) {
+            .succeeded, .cancelled => .info,
+            .failed => if (renewal == .retry_fixed or renewal == .retry_backoff) .warn else .@"error",
+        };
+        sink.record(level, .@"account.attempt_finished", .{
+            .attempt_seq = self.seq,
+            .action = self.action,
+            .outcome = outcome,
+            .error_code = code,
+            .origin = failureOrigin(code),
+            .renewal = renewal,
+            .http_request = http.http_request,
+            .http_status = http.http_status,
+            .request_id = http.request_id,
+            .duration_ms = self.start.untilNow(runtime.io).raw.toMilliseconds(),
+        });
+    }
+};
+
 const Moment = credentials_impl.Moment;
 
 fn reached(moment: Moment, platform: ports_impl.Platform) bool {
@@ -63,6 +108,7 @@ const SummaryJob = struct {
     history_range: ?summary_impl.HistoryRange,
     lease: contract.OwnedAuthorizationLease,
     lease_active: bool = true,
+    http: metask_client.Observation = .{},
     /// The credential generation it asked with.
     generation: u64,
     cancellation: metask_client.Cancellation,
@@ -125,6 +171,7 @@ const SummaryJob = struct {
         const control: metask_client.RequestControl = .{
             .cancellation = &self.cancellation,
             .deadline = deadline,
+            .observation = &self.http,
         };
         completion.history = if (self.history_range) |range|
             if (metask_client.fetchUsageHistory(
@@ -573,10 +620,11 @@ const Effects = struct {
         self.login_active = false;
     }
 
-    fn joinNetwork(self: *Effects, attempt_id: u64) void {
+    fn joinNetwork(self: *Effects, attempt_id: u64, http: *metask_client.Observation) void {
         const attempt = self.network orelse return;
         if (attempt.attempt_id != attempt_id) return;
         attempt.join();
+        http.* = attempt.http;
         self.destroyNetwork(attempt);
         self.network = null;
     }
@@ -633,6 +681,7 @@ const RevokeJob = struct {
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     next: ?*RevokeJob = null,
+    log_sink: ?log.Sink,
 
     fn run(self: *RevokeJob) void {
         defer {
@@ -644,7 +693,11 @@ const RevokeJob = struct {
             .deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .raw = .fromSeconds(5), .clock = .boot }),
         };
         metask_client.revokeRefreshToken(self.transport, &self.token, control) catch |err|
-            std.log.scoped(.metawork).warn("Metask authorization was not revoked: {s}", .{@errorName(err)});
+            recordFailure(self.log_sink, err, failureOrigin(metask_client.errorCode(err)).?);
+    }
+
+    fn recordFailure(sink: ?log.Sink, reason: anyerror, origin: log.Origin) void {
+        if (sink) |output| output.record(if (reason == error.Cancelled) .info else .@"error", .@"account.revoke_failed", .{ .reason = reason, .origin = origin });
     }
 
     fn join(self: *RevokeJob) void {
@@ -670,7 +723,9 @@ pub const Prepared = struct {
     token_changed: bool = false,
     refresh_after_commit: bool = false,
     /// What the commit makes of the next renewal.
-    renewal: enum { keep, reset, token, retry_fixed, retry_backoff } = .keep,
+    renewal: Renewal = .keep,
+    // Verification may deliberately keep an earlier error in the published view.
+    result_code: ?contract.ErrorCode = null,
     /// A deleted refresh token the commit revokes.
     revoke: ?oauth.Secret = null,
     /// The person signed out, whatever the store answered.
@@ -718,6 +773,10 @@ pub const SummaryRefreshResult = struct {
 };
 
 pub const Runtime = struct {
+    log_sink: ?log.Sink = null,
+    next_log_seq: u64 = 1,
+    operation_log: ?AttemptLog = null,
+    operation_http: metask_client.Observation = .{},
     allocator: std.mem.Allocator,
     io: std.Io,
     main_thread_id: std.Thread.Id,
@@ -737,6 +796,7 @@ pub const Runtime = struct {
     attempt: ?struct {
         id: u64,
         action: contract.AccountCommand,
+        trace: AttemptLog,
         outcome: ?contract.AccountAttempt.Outcome = null,
         error_code: contract.ErrorCode = .none,
         safe_diagnostic: [contract.Limits.safe_diagnostic_bytes]u8 = undefined,
@@ -833,6 +893,12 @@ pub const Runtime = struct {
         return self.preparedSignedOutRestoreFailure(.credential_store_read_failed, false);
     }
 
+    fn startLog(self: *Runtime, action: AttemptAction) AttemptLog {
+        const seq = self.next_log_seq;
+        self.next_log_seq +%= 1;
+        return .{ .seq = seq, .start = .now(self.io, .awake), .action = action };
+    }
+
     /// Opens the person's attempt for a command about to be committed and
     /// returns its receipt; `attempt_before` puts back the one it replaced
     /// if the commit is refused.
@@ -841,7 +907,7 @@ pub const Runtime = struct {
         const id = self.next_receipt;
         self.next_receipt +%= 1;
         if (self.next_receipt == 0) self.next_receipt = 1;
-        self.attempt = .{ .id = id, .action = action, .before = self.account.activeAttempt() };
+        self.attempt = .{ .id = id, .action = action, .trace = self.startLog(.command(action)), .before = self.account.activeAttempt() };
         return id;
     }
 
@@ -950,6 +1016,15 @@ pub const Runtime = struct {
         if (!self.retrying or self.account.activeAttempt() != null) return;
         const renew_at = if (self.renew_at) |*value| value else return;
         renew_at.boot = @min(renew_at.boot, self.confirm_ended_boot +| confirm_delays_seconds[0]);
+    }
+
+    // Reporters may run on a worker. The sink is installed before startup.
+    pub fn recordCredentialRejection(self: *const Runtime, kind: contract.Unauthorized, consumer: contract.CredentialConsumer) void {
+        if (self.log_sink) |sink| sink.record(.warn, .@"account.credential_rejected", .{
+            .kind = kind,
+            .consumer = consumer,
+            .origin = log.Origin.external_service,
+        });
     }
 
     /// A Metask 401 reported for the token of `generation`. One for an older
@@ -1132,7 +1207,7 @@ pub const Runtime = struct {
                 };
             },
             .login_exchange => |*entry| result: {
-                self.effects.joinNetwork(entry.attempt_id);
+                self.effects.joinNetwork(entry.attempt_id, &self.operation_http);
                 if (self.account.activeAttempt() != entry.attempt_id)
                     break :result .ignored_stale;
                 if (collision)
@@ -1140,7 +1215,7 @@ pub const Runtime = struct {
                 break :result self.prepareAuthorizedLogin(entry.attempt_id, &entry.grant);
             },
             .refresh => |*entry| result: {
-                self.effects.joinNetwork(entry.attempt_id);
+                self.effects.joinNetwork(entry.attempt_id, &self.operation_http);
                 if (self.account.activeAttempt() != entry.attempt_id)
                     break :result .ignored_stale;
                 // The server already rotated: it is kept whatever else came.
@@ -1225,8 +1300,10 @@ pub const Runtime = struct {
         job.join();
         if (job.completion) |*completion| {
             // Its 401 is Account's to judge, not the summary's alone.
-            if (completion.history == .failed and completion.history.failed == .metask_unauthorized)
+            if (completion.history == .failed and completion.history.failed == .metask_unauthorized) {
+                self.recordCredentialRejection(.other, .summary);
                 self.reportUnauthorized(job.generation, .other);
+            }
             // A refresh the person asked for has its result.
             if (self.attempt) |*attempt| if (attempt.action == .refresh_summary and attempt.outcome == null) {
                 const error_code: contract.ErrorCode = switch (completion.history) {
@@ -1235,6 +1312,7 @@ pub const Runtime = struct {
                 };
                 attempt.error_code = error_code;
                 attempt.outcome = attemptOutcome(error_code);
+                attempt.trace.finish(self, error_code, .keep, job.http);
             };
             _ = self.summary.complete(completion);
         } else _ = self.summary.fail(job.attempt_id, .account_operation_failed);
@@ -1368,6 +1446,7 @@ pub const Runtime = struct {
         if (self.attempt) |*attempt| if (attempt.action == .refresh_summary and attempt.outcome == null) {
             attempt.error_code = .user_cancelled;
             attempt.outcome = attemptOutcome(.user_cancelled);
+            attempt.trace.finish(self, .user_cancelled, .keep, .{});
         };
         job.cancel();
         job.next = self.retired_summaries;
@@ -1414,7 +1493,7 @@ pub const Runtime = struct {
         while (next) |job| : (next = job.next) job.cancellation.cancel();
         const job = self.allocator.create(RevokeJob) catch {
             token.deinit();
-            return std.log.scoped(.metawork).warn("Metask authorization was not revoked: OutOfMemory", .{});
+            return RevokeJob.recordFailure(self.log_sink, error.OutOfMemory, .internal);
         };
         job.* = .{
             .allocator = self.allocator,
@@ -1423,11 +1502,12 @@ pub const Runtime = struct {
             .wake = self.effects.workerWake(),
             .token = token,
             .cancellation = metask_client.Cancellation.init(self.io),
+            .log_sink = self.log_sink,
             .next = self.revokes,
         };
         job.thread = std.Thread.spawn(.{}, RevokeJob.run, .{job}) catch {
             job.destroy();
-            return std.log.scoped(.metawork).warn("Metask authorization was not revoked: ThreadSpawnFailed", .{});
+            return RevokeJob.recordFailure(self.log_sink, error.ThreadSpawnFailed, .environment);
         };
         self.revokes = job;
     }
@@ -1468,6 +1548,9 @@ pub const Runtime = struct {
 
     pub fn commit(self: *Runtime, prepared: *Prepared) void {
         self.assertMainThread();
+        const previous_state = self.account.view().state;
+        const previous_operation = self.account.activeAttempt();
+        const pending_command = if (self.attempt) |a| a.outcome == null else false;
         const terminal = prepared.finishesAttempt();
         const abandoned = prepared.transition.abandoned;
         // A waiter waits for one confirmation's result: not for one given up
@@ -1539,12 +1622,54 @@ pub const Runtime = struct {
             self.unauthorized = null;
             self.renew_next = false;
         }
+        self.settleAttempt();
+        const shown = self.account.view();
+        if (shown.state != previous_state) if (self.log_sink) |sink| {
+            const reason: enum { shutdown, logout, cancelled, failure, login, confirmation, restore } =
+                if (self.stopping) .shutdown else if (prepared.logged_out) .logout else if (shown.error_code == .user_cancelled) .cancelled else if (shown.error_code != .none) .failure else if (was_signing_in or self.account.signingIn()) .login else if (previous_operation != null) .confirmation else .restore;
+            sink.record(.info, .@"account.state_changed", .{
+                .from = previous_state,
+                .to = shown.state,
+                .reason = reason,
+                .error_code = shown.error_code,
+                .origin = failureOrigin(shown.error_code),
+            });
+        };
+        const current = self.account.activeAttempt();
+        const finished = self.operation_log != null and previous_operation != current;
+        if (finished) {
+            const code = if (abandoned != null or self.stopping) contract.ErrorCode.user_cancelled else prepared.result_code orelse shown.error_code;
+            self.operation_log.?.finish(self, code, prepared.renewal, self.operation_http);
+            self.operation_log = null;
+            self.operation_http = .{};
+        }
+        if (pending_command) {
+            const command = self.attempt.?;
+            if (command.outcome != null and command.started == null and
+                !(finished and command.action == .cancel_operation))
+                command.trace.finish(self, command.error_code, prepared.renewal, .{});
+        }
+        if (current != null and current != previous_operation) {
+            self.operation_http = .{};
+            self.operation_log = if (self.attempt != null and self.attempt.?.outcome == null and self.attempt.?.started == current)
+                self.attempt.?.trace
+            else
+                self.startOperationLog();
+        }
         // Only once it is deleted for good is a token revoked.
         if (prepared.revoke) |token| {
             prepared.revoke = null;
             self.startRevoke(token);
         }
-        self.settleAttempt();
+    }
+
+    fn startOperationLog(self: *Runtime) AttemptLog {
+        return self.startLog(switch (self.account.state.op) {
+            .authorize => .begin_login,
+            .renew => .refresh_token,
+            .identity => .load_identity,
+            .idle => unreachable,
+        });
     }
 
     pub fn takeRefreshAfterCommit(
@@ -1572,7 +1697,7 @@ pub const Runtime = struct {
         collision: bool,
     ) PrepareResult {
         const refresh_attempt = self.account.refreshInFlight();
-        self.effects.joinNetwork(completion.attempt_id);
+        self.effects.joinNetwork(completion.attempt_id, &self.operation_http);
         if (self.account.activeAttempt() != completion.attempt_id) return .ignored_stale;
         if (collision and self.account.activeAttempt() == completion.attempt_id) {
             completion.deinit();
@@ -1659,10 +1784,12 @@ pub const Runtime = struct {
             }
         }
         const loaded_identity = completion.payload == .identity_loaded;
+        const result_code: contract.ErrorCode = if (loaded_identity) .none else completion.payload.failed.error_code;
         return switch (self.account.prepareCompletion(completion)) {
             .transition => |transition| .{
                 .prepared = .{
                     .transition = transition,
+                    .result_code = result_code,
                     // A request that never left wrote nothing and reached no one:
                     // it is tried again in the fixed interval. One the server
                     // answered without a result, or one the store refused, backs
@@ -3259,7 +3386,7 @@ const ResponseTestTransport = struct {
         if (request.kind != .refresh_token) return error.ProtocolFailed;
         self.calls += 1;
         @memcpy(output[0..self.body.len], self.body);
-        return .{ .status = self.status, .body = output[0..self.body.len] };
+        return .{ .status = self.status, .body = output[0..self.body.len], .request_id = log.RequestId.init("gw-final") };
     }
 };
 
@@ -3276,7 +3403,9 @@ test "a refresh answered without a rotation signs out exactly as restore would" 
         .{ .status = 401, .body = "{\"error\":\"invalid_client\"}", .cause = "", .blocks = false },
     }) |case| {
         var transport: ResponseTestTransport = .{ .status = case.status, .body = case.body };
+        var records: log.testing.Records = .{ .only = .@"account.attempt_finished" };
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
+        runtime.log_sink = records.sink();
         var platform: TestSupport.Platform = .{};
         try platform.setStoredRefreshToken("refresh-token");
         defer {
@@ -3289,6 +3418,16 @@ test "a refresh answered without a rotation signs out exactly as restore would" 
         try std.testing.expectEqual(contract.AccountState.signed_out, runtime.view().state);
         try std.testing.expectEqual(contract.ErrorCode.token_refresh_failed, runtime.view().error_code);
         try std.testing.expectEqualStrings(case.cause, runtime.view().safe_diagnostic);
+        try std.testing.expectEqual(@as(usize, 1), records.count);
+        try records.expect(0, .@"account.attempt_finished", .@"error", .{
+            .action = "refresh_token",
+            .outcome = "failed",
+            .error_code = "token_refresh_failed",
+            .origin = "unknown",
+            .renewal = "keep",
+            .http_status = case.status,
+            .request_id = "gw-final",
+        });
         try std.testing.expect(!runtime.credentials.available());
         try std.testing.expect(runtime.authorization() == .signed_out);
         platform.now_unix_seconds = 4000;
@@ -4385,6 +4524,47 @@ test "refresh not sent clears blocking marker and permits retry and cold restore
     }
 }
 
+test "renewal attempt logs the scheduled retry and its success with separate sequences" {
+    var transport: RotationTestTransport = .{ .unsent_failures_remaining = 1 };
+    var records: log.testing.Records = .{};
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
+    runtime.log_sink = records.sink();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 140 };
+    try platform.setStoredRefreshToken("refresh-token");
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    try beginTestRefresh(&runtime, &platform);
+    try finishTestRefresh(&runtime);
+    platform.now_unix_seconds = 170;
+    try startDueRenewal(&runtime);
+    try finishTestRefresh(&runtime);
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"account.state_changed", .info, .{ .from = "checking", .to = "authenticated", .reason = "restore", .error_code = "none" });
+    try records.expect(1, .@"account.attempt_finished", .warn, .{ .action = "refresh_token", .attempt_seq = 1, .outcome = "failed", .error_code = "metask_service_unavailable", .origin = "external_service", .renewal = "retry_fixed", .http_status = null, .request_id = null });
+    try records.expect(2, .@"account.attempt_finished", .info, .{ .action = "refresh_token", .attempt_seq = 2, .outcome = "succeeded", .error_code = "none", .origin = null, .renewal = "token", .http_status = 200 });
+}
+
+test "a cancelled browser sign-in logs one finished attempt" {
+    var transport: RuntimeTestTransport = .{};
+    var runtime = try initRuntimeForUnitTest(&transport);
+    defer runtime.deinit();
+    var restored = runtime.prepareAutomationStart();
+    defer restored.deinit();
+    runtime.commit(&restored);
+    var records: log.testing.Records = .{ .only = .@"account.attempt_finished" };
+    runtime.log_sink = records.sink();
+    _ = runtime.beginAttempt(.begin_login);
+    _ = TestSupport.commitBeginLoginWithoutDispatch(&runtime);
+    var cancel = runtime.prepareCommand(.cancel_operation).prepared;
+    defer cancel.deinit();
+    _ = runtime.beginAttempt(.cancel_operation);
+    runtime.commit(&cancel);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"account.attempt_finished", .info, .{ .action = "begin_login", .attempt_seq = 1, .outcome = "cancelled", .error_code = "user_cancelled", .origin = "user", .renewal = "keep" });
+}
+
 test "unsent refresh retries on the beat and recovers after access expiry" {
     var transport: RotationTestTransport = .{ .unsent_failures_remaining = 2 };
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
@@ -4790,6 +4970,7 @@ test "closing waits for a renewal underway only its own close wait and gives up 
 
 /// Answers a revocation and remembers what it was asked to revoke.
 const RevokeTransport = struct {
+    status: u16 = 200,
     body: [256]u8 = undefined,
     body_len: usize = 0,
     revokes: std.atomic.Value(usize) = .init(0),
@@ -4804,7 +4985,7 @@ const RevokeTransport = struct {
         @memcpy(self.body[0..request.body.len], request.body);
         self.body_len = request.body.len;
         _ = self.revokes.fetchAdd(1, .release);
-        return .{ .status = 200, .body = output[0..0] };
+        return .{ .status = self.status, .body = output[0..0] };
     }
 
     fn expectRevoked(self: *@This(), runtime: *Runtime, count: usize) !void {
@@ -4816,6 +4997,24 @@ const RevokeTransport = struct {
         try std.testing.expectEqualStrings("token=stored-refresh&token_type_hint=refresh_token&client_id=metawork", self.body[0..self.body_len]);
     }
 };
+
+test "a rejected revocation reports only the typed failure after sign-out" {
+    var transport: RevokeTransport = .{ .status = 503 };
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{};
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    try holdStoredLogin(&runtime, &platform, "private-log-sentinel");
+    var records: log.testing.Records = .{};
+    runtime.log_sink = records.sink();
+    try logOut(&runtime);
+    try joinRevokes(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"account.state_changed", .info, .{ .from = "checking", .to = "signed_out", .reason = "logout", .error_code = "none" });
+    try records.expect(1, .@"account.revoke_failed", .@"error", .{ .reason = "ServiceUnavailable", .origin = "external_service" });
+}
 
 test "signing out revokes the refresh token it deletes, and one it could not delete" {
     for ([_]bool{ false, true }) |delete_fails| {

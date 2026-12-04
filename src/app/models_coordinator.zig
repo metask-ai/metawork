@@ -200,7 +200,7 @@ const CatalogJob = struct {
             // What it means for the next try is Models' to say.
             self.failure = models_metask.failure(err);
             // The gateway's reason is not parsed: Account asks Metask itself.
-            if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other);
+            if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other, .catalog);
             return;
         };
         self.completion = models_metask.OwnedCatalogCompletion.init(&session);
@@ -389,7 +389,7 @@ pub const Coordinator = struct {
                 const self: *Owner = @ptrCast(@alignCast(context.?));
                 const response = try self.inner.perform(request, cancellation, buffer);
                 if (response.status == 401) if (self.unauthorized) |report| if (self.generation) |generation|
-                    report.report(generation.current(), .other);
+                    report.report(generation.current(), .other, .media);
                 return response;
             }
 
@@ -730,7 +730,7 @@ test "a catalog refused for its token is worth a second try, one refused for the
             return false;
         }
         fn notify(_: *anyopaque) void {}
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(kind == .other);
             self.reported = generation;
@@ -995,7 +995,7 @@ test "a media request refused for its token tells Account the generation it send
             const self: *@This() = @ptrCast(@alignCast(context.?));
             return .{ .status = self.status, .body = "" };
         }
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(kind == .other);
             self.reported = generation;
