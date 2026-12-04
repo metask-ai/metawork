@@ -1475,7 +1475,7 @@ const VisionBudgetFixture = struct {
     }
 
     fn read(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
-        return .{ .image = .{ .format = .png, .bytes = a.dupe(u8, image_product.control_api.TestSupport.attachment_images.png) catch return .{ .failed = .size_limit } } };
+        return .{ .image = .{ .format = .png, .bytes = a.dupe(u8, image_product.control_api.TestSupport.attachment_images.png) catch return .{ .failed = .{ .size_limit = .resource } } } };
     }
 
     fn credential(_: *anyopaque, buffer: []u8) ?usize {
@@ -1516,18 +1516,25 @@ const VisionBudgetFixture = struct {
     }
 };
 
-test "ViewImage service failure in the execution process names the submitted Task and Run" {
+test "ViewImage reports the source of read callback and token budget failures in the execution log" {
+    try expectVisionFailure("--exhaust-callback-ids", "vision-service-failed", "service_failed", "internal");
+    try expectVisionFailure("--close-callbacks", "vision-service-failed", "service_failed", "unknown");
+    try expectVisionFailure(null, "vision-usage-empty", "output_limit", "internal");
+}
+
+fn expectVisionFailure(child_flag: ?[]const u8, mode: []const u8, reason: []const u8, origin: []const u8) !void {
     var h: Harness = undefined;
-    try h.init("vision-service-failed", .{});
+    try h.init(mode, .{});
     defer h.deinit();
     var wake: std.Io.Event = .unset;
     var execution: @import("app_execution_client").Owner = undefined;
     const io = std.testing.io;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core", child_flag orelse "" };
     try execution.init(io, std.testing.allocator, .{
         .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
         .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
         .queue_limits = .{},
-        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+        .spawn = .{ .explicit = child[0..if (child_flag != null) child.len else child.len - 1] },
         .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
         .logging = .{ .directory = h.root, .session = @splat(1) },
     });
@@ -1537,14 +1544,10 @@ test "ViewImage service failure in the execution process names the submitted Tas
     open_options.task_id = 73;
     const route = try port.createSessionRoute(open_options);
     const pid = execution.current.?.host.pid;
-    var fixture: VisionBudgetFixture = .{ .body = "" };
-    var vision = fixture.input(.openai_chat_completions, "https://private-log-sentinel.invalid");
-    const Read = struct {
-        fn fail(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
-            return .{ .failed = .service_failed };
-        }
+    var fixture: VisionBudgetFixture = .{ .body =
+        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":81,"completion_tokens":1024}}
     };
-    vision.read_fn = Read.fail;
+    const vision = fixture.input(.openai_chat_completions, "https://private-log-sentinel.invalid");
     const run_id = try route.session.prepareRunWithVision(.{ .text = "private-log-sentinel" }, null, null, null, null, vision);
     {
         var run = switch (route.session.beginRunOutcome(run_id)) {
@@ -1574,12 +1577,13 @@ test "ViewImage service failure in the execution process names the submitted Tas
         try std.testing.expectEqualStrings("error", obj.get("level").?.string);
         const fields = obj.get("fields").?.object;
         try std.testing.expectEqualStrings("ViewImage", fields.get("tool").?.string);
-        try std.testing.expectEqualStrings("service_failed", fields.get("reason").?.string);
-        try std.testing.expectEqualStrings("external_service", fields.get("origin").?.string);
+        try std.testing.expectEqualStrings(reason, fields.get("reason").?.string);
+        try std.testing.expectEqualStrings(origin, fields.get("origin").?.string);
         try std.testing.expectEqual(@as(i64, @intCast(open_options.task_id)), fields.get("task_id").?.integer);
         try std.testing.expectEqual(@as(i64, @intCast(run_id)), fields.get("run_id").?.integer);
     }
     try std.testing.expectEqual(1, failures);
+    try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, reason, "output_limit")) 1 else 0), fixture.requests);
 }
 
 test "ViewImage Run receipt retains Anthropic thinking-only usage" {
@@ -1675,8 +1679,8 @@ test "ViewImage distinguishes invalid arguments from input size limits" {
     var usage: agent.view_image.Usage = .{};
     for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
         try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage).failed);
-    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage).failed);
-    try std.testing.expectEqual(agent.view_image.Failure.size_limit, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage).failed);
     try std.testing.expectEqual(@as(usize, 0), fixture.requests);
     for ([_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"a\",\"question\":null}" }) |raw| {
         const result = agent.view_image.inspect(a, input, raw, &cancellation, &usage);
@@ -2186,6 +2190,28 @@ fn expectVideoIdentityEncoding(trace: []const u8) !void {
         \\{"kind":"video_download","videoAcceptEncoding":["identity"]}
         \\
     , observed.written());
+}
+
+test "GenerateVideo reports a filesystem output failure when its destination directory is a file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "generated-videos", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var output = try @import("video_output").Output.init(std.testing.allocator, std.testing.io, 0, .{
+        .id = 1,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = root,
+        .trust = .explicitly_trusted,
+    });
+    defer output.deinit();
+    var bytes = std.Io.Reader.fixed("video");
+    var cancel: agent.CompletionCancellation = .{};
+    const port = output.port();
+    const failure = port.commit_fn(port.context, &bytes, 5, &cancel).failed;
+    try std.testing.expect(failure == .output_failed);
+    try std.testing.expectEqual(.environment, failure.origin());
 }
 
 test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or absent execution" {

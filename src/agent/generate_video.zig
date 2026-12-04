@@ -71,7 +71,33 @@ pub const Receipt = struct {
     }
 };
 
-pub const Failure = enum { invalid_arguments, unavailable, capacity, cancelled, outcome_unknown, provider_rejected, invalid_response, download_failed, output_failed, cleanup_incomplete };
+pub const Failure = union(enum) {
+    invalid_arguments,
+    unavailable,
+    capacity,
+    cancelled,
+    outcome_unknown,
+    provider_rejected,
+    invalid_response,
+    download_failed,
+    output_failed: enum { filesystem, resource, link_closed },
+    cleanup_incomplete,
+
+    pub fn origin(self: Failure) @import("metawork_log_contract").Origin {
+        return switch (self) {
+            .invalid_arguments, .cancelled => .user,
+            .capacity => .internal,
+            .provider_rejected, .invalid_response => .external_service,
+            .output_failed => |source| switch (source) {
+                .filesystem => .environment,
+                .resource => .internal,
+                .link_closed => .unknown,
+            },
+            .cleanup_incomplete => .environment,
+            .download_failed, .outcome_unknown, .unavailable => .unknown,
+        };
+    }
+};
 pub const Outcome = union(enum) { saved: Receipt, failed: Failure };
 
 const JsonText = struct {

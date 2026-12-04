@@ -218,6 +218,7 @@ pub fn build(b: *std.Build) void {
     video_unit.addImport("agent_file_delivery", test_modules.agent_file_delivery);
     video_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
     video_unit.addImport("image_container", test_modules.image_container);
+    video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
     b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
     artifacts.tests.step.dependOn(&video_unit_run.step);
@@ -2099,6 +2100,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
+    agent_contract.addImport("metawork_log_contract", metawork_log_contract);
     session.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_server.addImport("metawork_log_contract", metawork_log_contract);

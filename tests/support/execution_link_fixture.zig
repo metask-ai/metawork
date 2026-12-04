@@ -100,6 +100,7 @@ const Flags = struct {
     with_runtime: bool = false,
     log_http_failure: bool = false,
     canonical_core: bool = false,
+    callback_state: enum { open, exhausted, closed } = .open,
     hold_runs: bool = false,
     repeated_approval: bool = false,
     text_events: bool = false,
@@ -131,6 +132,8 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--log-http-failure")) flags.log_http_failure = true;
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
         if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
+        if (std.mem.eql(u8, argument, "--exhaust-callback-ids")) flags.callback_state = .exhausted;
+        if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
@@ -189,6 +192,12 @@ const FakeRuntime = struct {
     fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
         const self: *FakeRuntime = @ptrCast(@alignCast(context.?));
         if (self.flags.no_runtime) return null;
+        const callbacks = execution_server.callbackTableForTesting(notifier);
+        switch (self.flags.callback_state) {
+            .open => {},
+            .exhausted => callbacks.next = std.math.maxInt(u64),
+            .closed => callbacks.close(),
+        }
         if (self.flags.grandchild_pid_path) |path| spawnGrandchild(self.io, path) catch |err|
             std.log.warn("fixture grandchild not started: {s}", .{@errorName(err)});
         if (self.flags.hold_runs and self.flags.session_id_floor == 0)

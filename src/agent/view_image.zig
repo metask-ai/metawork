@@ -10,7 +10,34 @@ pub const schema =
 ;
 pub const Target = binding.ModelTarget;
 pub const Usage = completion.Usage;
-pub const Failure = enum { vision_unavailable, unsupported_format, size_limit, path_denied, service_failed, cancelled, invalid_arguments, output_limit };
+// Only the tag is model-facing. The execution link also carries the source
+// when different failures at the Host boundary have the same tool status.
+pub const Failure = union(enum) {
+    vision_unavailable,
+    unsupported_format,
+    size_limit: enum { input, resource },
+    path_denied,
+    service_failed: enum { callback_unavailable, link_closed },
+    cancelled,
+    invalid_arguments,
+    output_limit,
+
+    pub fn origin(self: Failure) @import("metawork_log_contract").Origin {
+        return switch (self) {
+            .invalid_arguments, .unsupported_format, .path_denied, .cancelled => .user,
+            .size_limit => |source| switch (source) {
+                .input => .user,
+                .resource => .internal,
+            },
+            .service_failed => |source| switch (source) {
+                .callback_unavailable => .internal,
+                .link_closed => .unknown,
+            },
+            .output_limit => .internal,
+            .vision_unavailable => .unknown,
+        };
+    }
+};
 pub const Read = union(enum) { image: completion.Image, failed: Failure };
 pub const Input = struct {
     target: Target,
@@ -31,9 +58,9 @@ pub const Outcome = union(enum) {
         switch (self) {
             .described => |description_result| try json.write(description_result),
             .failed => |failure| if (failure == .invalid_arguments)
-                try json.write(.{ .status = failure, .hint = "Provide a nonempty string path and an optional string or null question, with no other fields." })
+                try json.write(.{ .status = std.meta.activeTag(failure), .hint = "Provide a nonempty string path and an optional string or null question, with no other fields." })
             else
-                try json.write(.{ .status = failure }),
+                try json.write(.{ .status = std.meta.activeTag(failure) }),
             .completion_failed => |failure| switch (failure) {
                 .provider_rejected => |rejection| try json.write(.{ .status = @tagName(failure), .http_status = rejection.status, .category = rejection.category }),
                 .transport_failed => |stage| try json.write(.{ .status = @tagName(failure), .stage = stage }),
@@ -45,10 +72,10 @@ pub const Outcome = union(enum) {
 
 const Arguments = struct { path: []const u8, question: []const u8 };
 
-fn parseArguments(arena: std.mem.Allocator, raw: []const u8) error{ InvalidArguments, SizeLimit }!Arguments {
+fn parseArguments(arena: std.mem.Allocator, raw: []const u8) error{ InvalidArguments, SizeLimit, OutOfMemory }!Arguments {
     if (raw.len > 32 * 1024) return error.SizeLimit;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err|
-        return if (err == error.OutOfMemory) error.SizeLimit else error.InvalidArguments;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
     if (args != .object) return error.InvalidArguments;
     const path = args.object.get("path") orelse return error.InvalidArguments;
     const question = args.object.get("question");
@@ -67,7 +94,8 @@ fn parseArguments(arena: std.mem.Allocator, raw: []const u8) error{ InvalidArgum
 pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancellation: *const completion.Cancellation, usage: *Usage) Outcome {
     const args = parseArguments(arena, raw) catch |err| return .{ .failed = switch (err) {
         error.InvalidArguments => .invalid_arguments,
-        error.SizeLimit => .size_limit,
+        error.SizeLimit => .{ .size_limit = .input },
+        error.OutOfMemory => .{ .size_limit = .resource },
     } };
     if (cancellation.isRequested()) return .{ .failed = .cancelled };
     const image = switch (input.read_fn(input.context, arena, args.path, cancellation)) {

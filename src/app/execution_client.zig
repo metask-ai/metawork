@@ -1334,7 +1334,7 @@ fn performCallback(
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const video = (if (loan) |value| value.effects.video else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .output_failed });
+                return rpc.encodeOk(method, allocator, .{ .failed = .{ .output_failed = .resource } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();

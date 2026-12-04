@@ -1829,7 +1829,7 @@ const RecordingEffects = struct {
 
     fn readVision(_: *anyopaque, a: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
         if (!std.mem.eql(u8, path, "shot.png")) return .{ .failed = .path_denied };
-        return .{ .image = .{ .format = .jpeg, .bytes = a.dupe(u8, "\xff\xd8\xff") catch return .{ .failed = .size_limit } } };
+        return .{ .image = .{ .format = .jpeg, .bytes = a.dupe(u8, "\xff\xd8\xff") catch return .{ .failed = .{ .size_limit = .resource } } } };
     }
 
     fn readCredential(_: *anyopaque, buffer: []u8) ?usize {

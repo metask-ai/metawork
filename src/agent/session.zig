@@ -2842,18 +2842,7 @@ pub const Session = struct {
                 .write_failed, .cleanup_incomplete => .environment,
                 .unavailable => .unknown,
             },
-            generate_video.Failure => switch (reason) {
-                .invalid_arguments, .cancelled => .user,
-                .capacity => .internal,
-                .provider_rejected, .invalid_response => .external_service,
-                .output_failed, .cleanup_incomplete => .environment,
-                .download_failed, .outcome_unknown, .unavailable => .unknown,
-            },
-            view_image.Failure => switch (reason) {
-                .invalid_arguments, .size_limit, .unsupported_format, .path_denied, .cancelled => .user,
-                .service_failed, .output_limit => .external_service,
-                .vision_unavailable => .unknown,
-            },
+            generate_video.Failure, view_image.Failure => reason.origin(),
             completion_failure => switch (reason) {
                 .cancelled => .user,
                 .invalid_config, .invalid_request, .resource_limit, .out_of_memory => .internal,
@@ -2879,11 +2868,12 @@ pub const Session = struct {
             },
             else => unreachable,
         };
+        const failure_tag = if (@typeInfo(T) == .@"union") std.meta.activeTag(reason) else reason;
         sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
             .tool = log.literal(tool),
-            .reason = if (T == completion_failure) std.meta.activeTag(reason) else reason,
+            .reason = failure_tag,
             .origin = origin,
         });
         return wire.HOST_FAILED;
@@ -3028,8 +3018,8 @@ pub const Session = struct {
         defer if (!transferred) {
             _ = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
         };
-        if (previous >= runtime.sessions.len * 4) return self.toolFailed(raw_run.?.run_id, generate_video.Failure.capacity);
-        const allocation = runtime.allocator.create(VideoResultBuffer) catch return self.toolFailed(raw_run.?.run_id, generate_video.Failure.capacity);
+        if (previous >= runtime.sessions.len * 4) return self.toolFailed(raw_run.?.run_id, @as(generate_video.Failure, .capacity));
+        const allocation = runtime.allocator.create(VideoResultBuffer) catch return self.toolFailed(raw_run.?.run_id, @as(generate_video.Failure, .capacity));
         defer if (!transferred) runtime.allocator.destroy(allocation);
 
         const outcome = self.performVideo(arguments);
@@ -3204,7 +3194,7 @@ pub const Session = struct {
             if (slot.* == null) break slot;
         } else {
             self.unlock();
-            return .{ .failed = .size_limit };
+            return .{ .failed = .{ .size_limit = .resource } };
         };
         var cancel = contract.CompletionCancellation.init(input.transport);
         slot.* = &cancel;
