@@ -490,7 +490,7 @@ pub const Store = struct {
         for (self.credentials.items) |slot| if (slot.length != 0) {
             slot.memory_pending = !scrub.apply(slot.bytes[0..slot.length]);
         };
-        return .{ .epoch = self.security_epoch, .ready = !self.incompatible and self.pending == null and self.pending_publication == null and self.database != null and self.sanitizePending() };
+        return .{ .epoch = self.security_epoch, .restore_failed = self.restore_failed, .ready = !self.incompatible and self.pending == null and self.pending_publication == null and self.database != null and self.sanitizePending() };
     }
 
     fn registerCredential(self: *Store, value: []const u8, retained: bool) void {

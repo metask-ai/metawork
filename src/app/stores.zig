@@ -125,7 +125,6 @@ pub const Stores = struct {
         else
             null;
 
-        if (self.automatic_workspace_configuration != null) log.storageOpened(sink, .workbench_config, @import("metawork_product_workspace").automatic_root_configuration.schema_version, 0);
         if (!self.task_restore_failed) {
             const history = &self.task.?;
             log.storageOpened(sink, .history, history.database.?.schemaVersion(), history.initial_migrations_applied);
@@ -133,7 +132,6 @@ pub const Stores = struct {
         if (self.checkpoint != null) log.storageOpened(sink, .checkpoints, null, 0);
         if (self.attachments != null) log.storageOpened(sink, .attachments, null, 0);
         if (self.file_change != null) log.storageOpened(sink, .file_changes, null, 0);
-        if (!self.scheduled_task_restore_failed) log.storageOpened(sink, .schedules, schedule_persistence.schema_version, 0);
         if (!self.skill_management_restore_failed and !self.skill_enablement_restore_failed)
             log.storageOpened(sink, .skills, skill_management.schema_version, 0);
     }
@@ -199,7 +197,7 @@ pub fn takeTaskRestore(context: ?*anyopaque) anyerror!?product_task.history.Reco
 
 pub fn taskStoreCredentials(context: ?*anyopaque, values: []const []const u8, complete: bool, scrub: product_task.history.CredentialScrub) product_task.history.CredentialStatus {
     const stores: *Stores = @ptrCast(@alignCast(context orelse return .{ .epoch = 0, .ready = false }));
-    const store = if (stores.task) |*value| value else return .{ .epoch = 0, .ready = false };
+    const store = if (stores.task) |*value| value else return .{ .epoch = 0, .ready = false, .restore_failed = stores.task_restore_failed };
     return store.syncCredentials(values, complete, scrub);
 }
 
@@ -279,14 +277,24 @@ test "SQLite history startup reports incompatible migrations and preserves faile
                 .enabled = stores.task != null,
                 .context = &stores,
                 .restore_fn = takeTaskRestore,
+                .credentials_fn = taskStoreCredentials,
                 .restore_failed = stores.task_restore_failed,
                 .restore_incompatible = stores.task.?.incompatible,
             },
         });
         defer control.deinit();
+        const SignedOut = struct {
+            fn visit(_: *anyopaque, _: *anyopaque, _: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {}
+        };
+        control.setAccountProjectionCredentials(.{ .context = &stores, .visit_fn = SignedOut.visit });
+        var buffer: [64 * 1024]u8 = undefined;
+        const view = try control.writeViewFixture(&buffer, .{});
+        const snapshot = try std.json.parseFromSlice(std.json.Value, a, view, .{});
+        defer snapshot.deinit();
+        const capabilities = snapshot.value.object.get("capabilities").?.object;
+        try std.testing.expect(!capabilities.get("taskHistoryPersistence").?.bool);
+        try std.testing.expectEqualStrings("write_failed", capabilities.get("taskHistoryPersistenceHealth").?.string);
         try std.testing.expectEqual(@as(usize, 0), health.count);
-        try std.testing.expectEqual(.read_failed, control.task_persistence_health);
-        try std.testing.expect(!control.task_persistence_health.operational());
         try std.testing.expectEqual(@as(usize, 1), records.count);
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "history", .@"error" = @errorName(case.err), .origin = @tagName(case.origin) });
     }

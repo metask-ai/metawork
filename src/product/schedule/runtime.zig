@@ -97,7 +97,10 @@ fn bootstrapStore(
     limits: state.Limits,
     persistence_capability: Persistence,
     health: *PersistenceHealth,
+    sink: ?log.Sink,
 ) Error!state.Store {
+    errdefer |err| if (health.* == .ready) log.storageOpenFailed(sink, .schedules, err);
+
     if (health.* != .ready or persistence_capability.restored_bytes == null)
         return state.Store.init(allocator, limits);
     return persistence.decode(
@@ -108,6 +111,7 @@ fn bootstrapStore(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (!try persistence.isRetiredStore(allocator, persistence_capability.restored_bytes.?)) {
             health.* = .corrupt;
+            log.storageOpenFailed(sink, .schedules, err);
             return state.Store.init(allocator, limits);
         }
         var empty = try state.Store.init(allocator, limits);
@@ -115,7 +119,14 @@ fn bootstrapStore(
         const output = try allocator.alloc(u8, persistence.max_store_bytes);
         defer allocator.free(output);
         const bytes = try persistence.encode(output, &empty);
-        health.* = switch (persistence_capability.recover(bytes)) {
+        const outcome = persistence_capability.recover(bytes);
+        if (outcome != .committed) log.storageOpenFailed(sink, .schedules, switch (outcome) {
+            .failed => error.WriteFailed,
+            .environment_failed => error.IoFailed,
+            .outcome_unknown => error.PersistenceOutcomeUnknown,
+            .committed => unreachable,
+        });
+        health.* = switch (outcome) {
             .committed => .ready,
             .failed, .environment_failed => .write_failed,
             .outcome_unknown => .outcome_unknown,
@@ -387,7 +398,9 @@ pub const Runtime = struct {
             state_limits,
             configuration.persistence,
             &health,
+            configuration.log_sink,
         );
+        if (health == .ready) log.storageOpened(configuration.log_sink, .schedules, persistence.schema_version, 0);
         return .{
             .allocator = allocator,
             .store = store,
@@ -1864,8 +1877,11 @@ test "bootstrap quarantines retired Schedule shapes and continues with an empty 
 test "current Schedule corruption and allocation exhaustion never authorize an automatic hard cut" {
     for ([_][]const u8{ "not-json", "{\"schema_version\":3,\"next_id\":1,\"items\":[]}", "{\"schema_version\":1,\"next_id\":1,\"items\":[],\"extra\":true}" }) |bytes| {
         var effects: TestEffects = .{ .restored_bytes = bytes };
-        var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .persistence = effects.persistence() });
+        var records: log.testing.Records = .{};
+        var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .log_sink = records.sink(), .persistence = effects.persistence() });
         defer runtime.deinit();
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "schedules", .@"error" = "ScheduledTaskStoreCorrupt", .origin = "unknown" });
+        try std.testing.expectEqual(1, records.count);
         try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
         try std.testing.expectEqual(@as(usize, 0), effects.recoveries);
         try std.testing.expectEqual(@as(usize, 0), effects.commits);

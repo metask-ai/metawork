@@ -2371,6 +2371,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_workspace_configuration.addImport("metawork_log_contract", metawork_log_contract);
     product_workspace_configuration.addImport("no_follow_file", no_follow_file);
     product_workspace_configuration.addImport(
         "product_workspace_automatic_root",

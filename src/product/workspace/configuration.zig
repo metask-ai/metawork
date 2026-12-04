@@ -1,5 +1,6 @@
 //! Workspace-owned Automatic Workspace root configuration and file store.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
@@ -40,6 +41,7 @@ pub const Error = std.mem.Allocator.Error || error{
 pub const PersistenceError = FileStoreError;
 
 pub const Persistence = struct {
+    log_sink: ?log.Sink = null,
     context: *anyopaque,
     load_fn: *const fn (*anyopaque, std.mem.Allocator) PersistenceError!?[]u8,
     commit_fn: *const fn (*anyopaque, []const u8) PersistenceError!void,
@@ -124,26 +126,34 @@ pub const Runtime = struct {
             .configuration = null,
             .health = .persistence_unavailable,
         };
+        errdefer |err| log.storageOpenFailed(persistence.log_sink, .workbench_config, err);
         const loaded = persistence.loadAlloc(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{
-                .allocator = allocator,
-                .configuration = null,
-                .health = .read_failed,
-                .recovery_required = true,
+            else => {
+                log.storageOpenFailed(persistence.log_sink, .workbench_config, err);
+                return .{
+                    .allocator = allocator,
+                    .configuration = null,
+                    .health = .read_failed,
+                    .recovery_required = true,
+                };
             },
         };
         if (loaded) |bytes| {
             defer allocator.free(bytes);
             const configuration = decode(allocator, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .{
-                    .allocator = allocator,
-                    .configuration = null,
-                    .health = .corrupt,
-                    .recovery_required = true,
+                else => {
+                    log.storageOpenFailed(persistence.log_sink, .workbench_config, err);
+                    return .{
+                        .allocator = allocator,
+                        .configuration = null,
+                        .health = .corrupt,
+                        .recovery_required = true,
+                    };
                 },
             };
+            log.storageOpened(persistence.log_sink, .workbench_config, schema_version, 0);
             return .{
                 .allocator = allocator,
                 .configuration = configuration,
@@ -155,6 +165,7 @@ pub const Runtime = struct {
         var storage: [max_store_bytes]u8 = undefined;
         const encoded = encode(&storage, &configuration) catch unreachable;
         persistence.commit(encoded) catch |err| {
+            log.storageOpenFailed(persistence.log_sink, .workbench_config, err);
             configuration.deinit();
             return .{
                 .allocator = allocator,
@@ -166,6 +177,7 @@ pub const Runtime = struct {
                 .recovery_required = err == error.PersistenceOutcomeUnknown,
             };
         };
+        log.storageOpened(persistence.log_sink, .workbench_config, schema_version, 0);
         return .{
             .allocator = allocator,
             .configuration = configuration,
@@ -791,8 +803,13 @@ test "automatic root bootstrap fails closed for unavailable corrupt and uncertai
     var corrupt_tmp = std.testing.tmpDir(.{});
     defer corrupt_tmp.cleanup();
     var corrupt_store: FileStore = .{ .io = std.testing.io, .dir = corrupt_tmp.dir };
-    try corrupt_store.commit("{\"schema_version\":2}");
-    var corrupt = try Runtime.bootstrap(std.testing.allocator, corrupt_store.persistence());
+    try corrupt_store.commit("{");
+    var records: log.testing.Records = .{};
+    var capability = corrupt_store.persistence();
+    capability.log_sink = records.sink();
+    var corrupt = try Runtime.bootstrap(std.testing.allocator, capability);
+    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "StoreCorrupt", .origin = "unknown" });
+    try std.testing.expectEqual(1, records.count);
     defer corrupt.deinit();
     try std.testing.expectEqual(Health.corrupt, corrupt.health);
     try std.testing.expect(corrupt.configuration == null);

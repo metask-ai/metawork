@@ -148,7 +148,7 @@ test "owned history job input does not alias its source" {
     try std.testing.expectEqualStrings("source field", owned.candidate.value.failures[0].reason);
 }
 
-pub const CredentialStatus = struct { epoch: u64, ready: bool };
+pub const CredentialStatus = struct { epoch: u64, ready: bool, restore_failed: bool = false };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,

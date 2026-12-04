@@ -1623,7 +1623,11 @@ pub const Runtime = struct {
             limits.max_workspace_bytes,
             .{
                 .system_path = configuration.directories.automatic_workspace_system_root,
-                .store = if (configuration.directories.automatic_workspace_configuration_store) |store| store.persistence() else null,
+                .store = if (configuration.directories.automatic_workspace_configuration_store) |store| persistence: {
+                    var capability = store.persistence();
+                    capability.log_sink = configuration.log_sink;
+                    break :persistence capability;
+                } else null,
                 .testing_root = configuration.directories.testing_automatic_workspace_root,
             },
         );
@@ -9407,14 +9411,14 @@ pub const Runtime = struct {
         };
     }
 
-    fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: product_log.Origin) void {
+    fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
         const previous = self.task_persistence_health;
         if (previous == health) return;
         self.task_persistence_health = health;
-        product_log.storageHealthChanged(self.log_sink, .history, previous, health, origin);
+        if (origin) |cause| product_log.storageHealthChanged(self.log_sink, .history, previous, health, cause);
     }
 
-    fn markTaskPersistenceWriteFailed(self: *Runtime, origin: product_log.Origin) void {
+    fn markTaskPersistenceWriteFailed(self: *Runtime, origin: ?product_log.Origin) void {
         if (self.task_persistence_health == .write_failed) return;
         self.setTaskPersistenceHealth(.write_failed, origin);
         self.bumpRevision();
@@ -9841,7 +9845,12 @@ pub const Runtime = struct {
         self.task_persistence.security_epoch = status.epoch;
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
-        if (!status.ready and self.task_persistence_health != .outcome_unknown) self.markTaskPersistenceWriteFailed(.unknown);
+        if (!status.ready and self.task_persistence_health != .outcome_unknown) {
+            // The snapshot historically projects write_failed here even when
+            // the initial open failed. No credential write was attempted then.
+            const initial_failure = status.restore_failed and self.task_persistence_health == .read_failed;
+            self.markTaskPersistenceWriteFailed(if (initial_failure) null else .unknown);
+        }
     }
 
     fn invalidateProjectionSecurity(self: *Runtime) void {
