@@ -698,7 +698,7 @@ test "Control permission reviewer cannot preempt a valid manual command with a q
         if (automatic_first) {
             try records.expect(0, .@"permission.review_finished", .info, .{ .outcome = "allow_once", .tool_namespace = "builtin", .origin = null });
         } else {
-            try records.expect(0, .@"permission.review_finished", .warn, .{ .outcome = "failed", .cause = "state_changed", .tool_namespace = "builtin", .origin = "unknown" });
+            try records.expect(0, .@"permission.review_finished", .info, .{ .outcome = "abandoned", .cause = "state_changed", .tool_namespace = "builtin", .origin = null });
         }
     }
 }
@@ -766,7 +766,7 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
         const cause = task.runtime.permission_review.cause;
         try std.testing.expectEqual(@as(@TypeOf(cause), if (timeout) .timeout else .state_changed), cause);
         try std.testing.expectEqual(1, records.count);
-        try records.expect(0, .@"permission.review_finished", .warn, .{ .cause = @tagName(cause), .outcome = "failed", .origin = if (timeout) @as([]const u8, "environment") else "unknown", .tool_namespace = "builtin", .http_status = null });
+        try records.expect(0, .@"permission.review_finished", if (timeout) .warn else .info, .{ .cause = @tagName(cause), .outcome = if (timeout) @as([]const u8, "failed") else "abandoned", .origin = if (timeout) @as(?[]const u8, "environment") else null, .tool_namespace = "builtin", .http_status = null });
         var buffer: [64 * 1024]u8 = undefined;
         const snapshot = try scenario.control.writeAggregateFixture(&buffer);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, if (timeout) "\"cause\":\"timeout\"" else "\"cause\":\"state_changed\"") != null);
@@ -890,6 +890,34 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
         try waitControlSnapshot(&control, "\"answeredBy\":\"reviewer\"");
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
     }
+}
+
+test "Control stopping a Run during permission review abandons the review without warnings" {
+    var records: product_control.TestSupport.RunLog = .{};
+    var transport: ReviewerTransport = .{};
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+    const scenario = try ReviewScenario.initWithConfiguration(configuration);
+    defer scenario.deinit();
+    defer transport.released.store(true, .release);
+    _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+    try transport.awaitEntered(&scenario.control);
+    try scenario.control.stopTask(scenario.task_id);
+    for (0..1000) |_| {
+        scenario.control.syncLifecycle();
+        if (scenario.control.permission_jobs[0] == null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+    } else return error.TestUnexpectedResult;
+    var abandoned: usize = 0;
+    for (records.entries[0..records.count], 0..) |entry, index| {
+        try std.testing.expectEqual(.info, entry.level);
+        if (entry.event == .@"permission.review_finished") {
+            try records.expect(index, entry.event, .info, .{ .outcome = "abandoned", .cause = "state_changed", .tool_namespace = "builtin", .origin = null });
+            abandoned += 1;
+        }
+    }
+    try std.testing.expectEqual(1, abandoned);
 }
 
 test "Control permission reviewer cancellation survives manual response delete and shutdown" {

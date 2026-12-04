@@ -297,7 +297,7 @@ const ReviewSubReason = enum {
 };
 
 const ReviewLogResult = struct {
-    outcome: ReviewState.Outcome,
+    outcome: enum { allow_once, deny, needs_user, failed, not_started, abandoned },
     cause: ?ReviewState.Cause = null,
     sub_reason: ?ReviewSubReason = null,
     http_status: ?u16 = null,
@@ -311,7 +311,8 @@ const ReviewLogResult = struct {
             .call_failed => if (self.http_status != null) .external_service else .environment,
             .timeout => .environment,
             .input_changed => .user,
-            .state_changed, .unavailable => .unknown,
+            .state_changed => null,
+            .unavailable => .unknown,
         };
     }
 };
@@ -4273,7 +4274,7 @@ pub const Runtime = struct {
     fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation: ReviewState.Observation, result: ReviewLogResult) void {
         const sink = self.log_sink orelse return;
         const level: log.Level = if (result.sub_reason != null) .@"error" else switch (result.outcome) {
-            .allow_once, .deny, .needs_user => .info,
+            .allow_once, .deny, .needs_user, .abandoned => .info,
             .failed, .not_started => .warn,
         };
         sink.record(level, .@"permission.review_finished", .{
@@ -4293,7 +4294,7 @@ pub const Runtime = struct {
     /// invalidates the live review. Its observation survives until reap.
     pub fn cancelPreparedPermissionReview(self: *Runtime, prepared: *const PreparedPermissionReview) void {
         if (!self.finishPermissionReview(prepared.identity, .{ .cause = .state_changed }))
-            self.recordReview(prepared.identity.task_id, prepared.identity.run_id, prepared.observation, .{ .outcome = .failed, .cause = .state_changed });
+            self.recordReview(prepared.identity.task_id, prepared.identity.run_id, prepared.observation, .{ .outcome = .abandoned, .cause = .state_changed });
     }
 
     /// For capacity rejection/cancellation before a worker was started as well
@@ -4311,6 +4312,7 @@ pub const Runtime = struct {
             .outcome = switch (explanation.cause) {
                 .reviewer_concern => .needs_user,
                 .rejection_limit => .deny,
+                .state_changed => .abandoned,
                 else => .failed,
             },
             .cause = explanation.cause,
@@ -4465,7 +4467,7 @@ pub const Runtime = struct {
             return err;
         };
         if (audit.outcome == .allow_once) run.permission_auto_allowed +|= 1;
-        self.recordReview(identity.task_id, run.id, observation, .{ .outcome = audit.outcome });
+        self.recordReview(identity.task_id, run.id, observation, .{ .outcome = if (audit.outcome == .deny) .deny else .allow_once });
         return true;
     }
 
