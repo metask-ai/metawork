@@ -99,6 +99,10 @@ pub const PermissionReviewIdentity = struct {
 };
 
 pub const PermissionReviewState = struct {
+    pub const Observation = struct {
+        started_ms: ?u64 = null,
+        tool_namespace: ?agent.PermissionToolNamespace = null,
+    };
     pub const Phase = enum { idle, reviewing, needs_user };
     pub const Cause = enum { unavailable, reviewer_concern, rejection_limit, context_incomplete, timeout, call_failed, invalid_response, capacity, input_changed, state_changed };
     pub const rejection_limit = 3;
@@ -117,6 +121,7 @@ pub const PermissionReviewState = struct {
     /// for settle; the audit is copied only when the request resolves.
     pub const Explanation = struct { cause: Cause = .unavailable, reason: []const u8 = "" };
 
+    observation: Observation = .{},
     audit: ?Audit = null,
     sequence_run_id: u64 = 0,
     consecutive_denials: u8 = 0,
@@ -136,6 +141,7 @@ pub const PermissionReviewState = struct {
             self.generation += 1;
         }
         self.phase = .idle;
+        self.observation = .{};
         self.identity = null;
         self.settled_request_id = 0;
         self.cause = .unavailable;

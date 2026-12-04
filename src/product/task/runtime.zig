@@ -282,6 +282,41 @@ pub const UiResponse = struct { permission: PermissionChoice };
 pub const PermissionReviewIdentity = task_attachment.PermissionReviewIdentity;
 pub const PermissionReviewOutcome = permission_review.Outcome;
 
+const ReviewState = task_attachment.PermissionReviewState;
+const ReviewSubReason = enum {
+    stale_request,
+    request_unavailable,
+    invalid_request,
+    choice_unavailable,
+    invalid_reason,
+    projection_failed,
+    response_failed,
+    commit_failed,
+    commit_outcome_unknown,
+    delivery_failed,
+};
+
+const ReviewLogResult = struct {
+    outcome: enum { allow_once, deny, needs_user, failed, not_started, abandoned, skipped },
+    cause: ?ReviewState.Cause = null,
+    sub_reason: ?ReviewSubReason = null,
+    http_status: ?u16 = null,
+
+    fn origin(self: @This()) ?log.Origin {
+        if (self.sub_reason != null) return .internal;
+        return switch (self.cause orelse return null) {
+            .reviewer_concern, .rejection_limit => null,
+            .context_incomplete, .capacity => .internal,
+            .invalid_response => .external_service,
+            .call_failed => if (self.http_status != null) .external_service else .environment,
+            .timeout => .environment,
+            .input_changed => .user,
+            .state_changed => null,
+            .unavailable => .unknown,
+        };
+    }
+};
+
 /// Transferable job data. No Task/Run pointer, Session access, lease or effect port.
 pub const PreparedPermissionReview = struct {
     allocator: std.mem.Allocator,
@@ -289,7 +324,7 @@ pub const PreparedPermissionReview = struct {
     input: permission_review.Input,
     bytes: []u8,
     execution: owned_task_execution.OwnedTaskExecution,
-    tool_namespace: agent.PermissionToolNamespace,
+    observation: ReviewState.Observation,
 
     pub fn deinit(self: *PreparedPermissionReview) void {
         self.execution.deinit();
@@ -423,6 +458,11 @@ pub const RunClock = struct {
 
     pub fn now(self: RunClock) ?u64 {
         return if (self.now_ms_fn) |now_fn| now_fn(self.context) else null;
+    }
+
+    fn elapsed(self: RunClock, started_ms: ?u64) ?u64 {
+        const start = started_ms orelse return null;
+        return (self.now() orelse return null) -| start;
     }
 
     pub fn nowUnixMs(self: RunClock) ?u64 {
@@ -1002,6 +1042,7 @@ pub const PreparedCompact = struct {
                 false,
                 true,
             );
+            self.runtime.recordCompactFinished(self.task.durable.id, compact, task_state.compactTerminalPayload(compact).?);
             compact.terminal_observed = true;
             self.task.runtime.active_operation = .none;
             self.active = false;
@@ -1076,7 +1117,9 @@ pub const PreparedUiResponse = struct {
             return err;
         };
         const review = &self.task.runtime.permission_review;
-        const answered_by = self.task.durable.ui_history[self.history_slot].?.answered_by;
+        const record = &self.task.durable.ui_history[self.history_slot].?;
+        self.runtime.recordPermissionAnswer(self.task.durable.id, record);
+        const answered_by = record.answered_by;
         review.sequence_run_id = self.run_id;
         review.consecutive_denials = if (answered_by == .reviewer and self.response.permission == .deny_once)
             (if (self.previous_review_state.sequence_run_id == self.run_id) self.previous_review_state.consecutive_denials else 0) + 1
@@ -1189,13 +1232,19 @@ pub const RecoveryAuthorityQuery = struct {
 };
 
 pub const RecoveryExternalAuthority = struct {
+    pub const Execution = enum { exact, changed, unavailable };
+
     workspace_root: []const u8,
     workspace_kind: recovery_job.WorkspaceKind,
     target_execution_generation: u64,
     shutting_down: bool,
     workspace_authority_exact: bool,
     automatic_owner_exact: bool,
-    target_execution_authority_exact: bool,
+    target_execution: Execution,
+
+    fn authorityChanged(self: RecoveryExternalAuthority) bool {
+        return !self.workspace_authority_exact or !self.automatic_owner_exact or self.target_execution == .changed;
+    }
 };
 
 pub const RecoveryEffects = struct {
@@ -1420,6 +1469,7 @@ pub const MetaskUnauthorizedSink = struct {
 
 pub const Runtime = struct {
     log_sink: ?log.Sink = null,
+    log_clock: RunClock = .{},
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     allocator: std.mem.Allocator,
     tasks: []?*task_state.Task,
@@ -2804,11 +2854,16 @@ pub const Runtime = struct {
     }
 
     pub const WaitingInputEffects = struct {
-        pub const RestoreFailure = struct { reason: SendInputReason, blocking_task_id: ?u64 = null };
-        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: RestoreFailure };
+        pub const Failure = struct {
+            reason: SendInputReason,
+            blocking_task_id: ?u64 = null,
+            // Preserve allocation failures behind the product's capacity_reached result.
+            cause: ?anyerror = null,
+        };
+        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: Failure };
 
         context: *anyopaque,
-        restore_fn: *const fn (*anyopaque, u64, u64) ?RestoreFailure,
+        restore_fn: *const fn (*anyopaque, u64, u64) ?Failure,
         run_fn: *const fn (*anyopaque, u64, u64, usize) RunAdmission,
         history_blocked_fn: *const fn (*anyopaque) bool,
         release: ReleaseEffects,
@@ -2841,20 +2896,20 @@ pub const Runtime = struct {
                 switch (self.inputAction(id)) {
                     .none, .wait => break,
                     .fail => |action| {
-                        self.failWaitingInput(id, action.index, action.reason, action.blocking_task_id);
+                        self.failWaitingInput(id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
                         effects.changed_fn(context);
                     },
                     .continuation => if (!effects.continue_fn(context, id)) break,
                     .submit => |action| {
                         if (effects.check_workspace_fn(context, task.durable.workspace_id, task.durable.workspace_epoch)) |reason| {
-                            self.failWaitingInput(id, action.index, reason, null);
+                            self.failWaitingInput(id, action.index, .{ .reason = reason });
                             effects.changed_fn(context);
                             continue;
                         }
                         const receipt = self.submitWaitingInput(id, action.index, action.run_id, effects.operation) catch |err| {
                             switch (err) {
                                 error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => break,
-                                else => self.failWaitingInput(id, action.index, effects.rejection_reason_fn(err), null),
+                                else => self.failWaitingInput(id, action.index, .{ .reason = effects.rejection_reason_fn(err), .cause = err }),
                             }
                             effects.changed_fn(context);
                             continue;
@@ -2902,10 +2957,10 @@ pub const Runtime = struct {
                         return false;
                     };
                     if (waited == epoch) return false;
-                    self.failWaitingInput(task_id, index, .metask_connection_unavailable, null);
+                    self.failWaitingInput(task_id, index, .{ .reason = .metask_connection_unavailable });
                     return true;
                 }
-                self.failWaitingInput(task_id, index, reason, null);
+                self.failWaitingInput(task_id, index, .{ .reason = reason });
                 return true;
             }
         }
@@ -2916,7 +2971,7 @@ pub const Runtime = struct {
                 .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
                     if (self.beginInputPreparation(task_id, index)) {
                         const failure = effects.restore_fn(effects.context, task_id, task.durable.binding_epoch) orelse return false;
-                        self.failWaitingInput(task_id, index, failure.reason, failure.blocking_task_id);
+                        self.failWaitingInput(task_id, index, failure);
                         return true;
                     }
                 },
@@ -2929,7 +2984,7 @@ pub const Runtime = struct {
                 .workspace_unavailable => .workspace_unavailable,
                 else => .binding_unavailable,
             } else .binding_unavailable;
-            self.failWaitingInput(task_id, index, reason, null);
+            self.failWaitingInput(task_id, index, .{ .reason = reason });
             return true;
         }
 
@@ -2946,7 +3001,7 @@ pub const Runtime = struct {
         switch (outcome) {
             .admitted => |id| self.finishWaitingInput(task_id, index, id, null, effects.release),
             .retry => return false,
-            .rejected => |failure| self.failWaitingInput(task_id, index, failure.reason, failure.blocking_task_id),
+            .rejected => |failure| self.failWaitingInput(task_id, index, failure),
         }
         return true;
     }
@@ -3094,7 +3149,7 @@ pub const Runtime = struct {
         /// Edited messages waiting for their own rewind. One of them is the
         /// reason the Run that just ended was stopped, so it waits for its
         /// turn instead of failing with it.
-        except_rewinds,
+        except_rewinds: *const task_state.RunRecord,
     };
 
     /// Freeze the current batch by changing its records, never a sticky Task flag.
@@ -3110,6 +3165,10 @@ pub const Runtime = struct {
             if (record.state != .waiting) continue;
             record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
             record.reason = reason;
+            if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason }, switch (scope) {
+                .all => null,
+                .except_rewinds => |run| run,
+            });
             self.releaseSubmissionPayload(record);
             changed = true;
         }
@@ -3152,7 +3211,41 @@ pub const Runtime = struct {
         return changed or continuation_changed;
     }
 
-    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, reason: SendInputReason, blocking_task_id: ?u64) void {
+    pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
+        if (cause) |err| if (err == error.OutOfMemory) return .@"error";
+        return switch (reason) {
+            .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
+            .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
+            .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
+            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
+        };
+    }
+
+    pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
+        return switch (reason) {
+            .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
+            .models_catalog_failed => .external_service,
+            .workspace_unavailable, .metask_connection_unavailable => .environment,
+            .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
+            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
+        };
+    }
+
+    fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure, terminal_run: ?*const task_state.RunRecord) void {
+        const sink = self.log_sink orelse return;
+        const terminal = if (terminal_run) |run| run_logging.classify(run, task_state.productTerminalFacts(run).?, .live) else null;
+        sink.record(if (terminal) |value| value.level else inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+            .task_id = task_id,
+            .run_id = if (terminal_run) |run| @as(?u64, run.id) else null,
+            .reason = failure.reason,
+            .blocking_task_id = failure.blocking_task_id,
+            .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason),
+        });
+    }
+
+    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: WaitingInputEffects.Failure) void {
+        const reason = failure.reason;
+        const blocking_task_id = failure.blocking_task_id;
         std.debug.assert((reason == .session_close_failed) == (blocking_task_id != null));
         std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
         const record = self.pendingInput(task_id, index) orelse return;
@@ -3162,6 +3255,7 @@ pub const Runtime = struct {
         self.input_failure_changed = true;
         record.reason = reason;
         record.blocking_task_id = blocking_task_id;
+        self.recordInputFailed(task_id, failure, null);
         if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
         self.releaseSubmissionPayload(record);
     }
@@ -3228,7 +3322,7 @@ pub const Runtime = struct {
             .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
             .rejected => switch (result.reason orelse .invalid_input) {
                 .run_changed, .run_not_ready, .run_stopping, .too_late, .task_busy => {},
-                else => self.failWaitingInput(task_id, index, result.reason orelse .invalid_input, null),
+                else => self.failWaitingInput(task_id, index, .{ .reason = result.reason orelse .invalid_input }),
             },
             .started => unreachable,
         }
@@ -3848,6 +3942,28 @@ pub const Runtime = struct {
         };
     }
 
+    fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
+        const sink = self.log_sink orelse return;
+        const severity: struct { level: log.Level, origin: ?log.Origin } = if (terminal.cause) |cause| switch (cause) {
+            .user_cancel, .account_logout, .session_close, .app_shutdown => .{ .level = .info, .origin = .user },
+            .resource_limit, .agent_failure, .dependency_contract_failure => .{ .level = .@"error", .origin = .internal },
+        } else switch (terminal.phase) {
+            .failed => .{ .level = .@"error", .origin = .unknown },
+            .degraded => .{ .level = .warn, .origin = .unknown },
+            else => .{ .level = .info, .origin = null },
+        };
+        sink.record(severity.level, .@"task.compact_finished", .{
+            .task_id = task_id,
+            .compact_seq = compact.id,
+            .phase = terminal.phase,
+            .cause = terminal.cause,
+            .origin = severity.origin,
+            .before_tokens = terminal.before_context_tokens,
+            .after_tokens = terminal.after_context_tokens,
+            .duration_ms = self.log_clock.elapsed(compact.log_started_ms),
+        });
+    }
+
     pub fn startCompact(
         self: *Runtime,
         task_id: u64,
@@ -3875,6 +3991,7 @@ pub const Runtime = struct {
         task.durable.compacts[slot] = .{
             .id = operation_id,
             .after_run_id = after_run_id,
+            .log_started_ms = if (self.log_sink != null) self.log_clock.now() else null,
             .terminal_diagnostic = diagnostic,
             .redaction_secret = execution.projectedKey(),
         };
@@ -4000,6 +4117,24 @@ pub const Runtime = struct {
         return cancelCompactRecord(self, task, compact, origin, effects);
     }
 
+    fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
+        const sink = self.log_sink orelse return;
+        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled };
+        sink.record(.info, .@"permission.answered", .{
+            .task_id = task_id,
+            .run_id = record.run_id,
+            .answered_by = record.answered_by,
+            .choice = @as(Choice, switch (record.state) {
+                .allowed_once => .allow_once,
+                .allowed_always => .allow_session,
+                .denied => .deny_once,
+                .denied_session => .deny_session,
+                .cancelled => .cancelled,
+            }),
+            .tool_namespace = record.log_namespace,
+        });
+    }
+
     pub fn cancelRun(
         self: *Runtime,
         task_id: u64,
@@ -4028,7 +4163,8 @@ pub const Runtime = struct {
             task.runtime.permission_review.invalidate();
             run_record.terminal_observed = true;
             if (record) |value| switch (pushUiRecord(task, value)) {
-                .inserted, .already_resolved => {},
+                .inserted => self.recordPermissionAnswer(task_id, &value),
+                .already_resolved => {},
                 .identity_collision => {
                     identity_collision = true;
                     failUiRequestIdentityCollision(task, &access, run_id);
@@ -4042,7 +4178,8 @@ pub const Runtime = struct {
         if (!stopping) return continuation_cancelled;
         task.runtime.permission_review.invalidate();
         if (record) |value| switch (pushUiRecord(task, value)) {
-            .inserted, .already_resolved => {},
+            .inserted => self.recordPermissionAnswer(task_id, &value),
+            .already_resolved => {},
             .identity_collision => failUiRequestIdentityCollision(task, &access, run_id),
         };
         task.runtime.cancel_requested = true;
@@ -4148,11 +4285,17 @@ pub const Runtime = struct {
             task.runtime.permission_review.consecutive_denials = 0;
         }
         task.runtime.permission_review.invalidate();
-        errdefer |err| task.runtime.permission_review.settle(observation.request_id, .{ .cause = switch (@as(anyerror, err)) {
-            error.ReviewInputLimit, error.ReviewIntentUnavailable, error.WriteFailed => .context_incomplete,
-            error.OutOfMemory => .capacity,
-            else => .unavailable,
-        } });
+        const review = &task.runtime.permission_review;
+        review.observation = .{ .started_ms = if (self.log_sink != null) self.log_clock.now() else null };
+        errdefer |err| {
+            const cause: ReviewState.Cause = switch (@as(anyerror, err)) {
+                error.ReviewInputLimit, error.ReviewIntentUnavailable, error.WriteFailed => .context_incomplete,
+                error.OutOfMemory => .capacity,
+                else => .unavailable,
+            };
+            self.recordReview(task_id, run.id, review.observation, .{ .outcome = if (review.phase == .reviewing) .failed else .not_started, .cause = cause });
+            review.settle(observation.request_id, .{ .cause = cause });
+        }
         var pending = try access.copyPendingUiRequest(self.allocator);
         defer {
             std.crypto.secureZero(u8, pending.json);
@@ -4170,6 +4313,7 @@ pub const Runtime = struct {
         const identity = reviewIdentity(task, run, pending.request_id, request.policy_generation);
         task.runtime.permission_review.identity = identity;
         task.runtime.permission_review.phase = .reviewing;
+        review.observation.tool_namespace = request.tool.namespace;
         if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
             _ = self.finishPermissionReview(identity, .{ .cause = .input_changed });
             return null;
@@ -4209,7 +4353,7 @@ pub const Runtime = struct {
             .context = try copyReviewField(&writer, text, context, 4 * 1024, run.redactionSecrets()),
         };
         try appendReviewHistory(task.durable.runs, run.id, text, run.redactionSecrets(), &writer, &input);
-        return .{ .allocator = self.allocator, .identity = identity, .input = input, .bytes = bytes, .execution = owned_execution, .tool_namespace = request.tool.namespace };
+        return .{ .allocator = self.allocator, .identity = identity, .input = input, .bytes = bytes, .execution = owned_execution, .observation = review.observation };
     }
 
     pub fn prepareNextPermissionReview(self: *Runtime, text: TextProjection) ?PreparedPermissionReview {
@@ -4230,12 +4374,55 @@ pub const Runtime = struct {
             task_state.terminalPayload(run) == null and run.pending_termination.load(.acquire) == .none;
     }
 
+    fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation: ReviewState.Observation, result: ReviewLogResult) void {
+        const sink = self.log_sink orelse return;
+        const level: log.Level = if (result.sub_reason != null) .@"error" else switch (result.outcome) {
+            .allow_once, .deny, .needs_user, .abandoned, .skipped => .info,
+            .failed, .not_started => .warn,
+        };
+        sink.record(level, .@"permission.review_finished", .{
+            .task_id = task_id,
+            .run_id = run_id,
+            .outcome = result.outcome,
+            .cause = result.cause,
+            .origin = result.origin(),
+            .sub_reason = result.sub_reason,
+            .http_status = result.http_status,
+            .duration_ms = self.log_clock.elapsed(observation.started_ms),
+            .tool_namespace = observation.tool_namespace,
+        });
+    }
+
+    /// Control still owns the job after a user answer or Task deletion
+    /// invalidates the live review. Its observation survives until reap.
+    pub fn cancelPreparedPermissionReview(self: *Runtime, prepared: *const PreparedPermissionReview) void {
+        if (!self.finishPermissionReview(prepared.identity, .{ .cause = .state_changed }))
+            self.recordReview(prepared.identity.task_id, prepared.identity.run_id, prepared.observation, .{ .outcome = .abandoned, .cause = .state_changed });
+    }
+
     /// For capacity rejection/cancellation before a worker was started as well
     /// as reviewer failure. It never answers or expires the Agent request.
     pub fn finishPermissionReview(self: *Runtime, identity: PermissionReviewIdentity, explanation: task_attachment.PermissionReviewState.Explanation) bool {
+        return self.settleReview(identity, explanation, null, null);
+    }
+
+    fn settleReview(self: *Runtime, identity: PermissionReviewIdentity, explanation: ReviewState.Explanation, sub_reason: ?ReviewSubReason, http_status: ?u16) bool {
         const task = self.find(identity.task_id) orelse return false;
         if (!task.runtime.permission_review.matches(identity)) return false;
+        const observation = task.runtime.permission_review.observation;
         task.runtime.permission_review.settle(identity.request_id, explanation);
+        self.recordReview(identity.task_id, identity.run_id, observation, .{
+            .outcome = switch (explanation.cause) {
+                .reviewer_concern => .needs_user,
+                .rejection_limit => .deny,
+                .state_changed => .abandoned,
+                .input_changed => .skipped,
+                else => .failed,
+            },
+            .cause = explanation.cause,
+            .sub_reason = sub_reason,
+            .http_status = http_status,
+        });
         return true;
     }
 
@@ -4249,7 +4436,9 @@ pub const Runtime = struct {
         const task = self.find(identity.task_id) orelse return false;
         if (self.permission_reviews_closed) return false;
         if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
-        defer _ = self.finishPermissionReview(identity, .{});
+        const observation = task.runtime.permission_review.observation;
+        var sub_reason: ReviewSubReason = .stale_request;
+        defer _ = self.settleReview(identity, .{}, sub_reason, null);
         if (task.runtime.active_run_id != identity.run_id) return false;
         const run = task_state.findRun(task.durable.runs, identity.run_id) orelse return false;
         if (!std.meta.eql(identity, reviewIdentity(task, run, identity.request_id, identity.policy_generation)) or
@@ -4257,7 +4446,11 @@ pub const Runtime = struct {
             return false;
         const suggestion = switch (outcome) {
             .failure => |failure| {
-                _ = self.finishPermissionReview(identity, .{ .cause = switch (failure) {
+                const status = switch (failure) {
+                    .completion => |failure_detail| if (failure_detail == .provider_rejected) @as(?u16, failure_detail.provider_rejected.status) else null,
+                    else => null,
+                };
+                _ = self.settleReview(identity, .{ .cause = switch (failure) {
                     .timeout => .timeout,
                     .completion => |completion_failure| switch (completion_failure) {
                         .malformed_response, .unsupported_response => .invalid_response,
@@ -4267,7 +4460,7 @@ pub const Runtime = struct {
                     .invalid_input, .input_limit => .context_incomplete,
                     .out_of_memory => .capacity,
                     else => .unavailable,
-                } });
+                } }, null, status);
                 return false;
             },
             .suggestion => |value| value,
@@ -4284,15 +4477,27 @@ pub const Runtime = struct {
             .deny => .deny_once,
         };
         // Check the exact current SDK request, not just a saved UI observation.
-        var access = task.runtime.acquireAccess() catch return false;
+        var access = task.runtime.acquireAccess() catch {
+            sub_reason = .request_unavailable;
+            return false;
+        };
         defer access.deinit();
-        var pending = access.copyPendingUiRequest(self.allocator) catch return false;
+        var pending = access.copyPendingUiRequest(self.allocator) catch |err| {
+            sub_reason = switch (err) {
+                error.NoPendingUiRequest, error.StaleUiResponse => .stale_request,
+                else => .request_unavailable,
+            };
+            return false;
+        };
         defer {
             std.crypto.secureZero(u8, pending.json);
             pending.deinit();
         }
         if (pending.run_id != identity.run_id or pending.request_id != identity.request_id) return false;
-        var parsed = try agent.decodePermissionRequest(self.allocator, pending.json);
+        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch |err| {
+            sub_reason = .invalid_request;
+            return err;
+        };
         defer {
             std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
             parsed.deinit();
@@ -4300,18 +4505,25 @@ pub const Runtime = struct {
         const request = parsed.value();
         if (request.run_id != identity.run_id or request.policy_generation != identity.policy_generation) return false;
         if (choice) |value| {
-            if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(value)) == null) return false;
+            if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(value)) == null) {
+                sub_reason = .choice_unavailable;
+                return false;
+            }
         }
-        if (suggestion.reason.len == 0 or suggestion.reason.len > permission_review.max_reason_bytes) {
+        if (suggestion.reason.len == 0 or suggestion.reason.len > permission_review.max_reason_bytes or !validReviewReason(suggestion.reason.text())) {
+            sub_reason = .invalid_reason;
             return false;
         }
-        if (!validReviewReason(suggestion.reason.text())) return false;
-        const projected = try effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0);
+        const projected = effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0) catch |err| {
+            sub_reason = .projection_failed;
+            return err;
+        };
         defer {
             std.crypto.secureZero(u8, projected.value);
             effects.text.discardCandidate(projected.value);
         }
         if (projected.truncated or !validReviewReason(projected.value)) {
+            sub_reason = .invalid_reason;
             return false;
         }
         const rejection_limit = suggestion.decision == .deny and
@@ -4324,7 +4536,13 @@ pub const Runtime = struct {
         @memcpy(audit.reason[0..projected.value.len], projected.value);
         audit.reason_len = projected.value.len;
         task.runtime.permission_review.audit = audit;
-        var prepared = try self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? });
+        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }) catch |err| {
+            sub_reason = switch (err) {
+                error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
+                else => .response_failed,
+            };
+            return err;
+        };
         if (!prepared.history_inserted) {
             prepared.rollback();
             return false;
@@ -4334,18 +4552,26 @@ pub const Runtime = struct {
         @memcpy(record.review_reason[0..projected.value.len], projected.value);
         record.review_reason_len = projected.value.len;
         record.redacted = record.redacted or projected.redacted;
-        switch (effects.commit_fn(effects.context)) {
+        const commit = effects.commit_fn(effects.context);
+        switch (commit) {
             .committed => {},
             .failed, .outcome_unknown => {
+                sub_reason = if (commit == .failed) .commit_failed else .commit_outcome_unknown;
                 prepared.rollback();
                 return false;
             },
         }
         prepared.deliver() catch |err| {
+            sub_reason = switch (err) {
+                error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
+                else => .delivery_failed,
+            };
             // Delivery rolls back its candidate; persist that new observation.
             _ = effects.commit_fn(effects.context);
             return err;
         };
+        if (audit.outcome == .allow_once) run.permission_auto_allowed +|= 1;
+        self.recordReview(identity.task_id, run.id, observation, .{ .outcome = if (audit.outcome == .deny) .deny else .allow_once });
         return true;
     }
 
@@ -4549,7 +4775,8 @@ pub const Runtime = struct {
         if (closeReady(task))
             try startCloseWorker(task, effects.worker.notifier, retrying);
         if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
-            .inserted, .already_resolved => {},
+            .inserted => self.recordPermissionAnswer(task.durable.id, &record),
+            .already_resolved => {},
             .identity_collision => if (observation_access) |*access|
                 failUiRequestIdentityCollision(task, access, record.run_id),
         };
@@ -7472,36 +7699,31 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn modelRestoreCapabilitiesExact(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) bool {
-        const task = self.find(task_id) orelse return false;
-        const job = task.runtime.restore_job orelse return false;
-        const rebind = if (job.rebind) |*value| value else return false;
-        if (task.durable.approval_revision != rebind.approval_revision) return false;
+    pub fn modelRestoreAuthority(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) RecoveryExternalAuthority.Execution {
+        const task = self.find(task_id) orelse return .unavailable;
+        const job = task.runtime.restore_job orelse return .unavailable;
+        const rebind = if (job.rebind) |*value| value else return .unavailable;
+        if (task.durable.approval_revision != rebind.approval_revision) return .changed;
         const execution = if (job.outcome == .candidate) &job.outcome.candidate.execution else &job.attempt.execution;
-        if (!effects.authorized_fn(effects.context, execution.provider_id)) return false;
-        const capabilities = if (rebind.capabilities) |*value| value else return true;
-        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return false;
+        if (!effects.authorized_fn(effects.context, execution.provider_id)) return .changed;
+        const capabilities = if (rebind.capabilities) |*value| value else return .exact;
+        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return .unavailable;
         defer if (current.skill) |value| capabilities.original.agent.releaseSkillRestoreInputs(value) catch {};
         defer if (current.mcp) |value| value.deinit();
-        return sameRestoreFilters(capabilities, current);
+        return if (sameRestoreFilters(capabilities, current) catch return .unavailable) .exact else .changed;
     }
 
-    fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) bool {
+    fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) error{Unavailable}!bool {
         if (capabilities.mcp_catalog_generation != current.mcp_catalog_generation) return false;
-        // A borrow that cannot be made is not an empty filter. Two empty id
-        // lists have equal length and compare equal element by element, so a
-        // default here would reach `return true` -- the filters did not
-        // change, restore the Session as it was -- for a Session whose skills
-        // nobody could look at. Every other doubtful path in this function and
-        // in `modelRestoreCapabilitiesExact` answers false, so these do too.
+        // A failed borrow cannot establish whether the grants changed.
         const before_ids: []const []const u8 = if (capabilities.skill) |value| borrowed: {
             const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return false;
+                return error.Unavailable;
             break :borrowed borrow.policy.granted_skill_ids;
         } else &.{};
         const after_ids: []const []const u8 = if (current.skill) |value| borrowed: {
             const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return false;
+                return error.Unavailable;
             break :borrowed borrow.policy.granted_skill_ids;
         } else &.{};
         if (before_ids.len != after_ids.len) return false;
@@ -7785,6 +8007,7 @@ pub const Runtime = struct {
             }
         }
         task.runtime.active_operation = .{ .restore = .{ .id = attempt_id } };
+        job.log_started_ms = if (self.log_sink != null) self.log_clock.now() else null;
         task.runtime.restore_job = job;
         task.runtime.last_restore_failure = null;
         input.executor.enqueue(
@@ -8000,6 +8223,7 @@ pub const Runtime = struct {
                 task.runtime.pending_ui_order = 0;
                 if (pending) |observation| {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
+                        pending_run.permission_asks +|= 1;
                         task.runtime.pending_ui_order = takeActivityOrder(pending_run);
                     }
                 }
@@ -8029,6 +8253,7 @@ pub const Runtime = struct {
                         );
                         if (terminal.exclude_on_product_terminal and compact.coverage == .pending)
                             compact.coverage = .excluded;
+                        self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
                     }
                     task.runtime.active_operation = .none;
@@ -8087,7 +8312,7 @@ pub const Runtime = struct {
                 // A Run this Task stopped to make room for an edited message
                 // does not retire that message: it is the reason the Run
                 // stopped, and it is still waiting for the rewind it carries.
-                _ = self.cancelWaitingInputs(task.durable.id, .admission_failed, .except_rewinds);
+                _ = self.cancelWaitingInputs(task.durable.id, .admission_failed, .{ .except_rewinds = run });
             }
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted and record.state != .transferred) {
@@ -8327,11 +8552,68 @@ pub const Runtime = struct {
         const continued = job.rebind != null and job.rebind.?.phase == .restoring_target and
             task.runtime.executionConst() != null and
             task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
+        const attempt_id = job.attempt.attempt_id;
+        const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
+        const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
+        const log_cause = job.log_cause;
+        const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
+            if (job.rebind) |rebind| switch (rebind.phase) {
+                .restoring_target => .target,
+                .restoring_original => .original_restored,
+                else => .existing,
+            } else .target
+        else if (task.runtime.hasClosingSession() and !task.runtime.discarding_restore) .closing else .detached;
+        const started_ms = job.log_started_ms;
         task.runtime.restore_job = null;
         task.runtime.active_operation = .none;
         if (!job.deinit()) {
             self.recovery_poisoned = true;
             task.runtime.last_restore_failure = .candidate_cleanup_failed;
+        }
+        if (self.log_sink) |sink| {
+            const product_failure = task.runtime.last_restore_failure orelse rebind_failure;
+            const cause: recovery_job.LogCause = if (product_failure == .candidate_cleanup_failed)
+                .{ .failure = .candidate_cleanup_failed }
+            else if (log_cause != .none)
+                log_cause
+            else if (product_failure) |reason|
+                .fromFailure(reason)
+            else
+                .none;
+            const failure: ?recovery_job.Failure = switch (cause) {
+                .failure => |reason| reason,
+                .cancelled => .cancelled,
+                .none, .authority_changed => null,
+            };
+            const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| switch (reason) {
+                .cancelled => .user,
+                .checkpoint_io => .environment,
+                .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
+                .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
+            } else null;
+            const usable = if (task.runtime.attachedConst()) |attached| attached.health == .available and !self.recovery_poisoned and failure != .candidate_cleanup_failed else false;
+            const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = switch (cause) {
+                .cancelled => .cancelled,
+                .authority_changed => if (session_state == .detached) .recovery_required else .invalidated,
+                .failure => if (usable and session_state == .original_restored) .rolled_back else .failed,
+                .none => if (session_state == .detached) .recovery_required else .recovered,
+            };
+            const level: log.Level = if (cause == .failure)
+                if (usable) .warn else .@"error"
+            else
+                .info;
+            sink.record(level, .@"task.recovery_finished", .{
+                .session_state = session_state,
+                .recovery_poisoned = self.recovery_poisoned,
+                .authority_changed = cause == .authority_changed,
+                .task_id = task.durable.id,
+                .attempt_seq = attempt_id,
+                .mode = mode,
+                .outcome = outcome,
+                .failure = failure,
+                .origin = origin,
+                .duration_ms = self.log_clock.elapsed(started_ms),
+            });
         }
         if (continuation) |source_id| {
             const source = task_state.findRun(task.durable.runs, source_id) orelse unreachable;
@@ -8497,8 +8779,9 @@ pub const Runtime = struct {
                         job.binding_commit = .not_started;
                         const authority = rebindAuthority(task, job, effects);
                         if (job.cancellation.load(.acquire) or authority.shutting_down or !authority.workspace_authority_exact or
-                            !authority.automatic_owner_exact or !authority.target_execution_authority_exact)
+                            !authority.automatic_owner_exact or authority.target_execution != .exact)
                         {
+                            job.noteLogCause(if (job.cancellation.load(.acquire) or authority.shutting_down) .cancelled else if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
                             task.runtime.last_restore_failure = if (job.cancellation.load(.acquire)) .cancelled else .restore_rejected;
                             self.finishRecovery(task, job, effects, release);
                             return .finished;
@@ -8538,8 +8821,13 @@ pub const Runtime = struct {
                     return .finished;
                 }
                 if (rebind.phase == .closing_candidate or job.cancellation.load(.acquire) or
-                    !authority.workspace_authority_exact or !authority.automatic_owner_exact or !authority.target_execution_authority_exact)
+                    !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact)
                 {
+                    if (job.cancellation.load(.acquire)) {
+                        job.noteLogCause(.cancelled);
+                    } else if (rebind.phase == .closing_original) {
+                        job.noteLogCause(if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
+                    }
                     rebind.failure = rebind.failure orelse .restore_rejected;
                     self.beginOriginalRestore(task, job, effects, release);
                     return .advanced;
@@ -8551,6 +8839,7 @@ pub const Runtime = struct {
             .restoring_target, .restoring_original => {
                 if (job.outcome == .candidate) return .candidate;
                 task.runtime.last_restore_failure = job.failure() orelse .restore_rejected;
+                job.noteLogCause(.fromFailure(task.runtime.last_restore_failure.?));
                 if (rebind.phase == .restoring_target) {
                     rebind.failure = task.runtime.last_restore_failure;
                     self.beginOriginalRestore(task, job, effects, release);
@@ -8663,7 +8952,7 @@ pub const Runtime = struct {
                         .checkpoint_matches = checkpoint_matches,
                         .workspace_authority_exact = external.workspace_authority_exact,
                         .automatic_owner_exact = external.automatic_owner_exact,
-                        .target_execution_authority_exact = external.target_execution_authority_exact,
+                        .target_execution_authority_exact = external.target_execution == .exact,
                     },
                 );
                 var install_candidate = allowed;
@@ -8834,6 +9123,18 @@ pub const Runtime = struct {
                     task.conversation_observation = .{};
                     task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
                 } else {
+                    // Capture the worker result before cancellation, shutdown
+                    // or a stale grant can replace it in the product projection.
+                    if (candidate.rejection) |reason| job.noteLogCause(.fromFailure(reason));
+                    if (job.binding_commit == .failed or allowed) {
+                        job.noteLogCause(.fromFailure(task.runtime.last_restore_failure orelse .restore_rejected));
+                    } else if (rejection == .cancelled or external.shutting_down) {
+                        job.noteLogCause(.cancelled);
+                    } else if (external.authorityChanged()) {
+                        job.noteLogCause(.authority_changed);
+                    } else if (candidate.rejection == null) {
+                        job.noteLogCause(.{ .failure = .restore_rejected });
+                    }
                     std.debug.assert(task.runtime.attachment == .detached);
                     release.redactAll(candidate.execution.projectedSecret());
                     job.credential = &.{};
@@ -11836,6 +12137,7 @@ fn fillUiRecord(
     permission: agent.PermissionRequest,
     secrets: []const []const u8,
 ) void {
+    record.log_namespace = permission.tool.namespace;
     if (permission.request_id.len <= task_state.permission_summary_field_capacity) {
         @memcpy(
             record.agent_request_id[0..permission.request_id.len],
@@ -13169,7 +13471,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
     lease.deinit();
     try std.testing.expectEqual(InputAction{ .start = 2 }, runtime.inputAction(1));
-    runtime.failWaitingInput(1, 2, .admission_failed, null);
+    runtime.failWaitingInput(1, 2, .{ .reason = .admission_failed });
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
 }
@@ -13383,7 +13685,7 @@ test "Task first root resolves only later unanchored messages without moving old
     var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
     defer projection.clear(&runtime);
     _ = try runtime.receiveInput(1, "earlier-failed", .{ .text = "old failure" }, projection.effects());
-    runtime.failWaitingInput(1, 0, .admission_failed, null);
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
     _ = try runtime.receiveInput(1, "first-root", .{ .text = "root" }, projection.effects());
     _ = try runtime.receiveInput(1, "later-message", .{ .text = "later" }, projection.effects());
     // Only identity and submission are observed by this ownership move.
@@ -13472,7 +13774,7 @@ test "Task known Session close failure ends the message instead of waiting forev
     const failure = runtime.inputAction(1).fail;
     try std.testing.expectEqual(.session_close_failed, failure.reason);
     try std.testing.expectEqual(@as(?u64, 1), failure.blocking_task_id);
-    runtime.failWaitingInput(1, failure.index, failure.reason, failure.blocking_task_id);
+    runtime.failWaitingInput(1, failure.index, .{ .reason = failure.reason, .blocking_task_id = failure.blocking_task_id });
     try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
@@ -14364,9 +14666,6 @@ test "a termination request that never arrived starts no stop and panics nowhere
 }
 
 test "restore filters that could not be borrowed are not unchanged filters" {
-    // `modelRestoreCapabilitiesExact` ends in `return sameRestoreFilters(...)`,
-    // so this is the answer it hands Control: not exact, do not restore as if
-    // nothing moved.
     var storage: [8]u8 align(8) = @splat(0);
     const inputs: *agent.SkillRestoreInputs = @ptrCast(&storage);
     var capabilities: RestoreCapabilities = .{
@@ -14391,5 +14690,5 @@ test "restore filters that could not be borrowed are not unchanged filters" {
     // The failure a default would have produced: two empty id lists have
     // equal length and compare equal element by element, so it would have
     // reached `return true`.
-    try std.testing.expect(!Runtime.sameRestoreFilters(&capabilities, current));
+    try std.testing.expectError(error.Unavailable, Runtime.sameRestoreFilters(&capabilities, current));
 }

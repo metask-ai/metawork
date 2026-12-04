@@ -1222,6 +1222,8 @@ pub const RunRecord = struct {
     retry_observation: RetryObservation = .{},
     /// Notices received, including those drained after worker publication.
     provider_retries: u32 = 0,
+    permission_asks: u32 = 0,
+    permission_auto_allowed: u32 = 0,
     /// Latest monotonic Agent execution observation. These fields are
     /// runtime-only: an interrupted process never persists in-flight state.
     agent_phase: ?agent.RunStatePhase = null,
@@ -1302,6 +1304,7 @@ pub const RunRecord = struct {
 };
 
 pub const CompactRecord = struct {
+    log_started_ms: ?u64 = null,
     id: u64,
     coverage: ConversationCoverage = .pending,
     after_run_id: u64,
@@ -1338,6 +1341,7 @@ pub const UiRecord = struct {
     run_id: u64,
     order: u64 = 0,
     kind: UiRecordKind,
+    log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
     answered_by: ?enum { user, reviewer } = null,
     review: ?Review = null,
