@@ -51,7 +51,7 @@ npm run check
 npm test
 ```
 
-[CI](../.github/workflows/ci.yml) 在 PR 更新和 `main` 收到新提交时并行运行。Ubuntu 执行格式与 Renderer TypeScript 检查。Windows x64 和 macOS arm64 各自独立运行 `npm run test:node`（含 Bridge 生成一致性）以及 `npm run check:sdk` 和 `npm run test:native`（完整 Native 测试图）。同一批次并行运行无签名打包作业，覆盖 Windows x64 与 macOS arm64。
+[CI](../.github/workflows/ci.yml) 在 PR 更新和 `main` 收到新提交时并行运行。Ubuntu 执行格式与 Renderer TypeScript 检查，并复用打包入口正式构建 Renderer、校验产物。Windows x64 和 macOS arm64 各自独立运行 `npm run test:node`（含 Bridge 生成一致性）以及 `npm run check:sdk` 和 `npm run test:native`（完整 Native 测试图），随后独立编译 Debug 应用程序。同一批次并行运行无签名打包作业，覆盖 Windows x64 与 macOS arm64。
 
 无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 Inno Setup 7，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。该作业只证明打包路径在当次提交上可以执行到无签名产物为止，不证明签名、公证、DMG、交互安装、安装后启动或更新；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 

@@ -35,6 +35,15 @@ export async function buildFrontend(
   { outDir, signal, target } = {},
 ) {
   await generateRendererWire({ signal, target });
+  await buildRendererAssets(root, { outDir, signal });
+}
+
+// Node tests check the committed wire against Zig on both supported hosts.
+// The Ubuntu static job can build those same Renderer inputs directly.
+export async function buildRendererAssets(
+  root = repositoryRoot,
+  { outDir, signal } = {},
+) {
   const args = [viteCli, "build"];
   if (outDir) args.push("--outDir", outDir);
   await runChild(process.execPath, args, {
@@ -116,12 +125,29 @@ export function parseBuildArguments(args) {
     (automaticUpdateCheck && mode !== "release")
   )
     throw new Error(
-      "usage: node scripts/build.mjs debug|release [agentcore-target-id] [--automatic-update-check]",
+      "usage: node scripts/build.mjs renderer | compile-app | debug|release [agentcore-target-id] [--automatic-update-check]",
     );
   return { mode, targetId: targets[0], automaticUpdateCheck };
 }
 
-if (isMain) {
+if (isMain && process.argv.length === 3 && process.argv[2] === "renderer") {
+  await buildRendererAssets();
+} else if (
+  isMain &&
+  process.argv.length === 3 &&
+  process.argv[2] === "compile-app"
+) {
+  const { target } = await resolveAgentCorePackage(repositoryRoot);
+  await runChild(
+    "zig",
+    ["build", "compile-app", "-Doptimize=Debug", `-Dtarget=${target}`],
+    {
+      cwd: repositoryRoot,
+      label: "Compile Debug application",
+      timeoutMs: null,
+    },
+  );
+} else if (isMain) {
   const { mode, targetId, automaticUpdateCheck } = parseBuildArguments(
     process.argv.slice(2),
   );

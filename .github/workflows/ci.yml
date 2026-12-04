@@ -77,6 +77,9 @@ jobs:
       - name: Check Renderer TypeScript
         run: npm --workspace @metawork/renderer run typecheck
 
+      - name: Build and verify production Renderer
+        run: node scripts/build.mjs renderer
+
   node-tests:
     name: Node tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -170,6 +173,9 @@ jobs:
       - name: Run the full Native test graph
         id: native-tests
         run: npm run test:native
+
+      - name: Compile the Debug application
+        run: node scripts/build.mjs compile-app
 
       - name: Save Native compilation cache on main
         if: >-

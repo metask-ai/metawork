@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
     // symmetric with the macOS ObjC `-fno-sanitize=builtin` the SDK
     // already passes in `build/app.zig`.
     artifacts.exe.root_module.sanitize_c = .off;
+    b.step("compile-app", "Compile the application without installing its assets").dependOn(&artifacts.exe.step);
     const artifact = selectedArtifact(b);
     const automatic_update_checks = b.option(bool, "automatic-update-check", "Enable periodic official version checks for this distribution artifact") orelse false;
     if (artifact == .automation and automatic_update_checks)

@@ -2,6 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import process from "node:process";
+import { JSDOM } from "jsdom";
 import { cspPlaceholder, releaseCsp } from "../frontend/csp.mjs";
 
 const defaultRepositoryRoot = path.resolve(
@@ -15,6 +16,9 @@ export async function verifyFrontendBuild(
 ) {
   const indexPath = path.join(outDir, "index.html");
   const html = await readFile(indexPath, "utf8");
+
+  if (JSDOM.fragment(html).querySelector("script:not([src])"))
+    throw new Error(`production index contains an inline script: ${indexPath}`);
 
   const requiredCsp = `content="${releaseCsp}"`;
   if (!html.includes(requiredCsp)) {
