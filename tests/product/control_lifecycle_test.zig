@@ -8629,31 +8629,25 @@ test "manual compact records a Core abort and a closing Session at their causal 
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
         var configuration = productControlConfiguration();
         configuration.log_sink = records.sink();
-        var vtable: lifecycle.SessionPort.VTable = undefined;
         const scenario = try ReviewScenario.initApproval(configuration, 1, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
         defer scenario.deinit();
         try waitControlSnapshot(&scenario.control, "\"compactBlocker\":null");
         const task = scenario.control.testTask(scenario.task_id).?;
-        const port = &task.runtime.live().?.binding.owner.?.session;
         if (closing) {
-            vtable = port.vtable.*;
-            // Model the Session port closing after admission but before the worker enters Core.
-            vtable.execute_prepared_compact = struct {
-                fn execute(context: ?*anyopaque, id: u64) lifecycle.Error!lifecycle.CompactTerminalResult {
-                    const session: *lifecycle.Session = @ptrCast(@alignCast(context.?));
-                    try session.cancelPreparedCompact(id);
-                    return error.SessionClosing;
-                }
-            }.execute;
-            port.vtable = &vtable;
+            fake_core.setSessionPlan(.controlled);
+            fake_core.rearmControlled();
         } else fake_core.forceNextCompactOutcome(wire.COMPACT_ABORTED);
         const id = try scenario.control.compactTaskAtBinding(scenario.task_id, task.durable.binding_epoch);
-        try waitControlSnapshot(&scenario.control, if (closing) "\"phase\":\"failed\"" else "\"phase\":\"aborted\"");
+        if (closing) {
+            try waitControlSnapshot(&scenario.control, "\"phase\":\"compacting\"");
+            try scenario.control.removeWorkspace(task.durable.workspace_id);
+        }
+        try waitControlSnapshot(&scenario.control, "\"phase\":\"aborted\"");
         try std.testing.expectEqual(1, records.count);
         try records.expect(0, .@"task.compact_finished", if (closing) .info else .@"error", .{
             .task_id = scenario.task_id,
             .compact_seq = id,
-            .phase = if (closing) @as([]const u8, "failed") else "aborted",
+            .phase = "aborted",
             .cause = if (closing) @as([]const u8, "session_close") else "agent_failure",
             .origin = if (closing) @as([]const u8, "user") else "internal",
         });
@@ -8671,6 +8665,9 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
     var workbench = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -8682,7 +8679,7 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
             .max_runs_per_task = 1,
             .max_compacts_per_task = 2,
         },
-        productControlConfiguration(),
+        configuration,
     );
     defer workbench.deinit();
     try installControlExecution(&workbench);
@@ -8698,9 +8695,10 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
         error.TaskBusy,
         workbench.runTask(task_id, .{ .text = "must wait" }),
     );
-    _ = operation_id;
     try workbench.deleteTask(task_id);
     try waitTaskDeleted(&workbench, task_id);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.compact_finished", .info, .{ .task_id = task_id, .compact_seq = operation_id, .phase = "aborted", .cause = "user_cancel", .origin = "user" });
     fake_core.lock();
     const abort_calls = fake_core.compact_abort_calls;
     fake_core.unlock();
