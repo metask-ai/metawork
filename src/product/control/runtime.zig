@@ -1637,6 +1637,7 @@ pub const Runtime = struct {
         var product_tasks = try task_runtime.Runtime.init(allocator, limits.max_tasks);
         errdefer product_tasks.deinitStorage();
         product_tasks.log_sink = configuration.log_sink;
+        product_tasks.log_clock = configuration.run_clock;
         product_tasks.process_number_for_session = configuration.process_number_for_session;
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
@@ -6203,8 +6204,7 @@ pub const Runtime = struct {
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
                 }) catch false;
-            }
-            _ = self.task_runtime.finishPermissionReview(job.prepared.identity, .{ .cause = .state_changed });
+            } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
             job.deinit();
             slot.* = null;
             self.bumpRevision();
@@ -6332,7 +6332,7 @@ pub const Runtime = struct {
     fn shutdownPermissionReviews(self: *Runtime) void {
         for (self.permission_jobs) |entry| if (entry) |job| job.cancel();
         for (&self.permission_jobs) |*slot| if (slot.*) |job| {
-            _ = self.task_runtime.finishPermissionReview(job.prepared.identity, .{ .cause = .state_changed });
+            self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
             job.deinit();
             slot.* = null;
         };
@@ -12915,13 +12915,20 @@ test "run.finished records the final provider failure after drain exactly once" 
     try std.testing.expectEqual(0, records.count);
     finalizeTestTerminalDrain(&control);
     finalizeTestTerminalEvents(&control);
-    try std.testing.expectEqual(1, records.count);
+    try std.testing.expectEqual(2, records.count);
     try records.expect(0, .@"run.finished", .@"error", .{
         .task_id = 3,
         .run_id = run.id,
         .outcome = "failed",
         .cause = "provider_failure",
         .interruption = "none",
+        .origin = "external_service",
+        .permission_asks = 0,
+        .permission_auto_allowed = 0,
+    });
+    try records.expect(1, .@"run.finished_model_error", .@"error", .{
+        .task_id = 3,
+        .run_id = run.id,
         .origin = "external_service",
         .model_error_category = "payment_required",
         .model_error_http_status = 402,
@@ -14332,7 +14339,7 @@ test "Task state round trip restores product history without fabricating a Sessi
     defer restored.deinit();
     try std.testing.expectEqual(2, records.count);
     try records.expect(1, .@"task.runs_interrupted_on_load", .warn, .{ .count = 1, .origin = "unknown" });
-    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null });
+    try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null, .permission_asks = null, .permission_auto_allowed = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!task.runtime.hasAttachedSession());
     try std.testing.expect(task.runtime.executionConst() == null);

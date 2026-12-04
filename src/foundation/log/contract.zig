@@ -24,6 +24,7 @@ pub const Event = enum {
     @"control.late_terminal_event",
     @"run.finished",
     @"run.finished_model_error",
+    @"permission.review_finished",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",

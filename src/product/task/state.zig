@@ -1222,6 +1222,8 @@ pub const RunRecord = struct {
     retry_observation: RetryObservation = .{},
     /// Notices received, including those drained after worker publication.
     provider_retries: u32 = 0,
+    permission_asks: u32 = 0,
+    permission_auto_allowed: u32 = 0,
     /// Latest monotonic Agent execution observation. These fields are
     /// runtime-only: an interrupted process never persists in-flight state.
     agent_phase: ?agent.RunStatePhase = null,
