@@ -4036,6 +4036,7 @@ fn compactStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => null,
     };
 }
@@ -4071,6 +4072,7 @@ fn isCompactAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => false,
     };
 }
@@ -4111,6 +4113,7 @@ fn skillUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => null,
     };
 }
@@ -4154,6 +4157,7 @@ fn runStatusDisposition(status: sdk.Status, has_images: bool) ?SessionStatusDisp
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => null,
     };
 }
@@ -4215,6 +4219,7 @@ fn isAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => false,
     };
 }
@@ -4255,6 +4260,7 @@ fn isSessionDestroyStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => false,
     };
 }
@@ -4295,6 +4301,7 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         => null,
     };
 }

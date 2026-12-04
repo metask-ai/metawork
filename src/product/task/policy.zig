@@ -388,6 +388,13 @@ pub fn classifyAgentTerminal(
             .outcome = .stopped,
             .cause = .resource_limit,
         },
+        // MetaWork sets no run policy and never asks a Run to move to the
+        // background, so AgentCore cannot legally report either stop.
+        .budget, .backgrounded => .{
+            .phase = .failed,
+            .outcome = .dependency_contract_failure,
+            .cause = .dependency_contract_failure,
+        },
     };
     if (result.termination_signal != null and !result.coreWasInvoked())
         return decisionForSignal(result.termination_signal);

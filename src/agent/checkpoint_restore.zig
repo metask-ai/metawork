@@ -379,6 +379,7 @@ fn failureForStatus(status: sdk.Status, local: LocalSourceFailure) Failure {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         .ok,
         => dependencyFailure(.restore),
     };

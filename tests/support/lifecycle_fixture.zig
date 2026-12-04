@@ -1062,7 +1062,7 @@ const healthy_catalog_json =
     fixture_catalog_scope ++
     "\"},\"content_revision\":\"" ++
     fixture_catalog_revision ++
-    "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[]}";
+    "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[]}";
 const degraded_catalog_json =
     "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++
     fixture_catalog_scope ++
@@ -1074,7 +1074,7 @@ const degraded_catalog_json =
     fixture_catalog_scope ++
     "\"},\"content_revision\":\"" ++
     fixture_catalog_revision ++
-    "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[{\"kind\":\"invalid\",\"code\":\"invalid_definition\",\"reason\":null,\"skill_policy_key\":\"broken\",\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\"}]}";
+    "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[{\"kind\":\"invalid\",\"code\":\"invalid_definition\",\"reason\":null,\"skill_policy_key\":\"broken\",\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\"}]}";
 const duplicate_catalog_json =
     "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++
     fixture_catalog_scope ++
@@ -1086,13 +1086,13 @@ const duplicate_catalog_json =
     fixture_catalog_scope ++
     "\"},\"content_revision\":\"" ++
     fixture_catalog_revision ++
-    "\",\"display_name\":\"Review\",\"description\":\"First\",\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}},{\"skill_id\":\"" ++
+    "\",\"display_name\":\"Review\",\"description\":\"First\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}},{\"skill_id\":\"" ++
     fixture_skill_id ++
     "\",\"skill_policy_key\":\"audit\",\"invocation_name\":\"audit\",\"source\":{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\",\"contribution_id\":\"" ++
     fixture_catalog_scope ++
     "\"},\"content_revision\":\"" ++
     fixture_catalog_revision ++
-    "\",\"display_name\":\"Audit\",\"description\":\"Duplicate id\",\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}}],\"issues\":[]}";
+    "\",\"display_name\":\"Audit\",\"description\":\"Duplicate id\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}}],\"issues\":[]}";
 
 const empty_mcp_catalog_json =
     "{\"schema\":\"agentcore.mcp-catalog/v1\",\"catalog_generation\":7," ++
@@ -1909,7 +1909,7 @@ pub fn sessionDescribe(
         (if (session.restore_degraded)
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -1928,7 +1928,7 @@ pub fn sessionDescribe(
         else
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2891,7 +2891,11 @@ const fake_runtime_api = wire.RuntimeApiV1{
     .reserved0 = 0,
     .create = runtimeCreate,
     .destroy = runtimeDestroy,
+    .lock_process_spawn = processSpawnFence,
+    .unlock_process_spawn = processSpawnFence,
 };
+
+fn processSpawnFence() callconv(.c) void {}
 
 const fake_session_api = wire.SessionApiV1{
     .struct_size = @sizeOf(wire.SessionApiV1),
@@ -2902,6 +2906,8 @@ const fake_session_api = wire.SessionApiV1{
     .abort = sessionAbort,
     .submit_input = sessionSubmitInput,
     .update_credential = sessionUpdateCredential,
+    .run_shell = @ptrCast(&unopenedEntry),
+    .request_background = @ptrCast(&unopenedEntry),
 };
 
 fn sessionUpdateCredential(handle: ?*wire.SessionHandle, value: wire.BytesViewV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -2995,7 +3001,41 @@ const fake_team_api = wire.TeamApiV1{
     .reserved0 = 0,
     .describe = unopenedSessionJson,
     .poll = unopenedSessionJson,
+    .deliver_message = unopenedTeamRequest,
+    .read_inbox = unopenedTeamRequest,
 };
+
+fn unopenedTeamRequest(_: ?*wire.SessionHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork must not call Goal or Team entries");
+}
+
+fn unopenedEntry() callconv(.c) noreturn {
+    @panic("MetaWork must not call this AgentCore table");
+}
+
+/// Discovery requires every slot of every table. A table MetaWork never
+/// calls gets one entry that panics, whatever the slot's signature.
+fn unopenedTable(comptime Table: type) Table {
+    var table: Table = undefined;
+    inline for (@typeInfo(Table).@"struct".fields) |field| {
+        @field(table, field.name) = if (comptime std.mem.eql(u8, field.name, "struct_size"))
+            @sizeOf(Table)
+        else if (comptime std.mem.eql(u8, field.name, "reserved0"))
+            0
+        else
+            @ptrCast(&unopenedEntry);
+    }
+    return table;
+}
+
+const fake_auth_api = unopenedTable(wire.AuthApiV1);
+const fake_provider_api = unopenedTable(wire.ProviderApiV1);
+const fake_models_api = unopenedTable(wire.ModelsApiV1);
+const fake_agents_api = unopenedTable(wire.AgentsApiV1);
+const fake_transcript_api = unopenedTable(wire.TranscriptApiV1);
+const fake_jobs_api = unopenedTable(wire.JobsApiV1);
+const fake_kg_api = unopenedTable(wire.KgApiV1);
+const fake_teamwork_api = unopenedTable(wire.TeamworkApiV1);
 
 fn sessionSetPromptProfile(handle: ?*wire.SessionHandle, profile: ?*const wire.PromptProfileV1, out_diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     if (out_diagnostic) |output| output.* = std.mem.zeroes(wire.OwnedBytesV1);
@@ -3151,6 +3191,8 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,
+    .set_run_policy = @ptrCast(&unopenedEntry),
+    .reload_hooks = @ptrCast(&unopenedEntry),
 };
 
 const fake_skill_api = wire.SkillApiV1{
@@ -3159,6 +3201,7 @@ const fake_skill_api = wire.SkillApiV1{
     .resolve_catalog = runtimeQuerySkillCatalog,
     .release_catalog = skillCatalogRelease,
     .bind_policy = sessionBindSkillPolicy,
+    .set_overrides = @ptrCast(&unopenedEntry),
 };
 
 const fake_mcp_api = wire.McpApiV1{
@@ -3168,6 +3211,14 @@ const fake_mcp_api = wire.McpApiV1{
     .refresh = runtimeRefreshMcp,
     .describe = runtimeDescribeMcp,
     .update_selection = sessionUpdateMcp,
+    .list_configuration = @ptrCast(&unopenedEntry),
+    .edit_configuration = @ptrCast(&unopenedEntry),
+    .begin_login = @ptrCast(&unopenedEntry),
+    .poll_login = @ptrCast(&unopenedEntry),
+    .submit_login_input = @ptrCast(&unopenedEntry),
+    .cancel_login = @ptrCast(&unopenedEntry),
+    .release_login = @ptrCast(&unopenedEntry),
+    .logout = @ptrCast(&unopenedEntry),
 };
 
 pub const fake_api = wire.ApiV1{
@@ -3183,6 +3234,14 @@ pub const fake_api = wire.ApiV1{
     .mcp = &fake_mcp_api,
     .goal = &fake_goal_api,
     .team = &fake_team_api,
+    .auth = &fake_auth_api,
+    .provider = &fake_provider_api,
+    .models = &fake_models_api,
+    .agents = &fake_agents_api,
+    .transcript = &fake_transcript_api,
+    .jobs = &fake_jobs_api,
+    .kg = &fake_kg_api,
+    .teamwork = &fake_teamwork_api,
 };
 
 pub fn createCompletion(

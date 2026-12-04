@@ -407,6 +407,7 @@ fn exportCheckpoint(
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .config_conflict,
         .ok,
         => dependencyFailure(.checkpoint_export),
     } };
@@ -474,6 +475,7 @@ pub fn describe(
             .message_position_out_of_range,
             .not_user_message,
             .message_position_compacted,
+            .config_conflict,
             => dependencyFailure(.describe),
         } };
     }
