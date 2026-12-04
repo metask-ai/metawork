@@ -460,6 +460,14 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 连接撤销使尚未交接的下载意图失效；检查结果可继续作为全局事实供新连接读取。shutdown 先关闭 Update admission、撤销 timer 并取消/join 独立 worker，之后才能释放依赖；迟到结果不得重新发布或打开浏览器。检查与预检不使用 Agent/Task Executor。后台完成的主线程 wake 丢失时只由同一 coordinator 的有界完成 timer 收口，不借 Renderer 轮询。
 
+#### 应用内安装（Windows）
+
+manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`；为空时不提供应用内安装，只保留浏览器下载。
+
+`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 先清空数据目录下的 `updates`，再把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。
+
+`restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。
+
 ### 2.9 用户指令
 
 Product 的用户指令模块（`src/product/instructions`）拥有两份用户指令文件的路径规则、读取与每轮报告；段的组合与安装归 Agent，见 [AgentCore 集成契约](agentcore-integration.md#用户指令段)。

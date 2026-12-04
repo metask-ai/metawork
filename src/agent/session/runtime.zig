@@ -84,6 +84,7 @@ const host_rules = blk: {
 const max_mcp_configuration_applies: usize = 128;
 
 pub const Runtime = struct {
+    log_sink: ?@import("metawork_log_contract").Sink,
     image_test: ?root.ImageGenerationTestOptions = null,
     image_budget: image.Budget = .{ .limit = 0 },
     image_results_created: std.atomic.Value(usize) = .init(0),
@@ -128,7 +129,7 @@ pub const Runtime = struct {
         allocator: std.mem.Allocator,
         limits: Limits,
     ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
-        return initWithValidatedApi(io, allocator, try sdk.Api.discover(), limits, null);
+        return initWithApiResult(io, allocator, sdk.Api.discover(), limits, null);
     }
 
     /// Test-only injection boundary. `raw_api` is borrowed for the Agent
@@ -139,25 +140,34 @@ pub const Runtime = struct {
         raw_api: *const wire.ApiV1,
         limits: Limits,
     ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
-        return initWithValidatedApi(io, allocator, try sdk.Api.validate(raw_api), limits, null);
+        return initWithApiResult(io, allocator, sdk.Api.validate(raw_api), limits, null);
     }
 
     /// Isolated transport and budget injection; the tool set matches product init.
     pub fn initImageGenerationForTesting(io: std.Io, allocator: std.mem.Allocator, limits: Limits, options: root.ImageGenerationTestOptions) !*Runtime {
-        return initWithValidatedApi(io, allocator, try sdk.Api.discover(), limits, options);
+        return initWithApiResult(io, allocator, sdk.Api.discover(), limits, options);
     }
 
     pub fn initImageGenerationWithApiForTesting(io: std.Io, allocator: std.mem.Allocator, raw_api: *const wire.ApiV1, limits: Limits, options: root.ImageGenerationTestOptions) !*Runtime {
-        return initWithValidatedApi(io, allocator, try sdk.Api.validate(raw_api), limits, options);
+        return initWithApiResult(io, allocator, sdk.Api.validate(raw_api), limits, options);
     }
 
-    fn initWithValidatedApi(
+    fn initWithApiResult(
         io: std.Io,
         allocator: std.mem.Allocator,
-        api: sdk.Api,
+        api_result: error{UnsupportedAbi}!sdk.Api,
         limits: Limits,
         image_test: ?root.ImageGenerationTestOptions,
-    ) (Error || std.mem.Allocator.Error)!*Runtime {
+    ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
+        var create_status: ?u32 = null;
+        var diagnostic_bytes: usize = 0;
+        errdefer |err| if (limits.log_sink) |sink| sink.record(.@"error", .@"agent.runtime_create_failed", .{
+            .origin = .unknown,
+            .reason = err,
+            .status = create_status,
+            .diagnostic_bytes = diagnostic_bytes,
+        });
+        const api = try api_result;
         if (limits.max_sessions == 0 or limits.max_prompt_bytes == 0 or limits.max_multimodal_input_bytes == 0 or limits.event_capacity == 0 or
             limits.event_bytes == 0 or limits.per_session_event_capacity == 0 or
             limits.per_session_event_bytes == 0 or limits.max_event_bytes == 0 or
@@ -261,12 +271,10 @@ pub const Runtime = struct {
         var runtime: ?*wire.RuntimeHandle = null;
         const status = api.runtime().create()(&runtime_config, null, &runtime, &diagnostic);
         defer releaseOwned(api, &diagnostic);
-        const typed_status = sdk.Status.fromCode(status) catch {
-            logRuntimeCreateFailure(status, null, diagnostic);
-            return error.CoreCallFailed;
-        };
+        const typed_status = sdk.Status.fromCode(status) catch null;
         if (typed_status != .ok or runtime == null) {
-            logRuntimeCreateFailure(status, typed_status, diagnostic);
+            create_status = status;
+            diagnostic_bytes = diagnostic.len;
             return error.CoreCallFailed;
         }
         errdefer {
@@ -276,6 +284,7 @@ pub const Runtime = struct {
         }
 
         self.* = .{
+            .log_sink = limits.log_sink,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
             .io = io,
@@ -693,10 +702,13 @@ pub const Runtime = struct {
         self: *Runtime,
         input: *root.McpRuntimeInput,
     ) (Error || std.mem.Allocator.Error)!McpActivationOutcome {
-        const probe = try initWithValidatedApi(self.io, self.allocator, self.api, .{
+        const probe = initWithApiResult(self.io, self.allocator, self.api, .{
             .max_sessions = 1,
             .mcp_input = input,
-        }, null);
+        }, null) catch |err| switch (err) {
+            error.UnsupportedAbi => unreachable, // self.api is already validated.
+            else => |failure| return failure,
+        };
         defer probe.deinit();
         const outcome = probe.activateMcp() catch |err| {
             probe.shutdown() catch {};
@@ -1006,6 +1018,7 @@ pub const Runtime = struct {
         session.* = .{
             .agent_runtime = self,
             .id = session_id,
+            .task_id = options.task_id,
             .provider_id = provider_id,
             .protocol = binding.target.protocol,
             .workspace_root = workspace_root,
@@ -1262,6 +1275,7 @@ pub const Runtime = struct {
         session.* = .{
             .agent_runtime = self,
             .id = route_id,
+            .task_id = session_options.task_id,
             .provider_id = provider_id,
             .protocol = binding.target.protocol,
             .workspace_root = workspace_root,
@@ -1798,14 +1812,6 @@ const ModelDeclarationStorage = struct {
 
 fn releaseOwned(api: sdk.Api, buffer: *wire.OwnedBytesV1) void {
     if (buffer.ptr != null or buffer.len != 0) api.bufferRelease()(buffer);
-}
-
-fn logRuntimeCreateFailure(status: u32, typed: ?sdk.Status, diagnostic: wire.OwnedBytesV1) void {
-    std.log.scoped(.metawork).err("agent.runtime_create_failed status={d} typed={s} diagnostic_bytes={d}", .{
-        status,
-        if (typed) |value| @tagName(value) else "unknown",
-        diagnostic.len,
-    });
 }
 
 const max_core_session_id_bytes: usize = @intCast(wire.MAX_SESSION_ID_BYTES_V1);

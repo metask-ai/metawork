@@ -481,6 +481,21 @@ export const enUS = {
   "updates.command_unknown":
     "The outcome couldn’t be confirmed. Check the current status or your browser before retrying.",
   "updates.website": "Download website",
+  "updates.install": "Download and install",
+  "updates.restart_to_install": "Restart to update",
+  "updates.installing_download":
+    "Downloading the new version in the background…",
+  "updates.install_ready":
+    "The new version is downloaded and verified. Restart to finish updating; running tasks will be interrupted.",
+  "updates.install_launching": "Restarting to finish the update…",
+  "updates.install_download_failed":
+    "The new version could not be downloaded. Try again or download it from the website.",
+  "updates.install_verification_failed":
+    "The downloaded installer failed verification and was discarded. Try again or download it from the website.",
+  "updates.install_storage_failed":
+    "The installer could not be saved. Check the free disk space and try again.",
+  "updates.install_launch_failed":
+    "The installer could not be started. Try again or download it from the website.",
   "updates.diagnostics": "Check details",
   "updates.diagnostic_line":
     "Stage: {phase} · Reason: {cause} · Took: {elapsed}",

@@ -35,7 +35,7 @@ npm run package:windows -- arm64 --signing none
 
 Inno Setup 只负责把 Native SDK runtime stage 安装和卸载为一个 Windows 应用，不成为应用 runtime owner，也不替代 Native SDK package。
 
-安装器必须在替换 runtime stage 前处理仍在运行的已安装 MetaWork，包括隐藏到托盘的 Host。`packaging/windows/metawork.iss` 固定启用 `CloseApplications=force`：由 Windows Restart Manager 请求关闭，超时仍未退出时终止旧进程，再替换文件；强制终止可能中断正在执行的 Task，升级前应先结束工作。安装器以 `RestartApplications=no` 禁止安装完成后擅自恢复 Host；用户取消关闭时安装不得继续覆盖正在使用的文件。第一次部署具备单实例能力的版本时，旧 Host 尚未持有数据目录 lease，也不理解新的启动转交协议，因此“先退出旧 Host，再替换应用”本身就是 rollout 的正确性边界，不能依赖新版本在启动后补救跨代双写。
+安装器必须在替换 runtime stage 前处理仍在运行的已安装 MetaWork，包括隐藏到托盘的 Host。`packaging/windows/metawork.iss` 固定启用 `CloseApplications=force`：由 Windows Restart Manager 请求关闭，超时仍未退出时终止旧进程，再替换文件；强制终止可能中断正在执行的 Task，升级前应先结束工作。安装器以 `RestartApplications=no` 禁止安装完成后擅自恢复 Host；只有应用内更新以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 静默运行时，安装器才在替换完成后重新打开 MetaWork；用户取消关闭时安装不得继续覆盖正在使用的文件。第一次部署具备单实例能力的版本时，旧 Host 尚未持有数据目录 lease，也不理解新的启动转交协议，因此“先退出旧 Host，再替换应用”本身就是 rollout 的正确性边界，不能依赖新版本在启动后补救跨代双写。
 
 ## 固定流程
 
@@ -70,7 +70,7 @@ signed path 使用 `/sha1` 在默认的当前用户个人证书库中精确选�
 
 该入口只调用现有 Windows certificate provider，不安装、升级、登录或修改 SimplySign，不导入导出证书，也不改变 CSP/KSP、证书库或 PIN 设置。是否弹出 SimplySign 授权由现有 provider 和证书策略决定。
 
-打包入口显式开启 `automatic-update-check`，应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)。安装器生成不等于自动安装更新能力；自动更新协议、channel、回滚和旧版本迁移不在当前入口范围内。
+打包入口显式开启 `automatic-update-check`，应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)。应用内安装按[Product 架构](product-architecture.md#28-版本提醒与下载交接)下载经 Ed25519 签名校验的安装器并静默运行；channel、回滚和旧版本迁移不在当前入口范围内。
 
 工具能力参考 [Inno Setup 官方说明](https://jrsoftware.org/isinfo.php)、[ISCC 命令行](https://jrsoftware.org/ishelp/topic_compilercmdline.htm)和 [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)。
 

@@ -32,6 +32,20 @@ pub const Event = enum {
     @"app.window_created",
     @"app.window_closed",
     @"execution.catalog_release_failed",
+    @"execution.lost",
+    @"execution.started",
+    @"execution.start_failed",
+    @"execution.reaped",
+    @"execution.start_held",
+    @"execution.exiting",
+    @"execution.serving",
+    @"execution.mcp_replay_failed",
+    @"execution.fault_reported",
+    @"execution.fault_capture_unavailable",
+    @"agent.runtime_create_failed",
+    @"agent.runtime_shutdown_failed",
+    @"app.timer_gap",
+    @"host_tool.failed",
 };
 
 fn validWord(word: []const u8) bool {
