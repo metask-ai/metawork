@@ -21,7 +21,7 @@ pub const Launcher = struct {
     launch_fn: *const fn (?*anyopaque, []const u8) anyerror!void,
 };
 
-const Work = union(enum) { check: update.CheckPreparation, download: update.DownloadPreparation, install: update.InstallPreparation };
+const Work = union(enum) { check: update.CheckPreparation, download: update.DownloadPreparation, install: update.InstallPreparation, cleanup };
 
 fn installerName(buffer: []u8, version: *const update.Version) []const u8 {
     return std.fmt.bufPrint(buffer, "metawork-{s}-setup.exe", .{version.text.slice()}) catch unreachable;
@@ -95,6 +95,10 @@ const Job = struct {
                 self.install_result = self.prepare(value);
                 return;
             },
+            .cleanup => {
+                std.Io.Dir.cwd().deleteTree(self.cancellation.io, self.directory) catch {};
+                return;
+            },
         };
         const response = self.transport.perform_fn(self.transport.context, request, &buffer, &self.cancellation, &self.diagnostic) catch |err| {
             self.check_completion = .{ .failed = .{ .kind = switch (err) {
@@ -116,7 +120,7 @@ const Job = struct {
                 self.check_completion = .{ .release = release };
             },
             .download => self.prechecked(response.status),
-            .install => unreachable,
+            .install, .cleanup => unreachable,
         }
     }
 
@@ -226,6 +230,7 @@ pub const Coordinator = struct {
         self.assertMain();
         self.stopped = false;
         self.management.start_fn(self.management.context, self.now(), automatic);
+        if (self.installer_directory.len > 0) self.install = self.startJob(.cleanup) catch null;
         self.reconcileTimer();
     }
 
@@ -271,8 +276,13 @@ pub const Coordinator = struct {
     pub fn requestInstall(self: *Coordinator, expected_version: []const u8) Outcome {
         self.assertMain();
         if (self.stopped) return .unavailable;
-        if (self.install) |job|
-            return if (std.mem.eql(u8, expected_version, job.work.install.version.text.slice())) .accepted else .rejected;
+        if (self.install) |job| {
+            if (job.work != .cleanup)
+                return if (std.mem.eql(u8, expected_version, job.work.install.version.text.slice())) .accepted else .rejected;
+            job.join();
+            job.destroy();
+            self.install = null;
+        }
         const input = self.management.begin_install_fn(self.management.context, expected_version) orelse return .rejected;
         self.install = self.startJob(.{ .install = input }) catch {
             self.management.complete_install_fn(self.management.context, input.id, .storage);
@@ -330,7 +340,7 @@ pub const Coordinator = struct {
         };
         if (self.install) |job| if (job.finished.load(.acquire)) {
             job.join();
-            self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
+            if (job.work == .install) self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
             job.destroy();
             self.install = null;
         };
@@ -795,4 +805,25 @@ test "updates report a launch failure and keep the application running" {
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
     try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
+}
+
+test "updates remove an installer left by an earlier update when they start" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "updates");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates/metawork-0.2.7-setup.exe", .data = "old" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ root, "updates" });
+    defer std.testing.allocator.free(directory);
+    var host = try signedWindowsHost("installer", "installer", 9);
+    var coordinator = host.coordinatorAt(directory);
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try TestHost.settle(&coordinator);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates", .{}));
+    try std.testing.expectEqual(update.InstallState.idle, host.state.view().installState);
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(update.InstallState.ready, host.state.view().installState);
 }

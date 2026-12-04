@@ -99,6 +99,8 @@ pub fn build(b: *std.Build) void {
     log_step.dependOn(&contract_tests.step);
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     log_step.dependOn(&engine_tests.step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics" } })).step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
         .target = test_modules.app.resolved_target,
@@ -1003,6 +1005,12 @@ fn addRendererWireGenerator(b: *std.Build) void {
     const update = b.createModule(.{ .root_source_file = b.path("src/product/update.zig"), .target = b.graph.host });
     update.addImport("metawork_http_contract", b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host }));
     module.addImport("product_update", update);
+    const metawork_log_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/log/contract.zig"), .target = b.graph.host });
+    metawork_log_contract.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    module.addImport("metawork_log_contract", metawork_log_contract);
+    const renderer_errors = b.createModule(.{ .root_source_file = b.path("src/bridge/renderer_errors.zig"), .target = b.graph.host });
+    renderer_errors.addImport("metawork_log_contract", metawork_log_contract);
+    module.addImport("renderer_errors", renderer_errors);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
     inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
@@ -3033,6 +3041,7 @@ fn wireAgentCore(
     bridge.addImport("product_view_encoding", view_encoding);
     bridge.addImport("contract_fixture", shared_contract_fixture_module);
     bridge.addImport("native_sdk", existingImport(root_module, "native_sdk"));
+    bridge.addImport("metawork_log_contract", metawork_log_contract);
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
