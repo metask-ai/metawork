@@ -3137,6 +3137,7 @@ fn wireAgentCore(
     app.addImport("runner", runner);
     app.addImport("build_options", existingImport(runner, "build_options"));
     app.addImport("app_logging", app_logging);
+    app.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("native_sdk", existingImport(root_module, "native_sdk"));
     // `window.zig` titles notifications with the manifest display name
     // instead of repeating it as a literal.

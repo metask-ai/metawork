@@ -1217,7 +1217,8 @@ pub fn run(init: std.process.Init) !void {
     app.frontend_asset_root = frontend_asset_root;
 
     var stores_state: app_stores.Stores = undefined;
-    stores_state.init(init.io, std.heap.c_allocator, &paths_state);
+    const log_sink = logging.sink();
+    stores_state.init(init.io, std.heap.c_allocator, &paths_state, log_sink);
     defer stores_state.deinit();
     app.inbox_directory = paths_state.dataDir();
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
@@ -1234,7 +1235,7 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
-        .log_sink = logging.sink(),
+        .log_sink = log_sink,
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
@@ -1813,6 +1814,7 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
 }
 
 test {
+    _ = app_stores;
     _ = @import("app/history_store.zig");
     _ = @import("app/message_cache.zig");
 }
