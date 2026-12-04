@@ -4147,6 +4147,69 @@ test "Task permission profile is immutable and successful interactive create rem
     );
 }
 
+test "a new Task names its AgentCore saved session before any Run and the Run writes it" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const persistence_storage = try std.testing.allocator.alloc(
+        u8,
+        product_task.history.max_store_bytes,
+    );
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    var workbench = try product_control.Runtime.init(
+        std.testing.allocator,
+        std.testing.io,
+        runtime.runtimePort(),
+        .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        },
+        configuration,
+    );
+    defer workbench.deinit();
+    try installControlExecution(&workbench);
+    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    try waitHistoryNeedle(
+        &workbench,
+        &persistence,
+        "\"saved_session_id\":\"000000000000000000000001\"",
+    );
+    {
+        fake_core.lock();
+        defer fake_core.unlock();
+        const saved = fake_core.saved_sessions[0];
+        try std.testing.expect(saved.in_use and saved.held);
+        try std.testing.expectEqualStrings("000000000000000000000001", &saved.id);
+        // AgentCore writes the session with its first Run, not before.
+        try std.testing.expect(!saved.written);
+    }
+
+    _ = try runPreparedTask(&workbench, task_id, .{ .text = "first saved turn" });
+    var output: [128 * 1024]u8 = undefined;
+    const saved_messages = for (0..10_000) |_| {
+        try workbench.drainAgentEvents();
+        _ = try workbench.writeAggregateFixture(&output);
+        fake_core.lock();
+        const saved = fake_core.saved_sessions[0];
+        fake_core.unlock();
+        if (saved.written) break saved.message_count;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), saved_messages);
+}
+
 test "Run checkpoint commits immutable blob before durable descriptor" {
     fake_core.reset();
     const runtime = try createTestComposition(.{

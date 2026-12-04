@@ -734,6 +734,8 @@ pub const CreateCandidate = struct {
     workspace_root: []u8,
     title: []u8,
     binding: task_agent_session.Binding,
+    /// The saved session `binding` was opened as, when it was opened as one.
+    saved_session_id: ?agent.SavedSessionId = null,
     execution: owned_task_execution.OwnedTaskExecution,
     pinned_catalog: ?product_skill.catalog.Snapshot,
     mcp_authority: task_attachment.McpAuthorityAtCreation,
@@ -2518,6 +2520,9 @@ pub const Runtime = struct {
                 .granted_skill_ids = input.granted_skill_ids,
             } else null,
             .mcp_selection = input.mcp_selection,
+            // A new Task keeps its Conversation where the MetaCodes CLI
+            // keeps its own, so either can continue the other's.
+            .saved_session = .create,
         });
         var pinned: ?product_skill.catalog.Snapshot = input.pinned_catalog.*;
         input.pinned_catalog.* = null;
@@ -2543,6 +2548,12 @@ pub const Runtime = struct {
         workspace_live = false;
         title_live = false;
         pinned = null;
+        // The Task has to name its saved session before it is durable: the
+        // next process opens the Conversation by this id and nothing else.
+        candidate.saved_session_id = savedSessionId(&candidate.binding) catch |err| {
+            deinitCreateCandidate(self, &candidate, input.release);
+            return err;
+        };
         input.workspace_order.apply();
         const result = self.create(
             &candidate,
@@ -2612,6 +2623,7 @@ pub const Runtime = struct {
                 .title = owned.title,
                 .runs = runs,
                 .compacts = compacts,
+                .saved_session_id = owned.saved_session_id,
                 .ui_history = ui_history,
             },
             .runtime = .{
@@ -10565,6 +10577,12 @@ fn releaseProjectedSlice(
 ) void {
     effects.releaseProjectionBytes(value.len);
     self.allocator.free(value);
+}
+
+fn savedSessionId(binding: *task_agent_session.Binding) agent.Error!agent.SavedSessionId {
+    var access = try binding.acquireAccess();
+    defer access.deinit();
+    return (try access.savedSessionState()).session_id;
 }
 
 fn deinitCreateCandidate(

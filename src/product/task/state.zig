@@ -1563,6 +1563,11 @@ pub const DurableTaskRecord = struct {
     /// submission it lags a compaction until the next input: the check the
     /// rewind itself makes is the authoritative one.
     compact_boundary: u64 = 0,
+    /// The AgentCore saved session that holds this Task's Conversation, where
+    /// the MetaCodes CLI finds and continues it too. A Task created before
+    /// saved sessions has none and is restored from its checkpoint; nothing
+    /// converts one kind into the other.
+    saved_session_id: ?agent.SavedSessionId = null,
     next_run_generation: u64 = 0,
     ui_history: []?UiRecord,
     ui_history_count: usize = 0,

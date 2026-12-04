@@ -433,6 +433,8 @@ pub const FakeSession = struct {
     conversation: [max_conversation_messages]ConversationRole = @splat(.user),
     message_count: usize = 0,
     compact_boundary: usize = 0,
+    /// The saved session a Session created with `persist_transcript` writes.
+    saved: ?*FakeSavedSession = null,
 
     pub fn lock(self: *FakeSession) void {
         self.mutex.lockUncancelable(fixtureIo());
@@ -456,8 +458,41 @@ pub const FakeSession = struct {
         self.conversation[self.message_count] = .user;
         self.conversation[self.message_count + 1] = .assistant;
         self.message_count += 2;
+        self.writeSavedLocked();
+    }
+
+    /// Writes the Conversation to the saved session, as the real Core does
+    /// after a Run, a compaction and a rewind. A write that fails is not
+    /// reported, there or here: the saved session just stays behind.
+    fn writeSavedLocked(self: *FakeSession) void {
+        const saved = self.saved orelse return;
+        if (fake_core.saved_session_write_failures.load(.acquire) != 0) {
+            _ = fake_core.saved_session_write_failures.fetchSub(1, .acq_rel);
+            return;
+        }
+        saved.written = true;
+        saved.conversation = self.conversation;
+        saved.message_count = self.message_count;
+        saved.compact_boundary = self.compact_boundary;
     }
 };
+
+/// What the fake Core has saved for one Session, where a file would be. It
+/// outlives the Session, and the Runtime, as a file does.
+pub const FakeSavedSession = struct {
+    in_use: bool = false,
+    id: [lifecycle.SavedSessionId.length]u8 = @splat('0'),
+    /// The real Core creates the record with the first write, not with the
+    /// Session, so a session that never ran cannot be opened.
+    written: bool = false,
+    /// A live Session holds it; a second open is a conflict.
+    held: bool = false,
+    conversation: [max_conversation_messages]ConversationRole = @splat(.user),
+    message_count: usize = 0,
+    compact_boundary: usize = 0,
+};
+
+pub const max_saved_sessions = 16;
 
 pub const CatalogSourceObservation = struct {
     scope: u32 = 0,
@@ -514,6 +549,11 @@ pub const FakeCore = struct {
     catalog_query_entered: bool = false,
     allow_catalog_query: bool = false,
     session_created: usize = 0,
+    saved_sessions: [max_saved_sessions]FakeSavedSession = @splat(.{}),
+    /// How many coming writes of a saved session fail, silently.
+    saved_session_write_failures: std.atomic.Value(usize) = .init(0),
+    saved_session_opens: usize = 0,
+    saved_session_page: [256]u8 = @splat(0),
     session_destroyed: usize = 0,
     run_calls: usize = 0,
     abort_calls: usize = 0,
@@ -1262,6 +1302,17 @@ pub fn sessionCreate(
             return wire.STATUS_SKILL_CATALOG_INVALID;
         }
     }
+    const saved_session_id = sdk.borrowedBytes(config.?.saved_session_id) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    if (config.?.persist_transcript > 1 or config.?.reserved1 != 0 or
+        (saved_session_id.len != 0 and (config.?.persist_transcript != 1 or
+            lifecycle.SavedSessionId.parse(saved_session_id) == null)))
+    {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
     fake_core.lock();
     defer fake_core.unlock();
     if (fake_core.forced_session_create_status) |status| {
@@ -1287,6 +1338,33 @@ pub fn sessionCreate(
                 diagnostic(out_error);
                 return wire.STATUS_OUT_OF_MEMORY;
             };
+            var saved: ?*FakeSavedSession = null;
+            if (saved_session_id.len != 0) {
+                const opened = for (&fake_core.saved_sessions) |*entry| {
+                    if (entry.in_use and entry.written and std.mem.eql(u8, &entry.id, saved_session_id)) break entry;
+                } else {
+                    diagnostic(out_error);
+                    return wire.STATUS_INVALID_ARGUMENT;
+                };
+                if (opened.held) {
+                    diagnostic(out_error);
+                    return wire.STATUS_LOGICAL_SESSION_CONFLICT;
+                }
+                saved = opened;
+                @memset(&session_id, 0);
+                @memcpy(session_id[0..saved_session_id.len], saved_session_id);
+                fake_core.saved_session_opens += 1;
+            } else if (config.?.persist_transcript == 1) {
+                const created = for (&fake_core.saved_sessions) |*entry| {
+                    if (!entry.in_use) break entry;
+                } else {
+                    diagnostic(out_error);
+                    return wire.STATUS_OUT_OF_MEMORY;
+                };
+                created.* = .{ .in_use = true };
+                @memcpy(&created.id, id);
+                saved = created;
+            }
             session.* = .{
                 .in_use = true,
                 .plan = fake_core.next_plan,
@@ -1297,7 +1375,14 @@ pub fn sessionCreate(
                 .catalog = bound_catalog,
                 .permission_mode_code = host.permission_mode_code,
                 .credential_digest = credentialDigest(key),
+                .saved = saved,
             };
+            if (saved) |entry| {
+                entry.held = true;
+                session.conversation = entry.conversation;
+                session.message_count = entry.message_count;
+                session.compact_boundary = entry.compact_boundary;
+            }
             @memcpy(session.model[0..model.len], model);
             session.model_len = model.len;
             fake_core.next_plan = .immediate;
@@ -1496,6 +1581,7 @@ pub fn sessionDestroy(
     fake_core.unlock();
     session.lock();
     session.destroyed = true;
+    if (session.saved) |saved| saved.held = false;
     session.unlock();
     fake_core.lock();
     fake_core.session_destroyed += 1;
@@ -2162,6 +2248,7 @@ pub fn sessionCompact(
         session.lock();
         defer session.unlock();
         session.compact_boundary = @min(session.message_count, session.compact_boundary + 2);
+        session.writeSavedLocked();
     }
     return wire.STATUS_OK;
 }
@@ -3032,7 +3119,50 @@ const fake_auth_api = unopenedTable(wire.AuthApiV1);
 const fake_provider_api = unopenedTable(wire.ProviderApiV1);
 const fake_models_api = unopenedTable(wire.ModelsApiV1);
 const fake_agents_api = unopenedTable(wire.AgentsApiV1);
-const fake_transcript_api = unopenedTable(wire.TranscriptApiV1);
+const fake_transcript_api = wire.TranscriptApiV1{
+    .struct_size = @sizeOf(wire.TranscriptApiV1),
+    .reserved0 = 0,
+    .list_sessions = @ptrCast(&unopenedEntry),
+    .read_messages = transcriptReadMessages,
+    .resolve_session_id = @ptrCast(&unopenedEntry),
+    .import_session = @ptrCast(&unopenedEntry),
+};
+
+/// Answers with the page header alone: MetaWork reads the total, and the
+/// fixture has no message text to list.
+fn transcriptReadMessages(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
+    out.* = .{ .ptr = null, .len = 0 };
+    const Request = struct { cwd: []const u8, session_id: []const u8, offset: u64 = 0, limit: u64 = 100 };
+    const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
+    var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
+    defer parsed.deinit();
+    const request = parsed.value;
+    if (!std.fs.path.isAbsolute(request.cwd) or request.limit == 0 or request.limit > 1000)
+        return wire.STATUS_INVALID_ARGUMENT;
+    fake_core.lock();
+    defer fake_core.unlock();
+    const page = &fake_core.saved_session_page;
+    for (&fake_core.saved_sessions) |*entry| {
+        if (!entry.in_use or !entry.written or !std.mem.eql(u8, &entry.id, request.session_id)) continue;
+        const text = std.fmt.bufPrint(
+            page,
+            "{{\"session_id\":\"{s}\",\"total\":{d},\"offset\":{d},\"next_offset\":null,\"compact_boundary\":{d},\"compact_summary\":null,\"messages\":[]}}",
+            .{ entry.id, entry.message_count, request.offset, entry.compact_boundary },
+        ) catch return wire.STATUS_OUT_OF_MEMORY;
+        out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
+        return wire.STATUS_OK;
+    }
+    const refusal = "{\"error\":\"session_not_found\",\"session_id\":null}";
+    out.* = .{ .ptr = @constCast(refusal.ptr), .len = refusal.len };
+    return wire.STATUS_INVALID_ARGUMENT;
+}
 const fake_jobs_api = unopenedTable(wire.JobsApiV1);
 const fake_kg_api = unopenedTable(wire.KgApiV1);
 const fake_teamwork_api = unopenedTable(wire.TeamworkApiV1);
@@ -3175,6 +3305,7 @@ fn sessionRewindToUserMessage(
         return wire.STATUS_MESSAGE_POSITION_COMPACTED;
     }
     session.message_count = @intCast(position - 1);
+    session.writeSavedLocked();
     return wire.STATUS_OK;
 }
 

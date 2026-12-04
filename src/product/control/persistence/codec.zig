@@ -701,6 +701,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .model_intent_json = try batch.ojson(v.model_intent),
         .next_run_generation = try batch.u(v.next_run_generation),
         .compact_boundary = try batch.u(v.compact_boundary),
+        .saved_session_id = ot(v.saved_session_id),
         .checkpoint_anchor = t(v.checkpoint_anchor),
         .checkpoint_attempt = t(v.checkpoint_attempt),
         .active_operation_kind = ot(if (v.active_operation) |op| op.kind else null),
@@ -746,6 +747,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.model_intent = try row.ojson(wire.ModelIntentWire, "model_intent_json");
     v.next_run_generation = try row.u("next_run_generation");
     v.compact_boundary = try row.u("compact_boundary");
+    v.saved_session_id = try row.ot("saved_session_id");
     v.checkpoint_anchor = try row.t("checkpoint_anchor");
     v.checkpoint_attempt = try row.t("checkpoint_attempt");
     v.active_operation = if (try row.ot("active_operation_kind")) |kind| .{ .kind = kind, .id = try row.u("active_operation_id") } else null;
@@ -954,7 +956,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 9) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 8) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 30) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 31) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error is a nullable typed JSON value read and written with its Run.
     if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");

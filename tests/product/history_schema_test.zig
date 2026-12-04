@@ -68,6 +68,7 @@ const added_columns = [_]struct { column: []const u8, version: usize }{
     .{ .column = "project_id", .version = 12 },
     .{ .column = "handoff_json", .version = 15 },
     .{ .column = "creation_receipt", .version = 15 },
+    .{ .column = "saved_session_id", .version = 19 },
 };
 
 /// Writes today's rows into a store migrated only through `version`, which is
@@ -2165,5 +2166,44 @@ test "project membership migration retains hidden identity and explicit null acr
         "UPDATE tasks SET project_id=3",
         "UPDATE tasks SET project_id=X'00000000000000ff'",
         "UPDATE workspaces SET project_entry=1 WHERE visible=0",
+    }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
+}
+
+test "saved session identity is absent after migration and persists only as a session id" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    {
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..18]);
+        defer previous.destroy() catch unreachable;
+        try insertAtVersion(a, previous.capability(), state, 18);
+    }
+    {
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        // A Task that predates saved sessions stays a checkpoint Task.
+        const upgraded = try history.load(a, database.capability());
+        for (upgraded.tasks) |task| try std.testing.expect(task.saved_session_id == null);
+        var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
+        defer repository.deinit();
+        try repository.seed(upgraded, .{});
+        state.tasks[0].saved_session_id = "000001a2431a8119c7b05378";
+        var named = try repository.prepare(state, .{}, @splat(1));
+        defer named.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&named));
+    }
+    const reopened = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer reopened.destroy() catch unreachable;
+    try expectSame(a, reopened.capability(), state);
+    for ([_][]const u8{
+        "UPDATE tasks SET saved_session_id=''",
+        "UPDATE tasks SET saved_session_id='000001a2431a8119c7b0537'",
+        "UPDATE tasks SET saved_session_id='000001A2431A8119C7B05378'",
+        "UPDATE tasks SET saved_session_id='../../1a2431a8119c7b05378'",
+        "UPDATE tasks SET saved_session_id=X'303030303031613234333161383131396337623035333738'",
     }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }

@@ -242,6 +242,10 @@ pub const Access = struct {
         return self.get().conversationBounds();
     }
 
+    pub fn savedSessionState(self: *Access) !agent.SavedSessionState {
+        return self.get().savedSessionState();
+    }
+
     pub fn rewindToUserMessage(self: *Access, position: u64) !agent.RewindOutcome {
         return self.get().rewindToUserMessage(position);
     }

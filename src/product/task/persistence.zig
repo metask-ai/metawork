@@ -753,6 +753,9 @@ pub const TaskWire = struct {
     /// The highest compaction boundary this Task has observed. Positions at
     /// or below it were summarized away and can no longer be named.
     compact_boundary: u64 = 0,
+    /// AgentCore's id of the saved session holding the Conversation; absent
+    /// on a Task that predates saved sessions.
+    saved_session_id: ?[]const u8 = null,
     active_operation: ?OperationWire,
     runs: []RunWire,
     input_submissions: []InputSubmissionWire = &.{},
@@ -1505,6 +1508,7 @@ pub fn projectTask(
         },
         .next_run_generation = task.durable.next_run_generation,
         .compact_boundary = task.durable.compact_boundary,
+        .saved_session_id = if (task.durable.saved_session_id) |*id| id.slice() else null,
         .active_operation = switch (task.runtime.active_operation) {
             .none => null,
             .run => |id| .{ .kind = "run", .id = id },
@@ -2030,6 +2034,10 @@ pub fn restoreTask(
     wire: TaskWire,
 ) RestoreError!task_state.Task {
     validatePresentation(wire, projection.limits) catch return error.TaskStoreCorrupt;
+    const saved_session_id = if (wire.saved_session_id) |id|
+        agent.SavedSessionId.parse(id) orelse return error.TaskStoreCorrupt
+    else
+        null;
     const checkpoint_anchor = parseEnum(task_state.CheckpointAnchor, wire.checkpoint_anchor) orelse
         return error.TaskStoreCorrupt;
     const checkpoint_attempt = parseEnum(task_state.CheckpointAttempt, wire.checkpoint_attempt) orelse
@@ -2196,6 +2204,7 @@ pub fn restoreTask(
             .compacts = compacts,
             .next_run_generation = wire.next_run_generation,
             .compact_boundary = wire.compact_boundary,
+            .saved_session_id = saved_session_id,
             .ui_history = ui_history,
             .ui_history_count = wire.ui_history.len,
             .ui_history_next = wire.ui_history.len,
@@ -4041,6 +4050,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
+    if (task.saved_session_id) |id| if (agent.SavedSessionId.parse(id) == null) return error.Invalid;
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
@@ -6405,6 +6415,42 @@ test "legacy Task missing model intent preserves unknown source" {
     try std.testing.expect(parsed.value.model_intent == null);
     try validateTask(parsed.value, testLimits());
     try std.testing.expectEqualStrings("m", parsed.value.binding.model);
+}
+
+test "Task saved session identity survives framed history and is absent on a Task that predates it" {
+    var tasks = [_]TaskWire{reviewTestTask()};
+    tasks[0].saved_session_id = "000001a2431a8119c7b05378";
+    var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
+    var output: [64 * 1024]u8 = undefined;
+    const bytes = try encode(&output, .{ .next_workspace_id = 2, .next_workspace_recent_order = 2, .next_task_id = 2, .next_task_recent_order = 2, .workspaces = &workspaces, .tasks = &tasks }, testLimits());
+    var parsed = try decode(std.testing.allocator, bytes, testLimits());
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("000001a2431a8119c7b05378", parsed.value.tasks[0].saved_session_id.?);
+
+    const allocator = std.testing.allocator;
+    const current = try std.json.Stringify.valueAlloc(allocator, reviewTestTask(), .{});
+    defer allocator.free(current);
+    const legacy = try std.mem.replaceOwned(u8, allocator, current, "\"saved_session_id\":null,", "");
+    defer allocator.free(legacy);
+    try std.testing.expect(legacy.len < current.len);
+    var predating = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
+    defer predating.deinit();
+    try std.testing.expect(predating.value.saved_session_id == null);
+    try validateTask(predating.value, testLimits());
+}
+
+test "Task saved session identity rejects anything that is not a session id" {
+    for ([_][]const u8{
+        "",
+        "000001a2431a8119c7b0537",
+        "000001a2431a8119c7b053789",
+        "000001A2431A8119C7B05378",
+        "../../1a2431a8119c7b05378",
+    }) |invalid| {
+        var task = reviewTestTask();
+        task.saved_session_id = invalid;
+        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    }
 }
 
 test "Task model intent rejects malformed identity and zero revision" {
