@@ -10435,11 +10435,13 @@ pub const Runtime = struct {
         }
         if (view.runtime.pending_ui_request_id == stored.request_id and view.runtime.pending_ui_order != 0) {
             stored.order = view.runtime.pending_ui_order;
+            stored.after_output_count = view.runtime.pending_ui_after_output_count;
             view.runtime.pending_ui_request_id = 0;
             view.runtime.pending_ui_order = 0;
         } else {
             const run = findRun(view.durable.runs, stored.run_id) orelse unreachable;
             stored.order = takeActivityOrder(run);
+            stored.after_output_count = run.outputPartCount();
         }
         view.durable.ui_history[view.durable.ui_history_next] = stored;
         view.durable.ui_history_next = (view.durable.ui_history_next + 1) % view.durable.ui_history.len;

@@ -1820,6 +1820,8 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
+  "approval.manual_history": "Manual approval record",
+  "approval.history": "Approval record",
   "approval.review_history": "Automatic review record",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",

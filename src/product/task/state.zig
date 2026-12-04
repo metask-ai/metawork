@@ -1397,6 +1397,7 @@ pub const UiRecord = struct {
     request_id: u64,
     run_id: u64,
     order: u64 = 0,
+    after_output_count: ?u32 = null,
     kind: UiRecordKind,
     state: UiRecordState,
     answered_by: ?enum { user, reviewer } = null,

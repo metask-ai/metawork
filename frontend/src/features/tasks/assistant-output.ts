@@ -467,7 +467,14 @@ export function deriveRunReadingFlow(
       },
     })),
     ...reviews.map((record, index) => ({
-      anchor: 0,
+      // Pre-anchor receipts can still precede their following tool in the
+      // same output slot. Without a later group, keep them before the answer.
+      anchor:
+        record.afterOutputCount ??
+        segments.find(
+          (segment) => BigInt(segment.firstOrder) > BigInt(record.order),
+        )?.afterOutputCount ??
+        output.commentary.length,
       order: BigInt(record.order),
       localSequence: 0,
       index,

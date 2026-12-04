@@ -966,6 +966,12 @@ test("permission records appear in order with reasons collapsed", () => {
       ...view.container.querySelectorAll("details.projection-note"),
     ];
     assert.equal(items.length, 3);
+    assert.equal(
+      items[0].querySelector("summary").textContent,
+      locale === "zh-CN"
+        ? "自动评审 · Bash · 已允许一次"
+        : "Automatic review · Bash · Allowed once",
+    );
     assert.deepEqual(
       items.map((item) => item.querySelector("p").textContent),
       records.map((record) => record.reviewReason),
@@ -11315,6 +11321,67 @@ const thoughtGroup = {
   runningCount: 0,
   running: null,
 };
+// The manual approval receipt has activity order 1. Bash starts at order 2,
+// after the first commentary slot. Retained receipts can lack an output anchor.
+for (const afterOutputCount of [undefined, 1]) {
+  test(`expanded manual approval follows commentary and precedes Bash and final (anchor ${afterOutputCount ?? "legacy"})`, () => {
+    const commentary = "I will run the approval order fixture.";
+    const response = "Approval fixture completed.";
+    const r = runWithProcess(
+      [
+        {
+          ...thoughtGroup,
+          firstOrder: "2",
+          lastOrder: "2",
+          afterOutputCount: 1,
+          thinking: 0,
+          tools: { bash: 1 },
+          firstTool: { kind: "bash", target: "Run the approval order fixture" },
+        },
+      ],
+      { output: { ...run().output, commentary: [commentary], response } },
+    );
+    const receipt = {
+      requestId: "1",
+      runId: r.id,
+      order: "1",
+      state: "allowed_once",
+      answeredBy: "user",
+      permission: { toolName: "Bash" },
+      ...(afterOutputCount === undefined ? {} : { afterOutputCount }),
+    };
+    for (const [locale, label] of [
+      ["zh-CN", "人工审批记录 · Bash · 已允许一次"],
+      ["en-US", "Manual approval record · Bash · Allowed once"],
+    ]) {
+      const view = render(
+        taskContentElement(
+          task({ runs: [r], uiHistory: [receipt] }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      const fold = view.container.querySelector(".run-process-fold button");
+      assert.equal(fold.getAttribute("aria-expanded"), "false");
+      assert.equal(screen.queryByText(commentary), null);
+      assert.ok(screen.getByText(response));
+      fireEvent.click(fold);
+      const nodes = [
+        screen.getByText(commentary),
+        screen.getByText(label),
+        screen.getByText(/Run the approval order fixture/),
+        screen.getByText(response),
+      ];
+      for (let i = 1; i < nodes.length; i++)
+        assert.ok(
+          nodes[i - 1].compareDocumentPosition(nodes[i]) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+      cleanup();
+    }
+  });
+}
 test("thinking after text in the same final segment folds before the answer", () => {
   const r = runWithProcess([thoughtGroup]);
   const view = render(taskContentElement(task({ runs: [r] })));

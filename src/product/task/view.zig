@@ -2265,6 +2265,7 @@ fn writeUiHistory(
             @tagName(record.state),
         }) catch return error.SnapshotTooLarge;
         try text.writeJson(writer, record.detailSlice());
+        if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
         if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;

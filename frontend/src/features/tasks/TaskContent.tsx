@@ -518,7 +518,11 @@ function PermissionReviewRecord({ record }: { record: UiRecord }) {
         {t(
           record.answeredBy === "reviewer"
             ? "approval.answered_by_reviewer"
-            : "approval.review_history",
+            : record.answeredBy === "user"
+              ? "approval.manual_history"
+              : record.review
+                ? "approval.review_history"
+                : "approval.history",
         )}
         {record.permission?.toolName && <> · {record.permission.toolName}</>} ·{" "}
         {t(`ui.state.${record.state}`)}

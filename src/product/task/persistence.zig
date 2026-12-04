@@ -1237,6 +1237,7 @@ pub const ReviewWire = struct {
 };
 
 pub const UiRecordWire = struct {
+    after_output_count: ?u32 = null,
     request_id: u64,
     run_id: u64,
     order: u64,
@@ -1423,6 +1424,7 @@ pub fn projectTask(
             .order = record.order,
             .kind = @tagName(record.kind),
             .state = @tagName(record.state),
+            .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
             .review_reason = record.reviewReason(),
             .review = if (record.review) |*review| .{
@@ -2852,6 +2854,7 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .run_id = wire.run_id,
         .order = wire.order,
         .kind = parseEnum(task_state.UiRecordKind, wire.kind) orelse unreachable,
+        .after_output_count = wire.after_output_count,
         .state = parseEnum(task_state.UiRecordState, wire.state) orelse unreachable,
         .item_count = wire.item_count,
         .detail_truncated = wire.detail_truncated,
@@ -4300,6 +4303,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     }
     for (task.ui_history, 0..) |record, index| {
         if (record.request_id == 0 or record.run_id == 0 or record.order == 0 or
+            (record.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
             !oneOf(record.kind, &.{"permission"}) or
             !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled" }) or
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
@@ -5988,6 +5992,7 @@ test "permission review audit restores bounded reviewer reasons and rejects inva
         .redacted = true,
         .answered_by = "reviewer",
         .review_reason = "Bounded *** operation.",
+        .after_output_count = 1,
     };
     try validateReviewAudit(wire, task);
     const json = try std.json.Stringify.valueAlloc(std.testing.allocator, wire, .{});
@@ -5997,6 +6002,7 @@ test "permission review audit restores bounded reviewer reasons and rejects inva
     const record = restoreUiRecord(parsed.value);
     try std.testing.expectEqual(.reviewer, record.answered_by.?);
     try std.testing.expectEqualStrings(wire.review_reason.?, record.reviewReason().?);
+    try std.testing.expectEqual(@as(?u32, 1), record.after_output_count);
     for ([_][]const u8{ "allowed_always", "denied_session", "cancelled" }) |state| {
         wire.state = state;
         try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
@@ -6101,6 +6107,7 @@ test "permission review absent fields preserve previous user history without del
     const record = restoreUiRecord(parsed.value);
     try std.testing.expectEqual(.user, record.answered_by.?);
     try std.testing.expect(record.reviewReason() == null);
+    try std.testing.expect(record.after_output_count == null);
     parsed.value.state = "cancelled";
     try std.testing.expect(restoreUiRecord(parsed.value).answered_by == null);
 }

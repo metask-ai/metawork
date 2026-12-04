@@ -1608,6 +1608,8 @@ export const zhCN: Record<MessageId, string> = {
   "approval.action.web_fetch": "允许访问这个网址吗？",
   "approval.manual_mode": "当前为人工审批模式，请确认本次操作。",
   "approval.confirm_request": "请确认是否继续执行本次操作。",
+  "approval.manual_history": "人工审批记录",
+  "approval.history": "审批记录",
   "approval.review_history": "自动审核记录",
   "approval.reviewer_note": "审核意见：",
   "approval.agent_purpose": "Agent 说明：",

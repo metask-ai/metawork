@@ -8023,6 +8023,7 @@ pub const Runtime = struct {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
                         pending_run.noteProcessBoundary();
                         task.runtime.pending_ui_order = takeActivityOrder(pending_run);
+                        task.runtime.pending_ui_after_output_count = pending_run.outputPartCount();
                     }
                 }
                 result.changed = true;
@@ -11960,6 +11961,7 @@ fn pushUiRecord(
         task.runtime.pending_ui_order != 0)
     {
         stored.order = task.runtime.pending_ui_order;
+        stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
     } else {
@@ -11969,6 +11971,7 @@ fn pushUiRecord(
         ) orelse unreachable;
         run_record.noteProcessBoundary();
         stored.order = takeActivityOrder(run_record);
+        stored.after_output_count = run_record.outputPartCount();
     }
     task.durable.ui_history[task.durable.ui_history_next] = stored;
     task.durable.ui_history_next += 1;

@@ -247,6 +247,8 @@ Pending permission projection 使用 `{ requestId, runId, order, redacted, kind:
 
 Pending `presentation` 精确为 `null | { kind: "command", command, description } | { kind: "read" | "write" | "edit" | "web_fetch", target }`。仅 builtin Bash/Read/Write/Edit/WebFetch 可按对应参数类型发布，未知工具、同名 host/MCP、参数无法解码或摘要超出独立呈现预算时为 null，并显示脱敏后的原始参数；不得因重复呈现扩大 snapshot 容量。不得从 Shell 文本分类 effect。`description` 为 nullable Agent 原用途说明，其他字符串为 Host 脱敏的请求字段，不是执行结果或安全证明。解码后的字段命中敏感过滤时原始 `args` 隐藏，即使摘要因预算被省略也必须如此，防止 JSON escape 重建已隐藏的秘密；typed presentation 不生成 scope 或 choice。Decoder 拒绝与 tool namespace/name 不一致、未知或混合的 presentation。
 
+已处理审批的 `order` 保留请求首次可见时的 Run 活动序号，`afterOutputCount` 保留同一时刻之前的输出槽位数。未经 pending 阶段直接写入的历史记录使用写入时的位置。旧历史缺失输出锚点时省略该字段。
+
 Permission occurrence 在 `uiHistory` 中额外携带 `agentRequestId` 与 nullable `permission` 摘要。摘要字段固定为 `requestId`、`matchedRuleId`、`toolNamespace`、`toolName`、`toolBinding`、`canonicalArgumentsDigest`、`decision`、`source`、`policyGeneration`、`usedSessionRule`、`callbackOutcome`；它只包含非 secret identifier 和脱敏决策结果，不包含原始参数、credential 或可重放 response。Restore 后 Task snapshot 的 `restorePermission` 仅是本次 restore 的 `{ restoredRules, invalidatedRules }` 运行健康投影，不能被 Renderer 当作本地 grant cache。
 
 根 `permissions` 精确增加 `availableModes` 与 `defaultMode`，保留 `availableProfiles` 与 `defaultProfile` 表达对应 Core profile；模式集合及映射由[产品需求](requirements.md#55-审批与输入)定义。Decoder 拒绝数字、数组、未知或重复模式以及 default mode/profile 不一致。Task snapshot 增加 `approvalMode` 与 `permissionReviewState=idle|reviewing|needs_user`；模式只读并由 Task 自己的事实派生，不用全局 default 补写。人工与完全访问只能处于 `idle`，自动评审的已回答请求也恢复 `idle`。不存在会话中 mode mutation command 或独立委托 command。

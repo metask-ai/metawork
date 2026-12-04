@@ -43,6 +43,32 @@ test("submission anchors interleave ordinary input without fragmenting adjacent 
   assert.deepEqual(readingOrder(out, [input("1", 0)]), ["user:1", [0, 1, 2]]);
 });
 
+test("approval keeps its own output slot when commentary follows before the next tool", () => {
+  const out = output({
+    commentary: ["Before approval", "Before Bash"],
+    responseKind: "final",
+    response: "Done",
+  });
+  const flow = deriveRunReadingFlow(
+    "7",
+    out,
+    [],
+    [],
+    [],
+    [],
+    [{ firstOrder: "2", afterOutputCount: 2 }],
+    [{ requestId: "1", order: "1", afterOutputCount: 1 }],
+  );
+  assert.deepEqual(
+    flow.map((entry) =>
+      entry.kind === "assistant"
+        ? entry.parts.map((part) => part.content)
+        : entry.kind,
+    ),
+    [["Before approval"], "review", ["Before Bash"], "group", ["Done"]],
+  );
+});
+
 test("discarded tails and decreasing anchors cannot reverse user submissions", () => {
   const inputs = [input("1", 1), input("2", 0), input("3", 257)];
   assert.deepEqual(readingOrder(output(), inputs), [

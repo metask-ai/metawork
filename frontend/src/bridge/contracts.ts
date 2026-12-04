@@ -1297,6 +1297,7 @@ export type PermissionReview = {
   reason: string | null;
 };
 export type UiRecord = {
+  afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | null;
   reviewReason: string | null;

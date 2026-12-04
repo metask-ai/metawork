@@ -3723,6 +3723,19 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     },
   });
   assert.doesNotThrow(() => decodeWorkbenchSnapshot(permissionHistory));
+  const approval = permissionHistory.tasks[0].uiHistory[0];
+  approval.afterOutputCount = 1;
+  assert.equal(
+    decodeWorkbenchSnapshot(permissionHistory).tasks[0].uiHistory[0]
+      .afterOutputCount,
+    1,
+  );
+  approval.afterOutputCount = -1;
+  assert.throws(
+    () => decodeWorkbenchSnapshot(permissionHistory),
+    /afterOutputCount/,
+  );
+  delete approval.afterOutputCount;
   permissionHistory.tasks[0].uiHistory[0].permission.requestId =
     "other-request";
   assert.throws(

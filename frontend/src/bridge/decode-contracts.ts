@@ -3896,7 +3896,9 @@ function decodePermissionReview(
   return { outcome, cause, reason };
 }
 function decodeUiRecord(value: unknown, path: string): UiRecord {
+  const hasAnchor = Object.hasOwn(record(value, path), "afterOutputCount");
   const item = object(value, path, [
+    ...(hasAnchor ? ["afterOutputCount"] : []),
     "requestId",
     "runId",
     "order",
@@ -3954,6 +3956,14 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     fail(path, "review summary must match reviewer decision");
   return {
     review,
+    ...(hasAnchor
+      ? {
+          afterOutputCount: processAnchor(
+            item.afterOutputCount,
+            path + ".afterOutputCount",
+          ),
+        }
+      : {}),
     requestId: positiveWireId(item.requestId, `${path}.requestId`),
     runId: positiveWireId(item.runId, `${path}.runId`),
     order: positiveWireId(item.order, `${path}.order`),
