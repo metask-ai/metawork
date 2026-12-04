@@ -15,6 +15,7 @@ pub const LanguageTag = log.LanguageTag;
 pub const Launch = struct {
     directory: []const u8,
     session: log.Session,
+    process_number: ?u64 = null,
 };
 
 pub const directory_flag = "--log-dir=";
@@ -62,7 +63,7 @@ pub fn systemLanguage(buffer: *[log.LanguageTag.max_bytes + 1]u8) log.LanguageTa
     return log.LanguageTag.init(bytes);
 }
 
-fn startupHeader(process: log.Process) log.Fields {
+fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     var language_buffer: [log.LanguageTag.max_bytes + 1]u8 = undefined;
     var version_buffer: [96]u8 = undefined;
     var webview_buffer: [96]u8 = undefined;
@@ -76,6 +77,7 @@ fn startupHeader(process: log.Process) log.Fields {
         .ui_language = systemLanguage(&language_buffer),
         .webview_version = if (process == .ui) webviewVersion(&webview_buffer) else null,
         .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
+        .process_number = process_number,
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
     });
 }
@@ -91,7 +93,7 @@ pub const testing = if (builtin.is_test) struct {
 } else struct {};
 
 fn start(io: std.Io, process: log.Process, launch: Launch) void {
-    engine.init(io, launch.directory, process, launch.session, startupHeader(process)) catch return;
+    engine.init(io, launch.directory, process, launch.session, startupHeader(process, launch.process_number)) catch return;
     engine.start() catch return;
     installed.store(true, .release);
     record(.@"app.started", .{});
@@ -122,7 +124,7 @@ pub fn osVersionText(buffer: []u8) ?[]const u8 {
 pub const agentcore_version = core.version;
 pub const agentcore_abi_revision = core.abi_revision;
 
-pub fn installExecution(init: std.process.Init) void {
+pub fn installExecution(init: std.process.Init, process_number: u64) void {
     var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return;
     defer args.deinit();
     var path: [4096]u8 = undefined;
@@ -142,7 +144,7 @@ pub fn installExecution(init: std.process.Init) void {
             session = id;
         }
     }
-    install(.execution, .{ .directory = directory orelse return, .session = session orelse return });
+    install(.execution, .{ .directory = directory orelse return, .session = session orelse return, .process_number = process_number });
 }
 
 pub fn sink() ?log.Sink {

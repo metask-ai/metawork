@@ -100,6 +100,7 @@ const Flags = struct {
     with_runtime: bool = false,
     log_http_failure: bool = false,
     canonical_core: bool = false,
+    callback_state: enum { open, exhausted, closed } = .open,
     hold_runs: bool = false,
     repeated_approval: bool = false,
     text_events: bool = false,
@@ -131,6 +132,8 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--log-http-failure")) flags.log_http_failure = true;
         if (std.mem.eql(u8, argument, with_runtime_flag)) flags.with_runtime = true;
         if (std.mem.eql(u8, argument, canonical_core_flag)) flags.canonical_core = true;
+        if (std.mem.eql(u8, argument, "--exhaust-callback-ids")) flags.callback_state = .exhausted;
+        if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
@@ -189,6 +192,12 @@ const FakeRuntime = struct {
     fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
         const self: *FakeRuntime = @ptrCast(@alignCast(context.?));
         if (self.flags.no_runtime) return null;
+        const callbacks = execution_server.callbackTableForTesting(notifier);
+        switch (self.flags.callback_state) {
+            .open => {},
+            .exhausted => callbacks.next = std.math.maxInt(u64),
+            .closed => callbacks.close(),
+        }
         if (self.flags.grandchild_pid_path) |path| spawnGrandchild(self.io, path) catch |err|
             std.log.warn("fixture grandchild not started: {s}", .{@errorName(err)});
         if (self.flags.hold_runs and self.flags.session_id_floor == 0)
@@ -212,6 +221,7 @@ const FakeRuntime = struct {
             lifecycle_fixture.fake_core.checkpoint_payload = bytes;
         }
         const limits: agent.Limits = .{
+            .log_sink = logging.sink(),
             .max_sessions = 8,
             .event_ready_notifier = notifier,
             .session_id_floor = self.flags.session_id_floor,
@@ -509,7 +519,7 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
 
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
-    logging.installExecution(init);
+    logging.installExecution(init, @import("app_execution_host").processNumber(flags.session_id_floor));
     if (flags.log_http_failure) try exerciseFailedHttp(init.io);
     if (flags.linger) {
         std.Io.sleep(init.io, .fromSeconds(60), .awake) catch {};
@@ -537,6 +547,7 @@ pub fn main(init: std.process.Init) !void {
     var fake: FakeRuntime = .{ .flags = flags, .io = init.io };
     const server_options: execution_server.Options = .{
         .factory = fake.factory(),
+        .log_sink = logging.sink(),
         .event_delay_ms = if (flags.slow_events) 200 else 0,
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
     };

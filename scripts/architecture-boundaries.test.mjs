@@ -4199,3 +4199,74 @@ test("system notification text is one closed vocabulary across Host and Renderer
   assert.doesNotMatch(presentation, /"[A-Z][a-z]+ [a-z]/u);
   assert.doesNotMatch(presentation, /Scheduled task|View task|MetaWork/u);
 });
+
+test("execution logging owners only emit classified failures, identifiers and measurements", () => {
+  const allowed = {
+    "execution.started": ["process_number", "pid", "startup_ms"],
+    "execution.start_failed": [
+      "process_number",
+      "kind",
+      "refused_reason",
+      "link_failure",
+      "origin",
+    ],
+    "execution.lost": [
+      "process_number",
+      "pid",
+      "lived_ms",
+      "reason",
+      "silent_ms",
+      "origin",
+    ],
+    "execution.reaped": [
+      "process_number",
+      "exit_kind",
+      "exit_status",
+      "terminated_by_us",
+    ],
+    "execution.start_held": ["origin", "quick_losses", "hold_ms"],
+    "execution.exiting": ["origin", "reason"],
+    "execution.serving": [],
+    "execution.mcp_replay_failed": ["origin", "process_number", "reason"],
+    "execution.catalog_release_failed": ["origin", "process_number", "reason"],
+    "execution.fault_reported": ["pid", "report_bytes"],
+    "execution.fault_capture_unavailable": ["origin", "reason"],
+    "agent.runtime_create_failed": [
+      "origin",
+      "reason",
+      "status",
+      "diagnostic_bytes",
+    ],
+    "agent.runtime_shutdown_failed": ["origin", "reason"],
+    "app.timer_gap": ["observer", "gap_ms"],
+    "host_tool.failed": ["task_id", "run_id", "tool", "reason", "origin"],
+  };
+  const seen = new Set();
+  for (const file of [
+    "src/app.zig",
+    "src/app/execution_client.zig",
+    "src/app/execution_server.zig",
+    "src/agent/session.zig",
+    "src/agent/session/runtime.zig",
+  ]) {
+    for (const [, event, fields] of read(file).matchAll(
+      /\.@"([a-z_.]+)",\s*\.\{([^{}]*)\}\);/gs,
+    )) {
+      if (!Object.hasOwn(allowed, event)) continue;
+      seen.add(event);
+      for (const [, key] of fields.matchAll(/\.(\w+)\s*=(?!=)/g))
+        assert.ok(allowed[event].includes(key), `${event} exposes ${key}`);
+      // Fields already rejects raw slices at compile time. These records
+      // also have no need for the wrappers that deliberately accept text.
+      assert.doesNotMatch(
+        fields,
+        /\b(?:Legacy|RendererText|Version|RequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary)\b|"/,
+      );
+      if (fields.includes("log.literal(")) {
+        assert.equal(event, "host_tool.failed");
+        assert.match(fields, /\.tool = log\.literal\(tool\)/);
+      }
+    }
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(allowed).sort());
+});
