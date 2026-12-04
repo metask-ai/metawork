@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -22,22 +21,6 @@ export function readPublicKey(file = publicKeyPath) {
       `${file} does not hold a 32-byte Ed25519 public key; in-app installation is not provisioned`,
     );
   return key;
-}
-
-export function readKeychainSeed() {
-  const text = execFileSync(
-    "/usr/bin/security",
-    [
-      "find-generic-password",
-      "-s",
-      "https://sparkle-project.org",
-      "-a",
-      "ed25519",
-      "-w",
-    ],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-  );
-  return Buffer.from(text.trim(), "base64");
 }
 
 export function installerEntry({ installer, url, seed, publicKey }) {
@@ -74,24 +57,21 @@ if (
   process.argv[1] &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
 ) {
-  const [installerPath, url, ...rest] = process.argv.slice(2);
-  if (!installerPath || !url || rest.length > 0)
+  const [installerPath, url, flag, keyPath, ...rest] = process.argv.slice(2);
+  if (
+    !installerPath ||
+    !url ||
+    flag !== "--private-key" ||
+    !keyPath ||
+    rest.length > 0
+  )
     throw new Error(
-      "usage: node scripts/sign-update-installer.mjs <installer.exe> <download URL>",
+      "usage: node scripts/sign-update-installer.mjs <installer.exe> <download URL> --private-key <native-update.key>",
     );
-  const seed = process.env.METAWORK_UPDATE_SIGNING_SEED_FILE
-    ? Buffer.from(
-        readFileSync(
-          process.env.METAWORK_UPDATE_SIGNING_SEED_FILE,
-          "utf8",
-        ).trim(),
-        "base64",
-      )
-    : readKeychainSeed();
   const entry = installerEntry({
     installer: readFileSync(installerPath),
     url,
-    seed,
+    seed: readFileSync(keyPath),
     publicKey: readPublicKey(),
   });
   console.log(JSON.stringify(entry, null, 2));
