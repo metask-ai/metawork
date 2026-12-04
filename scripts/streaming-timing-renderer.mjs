@@ -209,10 +209,7 @@ async function seedHistory(viewport, taskId, count) {
 }
 
 async function loadHistory(viewport, history) {
-  await waitFor(
-    "initial four history Runs",
-    () => renderedRuns(viewport).join(",") === history.slice(-4).join(","),
-  );
+  const start = performance.now();
   let loaded = 4;
   while (loaded < history.length) {
     viewport.scrollTop = 0;
@@ -234,6 +231,7 @@ async function loadHistory(viewport, history) {
     renderedRuns(viewport).join(",") === history.join(","),
     "Renderer did not retain all expected history Runs",
   );
+  const pagingMs = performance.now() - start;
   // The viewport's scroll event restores following-latest state without a
   // smooth-scroll animation still running when the timed reply begins.
   viewport.scrollTop = viewport.scrollHeight;
@@ -243,6 +241,7 @@ async function loadHistory(viewport, history) {
       viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 2 &&
       !document.querySelector(".ai-conversation-jump"),
   );
+  return pagingMs;
 }
 
 function includesOutput(record, selector) {
@@ -258,10 +257,10 @@ function includesOutput(record, selector) {
   );
 }
 
-async function measure(viewport, taskId, id, history) {
+async function measure(viewport, taskId, id, history, loadedHistory) {
   const loadedRuns = renderedRuns(viewport).length;
   check(
-    loadedRuns === history.length,
+    renderedRuns(viewport).join(",") === loadedHistory.join(","),
     `${id}: wrong number of Runs before sending`,
   );
   const prior = new Set(history);
@@ -317,7 +316,7 @@ async function measure(viewport, taskId, id, history) {
     document.removeEventListener("visibilitychange", noteVisibility);
   }
   check(
-    renderedRuns(viewport).join(",") === [...history, runId].join(","),
+    renderedRuns(viewport).join(",") === [...loadedHistory, runId].join(","),
     `${id}: Renderer Run IDs changed during measurement`,
   );
   // Read the terminal data only after frame collection. While collecting,
@@ -331,25 +330,32 @@ export async function runStreamingTimingRenderer({ cases, receipt }) {
   try {
     const createTask = await taskFactory();
     const samples = [];
-    let previousTaskId;
-    for (const { id, loadedRuns } of cases) {
+    const otherTask = await createTask();
+    for (const { id, historyRuns, loadedRuns } of cases) {
       const taskId = await createTask();
       let viewport = await selectTask(taskId, `${id} initial selection`);
       let history = [];
-      if (loadedRuns) {
-        check(
-          previousTaskId,
-          "History fixture requires the preceding measurement Task",
-        );
-        history = await seedHistory(viewport, taskId, loadedRuns);
-        // Let the Renderer commit a different task page before returning, so
-        // C starts from the latest four Runs and repages the full history.
-        await selectTask(previousTaskId, "leave seeded history");
+      let pagingMs = null;
+      if (historyRuns) {
+        history = await seedHistory(viewport, taskId, historyRuns);
+        await selectTask(otherTask, "leave seeded history");
         viewport = await selectTask(taskId, "reopen seeded history");
-        await loadHistory(viewport, history);
+        await waitFor(
+          "initial four history Runs",
+          () =>
+            renderedRuns(viewport).join(",") === history.slice(-4).join(","),
+        );
+        if (loadedRuns === historyRuns)
+          pagingMs = await loadHistory(viewport, history);
       }
-      samples.push(await measure(viewport, taskId, id, history));
-      previousTaskId = taskId;
+      const sample = await measure(
+        viewport,
+        taskId,
+        id,
+        history,
+        history.slice(-loadedRuns),
+      );
+      samples.push({ ...sample, pagingMs });
     }
     result = { samples };
   } catch (error) {

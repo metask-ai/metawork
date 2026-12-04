@@ -1205,6 +1205,8 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
+        .log_sink = logging.sink(),
+        .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyMainLoop,
@@ -2180,6 +2182,9 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
         fn wake(_: ?*anyopaque) !void {
             if (fail_wake) return error.InjectedWakeFailure;
         }
+        fn scheduleNow(_: ?*anyopaque) ?u64 {
+            return 1000;
+        }
         fn open(_: ?*anyopaque, _: []const u8) bridge_api.DirectoryOpenResult {
             return .{ .system_open_failed = error.InjectedOpenFailure };
         }
@@ -2215,8 +2220,22 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     port.request_dialog_fn = Host.denyDialog;
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
-    try std.testing.expectEqual(1, try product_control.TestSupport.busyScheduleFixture(control));
+    control.* = try product_control.TestSupport.viewFixture();
     defer control.deinit();
+    control.schedule.timer = .{ .enabled = true, .now_unix_seconds = Host.scheduleNow };
+    const schedule_id = try control.schedule.store.create(.{
+        .title = "Scheduled run",
+        .binding = .{ .model_ref = .{ .source_id = "metask", .model_id = "fixture-model" }, .source_generation = 1, .protocol = .openai_chat_completions },
+        .permission_profile = .approval_required,
+        .input = "Inspect",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2000, .every_seconds = 3600 } },
+    }, 1000);
+    try std.testing.expectEqual(1, schedule_id);
+    const schedule = control.schedule.store.find(schedule_id).?;
+    const active_task = product_control.TestSupport.taskSlots(control)[0].?.durable.id;
+    try std.testing.expect(control.task_runtime.taskHasActiveOperation(active_task));
+    try control.schedule.store.claim(schedule, 1000, 1000, .manual);
+    try control.schedule.store.finalizeClaimSubmitted(schedule, 1000, .manual, active_task);
     var dispatcher = try bridge_api.Dispatcher.init(std.testing.allocator, control, undefined, undefined, port, .{}, 1);
     defer dispatcher.deinit();
     dispatcher.log_sink = logging.sink();
@@ -2227,7 +2246,20 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     const valid = "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}";
     try Host.request(native, commands.connect, valid, "\"generation\":\"1\"");
     try Host.request(native, commands.connect, valid, "\"generation\":\"2\"");
-    try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"1\",\"expectedEpoch\":\"1\"}", "\"message\":\"TaskBusy\"");
+    {
+        var failures: product_control.TestSupport.RunLog = .{ .only = .@"bridge.command_failed" };
+        dispatcher.log_sink = failures.sink();
+        defer dispatcher.log_sink = logging.sink();
+        try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"1\",\"expectedEpoch\":\"1\"}", "\"message\":\"TaskBusy\"");
+        try std.testing.expectEqual(0, failures.count);
+        try Host.request(native, "metawork.scheduledTasks.runNow", "{\"scheduledTaskId\":\"x\",\"expectedEpoch\":\"1\"}", "\"message\":\"InvalidBridgeId\"");
+        try std.testing.expectEqual(1, failures.count);
+        try failures.expect(0, .@"bridge.command_failed", .@"error", .{
+            .origin = "internal",
+            .command = "metawork.scheduledTasks.runNow",
+            .@"error" = "InvalidBridgeId",
+        });
+    }
     try Host.request(native, "private-log-sentinel", "{}", "\"ok\":false");
     try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"0\",\"expectedWorkspaceEpoch\":\"1\"}", "handler_failed");
     try Host.request(native, "metawork.workspaces.open", "{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"7\"}", "workspace_unavailable");

@@ -2690,6 +2690,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     task_runtime.addImport("product_credential_match", credential_match);
+    task_runtime.addImport("metawork_log_contract", metawork_log_contract);
     task_runtime.addImport("metawork_product_instructions", product_instructions);
     task_runtime.addImport("product_task_state", task_state);
     task_runtime.addImport("product_task_approval_job", task_approval_job);
@@ -2924,6 +2925,7 @@ fn wireAgentCore(
     product_control_runtime.addImport("no_follow_file", no_follow_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
+    product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_control_runtime.addImport("metawork_product_update", product_update);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
     product_control_runtime.addImport("metawork_product_identity", product_identity);
