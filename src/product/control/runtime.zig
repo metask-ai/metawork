@@ -1829,7 +1829,7 @@ pub const Runtime = struct {
             if (configuration.task_persistence.restore_fn) |restore| {
                 const loaded = restore(configuration.task_persistence.context) catch |err| failed: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    control.task_persistence_health = .corrupt;
+                    control.setTaskPersistenceHealth(.corrupt, .unknown);
                     break :failed null;
                 };
                 if (loaded) |value| {
@@ -1838,7 +1838,7 @@ pub const Runtime = struct {
                     control.restoreTaskState(&recovered) catch |err| {
                         control.clearRestoredTaskStateNoFail();
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        control.task_persistence_health = .corrupt;
+                        control.setTaskPersistenceHealth(.corrupt, .unknown);
                     };
                 }
             }
@@ -4947,7 +4947,7 @@ pub const Runtime = struct {
             if (transaction.created) |*created| created.task.reveal();
             self.finishHandoff(transaction, outcome == .committed);
             self.pending_handoff = null;
-            self.task_persistence_health = if (outcome == .committed) .ready else .write_failed;
+            self.setTaskPersistenceHealth(if (outcome == .committed) .ready else .write_failed, .unknown);
             self.bumpRevision();
         }
         return true;
@@ -5012,10 +5012,10 @@ pub const Runtime = struct {
                     self.approval_history_dirty = true;
                 }
                 if (completion.readback or result == .committed)
-                    self.task_persistence_health = .ready
+                    self.setTaskPersistenceHealth(.ready, .unknown)
                 else {
                     self.approval_history_dirty = true;
-                    self.markTaskPersistenceWriteFailed();
+                    self.markTaskPersistenceWriteFailed(.unknown);
                 }
             },
             .outcome_unknown => {
@@ -5024,20 +5024,20 @@ pub const Runtime = struct {
                     self.approval_history_unknown = completion.token;
                 }
                 self.approval_history_dirty = true;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
             },
         } else if (!completion.readback) {
             self.approval_history_dirty = true;
-            if (!self.shutting_down) self.markTaskPersistenceWriteFailed();
+            if (!self.shutting_down) self.markTaskPersistenceWriteFailed(.unknown);
         }
     }
 
     fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         switch (health) {
-            .ready => self.task_persistence_health = .ready,
-            .write_failed => self.markTaskPersistenceWriteFailed(),
-            .outcome_unknown => self.task_persistence_health = .outcome_unknown,
+            .ready => self.setTaskPersistenceHealth(.ready, .unknown),
+            .write_failed => self.markTaskPersistenceWriteFailed(.unknown),
+            .outcome_unknown => self.setTaskPersistenceHealth(.outcome_unknown, .unknown),
         }
     }
 
@@ -5103,7 +5103,7 @@ pub const Runtime = struct {
         {
             self.queueApprovalProjection(false) catch |err| switch (err) {
                 error.QueueFull, error.TaskBusy => {},
-                else => self.markTaskPersistenceWriteFailed(),
+                else => self.markTaskPersistenceWriteFailed(.unknown),
             };
         }
     }
@@ -5414,16 +5414,16 @@ pub const Runtime = struct {
             if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
             var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
             switch (self.task_persistence.commitConfirmed(&candidate)) {
-                .committed => self.task_persistence_health = .ready,
+                .committed => self.setTaskPersistenceHealth(.ready, .unknown),
                 .failed => {
-                    self.markTaskPersistenceWriteFailed();
+                    self.markTaskPersistenceWriteFailed(.unknown);
                     return error.TaskPersistenceFailed;
                 },
                 .outcome_unknown => {
                     self.approval_history_unknown = candidate.token orelse return error.TaskPersistenceFailed;
                     rollback = false;
                     self.approval_history_dirty = true;
-                    self.task_persistence_health = .outcome_unknown;
+                    self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                     self.bumpRevision();
                     return error.TaskPersistenceOutcomeUnknown;
                 },
@@ -6122,7 +6122,7 @@ pub const Runtime = struct {
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         return switch (if (resolved_pending) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.recover(&candidate)) {
             .committed => recovered: {
-                self.task_persistence_health = .ready;
+                self.setTaskPersistenceHealth(.ready, .unknown);
                 self.approval_history_dirty = false;
                 self.bumpRevision();
                 break :recovered .recovered;
@@ -6130,7 +6130,7 @@ pub const Runtime = struct {
             .failed => .failed,
             .outcome_unknown => unknown: {
                 self.ordinary_history_unknown = candidate.token;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                 self.bumpRevision();
                 break :unknown .outcome_unknown;
             },
@@ -8858,7 +8858,7 @@ pub const Runtime = struct {
             recovered.value.next_task_recent_order,
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
-            self.task_persistence_health = .degraded;
+            self.setTaskPersistenceHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
     }
 
@@ -9396,16 +9396,32 @@ pub const Runtime = struct {
             => {},
             else => {
                 if (self.task_persistence_health.operational()) {
-                    self.task_persistence_health = .write_failed;
+                    self.setTaskPersistenceHealth(.write_failed, .unknown);
                     self.bumpRevision();
                 }
             },
         };
     }
 
-    fn markTaskPersistenceWriteFailed(self: *Runtime) void {
+    fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: product_log.Origin) void {
+        const previous = self.task_persistence_health;
+        if (previous == health) return;
+        self.task_persistence_health = health;
+        if (self.log_sink) |sink| sink.record(switch (health) {
+            .ready => .info,
+            .degraded => .warn,
+            .read_failed, .write_failed, .corrupt, .outcome_unknown, .unavailable => .@"error",
+        }, .@"storage.health_changed", .{
+            .store = product_log.Store.history,
+            .from = previous,
+            .to = health,
+            .origin = origin,
+        });
+    }
+
+    fn markTaskPersistenceWriteFailed(self: *Runtime, origin: product_log.Origin) void {
         if (self.task_persistence_health == .write_failed) return;
-        self.task_persistence_health = .write_failed;
+        self.setTaskPersistenceHealth(.write_failed, origin);
         self.bumpRevision();
     }
 
@@ -9440,7 +9456,7 @@ pub const Runtime = struct {
         self.syncHistoryCredentials(null, null);
         if (!self.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
         var scratch = self.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
-            self.markTaskPersistenceWriteFailed();
+            self.markTaskPersistenceWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);
             return err;
         };
         defer scratch.deinit();
@@ -9451,11 +9467,11 @@ pub const Runtime = struct {
                 "Task history invariant rejected scope={s} entity_id={d} code={s}",
                 .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) },
             );
-            self.markTaskPersistenceWriteFailed();
+            self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
         if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
-            self.markTaskPersistenceWriteFailed();
+            self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
@@ -9465,18 +9481,18 @@ pub const Runtime = struct {
             .committed => {
                 self.approval_history_dirty = false;
                 if (self.task_persistence_health != .ready) {
-                    self.task_persistence_health = .ready;
+                    self.setTaskPersistenceHealth(.ready, .unknown);
                     self.bumpRevision();
                 }
             },
             .failed => {
                 if (!builtin.is_test) if (candidate.failure) |failure| std.log.scoped(.metawork).err("Task history invariant rejected scope={s} entity_id={d} code={s}", .{ @tagName(failure.scope), failure.entity_id, @tagName(failure.code) });
-                self.markTaskPersistenceWriteFailed();
+                self.markTaskPersistenceWriteFailed(if (candidate.failure != null) .internal else .unknown);
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
                 self.ordinary_history_unknown = candidate.token;
-                self.task_persistence_health = .outcome_unknown;
+                self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
                 self.bumpRevision();
                 return error.TaskPersistenceOutcomeUnknown;
             },
@@ -9825,7 +9841,7 @@ pub const Runtime = struct {
         self.task_persistence.security_epoch = status.epoch;
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
-        if (!status.ready and self.task_persistence_health != .outcome_unknown) self.markTaskPersistenceWriteFailed();
+        if (!status.ready and self.task_persistence_health != .outcome_unknown) self.markTaskPersistenceWriteFailed(.unknown);
     }
 
     fn invalidateProjectionSecurity(self: *Runtime) void {
@@ -9844,7 +9860,7 @@ pub const Runtime = struct {
     /// not shown.
     fn redactAllProductProjectionsNoFail(self: *Runtime, credential: []const u8) bool {
         if (credential.len == 0) return false;
-        self.task_runtime.redactPreservedHistory(credential) catch self.markTaskPersistenceWriteFailed();
+        self.task_runtime.redactPreservedHistory(credential) catch self.markTaskPersistenceWriteFailed(.unknown);
         var rewrote = self.redactWorkspaceProjectionsNoFail(credential);
         rewrote = self.redactCatalogProjectionsNoFail(credential) or rewrote;
         rewrote = self.schedule.redactInMemoryNoFail(
@@ -14652,7 +14668,8 @@ test "Task persistence failure publishes metadata and retries the next save" {
         .storage = persistence_storage,
         .result = .failed,
     };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"storage.health_changed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
@@ -14662,10 +14679,16 @@ test "Task persistence failure publishes metadata and retries the next save" {
         control.testTaskSlots()[0].?.durable.title,
     );
     try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.task_persistence_health);
+    try control.renameTask(3, "still failing");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "unknown" });
     persistence.result = .committed;
     try control.renameTask(3, "saved on retry");
     try std.testing.expectEqualStrings("saved on retry", control.testTaskSlots()[0].?.durable.title);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try control.renameTask(3, "saved again");
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
 }
 
 test "ordinary unknown retains original token and backfills newer memory only after confirmation" {
