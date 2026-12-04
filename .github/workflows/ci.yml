@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -31,6 +36,7 @@ jobs:
       - &checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          ref: ${{ inputs.revision }}
           persist-credentials: false
 
       - &setup-node
@@ -128,7 +134,30 @@ jobs:
       - name: Run Node tests
         run: npm run test:node
 
+  classify:
+    name: Classify PR inputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.classify.outputs.native }}
+      windows: ${{ steps.classify.outputs.windows }}
+      macos: ${{ steps.classify.outputs.macos }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/classify-ci-inputs.mjs
+
   native-tests:
+    needs: classify
+    # Run unless a successful PR classification explicitly waived this job.
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.native != 'false') }}
     name: Native tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     # Every timeout in this workflow is about twice the job's measured wall
@@ -187,20 +216,13 @@ jobs:
           path: *native-cache-path
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
-  packaging:
+  packaging-windows:
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.windows != 'false') }}
     name: Unsigned package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    # Twice the 10 minutes the Windows installer measures on this image. The
-    # release job allows 45 because it also signs and notarizes.
     timeout-minutes: 30
     strategy:
-      fail-fast: false
-      # Its own matrix rather than *platforms, for two reasons: the packaging
-      # scripts take an architecture the test jobs have no field for, and this
-      # job's macOS leg has to be macos-26 while the test jobs deliberately
-      # stay on macos-15. One architecture per platform is what a gate needs,
-      # because the remaining two are built from these same scripts on these
-      # same images by release.yml, and what breaks is the shared path.
       matrix:
         include:
           - name: Windows x64
@@ -208,18 +230,7 @@ jobs:
             architecture: x64
             script: package:windows
             target: x86_64-windows-msvc
-          # macos-26 because scripts/package-macos.mjs compiles the app icon
-          # through Icon Composer, whose gate accepts only actool builds that
-          # have been reviewed, and this image's default Xcode 26.6 reports one
-          # of them. If that image's default Xcode moves, this leg is supposed
-          # to fail by name rather than package a different icon quietly.
-          - name: macOS arm64
-            runner: macos-26
-            architecture: arm64
-            script: package:macos
-            target: aarch64-macos
-
-    steps:
+    steps: &package-steps
       - *checkout
       - *setup-node
       - *setup-zig
@@ -318,3 +329,20 @@ jobs:
             fi
             printf -- '- Unsigned and unnotarized: a verification artifact, never a release artifact.\n'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  packaging-macos:
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.macos != 'false') }}
+    name: Unsigned package (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - name: macOS arm64
+            # Icon Composer requires a reviewed actool build on this image.
+            runner: macos-26
+            architecture: arm64
+            script: package:macos
+            target: aarch64-macos
+    steps: *package-steps

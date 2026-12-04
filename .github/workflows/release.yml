@@ -261,6 +261,14 @@ jobs:
             printf 'If an artifact turns out to be wrong, release the next patch version. This tag stays where it is: moving or deleting a tag that has been drafted leaves anyone who already fetched it on a different tree than the one this release names.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  ci:
+    needs: draft
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      revision: refs/tags/${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
   windows:
     name: Windows installer (${{ matrix.architecture }})
     needs: draft
