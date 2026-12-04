@@ -142,13 +142,10 @@ test("packaging scripts and their transitive local inputs must schedule packagin
         const value = node.text;
         const relative = path.posix.join(path.posix.dirname(file), value);
         check(value);
-        if (value.startsWith(".")) check(relative);
-        if (
-          value.startsWith(".") &&
-          relative.startsWith("scripts/") &&
-          /\.(?:[cm]?js|ts)$/u.test(relative)
-        )
-          pending.push(relative);
+        if (value.startsWith("./") || value.startsWith("../")) {
+          check(relative);
+          if (/\.(?:[cm]?js|ts)$/u.test(relative)) pending.push(relative);
+        }
         if (value.startsWith("scripts/") && value.endsWith(".mjs"))
           pending.push(value);
       }

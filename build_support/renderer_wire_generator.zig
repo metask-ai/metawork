@@ -4,14 +4,40 @@ const snapshot = @import("snapshot_contract");
 const task_view = @import("task_view_contract");
 const update = @import("product_update");
 const inbox = @import("product_inbox");
+const renderer_errors = @import("renderer_errors");
+const location_type = @FieldType(@import("metawork_log_contract").RendererLocation, "file");
+const generated_header = "// Generated from Host wire types. Do not edit.\n";
+
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
-    const writer = &output.interface;
-    try writer.writeAll("// Generated from Host wire types. Do not edit.\n");
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len == 1) {
+        try emitWire(&output.interface, false);
+    } else if (args.len == 2 and std.mem.eql(u8, args[1], "--modules")) {
+        var wire: std.Io.Writer.Allocating = .init(arena);
+        var locations: std.Io.Writer.Allocating = .init(arena);
+        try emitWire(&wire.writer, true);
+        try locations.writer.writeAll(generated_header);
+        try emitEnumValues(location_type, "rendererLocationFiles", &locations.writer);
+        try std.json.Stringify.value(.{ .wire = wire.written(), .locations = locations.written() }, .{}, &output.interface);
+    } else return error.InvalidArguments;
+    try output.interface.flush();
+}
+
+fn emitWire(writer: *std.Io.Writer, shared_locations: bool) !void {
+    try writer.writeAll(generated_header);
     try writer.writeAll("import { object, stringValue, booleanValue, arrayValue, positiveWireId, positiveU64WireId, u64WireInteger, positiveNumber, enumValue } from './wire-codec.ts';\n");
     try writer.print("export const maxSnapshotBytes = {d};\nexport const maxSnapshotChunkBytes = {d};\n", .{ snapshot.max_snapshot_bytes, snapshot.chunk_bytes });
     try writer.print("export const maxSnapshotPreparationSteps = {d};\n", .{snapshot.max_preparation_steps});
+    if (shared_locations)
+        try writer.writeAll("export { rendererLocationFiles } from '../../generated-renderer-locations.ts';\n")
+    else
+        try emitEnumValues(location_type, "rendererLocationFiles", writer);
+    try emitEnumValues(renderer_errors.Kind, "rendererErrorKinds", writer);
+    try emitRendererErrorNames(false, "rendererStandardErrorNames", writer);
+    try emitRendererErrorNames(true, "rendererOwnedErrorNames", writer);
     try emitEnumValues(task_view.ApprovalFailureReason, "approvalFailureReasons", writer);
     try emit(snapshot.SnapshotPreparing, "SnapshotPreparing", writer);
     try emit(snapshot.SnapshotDescriptor, "SnapshotDescriptor", writer);
@@ -30,6 +56,14 @@ fn emitEnumValues(comptime T: type, comptime name: []const u8, writer: *std.Io.W
     try writer.print("export const {s} = [", .{name});
     inline for (@typeInfo(T).@"enum".fields) |field|
         try writer.print("'{s}',", .{field.name});
+    try writer.writeAll("] as const;\n");
+}
+
+fn emitRendererErrorNames(comptime owned: bool, comptime name: []const u8, writer: *std.Io.Writer) !void {
+    try writer.print("export const {s} = [", .{name});
+    inline for (std.enums.values(renderer_errors.Name)) |value| {
+        if ((value.source() != .standard) == owned) try writer.print("'{s}',", .{@tagName(value)});
+    }
     try writer.writeAll("] as const;\n");
 }
 
