@@ -143,6 +143,43 @@ const execution = (
 ).flat();
 assert(ui.some((r) => r.event === "app.started"));
 assert(ui.some((r) => r.event === "app.exited"));
+const losses = ui.filter((row) => row.event === "execution.lost");
+assert.equal(losses.length, 2);
+for (const [index, loss] of losses.entries()) {
+  assert.equal(loss.fields.process_number, index + 1);
+  assert.equal(loss.level, index === 0 ? "error" : "info");
+  assert.equal(loss.fields.reason, "link_closed");
+  assert.equal(loss.fields.origin, index === 0 ? "unknown" : null);
+  const header = execution.find(
+    (r) => r.pid === loss.fields.pid && r.event === "log.header",
+  );
+  assert.equal(header.fields.process_number, loss.fields.process_number);
+  const forProcess = (event) =>
+    ui.filter(
+      (r) =>
+        r.event === event &&
+        r.fields.process_number === loss.fields.process_number,
+    );
+  const [started] = forProcess("execution.started");
+  assert.equal(forProcess("execution.started").length, 1);
+  assert.equal(started.level, "info");
+  assert(started.seq < loss.seq);
+  assert.equal(started.fields.pid, loss.fields.pid);
+  assert(started.fields.startup_ms >= 0);
+  const [reaped] = forProcess("execution.reaped");
+  assert.equal(forProcess("execution.reaped").length, 1);
+  assert.equal(reaped.level, "info");
+  assert(loss.seq < reaped.seq);
+  assert.equal(reaped.fields.terminated_by_us, false, JSON.stringify(reaped));
+  assert.equal(
+    reaped.fields.exit_kind,
+    index === 0 && process.platform !== "win32" ? "signal" : "exited",
+  );
+  assert.equal(
+    reaped.fields.exit_status,
+    index === 0 ? (process.platform === "win32" ? 1 : 9) : 0,
+  );
+}
 const completed = ui.find(
   (r) => r.event === "run.finished" && r.fields.outcome === "completed",
 );
@@ -162,9 +199,7 @@ assert(
       r.fields.message.includes("cause="),
   ),
 );
-assert(
-  execution.some((r) => r.fields.message?.includes("serving an Agent Runtime")),
-);
+assert(execution.some((r) => r.event === "execution.serving"));
 assert.equal(
   new Set(execution.filter((r) => r.event === "log.header").map((r) => r.pid))
     .size,

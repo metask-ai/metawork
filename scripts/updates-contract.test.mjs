@@ -114,6 +114,14 @@ test("updates client submits only explicit fixed intent and expected release ver
   assert.equal((await client.checkUpdates()).outcome, "accepted");
   assert.equal((await client.openUpdateDownload("0.2.10")).outcome, "accepted");
   assert.equal((await client.openUpdateWebsite()).outcome, "opened");
+  assert.equal(
+    (await client.prepareUpdateInstall("0.2.10")).outcome,
+    "accepted",
+  );
+  assert.equal(
+    (await client.restartToInstallUpdate("0.2.10")).outcome,
+    "accepted",
+  );
   assert.deepEqual(calls, [
     { command: "metawork.updates.check", payload: {} },
     {
@@ -121,5 +129,13 @@ test("updates client submits only explicit fixed intent and expected release ver
       payload: { expectedVersion: "0.2.10" },
     },
     { command: "metawork.updates.openWebsite", payload: {} },
+    {
+      command: "metawork.updates.prepareInstall",
+      payload: { expectedVersion: "0.2.10" },
+    },
+    {
+      command: "metawork.updates.restartToInstall",
+      payload: { expectedVersion: "0.2.10" },
+    },
   ]);
 });

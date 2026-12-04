@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 
-type UpdateAction = "check" | "download" | "website";
+type UpdateAction = "check" | "download" | "install" | "restart" | "website";
 
 export type UpdateControls = {
   disabled: boolean;
   generation: string;
   check: () => Promise<boolean>;
   download: (expectedVersion: string) => Promise<boolean>;
+  install: (expectedVersion: string) => Promise<boolean>;
+  restart: (expectedVersion: string) => Promise<boolean>;
   website: () => Promise<boolean>;
 };
 
@@ -46,7 +48,7 @@ export function useUpdateActions(
   ) {
     if (inFlight.current || updateControls.disabled) return;
     const version = updates.latestVersion;
-    if (action === "download" && version === null) return;
+    if (action !== "check" && action !== "website" && version === null) return;
     const current = ++request.current;
     inFlight.current = true;
     setLastAction(action);
@@ -58,7 +60,11 @@ export function useUpdateActions(
           ? await updateControls.check()
           : action === "download"
             ? await updateControls.download(version!)
-            : await openWebsite();
+            : action === "install"
+              ? await updateControls.install(version!)
+              : action === "restart"
+                ? await updateControls.restart(version!)
+                : await openWebsite();
       if (request.current === current && !accepted)
         setActionError(action === "website" ? "browser" : "unavailable");
     } catch {
@@ -72,7 +78,11 @@ export function useUpdateActions(
   }
 
   const preparing = updates.downloadState === "checking";
-  const busy = updateControls.disabled || pending !== null || preparing;
+  const installing =
+    updates.installState === "downloading" ||
+    updates.installState === "launching";
+  const busy =
+    updateControls.disabled || pending !== null || preparing || installing;
   const checking = updates.checkState === "checking" || pending === "check";
   const checkDisabled =
     busy || checking || updates.checkState === "unavailable";
@@ -103,6 +113,27 @@ export function useUpdateActions(
         break;
       default:
         errorMessage = t("updates.download_unavailable");
+    }
+  }
+  if (
+    updates.installState === "failed" &&
+    (!actionError || actionError === "unavailable")
+  ) {
+    switch (updates.installError) {
+      case "verification_failed":
+        errorMessage = t("updates.install_verification_failed");
+        break;
+      case "stale_version":
+        errorMessage = t("updates.version_changed");
+        break;
+      case "launch_failed":
+        errorMessage = t("updates.install_launch_failed");
+        break;
+      case "storage":
+        errorMessage = t("updates.install_storage_failed");
+        break;
+      default:
+        errorMessage = t("updates.install_download_failed");
     }
   }
   return {

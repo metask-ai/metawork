@@ -465,7 +465,13 @@ const server = createServer(async (request, response) => {
       schema: declaration?.input_schema,
       results: images.length ? "[image result verified]" : results,
     });
-    if (mode === "vision-usage-empty" || mode === "vision-usage-partial") {
+    if (
+      [
+        "vision-service-failed",
+        "vision-usage-empty",
+        "vision-usage-partial",
+      ].includes(mode)
+    ) {
       response.writeHead(200, { "content-type": "text/event-stream" });
       if (!results.length)
         return response.end(
@@ -475,7 +481,13 @@ const server = createServer(async (request, response) => {
         );
       const [result] = results;
       const body = JSON.parse(result.content);
-      if (mode === "vision-usage-empty") {
+      if (mode === "vision-service-failed") {
+        if (
+          !result.is_error ||
+          JSON.parse(body.error.detail).status !== "service_failed"
+        )
+          throw Error("expected the typed vision service failure");
+      } else if (mode === "vision-usage-empty") {
         if (
           !result.is_error ||
           JSON.parse(body.error.detail).status !== "output_limit"

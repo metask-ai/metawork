@@ -44,6 +44,8 @@ const agent_link = @import("metawork_agent_link");
 const event_pump = @import("event_pump");
 const app_stores = @import("app/stores.zig");
 const app_window = @import("app/window.zig");
+const builtin = @import("builtin");
+const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
 const update_http = @import("app/update_http_transport.zig");
@@ -218,6 +220,7 @@ const App = struct {
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
+    installer_directory: []const u8 = "",
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
@@ -470,9 +473,11 @@ const App = struct {
                 .management = control_storage.updateManagement(),
                 .transport = self.update_transport.?.transport(),
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller },
+                .installer_directory = self.installer_directory,
             };
             self.updates.?.start(product_identity.automatic_update_checks);
-            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload });
+            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
 
             // The MetaTeam inbox reads through the installed MetaTeam MCP
             // connection's device key, which never leaves this coordinator.
@@ -522,6 +527,27 @@ const App = struct {
     fn requestUpdateDownload(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestDownload(expected_version) else .unavailable;
+    }
+    fn requestUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.requestInstall(expected_version) else .unavailable;
+    }
+    fn requestUpdateRestart(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.requestRestart(expected_version) else .unavailable;
+    }
+    fn launchUpdateInstaller(context: ?*anyopaque, path: []const u8) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        if (builtin.os.tag != .windows) return error.Unsupported;
+        _ = try process_spawn.spawn(self.io, .{
+            .argv = &.{ path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        self.exit_reason = .user_quit;
+        if (self.single_instance) |coordinator| coordinator.stopIngress();
+        try self.platform.requestExplicitQuit();
     }
     fn openUpdateWebsite(context: *anyopaque) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -873,7 +899,7 @@ const App = struct {
                         range.spawned_unix_ms,
                         &summary_storage,
                     );
-                    if (summary.len != 0) std.log.scoped(.metawork).warn("execution fault report bytes={d}", .{summary.len});
+                    if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
                 }
                 control.abandonSessionsInRouteRange(range.first, range.end);
                 control.expireMcpCatalog();
@@ -911,6 +937,7 @@ fn createAgentRuntime(
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
+        .log_sink = logging.sink(),
         .max_sessions = 50,
         .mcp_input = mcp_input,
         .max_ui_request_bytes = pending_ui_json_capacity,
@@ -962,7 +989,8 @@ comptime {
 /// The execution process: the Agent Runtime, served over the link to the
 /// window that started it. Never returns.
 fn runExecutionHalf(init: std.process.Init) noreturn {
-    logging.installExecution(init);
+    const floor = execution_host.sessionFloor(init.minimal.args, init.gpa);
+    logging.installExecution(init, execution_host.processNumber(floor));
     const Factory = struct {
         io: std.Io,
         floor: u64,
@@ -970,10 +998,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch |failure| {
-                std.log.scoped(.metawork).err("execution half cannot create the Agent Runtime: {s}", .{@errorName(failure)});
-                return null;
-            };
+            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -981,7 +1006,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         fn shutdown(context: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.runtime.?.shutdown() catch |failure|
-                std.log.scoped(.metawork).warn("execution half Agent Runtime shutdown: {s}", .{@errorName(failure)});
+                logging.warn(.@"agent.runtime_shutdown_failed", .{ .origin = .internal, .reason = failure });
         }
     };
     // The window passes its data root, which it alone resolved and holds the
@@ -993,16 +1018,17 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             .data_root = data_root,
             .identity = fault_identity,
         }) catch |failure| {
-            std.log.scoped(.metawork).warn("execution process fault capture unavailable: {s}", .{@errorName(failure)});
+            logging.warn(.@"execution.fault_capture_unavailable", .{ .origin = .environment, .reason = failure });
             break :installed false;
         };
         break :installed true;
     } else false;
     var factory: Factory = .{
         .io = init.io,
-        .floor = execution_host.sessionFloor(init.minimal.args, init.gpa),
+        .floor = floor,
     };
     const options: execution_server.Options = .{
+        .log_sink = logging.sink(),
         .factory = .{ .context = &factory, .create_fn = Factory.create },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
     };
@@ -1166,6 +1192,7 @@ pub fn run(init: std.process.Init) !void {
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
         .logging = launch,
+        .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
     });
@@ -1194,6 +1221,9 @@ pub fn run(init: std.process.Init) !void {
     stores_state.init(init.io, std.heap.c_allocator, &paths_state);
     defer stores_state.deinit();
     app.inbox_directory = paths_state.dataDir();
+    const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
+    defer std.heap.c_allocator.free(installer_directory);
+    app.installer_directory = installer_directory;
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before

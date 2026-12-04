@@ -421,6 +421,17 @@ export const zhCN: Record<MessageId, string> = {
   "updates.action_unavailable": "暂时无法执行此操作，请查看当前状态后重试。",
   "updates.command_unknown": "无法确认操作结果，请查看当前状态或浏览器后再试。",
   "updates.website": "官网下载",
+  "updates.install": "下载并安装",
+  "updates.restart_to_install": "重启以更新",
+  "updates.installing_download": "正在后台下载新版…",
+  "updates.install_ready":
+    "新版已下载并通过校验。重启后完成更新，正在运行的任务会中断。",
+  "updates.install_launching": "正在重启以完成更新…",
+  "updates.install_download_failed": "新版下载失败，请重试或前往官网下载。",
+  "updates.install_verification_failed":
+    "下载的安装包未通过校验，已丢弃。请重试或前往官网下载。",
+  "updates.install_storage_failed": "无法保存安装包，请检查磁盘空间后重试。",
+  "updates.install_launch_failed": "无法启动安装程序，请重试或前往官网下载。",
   "updates.diagnostics": "检查详情",
   "updates.diagnostic_line": "阶段：{phase} · 原因：{cause} · 耗时：{elapsed}",
   "updates.phase.admission": "开始请求",

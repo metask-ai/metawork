@@ -186,6 +186,8 @@ pub const UpdatesHost = struct {
     download_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
     website_fn: *const fn (*anyopaque) bool,
     cancel_fn: *const fn (*anyopaque) void,
+    install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
+    restart_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
 };
 
 /// Application-owned MetaTeam inbox effects. The coordinator answers the
@@ -532,6 +534,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.updates_check, .function = checkUpdates },
             .{ .name = commands.updates_open_download, .function = openUpdateDownload },
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
+            .{ .name = commands.updates_prepare_install, .function = prepareUpdateInstall },
+            .{ .name = commands.updates_restart_to_install, .function = restartToInstallUpdate },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
@@ -1202,6 +1206,30 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         _ = try update.Version.parse(parsed.value.expectedVersion);
         const result: update.CommandOutcome = if (self.updates_host) |host| host.download_fn(host.context, parsed.value.expectedVersion) else .unavailable;
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
+    }
+
+    fn prepareUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.installCommand(invocation, output, .prepare);
+    }
+
+    fn restartToInstallUpdate(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.installCommand(invocation, output, .restart);
+    }
+
+    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, restart }) anyerror![]const u8 {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.UpdateDownload, invocation.request.payload);
+        defer parsed.deinit();
+        _ = try update.Version.parse(parsed.value.expectedVersion);
+        const result: update.CommandOutcome = if (self.updates_host) |host| switch (step) {
+            .prepare => host.install_fn(host.context, parsed.value.expectedVersion),
+            .restart => host.restart_fn(host.context, parsed.value.expectedVersion),
+        } else .unavailable;
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
     }
 
@@ -9061,7 +9089,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .refresh_catalog_fn = Harness.refreshModels,
         .reset_store_fn = Harness.resetModels,
     });
-    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate });
+    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
@@ -9287,6 +9315,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
         "{\"id\":\"update-url\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"url\":\"https://evil.test\"}}",
         "{\"id\":\"update-invalid\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"latest\"}}",
         "{\"id\":\"update-website-extra\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{\"url\":\"https://evil.test\"}}",
+        "{\"id\":\"update-install-path\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"path\":\"C:\\\\evil.exe\"}}",
+        "{\"id\":\"update-restart-invalid\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"latest\"}}",
     }) |request| {
         const denied = native_dispatcher.dispatch(request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, denied, "\"handler_failed\"") != null);
@@ -9297,13 +9327,15 @@ test "Dispatcher validates authority before domain calls and preserves committed
     for ([_][]const u8{
         "{\"id\":\"update-check\",\"command\":\"metawork.updates.check\",\"payload\":{}}",
         "{\"id\":\"update-download\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
+        "{\"id\":\"update-install\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
+        "{\"id\":\"update-restart\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
     }) |request| {
         const accepted = native_dispatcher.dispatch(request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, accepted, "\"outcome\":\"accepted\"") != null);
     }
     const website = native_dispatcher.dispatch("{\"id\":\"update-website\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
     try std.testing.expect(std.mem.indexOf(u8, website, "\"outcome\":\"opened\"") != null);
-    try std.testing.expectEqual(@as(usize, 3), harness.update_calls);
+    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
 
     // Inbox commands carry identities only: a binding, a request, a member
     // or a task. Anything else in the payload is refused before the Host.
@@ -9464,7 +9496,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     try std.testing.expectEqual(inbox_breaks + 1, harness.inbox_cancels);
     const disconnected_update = native_dispatcher.dispatch("{\"id\":\"update-after-disconnect\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
     try std.testing.expect(std.mem.indexOf(u8, disconnected_update, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(@as(usize, 3), harness.update_calls);
+    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
     _ = native_dispatcher.dispatch("{\"id\":\"update-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
     for ([_][]const u8{
         "{\"id\":\"open-https\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com/a?q=1#result\"}}",
