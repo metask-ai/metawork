@@ -6593,10 +6593,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceCapacity,
             error.SessionCapacity,
             error.RunCapacity,
-            error.RunGenerationExhausted,
-            error.ProjectionCapacity,
-            error.QueueFull,
-            error.OutOfMemory,
             error.ScheduleTimerUnavailable,
             error.WorkspaceUnavailable,
             error.InvalidWorkspace,
@@ -6604,8 +6600,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceIdentityUntrusted,
             error.WorkspaceRemovalInProgress,
             error.ScheduledTaskPersistenceUnavailable,
-            error.ScheduledTaskPersistenceFailed,
-            error.TaskPersistenceFailed,
             error.ScheduledTaskEpochMismatch,
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,
@@ -10590,6 +10584,21 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    for ([_]anyerror{
+        error.OutOfMemory,
+        error.QueueFull,
+        error.ProjectionCapacity,
+        error.RunGenerationExhausted,
+        error.TaskPersistenceFailed,
+        error.ScheduledTaskPersistenceFailed,
+    }) |err| {
+        try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(run_now, err));
+    }
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(run_now, error.TaskBusy));
 }
 
 test "Scheduled Task Bridge admits calendars and preserves epoch protection" {

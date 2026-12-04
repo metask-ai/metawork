@@ -100,6 +100,7 @@ pub fn build(b: *std.Build) void {
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     log_step.dependOn(&engine_tests.step);
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics" } })).step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
         .target = test_modules.app.resolved_target,
