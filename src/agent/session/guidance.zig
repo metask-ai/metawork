@@ -1,10 +1,7 @@
-//! Host behavior guidance: constraints on the commands the model writes and on
-//! the results it hands over. Added as `host:` sections, never replacing a
-//! kernel section, so upstream wording stays upstream's to change. Only some
-//! sections are platform-conditional. Borrowed ABI views are comptime constants
-//! and outlive every synchronous call.
+//! Host guidance normally adds sections. The main Session's progress rules
+//! conflict with the kernel's, so MetaWork maintains that replacement in place.
+//! Platform-specific command guidance is selected before profile assembly.
 const std = @import("std");
-const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const wire = sdk.types;
 
@@ -79,14 +76,25 @@ const outputs_text =
 pub const final_reply_id = "host:final-reply";
 pub const final_reply_order: i64 = 2150;
 
+const progress_text =
+    \\# Keeping the user informed
+    \\- Before your first tool call, say in one sentence how you will approach the task: what you will do first and the rough steps after it. This is not the preamble the brevity rules ask you to skip, and it is not a restatement of the user's request.
+    \\- When a stage ends (inputs read, about to start changing things, result verified), say in one or two sentences where things stand, what you found, and what comes next. Before you start changing things, say what you will change.
+    \\- In a long stage, when you find something that changes how you will proceed, say so then rather than at the end of the stage.
+    \\- Do not narrate individual tool calls; the interface shows which tool is running.
+    \\- Never include private reasoning.
+    \\These rules take precedence over the brevity rules above.
+;
+
 const common_sections = [_]wire.PromptSectionV1{
-    addition(global_instructions_id, global_instructions_order, global_instructions_text),
-    addition(outputs_id, outputs_order, outputs_text),
-    addition(final_reply_id, final_reply_order, "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings. Do not reply with just 'Done'."),
+    edit(wire.PROMPT_OP_ADD, global_instructions_id, global_instructions_order, global_instructions_text),
+    edit(wire.PROMPT_OP_ADD, outputs_id, outputs_order, outputs_text),
+    edit(wire.PROMPT_OP_ADD, final_reply_id, final_reply_order, "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings. Do not reply with just 'Done'."),
+    edit(wire.PROMPT_OP_REPLACE, "metacodes:progress", 0, progress_text),
 };
 
 const windows_sections = [_]wire.PromptSectionV1{
-    addition(windows_downloads_id, windows_downloads_order, windows_downloads_text),
+    edit(wire.PROMPT_OP_ADD, windows_downloads_id, windows_downloads_order, windows_downloads_text),
 } ++ common_sections;
 
 /// The host platform decides the command guidance, because it is about the
@@ -101,25 +109,22 @@ pub fn sectionsFor(os: std.Target.Os.Tag) []const wire.PromptSectionV1 {
     };
 }
 
-pub const sections = sectionsFor(builtin.target.os.tag);
-
-fn addition(id: []const u8, order: i64, text: []const u8) wire.PromptSectionV1 {
+fn edit(op: u32, id: []const u8, order: i64, text: []const u8) wire.PromptSectionV1 {
     var value = std.mem.zeroes(wire.PromptSectionV1);
     value.struct_size = @sizeOf(wire.PromptSectionV1);
-    value.op_code = wire.PROMPT_OP_ADD;
+    value.op_code = op;
     value.id = sdk.bytesView(id);
     value.order = order;
     value.text = sdk.bytesView(text);
     return value;
 }
 
-fn expectWellFormed(section: wire.PromptSectionV1, id: []const u8, order: i64) ![]const u8 {
-    try std.testing.expectEqual(wire.PROMPT_OP_ADD, section.op_code);
+fn expectWellFormed(op: u32, section: wire.PromptSectionV1, id: []const u8, order: i64) ![]const u8 {
+    try std.testing.expectEqual(op, section.op_code);
     try std.testing.expectEqual(order, section.order);
     try std.testing.expectEqual(@as(u32, 0), section.interpolate);
     const actual_id = try sdk.borrowedBytes(section.id);
     try std.testing.expectEqualStrings(id, actual_id);
-    try std.testing.expect(std.mem.startsWith(u8, actual_id, "host:"));
     const text = try sdk.borrowedBytes(section.text);
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
     try std.testing.expect(text.len <= wire.MAX_PROMPT_SECTION_TEXT_BYTES_V1);
@@ -130,8 +135,8 @@ fn expectWellFormed(section: wire.PromptSectionV1, id: []const u8, order: i64) !
 
 test "only Windows carries the download constraints, and they stay well-formed ADD sections" {
     const windows = sectionsFor(.windows);
-    try std.testing.expectEqual(@as(usize, 4), windows.len);
-    const text = try expectWellFormed(windows[0], windows_downloads_id, windows_downloads_order);
+    try std.testing.expectEqual(@as(usize, 5), windows.len);
+    const text = try expectWellFormed(wire.PROMPT_OP_ADD, windows[0], windows_downloads_id, windows_downloads_order);
     // The three constraints the Windows interception evidence asks for.
     try std.testing.expect(std.mem.indexOf(u8, text, "curl.exe") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "-UseBasicParsing") != null);
@@ -151,8 +156,10 @@ test "only Windows carries the download constraints, and they stay well-formed A
 test "every platform carries the result guidance after the download constraints" {
     for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
         const list = sectionsFor(os);
-        try std.testing.expectEqual(@as(usize, if (os == .windows) 4 else 3), list.len);
-        const instructions = try expectWellFormed(list[list.len - 3], global_instructions_id, global_instructions_order);
+        try std.testing.expectEqual(@as(usize, if (os == .windows) 5 else 4), list.len);
+        const progress = try expectWellFormed(wire.PROMPT_OP_REPLACE, list[list.len - 1], "metacodes:progress", 0);
+        try std.testing.expectEqualStrings(progress_text, progress);
+        const instructions = try expectWellFormed(wire.PROMPT_OP_ADD, list[list.len - 4], global_instructions_id, global_instructions_order);
         for ([_][]const u8{
             "~/.metawork/AGENTS.md",
             "Settings → Global instructions",
@@ -168,7 +175,7 @@ test "every platform carries the result guidance after the download constraints"
         for ([_][]const u8{ "page alone", "Save rules only when", "Settings editor for saving", "general file or shell tools" }) |retired|
             try std.testing.expect(std.mem.indexOf(u8, instructions, retired) == null);
         // Windows renders the download constraints first. The final reply guidance follows outputs.
-        const text = try expectWellFormed(list[list.len - 2], outputs_id, outputs_order);
+        const text = try expectWellFormed(wire.PROMPT_OP_ADD, list[list.len - 3], outputs_id, outputs_order);
         for ([_][]const u8{
             "DeliverFile",
             "has to open",

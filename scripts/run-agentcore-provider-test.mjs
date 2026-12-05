@@ -359,7 +359,8 @@ function assertHostIdentity(payload, child) {
   if (!child) {
     const efficiency = prompt.indexOf("# Output efficiency");
     const finalReply = prompt.indexOf("Process updates may be folded.");
-    const progress = prompt.indexOf("# Progress updates on longer tasks");
+    const progress = prompt.indexOf("# Keeping the user informed");
+    assert.ok(!prompt.includes("Never for single-step tasks"));
     assert.ok(
       efficiency >= 0 && efficiency < finalReply && finalReply < progress,
       "Final reply guidance must follow output efficiency before the next kernel section",

@@ -5966,9 +5966,9 @@ test "Session creation OOM leaves Runtime reusable and credential process-only" 
 fn expectMetaWorkProfile(profile: fixture.FakePromptProfile) !void {
     // Identity replacements first, then the host additions: the download
     // constraints on Windows builds, then the global instructions guidance and
-    // the result guidance on every build.
+    // the result guidance and progress replacement on every build.
     const downloads: usize = if (builtin.target.os.tag == .windows) 1 else 0;
-    try std.testing.expectEqual(@as(usize, 2) + downloads + 3, profile.count);
+    try std.testing.expectEqual(@as(usize, 2) + downloads + 4, profile.count);
     try std.testing.expectEqualStrings("metacodes:identity", profile.sectionId(0));
     try std.testing.expectEqualStrings("metacodes:subagent", profile.sectionId(1));
     for (0..2) |i| {
@@ -6002,6 +6002,11 @@ fn expectMetaWorkProfile(profile: fixture.FakePromptProfile) !void {
     try std.testing.expect(std.mem.indexOf(u8, profile.sectionText(instructions), "~/.metawork/AGENTS.md") != null);
     // The file delivery and final reply guidance are shared by every platform.
     const outputs = instructions + 1;
+    const progress = outputs + 2;
+    try std.testing.expectEqualStrings("metacodes:progress", profile.sectionId(progress));
+    try std.testing.expectEqual(wire.PROMPT_OP_REPLACE, profile.ops[progress]);
+    try std.testing.expectEqual(@as(i64, 0), profile.orders[progress]);
+    try std.testing.expect(std.mem.startsWith(u8, profile.sectionText(progress), "# Keeping the user informed"));
     try std.testing.expectEqualStrings("host:final-reply", profile.sectionId(outputs + 1));
     try std.testing.expectEqualStrings("host:outputs", profile.sectionId(outputs));
     try std.testing.expectEqual(wire.PROMPT_OP_ADD, profile.ops[outputs]);

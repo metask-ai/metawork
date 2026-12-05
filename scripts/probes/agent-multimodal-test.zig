@@ -385,6 +385,7 @@ fn validateManifest(manifest: anytype, child: bool) !void {
     // the declared order value.
     var using_tools_index: ?usize = null;
     var output_efficiency_index: ?usize = null;
+    var progress_index: ?usize = null;
     var final_reply_index: ?usize = null;
     var downloads_index: ?usize = null;
     var outputs_index: ?usize = null;
@@ -409,6 +410,10 @@ fn validateManifest(manifest: anytype, child: bool) !void {
         if (std.mem.eql(u8, section.id, "metacodes:safety-policy")) safety_seen = section.class == .locked and section.origin == .kernel;
         if (std.mem.eql(u8, section.id, "metacodes:system")) system_seen = section.class == .locked and section.origin == .kernel;
         if (std.mem.eql(u8, section.id, "metacodes:output-efficiency")) output_efficiency_index = index;
+        if (std.mem.eql(u8, section.id, "metacodes:progress")) {
+            if (child or section.origin != .host or section.order != 2200) return error.InvalidPromptManifest;
+            progress_index = index;
+        }
         if (std.mem.eql(u8, section.id, "host:final-reply") and section.origin == .host) final_reply_index = index;
         if (std.mem.eql(u8, section.id, "metacodes:using-tools")) using_tools_index = index;
         if (std.mem.eql(u8, section.id, "host:windows-downloads")) {
@@ -422,8 +427,12 @@ fn validateManifest(manifest: anytype, child: bool) !void {
             outputs_index = index;
         }
     }
-    if (!child and (output_efficiency_index == null or final_reply_index == null or final_reply_index.? != output_efficiency_index.? + 1))
-        return error.InvalidPromptManifest;
+    if (!child) {
+        const efficiency = output_efficiency_index orelse return error.InvalidPromptManifest;
+        const final_reply = final_reply_index orelse return error.InvalidPromptManifest;
+        const progress = progress_index orelse return error.InvalidPromptManifest;
+        if (final_reply != efficiency + 1 or progress <= final_reply) return error.InvalidPromptManifest;
+    }
     if (!identity_seen or !env_seen or (!child and (!safety_seen or !system_seen))) return error.InvalidPromptManifest;
     // Present exactly on the platform whose shell the constraints describe.
     if ((builtin.target.os.tag == .windows) != (downloads_index != null)) return error.InvalidPromptManifest;
