@@ -3638,6 +3638,16 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
+test("product logging uses registered events", () => {
+  const scoped = /\bscoped\s*\(\s*\.\s*metawork\s*\)/;
+  for (const path of zigFiles("src/")) {
+    assert.ok(
+      !scoped.test(read(path)),
+      `${path} uses the retired metawork log scope`,
+    );
+  }
+});
+
 test("only Application adapts raw legacy fields into the logging sink", () => {
   const owner = "src/app/logging.zig";
   const files = [...zigFiles("src/"), ...zigFiles("tests/")];
