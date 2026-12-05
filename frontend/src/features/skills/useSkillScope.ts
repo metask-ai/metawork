@@ -1,0 +1,95 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { BridgeClient } from "../../bridge/client.ts";
+import type {
+  SkillCatalogView,
+  SkillReader,
+  SkillReadScope,
+  SkillScopeView,
+  WorkspaceView,
+} from "../../bridge/contracts.ts";
+
+const unavailableCatalog: SkillCatalogView = {
+  availability: "unavailable",
+  redacted: false,
+  revision: null,
+  selectionRevision: null,
+  skills: [],
+  issues: [],
+};
+const loadingCatalog: SkillCatalogView = {
+  ...unavailableCatalog,
+  availability: "loading",
+};
+
+export function useSkillScope(
+  client: BridgeClient,
+  reader: SkillReader,
+  generation: string,
+  securityEpoch: string,
+  revision: string,
+  active: boolean,
+  workspace?: WorkspaceView,
+) {
+  const id = workspace?.id;
+  const epoch = workspace?.epoch;
+  const target = useMemo<SkillReadScope | null>(
+    () =>
+      active
+        ? id && epoch
+          ? { kind: "project", workspaceId: id, workspaceEpoch: epoch }
+          : { kind: "personal" }
+        : null,
+    [active, id, epoch],
+  );
+  const audience = useMemo(
+    () => ({ target, generation, securityEpoch }),
+    [target, generation, securityEpoch],
+  );
+  const [result, setResult] = useState<{
+    audience: typeof audience;
+    view: SkillScopeView | null;
+  } | null>(null);
+  const refresh = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const { target, generation, securityEpoch } = audience;
+    setResult(null);
+    if (!target) return;
+    let attached = true;
+    let reading = false;
+    let dirty = false;
+    async function pull() {
+      dirty = true;
+      if (reading) return;
+      reading = true;
+      while (attached && dirty) {
+        dirty = false;
+        const view = await client
+          .readSkillScope(generation, securityEpoch, reader, target)
+          .catch(() => null);
+        if (attached) setResult({ audience, view });
+      }
+      reading = false;
+    }
+    refresh.current = () => {
+      void pull();
+    };
+    return () => {
+      attached = false;
+      refresh.current = null;
+      void client
+        .readSkillScope(generation, securityEpoch, reader, null)
+        .catch(() => {});
+    };
+  }, [client, reader, audience]);
+  useEffect(() => {
+    refresh.current?.();
+  }, [client, reader, audience, revision]);
+  const current = result?.audience === audience ? result : null;
+  return {
+    target,
+    view: current?.view ?? null,
+    catalog:
+      current?.view?.catalog ??
+      (target && !current ? loadingCatalog : unavailableCatalog),
+  };
+}

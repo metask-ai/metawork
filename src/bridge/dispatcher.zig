@@ -547,6 +547,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_automatic_workspace_root, .function = retryAutomaticWorkspaceRoot },
             .{ .name = commands.read_global_instructions, .function = readGlobalInstructions },
             .{ .name = commands.save_global_instructions, .function = saveGlobalInstructions },
+            .{ .name = commands.read_skill_scope, .function = readSkillScope },
             .{ .name = commands.refresh_workspace_skill_catalog, .function = refreshWorkspaceSkillCatalog },
             .{ .name = commands.refresh_skill_catalog, .function = refreshSkillCatalog },
             .{ .name = commands.set_skill_enabled, .function = setSkillEnabled },
@@ -705,6 +706,7 @@ pub const Dispatcher = struct {
     }
 
     pub fn detachProductControl(self: *Dispatcher) void {
+        if (self.control) |control| control.clearSkillReaders();
         if (self.control) |control| control.cancelSnapshot();
         self.mcp_management_host = null;
         self.control = null;
@@ -728,6 +730,7 @@ pub const Dispatcher = struct {
     }
 
     fn disconnectDelivery(self: *Dispatcher) void {
+        if (self.control) |control| control.clearSkillReaders();
         if (self.delivery.connectedGeneration()) |generation|
             self.recordDisconnect(generation, self.delivery.connectedWindow().?);
         self.delivery.breakConnection(self.transport());
@@ -986,6 +989,7 @@ pub const Dispatcher = struct {
         self.settleDialogs();
         self.cancelFileActionConnection();
         const previous = self.delivery.connectedGeneration();
+        if (self.control) |control| control.clearSkillReaders();
         const generation = try self.delivery.connect(invocation.source.window_id, self.transport());
         if (previous) |old| self.recordDisconnect(old, invocation.source.window_id);
         self.deliverNotificationTask() catch {};
@@ -4882,6 +4886,34 @@ pub const Dispatcher = struct {
             "{{\"taskId\":\"{d}\",\"operationId\":\"{d}\",\"cancelRequested\":true}}",
             .{ task_id, operation_id },
         );
+    }
+
+    fn readSkillScope(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        const Payload = struct {
+            generation: []const u8,
+            securityEpoch: []const u8,
+            reader: product_control.Runtime.SkillReader,
+            scope: enum { personal, workspace, closed },
+            workspaceId: ?[]const u8,
+            expectedWorkspaceEpoch: ?[]const u8,
+        };
+        var parsed = try handlers.parsePayload(Payload, invocation.request.payload);
+        defer parsed.deinit();
+        const p = parsed.value;
+        try self.delivery.validateConnection(try handlers.parseWireId(p.generation), invocation.source.window_id);
+        const control = try self.requireProductControl();
+        const epoch = try handlers.parseWireId(p.securityEpoch);
+        if (epoch == 0 or epoch != control.projectionSecurityEpoch()) return error.InvalidBridgePayload;
+        if ((p.scope == .workspace) != (p.workspaceId != null) or (p.workspaceId == null) != (p.expectedWorkspaceEpoch == null)) return error.InvalidBridgePayload;
+        return control.readSkillScope(p.reader, switch (p.scope) {
+            .closed => null,
+            .personal => .personal,
+            .workspace => .{ .project = .{ .workspace_id = try handlers.parseWireId(p.workspaceId.?), .workspace_epoch = try handlers.parseWireId(p.expectedWorkspaceEpoch.?) } },
+        }, output);
     }
 
     fn refreshWorkspaceSkillCatalog(
@@ -10740,6 +10772,20 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     defer std.testing.allocator.free(response);
     const connected = native.dispatch("{\"id\":\"c\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, response);
     try std.testing.expect(std.mem.indexOf(u8, connected, "\"accepted\":true") != null);
+    var scope_request: [384]u8 = undefined;
+    for ([_][]const u8{ "personal", "closed" }) |scope| {
+        const request = try std.fmt.bufPrint(&scope_request, "{{\"id\":\"skills\",\"command\":\"metawork.skills.readScope\",\"payload\":{{\"reader\":\"management\",\"scope\":\"{s}\",\"generation\":\"{d}\",\"securityEpoch\":\"{d}\",\"workspaceId\":null,\"expectedWorkspaceEpoch\":null}}}}", .{ scope, dispatcher.delivery.connectedGeneration().?, control.projectionSecurityEpoch() });
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(request, source, response), .{});
+        defer parsed.deinit();
+        const value = parsed.value.object.get("result") orelse return error.MissingScopedSkillResponse;
+        if (std.mem.eql(u8, scope, "closed")) {
+            try std.testing.expect(value == .null);
+        } else {
+            try std.testing.expect(value.object.contains("catalog"));
+            try std.testing.expect(value.object.contains("sourceDiscovery"));
+            try std.testing.expect(value.object.get("management").?.object.contains("assets"));
+        }
+    }
     const begin = "{\"id\":\"s\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
     var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(begin, source, response), .{});
     defer descriptor.deinit();

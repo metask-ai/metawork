@@ -1768,6 +1768,10 @@ const WorkspaceSkillQueryProbe = struct {
     }
 };
 
+fn chooseWorkspaceSkills(workbench: *product_control.Runtime, id: u64) !void {
+    _ = try workbench.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } });
+}
+
 fn settleWorkspaceSkillQueries(workbench: *product_control.Runtime, id: u64) !void {
     for (0..5_000) |_| {
         workbench.syncLifecycle();
@@ -1795,16 +1799,18 @@ fn expectWorkspaceSkillProjection(workbench: *product_control.Runtime, id: u64, 
     defer parsed.deinit();
     for (parsed.value.object.get("workspaces").?.array.items) |workspace| {
         if (try std.fmt.parseInt(u64, workspace.object.get("id").?.string, 10) != id) continue;
-        try std.testing.expectEqual(present, workspace.object.get("skillSourceDiscovery").? != .null);
+        try std.testing.expect(!workspace.object.contains("skillSourceDiscovery"));
+        try std.testing.expect(!workspace.object.contains("skillCatalog"));
         const automatic = std.mem.eql(u8, "automatic", workspace.object.get("kind").?.string);
-        if (!automatic and !present) {
-            const catalog = workspace.object.get("skillCatalog").?;
-            try std.testing.expectEqualStrings("unavailable", catalog.object.get("availability").?.string);
-            try std.testing.expect(!catalog.object.get("redacted").?.bool);
-            try std.testing.expect(catalog.object.get("revision").? == .null);
-            try std.testing.expect(catalog.object.get("selectionRevision").? == .null);
-            try std.testing.expectEqual(@as(usize, 0), catalog.object.get("skills").?.array.items.len);
-            try std.testing.expectEqual(@as(usize, 0), catalog.object.get("issues").?.array.items.len);
+        const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } };
+        if (present) {
+            var scoped_storage: [128 * 1024]u8 = undefined;
+            const result = try workbench.readSkillScope(.management, scope, &scoped_storage);
+            var scoped = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
+            defer scoped.deinit();
+            try std.testing.expect(scoped.value.object.get("sourceDiscovery").? != .null);
+        } else {
+            try std.testing.expectError(error.WorkspaceUnavailable, workbench.selectSkillScope(.management, scope));
         }
         if (automatic) {
             try std.testing.expect(!present);
@@ -1857,7 +1863,10 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     try installControlExecution(&restored);
     const authority = try restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false);
     try std.testing.expectEqualStrings(home, authority.canonical_root);
-    try restored.refreshWorkspaceCatalog(workspace_id, authority.epoch);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try probe.expectQueries(0);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_queries);
+    try chooseWorkspaceSkills(&restored, workspace_id);
     try settleWorkspaceSkillQueries(&restored, workspace_id);
     try std.testing.expect(probe.root_checks.load(.acquire) > 0);
     try std.testing.expect(probe.queries.load(.acquire) > 0);
@@ -2073,6 +2082,7 @@ test "Skill source authorization returns after close failures and checkpoint int
         probe.attach(&workbench);
         try installControlExecution(&workbench);
         const workspace_id = try workbench.openWorkspace(.{ .workspace_root = home, .trust = .explicitly_trusted });
+        try chooseWorkspaceSkills(&workbench, workspace_id);
         try settleWorkspaceSkillQueries(&workbench, workspace_id);
         try probe.expectQueries(1);
         const epoch = try workbench.workspaceEpoch(workspace_id);
@@ -2096,6 +2106,7 @@ test "Skill source authorization returns after close failures and checkpoint int
             product_task.testing.state_module.ConversationCoverage.covered,
             workbench.testTaskSlots()[0].?.durable.runs[0].?.coverage,
         );
+        try chooseWorkspaceSkills(&workbench, workspace_id);
         try settleWorkspaceSkillQueries(&workbench, workspace_id);
         try probe.expectQueries(if (immediate_failure) 3 else 2);
         try expectWorkspaceSkillProjection(&workbench, workspace_id, true);
@@ -3910,6 +3921,7 @@ fn waitCatalogReady(
     workbench: *product_control.Runtime,
     workspace_id: u64,
 ) !product_control.CatalogProjection {
+    try chooseWorkspaceSkills(workbench, workspace_id);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const projection = try workbench.workspaceCatalog(workspace_id);
@@ -5731,6 +5743,7 @@ fn waitCatalogUnavailable(
     workbench: *product_control.Runtime,
     workspace_id: u64,
 ) !void {
+    try chooseWorkspaceSkills(workbench, workspace_id);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const projection = try workbench.workspaceCatalog(workspace_id);
@@ -6539,6 +6552,73 @@ test "bounded executor rejects overflow and close cancels a queued Run" {
     try running.waitRun(running_id);
     try closeSession(running, .session_close);
     try closeSession(rejected, .session_close);
+}
+
+test "scoped Skill readers share a cold query and release the last catalog lease" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement_store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.skill_enablement = .{ .file_store = &enablement_store };
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer workbench.deinit();
+    try installControlExecution(&workbench);
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&workbench);
+    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
+    const epoch = try workbench.workspaceEpoch(workspace_id);
+    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(0);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_queries);
+    var out: [256 * 1024]u8 = undefined;
+    probe.hold_queries.store(true, .release);
+    defer probe.hold_queries.store(false, .release);
+    const cold = try workbench.readSkillScope(.composer, scope, &out);
+    try std.testing.expect(std.mem.indexOf(u8, cold, "\"availability\":\"loading\"") != null);
+    _ = try workbench.readSkillScope(.management, scope, &out);
+    _ = try workbench.readSkillScope(.composer, scope, &out);
+    probe.hold_queries.store(false, .release);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(1);
+    const ready = (try workbench.selectSkillScope(.composer, scope)).?;
+    try std.testing.expect(ready.skills.len > 0);
+    _ = try workbench.selectSkillScope(.composer, null);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+    _ = try workbench.selectSkillScope(.management, null);
+    try std.testing.expectEqual(.uninitialized, (try workbench.workspaceCatalog(workspace_id)).availability);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.catalog_releases);
+    try std.testing.expectEqual(.loading, (try workbench.selectSkillScope(.composer, scope)).?.availability);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(2);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+
+    // Leave while an acquisition is still in flight. A later visit must not
+    // install that abandoned generation even when the root and epoch match.
+    _ = try workbench.selectSkillScope(.composer, null);
+    probe.hold_queries.store(true, .release);
+    _ = try workbench.selectSkillScope(.composer, scope);
+    _ = try workbench.selectSkillScope(.composer, null);
+    _ = try workbench.selectSkillScope(.composer, scope);
+    probe.hold_queries.store(false, .release);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(4);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
 }
 
 test "new accepted input does not inherit an abandoned direct Run preparation" {
@@ -7907,6 +7987,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
     defer fake_core.releaseCatalogQuery();
     try installControlExecution(&workbench);
 
+    _ = try workbench.selectSkillScope(.management, .personal);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const personal = workbench.skillCatalog();
@@ -7917,10 +7998,12 @@ test "Workspace reauthorization reschedules the latest catalog query" {
     fake_core.setCatalogPlan(.controlled);
 
     const workspace_id = try workbench.openWorkspace(productControlTaskInput());
+    try chooseWorkspaceSkills(&workbench, workspace_id);
     fake_core.waitCatalogQueryEntered();
     try workbench.removeWorkspace(workspace_id);
     const reauthorized_id = try workbench.openWorkspace(productControlTaskInput());
     try std.testing.expectEqual(workspace_id, reauthorized_id);
+    try chooseWorkspaceSkills(&workbench, workspace_id);
     try std.testing.expectEqual(
         product_control.CatalogAvailability.loading,
         (try workbench.workspaceCatalog(workspace_id)).availability,

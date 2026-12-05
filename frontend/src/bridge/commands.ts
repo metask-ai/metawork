@@ -39,6 +39,7 @@ export const commands = {
   readGlobalInstructions: "metawork.instructions.readGlobal",
   saveGlobalInstructions: "metawork.instructions.saveGlobal",
   refreshWorkspaceSkillCatalog: "metawork.workspaces.refreshSkillCatalog",
+  readSkillScope: "metawork.skills.readScope",
   refreshSkillCatalog: "metawork.skills.refreshCatalog",
   setSkillEnabled: "metawork.skills.setEnabled",
   chooseSkillImport: "metawork.skills.chooseImport",

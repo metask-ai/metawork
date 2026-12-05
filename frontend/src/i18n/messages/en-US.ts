@@ -963,7 +963,7 @@ export const enUS = {
   "mcp.confirm.delete.body":
     "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
   "mcp.confirm.delete.action": "Delete connector",
-  "skills.subtitle": "Manage your personal Skills in MetaWork.",
+  "skills.subtitle": "Manage Skills for your account or working directory.",
   "skills.import": "Import Skill",
   "skills.import.action": "Import",
   "skills.import_first": "Import your first Skill",
@@ -975,6 +975,10 @@ export const enUS = {
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
+  "skills.enablement.inherit": "Use personal setting",
+  "skills.scope_label": "Skill scope",
+  "skills.source_directory_error":
+    "Could not check the Skill directory: {reason}.",
   "skills.scope.personal": "Personal",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",

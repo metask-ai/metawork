@@ -106,7 +106,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - `Turn` 和 `Run` 通常不直接命名，用当前活动、排队、停止和结果表达。
 - 一项 Task 可以包含多次用户补充和多次执行；停止一次执行不会删除 Task。
 
-当前 Renderer 产品合同为 `metawork.renderer-bridge` 固定 revision 1：`connect`精确协商后才开放产品路径，snapshot根节点包含无 secret `capabilities`、`account`、`models`、`newTaskAdmission`、`skillCatalog`、`skillManagement`、`mcp`、`workspaces`、`scheduledTasks`与 `tasks`且不维护局部版本。Account只发布 Metask identity/authorization状态；Models 独立发布 provider catalog、起始偏好、persistence health 与 Custom Provider；Product Control 的 `newTaskAdmission` 只发布通用创建资格，精确 shape 由 [Bridge 合同](renderer-bridge-contract.md)定义。三者可以形成合法的独立状态组合：界面保留账号、模型 intent、历史 Task与恢复动作，只禁用当前选择或通用创建资格不满足的 New task 发送，模型菜单仍可恢复选择，不把 Models或 Product admission失败误报成账号失效。Workspace独立于 Task发布，durable Task不携带 Account identity、API Key元数据或 connection credential locator。快速开发阶段直接原地 hard cut合同内容，不提供临时形态兼容层或可选字段退路；任何合同类版本标识的变更都必须先得到用户显式同意。Agent内部 Session route identity不属于 Renderer产品模型。
+当前 Renderer 产品合同为 `metawork.renderer-bridge` 固定 revision 1：`connect`精确协商后才开放产品路径，snapshot根节点包含无 secret `capabilities`、`account`、`models`、`newTaskAdmission`、`skillManagement`、`mcp`、`workspaces`、`scheduledTasks`与 `tasks`且不维护局部版本。Account只发布 Metask identity/authorization状态；Models 独立发布 provider catalog、起始偏好、persistence health 与 Custom Provider；Product Control 的 `newTaskAdmission` 只发布通用创建资格，精确 shape 由 [Bridge 合同](renderer-bridge-contract.md)定义。三者可以形成合法的独立状态组合：界面保留账号、模型 intent、历史 Task与恢复动作，只禁用当前选择或通用创建资格不满足的 New task 发送，模型菜单仍可恢复选择，不把 Models或 Product admission失败误报成账号失效。Workspace独立于 Task发布，durable Task不携带 Account identity、API Key元数据或 connection credential locator。快速开发阶段直接原地 hard cut合同内容，不提供临时形态兼容层或可选字段退路；任何合同类版本标识的变更都必须先得到用户显式同意。Agent内部 Session route identity不属于 Renderer产品模型。
 
 ### 3.2 规范术语
 
@@ -277,7 +277,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 ### 5.3 Skill 中心
 
-> Capability：**当前合同**。页面消费个人 Skill 的 catalog、inventory、管理操作和用户级启用策略。项目 Skill 的发现和调用位于对应任务的 Workspace 上下文。
+> Capability：**当前合同**。页面默认显示个人 Skill，范围控件可切换到任一已授权的 Manual 工作目录。展示的目录、管理操作与启用设置对应当前范围。
 
 中央工作面沿用主界面内容底色与轻量标题。技能中心采用最大 1040 px 内容宽度，开放式双列排列；当主面板宽度小于 760 px 时改为单列。只有分组标题下保留分隔线，技能项之间用留白区分，不加卡片描边。
 三个页面的主面板负责纵向滚动，滚动条位于主面板右缘，内容列居中。
@@ -285,18 +285,18 @@ Project（可空归属；Manual Workspace 提供默认目录）
 页面与列表：
 
 - 页首右侧依次放置常驻的圆角搜索框、低强调刷新图标和中性主按钮 `Import`。导入按钮使用与连接器添加按钮相同的加号。搜索按名称、用途和调用名即时筛选，提供清空操作；窄面板将工具栏放到标题下方，搜索框占用剩余宽度。导入、重新导入或卸载成功后仍自动请求 catalog reconciliation；显式 Refresh 是恢复与外部文件变化入口；
-- 资产列表展示个人范围。搜索过滤 display name、description、invocation 和 argument name；资产计数与分组从筛选结果派生。个人目录问题独立展示，搜索时仍可见；
+- 资产列表展示当前范围。搜索过滤 display name、description、invocation 和 argument name；资产计数与分组从筛选结果派生。所选目录的问题独立展示，搜索时仍可见；
 - `pending_verification` 独立进入“等待验证”，其他资产进入「技能」分组（英文为 `Skills`）；空分组不渲染，同一资产不重复。普通技能列表不重复显示「技能」标题、计数或分组横线，直接接在类型标签下；需要处理/等待验证等实际状态分组仍保留名称和计数。目录问题在资产之前按 code 和可空 invocation 独立展示与计数，即使没有 winner/资产也保持可见；asset issueCodes 仅解释关联问题，不再重复计为目录问题。不猜测冲突双方，不提供选择 winner 或通过单 Skill 启停消除冲突的动作；
 - 技能项使用 40 px 中性圆角图标底座，名称为 14 px 常规字重，下一行显示 12 px 单行用途说明，名称与说明左侧对齐；长文本截断并可通过悬停或详情查看完整内容。需处理状态文字保持可见。由 Host 标识为内置的技能在名称旁显示带细边框的「内置」标签。可查看的技能正文在详情弹窗中展示；
-- 能精确映射到个人 catalog 的资产在行尾显示独立启用开关。catalog 或 selection 不可用、身份无法确认时，开关不可操作；
-- 打开详情的按钮与开关是并列控件。开关最小命中区为 44 × 44 px，开启时与连接器、定时任务共用绿色状态 token，关闭时使用中性边框色。控件提供文字和键盘焦点，等待 committed Snapshot 后更新。窄面板仍将开关保留在技能项右侧，状态由开关及其可访问名称表达，不重复常驻「已启用」文字；
+- 能精确映射到当前范围 catalog 的资产在行尾显示独立启用开关。catalog 或 selection 不可用、身份无法确认时，开关不可操作；
+- 打开详情的按钮与开关是并列控件。开关最小命中区为 44 × 44 px，开启时与连接器、定时任务共用绿色状态 token，关闭时使用中性边框色。控件提供文字和键盘焦点，等待已提交的策略与范围读取结果后更新。窄面板仍将开关保留在技能项右侧，状态由开关及其可访问名称表达，不重复常驻「已启用」文字；
 - Skill invocation、display name、description、argument name、文件名和用户内容不翻译；页面标题、范围、状态、动作、错误和空状态进入完整 locale catalog。
 
 目录：
 
-页面不提供兼容目录开关；个人 Skill 通过导入管理。
+页面提供当前范围的 Skill 导入操作。
 
-个人目录问题独立呈现；页首刷新以个人 catalog 为目标，失败时保留最后已提交的视图。正常根检查结果不占用常驻列表。
+当前范围的目录问题独立呈现。页首刷新以该范围的 catalog 为目标，失败时保留最后已提交的视图。正常根检查结果不占用常驻列表。
 
 详情弹窗：
 
@@ -309,7 +309,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 - 页首 `Import` 与详情菜单中的 `Re-import` 提供相同的来源选择，选择 `Choose .skill or .zip` 或 `Choose folder` 后打开对应 Host 原生 picker，再进入同款居中预览弹窗；当前产品合同尚未开放 Skill 导入拖放，因此不显示不可兑现的拖放热区，也不提供 GitHub、skills.sh、URL、市场或代理配置；Renderer 与 Native SDK UI/input 的边界以[高层架构](architecture.md#31-renderer)为准；
 - Native 选择先生成 window-bound、一次性 staged capability；Renderer 只消费 opaque preview identity。Preview 显示名称、description、`SKILL.md`、文件清单、总大小、候选 invocation 和机械安全检查结果；导出同样通过 Host 原生目录选择取得一次性目标 authority，由 Host 生成规范文件名并写入，不让 Renderer提交路径；
-- 导入和重新导入的确认区显示个人范围；
+- 导入和重新导入的确认区显示所选范围；
 - 同名目录、相同 invocation 或 external asset 都必须在确认前说明精确影响，安全默认是取消；不提供自动重命名 invocation、静默覆盖或“仍然继续”绕过失败。新增个人技能与 Host 标记的内置技能具有同一调用名时，提示个人版本安装成功后会优先于内置版本；
 - 确认显示目标调用名及新增、受管更新或未登记目录替换的精确影响。更新说明保留启用设置，替换说明保留原目录副本直至验证完成。同步提交期间显示 Working；发布后通过 Host 最近操作和资产状态显示等待验证、可用、已回滚、需恢复或结果未确认，不伪造后台进度。验证失败后的新尝试重新选择来源，不复用已消费 grant。busy 等接纳前拒绝允许显式再次确认；源/目标变化要求重新准备。传输失败同步最新状态并提示结果未确认，不自动重试。关闭、换页或断连撤销未提交准备；已发布事务继续收口。
 
@@ -822,7 +822,7 @@ Composer 输入历史只召回当前 Task 中 Host 已确认接收且可安全�
 Slash 是 Composer 的输入手势，不是 CLI 模式。空 draft 的首个非空白字符为 `/` 时，输入框上方打开与 Composer 等宽的候选面；不位于首 token 的 `/`，以及 token 内仍含 `/` 的 URL、路径和代码片段不触发。单段绝对路径与 Slash identifier 在语法上不可区分，若未命中候选则按 unknown Slash 禁止发送，用户需要补充正文语境或改写。候选只有两处真值：
 
 - `Commands` 来自 Renderer 单一 registry，只注册当前产品真实存在且适合从 Composer 发起的动作；
-- `Skills` 表示下一轮候选。已选工作目录的草稿和已有任务使用对应 Workspace current catalog。未选工作目录的新任务草稿使用 personal catalog，包含已启用的内置与个人 Skill。打开候选面时自动刷新对应范围，只有发送才创建 Task 和 Automatic Workspace。Session 已安装的执行快照不要求用户手动推进；Renderer 只消费 Host 提供的逻辑 policy key 和已授权目录，不扫描或合并来源。
+- `Skills` 表示下一轮候选。已选工作目录的草稿和已有任务使用对应 Workspace current catalog。未选工作目录的新任务草稿使用 personal catalog，包含已启用的内置与个人 Skill。离开后重新选择该目录时先显示读取中，完成后显示该目录的候选。打开候选面时自动刷新对应范围，只有发送才创建 Task 和 Automatic Workspace。Session 已安装的执行快照不要求用户手动推进；Renderer 只消费 Host 提供的逻辑 policy key 和已授权目录，不扫描或合并来源。
 
 菜单贴附于 Composer，而不是全局模态命令面板。Command 与 Skill 分组显示，中文标题为「命令」和「技能」，键盘提示放在首个分组标题同行。命令候选统一使用终端图标，技能候选统一使用拼图图标。名称省略触发字符 `/`。技能候选在宽窄面板均使用两行轻量布局：第一行显示名称优先，调用名以次要等宽小字靠右；第二行显示实际用途说明，无说明时如实提示，不生成示例或猜测能力。「＋ → 添加技能」复用同一候选内容，保留原菜单键盘操作；其下提供插头图标的「添加连接器」，点击打开「插件 → 连接器」管理页，保留当前草稿、附件及任务选择；该入口不冒充本条消息已选择或已调用连接器。高亮使用中性背景。使用确定性的大小写不敏感 prefix/substring 过滤；裸 `ArrowUp / ArrowDown` 移动，裸 `Enter` 选择当前可用候选，裸 `Escape` 或点击候选面与输入框所在容器之外会关闭菜单并保留可见文本。裸 `Tab` 只在当前候选真实可用时选择，否则关闭候选并正常移动焦点；`Shift+Tab` 关闭候选并正常反向移动焦点，`Shift+Enter` 保留换行，修饰方向键保留原生光标与选区操作。目录刷新后高亮候选失效也遵守该规则。菜单打开时 Enter 不得提交普通 Text，即使没有可用候选或带提交修饰键；IME composition 期间不打开、过滤或执行。textarea 使用 combobox 语义，候选容器使用 listbox/group/option，并同步 `aria-expanded`、`aria-controls` 与 `aria-activedescendant`。不可用 Command 保留可发现性并显示真实原因。
 

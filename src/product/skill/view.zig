@@ -57,19 +57,6 @@ pub const ScopedCatalog = struct {
     snapshot: *const catalog.Snapshot,
 };
 
-/// Callback-scoped Workspace catalog iteration. The callback returns only
-/// Product Skill scope and immutable snapshot facts, never Workspace state.
-pub const WorkspaceCatalogs = struct {
-    context: *const anyopaque,
-    slot_count: usize,
-    get_fn: *const fn (*const anyopaque, usize) ?ScopedCatalog,
-
-    fn get(self: WorkspaceCatalogs, index: usize) ?ScopedCatalog {
-        std.debug.assert(index < self.slot_count);
-        return self.get_fn(self.context, index);
-    }
-};
-
 pub const RetryAvailability = struct {
     context: *const anyopaque,
     available_fn: *const fn (*const anyopaque, management.InstallId) bool,
@@ -89,9 +76,9 @@ pub const OwnerResolver = struct {
 
 pub const ManagementInput = struct {
     state: *const state.State,
-    workspaces: WorkspaceCatalogs,
+    scope: ?management.Scope,
+    workspace_catalog: ?ScopedCatalog,
     text: TextProjection,
-    personal_source_discovery: ?state.SourceDiscoveryView,
     retry: RetryAvailability,
     owner: OwnerResolver,
     import_blocker: ?state.ImportReason = null,
@@ -216,17 +203,20 @@ pub fn writeManagementProjection(
 
     writer.writeAll(",\"importOperation\":") catch return error.SnapshotTooLarge;
     try writeImportOperation(writer, input);
-    writer.writeAll(",\"personalSourceDiscovery\":") catch return error.SnapshotTooLarge;
-    try writeSourceDiscovery(writer, .management, input.personal_source_discovery);
+    const scope = input.scope orelse {
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return;
+    };
     writer.writeAll(",\"assets\":[") catch return error.SnapshotTooLarge;
     const inventory = input.state.inventoryConst();
     var count: usize = 0;
     for (inventory.items()) |asset| {
+        if (!asset.owner.owns(scope)) continue;
         if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         count += 1;
         try writeManagedAsset(writer, input, asset);
     }
-    if (input.state.catalog.slot.snapshotConst()) |snapshot| {
+    if (scope == .personal) if (input.state.catalog.slot.snapshotConst()) |snapshot| {
         for (snapshot.skills) |skill| {
             if (policy.inventoryHasContributionInScope(
                 inventory,
@@ -240,9 +230,8 @@ pub fn writeManagementProjection(
             count += 1;
             try writeExternalAsset(writer, input, skill, .personal);
         }
-    }
-    for (0..input.workspaces.slot_count) |index| {
-        const scoped = input.workspaces.get(index) orelse continue;
+    };
+    if (input.workspace_catalog) |scoped| {
         for (scoped.snapshot.skills) |skill| {
             if (policy.inventoryHasContributionInScope(
                 inventory,
@@ -491,8 +480,7 @@ fn resolveScope(input: ManagementInput, owner: management.Owner) ResolvedScope {
     return switch (owner) {
         .personal => .{ .current = .personal, .snapshot = input.state.catalog.slot.snapshotConst() },
         .project => {
-            for (0..input.workspaces.slot_count) |index| {
-                const scoped = input.workspaces.get(index) orelse continue;
+            if (input.workspace_catalog) |scoped| {
                 if (owner.owns(scoped.scope)) return .{ .current = scoped.scope, .snapshot = scoped.snapshot };
             }
             return .{ .current = null, .snapshot = null };
@@ -609,10 +597,6 @@ test "snapshot structure bounds cover maximum identities arguments issues and un
         fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
             jsonValue(writer, value) catch return error.SnapshotTooLarge;
         }
-        fn get(context: *const anyopaque, _: usize) ?ScopedCatalog {
-            const snapshot: *const catalog.Snapshot = @ptrCast(@alignCast(context));
-            return .{ .scope = scope, .snapshot = snapshot };
-        }
         fn stripText(value: *std.json.Value, fields: []const []const u8) void {
             for (fields) |field| {
                 const text = value.object.getPtr(field).?;
@@ -672,8 +656,8 @@ test "snapshot structure bounds cover maximum identities arguments issues and un
         .retry = .{ .context = undefined, .available_fn = testRetryAvailable },
         .owner = .{ .context = undefined, .resolve_fn = testOwnerResolve },
         .text = text,
-        .personal_source_discovery = null,
-        .workspaces = .{ .context = &snapshot, .slot_count = 1, .get_fn = Fixture.get },
+        .scope = Fixture.scope,
+        .workspace_catalog = .{ .scope = Fixture.scope, .snapshot = &snapshot },
     };
     // Include both a matched pending install and an unassociated same-name
     // winner. The latter adds a row; it must not replace or relabel the install.
@@ -721,9 +705,6 @@ test "same-name external winner is not suppressed or attached to a managed asset
         fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
             jsonValue(writer, value) catch return error.SnapshotTooLarge;
         }
-        fn workspace(_: *const anyopaque, _: usize) ?ScopedCatalog {
-            return null;
-        }
     };
     var product_state = try state.State.init(std.testing.io, std.testing.allocator, .{}, .{
         .max_assets = 2,
@@ -766,9 +747,9 @@ test "same-name external winner is not suppressed or attached to a managed asset
         .state = &product_state,
         .retry = .{ .context = undefined, .available_fn = testRetryAvailable },
         .owner = .{ .context = undefined, .resolve_fn = testOwnerResolve },
-        .personal_source_discovery = null,
         .text = .{ .context = undefined, .contains_sensitive_fn = Fixture.contains, .write_json_fn = Fixture.write },
-        .workspaces = .{ .context = undefined, .slot_count = 0, .get_fn = Fixture.workspace },
+        .scope = .personal,
+        .workspace_catalog = null,
     };
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);

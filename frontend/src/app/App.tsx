@@ -133,6 +133,7 @@ import {
 } from "../features/approvals/response-state.ts";
 import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
+import { useSkillScope } from "../features/skills/useSkillScope.ts";
 import { SkillsPage } from "../features/skills/SkillsPage.tsx";
 import { McpPage } from "../features/mcp/McpPage.tsx";
 import {
@@ -500,6 +501,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchHostQuery, searchOpen, searchQuery]);
 
+  const [skillsDirectory, setSkillsDirectory] = useState("");
   const [skillsQuery, setSkillsQuery] = useState("");
   const cancelMcpInstallation = useEventCallback(
     (id: string, revision: string) =>
@@ -2008,16 +2010,35 @@ export default function App() {
     : snapshot.capabilities.automaticWorkspaces;
   const personalComposerCatalog =
     newTaskDraftActive && draftDirectoryId === null;
-  const skillCatalog = (personalComposerCatalog
-    ? snapshot.skillCatalog
-    : composerWorkspace?.skillCatalog) ?? {
-    availability: "unavailable" as const,
-    redacted: false,
-    revision: null,
-    selectionRevision: null,
-    skills: [],
-    issues: [],
-  };
+  const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
+  const { catalog: skillCatalog } = useSkillScope(
+    client,
+    "composer",
+    bridgeGeneration,
+    snapshot.securityEpoch,
+    snapshot.revision,
+    canReadSkills &&
+      route === "workbench" &&
+      (personalComposerCatalog ||
+        composerWorkspace?.authorization === "available"),
+    composerWorkspace,
+  );
+  const skillDirectories = snapshot.workspaces.filter(
+    (workspace) =>
+      workspace.kind === "manual" && workspace.authorization === "available",
+  );
+  const managementWorkspace = skillDirectories.find(
+    (workspace) => workspace.id === skillsDirectory,
+  );
+  const managementSkills = useSkillScope(
+    client,
+    "management",
+    bridgeGeneration,
+    snapshot.securityEpoch,
+    snapshot.revision,
+    canReadSkills && route === "skills",
+    managementWorkspace,
+  );
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
   useEffect(() => {
     inputHistoryReader.clear();
@@ -4559,7 +4580,12 @@ export default function App() {
     setSkillRefreshRequest({ busy: true, error: null });
     let failure: string | null = null;
     try {
-      const result = await client.refreshSkillCatalog();
+      const result = managementWorkspace
+        ? await client.refreshWorkspaceSkillCatalog(
+            managementWorkspace.id,
+            managementWorkspace.epoch,
+          )
+        : await client.refreshSkillCatalog();
       if (!result.accepted) failure = t("skills.catalog_refresh_failed");
       await refreshCommittedView();
     } catch {
@@ -4581,14 +4607,20 @@ export default function App() {
       await refreshCommittedView();
     }
   }
-  async function setPersonalSkillEnabled(
+  async function setScopedSkillEnabled(
     skillPolicyKey: string,
-    state: "enabled" | "disabled",
+    state: "enabled" | "disabled" | "inherit",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ): Promise<SkillEnablementResult> {
     const result = await client.setSkillEnabled(
-      { scope: "personal" },
+      managementWorkspace
+        ? {
+            scope: "project",
+            workspaceId: managementWorkspace.id,
+            expectedWorkspaceEpoch: managementWorkspace.epoch,
+          }
+        : { scope: "personal" },
       skillPolicyKey,
       state,
       expectedCatalogRevision,
@@ -6786,8 +6818,37 @@ export default function App() {
             pluginNavigation={
               <PluginNavigation active="skills" onChange={openWorkbenchPage} />
             }
-            management={snapshot.skillManagement}
-            personalCatalog={snapshot.skillCatalog}
+            key={
+              managementWorkspace
+                ? [managementWorkspace.id, managementWorkspace.epoch].join("/")
+                : "personal"
+            }
+            scope={managementSkills.target ?? { kind: "personal" }}
+            scopeLabel={
+              managementWorkspace?.displayName ?? t("skills.scope.personal")
+            }
+            scopeSelector={
+              <select
+                aria-label={t("skills.scope_label")}
+                value={managementWorkspace?.id ?? ""}
+                onChange={(event) => setSkillsDirectory(event.target.value)}
+              >
+                <option value="">{t("skills.scope.personal")}</option>
+                {skillDirectories.map((directory) => (
+                  <option key={directory.id} value={directory.id}>
+                    {directory.canonicalRoot || directory.displayName}
+                  </option>
+                ))}
+              </select>
+            }
+            management={
+              managementSkills.view?.management ?? {
+                ...snapshot.skillManagement,
+                assets: [],
+              }
+            }
+            sourceDiscovery={managementSkills.view?.sourceDiscovery ?? null}
+            catalog={managementSkills.catalog}
             query={skillsQuery}
             refreshRequest={skillRefreshRequest}
             disabled={bridgeUnavailable}
@@ -6796,7 +6857,7 @@ export default function App() {
               setMcpQuery(query);
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
-            onSetEnabled={setPersonalSkillEnabled}
+            onSetEnabled={setScopedSkillEnabled}
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }
