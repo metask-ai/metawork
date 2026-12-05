@@ -204,13 +204,19 @@ function ProcessHeader({
   active,
   title,
   detail,
+  expanded = false,
+  controls,
+  onToggle,
 }: {
   active: boolean;
   title: ReactNode;
   detail?: ReactNode;
+  expanded?: boolean;
+  controls?: string;
+  onToggle?: () => void;
 }) {
-  return (
-    <div className="run-process-header">
+  const content = (
+    <>
       <span className="run-process-mark" aria-hidden="true" />
       <span
         className="run-process-heading"
@@ -220,7 +226,25 @@ function ProcessHeader({
         <strong>{title}</strong>
         {detail && <small>{detail}</small>}
       </span>
-    </div>
+      {onToggle && (
+        <span className="run-process-chevron" aria-hidden="true">
+          <Icon name="chevron" />
+        </span>
+      )}
+    </>
+  );
+  return onToggle ? (
+    <button
+      type="button"
+      className="run-process-header focus-ring"
+      aria-expanded={expanded}
+      aria-controls={expanded ? controls : undefined}
+      onClick={onToggle}
+    >
+      {content}
+    </button>
+  ) : (
+    <div className="run-process-header">{content}</div>
   );
 }
 
@@ -401,14 +425,6 @@ function durationLabel(ms: bigint, t: I18nValue["t"]) {
 function groupTitle(s: ProcessSegment, t: I18nValue["t"]) {
   const kinds = Object.keys(s.tools) as ProcessToolKind[];
   const count = Object.values(s.tools).reduce((a, b) => a + b, 0);
-  // The Host names a running call only while the Run is active.
-  if (s.running)
-    return [
-      t(keyFor(s.running.kind, "running")),
-      targetLabel(s.running.kind, s.running.target),
-    ]
-      .filter(Boolean)
-      .join(" ");
   if (s.failed || s.unfinished || s.runningCount)
     return [
       t(count === 1 ? "process.one_call" : "process.calls", { n: count }),
@@ -491,6 +507,8 @@ export function RunProcess({
   segment,
   toolSource,
   terminal = false,
+  expanded = false,
+  onExpandedChange,
   expandedToolIds,
   onToolExpandedChange,
   fileChanges = null,
@@ -499,19 +517,28 @@ export function RunProcess({
   segment: ProcessSegment;
   toolSource: RunToolSource;
   terminal?: boolean;
+  /**
+   * Given while the Run is active: the summary row opens the group to show
+   * every call. Only an open group, or one with failed, unfinished or
+   * reviewable calls, reads its records.
+   */
+  expanded?: boolean;
+  onExpandedChange?: (open: boolean) => void;
   expandedToolIds: ReadonlySet<string>;
   onToolExpandedChange: (id: string, open: boolean) => void;
   fileChanges?: RunFileChanges | null;
   onReviewFileChanges?: (path: string, opener: HTMLButtonElement) => void;
 }) {
   const { t } = useI18n();
+  const bodyId = useId();
+  const open = onExpandedChange !== undefined && expanded;
   const hasFileAudit = Boolean(
     onReviewFileChanges &&
     fileChanges?.changes.length &&
     (segment.tools.edit || segment.tools.write),
   );
   const showDetails =
-    hasFileAudit || segment.failed > 0 || segment.unfinished > 0;
+    open || hasFileAudit || segment.failed > 0 || segment.unfinished > 0;
   const { page, retry } = useProcessGroup(toolSource, segment, showDetails);
   const details = page?.entries.flatMap((entry) => {
     if (!("id" in entry)) return [];
@@ -519,6 +546,7 @@ export function RunProcess({
       ? fileMutationAuditPath(entry, fileChanges)
       : null;
     if (
+      !open &&
       !auditPath &&
       entry.state !== "failed" &&
       !(terminal && entry.state === "running")
@@ -529,16 +557,23 @@ export function RunProcess({
   return (
     <section
       className="run-process run-process-group"
+      data-expanded={onExpandedChange ? open : undefined}
       data-first-order={segment.firstOrder}
     >
-      <ProcessHeader title={groupTitle(segment, t)} active={false} />
+      <ProcessHeader
+        title={groupTitle(segment, t)}
+        active={false}
+        expanded={open}
+        controls={bodyId}
+        onToggle={onExpandedChange && (() => onExpandedChange(!open))}
+      />
       {showDetails &&
         (!page || page.status === "loading" ? (
-          <p className="run-process-tools-status" role="status">
+          <p id={bodyId} className="run-process-tools-status" role="status">
             {t("run.process.tools_loading")}
           </p>
         ) : page.status === "error" ? (
-          <p className="run-process-tools-status" role="alert">
+          <p id={bodyId} className="run-process-tools-status" role="alert">
             {t("run.process.tools_failed")}{" "}
             <button
               type="button"
@@ -549,7 +584,7 @@ export function RunProcess({
             </button>
           </p>
         ) : details && details.length > 0 ? (
-          <ul className="run-process-tools">
+          <ul id={bodyId} className="run-process-tools">
             {details.map(({ tool, auditPath }) => (
               <ProcessTool
                 key={tool.order}

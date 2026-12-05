@@ -1868,11 +1868,23 @@ const RunExchange = memo(function RunExchange({
     }
     if (entry.kind === "group") {
       const { segment } = entry;
+      // While the Run works its groups stay in the flow and open on request.
+      // Once it ends they keep their summaries, failure reasons and review
+      // links only.
+      const live = presentation.active;
       return (
         <RunProcess
           key={entry.identity}
           segment={segment}
-          terminal={!presentation.active}
+          terminal={!live}
+          expanded={
+            live &&
+            (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
+              false)
+          }
+          onExpandedChange={
+            live ? (open) => toggle(entry.identity, open) : undefined
+          }
           toolSource={{
             loader: loadRunTools,
             cache: toolsCache,
