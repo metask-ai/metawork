@@ -25,6 +25,7 @@ pub const Coordinator = struct {
     view: model.Snapshot,
     thread: ?std.Thread = null,
     unchecked: ?Gen = null,
+    observe_owner: bool = false,
     started: ?Io.Timestamp = null,
 
     pub fn init(a: Allocator, io: Io, data_dir: []const u8, manifest: []const u8, version: []const u8, transport: http.Transport, sink: ?log.Sink) !Coordinator {
@@ -35,7 +36,13 @@ pub const Coordinator = struct {
         const root = try Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
         errdefer root.close(io);
         var self = Coordinator{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .transport = transport, .log_sink = sink, .cancellation = .{ .io = io }, .view = .{ .version = spec.version, .python = spec.python, .bytes = spec.bytes, .installedBytes = spec.installedBytes } };
-        try self.recover();
+        if (try self.tryInstallLock()) |lock| {
+            defer lock.close(io);
+            try self.recover();
+        } else {
+            self.observe_owner = true;
+            self.view.phase = .verifying;
+        }
         return self;
     }
 
@@ -49,9 +56,10 @@ pub const Coordinator = struct {
     pub fn snapshot(self: *Coordinator) model.Snapshot {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.unchecked) |gen| {
+        if (self.unchecked != null or self.observe_owner) {
             self.unchecked = null;
-            self.thread = std.Thread.spawn(.{}, checkInstalled, .{ self, gen }) catch null;
+            self.observe_owner = false;
+            self.thread = std.Thread.spawn(.{}, checkInstalled, .{self}) catch null;
             if (self.thread == null) self.transition(.failed, .storage);
         }
         var view = self.view;
@@ -82,7 +90,7 @@ pub const Coordinator = struct {
         self.started = Io.Timestamp.now(self.io, .awake);
         self.view.revision +%= 1;
         self.transition(.downloading, null);
-        self.thread = std.Thread.spawn(.{}, worker, .{self}) catch {
+        self.thread = std.Thread.spawn(.{}, worker, .{ self, action }) catch {
             self.transition(.failed, .storage);
             return false;
         };
@@ -117,8 +125,27 @@ pub const Coordinator = struct {
         if (self.cancellation.state.load(.acquire) != 0) return error.Cancelled;
     }
 
-    fn worker(self: *Coordinator) void {
-        self.install() catch |err| {
+    fn tryInstallLock(self: *Coordinator) !?Io.File {
+        const file = try self.root.createFile(self.io, "install.lock", .{
+            .read = true,
+            .truncate = false,
+            .resolve_beneath = true,
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+        });
+        errdefer file.close(self.io);
+        if (try file.tryLock(self.io, .exclusive)) return file;
+        file.close(self.io);
+        return null;
+    }
+    fn acquireInstallLock(self: *Coordinator) !Io.File {
+        while (true) {
+            try self.checkCancel();
+            if (try self.tryInstallLock()) |lock| return lock;
+            try Io.sleep(self.io, .fromMilliseconds(50), .awake);
+        }
+    }
+    fn worker(self: *Coordinator, action: model.Action) void {
+        self.install(action) catch |err| {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.cancellation.state.load(.acquire) != 0 or err == error.Cancelled) {
@@ -180,9 +207,12 @@ pub const Coordinator = struct {
             var d = self.root.openDir(self.io, &gen, .{ .follow_symlinks = false }) catch continue;
             var mark: [80]u8 = undefined;
             const owned = if (d.readFile(self.io, "owner.sha256", &mark)) |m| validMarker(m) else |_| false;
-            // A retained shell generation can be collected at the first startup
-            // after its execution owner has released this marker.
-            const retained = if (d.access(self.io, "in-use", .{})) |_| true else |err| err != error.FileNotFound;
+            // A running interpreter owner holds a shared OS lock on in-use.
+            // An abandoned lease is released by the OS when the owner exits.
+            const retained = if (d.openFile(self.io, "in-use", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false })) |lease| blk: {
+                lease.close(self.io);
+                break :blk false;
+            } else |err| err != error.FileNotFound;
             d.close(self.io);
             if (owned and !retained) {
                 self.root.deleteTree(self.io, &gen) catch continue;
@@ -191,13 +221,29 @@ pub const Coordinator = struct {
         }
     }
 
-    fn checkInstalled(self: *Coordinator, gen: Gen) void {
-        const result = self.verifyGeneration(&gen);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (result) |_| self.transition(.ready, null) else |err| {
+    fn checkInstalled(self: *Coordinator) void {
+        self.inspectInstalled() catch |err| {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             if (err == error.Cancelled) self.transition(.cancelled, null) else self.transition(.repair_required, .checksum);
-        }
+        };
+    }
+
+    fn inspectInstalled(self: *Coordinator) !void {
+        const lock = try self.acquireInstallLock();
+        defer lock.close(self.io);
+        self.mutex.lockUncancelable(self.io);
+        self.view.phase = .not_installed;
+        self.recover() catch |err| {
+            self.mutex.unlock(self.io);
+            return err;
+        };
+        const current = self.unchecked;
+        self.unchecked = null;
+        self.mutex.unlock(self.io);
+        const gen = current orelse return;
+        try self.verifyGeneration(&gen);
+        try self.stage(.ready);
     }
     fn verifyGeneration(self: *Coordinator, gen: []const u8) !void {
         const a = self.arena.child_allocator;
@@ -258,13 +304,32 @@ pub const Coordinator = struct {
     }
     fn run(self: *Coordinator, argv: []const []const u8) !bool {
         const a = self.arena.child_allocator;
-        const r = try std.process.run(a, self.io, .{ .argv = argv, .stdout_limit = .limited(4096), .stderr_limit = .limited(8192) });
+        const r = try std.process.run(a, self.io, .{
+            .argv = argv,
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(8192),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+        });
         defer a.free(r.stdout);
         defer a.free(r.stderr);
         return r.term == .exited and r.term.exited == 0;
     }
 
-    fn install(self: *Coordinator) !void {
+    fn install(self: *Coordinator, action: model.Action) !void {
+        const lock = try self.acquireInstallLock();
+        defer lock.close(self.io);
+        if (action == .install) {
+            var buf: [128]u8 = undefined;
+            if (self.root.readFile(self.io, "current", &buf)) |pointer| {
+                if (generation(pointer)) |gen| {
+                    if (self.verifyGeneration(&gen)) |_| {
+                        try self.stage(.ready);
+                        return;
+                    } else |err| if (err == error.Cancelled) return err;
+                }
+            } else |err| if (err != error.FileNotFound) return err;
+        }
+        try self.root.deleteTree(self.io, "staging");
         try self.root.createDir(self.io, "staging", .default_dir);
         defer self.root.deleteTree(self.io, "staging") catch {};
         var dir = try self.root.openDir(self.io, "staging", .{ .follow_symlinks = false });
@@ -287,6 +352,7 @@ pub const Coordinator = struct {
             var payload = try dir.openDir(self.io, "payload", .{ .follow_symlinks = false });
             defer payload.close(self.io);
             try self.unpack(file, payload);
+            try self.verifyGeneration("staging/payload");
             try self.probe("staging/payload");
             try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
         }
@@ -481,9 +547,16 @@ test "Office component installs and repairs the real pinned runtime and collects
     {
         var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
         defer c.deinit();
+        var other_download: TestDownload = .{ .archive = archive };
+        var other = try Coordinator.init(a, io, path, manifest, version, other_download.transport(), null);
+        defer other.deinit();
         try std.testing.expect(c.request(c.snapshot().revision, .install));
+        try std.testing.expect(other.request(other.snapshot().revision, .install));
         try awaitTest(&c);
+        try awaitTest(&other);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
+        try std.testing.expectEqual(model.Phase.ready, other.snapshot().phase);
+        try std.testing.expectEqual(@as(usize, 1), download.calls + other_download.calls);
         var buf: [128]u8 = undefined;
         old = Coordinator.generation(try c.root.readFile(io, "current", &buf)).?;
         const name = try std.fs.path.join(a, &.{ &old, c.spec.executable });
@@ -499,6 +572,15 @@ test "Office component installs and repairs the real pinned runtime and collects
         try awaitTest(&c);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
         try c.root.access(io, &old, .{});
+    }
+    {
+        const lease_name = try std.fs.path.join(a, &.{ "components", "office-python", &old, "in-use" });
+        defer a.free(lease_name);
+        const lease = try tmp.dir.createFile(io, lease_name, .{ .read = true, .lock = .shared });
+        defer lease.close(io);
+        var held = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+        defer held.deinit();
+        try held.root.access(io, &old, .{});
     }
     var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
     defer c.deinit();

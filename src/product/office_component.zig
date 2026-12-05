@@ -28,10 +28,11 @@ pub const Spec = struct {
         for (entries) |entry| {
             if (!std.mem.eql(u8, entry.target, target)) continue;
             if (selected_spec != null or entry.layout != 1 or !std.mem.eql(u8, entry.version, app_version) or
-                entry.bytes == 0 or entry.bytes > 128 * 1024 * 1024 or entry.installedBytes == 0 or entry.installedBytes > 512 * 1024 * 1024 or entry.sha256.len != 64)
+                entry.bytes == 0 or entry.bytes > 128 * 1024 * 1024 or entry.installedBytes == 0 or entry.installedBytes > 512 * 1024 * 1024 or entry.sha256.len != 64 or entry.indexSha256.len != 64)
                 return error.InvalidManifest;
             var hash: [32]u8 = undefined;
             _ = try std.fmt.hexToBytes(&hash, entry.sha256);
+            _ = try std.fmt.hexToBytes(&hash, entry.indexSha256);
             const url = try std.fmt.allocPrint(a, "https://downloads.metask-ai.com/metawork/v{s}/office-python-{s}-{s}.tar.gz", .{ app_version, app_version, target });
             const executable = if (builtin.os.tag == .windows) "python/python.exe" else "OfficePython.app/Contents/MacOS/python3.13";
             if (!std.mem.eql(u8, entry.url, url) or !std.mem.eql(u8, entry.executable, executable)) return error.InvalidManifest;
