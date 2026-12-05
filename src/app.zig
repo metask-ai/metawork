@@ -177,6 +177,9 @@ const FrozenFileDelivery = struct {
     }
 };
 
+const office_component = @import("app/office_component.zig");
+const component_model = @import("metawork_product_office_component");
+
 const App = struct {
     env_map: *std.process.Environ.Map,
     io: std.Io,
@@ -222,6 +225,8 @@ const App = struct {
     interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
+    office_python: ?office_component.Coordinator = null,
+    component_transport: ?update_http.Adapter = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
@@ -463,6 +468,14 @@ const App = struct {
                     mcp_management_host.confirmation_available,
             },
         };
+        if (product_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
+            self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
+            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_component_manifest"), product_identity.version, self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
+                if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
+                break :unavailable null;
+            };
+            if (self.office_python != null) self.dispatcher.?.component_host = .{ .context = self, .describe_fn = describeOfficeComponent, .change_fn = changeOfficeComponent };
+        }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
             self.io,
@@ -667,6 +680,16 @@ const App = struct {
         self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
     }
 
+    fn describeOfficeComponent(ctx: *anyopaque) component_model.Snapshot {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.office_python.?.snapshot();
+    }
+
+    fn changeOfficeComponent(ctx: *anyopaque, revision: u32, action: component_model.Action) bool {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.office_python.?.request(revision, action);
+    }
+
     fn requestUpdateCheck(context: *anyopaque) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestCheck() else .unavailable;
@@ -788,6 +811,10 @@ const App = struct {
             coordinator.beginShutdown();
         self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
+        if (self.office_python) |*c| {
+            c.deinit();
+            self.office_python = null;
+        }
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
@@ -1957,6 +1984,7 @@ test {
     std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);
     std.testing.refAllDecls(inbox_coordinator);
+    std.testing.refAllDecls(office_component);
     std.testing.refAllDecls(models_automation_vault);
     std.testing.refAllDecls(models_coordinator);
     std.testing.refAllDecls(attachment_images);

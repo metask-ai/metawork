@@ -293,3 +293,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - §7.2 的启动结果由单实例仲裁记录。§6、§12、§13 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
+
+## Office 组件
+
+由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。进度由设置页查询，不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
