@@ -186,15 +186,17 @@ pub const Unauthorized = enum {
     }
 };
 
+pub const CredentialConsumer = enum { run, catalog, media, summary };
+
 /// Any thread: a Metask request made with the Account token of
 /// `generation` was answered 401. Account acts on it later, on its own
 /// thread; an older generation is ignored.
 pub const UnauthorizedReport = struct {
     context: *anyopaque,
-    report_fn: *const fn (*anyopaque, u64, Unauthorized) void,
+    report_fn: *const fn (*anyopaque, u64, Unauthorized, CredentialConsumer) void,
 
-    pub fn report(self: UnauthorizedReport, generation: u64, kind: Unauthorized) void {
-        self.report_fn(self.context, generation, kind);
+    pub fn report(self: UnauthorizedReport, generation: u64, kind: Unauthorized, consumer: CredentialConsumer) void {
+        self.report_fn(self.context, generation, kind, consumer);
     }
 };
 

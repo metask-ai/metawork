@@ -2183,6 +2183,8 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    models_contract.addImport("metask_transport", metask_transport);
+    metask_transport.addImport("metawork_log_contract", metawork_log_contract);
     metask_client.addImport("metask_transport", metask_transport);
     metask_client.addImport("metawork_account_contract", account_contract);
     metask_client.addImport("account_state", account_state);
@@ -2299,6 +2301,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    account_runtime.addImport("metawork_log_contract", metawork_log_contract);
     account_runtime.addImport("metawork_account_contract", account_contract);
     account_runtime.addImport("account_state", account_state);
     account_runtime.addImport("account_oauth", account_oauth);
@@ -3123,6 +3126,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    account_coordinator.addImport("metawork_log_contract", metawork_log_contract);
     account_coordinator.addImport("metawork_account", account);
     account_coordinator.addImport("metawork_account_contract", account_contract);
     account_coordinator.addImport("metawork_product_control_ports", product_control_ports);
