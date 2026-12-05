@@ -49,6 +49,17 @@ export function useSkillScope(
     audience: typeof audience;
     view: SkillScopeView | null;
   } | null>(null);
+  // Re-read redacted fields on a security epoch change while the surface
+  // continues to consume the same catalog and its revision pair.
+  const readEpoch = useRef(securityEpoch);
+  useEffect(() => {
+    if (!target) return;
+    return () => {
+      void client
+        .readSkillScope(generation, readEpoch.current, reader, null)
+        .catch(() => {});
+    };
+  }, [client, generation, reader, target]);
   const refresh = useRef<(() => void) | null>(null);
   useEffect(() => {
     const { target, generation, securityEpoch } = audience;
@@ -63,6 +74,7 @@ export function useSkillScope(
       reading = true;
       while (attached && dirty) {
         dirty = false;
+        readEpoch.current = securityEpoch;
         const view = await client
           .readSkillScope(generation, securityEpoch, reader, target)
           .catch(() => null);
@@ -76,9 +88,6 @@ export function useSkillScope(
     return () => {
       attached = false;
       refresh.current = null;
-      void client
-        .readSkillScope(generation, securityEpoch, reader, null)
-        .catch(() => {});
     };
   }, [client, reader, audience]);
   useEffect(() => {

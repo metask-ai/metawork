@@ -1488,7 +1488,7 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
-    skill_readers: [2]?skill_runtime.ManagementScope = @splat(null),
+    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64 } = @splat(null),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     executor: *executor_impl.Executor,
@@ -3904,18 +3904,22 @@ pub const Runtime = struct {
 
     fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
         for (self.skill_readers) |reader| if (reader) |active| {
-            if (active.eql(scope)) return;
+            if (active.scope.eql(scope)) return;
         };
         if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
         self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
     }
 
+    pub fn closeSkillReader(self: *Runtime, reader: SkillReader, epoch: ?u64) void {
+        const slot = &self.skill_readers[@intFromEnum(reader)];
+        const active = slot.* orelse return;
+        if (epoch) |released_epoch| if (released_epoch < active.security_epoch) return;
+        slot.* = null;
+        self.releaseUnusedSkillScope(active.scope);
+    }
+
     pub fn clearSkillReaders(self: *Runtime) void {
-        for (&self.skill_readers) |*slot| {
-            const previous = slot.* orelse continue;
-            slot.* = null;
-            self.releaseUnusedSkillScope(previous);
-        }
+        inline for (std.meta.tags(SkillReader)) |reader| self.closeSkillReader(reader, null);
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -3923,26 +3927,20 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const slot = &self.skill_readers[@intFromEnum(reader)];
         if (slot.*) |previous| {
-            if (requested == null or !previous.eql(requested.?)) {
-                slot.* = null;
-                self.releaseUnusedSkillScope(previous);
-            }
+            if (requested == null or !previous.scope.eql(requested.?)) self.closeSkillReader(reader, null);
         }
         const scope = requested orelse return null;
-        errdefer if (slot.*) |active| {
-            slot.* = null;
-            self.releaseUnusedSkillScope(active);
-        };
+        errdefer self.closeSkillReader(reader, null);
         if (scope == .project) {
             const project = scope.project;
             const facts = self.workspace.facts(project.workspace_id) orelse return error.UnknownWorkspace;
             if (facts.epoch != project.workspace_epoch) return error.WorkspaceEpochMismatch;
             if (facts.kind == .manual and !workspaceSkillCatalogAuthorized(facts)) return error.WorkspaceUnavailable;
-            if (facts.kind == .automatic and (reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
+            if (facts.kind == .automatic and (facts.authorization != .available or reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
                 !self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())))) return error.WorkspaceUnavailable;
             if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
         }
-        slot.* = scope;
+        slot.* = .{ .scope = scope, .security_epoch = self.projectionSecurityEpoch() };
         return switch (scope) {
             .personal => blk: {
                 self.skill.ensurePersonalCatalog(self.skillProjectionBudget());
@@ -9948,7 +9946,6 @@ pub const Runtime = struct {
     }
 
     fn invalidateProjectionSecurity(self: *Runtime) void {
-        self.clearSkillReaders();
         self.cancelSnapshot();
         self.encoded_views.clear(self.allocator);
         if (self.projection_security_epoch != 0)
@@ -15949,13 +15946,13 @@ fn installTestCommittedSkillAuthorities(control: *Runtime) !void {
     );
     errdefer workspace_catalog.deinit();
 
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .personal;
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
     );
     personal_catalog = undefined;
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } };
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16125,7 +16122,7 @@ test "Workspace Skill enablement uses double revision CAS and leaves pinned cata
             workspace_catalog.projected_bytes,
     );
     defer pinned.deinit();
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } };
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16209,7 +16206,7 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .personal;
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
@@ -16230,7 +16227,7 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } };
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16327,7 +16324,7 @@ test "User Skill mutation does not require every Workspace to have committed aut
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .personal;
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
@@ -16392,7 +16389,7 @@ test "credential release permanently scrubs catalog and every Skill history fiel
             control.projection_bytes -
             workspace_catalog.projected_bytes,
     );
-    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } };
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,

@@ -10488,11 +10488,30 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
 
 test("a committed Skill mutation is not reported as failed when the follow-up refresh fails", async (ctx) => {
   let uninstalls = 0;
+  let assets = [];
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,
     1440,
     {},
     {
+      readSkillScope: async (_generation, _epoch, reader, target) =>
+        target
+          ? {
+              catalog: {
+                availability: "ready",
+                redacted: false,
+                revision: "review",
+                selectionRevision: "1",
+                skills: [],
+                issues: [],
+              },
+              sourceDiscovery: null,
+              management:
+                reader === "management"
+                  ? { ...snapshot.skillManagement, assets }
+                  : null,
+            }
+          : null,
       skillDetail: async () => ({ available: false }),
       uninstallSkill: async () => {
         uninstalls++;
@@ -10512,7 +10531,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     fireEvent.click(sidebarToggle);
   await findRecentTaskButton(/First task/);
   snapshot.skillManagement.availability = "ready";
-  snapshot.skillManagement.assets = [
+  assets = [
     {
       installId: "aabbccdd",
       sourceKind: "local_package",

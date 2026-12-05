@@ -4907,10 +4907,15 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(try handlers.parseWireId(p.generation), invocation.source.window_id);
         const control = try self.requireProductControl();
         const epoch = try handlers.parseWireId(p.securityEpoch);
-        if (epoch == 0 or epoch != control.projectionSecurityEpoch()) return error.InvalidBridgePayload;
+        if (epoch == 0) return error.InvalidBridgePayload;
         if ((p.scope == .workspace) != (p.workspaceId != null) or (p.workspaceId == null) != (p.expectedWorkspaceEpoch == null)) return error.InvalidBridgePayload;
+        if (p.scope == .closed) {
+            control.closeSkillReader(p.reader, epoch);
+            return "null";
+        }
+        if (epoch != control.projectionSecurityEpoch()) return error.InvalidBridgePayload;
         return control.readSkillScope(p.reader, switch (p.scope) {
-            .closed => null,
+            .closed => unreachable,
             .personal => .personal,
             .workspace => .{ .project = .{ .workspace_id = try handlers.parseWireId(p.workspaceId.?), .workspace_epoch = try handlers.parseWireId(p.expectedWorkspaceEpoch.?) } },
         }, output);
