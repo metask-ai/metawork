@@ -1186,9 +1186,7 @@ desktopVertical: try {
   if (savedSessionOnly) {
     const catalog = await poll(
       async () => {
-        const scope = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const scope = (await readSkills(workspaceId))?.catalog;
         return scope?.availability === "ready" ||
           scope?.availability === "degraded"
           ? scope
