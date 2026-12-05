@@ -4,6 +4,8 @@ const http = @import("metawork_http_transport");
 const update = @import("metawork_product_update");
 
 pub const Cancellation = struct {
+    /// Written by the worker and read after join.
+    http_request: ?u64 = null,
     io: std.Io,
     state: std.atomic.Value(u32) = .init(0),
 
@@ -20,8 +22,8 @@ pub const Transport = struct {
     context: *anyopaque,
     /// `diagnostic` receives the execution evidence when the request itself
     /// failed, and stays null when a response arrived.
-    perform_fn: *const fn (*anyopaque, Request, []u8, *const Cancellation, *?update.CheckDiagnostic) Error!Response,
-    download_fn: *const fn (*anyopaque, update.Url, *std.Io.Writer, *const Cancellation) Error!u16,
+    perform_fn: *const fn (*anyopaque, Request, []u8, *Cancellation, *?update.CheckDiagnostic) Error!Response,
+    download_fn: *const fn (*anyopaque, update.Url, *std.Io.Writer, *Cancellation) Error!u16,
 };
 
 pub const Adapter = struct {
@@ -31,20 +33,21 @@ pub const Adapter = struct {
         return .{ .context = self, .perform_fn = perform, .download_fn = download };
     }
 
-    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *const Cancellation) Error!u16 {
+    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *Cancellation) Error!u16 {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
         if (!update.validDownloadUrl(url.slice())) return error.InvalidResponse;
         return self.downloadAt(url.slice(), sink, cancellation, .fromSeconds(30 * 60));
     }
 
-    fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *const Cancellation, timeout: std.Io.Duration) Error!u16 {
+    fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration) Error!u16 {
         const result = self.http.run(.{
             .consumer = .update,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
             .cancellation = .atomic(&cancellation.state),
         }, fetchInto, .{ url, sink });
+        cancellation.http_request = result.http_request;
         return switch (result.outcome) {
             .completed => |status| status catch |err| mapError(err),
             .failed => |err| mapError(err),
@@ -66,7 +69,7 @@ pub const Adapter = struct {
         return status;
     }
 
-    fn perform(context: *anyopaque, request: Request, output: []u8, cancellation: *const Cancellation, diagnostic: *?update.CheckDiagnostic) Error!Response {
+    fn perform(context: *anyopaque, request: Request, output: []u8, cancellation: *Cancellation, diagnostic: *?update.CheckDiagnostic) Error!Response {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
         const url = switch (request) {
@@ -78,7 +81,7 @@ pub const Adapter = struct {
         return self.performAt(url, request == .download, output, cancellation, .fromSeconds(seconds), diagnostic);
     }
 
-    fn performAt(self: *Adapter, url: []const u8, head: bool, output: []u8, cancellation: *const Cancellation, timeout: std.Io.Duration, diagnostic: *?update.CheckDiagnostic) Error!Response {
+    fn performAt(self: *Adapter, url: []const u8, head: bool, output: []u8, cancellation: *Cancellation, timeout: std.Io.Duration, diagnostic: *?update.CheckDiagnostic) Error!Response {
         const result = self.http.run(.{
             .consumer = .update,
             .isolation = .public,
@@ -92,6 +95,7 @@ pub const Adapter = struct {
             .cause = evidence.cause,
             .elapsed = .fromMilliseconds(evidence.elapsed_ms),
         } else null;
+        cancellation.http_request = result.http_request;
         return switch (result.outcome) {
             .completed => |response| response catch |err| mapError(err),
             .failed => |err| mapError(err),

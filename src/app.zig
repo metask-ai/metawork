@@ -48,6 +48,7 @@ const builtin = @import("builtin");
 const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
+pub const testInstallReceiptStartup = update_coordinator.testInstallReceiptStartup;
 const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
@@ -56,7 +57,8 @@ const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
 
-pub const log_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
+pub const log_options: std.Options = .{ .log_level = .info };
+const log = @import("metawork_log_contract");
 const logging = @import("app_logging");
 
 pub const panic = std.debug.FullPanic(capturePanic);
@@ -469,6 +471,7 @@ const App = struct {
             const host = self.platform.dispatcherPlatform();
             self.update_transport = .{ .http = self.completion_transport.http };
             self.updates = .{
+                .log_sink = self.control_configuration.log_sink,
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .management = control_storage.updateManagement(),
@@ -476,6 +479,8 @@ const App = struct {
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
                 .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
+                .receipt_directory = std.fs.path.dirname(self.installer_directory),
+                .running_release = if (product_identity.artifact_kind == .release) product_identity.version else null,
                 .macos = if (builtin.os.tag == .macos) native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version) else null,
             };
             self.updates.?.start(product_identity.automatic_update_checks);
@@ -485,6 +490,7 @@ const App = struct {
 
             self.feedback_transport = .{ .http = self.completion_transport.http };
             self.feedback = .{
+                .log_sink = self.control_configuration.log_sink,
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .transport = self.feedback_transport.?.transport(),
@@ -556,7 +562,6 @@ const App = struct {
             .stdout = .ignore,
             .stderr = .ignore,
         });
-        try quitForUpdate(context);
     }
     fn quitForUpdate(context: ?*anyopaque) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context.?));
@@ -1078,6 +1083,16 @@ const max_link_request_bytes: usize = 16 * 1024 * 1024;
 const max_link_response_bytes: usize = 8 * 1024 * 1024;
 const max_link_ui_response_bytes: usize = 64 * 1024;
 
+fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun, buffer: []u8, sink: ?log.Sink) []const u8 {
+    const summary = fault.reportPreviousRun(io, root, previous, buffer);
+    if (summary.len != 0) if (sink) |observer| observer.record(.warn, .@"app.previous_exit_unclean", .{
+        .fault = previous.faultOfLastExit() != null,
+        .report_bytes = summary.len,
+        .origin = .unknown,
+    });
+    return summary;
+}
+
 pub fn run(init: std.process.Init) !void {
     // The execution half runs instead of the application. It must fork before
     // the Native SDK runner is entered, because a process that reaches the
@@ -1183,7 +1198,7 @@ pub fn run(init: std.process.Init) !void {
         &previous_record_storage,
     );
     fault.install(init.io, fault_options) catch |failure|
-        std.log.scoped(.metawork).warn("fault capture unavailable: {s}", .{@errorName(failure)});
+        logging.warn(.@"app.fault_capture_unavailable", .{ .reason = failure, .origin = .environment });
     const previous_run: fault.PreviousRun = .{
         .marker = fault.adoptInstanceMarker(single_instance_state.leaseFile(), fault_options),
         .record = previous_record,
@@ -1192,15 +1207,7 @@ pub fn run(init: std.process.Init) !void {
     // own teardown, so a clean exit always clears it with the lease still open.
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
-    const summary = fault.reportPreviousRun(
-        init.io,
-        paths_state.dataDir(),
-        previous_run,
-        &summary_storage,
-    );
-    app.crash_summary = summary;
-    if (summary.len != 0)
-        std.log.scoped(.metawork).warn("previous unclean exit fault={} report_bytes={d}", .{ previous_run.faultOfLastExit() != null, summary.len });
+    app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
@@ -1222,7 +1229,7 @@ pub fn run(init: std.process.Init) !void {
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
         office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
-            std.log.scoped(.metawork).warn("Office Skill publication unavailable: {s}", .{@errorName(failure)});
+            logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
             break :failed null;
         }
     else
@@ -2140,9 +2147,35 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
     const marker = fault.adoptInstanceMarker(coordinator.leaseFile(), options) orelse return error.MissingMarkerAfterStop;
     var summary_storage: [4096]u8 = undefined;
-    const summary = fault.reportPreviousRun(io, path, .{ .marker = marker, .record = null }, &summary_storage);
+    var records: log.testing.Records = .{};
+    const summary = reportPreviousExit(io, path, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
+    try std.testing.expectEqual(0, records.count);
     try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
+}
+
+fn officeSkillFailureOrigin(failure: anyerror) log.Origin {
+    return if (std.mem.startsWith(u8, @errorName(failure), "SkillArchive")) .internal else .unknown;
+}
+
+test "startup classifies Office Skill failures" {
+    for ([_]anyerror{ error.SkillArchiveCorrupt, error.SkillArchiveBudget, error.SkillArchivePath }) |err|
+        try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(err));
+    for ([_]anyerror{ error.AccessDenied, error.OutOfMemory }) |err|
+        try std.testing.expectEqual(log.Origin.unknown, officeSkillFailureOrigin(err));
+}
+
+test "startup reports an unclean previous exit without disclosing the report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &root);
+    var records: log.testing.Records = .{};
+    const marker: fault.Marker = .{ .pid = 12, .started_at_unix_ms = 1, .role = .ui, .artifact_kind = .development, .version_storage = @splat(0) };
+    var buffer: [4096]u8 = undefined;
+    const summary = reportPreviousExit(std.testing.io, root[0..n], .{ .marker = marker, .record = null }, &buffer, records.sink());
+    try std.testing.expect(summary.len > 0);
+    try records.expect(0, .@"app.previous_exit_unclean", .warn, .{ .fault = false, .report_bytes = summary.len, .origin = "unknown" });
 }
 
 test "Renderer error reports before connect reach ui.log with bounded repeats and private fields" {
@@ -2321,6 +2354,37 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 1 };
     try submit.invoke_fn(submit.context, .{ .request = .{ .id = "1", .command = submit.name, .payload = "{\"private-log-sentinel\":true}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
     try std.testing.expectEqualStrings("", host.expected);
+    {
+        var records: log.testing.Records = .{};
+        dispatcher.log_sink = records.sink();
+        defer dispatcher.log_sink = logging.sink();
+        var app: App = undefined;
+        app.feedback = .{
+            .allocator = std.testing.allocator,
+            .io = io,
+            .transport = undefined,
+            .environment = undefined,
+            .credentials = null,
+            .log_sink = records.sink(),
+            .host = .{ .context = port.context, .wake_fn = port.wake_fn, .start_timer_fn = port.start_timer_fn, .cancel_timer_fn = port.cancel_timer_fn, .request_dialog_fn = port.request_dialog_fn, .cancel_dialog_fn = port.cancel_dialog_fn, .on_main_thread_fn = port.on_main_thread_fn },
+        };
+        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .crash_fn = App.feedbackCrash });
+        defer dispatcher.setFeedbackHost(null);
+        const prefix = "{\"generation\":\"2\",\"requestId\":\"1\",\"kind\":\"bug\",\"description\":\"x\",\"delivery\":\"";
+        const key = "11111111-2222-4333-8444-555555555555";
+        for ([_]struct { id: []const u8, payload: []const u8, event: log.Event }{
+            .{ .id = "x" ** 129, .payload = prefix ++ "upload\",\"key\":\"" ++ key ++ "\"}", .event = .@"feedback.upload_finished" },
+            .{ .id = "2", .payload = prefix ++ "archive\",\"key\":\"invalid\"}", .event = .@"feedback.archive_finished" },
+            .{ .id = "3", .payload = prefix ++ "upload\",\"key\":\"" ++ key ++ "\",\"transcriptBytes\":\"1\"}", .event = .@"feedback.upload_finished" },
+            .{ .id = "4", .payload = prefix ++ "archive\",\"key\":\"" ++ key ++ "\",\"crash\":true}", .event = .@"feedback.archive_finished" },
+        }, 0..) |case, index| {
+            host.expected = "Feedback was not sent";
+            try submit.invoke_fn(submit.context, .{ .request = .{ .id = case.id, .command = submit.name, .payload = case.payload }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
+            try std.testing.expectEqualStrings("", host.expected);
+            try std.testing.expectEqual(index + 1, records.count);
+            try records.expect(index, case.event, .@"error", .{ .origin = "internal", .reason = "invalid_request", .outcome = "rejected" });
+        }
+    }
     host.expected = "AccessDenied";
     const choose = native.async_registry.find("metawork.workspaces.choose").?;
     try choose.invoke_fn(choose.context, .{ .request = .{ .id = "2", .command = choose.name, .payload = "{}" }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });

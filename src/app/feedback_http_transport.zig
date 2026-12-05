@@ -17,7 +17,7 @@ pub const Error = error{ Network, Timeout, Cancelled, InvalidResponse };
 
 pub const Transport = struct {
     context: *anyopaque,
-    perform_fn: *const fn (*anyopaque, Upload, []u8, *const std.atomic.Value(u32)) Error!Response,
+    perform_fn: *const fn (*anyopaque, Upload, []u8, *const std.atomic.Value(u32), *?u64) Error!Response,
 };
 
 pub const Adapter = struct {
@@ -27,8 +27,9 @@ pub const Adapter = struct {
         return .{ .context = self, .perform_fn = perform };
     }
 
-    fn perform(context: *anyopaque, upload: Upload, output: []u8, cancellation: *const std.atomic.Value(u32)) Error!Response {
+    fn perform(context: *anyopaque, upload: Upload, output: []u8, cancellation: *const std.atomic.Value(u32), http_request: *?u64) Error!Response {
         const self: *Adapter = @ptrCast(@alignCast(context));
+        http_request.* = null;
         if (cancellation.load(.acquire) != 0) return error.Cancelled;
         const result = self.http.run(.{
             .consumer = .feedback,
@@ -36,6 +37,7 @@ pub const Adapter = struct {
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = .fromSeconds(60), .clock = .boot }) },
             .cancellation = .atomic(cancellation),
         }, fetch, .{ feedback.endpoint, upload, output });
+        http_request.* = result.http_request;
         return switch (result.outcome) {
             .completed => |response| response catch |err| mapError(err),
             .failed => |err| mapError(err),
@@ -80,11 +82,13 @@ test "feedback HTTP refuses a cancelled upload before any network work" {
     var adapter: Adapter = .{ .http = &engine };
     var cancellation: std.atomic.Value(u32) = .init(1);
     var buffer: [8]u8 = undefined;
+    var http_request: ?u64 = null;
     try std.testing.expectError(error.Cancelled, adapter.transport().perform_fn(&adapter, .{
         .body = "{}",
         .content_type = "application/json",
         .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
         .authorization = null,
         .principal = null,
-    }, &buffer, &cancellation));
+    }, &buffer, &cancellation, &http_request));
+    try std.testing.expectEqual(null, http_request);
 }

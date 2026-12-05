@@ -1830,6 +1830,7 @@ pub const Runtime = struct {
             .vision = configuration.vision,
             .completion_factory = configuration.completion_factory,
         };
+        control.inbox.log_sink = configuration.log_sink;
         skill_owned = false;
         executor_owned = false;
         approval_executor_owned = false;

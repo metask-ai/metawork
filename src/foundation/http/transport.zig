@@ -43,20 +43,6 @@ pub fn causeOf(err: Error) contract.Cause {
     };
 }
 
-fn failureOrigin(cause: contract.Cause, phase: contract.Phase) ?log.Origin {
-    return switch (cause) {
-        .dns_failed, .connect_failed, .tls_failed => .environment,
-        .deadline_exceeded => switch (phase) {
-            .resolve, .connect => .environment,
-            .admission, .send, .head, .body, .complete => .unknown,
-        },
-        .invalid_response => .external_service,
-        .response_too_large, .write_failed, .read_failed => .unknown,
-        .invalid_request, .out_of_memory, .resource_limit => .internal,
-        .cancelled => null,
-    };
-}
-
 comptime {
     if (@typeInfo(Error).error_set.?.len != @typeInfo(contract.Cause).@"enum".fields.len)
         @compileError("every HTTP Error needs exactly one Cause");
@@ -663,7 +649,7 @@ pub const Operation = struct {
             .elapsed_ms = elapsedMilliseconds(self.started.untilNow(self.engine.io).raw.toMilliseconds()),
         };
         const sink = self.engine.log_sink orelse return diagnostic;
-        const origin = failureOrigin(diagnostic.cause, diagnostic.phase) orelse return diagnostic;
+        const origin = log.httpFailureOrigin(diagnostic.cause, diagnostic.phase) orelse return diagnostic;
         sink.record(.info, .@"http.request_failed", .{
             .http_request = id,
             .summary = log.HttpSummary.init(self.control.consumer, diagnostic.phase, null, diagnostic.cause, self.retried, self.reused),
@@ -1392,7 +1378,7 @@ test "HTTP failure origin covers every cause and timeout phase" {
     for (std.enums.values(contract.Cause)) |cause| {
         for (std.enums.values(contract.Phase)) |phase| {
             const origin = if (cause == .deadline_exceeded and (phase == .connect or phase == .resolve)) log.Origin.environment else expected.get(cause);
-            try std.testing.expectEqual(origin, failureOrigin(cause, phase));
+            try std.testing.expectEqual(origin, log.httpFailureOrigin(cause, phase));
         }
     }
 }

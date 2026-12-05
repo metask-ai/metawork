@@ -20,6 +20,7 @@
 //!   a request for the same member queues, another member cancels both;
 //! - task, file, send and people as before.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const cache = @import("message_cache.zig");
 const inbox = @import("metawork_product_inbox");
@@ -275,6 +276,7 @@ const SendWork = struct {
     /// The JSON body, owned by the work.
     body: []u8,
     request_key: RequestKey,
+    log_id: log.InboxRequestId,
 };
 
 const PeopleWork = struct {
@@ -359,7 +361,7 @@ fn statusFailure(status: u16, retry_after_s: ?u32) ?inbox.Failure {
         200...299 => null,
         401, 403 => .refused,
         404, 410 => .not_found,
-        429, 500...599 => .{ .transport = .{ .retry_after_s = retry_after_s } },
+        429, 500...599 => .{ .transport = .{ .retry_after_s = retry_after_s, .http_status = status } },
         else => .{ .content = null },
     };
 }
@@ -400,6 +402,8 @@ const Stop = enum {
 };
 
 const Job = struct {
+    log_sink: ?log.Sink = null,
+    last_response: ?http.Response = null,
     allocator: std.mem.Allocator,
     transport: http.Transport,
     base: []u8,
@@ -516,12 +520,11 @@ const Job = struct {
             };
             return null;
         };
+        self.last_response = response;
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
             self.failure = failure;
             self.status = response.status;
-            // The execution layer logs requests that failed on their way out;
-            // an answered refusal is the one it cannot see. Typed facts only.
-            std.log.scoped(.metawork).warn("inbox request consumer=inbox request={s} status={d}", .{ @tagName(request), response.status });
+            self.rejected(std.meta.activeTag(request), response, .http_status, null);
             return null;
         }
         const body = buffer[0..response.body_len];
@@ -532,6 +535,21 @@ const Job = struct {
         return body;
     }
 
+    fn rejected(self: *Job, request: std.meta.Tag(inbox.Request), response: ?http.Response, reason: enum { http_status, invalid_response, transport }, body_bytes: ?usize) void {
+        const sink = self.log_sink orelse return;
+        const status: ?u16 = if (response) |r| r.status else null;
+        sink.record(.info, .@"inbox.request_rejected", .{
+            .request = request,
+            .reason = reason,
+            .http_status = status,
+            .http_request = if (response) |r| r.http_request else null,
+            .retry_after_s = if (response) |r| r.retry_after_s else null,
+            .body_bytes = body_bytes,
+            .client_request_key = if (self.work == .send) self.work.send.log_id else null,
+            .origin = @as(log.Origin, if (reason == .transport) .environment else .external_service),
+        });
+    }
+
     fn target(self: *const Job) http.Target {
         return .{ .base = self.base, .key = self.key, .isolation = self.isolation };
     }
@@ -539,7 +557,7 @@ const Job = struct {
     /// An answered request whose body this client cannot use.
     fn unusable(self: *Job, kind: std.meta.Tag(inbox.Request), body_len: usize) void {
         self.failure = .{ .content = null };
-        std.log.scoped(.metawork).warn("inbox response consumer=inbox request={s} body_bytes={d} result=invalid_response", .{ @tagName(kind), body_len });
+        self.rejected(kind, self.last_response, .invalid_response, body_len);
     }
 
     /// A mirror failure the work cannot go on from.
@@ -625,11 +643,14 @@ const Job = struct {
         // when it opens again. Typed facts only, and none for an end this
         // side chose.
         const response = self.transport.perform_fn(self.transport.context, self.target(), .events, .{ .stream = .{ .sink = &feed.writer } }, &self.cancellation, &diagnostic) catch |err| {
-            if (!feed.org and err != error.Cancelled) std.log.scoped(.metawork).warn("inbox request consumer=inbox request=events result={s}", .{@errorName(err)});
+            // The engine records transport failures, except an idle watch
+            // implemented by cancellation. That timeout belongs to the inbox.
+            if (!feed.org and err == error.Timeout and self.cancellation.idle.load(.acquire))
+                self.rejected(.events, null, .transport, null);
             return;
         };
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
-            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=events status={d}", .{response.status});
+            self.rejected(.events, response, .http_status, null);
             self.stream_end = switch (failure) {
                 .refused => .refused,
                 .transport => |value| .{ .ended = value.retry_after_s },
@@ -819,7 +840,7 @@ const Job = struct {
         if (statusFailure(response.status, response.retry_after_s)) |failure| {
             self.failure = failure;
             self.status = response.status;
-            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=messages status={d}", .{response.status});
+            self.rejected(.messages, response, .http_status, null);
             return false;
         }
         return feed.stop == null;
@@ -1013,7 +1034,7 @@ const Job = struct {
         };
         self.send_status = response.status;
         if (inbox.sendState(response.status) != .sent) {
-            std.log.scoped(.metawork).warn("inbox request consumer=inbox request=send status={d}", .{response.status});
+            self.rejected(.send, response, .http_status, null);
             return;
         }
         // The answer only shows the message early; an unreadable one is
@@ -1168,7 +1189,7 @@ const EventFeed = struct {
             var data = framed.data;
             if (data) |text| if (responseContainsKey(job.allocator, text, job.key)) {
                 data = null;
-                std.log.scoped(.metawork).warn("inbox event consumer=inbox event={s} result=credential", .{@tagName(kind)});
+                if (job.log_sink) |sink| sink.record(.warn, .@"inbox.event_discarded", .{ .kind = kind, .reason = .credential, .origin = .external_service });
             };
             const event = inbox.readEvent(job.allocator, .{ .kind = kind, .data = data }) catch return error.WriteFailed;
             job.post(event);
@@ -1183,7 +1204,7 @@ const EventFeed = struct {
 };
 
 pub const Coordinator = struct {
-    log_sink: ?@import("metawork_log_contract").Sink = null,
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     management: inbox.Management,
@@ -1311,18 +1332,39 @@ pub const Coordinator = struct {
             .memory => {},
         };
         self.openMirror();
+        self.recordCacheFailure(broken, switch (self.mirror.storage) {
+            .persistent => .reopened,
+            .temporary => .memory,
+            .failed => .failed,
+            .full => unreachable,
+        });
         self.call(.{ .set_storage = self.mirror.storage });
+    }
+
+    fn recordCacheFailure(self: *Coordinator, err: cache.Error, action: enum { retry, pause_writes, reopened, memory, failed }) void {
+        if (self.log_sink) |sink| sink.record(if (action == .failed) .@"error" else .warn, .@"inbox.cache_failed", .{
+            .@"error" = err,
+            .action = action,
+            .origin = switch (err) {
+                error.Full, error.Busy => log.Origin.environment,
+                error.Corrupt, error.Unavailable => .unknown,
+                error.OutOfMemory, error.Rejected => .internal,
+            },
+        });
     }
 
     fn storageFailed(self: *Coordinator, err: cache.Error) void {
         switch (err) {
-            error.Full => self.call(.{ .storage_full = self.now() +| full_retry_ms }),
+            error.Full => {
+                self.call(.{ .storage_full = self.now() +| full_retry_ms });
+                self.recordCacheFailure(err, .pause_writes);
+            },
             error.Corrupt, error.Unavailable => {
                 if (self.mirror.broken == null) self.mirror.broken = err;
                 inline for (mirror_slots) |name| if (@field(self, name)) |job| job.cancellation.cancel();
             },
             // The same instance, after the work's next delay.
-            error.Busy, error.OutOfMemory, error.Rejected => std.log.scoped(.metawork).warn("inbox cache operation failed: {s}", .{@errorName(err)}),
+            error.Busy, error.OutOfMemory, error.Rejected => self.recordCacheFailure(err, .retry),
         }
     }
 
@@ -1466,6 +1508,7 @@ pub const Coordinator = struct {
         self.call(.{ .confirmed = &confirmed });
         const kept = try arena.allocator().dupe(inbox.Id, confirmed);
         job.* = .{
+            .log_sink = self.log_sink,
             .allocator = self.allocator,
             .transport = self.transport,
             .base = base,
@@ -1571,7 +1614,12 @@ pub const Coordinator = struct {
             respondSendState(target, .failed);
             return true;
         };
-        self.send = self.startJob(.{ .send = .{ .reply = target, .body = owned, .request_key = request_key } }) catch {
+        self.send = self.startJob(.{ .send = .{
+            .reply = target,
+            .body = owned,
+            .request_key = request_key,
+            .log_id = .generate(self.io),
+        } }) catch {
             self.allocator.free(owned);
             respondSendState(target, .failed);
             return true;
@@ -2819,6 +2867,7 @@ const TestTransport = struct {
     keys_ok: bool = true,
     me: []const u8 = "{\"data\":{\"id\":\"u-me\",\"username\":\"me_u\",\"name\":\"Me\"}}",
     status: u16 = 200,
+    me_offline: bool = false,
     unread: []const u8 = "{\"data\":{\"unread\":2,\"byPeer\":[{\"peer\":{\"id\":\"ann\",\"username\":\"ann_u\",\"name\":\"Ann\"},\"unread\":2}]}}",
     /// The first sync, a forward sync, a member page and the list going back.
     first: []const u8 = "{\"data\":{\"messages\":[{\"id\":\"7\",\"at\":1795428968292,\"direction\":\"in\",\"from\":{\"id\":\"ann\",\"name\":\"Ann\"},\"text\":\"hello\",\"taskIds\":[13066],\"readAt\":null}]}}",
@@ -2826,6 +2875,8 @@ const TestTransport = struct {
     member: []const u8 = empty_list,
     backward: []const u8 = empty_list,
     member_status: u16 = 200,
+    read_status: u16 = 200,
+    backfill_status: u16 = 200,
     /// Holds every request until cleared, to keep a job in flight.
     block: std.atomic.Value(bool) = .init(false),
     /// Holds only member pages.
@@ -2834,6 +2885,7 @@ const TestTransport = struct {
     hold_first: std.atomic.Value(bool) = .init(false),
     send_status: ?u16 = 200,
     sends: usize = 0,
+    last_send_key: ?RequestKey = null,
     send_body: [256]u8 = undefined,
     send_body_len: usize = 0,
     /// The body of the last `POST /read`.
@@ -2851,6 +2903,7 @@ const TestTransport = struct {
             if (!std.mem.eql(u8, target.key, sentinel_key)) self.keys_ok = false;
             return self.events.serve(body.stream.sink, cancellation);
         }
+        if (request == .me and self.me_offline) return error.Network;
         const member = request == .messages and request.messages.peer != null;
         const first = request == .messages and !member and request.messages.limit == inbox.Limits.first_sync_page;
         while (self.block.load(.acquire) or (member and self.hold_member.load(.acquire)) or (first and self.hold_first.load(.acquire))) {
@@ -2879,6 +2932,7 @@ const TestTransport = struct {
             },
             .send => |post| send: {
                 self.sends += 1;
+                self.last_send_key = RequestKey.init(post.request_key orelse "");
                 self.send_body_len = @min(post.body.len, self.send_body.len);
                 @memcpy(self.send_body[0..self.send_body_len], post.body[0..self.send_body_len]);
                 break :send "{\"data\":{\"message\":{\"id\":\"s1\",\"at\":1795428969000,\"direction\":\"out\",\"from\":{\"id\":\"u-me\",\"name\":\"Me\"},\"text\":\"hi\",\"recipients\":[{\"id\":\"ann\",\"readAt\":null}]}}}";
@@ -2893,6 +2947,8 @@ const TestTransport = struct {
                 self.first,
         };
         var status = self.status;
+        if (request == .messages and (request.messages.before_id != null or request.messages.before_ms != null)) status = self.backfill_status;
+        if (request == .read) status = self.read_status;
         if (request == .send) status = self.send_status orelse {
             self.mutex.unlock(testing.io);
             return error.Network;
@@ -3238,10 +3294,16 @@ test "inbox coordinator: a refused key stops everything until the user retries; 
     var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
     fixture.init();
     defer fixture.deinit();
+    var states: log.testing.Records = .{};
+    var rejects: log.testing.Records = .{ .only = .@"inbox.request_rejected" };
+    fixture.management.runtime.log_sink = states.sink();
+    fixture.coordinator.log_sink = rejects.sink();
     fixture.transport.status = 401;
     fixture.coordinator.start(true);
     fixture.settle();
     try testing.expectEqual(inbox.State.reauthorize, fixture.view().state);
+    try states.expect(1, .@"inbox.state_changed", .@"error", .{ .from = "checking", .to = "reauthorize", .storage = "temporary", .origin = "external_service" });
+    try rejects.expect(0, .@"inbox.request_rejected", .info, .{ .request = "me", .reason = "http_status", .http_status = 401, .origin = "external_service" });
     try testing.expect(fixture.host.timer_ms == null);
     const asked = fixture.transport.count;
     fixture.host.now_ms += 10 * inbox.Limits.poll_interval_ms;
@@ -3266,6 +3328,59 @@ test "inbox coordinator: a refused key stops everything until the user retries; 
     const finds = fixture.source.finds;
     _ = fixture.coordinator.retry(fixture.binding());
     try testing.expectEqual(finds + 1, fixture.source.finds);
+}
+
+test "inbox coordinator records read and list backfill 404 replies at info" {
+    for ([_]bool{ false, true }) |backfill| {
+        var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+        fixture.transport.first = incomplete_first;
+        fixture.init();
+        defer fixture.deinit();
+        fixture.coordinator.start(true);
+        fixture.settle();
+        var records: log.testing.Records = .{ .only = .@"inbox.request_rejected" };
+        fixture.coordinator.log_sink = records.sink();
+        if (backfill) {
+            fixture.transport.backfill_status = 404;
+            try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.loadEarlier(fixture.binding()));
+        } else {
+            fixture.transport.read_status = 404;
+            try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "7"));
+        }
+        fixture.settle();
+        try testing.expect(records.count > 0);
+        for (0..records.count) |index| try records.expect(index, .@"inbox.request_rejected", .info, .{ .request = @as([]const u8, if (backfill) "messages" else "read"), .reason = "http_status", .http_status = 404, .origin = "external_service" });
+    }
+}
+
+test "inbox send 403 keeps the caller key on the wire and out of every log field" {
+    const caller_key = "11111111-2222-4333-8444-555555555555";
+    var records: log.testing.Records = .{};
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    fixture.init();
+    defer fixture.deinit();
+    fixture.coordinator.start(true);
+    fixture.settle();
+    fixture.coordinator.log_sink = records.sink();
+    fixture.management.runtime.log_sink = records.sink();
+    fixture.transport.send_status = 403;
+
+    var first_id: [36]u8 = undefined;
+    for (0..2) |i| {
+        try testing.expect(fixture.coordinator.sendMessage(fixture.capture.responder(), "s", .{ .binding = fixture.binding(), .request_id = i + 1, .peer = "ann", .text = "hi", .request_key = caller_key }));
+        fixture.settle();
+        try testing.expectEqualStrings(caller_key, fixture.transport.last_send_key.?.slice());
+        try testing.expect(std.mem.indexOf(u8, fixture.capture.last(), "\"state\":\"forbidden\"") != null);
+        try testing.expectEqual(i + 1, records.count);
+        const fields = records.entries[i].fields.json();
+        try testing.expect(std.mem.indexOf(u8, fields, caller_key) == null);
+        const parsed = try std.json.parseFromSlice(struct { client_request_key: []const u8 }, testing.allocator, fields, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const id = parsed.value.client_request_key;
+        try testing.expectEqual(36, id.len);
+        try records.expect(i, .@"inbox.request_rejected", .info, .{ .request = "send", .reason = "http_status", .http_status = 403, .origin = "external_service", .client_request_key = id });
+        if (i == 0) @memcpy(&first_id, id) else try testing.expect(!std.mem.eql(u8, &first_id, id));
+    }
 }
 
 test "inbox coordinator sends to the member id, shows the message at once, keeps it out of the mirror and syncs forward" {
@@ -3630,7 +3745,9 @@ test "inbox coordinator: a hello after delays of 300 s syncs at once" {
     defer fixture.deinit();
     fixture.init();
     fixture.transport.events.open = true;
-    fixture.transport.status = 503;
+    var states: log.testing.Records = .{};
+    fixture.management.runtime.log_sink = states.sink();
+    fixture.transport.me_offline = true;
     fixture.coordinator.start(true);
     fixture.settle();
     for (0..inbox.Limits.retry_ms.len) |_| {
@@ -3640,12 +3757,15 @@ test "inbox coordinator: a hello after delays of 300 s syncs at once" {
     }
     try testing.expectEqual(@as(?u64, fixture.host.now_ms + inbox.Limits.retry_ms[inbox.Limits.retry_ms.len - 1]), fixture.management.runtime.items.get(.me_check).retry_at);
     try testing.expectEqual(inbox.State.@"unreachable", fixture.view().state);
-    fixture.transport.status = 200;
+    try states.expect(1, .@"inbox.state_changed", .warn, .{ .from = "checking", .to = "unreachable", .storage = "temporary", .origin = "environment" });
+    try testing.expectEqual(2, states.count);
+    fixture.transport.me_offline = false;
     try testing.expect(!fixture.transport.asked("/open/v1/messages?limit=500"));
     try fixture.event(hello_event);
     fixture.settle();
     try testing.expect(fixture.transport.asked("/open/v1/messages?limit=500"));
     try testing.expectEqual(inbox.State.ready, fixture.view().state);
+    try states.expect(states.count - 1, .@"inbox.state_changed", .info, .{ .from = "checking", .to = "ready", .storage = "temporary", .origin = null });
 }
 
 test "inbox coordinator: back in front while live, a sync 15 s old runs again" {

@@ -2,6 +2,16 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
+const contract = await readFile(
+  new URL("../../src/foundation/log/contract.zig", import.meta.url),
+  "utf8",
+);
+const registry = contract.match(/pub const Event = enum \{([\s\S]*?)^\};/m);
+assert.ok(registry, "missing log event registry");
+const events = new Set(
+  [...registry[1].matchAll(/^\s*@"([^"]+)",/gm)].map((entry) => entry[1]),
+);
+
 async function records(role, filename) {
   const file = await readFile(path.join(process.argv[2], filename), "utf8");
   assert(file.endsWith("\n"));
@@ -12,7 +22,13 @@ async function records(role, filename) {
       assert(Buffer.byteLength(line) + 1 <= 4096);
       const row = JSON.parse(line);
       const renderer = row.event === "renderer.error";
+      assert.ok(events.has(row.event), "unregistered log event");
       if (renderer) assert.equal(role, "ui");
+      else
+        assert.ok(
+          !Object.hasOwn(row.fields, "message"),
+          "unexpected message field",
+        );
       assert.equal(row.proc, renderer ? "renderer" : role);
       if (role === "execution")
         assert.equal(filename, `execution.${row.pid}.log`);
@@ -25,6 +41,11 @@ async function records(role, filename) {
       let privacyInput = line;
       if (row.event === "log.header") {
         assert(!Object.hasOwn(row.fields, "build_number"));
+        assert.ok(
+          ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"].includes(
+            row.fields.optimize,
+          ),
+        );
         assert.equal(row.fields.ui_language, process.argv[3]);
         // WebView2's four-part runtime version may look like an IPv4 address.
         // Validate its own grammar before scanning the rest of the record.
