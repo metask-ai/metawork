@@ -1292,7 +1292,7 @@ pub fn run(init: std.process.Init) !void {
             .context = if (stores_state.scheduled_task) |*store| store else null,
             .enabled = stores_state.scheduled_task != null,
             .restored_bytes = stores_state.scheduled_task_restored_bytes,
-            .restore_failed = stores_state.scheduled_task_restore_failed,
+            .restore_error = stores_state.scheduled_task_restore_error,
             .commit_fn = app_stores.commitScheduledTaskStore,
             .recover_fn = app_stores.recoverScheduledTaskStore,
         },

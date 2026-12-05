@@ -57,7 +57,7 @@ pub const Persistence = struct {
     context: ?*anyopaque = null,
     enabled: bool = false,
     restored_bytes: ?[]const u8 = null,
-    restore_failed: bool = false,
+    restore_error: ?anyerror = null,
     commit_fn: *const fn (?*anyopaque, []const u8) PersistenceCommit = unsupportedCommit,
     recover_fn: *const fn (?*anyopaque, []const u8) PersistenceCommit = unsupportedCommit,
 
@@ -92,6 +92,10 @@ pub const PersistenceRecoveryOutcome = enum {
     outcome_unknown,
 };
 
+fn recordPersistenceBlocked(sink: ?log.Sink, health: PersistenceHealth, origin: log.Origin) void {
+    if (sink) |observer| observer.record(.@"error", .@"schedule.persistence_blocked", .{ .health = health, .origin = origin });
+}
+
 fn bootstrapStore(
     allocator: std.mem.Allocator,
     limits: state.Limits,
@@ -101,6 +105,9 @@ fn bootstrapStore(
 ) Error!state.Store {
     errdefer |err| if (health.* == .ready) log.storageOpenFailed(sink, .schedules, err);
 
+    if (health.* != .ready) {
+        recordPersistenceBlocked(sink, health.*, if (persistence_capability.restore_error) |err| log.storageFailureOrigin(err) else .unknown);
+    }
     if (health.* != .ready or persistence_capability.restored_bytes == null)
         return state.Store.init(allocator, limits);
     return persistence.decode(
@@ -112,6 +119,7 @@ fn bootstrapStore(
         if (!try persistence.isRetiredStore(allocator, persistence_capability.restored_bytes.?)) {
             health.* = .corrupt;
             log.storageOpenFailed(sink, .schedules, err);
+            recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(err));
             return state.Store.init(allocator, limits);
         }
         var empty = try state.Store.init(allocator, limits);
@@ -120,17 +128,19 @@ fn bootstrapStore(
         defer allocator.free(output);
         const bytes = try persistence.encode(output, &empty);
         const outcome = persistence_capability.recover(bytes);
-        if (outcome != .committed) log.storageOpenFailed(sink, .schedules, switch (outcome) {
+        health.* = switch (outcome) {
+            .committed => return empty,
+            .failed, .environment_failed => .write_failed,
+            .outcome_unknown => .outcome_unknown,
+        };
+        const recovery_error = switch (outcome) {
             .failed => error.WriteFailed,
             .environment_failed => error.IoFailed,
             .outcome_unknown => error.PersistenceOutcomeUnknown,
             .committed => unreachable,
-        });
-        health.* = switch (outcome) {
-            .committed => .ready,
-            .failed, .environment_failed => .write_failed,
-            .outcome_unknown => .outcome_unknown,
         };
+        log.storageOpenFailed(sink, .schedules, recovery_error);
+        recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(recovery_error));
         return empty;
     };
 }
@@ -236,10 +246,11 @@ pub const Admission = union(enum) {
     /// Run on this exact catalog generation.
     run: u64,
     /// The Account or the catalog is on its way: retry on the preflight
-    /// interval without recording anything.
+    /// interval without consuming the point.
     wait,
+    catalog_loading,
     /// Nothing changes until the Account does: no login, or the current
-    /// catalog belongs to another account. Never armed, never recorded.
+    /// catalog belongs to another account. Excluded from timer selection.
     hold: Hold,
     /// The bound source no longer lists this model, or lists it under
     /// another protocol. It may come back, so a plan with later runs goes on.
@@ -248,6 +259,18 @@ pub const Admission = union(enum) {
     stop,
 
     pub const Hold = enum { signed_out, other_account };
+
+    fn deferredReason(self: Admission) ?state.Deferral.Reason {
+        return switch (self) {
+            .wait => .wait,
+            .catalog_loading => .catalog_loading,
+            .hold => |reason| switch (reason) {
+                .signed_out => .signed_out,
+                .other_account => .other_account,
+            },
+            .skip, .stop, .run => null,
+        };
+    }
 };
 
 /// Callback-scoped per-definition authority; never a global model binding.
@@ -263,10 +286,33 @@ pub const ExecutionBinding = struct {
     }
 };
 
-const Due = struct {
+const Trigger = struct {
     id: u64,
     planned_at_unix_seconds: u64,
     triggered_at_unix_seconds: u64,
+    source: OccurrenceSource,
+    catch_up: ?struct { recurrence: Recurrence, first_due: u64 } = null,
+
+    fn record(self: Trigger, sink: ?log.Sink, result: state.OccurrenceResult, reason: ?FailureReason, task_id: u64, origin: ?log.Origin) void {
+        const observer = sink orelse return;
+        const level: log.Level = switch (result) {
+            .submitted => .info,
+            .skipped => .warn,
+            .rejected => .@"error",
+            .claimed => unreachable, // Intermediate claim, before the launch result.
+        };
+        const missed: ?u64 = if (self.catch_up) |due| due.recurrence.missedPoints(due.first_due, self.planned_at_unix_seconds) else 0;
+        observer.record(level, .@"schedule.occurrence", .{
+            .schedule_id = self.id,
+            .source = self.source,
+            .result = result,
+            .reason = reason,
+            .late_s = self.triggered_at_unix_seconds -| self.planned_at_unix_seconds,
+            .missed_points = missed,
+            .task_id = task_id,
+            .origin = origin,
+        });
+    }
 };
 
 const Claim = struct {
@@ -392,7 +438,7 @@ pub const Runtime = struct {
         };
         var health: PersistenceHealth =
             if (configuration.persistence.enabled) .ready else .unavailable;
-        if (configuration.persistence.restore_failed) health = .read_failed;
+        if (configuration.persistence.restore_error != null) health = .read_failed;
         const store = try bootstrapStore(
             allocator,
             state_limits,
@@ -437,6 +483,8 @@ pub const Runtime = struct {
 
     fn setPersistenceHealth(self: *Runtime, health: PersistenceHealth, origin: log.Origin) void {
         log.storageHealthChanged(self.log_sink, .schedules, self.persistence_health, health, origin);
+        if (self.persistence_health == .ready and health != .ready)
+            recordPersistenceBlocked(self.log_sink, health, origin);
         self.persistence_health = health;
     }
 
@@ -610,15 +658,12 @@ pub const Runtime = struct {
     ) anyerror!u64 {
         try self.validateManual(id, expected_epoch);
         const current = self.timer.now() orelse return error.ScheduleTimerUnavailable;
-        return self.triggerOccurrence(
-            id,
-            current,
-            current,
-            .manual,
-            binding,
-            tasks,
-            redaction,
-        ) catch |err| {
+        return self.triggerOccurrence(.{
+            .id = id,
+            .planned_at_unix_seconds = current,
+            .triggered_at_unix_seconds = current,
+            .source = .manual,
+        }, binding, tasks, redaction) catch |err| {
             if (err == error.ScheduledOccurrenceCapacity)
                 self.stopForOccurrenceCapacity(id, redaction);
             return err;
@@ -632,15 +677,7 @@ pub const Runtime = struct {
         tasks: TaskEffects,
     ) void {
         const due = self.dueNow(binding, redaction) orelse return;
-        _ = self.triggerOccurrence(
-            due.id,
-            due.planned_at_unix_seconds,
-            due.triggered_at_unix_seconds,
-            .timer,
-            binding,
-            tasks,
-            redaction,
-        ) catch |err| {
+        _ = self.triggerOccurrence(due, binding, tasks, redaction) catch |err| {
             if (err == error.ScheduledOccurrenceCapacity) {
                 self.stopForOccurrenceCapacity(due.id, redaction);
             } else if (err == error.ScheduleAdmissionWaiting) {
@@ -787,7 +824,7 @@ pub const Runtime = struct {
         self: *Runtime,
         binding: ExecutionBinding,
         redaction: Redaction,
-    ) ?Due {
+    ) ?Trigger {
         if (!self.background_available or self.persistence_health != .ready or !binding.available) {
             self.timer.cancelCurrent();
             return null;
@@ -802,6 +839,8 @@ pub const Runtime = struct {
             .id = item.id,
             .planned_at_unix_seconds = (item.recurrence.lastAtOrBefore(current) catch return null) orelse return null,
             .triggered_at_unix_seconds = current,
+            .source = .timer,
+            .catch_up = .{ .recurrence = item.recurrence, .first_due = item.next_run_at_unix_seconds.? },
         };
     }
 
@@ -881,7 +920,7 @@ pub const Runtime = struct {
         };
         var owned = true;
         defer if (owned) candidate.deinit();
-        candidate.markNeedsAttention(candidate.find(id) orelse return, .capacity_reached);
+        candidate.markNeedsAttention(candidate.find(id) orelse return, .capacity_reached, .internal);
         self.commitCandidate(&candidate, redaction) catch {
             if (self.persistence_health == .ready) {
                 self.setPersistenceHealth(.write_failed, .internal);
@@ -1019,14 +1058,15 @@ pub const Runtime = struct {
 
     fn triggerOccurrence(
         self: *Runtime,
-        id: u64,
-        planned_at_unix_seconds: u64,
-        triggered_at_unix_seconds: u64,
-        source: OccurrenceSource,
+        trigger: Trigger,
         authority: ExecutionBinding,
         tasks: TaskEffects,
         redaction: Redaction,
     ) anyerror!u64 {
+        const id = trigger.id;
+        const source = trigger.source;
+        const planned_at_unix_seconds = trigger.planned_at_unix_seconds;
+        const triggered_at_unix_seconds = trigger.triggered_at_unix_seconds;
         const blocking_task_id = try self.activeTaskId(id, tasks);
         const item = self.store.find(id) orelse return error.UnknownScheduledTask;
         var catalog_generation: u64 = 0;
@@ -1035,8 +1075,9 @@ pub const Runtime = struct {
             const admission = authority.admit(binding);
             switch (admission) {
                 .run => |generation| catalog_generation = generation,
-                // Nothing is recorded, so the due point stays where it is.
-                .wait, .hold => {
+                // Deferral leaves the durable occurrence cursor at this due point.
+                .wait, .catalog_loading, .hold => {
+                    self.recordDeferral(item, admission.deferredReason().?, triggered_at_unix_seconds);
                     if (source == .timer)
                         item.preflight_retry_at_unix_seconds = triggered_at_unix_seconds +| preflight_retry_seconds;
                     return error.ScheduledTaskBindingWaiting;
@@ -1044,17 +1085,21 @@ pub const Runtime = struct {
                 .skip, .stop => {
                     // A paused or finished plan has no timer of its own to
                     // stop: run by hand it is only reported.
-                    if (source == .manual and (!item.enabled or item.health != .ready))
-                        return error.ScheduledTaskBindingGone;
-                    // A skip may never end a plan: with no run after this
-                    // one it stops instead, without spending that run.
-                    const point = if (source == .timer) triggered_at_unix_seconds else item.next_run_at_unix_seconds.?;
-                    if (admission == .stop or (try item.recurrence.firstStrictlyAfter(point)) == null)
-                        return self.stopUnspent(id, source, redaction);
+                    item.deferral = null;
+                    const origin: log.Origin = if (admission == .stop) .user else .external_service;
+                    if (item.enabled and item.health == .ready) {
+                        // A skip cannot end the plan. Stop without spending its only run.
+                        const point = if (source == .timer) triggered_at_unix_seconds else item.next_run_at_unix_seconds.?;
+                        if (admission == .stop or (try item.recurrence.firstStrictlyAfter(point)) == null)
+                            return self.stopUnspent(trigger, origin, redaction);
+                    }
                     // A manual run never moves the plan; the due point
                     // records its own skip.
-                    if (source == .manual) return error.ScheduledTaskBindingGone;
-                    return self.skipOccurrence(id, planned_at_unix_seconds, triggered_at_unix_seconds, 0, redaction);
+                    if (source == .manual) {
+                        trigger.record(self.log_sink, .rejected, .execution_changed, 0, origin);
+                        return error.ScheduledTaskBindingGone;
+                    }
+                    return self.skipOccurrence(trigger, 0, redaction);
                 },
             }
             // Control resolves the complete source authority before the
@@ -1069,29 +1114,40 @@ pub const Runtime = struct {
                 .permission_profile = item.permission_profile,
             })) {
                 .ready => {},
-                .wait => return error.ScheduleAdmissionWaiting,
+                .wait => {
+                    self.recordDeferral(item, .task_history, triggered_at_unix_seconds);
+                    return error.ScheduleAdmissionWaiting;
+                },
                 .retry => |cause| {
+                    self.recordDeferral(item, .preflight_retry, triggered_at_unix_seconds);
                     item.preflight_retry_at_unix_seconds = triggered_at_unix_seconds +| preflight_retry_seconds;
                     return cause;
                 },
                 .rejected => |cause| {
+                    item.deferral = null;
+                    trigger.record(self.log_sink, .rejected, .task_start_failed, 0, if (cause == error.OutOfMemory) .internal else .unknown);
                     item.preflight_retry_at_unix_seconds = null;
                     return cause;
                 },
             }
         } else {
-            if (source != .timer) return error.PreviousTaskActive;
+            if (source != .timer) {
+                trigger.record(self.log_sink, .rejected, .previous_task_running, blocking_task_id, .user);
+                return error.PreviousTaskActive;
+            }
             // A skip may never end a plan: a one-time plan's only run waits
             // for the one still going instead.
             if ((try item.recurrence.firstStrictlyAfter(triggered_at_unix_seconds)) == null) {
+                self.recordDeferral(item, .previous_task_running, triggered_at_unix_seconds);
                 item.preflight_retry_at_unix_seconds = triggered_at_unix_seconds +| preflight_retry_seconds;
                 return error.PreviousTaskActive;
             }
         }
+        item.deferral = null;
         item.preflight_retry_at_unix_seconds = null;
         // No run of a plan overlaps another: this due point is skipped.
         if (blocking_task_id != 0)
-            return self.skipOccurrence(id, planned_at_unix_seconds, triggered_at_unix_seconds, blocking_task_id, redaction);
+            return self.skipOccurrence(trigger, blocking_task_id, redaction);
         var claim = try self.beginOccurrence(
             id,
             planned_at_unix_seconds,
@@ -1124,6 +1180,10 @@ pub const Runtime = struct {
                 ) catch unreachable;
                 _ = self.retainExternalResult(completion, redaction);
                 claim.completion = null;
+                trigger.record(self.log_sink, .submitted, null, task_id, null);
+                if (source == .timer and trigger.catch_up.?.recurrence == .once) {
+                    if (self.log_sink) |sink| sink.record(.info, .@"schedule.completed", .{ .schedule_id = id });
+                }
                 return task_id;
             },
             .rejected => |failure| {
@@ -1134,6 +1194,7 @@ pub const Runtime = struct {
                     failure.reason,
                     failure.task_id,
                 ) catch unreachable;
+                trigger.record(self.log_sink, .rejected, failure.reason, failure.task_id, failure.reason.origin());
                 const committed = self.retainExternalResult(completion, redaction);
                 claim.completion = null;
                 if (committed) _ = self.notifier.notify(.{
@@ -1150,11 +1211,12 @@ pub const Runtime = struct {
     /// Stops the definition for the user to edit without spending the due
     /// point it was judged at: its source is gone for good, or skipping would
     /// have ended it.
-    fn stopUnspent(self: *Runtime, id: u64, source: OccurrenceSource, redaction: Redaction) anyerror!u64 {
+    fn stopUnspent(self: *Runtime, trigger: Trigger, origin: log.Origin, redaction: Redaction) anyerror!u64 {
+        const id = trigger.id;
         var candidate = try self.store.clone(self.allocator);
         var owned = true;
         defer if (owned) candidate.deinit();
-        candidate.markNeedsAttention(candidate.find(id).?, .execution_changed);
+        candidate.markNeedsAttention(candidate.find(id).?, .execution_changed, origin);
         try self.commitCandidate(&candidate, redaction);
         self.replace(&candidate);
         owned = false;
@@ -1165,7 +1227,8 @@ pub const Runtime = struct {
         });
         // A timer wake goes on for every other definition; a manual request
         // reports why nothing started.
-        return if (source == .timer) 0 else error.ScheduledTaskBindingGone;
+        trigger.record(self.log_sink, .rejected, .execution_changed, 0, origin);
+        return if (trigger.source == .timer) 0 else error.ScheduledTaskBindingGone;
     }
 
     /// Records a skipped due point and moves the plan on, which stays enabled:
@@ -1175,12 +1238,11 @@ pub const Runtime = struct {
     /// replaces it.
     fn skipOccurrence(
         self: *Runtime,
-        id: u64,
-        planned_at_unix_seconds: u64,
-        triggered_at_unix_seconds: u64,
+        trigger: Trigger,
         blocking_task_id: u64,
         redaction: Redaction,
     ) anyerror!u64 {
+        const id = trigger.id;
         const model_gone = blocking_task_id == 0;
         const repeated = model_gone and if (self.store.find(id).?.last_occurrence) |last|
             last.result == .skipped and last.reason == .execution_changed
@@ -1192,12 +1254,14 @@ pub const Runtime = struct {
         const item = candidate.find(id).?;
         item.preflight_retry_at_unix_seconds = null;
         if (model_gone)
-            try candidate.markModelSkipped(item, planned_at_unix_seconds, triggered_at_unix_seconds)
+            try candidate.markModelSkipped(item, trigger.planned_at_unix_seconds, trigger.triggered_at_unix_seconds)
         else
-            try candidate.markSkipped(item, planned_at_unix_seconds, triggered_at_unix_seconds, blocking_task_id);
+            try candidate.markSkipped(item, trigger.planned_at_unix_seconds, trigger.triggered_at_unix_seconds, blocking_task_id);
         try self.commitCandidate(&candidate, redaction);
         self.replace(&candidate);
         owned = false;
+        const reason: FailureReason = if (model_gone) .execution_changed else .previous_task_running;
+        trigger.record(self.log_sink, .skipped, reason, blocking_task_id, reason.origin());
         if (!repeated) _ = self.notifier.notify(.{
             .scheduled_task_id = id,
             .task_id = blocking_task_id,
@@ -1326,6 +1390,39 @@ pub const Runtime = struct {
         return redactStore(&self.store, redaction, additional_credential);
     }
 
+    fn recordDeferral(self: *Runtime, item: *state.Item, reason: state.Deferral.Reason, now_s: u64) void {
+        const sink = self.log_sink orelse return;
+        const since = if (item.deferral) |previous| previous.since else now_s;
+        const duration = now_s -| since;
+        const already_warned = if (item.deferral) |previous| previous.warned else false;
+        const warn = already_warned or duration > std.time.s_per_hour;
+        if (item.deferral) |previous| {
+            if (previous.reason == reason and previous.warned == warn) return;
+        }
+        item.deferral = .{ .reason = reason, .since = since, .warned = warn };
+        sink.record(if (warn) .warn else .info, .@"schedule.deferred", .{ .schedule_id = item.id, .admission = reason, .deferred_s = duration });
+    }
+
+    // Held definitions have no timer of their own. On an existing wake,
+    // observe exclusion or release even when every definition is held.
+    fn observeHold(self: *Runtime, item: *state.Item, admission: Admission) void {
+        if (self.log_sink == null) return;
+        if (admission == .hold) {
+            const now_s = self.timer.now() orelse return;
+            self.recordDeferral(item, admission.deferredReason().?, now_s);
+            return;
+        }
+        const previous = item.deferral orelse return;
+        if (previous.reason != .signed_out and previous.reason != .other_account) return;
+        const now_s = self.timer.now() orelse return;
+        if (admission.deferredReason()) |reason| {
+            self.recordDeferral(item, reason, now_s);
+        } else {
+            self.recordDeferral(item, previous.reason, now_s);
+            item.deferral = null;
+        }
+    }
+
     fn timerDueAt(item: *const state.Item) u64 {
         return @max(item.next_run_at_unix_seconds.?, item.preflight_retry_at_unix_seconds orelse 0);
     }
@@ -1337,8 +1434,10 @@ pub const Runtime = struct {
         for (self.store.items) |*entry| {
             const item = if (entry.*) |*value| value else continue;
             if (!item.enabled or item.health != .ready or item.next_run_at_unix_seconds == null or
-                item.waiting_for_task_history or
-                authority.admit(item.bindingView()) == .hold) continue;
+                item.waiting_for_task_history) continue;
+            const admission = authority.admit(item.bindingView());
+            self.observeHold(item, admission);
+            if (admission == .hold) continue;
             if (earliest == null or timerDueAt(item) < timerDueAt(earliest.?)) earliest = item;
         }
         return earliest;
@@ -1357,7 +1456,7 @@ pub const Runtime = struct {
         var candidate = self.store.clone(self.allocator) catch return false;
         var owned = true;
         defer if (owned) candidate.deinit();
-        candidate.markNeedsAttention(candidate.find(item.id) orelse return false, .timer_unavailable);
+        candidate.markNeedsAttention(candidate.find(item.id) orelse return false, .timer_unavailable, .unknown);
         self.commitCandidate(&candidate, redaction) catch return false;
         self.replace(&candidate);
         owned = false;
@@ -1379,7 +1478,7 @@ pub const Runtime = struct {
         const binding: *const ExecutionBinding = @ptrCast(@alignCast(context.?));
         return switch (binding.admit(bound)) {
             .run => .runnable,
-            .wait => .waiting,
+            .wait, .catalog_loading => .waiting,
             .hold => |reason| switch (reason) {
                 .signed_out => .signed_out,
                 .other_account => .other_account,
@@ -1430,6 +1529,16 @@ pub const Runtime = struct {
     fn replace(self: *Runtime, candidate: *state.Store) void {
         self.store.deinit();
         self.store = candidate.*;
+        for (self.store.items) |*entry| {
+            const item = if (entry.*) |*value| value else continue;
+            const origin = item.pending_attention orelse continue;
+            if (self.log_sink) |sink| sink.record(.@"error", .@"schedule.needs_attention", .{
+                .schedule_id = item.id,
+                .reason = item.failure_reason.?,
+                .origin = origin,
+            });
+            item.pending_attention = null;
+        }
         candidate.* = undefined;
         self.changed = true;
     }
@@ -1512,7 +1621,7 @@ fn stopGoneBinding(
     // not a durable change to this schedule's captured binding.
     if (!binding.available or !item.enabled or item.health != .ready) return false;
     if (binding.admit(item.bindingView()) != .stop) return false;
-    store.markNeedsAttention(item, .execution_changed);
+    store.markNeedsAttention(item, .execution_changed, .user);
     return true;
 }
 
@@ -1525,7 +1634,7 @@ fn reconcileWorkspaceInStore(
     for (store.items) |*entry| {
         const item = &(entry.* orelse continue);
         if (!item.enabled or item.health != .ready) continue;
-        store.markNeedsAttention(item, .workspace_unavailable);
+        store.markNeedsAttention(item, .workspace_unavailable, .environment);
         changed = true;
     }
     return changed;
@@ -1761,7 +1870,7 @@ test "source rebinding moves one source's identity and nothing else" {
     }
     // Paused and stopped definitions keep their identity like any other.
     try runtime.store.setEnabled(ids[1], 1, false, 100);
-    runtime.store.markNeedsAttention(runtime.store.find(ids[2]).?, .permission_required);
+    runtime.store.markNeedsAttention(runtime.store.find(ids[2]).?, .permission_required, .user);
     const commits = effects.commits;
     for ([_]PersistenceHealth{ .read_failed, .corrupt, .write_failed, .outcome_unknown }) |health| {
         runtime.persistence_health = health;
@@ -1881,7 +1990,8 @@ test "current Schedule corruption and allocation exhaustion never authorize an a
         var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .log_sink = records.sink(), .persistence = effects.persistence() });
         defer runtime.deinit();
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "schedules", .@"error" = "ScheduledTaskStoreCorrupt", .origin = "unknown" });
-        try std.testing.expectEqual(1, records.count);
+        try records.expect(1, .@"schedule.persistence_blocked", .@"error", .{ .health = "corrupt", .origin = "unknown" });
+        try std.testing.expectEqual(2, records.count);
         try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
         try std.testing.expectEqual(@as(usize, 0), effects.recoveries);
         try std.testing.expectEqual(@as(usize, 0), effects.commits);
@@ -2527,7 +2637,7 @@ test "an invalid plan cannot block a valid plan timer" {
     try std.testing.expectEqual(@as(u64, 42), runtime.store.find(valid_id).?.last_occurrence.?.task_id);
 }
 
-test "waiting and held schedules record nothing and later run only their latest point" {
+test "waiting and held schedules preserve their cursor and later run only their latest point" {
     for ([_]Admission{ .wait, .{ .hold = .signed_out }, .{ .hold = .other_account } }) |blocked| {
         var effects: TestEffects = .{};
         var tasks: TestTasks = .{};

@@ -2417,6 +2417,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_schedule_state.addImport("metawork_product_models_contract", models_contract);
+    product_schedule_state.addImport("metawork_log_contract", metawork_log_contract);
     product_schedule_state.addImport("product_schedule_calendar", schedule_calendar);
     const product_schedule_persistence = b.createModule(.{
         .root_source_file = b.path("src/product/schedule/persistence.zig"),

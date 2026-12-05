@@ -8584,10 +8584,10 @@ pub const Runtime = struct {
             }
             // Without a catalog for this account its content says nothing
             // yet; a renewal leaves the catalog as it is.
-            _ = self.admittedMetaskGeneration(use) orelse return .wait;
+            _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
         }
         return switch (self.custom_providers.lookup(binding.model_ref, .{ .bound = binding.source_generation })) {
-            .not_ready => .wait,
+            .not_ready => .catalog_loading,
             // A Metask source is one account: another account's catalog is
             // current. A Custom Provider's new key or endpoint never returns.
             .source_changed => if (metask) .{ .hold = .other_account } else .stop,

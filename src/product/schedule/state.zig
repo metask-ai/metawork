@@ -1,5 +1,6 @@
 //! Product Schedule-owned bounded state and occurrence transitions.
 
+const log = @import("metawork_log_contract");
 const std = @import("std");
 const models_contract = @import("metawork_product_models_contract");
 const calendar = @import("product_schedule_calendar");
@@ -127,6 +128,18 @@ pub const Recurrence = union(enum) {
         return self.firstAtOrAfter(unix_seconds + 1);
     }
 
+    /// Number of due points in [first_due, latest), excluding the point
+    /// being run. Calendar rules use the same gap, fold and day selection
+    /// as the scheduler. An unresolvable cursor cannot affect admission.
+    pub fn missedPoints(self: Recurrence, first_due: u64, latest: u64) ?u64 {
+        if (first_due >= latest) return 0;
+        switch (self) {
+            .once => return 0,
+            .interval => |interval| return (latest - first_due) / interval.every_seconds,
+            .calendar => |rule| return rule.missedPoints(first_due, latest),
+        }
+    }
+
     pub fn lastAtOrBefore(self: Recurrence, unix_seconds: u64) error{InvalidSchedule}!?u64 {
         try self.validate();
         return switch (self) {
@@ -164,6 +177,24 @@ pub const FailureReason = enum {
     persistence_failed,
     host_interrupted,
     permission_required,
+
+    pub fn origin(self: FailureReason) log.Origin {
+        return switch (self) {
+            .previous_task_running, .permission_required => .user,
+            .execution_changed => .external_service,
+            .workspace_unavailable => .environment,
+            .capacity_reached => .internal,
+            .timer_unavailable, .host_interrupted, .persistence_failed, .task_start_failed, .shutting_down => .unknown,
+        };
+    }
+};
+
+pub const Deferral = struct {
+    pub const Reason = enum { wait, catalog_loading, signed_out, other_account, preflight_retry, task_history, previous_task_running };
+
+    reason: Reason,
+    since: u64,
+    warned: bool,
 };
 
 pub const OccurrenceSource = enum {
@@ -257,6 +288,10 @@ pub const Item = struct {
     /// Earliest retry after a transient resolve failure. Process-local only.
     preflight_retry_at_unix_seconds: ?u64 = null,
     waiting_for_task_history: bool = false,
+    // Diagnostic state is process-local. An attention transition belongs to
+    // the candidate until Runtime publishes it (or discards the candidate).
+    deferral: ?Deferral = null,
+    pending_attention: ?log.Origin = null,
 
     pub fn occurrences(self: *const Item) []const Occurrence {
         return self.occurrence_history[0..self.occurrence_count];
@@ -359,6 +394,7 @@ pub const Store = struct {
             });
             const copied = result.find(item.id).?;
             copied.preflight_retry_at_unix_seconds = item.preflight_retry_at_unix_seconds;
+            copied.deferral = item.deferral;
             copied.waiting_for_task_history = item.waiting_for_task_history;
             copied.title_redacted = item.title_redacted;
             copied.input.redacted = item.input.redacted;
@@ -535,6 +571,7 @@ pub const Store = struct {
             return;
         if (item.epoch == std.math.maxInt(u64))
             return error.ScheduledTaskIdentityExhausted;
+        item.deferral = null;
         if (enabled) {
             item.next_run_at_unix_seconds = try nextUnconsumedAtOrAfter(item, item.recurrence, now_unix_seconds);
             item.enabled = item.next_run_at_unix_seconds != null;
@@ -619,7 +656,7 @@ pub const Store = struct {
         occurrence.reason = reason;
         occurrence.task_id = task_id;
         item.last_occurrence = occurrence.*;
-        self.markNeedsAttention(item, reason);
+        self.markNeedsAttention(item, reason, reason.origin());
     }
 
     pub fn interruptClaimedOccurrences(self: *Store) bool {
@@ -631,7 +668,7 @@ pub const Store = struct {
                 occurrence.result = .rejected;
                 occurrence.reason = .host_interrupted;
                 if (index + 1 == item.occurrence_count) item.last_occurrence = occurrence.*;
-                self.markNeedsAttention(item, .host_interrupted);
+                self.markNeedsAttention(item, .host_interrupted, .unknown);
                 changed = true;
             }
         }
@@ -672,7 +709,7 @@ pub const Store = struct {
                 item.last_occurrence.?.notification_sent = true;
             }
             if (permission_failure_profile == item.permission_profile) {
-                self.markNeedsAttention(item, .permission_required);
+                self.markNeedsAttention(item, .permission_required, .user);
                 return true;
             }
             return false;
@@ -724,7 +761,11 @@ pub const Store = struct {
         _: *Store,
         item: *Item,
         reason: FailureReason,
+        origin: log.Origin,
     ) void {
+        if (item.health != .needs_attention or item.failure_reason != reason)
+            item.pending_attention = origin;
+        item.deferral = null;
         item.enabled = false;
         item.health = .needs_attention;
         item.failure_reason = reason;
