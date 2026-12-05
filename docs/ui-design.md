@@ -599,12 +599,12 @@ AgentCore typed CoreEvent
 | ----------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | User instruction  | Run 存在                                                                  | 历史稳定；正文下方始终有复制动作，可用时带弱化提交时间                                         |
 | Assistant output  | 至少一个非空 commentary、provisional、final/partial 或必要 redaction note | 按插话锚点分为连续阅读块；closed part 稳定，尾部原位增长、定性或回滚                           |
-| Process surface   | Host 投影的工具组                                                         | 运行中以说明或当前动作为主，终态保留过程摘要和异常详情                                         |
+| Process surface   | Host 投影的工具组                                                         | 运行中与说明穿插显示组摘要并可点开明细，终态只保留摘要、失败原因和文件审查入口                 |
 | Intervention      | 当前 Run 存在 pending UI                                                  | 只显示唯一可操作控件，不伪装成 Assistant 文本                                                  |
 | Terminal notice   | partial、非 completed outcome 或完成但无 response                         | 与 partial 合并为唯一准确提示，不重复成功结果                                                  |
 | Response metadata | Run 已 terminal 且存在非空 final/partial response                         | 位于所属回复块末尾，有生成图片或视频时排在最后一个预览下方；复制动作、完成时间和本轮模型同一行 |
 
-运行中，本轮顶部显示来自 Host 样本的计时。主阅读流优先显示 `commentary` 和已到达的 `provisional`。缺少说明时，在流底部用一行显示当前工具动作，或在没有活动工具时显示 Host 阶段。并行跨组时采用最后一个活动组的工具动作，`thinking` 阶段只显示「正在思考」。需要人工决定、停止或恢复连接的状态独立呈现。思考块的正文和耗时不进入阅读流或展开明细，仅有思考块的过程段不占位。
+运行中，本轮顶部显示来自 Host 样本的计时。主阅读流按 Host 顺序穿插显示 `commentary`、已到达的 `provisional` 与工具组。每组用一行摘要表示，例如「已读取 3 个文件 · 已运行 2 条命令」；含失败、未完成或运行中调用的组显示调用数及对应数量。用户点开组后按页读取组内全部调用，正在执行的调用以动作和对象呈现，例如「正在运行 npm test」；明细随过程版本限频刷新。未点开的组只在需要直接显示失败原因或文件审查入口时读取明细。流底部始终用一行显示当前动作：有活动工具时显示其动作和对象，并行跨组时采用最后一个活动组的工具；没有活动工具时显示 Host 阶段，`thinking` 只显示「正在思考」。只有 `writing_response` 时不显示该行，流式正文本身就是进度。说明与当前动作行互不替代。需要人工决定、停止或恢复连接的状态独立呈现。思考块的正文和耗时不进入阅读流或展开明细，仅有思考块的过程段不占位。
 
 连续工具调用按 [Renderer Bridge 的过程分组边界](renderer-bridge-contract.md#run-输出活动与记录)呈现。审批流程中，只有需要用户操作的审批卡和用户拒绝后的影响提示隔开工具组。
 
@@ -618,7 +618,7 @@ AgentCore typed CoreEvent
 
 [拒绝导致的操作跳过提示](#101-permission-request)按请求发生时的输出锚点和活动顺序定位。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。完成后，正文前发生的拒绝提示和本轮已采纳的用户插话仍在主阅读流，按其发生顺序显示在「已完成」折叠上方。本轮没有采纳的消息（排队等待、转入新的 Run 或留待显式重发）开启下一段交流，显示在本轮回答与成果之后、锚定在回答之后的消息之前；用户消息之间的先后顺序始终不变，所以只移动最后一条已采纳消息之后的那些。
 
-完成后，结果之前的 Agent 说明与工具调用按发生顺序收进同一个「已完成」折叠，入口位于结果上方。标题旁只显示可用的整轮用时。仅有说明且没有任何结果或工具调用时，说明直接可见。折叠标题使用 400 常规字重，上方仅用留白分隔。用户在运行中展开过异常详情或文件更改时默认展开。展开后，成功的例行工具组只显示摘要，失败原因和已验证的文件审查入口随组呈现。正文之后发生的工具组保留在结果之后。停止、中断或失败时保留阅读流及相关工具摘要，失败原因和未完成调用可直接查看。存在非空 final/partial response 时，回复元信息跟随正文及所属成果。复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
+完成后，结果之前的 Agent 说明与工具调用按发生顺序收进同一个「已完成」折叠，入口位于结果上方。`writing_response` 不区分中间说明和最终回复，所以开始输出正文时不收起，只在本轮正常完成后收起。标题旁只显示可用的整轮用时。仅有说明且没有任何结果或工具调用时，说明直接可见。折叠标题使用 400 常规字重，上方仅用留白分隔。用户在运行中展开过工具组、异常详情或文件更改时默认展开。展开后，成功的例行工具组只显示摘要，失败原因和已验证的文件审查入口随组呈现。正文之后发生的工具组保留在结果之后。停止、中断或失败时保留阅读流及相关工具摘要，失败原因和未完成调用可直接查看。存在非空 final/partial response 时，回复元信息跟随正文及所属成果。复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
 
 #### Output projection 与可见迁移
 
@@ -652,7 +652,7 @@ provisional 与 closed output 复用同一个安全 GFM 渲染根并始终跳过
 
 #### Activity 与 Tool presentation
 
-非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。缺少可呈现的活动工具时使用 `executing_tools.inFlight`，已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
+非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 不显示当前动作行，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。缺少可呈现的活动工具时使用 `executing_tools.inFlight`，已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
 
 Tool start/progress/result 按 Host 顺序更新对应组内的同一条调用记录。运行中可展开组查看明细，终态按本节的完成、停止和失败规则保留展开入口。Tool record 的 running 状态显示“处理中”，表示调用尚未收口，不承诺实际已执行。每条 Tool 主记录固定为单行：左侧依次显示名称及至多一项 Host 安全摘要，右侧固定显示状态、Host elapsed 与可用的 disclosure 箭头；摘要依次取 Bash description、有限 progress 摘录或结构化 fileRefs 的 `displayPath`，空间不足时单行省略，不把不同来源拆成多行。fileRefs 在这里仅作为只读文件名摘要，不提供图标、按钮或预览交互；存在可呈现的 input/progress/result、Bash 字段、截断或脱敏说明时，用户点击对应 Tool 后在该行下方独立展开详情，多个 Tool disclosure 可以同时打开。没有详情正文或说明的 Tool 行保持只读摘要，不提供空 disclosure。
 
@@ -726,7 +726,7 @@ Provider 没有提交新文字时，既有说明和正文保持原样。工具�
 - 已确认未执行的消息在原条目显示 Host 的失败原因。有保留输入时在同一条目提供「重发原消息」与次要的「放弃重发」。重发进入正常阅读顺序并保留原失败条目。接收前拒绝可恢复原草稿及仍有效的附件；目标已有新内容时保留原提交的恢复入口。
 - 已有 Task 的 Composer 按 Host 提供的原因显示 Metask 目录等待、目录加载失败或授权变化。目录失败时可从当前 Task 重试刷新；历史失败条目仍说明当时的结果。
 - 当前 Task 的 Session 关闭失败且可重试时，在 Composer 附近提供「重试关闭会话」。关闭成功后按普通发送恢复会话，已失败的提交仍由用户显式重发。
-- 运行中的当前动作优先使用 Agent 说明，缺少说明时呈现活动工具或 canonical activity。
+- 运行中的当前动作行与 Agent 说明同时可见：有活动工具时呈现该工具，否则呈现 canonical activity；只有 `writing_response` 时不显示。
 - 展开组时从组首活动序号按页读取到组末，工具与思考按顺序显示。详情以 Task、Run、安全代次和过程版本区分。收取失败提供原位重试，正文保持可读。
 - pending UI 位于当前 Assistant 回复之后、Composer 之前，并提供唯一可操作控件；
 - Host 明确标记记录不完整时，在所属 Run 的唯一终态 notice 中说明“部分过程或回复未完整保留”；即使真实结果为 completed 且有 final response 也须可见。与已有失败原因或 partial 提示合并，不改称执行失败，不推断缺失的是最终回复，也不据此自动重试。
@@ -964,7 +964,7 @@ Renderer 只显示 Host capability projection 声明的模式，不独立审核�
 
 > Capability：**当前**。右侧栏是应用三栏布局的辅助容器，Task Panel 是其中承载任务内容的视图；布局开关不属于该视图或任一具体功能，不提供概览根页、日志时间线、任意文件浏览、文件编辑或 Git 操作。
 
-主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具组。默认折叠规则见 §7.2；成功的例行调用只使用组摘要，失败或未完成的调用在所属组内呈现。需要排查时，可在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新。已验证的 Write/Edit 路径入口复用文件审查。Renderer 不从 Tool 内容推断 Agent 发言、File Changes 或 Output。详情只呈现未在行内表达且具有诊断价值的证据。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
+主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具组。默认折叠规则见 §7.2；运行中点开组可查看全部调用，终态中成功的例行调用只使用组摘要，失败或未完成的调用在所属组内呈现。需要排查时，可在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新。已验证的 Write/Edit 路径入口复用文件审查。Renderer 不从 Tool 内容推断 Agent 发言、File Changes 或 Output。详情只呈现未在行内表达且具有诊断价值的证据。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
 
 信息按事实的生命周期放置：
 
