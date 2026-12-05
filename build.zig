@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
     const contract_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-contract", .root_module = existingImport(logging, "metawork_log_contract") }));
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     // The default App and Bridge roots already run these filtered cases.
-    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics" } })).step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics", "startup reports an unclean" } })).step);
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
@@ -1003,6 +1003,7 @@ fn addRendererWireGenerator(b: *std.Build) void {
     renderer_errors.addImport("metawork_log_contract", metawork_log_contract);
     module.addImport("renderer_errors", renderer_errors);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
+    inbox.addImport("metawork_log_contract", metawork_log_contract);
     inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
     inbox.addImport("metawork_product_update", update);
@@ -2153,6 +2154,7 @@ fn wireAgentCore(
     // stays Application-only.
     account_oauth.addImport("metawork_http_contract", metawork_http_contract);
     product_update.addImport("metawork_http_contract", metawork_http_contract);
+    product_inbox.addImport("metawork_log_contract", metawork_log_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
     product_inbox.addImport("metawork_http_sse", metawork_http_sse);

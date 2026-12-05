@@ -56,7 +56,8 @@ const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
 
-pub const log_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
+pub const log_options: std.Options = .{ .log_level = .info };
+const log = @import("metawork_log_contract");
 const logging = @import("app_logging");
 
 pub const panic = std.debug.FullPanic(capturePanic);
@@ -469,6 +470,7 @@ const App = struct {
             const host = self.platform.dispatcherPlatform();
             self.update_transport = .{ .http = self.completion_transport.http };
             self.updates = .{
+                .log_sink = self.control_configuration.log_sink,
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .management = control_storage.updateManagement(),
@@ -485,6 +487,7 @@ const App = struct {
 
             self.feedback_transport = .{ .http = self.completion_transport.http };
             self.feedback = .{
+                .log_sink = self.control_configuration.log_sink,
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .transport = self.feedback_transport.?.transport(),
@@ -1075,6 +1078,16 @@ const max_link_request_bytes: usize = 16 * 1024 * 1024;
 const max_link_response_bytes: usize = 8 * 1024 * 1024;
 const max_link_ui_response_bytes: usize = 64 * 1024;
 
+fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun, buffer: []u8, sink: ?log.Sink) []const u8 {
+    const summary = fault.reportPreviousRun(io, root, previous, buffer);
+    if (summary.len != 0) if (sink) |observer| observer.record(.warn, .@"app.previous_exit_unclean", .{
+        .fault = previous.faultOfLastExit() != null,
+        .report_bytes = summary.len,
+        .origin = .unknown,
+    });
+    return summary;
+}
+
 pub fn run(init: std.process.Init) !void {
     // The execution half runs instead of the application. It must fork before
     // the Native SDK runner is entered, because a process that reaches the
@@ -1180,7 +1193,7 @@ pub fn run(init: std.process.Init) !void {
         &previous_record_storage,
     );
     fault.install(init.io, fault_options) catch |failure|
-        std.log.scoped(.metawork).warn("fault capture unavailable: {s}", .{@errorName(failure)});
+        logging.warn(.@"app.fault_capture_unavailable", .{ .@"error" = failure, .origin = .environment });
     const previous_run: fault.PreviousRun = .{
         .marker = fault.adoptInstanceMarker(single_instance_state.leaseFile(), fault_options),
         .record = previous_record,
@@ -1189,15 +1202,7 @@ pub fn run(init: std.process.Init) !void {
     // own teardown, so a clean exit always clears it with the lease still open.
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
-    const summary = fault.reportPreviousRun(
-        init.io,
-        paths_state.dataDir(),
-        previous_run,
-        &summary_storage,
-    );
-    app.crash_summary = summary;
-    if (summary.len != 0)
-        std.log.scoped(.metawork).warn("previous unclean exit fault={} report_bytes={d}", .{ previous_run.faultOfLastExit() != null, summary.len });
+    app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
@@ -1219,7 +1224,7 @@ pub fn run(init: std.process.Init) !void {
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
         office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
-            std.log.scoped(.metawork).warn("Office Skill publication unavailable: {s}", .{@errorName(failure)});
+            logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = .environment });
             break :failed null;
         }
     else
@@ -2137,9 +2142,24 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
     const marker = fault.adoptInstanceMarker(coordinator.leaseFile(), options) orelse return error.MissingMarkerAfterStop;
     var summary_storage: [4096]u8 = undefined;
-    const summary = fault.reportPreviousRun(io, path, .{ .marker = marker, .record = null }, &summary_storage);
+    var records: log.testing.Records = .{};
+    const summary = reportPreviousExit(io, path, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
+    try std.testing.expectEqual(0, records.count);
     try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
+}
+
+test "startup reports an unclean previous exit without disclosing the report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &root);
+    var records: log.testing.Records = .{};
+    const marker: fault.Marker = .{ .pid = 12, .started_at_unix_ms = 1, .role = .ui, .artifact_kind = .development, .version_storage = @splat(0) };
+    var buffer: [4096]u8 = undefined;
+    const summary = reportPreviousExit(std.testing.io, root[0..n], .{ .marker = marker, .record = null }, &buffer, records.sink());
+    try std.testing.expect(summary.len > 0);
+    try records.expect(0, .@"app.previous_exit_unclean", .warn, .{ .fault = false, .report_bytes = summary.len, .origin = "unknown" });
 }
 
 test "Renderer error reports before connect reach ui.log with bounded repeats and private fields" {

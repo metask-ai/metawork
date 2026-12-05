@@ -3,6 +3,7 @@
 //! the request; a worker uploads or writes the archive, and the main thread
 //! answers the Renderer. Jobs never hold Product state.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const feedback = @import("metawork_product_feedback");
 const account_contract = @import("metawork_account_contract");
@@ -58,6 +59,7 @@ const Reply = struct {
 const OwnedFile = struct { name: []const u8, bytes: []u8 };
 
 const Job = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     transport: http.Transport,
@@ -97,6 +99,16 @@ const Job = struct {
 
     fn upload(self: *Job) void {
         self.state = .unavailable;
+        var status: ?u16 = null;
+        var response_bytes: usize = 0;
+        var origin: ?log.Origin = .internal;
+        var cancelled = false;
+        defer if (self.log_sink) |sink| sink.record(if (cancelled or self.state == .sent) .info else .@"error", .@"feedback.upload_finished", .{
+            .http_status = status,
+            .body_bytes = response_bytes,
+            .outcome = if (cancelled) State.cancelled else self.state,
+            .origin = origin,
+        });
         const list = self.attachments() catch return;
         defer self.allocator.free(list);
         var boundary_bytes: [16]u8 = undefined;
@@ -114,7 +126,17 @@ const Job = struct {
             .key = self.key,
             .authorization = self.authorization,
             .principal = self.principal,
-        }, &output, &self.cancellation) catch return;
+        }, &output, &self.cancellation) catch |err| {
+            cancelled = err == error.Cancelled;
+            origin = switch (err) {
+                error.Network, error.Timeout => .environment,
+                error.InvalidResponse => .external_service,
+                error.Cancelled => .user,
+            };
+            return;
+        };
+        status = response.status;
+        response_bytes = response.body_len;
         const answer = feedback.classify(self.allocator, response.status, output[0..@min(response.body_len, output.len)]);
         self.state = switch (answer.outcome) {
             .sent => .sent,
@@ -124,8 +146,7 @@ const Job = struct {
             .unavailable => .unavailable,
         };
         if (answer.id) |id| self.report_id = id;
-        if (answer.outcome != .sent)
-            std.log.scoped(.metawork).warn("feedback upload consumer=feedback status={d} body_bytes={d} outcome={s}", .{ response.status, body.len, @tagName(answer.outcome) });
+        origin = if (answer.outcome == .sent) null else .external_service;
     }
 
     fn save(self: *Job) void {
@@ -162,6 +183,7 @@ const Job = struct {
 };
 
 pub const Coordinator = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     transport: http.Transport,
@@ -284,6 +306,7 @@ pub const Coordinator = struct {
             return err;
         };
         job.* = .{
+            .log_sink = self.log_sink,
             .allocator = self.allocator,
             .io = self.io,
             .transport = self.transport,
@@ -409,6 +432,7 @@ const TestHarness = struct {
     key: [64]u8 = undefined,
     key_len: usize = 0,
     authorized: bool = false,
+    upload_status: u16 = 201,
 
     fn responder(self: *TestHarness) native_sdk.bridge.AsyncResponder {
         return .{ .context = self, .source = .{}, .respond_fn = respond };
@@ -435,7 +459,7 @@ const TestHarness = struct {
         self.authorized = upload.authorization != null;
         const answer = "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}";
         @memcpy(output[0..answer.len], answer);
-        return .{ .status = 201, .body_len = answer.len };
+        return .{ .status = self.upload_status, .body_len = answer.len };
     }
 
     fn wake(_: ?*anyopaque) anyerror!void {}
@@ -488,6 +512,23 @@ test "feedback upload sends the closed report under the caller's key and answers
     try std.testing.expect(!harness.authorized);
     try std.testing.expect(std.mem.indexOf(u8, harness.body[0..harness.body_len], "\"diagnostics\":{\"source\":\"run\",\"category\":\"rate_limited\",\"http_status\":429}") != null);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "{\"requestId\":\"7\",\"state\":\"sent\",\"reportId\":\"FB-20261203-TESTTEST\"}") != null);
+}
+
+test "feedback upload rejection logs response size and omits private content" {
+    var records: log.testing.Records = .{};
+    var harness: TestHarness = .{ .upload_status = 429 };
+    var coordinator = harness.coordinator();
+    coordinator.log_sink = records.sink();
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
+        .delivery = .upload,
+        .request_id = 1,
+        .kind = .bug,
+        .description = "private-log-sentinel",
+        .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
+    }));
+    settle(&coordinator);
+    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .http_status = 429, .body_bytes = @as(usize, "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}".len), .outcome = "rate_limited", .origin = "external_service" });
 }
 
 test "feedback uploads a staged transcript as the only session file" {

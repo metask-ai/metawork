@@ -1,6 +1,7 @@
 //! Update-only lifecycle coordinator. Jobs hold owned requests and a narrow
 //! transport, never Product state, Account credentials or a Native Runtime.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const update = @import("metawork_product_update");
 const http = @import("update_http_transport.zig");
 const macos_update = @import("macos_update.zig");
@@ -69,6 +70,8 @@ const InstallerSink = struct {
     }
 };
 const Job = struct {
+    started_ms: u64,
+    status: ?u16 = null,
     allocator: std.mem.Allocator,
     transport: http.Transport,
     work: Work,
@@ -114,17 +117,18 @@ const Job = struct {
             self.head_result = if (err == error.Timeout) .timeout else .network;
             return;
         };
+        self.status = response.status;
         switch (self.work) {
             .check => |input| {
                 // A response arrived, so there is no execution evidence: the
                 // status or the body is the whole fact.
-                if (response.status != 200) return self.answered(response, .network);
-                if (response.body_len > buffer.len) return self.answered(response, .invalid_manifest);
+                if (response.status != 200) return self.checkFailed(.network);
+                if (response.body_len > buffer.len) return self.checkFailed(.invalid_manifest);
                 const release = update.parseManifest(self.allocator, buffer[0..response.body_len], input.target) catch
-                    return self.answered(response, .invalid_manifest);
+                    return self.checkFailed(.invalid_manifest);
                 self.check_completion = .{ .release = release };
             },
-            .download => self.prechecked(response.status),
+            .download => self.head_result = update.headResult(response.status),
             .install, .cleanup => unreachable,
         }
     }
@@ -155,10 +159,8 @@ const Job = struct {
             if (sink.oversized) return .verification_failed;
             return if (err == error.Timeout) .timeout else .network;
         };
-        if (status != 200) {
-            std.log.scoped(.metawork).warn("update installer consumer=update status={d}", .{status});
-            return .network;
-        }
+        self.status = status;
+        if (status != 200) return .network;
         sink.interface.flush() catch return if (sink.storage_failed) .storage else .verification_failed;
         sink.file.interface.flush() catch return .storage;
         if (sink.written != sink.expected) return .verification_failed;
@@ -167,38 +169,14 @@ const Job = struct {
         return .ready;
     }
 
-    /// A check the server answered with something this client cannot use. The
-    /// execution layer logs every request that failed on its way out, and this
-    /// is the one failure it cannot see, because the request itself succeeded.
-    /// Typed facts only: a status, a byte count and the resulting class, so
-    /// the record carries no endpoint, header or response body.
-    fn answered(self: *Job, response: http.Response, kind: update.CheckError) void {
+    fn checkFailed(self: *Job, kind: update.CheckError) void {
         self.check_completion = .{ .failed = .{ .kind = kind } };
-        std.log.scoped(.metawork).warn("update check consumer=update status={d} body_bytes={d} kind={s}", .{
-            response.status, response.body_len, @tagName(kind),
-        });
     }
 
-    /// A download precheck the server answered with a status that rules the
-    /// link out. The same blind spot as an unusable check: the request itself
-    /// succeeded, so the execution layer never sees it, and the outcome lives
-    /// nowhere but in the Product's download error. Typed facts only, and no
-    /// part of the address: the download URL comes from the manifest, so it is
-    /// an external address this record must never carry.
-    fn prechecked(self: *Job, status: u16) void {
-        self.head_result = update.headResult(status);
-        const ruled_out = ruledOut(self.head_result) orelse return;
-        std.log.scoped(.metawork).warn("update download consumer=update status={d} result={s}", .{ status, @tagName(ruled_out) });
-    }
-
-    /// The precheck answers worth recording. `accessible` and `unsupported`
-    /// both let the handoff proceed, so only the classes that stop it leave a
-    /// line; which status means what stays the Product's classification.
-    fn ruledOut(result: update.HeadResult) ?update.HeadResult {
-        return switch (result) {
-            .accessible, .unsupported => null,
-            .invalid_link, .network, .timeout => result,
-        };
+    fn failureOrigin(self: *const Job, fallback: log.Origin) log.Origin {
+        if (self.diagnostic) |d| return log.httpFailureOrigin(d.cause, d.phase) orelse .user;
+        if (self.status) |status| if (status != 200) return .external_service;
+        return fallback;
     }
 
     fn join(self: *Job) void {
@@ -218,6 +196,7 @@ const Job = struct {
 };
 
 pub const Coordinator = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     management: update.Management,
@@ -251,9 +230,24 @@ pub const Coordinator = struct {
     fn startJob(self: *Coordinator, work: Work) !*Job {
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn, .directory = self.installer_directory, .macos = self.macos };
+        job.* = .{ .started_ms = self.now(), .allocator = self.allocator, .transport = self.transport, .work = work, .cancellation = .{ .io = self.io }, .wake_context = self.host.context, .wake_fn = self.host.wake_fn, .directory = self.installer_directory, .macos = self.macos };
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         return job;
+    }
+
+    fn recordCheck(self: *Coordinator, completion: update.CheckCompletion, origin: ?log.Origin, status: ?u16, request_id: ?u64, elapsed_ms: u64) void {
+        const sink = self.log_sink orelse return;
+        const failure = completion == .failed;
+        const kind: ?update.CheckError = if (failure) completion.failed.kind else null;
+        sink.record(if (failure) .warn else .info, .@"update.check_finished", .{
+            .outcome = @as(enum { succeeded, failed }, if (failure) .failed else .succeeded),
+            .@"error" = kind,
+            .origin = origin,
+            .http_status = status,
+            .http_request = request_id,
+            .elapsed_ms = elapsed_ms,
+            .latest_version = if (failure) null else log.Version.init(completion.release.version.text.slice()),
+        });
     }
 
     pub fn requestCheck(self: *Coordinator) Outcome {
@@ -262,11 +256,22 @@ pub const Coordinator = struct {
         if (self.check != null) return .accepted;
         const input = self.management.begin_check_fn(self.management.context) orelse return .unavailable;
         self.check = self.startJob(.{ .check = input }) catch {
-            self.management.complete_check_fn(self.management.context, self.now(), input.id, .{ .failed = .{ .kind = .unavailable } });
+            const failure: update.CheckCompletion = .{ .failed = .{ .kind = .unavailable } };
+            self.management.complete_check_fn(self.management.context, self.now(), input.id, failure);
+            self.recordCheck(failure, .internal, null, null, 0);
             return .unavailable;
         };
         self.reconcileTimer();
         return if (self.stopped) .unavailable else .accepted;
+    }
+
+    fn recordDownload(self: *Coordinator, result: update.HeadResult, status: ?u16, request_id: ?u64, origin: ?log.Origin) void {
+        if (self.log_sink) |sink| sink.record(if (result == .accessible) .info else .@"error", .@"update.download_checked", .{
+            .result = result,
+            .http_status = status,
+            .http_request = request_id,
+            .origin = origin,
+        });
     }
 
     pub fn requestDownload(self: *Coordinator, expected_version: []const u8) Outcome {
@@ -281,10 +286,21 @@ pub const Coordinator = struct {
         const input = self.management.begin_download_fn(self.management.context, expected_version) orelse return .rejected;
         self.download = self.startJob(.{ .download = input }) catch {
             _ = self.management.complete_download_fn(self.management.context, input.id, .network);
+            self.recordDownload(.network, null, null, .internal);
             return .unavailable;
         };
         self.reconcileTimer();
         return if (self.stopped) .unavailable else .accepted;
+    }
+
+    fn recordPreparation(self: *Coordinator, version: update.Version, result: update.InstallResult, status: ?u16, origin: ?log.Origin) void {
+        if (self.log_sink) |sink| sink.record(if (result == .ready) .info else .@"error", .@"update.install_finished", .{
+            .stage = .prepare,
+            .result = result,
+            .version = log.Version.init(version.text.slice()),
+            .origin = origin,
+            .http_status = status,
+        });
     }
 
     pub fn requestInstall(self: *Coordinator, expected_version: []const u8) Outcome {
@@ -300,6 +316,7 @@ pub const Coordinator = struct {
         const input = self.management.begin_install_fn(self.management.context, expected_version) orelse return .rejected;
         self.install = self.startJob(.{ .install = input }) catch {
             self.management.complete_install_fn(self.management.context, input.id, .storage);
+            self.recordPreparation(input.version, .storage, null, .internal);
             return .unavailable;
         };
         self.reconcileTimer();
@@ -310,6 +327,14 @@ pub const Coordinator = struct {
         self.assertMain();
         if (self.stopped) return .unavailable;
         const version = self.management.begin_launch_fn(self.management.context, expected_version) orelse return .rejected;
+        var launched = false;
+        defer if (self.log_sink) |sink| sink.record(if (launched) .info else .@"error", .@"update.install_finished", .{
+            .stage = .launch,
+            .result = @as(enum { handed_off, launch_failed }, if (launched) .handed_off else .launch_failed),
+            .version = log.Version.init(version.text.slice()),
+            .origin = @as(?log.Origin, if (launched) null else .environment),
+            .http_status = @as(?u16, null),
+        });
         if (self.macos) |backend| {
             var staged_buffer: [64]u8 = undefined;
             const staged = backend.staged_version(backend.context, &staged_buffer);
@@ -323,6 +348,7 @@ pub const Coordinator = struct {
                 self.management.launch_result_fn(self.management.context, false);
                 return .unavailable;
             };
+            launched = true;
             self.management.launch_result_fn(self.management.context, true);
             return .accepted;
         }
@@ -332,9 +358,9 @@ pub const Coordinator = struct {
             return .unavailable;
         };
         defer self.allocator.free(path);
-        const started = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
-        self.management.launch_result_fn(self.management.context, started);
-        return if (started) .accepted else .unavailable;
+        launched = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
+        self.management.launch_result_fn(self.management.context, launched);
+        return if (launched) .accepted else .unavailable;
     }
 
     pub fn openWebsite(self: *Coordinator) bool {
@@ -355,22 +381,50 @@ pub const Coordinator = struct {
         if (self.stopped) return;
         if (self.check) |job| if (job.finished.load(.acquire)) {
             job.join();
-            self.management.complete_check_fn(self.management.context, self.now(), job.work.check.id, job.check_completion);
+            const now_ms = self.now();
+            self.management.complete_check_fn(self.management.context, now_ms, job.work.check.id, job.check_completion);
+            const origin: ?log.Origin = switch (job.check_completion) {
+                .release => null,
+                .failed => |failure| job.failureOrigin(switch (failure.kind) {
+                    .timeout, .network => .environment,
+                    .invalid_manifest, .unavailable => .external_service,
+                    .none => unreachable,
+                }),
+            };
+            self.recordCheck(job.check_completion, origin, job.status, job.cancellation.http_request, now_ms -| job.started_ms);
             job.destroy();
             self.check = null;
         };
         if (self.download) |job| if (job.finished.load(.acquire)) {
             job.join();
+            if (job.cancellation.state.load(.acquire) == 0) self.recordDownload(job.head_result, job.status, job.cancellation.http_request, switch (job.head_result) {
+                .accessible => null,
+                .unsupported, .invalid_link => .external_service,
+                .network, .timeout => job.failureOrigin(.environment),
+            });
             if (self.management.complete_download_fn(self.management.context, job.work.download.id, job.head_result)) |url| {
                 const opened = if (self.host.open_fn(self.host.context, url.slice())) |_| true else |_| false;
                 self.management.browser_result_fn(self.management.context, opened);
+                if (self.log_sink) |sink| sink.record(if (opened) .info else .@"error", .@"update.handed_off", .{
+                    .version = log.Version.init(job.work.download.version.text.slice()),
+                    .outcome = @as(enum { opened, failed }, if (opened) .opened else .failed),
+                    .origin = @as(?log.Origin, if (opened) null else .environment),
+                });
             }
             job.destroy();
             self.download = null;
         };
         if (self.install) |job| if (job.finished.load(.acquire)) {
             job.join();
-            if (job.work == .install) self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
+            if (job.work == .install) {
+                self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
+                self.recordPreparation(job.work.install.version, job.install_result, job.status, switch (job.install_result) {
+                    .ready => null,
+                    .verification_failed => .external_service,
+                    .storage, .unavailable => .environment,
+                    .network, .timeout => job.failureOrigin(.environment),
+                });
+            }
             job.destroy();
             self.install = null;
         };
@@ -497,7 +551,7 @@ const TestHost = struct {
         @memcpy(self.last_launch[0..path.len], path);
         self.last_launch_len = path.len;
     }
-    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *const http.Cancellation) http.Error!u16 {
+    fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *http.Cancellation) http.Error!u16 {
         _ = url;
         _ = cancellation;
         const self = owner(context);
@@ -537,7 +591,7 @@ const TestHost = struct {
     fn onMain(context: ?*anyopaque) bool {
         return owner(context.?).main_thread == std.Thread.getCurrentId();
     }
-    fn perform(context: *anyopaque, request: http.Request, output: []u8, cancellation: *const http.Cancellation, diagnostic: *?update.CheckDiagnostic) http.Error!http.Response {
+    fn perform(context: *anyopaque, request: http.Request, output: []u8, cancellation: *http.Cancellation, diagnostic: *?update.CheckDiagnostic) http.Error!http.Response {
         const self = owner(context);
         _ = self.requests.fetchAdd(1, .release);
         diagnostic.* = self.diagnostic;
@@ -620,6 +674,8 @@ test "updates download errors never auto-open the website and unsupported HEAD s
     var coordinator = host.coordinator();
     coordinator.start(false);
     defer coordinator.shutdown();
+    var records: log.testing.Records = .{};
+    coordinator.log_sink = records.sink();
     try std.testing.expect(host.timer_ns == null);
     try std.testing.expectEqual(Outcome.accepted, coordinator.requestCheck());
     try TestHost.settle(&coordinator);
@@ -641,6 +697,10 @@ test "updates download errors never auto-open the website and unsupported HEAD s
     _ = coordinator.requestDownload("0.2.8");
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(update.DownloadError.browser_unavailable, host.state.view().downloadError);
+    try records.expect(1, .@"update.download_checked", .@"error", .{ .result = "invalid_link", .http_status = 404, .origin = "external_service" });
+    try records.expect(2, .@"update.download_checked", .@"error", .{ .result = "unsupported", .http_status = 501, .origin = "external_service" });
+    try records.expect(3, .@"update.handed_off", .info, .{ .version = "0.2.8", .outcome = "opened", .origin = null });
+    try records.expect(5, .@"update.handed_off", .@"error", .{ .version = "0.2.8", .outcome = "failed", .origin = "environment" });
 }
 
 test "updates disconnect cancels only the pending download, while shutdown joins all work" {
@@ -698,12 +758,15 @@ test "updates publish execution evidence for transport failures and none for ans
         var host = try TestHost.init();
         host.check_status = case.status;
         host.body = case.body;
+        var records: log.testing.Records = .{};
         var coordinator = host.coordinator();
+        coordinator.log_sink = records.sink();
         coordinator.start(false);
         defer coordinator.shutdown();
         try std.testing.expectEqual(Outcome.accepted, coordinator.requestCheck());
         try TestHost.settle(&coordinator);
         try std.testing.expectEqual(case.kind, host.state.view().checkError);
+        try records.expect(0, .@"update.check_finished", .warn, .{ .outcome = "failed", .@"error" = @tagName(case.kind), .origin = "external_service", .http_status = case.status });
         try std.testing.expect(host.state.view().checkDiagnostic == null);
     }
     // No request at all leaves no evidence either.
@@ -727,18 +790,6 @@ test "updates timer failure closes the capability instead of starting a parallel
 }
 
 test "updates record a download precheck the server answered but which rules the link out" {
-    // Which status means what stays the Product's classification: 404/410 are
-    // a link that is gone, a 503 or a redirect we refuse to follow are a
-    // network answer, and 200 or a server that will not do HEAD both let the
-    // handoff proceed with nothing to record.
-    try std.testing.expectEqual(update.HeadResult.invalid_link, Job.ruledOut(update.headResult(404)).?);
-    try std.testing.expectEqual(update.HeadResult.invalid_link, Job.ruledOut(update.headResult(410)).?);
-    try std.testing.expectEqual(update.HeadResult.network, Job.ruledOut(update.headResult(503)).?);
-    try std.testing.expectEqual(update.HeadResult.network, Job.ruledOut(update.headResult(302)).?);
-    try std.testing.expectEqual(@as(?update.HeadResult, null), Job.ruledOut(update.headResult(200)));
-    try std.testing.expectEqual(@as(?update.HeadResult, null), Job.ruledOut(update.headResult(405)));
-    try std.testing.expectEqual(@as(?update.HeadResult, null), Job.ruledOut(update.headResult(501)));
-
     // A recorded precheck still reaches the Product as the same failure, and
     // still hands nothing to the browser.
     var host = try TestHost.init();
@@ -941,10 +992,12 @@ test "updates macOS verifies signature app target version and official URL befor
     const url = "https://downloads.metask-ai.com/metawork/app.zip";
     for (0..6) |case| {
         var host = try TestMacos.host(if (case == 1) "0.2.9" else "0.2.8", if (case == 2) "macos-x86_64" else "macos-aarch64", if (case == 3) "other.app" else bundle, if (case == 4) "https://evil.test/app.zip" else url);
+        var records: log.testing.Records = .{};
         if (case == 5) host.state.installer_key = [_]u8{1} ** 32;
         var backend: TestMacos = .{};
         var coordinator = host.coordinator();
         coordinator.macos = backend.backend();
+        coordinator.log_sink = records.sink();
         coordinator.start(false);
         defer coordinator.shutdown();
         try std.testing.expect(host.state.view().installAvailable);
@@ -952,7 +1005,10 @@ test "updates macOS verifies signature app target version and official URL befor
         try TestHost.settle(&coordinator);
         try std.testing.expectEqual(@as(usize, if (case == 0) 1 else 0), backend.stages);
         try std.testing.expectEqual(if (case == 0) update.InstallState.ready else .failed, host.state.view().installState);
-        if (case != 0) try std.testing.expectEqual(update.InstallError.verification_failed, host.state.view().installError);
+        if (case != 0) {
+            try std.testing.expectEqual(update.InstallError.verification_failed, host.state.view().installError);
+            try records.expect(0, .@"update.install_finished", .@"error", .{ .version = "0.2.8", .stage = "prepare", .result = "verification_failed", .origin = "external_service" });
+        } else try records.expect(0, .@"update.install_finished", .info, .{ .version = "0.2.8", .stage = "prepare", .result = "ready", .origin = null });
         try std.testing.expectEqual(@as(usize, 0), backend.restarts);
     }
 }

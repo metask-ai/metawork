@@ -10,7 +10,6 @@ pub const max_line = 4096;
 
 // All on-disk event names are registered here.
 pub const Event = enum {
-    @"legacy.metawork",
     @"log.header",
     @"log.dropped",
     @"renderer.error",
@@ -21,6 +20,18 @@ pub const Event = enum {
     @"bridge.wake_schedule_failed",
     @"workspace.open_failed",
     @"app.started",
+    @"inbox.state_changed",
+    @"inbox.request_rejected",
+    @"inbox.cache_failed",
+    @"inbox.event_discarded",
+    @"update.check_finished",
+    @"update.download_checked",
+    @"update.handed_off",
+    @"update.install_finished",
+    @"app.previous_exit_unclean",
+    @"app.fault_capture_unavailable",
+    @"app.office_skill_unavailable",
+    @"feedback.upload_finished",
     @"account.state_changed",
     @"account.attempt_finished",
     @"account.credential_rejected",
@@ -225,6 +236,17 @@ fn lowerHex(value: []const u8) bool {
 pub const OpaqueId = struct {
     value: CheckedText,
 
+    pub fn inboxRequest(key: []const u8) ?OpaqueId {
+        // Renderer generates lowercase UUIDv4. The wire also accepts arbitrary
+        // idempotency keys, which are unsuitable for the support log.
+        if (key.len != 36 or key[14] != '4' or std.mem.indexOfScalar(u8, "89ab", key[19]) == null) return null;
+        for (key, 0..) |ch, i| switch (i) {
+            8, 13, 18, 23 => if (ch != '-') return null,
+            else => if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return null,
+        };
+        return .{ .value = .init(key) };
+    }
+
     pub fn mcpServer(id: []const u8) ?OpaqueId {
         const prefix = "mcp-";
         if (id.len != prefix.len + 20 or !std.mem.startsWith(u8, id, prefix) or
@@ -382,24 +404,13 @@ pub const Fields = struct {
     bytes: [max_line - 256]u8 = undefined,
     len: usize,
 
-    pub fn init(values: anytype) Fields {
-        return encode(values, false);
-    }
-
-    /// The sole untyped ingress, for Application's audited std.log adapter.
-    pub fn legacy(message: []const u8, was_truncated: bool) Fields {
-        return encode(.{ .message = Legacy{ .value = message } }, was_truncated);
-    }
-
     pub fn json(self: *const Fields) []const u8 {
         return self.bytes[0..self.len];
     }
 
-    const Legacy = struct { value: []const u8 };
-
-    fn encode(values: anytype, was_truncated: bool) Fields {
+    pub fn init(values: anytype) Fields {
         var result: Fields = .{ .len = 0 };
-        if (result.render(values, max_line, was_truncated)) return result;
+        if (result.render(values, max_line, false)) return result;
         // Cap all strings at the largest length that fits. Only the longest
         // values shrink, even if two fields tie or contain JSON escapes.
         var low: usize = 0;
@@ -441,7 +452,6 @@ pub const Fields = struct {
             .error_set => try writeText(stream, @errorName(value), cap),
             .optional => if (value) |present| try writeValue(stream, present, cap, truncated) else try stream.write(null),
             .@"struct" => {
-                if (T == Legacy) return writeText(stream, value.value, cap);
                 if (T == RendererText) {
                     truncated.* = truncated.* or value.truncated;
                     return writeText(stream, value.value.bytes(), cap);
@@ -473,6 +483,20 @@ pub const Fields = struct {
         try stream.write(value[0..n]);
     }
 };
+
+pub fn httpFailureOrigin(cause: http.Cause, phase: http.Phase) ?Origin {
+    return switch (cause) {
+        .dns_failed, .connect_failed, .tls_failed => .environment,
+        .deadline_exceeded => switch (phase) {
+            .resolve, .connect => .environment,
+            .admission, .send, .head, .body, .complete => .unknown,
+        },
+        .invalid_response => .external_service,
+        .response_too_large, .write_failed, .read_failed => .unknown,
+        .invalid_request, .out_of_memory, .resource_limit => .internal,
+        .cancelled => null,
+    };
+}
 
 pub fn storageFailureOrigin(err: anyerror) Origin {
     return switch (err) {
@@ -579,10 +603,6 @@ pub const Sink = struct {
     emit_log_fn: *const fn (*anyopaque, Level, Event, *const Fields) void,
     include_debug: bool = false,
 
-    pub fn submitLegacy(self: Sink, level: Level, fields: *const Fields) void {
-        self.emit_log_fn(self.context, level, .@"legacy.metawork", fields);
-    }
-
     pub fn record(self: Sink, level: Level, comptime event: Event, values: anytype) void {
         if (level == .debug and !self.include_debug) return;
         self.emit_log_fn(self.context, level, event, &Fields.init(values));
@@ -673,6 +693,13 @@ test "failure origin is a closed set of JSON enum names" {
         try std.testing.expectEqualStrings(name, parsed.value.origin);
     }
     try std.testing.expect(std.meta.stringToEnum(Origin, "other") == null);
+}
+
+test "inbox request IDs admit only the generated lowercase UUIDv4 shape" {
+    const key = "0b6f7c2e-7d1a-4c55-9f0e-2a4b6c8d0e1f";
+    try std.testing.expectEqualStrings(key, OpaqueId.inboxRequest(key).?.value.bytes());
+    for ([_][]const u8{ "private-log-sentinel", "sk-private", key[1..], key ++ "x", "0b6f7c2e-7d1a-1c55-9f0e-2a4b6c8d0e1f" }) |bad|
+        try std.testing.expect(OpaqueId.inboxRequest(bad) == null);
 }
 
 test "MCP server IDs require the owner prefix and twenty lowercase hex digits" {

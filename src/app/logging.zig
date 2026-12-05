@@ -177,20 +177,3 @@ pub fn close(until: std.Io.Clock.Timestamp) void {
     if (!installed.swap(false, .acq_rel)) return;
     _ = engine.finish(until);
 }
-
-pub fn legacy(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
-    // Dependencies have their own logging contracts. Only product-owned
-    // call sites have been audited for the local support log.
-    if (scope != .metawork) return std.log.defaultLog(level, scope, format, args);
-    if (level == .debug or !installed.load(.acquire)) return;
-    var buffer: [log.max_line]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    const truncated = if (writer.print(format, args)) |_| false else |_| true;
-    const fields = log.Fields.legacy(writer.buffered(), truncated);
-    engine.sink().submitLegacy(switch (level) {
-        .err => .@"error",
-        .warn => .warn,
-        .info => .info,
-        .debug => unreachable,
-    }, &fields);
-}

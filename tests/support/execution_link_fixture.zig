@@ -60,7 +60,7 @@
 const std = @import("std");
 
 const logging = @import("app_logging");
-pub const std_options: std.Options = .{ .logFn = logging.legacy, .log_level = .info };
+pub const std_options: std.Options = .{ .log_level = .info };
 
 const execution_mode = @import("app_execution_mode");
 const execution_server = @import("app_execution_server");
