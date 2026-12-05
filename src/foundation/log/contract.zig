@@ -476,6 +476,8 @@ pub const Fields = struct {
 
 pub fn storageFailureOrigin(err: anyerror) Origin {
     return switch (err) {
+        // The device, filesystem, permissions, path, locks or OS limits can
+        // prevent an otherwise valid operation on the user's store.
         error.IoFailed,
         error.StorageFull,
         error.NoSpaceLeft,
@@ -491,10 +493,57 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
         error.DeviceBusy,
         error.FileNotFound,
         error.NotDir,
+        error.FileBusy,
+        error.LockViolation,
+        error.AntivirusInterference,
+        error.InputOutput,
+        error.NoDevice,
+        error.NetworkNotFound,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.HardwareFailure,
+        error.NameTooLong,
+        error.SymLinkLoop,
+        error.PipeBusy,
+        error.FileLocksUnsupported,
+        error.FileTooBig,
+        error.LinkQuotaExceeded,
+        error.CrossDevice,
+        error.BrokenPipe,
+        error.ConnectionResetByPeer,
+        error.EntropyUnavailable,
+        error.IsDir,
+        error.PathAlreadyExists,
+        error.BadPathName,
+        error.DirNotEmpty,
+        error.FileSystem,
         => .environment,
+        // The user must open this version of the store with a compatible app.
         error.VersionUnknown => .user,
-        error.InvalidMigrations, error.MigrationFailed, error.InvalidTarget, error.OutOfMemory => .internal,
-        error.Corrupt, error.MigrationMismatch, error.MigrationOutcomeUnknown, error.ProfileMismatch => .unknown,
+        // App-owned migrations, allocation, or a handle unsuitable for the
+        // requested operation. The caller must handle cancellation upstream.
+        error.InvalidMigrations,
+        error.MigrationFailed,
+        error.InvalidTarget,
+        error.OutOfMemory,
+        error.WouldBlock,
+        error.NotOpenForReading,
+        error.NotOpenForWriting,
+        error.Streaming,
+        error.Unseekable,
+        error.SocketUnconnected,
+        error.Canceled,
+        => .internal,
+        // Ambiguous data or I/O outcomes give no evidence of who caused them.
+        error.Corrupt,
+        error.MigrationMismatch,
+        error.MigrationOutcomeUnknown,
+        error.ProfileMismatch,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.Unexpected,
+        => .unknown,
         else => .unknown,
     };
 }
@@ -589,6 +638,25 @@ pub const testing = if (@import("builtin").is_test) struct {
         return .{ .context = context, .emit_log_fn = collect };
     }
 } else struct {};
+
+test "storage origins account for public file operation errors" {
+    const Io = std.Io;
+    // openFile and createFile share OpenError. Include both the underlying
+    // file errors and the Reader/Writer interfaces that can erase their cause.
+    const Errors = Io.File.OpenError || Io.File.Reader.Error || Io.File.Writer.Error ||
+        Io.File.Reader.SizeError || Io.File.ReadPositionalError || Io.File.WritePositionalError ||
+        Io.Reader.ShortError || Io.Writer.Error || Io.File.SyncError ||
+        Io.Dir.RenameError || Io.Dir.DeleteFileError || Io.RandomSecureError;
+    inline for (@typeInfo(Errors).error_set.?) |field| {
+        const err: Errors = @field(Errors, field.name);
+        const expected: Origin = switch (err) {
+            error.ReadFailed, error.WriteFailed, error.Unexpected => .unknown,
+            error.WouldBlock, error.NotOpenForReading, error.NotOpenForWriting, error.Streaming, error.Unseekable, error.SocketUnconnected, error.Canceled => .internal,
+            else => .environment,
+        };
+        try std.testing.expectEqual(expected, storageFailureOrigin(err));
+    }
+}
 
 test "failure origin is a closed set of JSON enum names" {
     const names = [_][]const u8{ "internal", "external_service", "environment", "user", "unknown" };
