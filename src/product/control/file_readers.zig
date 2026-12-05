@@ -4,18 +4,22 @@ const agent = @import("metawork_agent_contract");
 const task = @import("metawork_product_task");
 const attachment = @import("metawork_product_attachment");
 const Control = @import("runtime.zig").Runtime;
-const Preparation = task.VisionPreparation;
+const Preparation = task.FileReaderPreparation;
 const Vision = agent.view_image;
 const Allocator = std.mem.Allocator;
 
+const Office = agent.read_office;
+const OfficeReader = *const fn (std.Io, Allocator, std.Io.File, Office.Arguments, [32]u8, *const std.atomic.Value(bool)) Office.Outcome;
 const Open = *const fn (std.Io, []const u8, []const u8) anyerror!std.Io.File;
 pub const Effects = struct {
     transport: agent.CompletionTransport,
     decoder: attachment.ImagePreparation,
+    office_reader: OfficeReader,
     open_file: Open,
 };
 
 const Files = struct {
+    office_reader: OfficeReader,
     open_file: Open,
     arena: std.heap.ArenaAllocator,
     io: std.Io,
@@ -24,12 +28,13 @@ const Files = struct {
     originals: std.StringHashMapUnmanaged([]const u8) = .empty,
     limit: usize,
     decoder: attachment.ImagePreparation,
-    credential: *Preparation.Credential,
+    credential: ?*Preparation.Credential,
+    cursor_key: [32]u8,
 
     fn destroy(ctx: *anyopaque) void {
         const self: *Files = @ptrCast(@alignCast(ctx));
         const allocator = self.arena.child_allocator;
-        self.credential.release();
+        if (self.credential) |credential| credential.release();
         self.arena.deinit();
         allocator.destroy(self);
     }
@@ -55,7 +60,7 @@ const Files = struct {
 
     fn readCredential(ctx: *anyopaque, buffer: []u8) ?usize {
         const self: *Files = @ptrCast(@alignCast(ctx));
-        return (self.credential.copyInto(buffer) catch return null).len;
+        return (self.credential.?.copyInto(buffer) catch return null).len;
     }
 
     fn under(root: []const u8, absolute: []const u8) ?[]const u8 {
@@ -84,24 +89,38 @@ const Files = struct {
         return path[0..end];
     }
 
+    fn readOffice(ctx: *anyopaque, allocator: Allocator, args: Office.Arguments, cancel: *const std.atomic.Value(bool)) Office.Outcome {
+        const self: *Files = @ptrCast(@alignCast(ctx));
+        if (cancel.load(.acquire)) return .{ .failed = .cancelled };
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const file = self.open(scratch.allocator(), args.path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .capacity else .path_denied };
+        defer file.close(self.io);
+        return self.office_reader(self.io, allocator, file, args, self.cursor_key, cancel);
+    }
+
+    fn open(self: *Files, a: Allocator, path: []const u8) !std.Io.File {
+        const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
+        const normalized = normalizeAbsolute(try absolute) orelse return error.PathDenied;
+        var root = self.workspace;
+        const relative = allowed: {
+            if (self.store) |store| if (under(store, normalized)) |rel| {
+                if (!self.originals.contains(rel)) return error.PathDenied;
+                root = store;
+                break :allowed rel;
+            };
+            break :allowed under(root, normalized) orelse return error.PathDenied;
+        };
+        return self.open_file(self.io, root, relative);
+    }
+
     fn read(ctx: *anyopaque, allocator: Allocator, path: []const u8, cancel: *const agent.CompletionCancellation) Vision.Read {
         const self: *Files = @ptrCast(@alignCast(ctx));
         if (cancel.isRequested()) return .{ .failed = .cancelled };
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
-        const normalized = normalizeAbsolute(absolute catch return .{ .failed = .{ .size_limit = .resource } }) orelse return .{ .failed = .path_denied };
-        var root = self.workspace;
-        const relative = allowed: {
-            if (self.store) |store| if (under(store, normalized)) |rel| {
-                if (!self.originals.contains(rel)) return .{ .failed = .path_denied };
-                root = store;
-                break :allowed rel;
-            };
-            break :allowed under(root, normalized) orelse return .{ .failed = .path_denied };
-        };
-        const file = self.open_file(self.io, root, relative) catch return .{ .failed = .path_denied };
+        const file = self.open(a, path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
         defer file.close(self.io);
         const stat = file.stat(self.io) catch return .{ .failed = .path_denied };
         if (stat.kind != .file) return .{ .failed = .path_denied };
@@ -135,16 +154,17 @@ const Files = struct {
     }
 };
 
-pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput) Allocator.Error!?task.OwnedVision {
+pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput) Allocator.Error!?task.OwnedFileReaders {
     const control: *Control = @ptrCast(@alignCast(ctx));
-    const route = control.custom_providers.visionTarget(execution.input().target) orelse return null;
-    const effects = control.vision orelse return null;
+    const route = control.custom_providers.visionTarget(execution.input().target);
+    const effects = control.file_readers orelse return null;
     const self = try control.allocator.create(Files);
     errdefer control.allocator.destroy(self);
-    self.* = .{ .arena = .init(control.allocator), .io = control.io, .workspace = undefined, .store = null, .limit = control.attachments.limits.max_file_bytes, .decoder = effects.decoder, .open_file = effects.open_file, .credential = try execution.reader(control.io) };
-    errdefer self.credential.release();
+    self.* = .{ .arena = .init(control.allocator), .io = control.io, .workspace = undefined, .store = null, .limit = control.attachments.limits.max_file_bytes, .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(control.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
+    errdefer if (self.credential) |credential| credential.release();
     errdefer self.arena.deinit();
     const a = self.arena.allocator();
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&self.cursor_key, std.mem.asBytes(&record.durable.id), &control.office_cursor_secret);
     const workspace = try a.dupe(u8, root);
     if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, workspace, '\\', '/');
     self.workspace = workspace;
@@ -163,21 +183,22 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
         try self.add(&control.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
     };
     return .{
+        .office = .{ .context = self, .read_fn = Files.readOffice },
         .release_fn = Files.destroy,
         .original_name_fn = Files.originalName,
-        .input = .{
+        .vision = if (route) |selected| .{
             .context = self,
             .read_fn = Files.read,
             .credential = .{ .context = self, .read_fn = Files.readCredential },
             .transport = effects.transport,
-            .can_disable_reasoning = route.can_disable_reasoning,
+            .can_disable_reasoning = selected.can_disable_reasoning,
             .target = .{
-                .provider_id = try a.dupe(u8, route.target.provider_id),
-                .base_url = try a.dupe(u8, route.target.base_url),
-                .model = try a.dupe(u8, route.target.model),
-                .protocol = @import("product_agent_protocol_adapter").toAgent(route.target.protocol),
+                .provider_id = try a.dupe(u8, selected.target.provider_id),
+                .base_url = try a.dupe(u8, selected.target.base_url),
+                .model = try a.dupe(u8, selected.target.model),
+                .protocol = @import("product_agent_protocol_adapter").toAgent(selected.target.protocol),
             },
-        },
+        } else null,
     };
 }
 
@@ -195,7 +216,7 @@ pub fn testWorkspaceRead(open: Open) !void {
     const root = try dir.dir.realPathFileAlloc(io, "workspace", a);
     defer a.free(root);
     if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, root, '\\', '/');
-    var files: Files = .{ .open_file = open, .io = io, .arena = .init(a), .workspace = root, .store = null, .limit = 8192, .decoder = .{ .decode_fn = attachment.testing.decode }, .credential = undefined };
+    var files: Files = .{ .open_file = open, .io = io, .arena = .init(a), .workspace = root, .store = null, .limit = 8192, .decoder = .{ .decode_fn = attachment.testing.decode }, .credential = null, .office_reader = undefined, .cursor_key = undefined };
     defer files.arena.deinit();
     var cancel: agent.CompletionCancellation = .{};
     for ([_][]const u8{ "screenshot.bin", "./screenshot.bin", "sub//screenshot.bin", "sub/./screenshot.bin" }) |path| {

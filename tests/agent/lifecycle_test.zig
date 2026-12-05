@@ -1038,7 +1038,7 @@ test "GenerateImage fixture initializer uses the same fixed tool as product init
     }
     try std.testing.expect(fake_core.image_tool_seen);
     const session = try openSession(runtime);
-    try std.testing.expectEqual(@as(usize, 15), fake_core.last_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 16), fake_core.last_allowed_tool_count);
     try std.testing.expectEqualStrings("GenerateImage", std.mem.sliceTo(&fake_core.last_allowed_tool_names[10], 0));
     const run_id = try session.prepareRun(.{ .text = "ordinary text remains available" });
     var run = try session.beginRun(run_id);
@@ -3709,7 +3709,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "DeliverFile", "InstallMcpServer", "GenerateVideo", "ViewImage",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "DeliverFile", "InstallMcpServer", "GenerateVideo", "ViewImage", "ReadOffice",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {

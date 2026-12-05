@@ -1536,6 +1536,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for image fixture"));
     fixture_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/image_generation.mjs"));
+    fixture_options.addOption([]const u8, "office_fixture_dir", b.pathFromRoot("tests/fixtures/office/read"));
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
     fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
@@ -1547,6 +1548,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
     cases.addImport("image_http_backend", backend);
+    cases.addImport("office_reader", existingImport(modules.app, "office_reader"));
     cases.addImport("app_execution_client", modules.app_execution_client);
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
@@ -1562,6 +1564,11 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const tests = b.addTest(.{ .name = "metawork-generate-image", .root_module = cases });
     const run = b.addRunArtifact(tests);
     b.step("test-generate-image", "Run canonical Core image tool and real HTTP lifecycle tests").dependOn(&run.step);
+    b.step("test-read-office", "Read three paginated OOXML attachments through Product and canonical Core").dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "metawork-read-office",
+        .root_module = cases,
+        .filters = &.{"ReadOffice"},
+    })).step);
     const vision_tests = b.step("test-view-image", "Exercise the vision tool with the canonical Core and loopback providers");
     vision_tests.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-view-image",
@@ -2945,6 +2952,21 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     output_file.addImport("no_follow_file", no_follow_file);
+    const office_reader = b.createModule(.{
+        .root_source_file = b.path("src/app/office/reader.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        .link_libc = true,
+    });
+    office_reader.addImport("app_output_file", output_file);
+    office_reader.addImport("metawork_agent_contract", agent_contract);
+    const expat = b.dependency("expat", .{});
+    office_reader.addIncludePath(b.path("build_support/expat"));
+    office_reader.addCSourceFiles(.{
+        .root = expat.path("expat/lib"),
+        .files = &.{ "xmlparse.c", "xmlrole.c", "xmltok.c", "xcs.c", if (target.result.os.tag == .windows) "random_rand_s.c" else "random_arc4random_buf.c" },
+        .flags = &.{ "-std=c99", "-DXML_STATIC" },
+    });
     const video_output = b.createModule(.{
         .root_source_file = b.path("src/app/video_output.zig"),
         .target = target,
@@ -3205,6 +3227,7 @@ fn wireAgentCore(
     app.addImport("metawork_product_inbox", product_inbox);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
+    app.addImport("office_reader", office_reader);
     app.addImport("metawork_product_workspace", product_workspace);
     app.addImport("metawork_product_control", product_control);
     app.addImport(

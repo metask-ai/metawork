@@ -50,8 +50,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 5);
-            var tools = copy.host_tools.?[0..5].*;
+            std.debug.assert(copy.host_tool_count == 6);
+            var tools = copy.host_tools.?[0..6].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -63,10 +63,12 @@ const CoreProbe = struct {
         var copy = config.?.*;
         var host = copy.host.?.*;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 15);
+            std.debug.assert(host.allowed_tool_count == 16);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
-            host.permission_rules = null;
-            host.allowed_tool_count -= 5 - active.legacy_host_count;
+            var previous_rules = host.permission_rules.?.*;
+            previous_rules.allow_count = 1;
+            host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
+            host.allowed_tool_count -= 6 - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -403,7 +405,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 5) {
+    if (old_host_count < 6) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -460,7 +462,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 5 and grant;
+    const changed = old_host_count < 6 and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -492,8 +494,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(5, true, .current);
-    try checkpointTools(5, true, .changed_image_schema);
+    try checkpointTools(6, true, .current);
+    try checkpointTools(6, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -1344,6 +1346,72 @@ test "ViewImage reads workspace images by signature and rejects out-of-scope pat
 test "ViewImage first restore invalidates a legacy Write grant, matching policy preserves it" {
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);
+    try checkpointTools(6, true, .current);
+}
+
+test "ReadOffice reads three staged attachments offline with one item per page" {
+    const control_api = image_product.control_api;
+    var h: Harness = undefined;
+    try h.init("read-office", .{});
+    defer h.deinit();
+    var store = try control_api.AttachmentFileStore.init(std.testing.io, std.testing.allocator, h.root);
+    defer store.deinit();
+    var effects = image_product.Effects{ .network = &h.network, .endpoint = h.fixture.provider_endpoint, .trace_dir = h.tmp.dir };
+    var history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
+    defer history.deinit();
+    var typed_history: image_product.History = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
+    defer checkpoints.deinit();
+    const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 };
+    const configuration: control_api.Configuration = .{
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .directories = .{ .canonical_user_home = h.root },
+        .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
+        .attachment_store = &store,
+        .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+    };
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    const io = std.testing.io;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        .logging = .{ .directory = h.root, .session = @splat(1) },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
+    var live = true;
+    defer if (live) control.deinit();
+    try control.startCustomProviders(h.root, effects.vault());
+    var providers = true;
+    defer if (providers) control.stopCustomProviders();
+    try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .explicitly_trusted, .approval_mode = .auto_review }, try control_api.TestSupport.fixtureModelSelection(&control));
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, options.office_fixture_dir, .{});
+    defer dir.close(std.testing.io);
+    inline for (.{ "pages.docx", "pages.xlsx", "pages.pptx" }) |name| {
+        const bytes = try dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(bytes);
+        var staged: [1]control_api.AttachmentDescriptor = undefined;
+        const files = try control.stageAttachments(&.{.{ .display_name = name, .bytes = bytes }}, &staged);
+        const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Read all pages", .attachment_ids = &.{files[0].id} } });
+        try expectVisionRun(&control, task_id, run_id, .completed);
+    }
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "office_pages_verified"));
+    control.stopCustomProviders();
+    providers = false;
+    control.shutdownExecutor();
+    control.deinit();
+    live = false;
 }
 
 test "ViewImage canonical Product image-only first turn survives a model change" {
@@ -1365,7 +1433,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .directories = .{ .canonical_user_home = h.root },
-        .vision = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource },
+        .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
         .attachment_store = &store,
         .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
     };
@@ -3104,4 +3172,71 @@ test "Session pressure canonical Product preserves checkpoint history with one l
     try std.testing.expectEqual(run_id, task.durable.runs[0].?.id);
     try std.testing.expect(control.testTask(second) != null);
     try std.testing.expect(task.durable.checkpoint != null);
+}
+
+test "ReadOffice rejects tampered cursors and reports changed files and cancellation" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var source = try std.Io.Dir.openDirAbsolute(io, options.office_fixture_dir, .{});
+    defer source.close(io);
+    const bytes = try source.readFileAlloc(io, "pages.docx", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "copy.docx", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, 0);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const key: [32]u8 = @splat(17);
+    var args: agent.read_office.Arguments = .{ .path = "copy.docx", .limit = 1 };
+    const read = @import("office_reader").read;
+    const page = read(io, a, file, args, key, &cancel);
+    try std.testing.expect(page == .page);
+    defer a.free(page.page);
+    const parsed = try std.json.parseFromSlice(struct { nextCursor: []const u8 }, a, page.page, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    args.cursor = "bad";
+    try std.testing.expectEqual(.invalid_cursor, read(io, a, file, args, key, &cancel).failed);
+    args.cursor = parsed.value.nextCursor;
+    try std.testing.expectEqual(.invalid_cursor, read(io, a, file, args, @splat(99), &cancel).failed);
+    try file.setLength(io, bytes.len - 1);
+    try std.testing.expectEqual(.source_changed, read(io, a, file, args, key, &cancel).failed);
+    args.cursor = null;
+    try std.testing.expectEqual(.invalid_document, read(io, a, file, args, key, &cancel).failed);
+    cancel.store(true, .release);
+    try std.testing.expectEqual(.cancelled, read(io, a, file, args, key, &cancel).failed);
+}
+
+test "ReadOffice long paragraphs round trip across UTF-8 boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var dir = try std.Io.Dir.openDirAbsolute(io, options.office_fixture_dir, .{});
+    defer dir.close(io);
+    const file = try dir.openFile(io, "long.docx", .{});
+    defer file.close(io);
+    var text: std.ArrayList(u8) = .empty;
+    var args: agent.read_office.Arguments = .{ .path = "long.docx", .limit = 1 };
+    for (0..5) |i| {
+        const page = @import("office_reader").read(io, scratch, file, args, @splat(13), &.init(false));
+        try std.testing.expect(page == .page);
+        try std.testing.expect(page.page.len <= 32768);
+        const parsed = try std.json.parseFromSliceLeaky(struct {
+            items: []const struct { text: []const u8, offset: u32 },
+            nextCursor: ?[]const u8,
+        }, scratch, page.page, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(@as(usize, 1), parsed.items.len);
+        const item = parsed.items[0];
+        if (i < 4) {
+            try std.testing.expectEqual(text.items.len, item.offset);
+            try text.appendSlice(scratch, item.text);
+            args.cursor = parsed.nextCursor orelse return error.MissingCursor;
+        } else {
+            try std.testing.expectEqualStrings("表内", item.text);
+            try std.testing.expect(parsed.nextCursor == null);
+        }
+    }
+    try std.testing.expectEqualStrings("字" ** 5000 ++ "前", text.items);
 }
