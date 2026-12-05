@@ -1,6 +1,7 @@
 //! Application lifecycle owner for process-wide single-instance coordination.
 
 const std = @import("std");
+const no_follow_file = @import("no_follow_file");
 const protocol = @import("single_instance.zig");
 const compat = @import("metawork_app_single_instance_compat");
 
@@ -119,13 +120,13 @@ pub fn clearTicket(io: std.Io, dir: std.Io.Dir) void {
 }
 
 pub fn commitTicket(io: std.Io, dir: std.Io.Dir) !void {
-    const file = try dir.openFile(io, ticket_name, .{ .mode = .write_only, .follow_symlinks = false });
+    const file = try no_follow_file.open(dir, io, ticket_name, .{ .mode = .write_only, .follow_symlinks = false });
     defer file.close(io);
     try file.writePositionalAll(io, "1", 16);
 }
 
 fn checkTicket(io: std.Io, dir: std.Io.Dir, ticket: SwitchTicket, committed: bool) !void {
-    const file = dir.openFile(io, ticket_name, .{ .follow_symlinks = false }) catch return error.SwitchCancelled;
+    const file = no_follow_file.open(dir, io, ticket_name, .{ .follow_symlinks = false }) catch return error.SwitchCancelled;
     defer file.close(io);
     var bytes: [17]u8 = undefined;
     const n = try file.readPositionalAll(io, &bytes, 0);

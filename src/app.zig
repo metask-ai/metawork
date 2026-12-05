@@ -2620,7 +2620,7 @@ test "single-instance switch restores a hidden window and Later allows another p
     host.platform.native_runtime = &harness.runtime;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file = try tmp.dir.createFile(io, "target", .{});
+    const file = try tmp.dir.createFile(io, "target", .{ .read = true });
     defer file.close(io);
     var target: app_single_instance.Target = .{ .path_len = 1, .version_len = 1, .commit = @splat('2'), .stat = try file.stat(io) };
     target.version_bytes[0] = '2';
