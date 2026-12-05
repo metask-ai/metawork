@@ -1093,6 +1093,35 @@ fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun,
     return summary;
 }
 
+fn systemChinese() bool {
+    var language: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
+    const tag = logging.systemLanguage(&language).bytes();
+    return std.ascii.eqlIgnoreCase(tag, "zh") or std.ascii.startsWithIgnoreCase(tag, "zh-");
+}
+
+fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const app_single_instance.LaunchReport, failure: ?anyerror) void {
+    logging.install(.launch, launch orelse return);
+    defer logging.close(logging.deadline(io, 250));
+    const peer = report.peer();
+    const build = if (peer) |reply| reply.build else null;
+    if (logging.sink()) |sink| sink.record(if (failure == null) .info else .@"error", .@"app.launch_result", .{
+        .result = report.result,
+        .stage = report.stage,
+        .attempts = report.attempts,
+        .product_version = log.Version.init(product_identity.version),
+        .build_commit = log.BuildCommit.init(product_identity.commit),
+        .build_type = product_identity.build_kind,
+        .peer_protocol = if (peer) |p| @as(?u16, p.revision) else null,
+        .peer_reply = if (peer) |p| @as(?@TypeOf(p.status), p.status) else null,
+        .peer_version = if (build) |b| log.Version.init(b.version) else null,
+        .peer_commit = if (build) |b| log.BuildCommit.init(b.commit) else null,
+        .peer_build_type = if (build) |b| @as(?@TypeOf(b.kind), b.kind) else null,
+        .reason = report.failure,
+        .@"error" = failure,
+        .origin = @as(?log.Origin, if (failure != null) .environment else null),
+    });
+}
+
 pub fn run(init: std.process.Init) !void {
     // The execution half runs instead of the application. It must fork before
     // the Native SDK runner is entered, because a process that reaches the
@@ -1147,17 +1176,29 @@ pub fn run(init: std.process.Init) !void {
     );
     defer paths_state.deinit();
     app.account_path = paths_state.accountDir();
+    var log_path: [4096]u8 = undefined;
+    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
+    const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
+    var launch_report: app_single_instance.LaunchReport = .{};
+    const interactive = product_identity.artifact_kind != .automation and
+        !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
     var single_instance_state: app_single_instance.Coordinator = undefined;
-    const disposition = try single_instance_state.init(
+    const disposition = single_instance_state.init(
         init.io,
         std.heap.c_allocator,
         init.minimal.args,
         paths_state.dataDir(),
         product_identity.runnerBundleId(),
-        product_identity.artifact_kind != .automation,
+        interactive,
         product_identity.artifact_kind == .development and
             std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1"),
-    );
+        &launch_report,
+    ) catch |err| {
+        logSecondary(init.io, launch, &launch_report, err);
+        if (interactive) launch_report.showFailure(systemChinese());
+        return err;
+    };
+    if (disposition == .secondary) logSecondary(init.io, launch, &launch_report, null);
     if (disposition == .secondary) return;
     app.single_instance = &single_instance_state;
     defer {
@@ -1165,9 +1206,6 @@ pub fn run(init: std.process.Init) !void {
         single_instance_state.deinit();
     }
 
-    var log_path: [4096]u8 = undefined;
-    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
-    const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
     if (launch) |config| logging.install(.ui, config);
     const quit_observer = logging.observeMenuQuit();
     defer logging.endMenuObservation(quit_observer);
@@ -2091,8 +2129,9 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try tmp.dir.createDir(io, fault.directory_name, .default_dir);
+    var report: app_single_instance.LaunchReport = .{};
     var coordinator: app_single_instance.Coordinator = undefined;
-    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
+    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true, &report));
     defer coordinator.deinit();
     const options: fault.Options = .{ .role = .ui, .data_root = path, .identity = fault_identity };
     try std.testing.expect(fault.adoptInstanceMarker(coordinator.leaseFile(), options) == null);
@@ -2144,7 +2183,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     // End the session before run() can clear the marker. The next owner
     // still needs its identity in case a teardown fault was captured.
     coordinator.deinit();
-    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true));
+    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true, &report));
     const marker = fault.adoptInstanceMarker(coordinator.leaseFile(), options) orelse return error.MissingMarkerAfterStop;
     var summary_storage: [4096]u8 = undefined;
     var records: log.testing.Records = .{};

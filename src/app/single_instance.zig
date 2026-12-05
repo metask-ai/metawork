@@ -6,7 +6,36 @@
 
 const std = @import("std");
 
-pub const protocol_revision: u16 = 1;
+const product = @import("metawork_product_identity");
+
+pub const protocol_revision: u16 = 2;
+pub const BuildKind = @TypeOf(product.build_kind);
+pub const max_version = 64;
+pub const max_path = 4096;
+pub const Build = struct {
+    version: []const u8 = product.version,
+    commit: []const u8 = product.commit,
+    kind: BuildKind = product.build_kind,
+
+    pub fn eql(a: Build, b: Build) bool {
+        return a.commit.len != 0 and a.kind == b.kind and std.mem.eql(u8, a.version, b.version) and std.mem.eql(u8, a.commit, b.commit);
+    }
+
+    fn valid(self: Build) bool {
+        if (self.version.len == 0 or self.version.len > max_version) return false;
+        for (self.version) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '+') return false;
+        if (self.commit.len == 0) return self.kind != .distribution;
+        if (self.commit.len != 40) return false;
+        for (self.commit) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+        return true;
+    }
+};
+
+pub const LaunchIdentity = struct {
+    build: Build = .{},
+    path: []const u8,
+    interactive: bool = true,
+};
 pub const max_args: usize = 64;
 pub const max_arg_bytes: usize = 4 * 1024;
 pub const max_args_bytes: usize = 32 * 1024;
@@ -17,7 +46,7 @@ const request_magic = "MWACTV01";
 const response_magic = "MWACK001";
 const digest_bytes = 32;
 pub const request_header_bytes = payload_len_offset + @sizeOf(u32);
-pub const response_frame_bytes = 12;
+pub const response_frame_bytes = 16 + max_version + 40;
 
 const revision_offset = request_magic.len;
 const artifact_offset = revision_offset + @sizeOf(u16);
@@ -43,6 +72,10 @@ pub const Status = enum(u8) {
     stopping = 2,
     incompatible = 3,
     rejected = 4,
+    switch_prompted,
+    interaction_required,
+    invalid_target,
+    busy,
 };
 
 pub const EncodeError = error{
@@ -52,6 +85,7 @@ pub const EncodeError = error{
     WorkingDirectoryTooLarge,
     InvalidArgument,
     InvalidWorkingDirectory,
+    InvalidIdentity,
     FrameTooLarge,
     BufferTooSmall,
 };
@@ -72,6 +106,7 @@ pub const DecodedRequest = struct {
     cwd: []const u8,
     argc: usize,
     arguments_offset: usize,
+    launch: LaunchIdentity,
 
     pub fn argument(self: DecodedRequest, wanted: usize) ?[]const u8 {
         if (wanted >= self.argc) return null;
@@ -92,6 +127,7 @@ pub fn encodeRequest(
     identity: Identity,
     cwd: []const u8,
     args: []const []const u8,
+    launch: LaunchIdentity,
 ) EncodeError![]const u8 {
     if (args.len > max_args) return error.TooManyArguments;
     if (cwd.len > max_cwd_bytes) return error.WorkingDirectoryTooLarge;
@@ -99,7 +135,8 @@ pub fn encodeRequest(
         return error.InvalidWorkingDirectory;
 
     var args_bytes: usize = 0;
-    var payload_bytes = cwd.len;
+    if (!launch.build.valid() or !validPath(launch.path)) return error.InvalidIdentity;
+    var payload_bytes = cwd.len + 6 + launch.build.version.len + launch.build.commit.len + launch.path.len;
     for (args) |arg| {
         if (arg.len > max_arg_bytes) return error.ArgumentTooLarge;
         if (std.mem.indexOfScalar(u8, arg, 0) != null)
@@ -127,6 +164,12 @@ pub fn encodeRequest(
     writeU32(output[payload_len_offset..][0..4], @intCast(payload_bytes));
 
     var cursor: usize = request_header_bytes;
+    cursor += putBuild(output[cursor..], launch.build);
+    output[cursor] = @intFromBool(launch.interactive);
+    writeU16(output[cursor + 1 ..][0..2], @intCast(launch.path.len));
+    cursor += 3;
+    @memcpy(output[cursor..][0..launch.path.len], launch.path);
+    cursor += launch.path.len;
     @memcpy(output[cursor..][0..cwd.len], cwd);
     cursor += cwd.len;
     for (args) |arg| {
@@ -167,10 +210,18 @@ pub fn decodeRequest(
     if (payload_len != frame.len - request_header_bytes or cwd_len > payload_len)
         return error.Malformed;
 
-    const cwd = frame[request_header_bytes..][0..cwd_len];
+    const metadata = frame[request_header_bytes..];
+    const build = try getBuild(metadata);
+    const end = buildSize(build);
+    if (end + 3 > metadata.len or metadata[end] > 1) return error.Malformed;
+    const path_end = end + 3 + readU16(metadata[end + 1 ..][0..2]);
+    if (path_end + cwd_len > metadata.len) return error.Malformed;
+    const path = metadata[end + 3 .. path_end];
+    if (!validPath(path)) return error.Malformed;
+    const cwd = metadata[path_end..][0..cwd_len];
     if (std.mem.indexOfScalar(u8, cwd, 0) != null)
         return error.Malformed;
-    var cursor = request_header_bytes + cwd_len;
+    var cursor = request_header_bytes + path_end + cwd_len;
     var args_bytes: usize = 0;
     for (0..argc) |_| {
         if (cursor + 4 > frame.len) return error.Malformed;
@@ -187,34 +238,68 @@ pub fn decodeRequest(
     }
     if (cursor != frame.len) return error.Malformed;
     return .{
+        .launch = .{ .build = build, .path = path, .interactive = metadata[end] == 1 },
         .frame = frame,
         .cwd = cwd,
         .argc = argc,
-        .arguments_offset = request_header_bytes + cwd_len,
+        .arguments_offset = request_header_bytes + path_end + cwd_len,
     };
 }
 
-pub fn encodeResponse(output: *[response_frame_bytes]u8, status: Status) []const u8 {
-    @memcpy(output[0..response_magic.len], response_magic);
-    writeU16(output[response_magic.len..][0..2], protocol_revision);
-    output[10] = @intFromEnum(status);
+fn validPath(path: []const u8) bool {
+    return path.len != 0 and path.len <= max_path and std.fs.path.isAbsolute(path) and
+        std.mem.indexOfScalar(u8, path, 0) == null and std.unicode.utf8ValidateSlice(path);
+}
+
+fn buildSize(build: Build) usize {
+    return 3 + build.version.len + build.commit.len;
+}
+
+fn putBuild(output: []u8, build: Build) usize {
+    output[0] = @intFromEnum(build.kind);
+    output[1] = @intCast(build.version.len);
+    output[2] = @intCast(build.commit.len);
+    const end = 3 + build.version.len;
+    @memcpy(output[3..end], build.version);
+    @memcpy(output[end..][0..build.commit.len], build.commit);
+    return buildSize(build);
+}
+
+fn getBuild(bytes: []const u8) DecodeError!Build {
+    if (bytes.len < 3) return error.Malformed;
+    const end = 3 + @as(usize, bytes[1]);
+    if (end + bytes[2] > bytes.len) return error.Malformed;
+    const build: Build = .{ .kind = std.enums.fromInt(BuildKind, bytes[0]) orelse return error.Malformed, .version = bytes[3..end], .commit = bytes[end..][0..bytes[2]] };
+    if (!build.valid()) return error.Malformed;
+    return build;
+}
+
+pub const Reply = struct { status: Status, revision: u16, build: ?Build };
+
+pub fn isLegacyRequest(frame: []const u8) bool {
+    return frame.len >= request_header_bytes and std.mem.startsWith(u8, frame, request_magic) and readU16(frame[8..10]) == 1;
+}
+
+pub fn encodeResponse(output: *[response_frame_bytes]u8, status: Status, legacy: bool) []const u8 {
+    @memcpy(output[0..8], response_magic);
+    writeU16(output[8..10], if (legacy) 1 else protocol_revision);
+    output[10] = @intFromEnum(if (legacy) Status.incompatible else status);
     output[11] = 0;
-    return output;
+    if (legacy) return output[0..12];
+    const n = putBuild(output[12..], .{});
+    return output[0 .. 12 + n];
 }
 
-pub fn decodeResponse(frame: []const u8) DecodeError!Status {
-    if (frame.len != response_frame_bytes or
-        !std.mem.eql(u8, frame[0..response_magic.len], response_magic))
-        return error.Malformed;
-    if (readU16(frame[response_magic.len..][0..2]) != protocol_revision)
-        return error.UnsupportedRevision;
-    return switch (frame[10]) {
-        @intFromEnum(Status.accepted) => .accepted,
-        @intFromEnum(Status.stopping) => .stopping,
-        @intFromEnum(Status.incompatible) => .incompatible,
-        @intFromEnum(Status.rejected) => .rejected,
-        else => error.Malformed,
-    };
+pub fn decodeResponse(frame: []const u8) DecodeError!Reply {
+    if (frame.len < 12 or !std.mem.startsWith(u8, frame, response_magic) or frame[11] != 0) return error.Malformed;
+    const revision = readU16(frame[8..10]);
+    const status = std.enums.fromInt(Status, frame[10]) orelse return error.Malformed;
+    if (revision == 1 and status == .incompatible and frame.len == 12)
+        return .{ .revision = 1, .status = status, .build = null };
+    if (revision != protocol_revision) return error.UnsupportedRevision;
+    const build = try getBuild(frame[12..]);
+    if (frame.len != 12 + buildSize(build)) return error.Malformed;
+    return .{ .revision = revision, .status = status, .build = build };
 }
 
 pub const Notifier = struct {
@@ -254,10 +339,11 @@ pub const ActivationQueue = struct {
     /// Called serially by the transport listener. Main-thread bind/drain/stop
     /// may interleave, but there is never another in-flight accept to revoke.
     pub fn accept(self: *ActivationQueue, frame: []const u8) Status {
-        _ = decodeRequest(frame, self.identity) catch |err| return switch (err) {
+        const decoded = decodeRequest(frame, self.identity) catch |err| return switch (err) {
             error.UnsupportedRevision, error.IdentityMismatch => .incompatible,
             else => .rejected,
         };
+        if (!(Build{}).eql(decoded.launch.build)) return .incompatible;
         self.mutex.lockUncancelable(self.io);
         if (self.stopping) {
             self.mutex.unlock(self.io);
@@ -322,12 +408,7 @@ fn ignoreNotify(_: ?*anyopaque) bool {
 test "activation request round trips bounded argv and cwd" {
     const identity = Identity.init("com.metask.metawork.dev", "C:/Data/MetaWork");
     var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(
-        &storage,
-        identity,
-        "C:/workspace",
-        &.{ "metawork.exe", "--example", "value" },
-    );
+    const frame = try encodeRequest(&storage, identity, "C:/workspace", &.{ "metawork.exe", "--example", "value" }, .{ .path = test_executable });
     const decoded = try decodeRequest(frame, identity);
     try std.testing.expectEqualStrings("C:/workspace", decoded.cwd);
     try std.testing.expectEqual(@as(usize, 3), decoded.argc);
@@ -345,9 +426,9 @@ test "activation request header has no implicit padding" {
     );
     const identity = Identity.init("development", "C:/Data/MetaWork");
     var storage = [_]u8{0xa5} ** max_frame_bytes;
-    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"});
+    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectEqual(
-        request_header_bytes + "C:/".len + @sizeOf(u32) + "metawork".len,
+        request_header_bytes + 6 + product.version.len + product.commit.len + test_executable.len + "C:/".len + @sizeOf(u32) + "metawork".len,
         frame.len,
     );
 }
@@ -355,7 +436,7 @@ test "activation request header has no implicit padding" {
 test "activation request rejects revision identity and malformed payload" {
     const identity = Identity.init("development", "C:/Data/MetaWork");
     var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"});
+    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"}, .{ .path = test_executable });
 
     var wrong_revision = storage;
     writeU16(wrong_revision[revision_offset..][0..2], protocol_revision + 1);
@@ -381,7 +462,7 @@ test "activation queue acknowledges only compatible requests and coalesces" {
         .notify_fn = ignoreNotify,
     }));
     var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"});
+    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectEqual(Status.accepted, queue.accept(frame));
     try std.testing.expectEqual(Status.accepted, queue.accept(frame));
     try std.testing.expect(queue.drain());
@@ -391,12 +472,7 @@ test "activation queue acknowledges only compatible requests and coalesces" {
     try std.testing.expectEqual(Status.stopping, queue.accept(frame));
     try std.testing.expectEqual(
         Status.incompatible,
-        queue.accept(try encodeRequest(
-            &storage,
-            Identity.init("automation", "C:/Data/MetaWork"),
-            "C:/",
-            &.{"metawork"},
-        )),
+        queue.accept(try encodeRequest(&storage, Identity.init("automation", "C:/Data/MetaWork"), "C:/", &.{"metawork"}, .{ .path = test_executable })),
     );
 }
 
@@ -414,7 +490,7 @@ test "activation queue defers startup requests until binding and never rebinds a
     const identity = Identity.init("development", "/isolated");
     var queue = ActivationQueue.init(std.testing.io, identity);
     var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"});
+    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectEqual(Status.accepted, queue.accept(frame));
     try std.testing.expectEqual(Status.accepted, queue.accept(frame));
     try std.testing.expectEqual(@as(usize, 0), spy.calls);
@@ -439,7 +515,7 @@ test "activation queue defers startup requests until binding and never rebinds a
 test "activation response round trips exact status" {
     inline for (std.meta.tags(Status)) |status| {
         var storage: [response_frame_bytes]u8 = undefined;
-        try std.testing.expectEqual(status, try decodeResponse(encodeResponse(&storage, status)));
+        try std.testing.expectEqual(status, (try decodeResponse(encodeResponse(&storage, status, false))).status);
     }
 }
 
@@ -466,7 +542,7 @@ test "activation queue settles wake failures without losing or replaying demand"
     };
     const identity = Identity.init("development", "/isolated");
     var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"});
+    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = test_executable });
     inline for (.{ false, true }) |prior_pending| {
         inline for ([_]@FieldType(Spy, "mode"){ .fail, .drain_then_fail, .stop_then_fail }) |mode| {
             var queue = ActivationQueue.init(std.testing.io, identity);
@@ -493,3 +569,5 @@ test "activation queue settles wake failures without losing or replaying demand"
         }
     }
 }
+
+const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";

@@ -73,7 +73,7 @@ export async function buildNative(
     `-Dartifact=${automation ? "automation" : "development"}`,
   ];
   if (automation) args.push("-Dautomation=true");
-  if (automaticUpdateCheck) args.push("-Dautomatic-update-check=true");
+  if (automaticUpdateCheck) args.push("-Dautomatic-update-check=true", "-Ddistribution=true");
   if (installPrefix) args.push(`-Dinstall-prefix=${installPrefix}`);
   if (frontendDir) args.push(`-Dfrontend-dist=${frontendDir}`);
   await runChild(process.execPath, args, {

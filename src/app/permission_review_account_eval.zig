@@ -225,7 +225,8 @@ pub fn run(init: std.process.Init) !void {
     var single_instance: SingleInstance = undefined;
     // Same canonical root/lease as the desktop: never restore or rotate a
     // production refresh token concurrently with another MetaWork Host.
-    _ = try single_instance.init(init.io, init.gpa, init.minimal.args, paths.dataDir(), identity.runnerBundleId(), false, true);
+    var report: @import("single_instance_coordinator.zig").LaunchReport = .{};
+    _ = try single_instance.init(init.io, init.gpa, init.minimal.args, paths.dataDir(), identity.runnerBundleId(), false, true, &report);
     defer single_instance.deinit();
     try line(init, .{ .kind = "account_evaluation_stage", .stage = "primary_acquired" });
     var engine: @import("metawork_http_transport").Engine = undefined;

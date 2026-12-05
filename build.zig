@@ -88,9 +88,14 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install.step);
         office_skill_shell_step.dependOn(&install.step);
     }
-    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks);
+    const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
+    var code: u8 = 0;
+    const output = b.runAllowFail(&.{ "git", "-C", b.pathFromRoot("."), "rev-parse", "--verify", "HEAD" }, &code, .ignore) catch "";
+    const commit = std.mem.trim(u8, output, " \r\n");
+    if (distribution and commit.len != 40) @panic("distribution requires a full build commit");
+    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, distribution, commit);
     const test_modules = if (artifacts.tests.root_module != artifacts.exe.root_module)
-        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks)
+        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, distribution, commit)
     else
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
@@ -1653,6 +1658,8 @@ fn wireAgentCore(
     bundle: agentcore_bundle.Bundle,
     artifact: ArtifactOption,
     automatic_update_checks: bool,
+    distribution: bool,
+    commit: []const u8,
 ) WiredModules {
     var query = (root_module.resolved_target orelse @panic("Native SDK app target is unresolved")).query;
     if (bundle.deployment_target) |deployment_target|
@@ -1663,6 +1670,8 @@ fn wireAgentCore(
     const runner = existingImport(root_module, "runner");
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
+    artifact_options.addOption([]const u8, "commit", commit);
+    artifact_options.addOption(bool, "distribution", distribution);
     artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
     const product_identity = b.createModule(.{
         .root_source_file = b.path("src/product_identity.zig"),

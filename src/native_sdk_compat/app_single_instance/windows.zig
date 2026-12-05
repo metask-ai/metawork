@@ -290,25 +290,13 @@ pub fn forward(
     return error.ResponseTimeout;
 }
 
-pub fn reportFailure(failure: contract.Failure) void {
-    @setEvalBranchQuota(5000);
-    const text = switch (failure) {
-        .startup_failed => std.unicode.utf8ToUtf16LeStringLiteral(
-            contract.failure_messages.startup_failed,
-        ),
-        .incompatible => std.unicode.utf8ToUtf16LeStringLiteral(
-            contract.failure_messages.incompatible,
-        ),
-        .primary_unresponsive => std.unicode.utf8ToUtf16LeStringLiteral(
-            contract.failure_messages.primary_unresponsive,
-        ),
-        .rejected => std.unicode.utf8ToUtf16LeStringLiteral(
-            contract.failure_messages.rejected,
-        ),
-    };
+pub fn reportFailure(failure: contract.Failure, chinese: bool) void {
+    var buffer: [256]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(&buffer, contract.failureMessage(failure, chinese)) catch return;
+    buffer[len] = 0;
     _ = MessageBoxW(
         null,
-        text,
+        buffer[0..len :0].ptr,
         std.unicode.utf8ToUtf16LeStringLiteral("MetaWork"),
         mb_ok | mb_iconerror | mb_setforeground,
     );

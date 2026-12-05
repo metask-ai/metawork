@@ -7,6 +7,33 @@ const compat = @import("metawork_app_single_instance_compat");
 const handoff_attempts = 60;
 const handoff_retry_interval_ms = 50;
 
+pub const LaunchReport = struct {
+    stage: enum { lease, encode, connect, reply, after_exit } = .lease,
+    result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
+    attempts: usize = 0,
+    failure: ?compat.Failure = null,
+    reply_storage: [compat.max_transport_response_bytes]u8 = undefined,
+    reply_len: usize = 0,
+
+    pub fn peer(self: *const LaunchReport) ?protocol.Reply {
+        return protocol.decodeResponse(self.reply_storage[0..self.reply_len]) catch null;
+    }
+
+    fn fail(self: *LaunchReport, reason: compat.Failure) CoordinateError {
+        self.failure = reason;
+        self.result = switch (reason) {
+            .legacy => .legacy_unsupported,
+            .primary_unresponsive => .primary_unresponsive,
+            else => .failed,
+        };
+        return error.ActivationFailed;
+    }
+
+    pub fn showFailure(self: *const LaunchReport, chinese: bool) void {
+        compat.reportFailure(self.failure orelse .startup_failed, chinese);
+    }
+};
+
 pub const Disposition = enum { primary, secondary };
 
 pub const CoordinateError = error{
@@ -33,19 +60,24 @@ pub const Coordinator = struct {
         artifact_identity: []const u8,
         interactive: bool,
         require_primary: bool,
+        report: *LaunchReport,
     ) CoordinateError!Disposition {
         const identity = protocol.Identity.init(artifact_identity, canonical_data_root);
         var lease = switch (compat.tryAcquireLease(io, canonical_data_root) catch {
-            return activationFailure(interactive, .startup_failed);
+            return report.fail(.startup_failed);
         }) {
             .acquired => |value| value,
-            .occupied => if (require_primary) return error.DevelopmentInstanceAlreadyRunning else switch (try forwardOrFail(
+            .occupied => if (require_primary) {
+                report.failure = .development_occupied;
+                return error.DevelopmentInstanceAlreadyRunning;
+            } else switch (try forwardOrFail(
                 io,
                 allocator,
                 args,
                 canonical_data_root,
                 identity,
                 interactive,
+                report,
             )) {
                 .secondary => return .secondary,
                 .acquired => |value| value,
@@ -61,7 +93,7 @@ pub const Coordinator = struct {
         self.server = compat.Server.init(allocator, canonical_data_root, .{
             .state = &self.queue,
             .handle_fn = handleActivation,
-        }) catch return activationFailure(interactive, .startup_failed);
+        }) catch return report.fail(.startup_failed);
         self.started = true;
         return .primary;
     }
@@ -104,7 +136,7 @@ fn handleActivation(state: *anyopaque, request: []const u8, response: []u8) usiz
     if (response.len < protocol.response_frame_bytes) return 0;
     const output: *[protocol.response_frame_bytes]u8 =
         response[0..protocol.response_frame_bytes];
-    return protocol.encodeResponse(output, queue.accept(request)).len;
+    return protocol.encodeResponse(output, queue.accept(request), protocol.isLegacyRequest(request)).len;
 }
 
 const ExistingResult = union(enum) {
@@ -119,7 +151,9 @@ fn forwardOrFail(
     canonical_data_root: []const u8,
     identity: protocol.Identity,
     interactive: bool,
+    report: *LaunchReport,
 ) CoordinateError!ExistingResult {
+    report.stage = .encode;
     var iterator = try args.iterateAllocator(allocator);
     defer iterator.deinit();
     var argument_storage: [protocol.max_args][]const u8 = undefined;
@@ -133,18 +167,21 @@ fn forwardOrFail(
     const cwd_len = std.process.currentPath(io, &cwd_storage) catch
         return error.ArgumentsUnavailable;
     var request_storage: [protocol.max_frame_bytes]u8 = undefined;
+    var exe_storage: [protocol.max_path]u8 = undefined;
+    const exe_len = std.process.executablePath(io, &exe_storage) catch return error.ArgumentsUnavailable;
     const request = try protocol.encodeRequest(
         &request_storage,
         identity,
         cwd_storage[0..cwd_len],
         argument_storage[0..argument_count],
+        .{ .path = exe_storage[0..exe_len], .interactive = interactive },
     );
     return competeForOwnership(
         io,
         allocator,
         canonical_data_root,
         request,
-        interactive,
+        report,
     );
 }
 
@@ -153,12 +190,15 @@ fn competeForOwnership(
     allocator: std.mem.Allocator,
     canonical_data_root: []const u8,
     request: []const u8,
-    interactive: bool,
+    report: *LaunchReport,
 ) CoordinateError!ExistingResult {
-    var response_storage: [compat.max_transport_response_bytes]u8 = undefined;
+    const end = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(3000), .clock = .awake });
     competition: for (0..handoff_attempts) |attempt| {
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) break :competition;
+        report.stage = .connect;
+        report.attempts += 1;
         switch (compat.tryAcquireLease(io, canonical_data_root) catch {
-            return activationFailure(interactive, .startup_failed);
+            return report.fail(.startup_failed);
         }) {
             .occupied => {},
             .acquired => |lease| return .{ .acquired = lease },
@@ -168,30 +208,35 @@ fn competeForOwnership(
             allocator,
             canonical_data_root,
             request,
-            &response_storage,
+            &report.reply_storage,
         ) catch |err| switch (err) {
             error.EndpointUnavailable => {
                 if (attempt + 1 == handoff_attempts) break :competition;
                 io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
-                    return activationFailure(interactive, .primary_unresponsive);
+                    return report.fail(.primary_unresponsive);
                 continue :competition;
             },
-            else => return activationFailure(interactive, .primary_unresponsive),
+            else => return report.fail(.primary_unresponsive),
         };
-        const status = protocol.decodeResponse(response_storage[0..response_len]) catch
-            return activationFailure(interactive, .incompatible);
-        switch (status) {
-            .accepted => return .secondary,
-            .incompatible => return activationFailure(interactive, .incompatible),
-            .rejected => return activationFailure(interactive, .rejected),
+        report.stage = .reply;
+        report.reply_len = response_len;
+        const status = report.peer() orelse return report.fail(.incompatible);
+        if (status.revision == 1) return report.fail(.legacy);
+        switch (status.status) {
+            .accepted, .switch_prompted => {
+                report.result = if (status.status == .accepted) .activated else .switch_prompted;
+                return .secondary;
+            },
+            .incompatible => return report.fail(.incompatible),
+            .interaction_required, .invalid_target, .busy, .rejected => return report.fail(.rejected),
             .stopping => {
                 if (attempt + 1 == handoff_attempts) break :competition;
                 io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
-                    return activationFailure(interactive, .primary_unresponsive);
+                    return report.fail(.primary_unresponsive);
             },
         }
     }
-    return activationFailure(interactive, .primary_unresponsive);
+    return report.fail(.primary_unresponsive);
 }
 
 const DelayedLeaseRelease = struct {
@@ -225,6 +270,7 @@ const DelayedEndpoint = struct {
 };
 
 test "single-instance coordinator reacquires a lease after ingress closes" {
+    var report: LaunchReport = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(
@@ -243,18 +289,13 @@ test "single-instance coordinator reacquires a lease after ingress closes" {
 
     const identity = protocol.Identity.init("development", root);
     var request_storage: [protocol.max_frame_bytes]u8 = undefined;
-    const request = try protocol.encodeRequest(
-        &request_storage,
-        identity,
-        root,
-        &.{"metawork"},
-    );
+    const request = try protocol.encodeRequest(&request_storage, identity, root, &.{"metawork"}, .{ .path = test_executable });
     var acquired = switch (try competeForOwnership(
         std.testing.io,
         std.testing.allocator,
         root,
         request,
-        false,
+        &report,
     )) {
         .acquired => |lease| lease,
         .secondary => return error.UnexpectedSecondary,
@@ -263,6 +304,7 @@ test "single-instance coordinator reacquires a lease after ingress closes" {
 }
 
 test "single-instance coordinator development startup rejects an existing owner without activation" {
+    var report: LaunchReport = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -281,10 +323,12 @@ test "single-instance coordinator development startup rejects an existing owner 
         "development",
         false,
         true,
+        &report,
     ));
 }
 
 test "single-instance coordinator forwards after a cold-start endpoint appears" {
+    var report: LaunchReport = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(
@@ -317,22 +361,18 @@ test "single-instance coordinator forwards after a cold-start endpoint appears" 
     }
 
     var request_storage: [protocol.max_frame_bytes]u8 = undefined;
-    const request = try protocol.encodeRequest(
-        &request_storage,
-        identity,
-        root,
-        &.{"metawork"},
-    );
+    const request = try protocol.encodeRequest(&request_storage, identity, root, &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expect((try competeForOwnership(
         std.testing.io,
         std.testing.allocator,
         root,
         request,
-        false,
+        &report,
     )) == .secondary);
 }
 
 test "single-instance coordinator fails closed while an owner stays unreachable" {
+    var report: LaunchReport = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(
@@ -348,12 +388,7 @@ test "single-instance coordinator fails closed while an owner stays unreachable"
     defer held.deinit();
     const identity = protocol.Identity.init("development", root);
     var request_storage: [protocol.max_frame_bytes]u8 = undefined;
-    const request = try protocol.encodeRequest(
-        &request_storage,
-        identity,
-        root,
-        &.{"metawork"},
-    );
+    const request = try protocol.encodeRequest(&request_storage, identity, root, &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectError(
         error.ActivationFailed,
         competeForOwnership(
@@ -361,14 +396,9 @@ test "single-instance coordinator fails closed while an owner stays unreachable"
             std.testing.allocator,
             root,
             request,
-            false,
+            &report,
         ),
     );
-}
-
-fn activationFailure(interactive: bool, failure: compat.Failure) CoordinateError {
-    if (interactive) compat.reportFailure(failure);
-    return error.ActivationFailed;
 }
 
 const WakeTransportTest = struct {
@@ -395,7 +425,7 @@ const WakeTransportTest = struct {
                 try std.testing.io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake);
                 continue;
             };
-            return protocol.decodeResponse(response[0..length]);
+            return (try protocol.decodeResponse(response[0..length])).status;
         }
         unreachable;
     }
@@ -419,6 +449,7 @@ const WakeTransportTest = struct {
 };
 
 test "single-instance coordinator reports SDK wake failure over real transport and joins before teardown" {
+    var report: LaunchReport = .{};
     const T = WakeTransportTest;
     const native_sdk = @import("native_sdk");
     const platform = @import("platform.zig");
@@ -435,13 +466,13 @@ test "single-instance coordinator reports SDK wake failure over real transport a
     harness.runtime.options.platform.services.wake_fn = T.wake;
     var adapter = platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
     var coordinator: Coordinator = undefined;
-    try std.testing.expectEqual(Disposition.primary, try coordinator.init(std.testing.io, std.testing.allocator, .{ .vector = &.{} }, root, "wake-test", false, false));
+    try std.testing.expectEqual(Disposition.primary, try coordinator.init(std.testing.io, std.testing.allocator, .{ .vector = &.{} }, root, "wake-test", false, false, &report));
     // Declare platform cleanup first: ingress must join before services clear.
     defer adapter.stop(&harness.runtime);
     defer coordinator.deinit();
     const identity = protocol.Identity.init("wake-test", root);
     var storage: [protocol.max_frame_bytes]u8 = undefined;
-    const request = try protocol.encodeRequest(&storage, identity, root, &.{"metawork"});
+    const request = try protocol.encodeRequest(&storage, identity, root, &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectEqual(protocol.Status.accepted, try T.forward(root, request));
     try std.testing.expectEqual(@as(usize, 0), T.calls.load(.monotonic));
     try adapter.start(&harness.runtime);
@@ -490,3 +521,5 @@ test "single-instance coordinator reports SDK wake failure over real transport a
     try std.testing.expectEqual(protocol.Status.stopping, try forward.result);
     try std.testing.expect(!coordinator.drain());
 }
+
+const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";

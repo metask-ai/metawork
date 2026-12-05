@@ -191,8 +191,8 @@ pub fn forward(
     return readFrame(client, response) catch return error.ResponseTimeout;
 }
 
-pub fn reportFailure(failure: contract.Failure) void {
-    const message = contract.failureMessage(failure);
+pub fn reportFailure(failure: contract.Failure, chinese: bool) void {
+    const message = contract.failureMessage(failure, chinese);
     const title = CFStringCreateWithCString(null, "MetaWork", utf8_encoding) orelse return;
     defer CFRelease(title);
     const body = CFStringCreateWithCString(null, message.ptr, utf8_encoding) orelse return;

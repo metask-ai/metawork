@@ -31,13 +31,13 @@ const Platform = switch (builtin.os.tag) {
         ) !usize {
             return error.Unavailable;
         }
-        pub fn reportFailure(_: Failure) void {}
+        pub fn reportFailure(_: Failure, _: bool) void {}
     },
 };
 
 pub const lock_file_name = ".metawork-instance.lock";
 pub const max_transport_request_bytes: usize = 64 * 1024;
-pub const max_transport_response_bytes: usize = 64;
+pub const max_transport_response_bytes: usize = 256;
 
 pub const ForwardError = std.mem.Allocator.Error || error{
     InvalidFrame,
@@ -53,6 +53,9 @@ pub const ForwardError = std.mem.Allocator.Error || error{
 
 pub const Failure = enum {
     startup_failed,
+    legacy,
+    development_occupied,
+    after_exit_timeout,
     incompatible,
     primary_unresponsive,
     rejected,
@@ -69,8 +72,20 @@ pub const failure_messages = struct {
         "MetaWork is already running and rejected this launch request.";
 };
 
-pub fn failureMessage(failure: Failure) [:0]const u8 {
+pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
+    if (chinese) return switch (failure) {
+        .legacy => "另一个较旧版本的 MetaWork 正在运行。请先从托盘退出它，再打开这个版本。",
+        .after_exit_timeout => "旧版本还没有退出。请退出旧版本，再打开 MetaWork。",
+        .development_occupied => "请先退出正在运行的 MetaWork，再启动开发版。",
+        .startup_failed => "MetaWork 启动失败。请重试，或查看应用日志。",
+        .primary_unresponsive => "正在运行的 MetaWork 没有响应。请返回该窗口，或退出后重试。",
+        .rejected => "正在运行的 MetaWork 拒绝了此次启动。请先退出该版本，再重试。",
+        .incompatible => "正在运行的 MetaWork 协议不兼容。请先退出该版本。",
+    };
     return switch (failure) {
+        .legacy => "An older version of MetaWork is running. Quit it from the tray before opening this version.",
+        .after_exit_timeout => "The previous version has not exited. Quit it before opening MetaWork again.",
+        .development_occupied => "Quit the running MetaWork before starting the development build.",
         .startup_failed => failure_messages.startup_failed,
         .incompatible => failure_messages.incompatible,
         .primary_unresponsive => failure_messages.primary_unresponsive,
@@ -136,8 +151,8 @@ pub fn forward(
     );
 }
 
-pub fn reportFailure(failure: Failure) void {
-    Platform.reportFailure(failure);
+pub fn reportFailure(failure: Failure, chinese: bool) void {
+    Platform.reportFailure(failure, chinese);
 }
 
 fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
@@ -179,15 +194,15 @@ fn privateFilePermissions() std.Io.File.Permissions {
 test "fixed failure categories distinguish startup from an existing primary" {
     try std.testing.expectEqualStrings(
         failure_messages.startup_failed,
-        failureMessage(.startup_failed),
+        failureMessage(.startup_failed, false),
     );
     try std.testing.expectEqualStrings(
         failure_messages.primary_unresponsive,
-        failureMessage(.primary_unresponsive),
+        failureMessage(.primary_unresponsive, false),
     );
     try std.testing.expect(std.mem.indexOf(
         u8,
-        failureMessage(.startup_failed),
+        failureMessage(.startup_failed, false),
         "already running",
     ) == null);
 }

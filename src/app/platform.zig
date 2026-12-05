@@ -974,7 +974,7 @@ test "main-loop wake publishes Native startup to the live activation listener" {
     const identity = T.activation.Identity.init("wake-test", "/isolated");
     var queue = T.activation.ActivationQueue.init(std.testing.io, identity);
     var storage: [T.activation.max_frame_bytes]u8 = undefined;
-    const frame = try T.activation.encodeRequest(&storage, identity, "/", &.{"metawork"});
+    const frame = try T.activation.encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = if (@import("builtin").os.tag == .windows) "C:/metawork.exe" else "/metawork" });
     var worker: T.Worker = .{ .queue = &queue, .frame = frame };
     var started = false;
     defer {
