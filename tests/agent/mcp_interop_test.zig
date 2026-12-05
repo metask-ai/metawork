@@ -761,7 +761,7 @@ test "canonical compatible MCP allow once asks again for identical calls across 
     try expectRepeatedMcpPermission("2025-11-25", .valid);
 }
 
-test "canonical MCP expiry rejects historical tool calls without another permission callback" {
+test "canonical MCP expiry keeps the Session's tools and still asks before each call" {
     try expectRepeatedMcpPermission("2026-07-28", .expired);
 }
 
@@ -1920,9 +1920,12 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
                 refreshed.deinit();
             }
         }
-        const expired = (timing == .expired or timing == .schema_changed) and index > 0;
+        // A catalog past its TTL is stale, not withdrawn: AgentCore keeps
+        // offering its tools until a refresh publishes something else. Only a
+        // changed schema takes the tool away.
+        const withdrawn = timing == .schema_changed and index > 0;
         const deny = timing == .refreshed_deny and index > 0;
-        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (expired) "Call the expired echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
+        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (withdrawn) "Call the expired echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
         const choice: agent.PermissionChoice = if (deny) .deny_session else if (timing == .refreshed_allow or timing == .source_replaced) .allow_session else .allow_once;
         const result = try runWithPermission(runtime, session, run_id, choice);
         var terminal = result.terminal;
@@ -1930,15 +1933,15 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
         const cached = (timing == .refreshed_allow and index > 0) or
             (timing == .source_replaced and index > 1) or
             (timing == .refreshed_deny and index == 2);
-        try std.testing.expectEqual(@as(usize, if (expired or cached) 0 else 1), result.answers);
+        try std.testing.expectEqual(@as(usize, if (withdrawn or cached) 0 else 1), result.answers);
         try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
         try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
     }
     const trace = try tmp.dir.readFileAlloc(std.testing.io, "repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
-    const narrowed = timing == .expired or timing == .schema_changed or timing == .refreshed_deny or timing == .source_replaced;
+    const narrowed = timing == .schema_changed or timing == .refreshed_deny or timing == .source_replaced;
     try std.testing.expectEqual(@as(usize, if (narrowed) 1 else 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
-    if (timing == .expired or timing == .schema_changed)
+    if (timing == .schema_changed)
         // Both later Runs call a name absent from the effective tool set.
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"direction\":\"withdrawn-tool-result\""));
     if (timing == .source_replaced) {
@@ -2725,7 +2728,7 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     }
 }
 
-test "expired MCP authority is typed and the same model succeeds after refresh" {
+test "an expired MCP catalog still binds a Session and a refresh publishes a fresh one" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -2803,10 +2806,11 @@ test "expired MCP authority is typed and the same model succeeds after refresh" 
         .raw = std.Io.Duration.fromMilliseconds(250),
         .clock = .awake,
     } }, std.testing.io) catch return error.TestUnexpectedResult;
-    try std.testing.expectError(
-        error.McpNotRefreshed,
-        runtime.createSession(open_options),
-    );
+    // Past its TTL the catalog is stale, which asks for a refresh and takes
+    // nothing away: AgentCore binds the selection it last published.
+    const stale_session = try runtime.createSession(open_options);
+    try stale_session.close(.session_close);
+    try runtime.releaseClosedSession(stale_session);
 
     const refreshed_activation = switch (try runtime.activateMcp()) {
         .activated => |value| value,
