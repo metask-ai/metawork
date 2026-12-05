@@ -70,7 +70,8 @@ fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     const core_version = log.literal(core.version);
     return log.Fields.init(.{
         .product_version = log.literal(identity.version),
-        .build_type = identity.artifact_kind,
+        .build_type = identity.build_kind,
+        .build_commit = log.BuildCommit.init(identity.commit),
         .optimize = builtin.mode,
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
@@ -97,7 +98,7 @@ fn start(io: std.Io, process: log.Process, launch: Launch) void {
     engine.init(io, launch.directory, process, launch.session, startupHeader(process, launch.process_number)) catch return;
     engine.start() catch return;
     installed.store(true, .release);
-    record(.@"app.started", .{});
+    if (process != .launch) record(.@"app.started", .{});
 }
 
 fn osVersion(buffer: []u8) ?log.Version {

@@ -218,7 +218,7 @@ const Files = struct {
             const dir = self.dir.?;
             // A PID identifies only a live process. Claim a fresh file on
             // first open; subsequent I/O retries reopen this writer's file.
-            const fresh = e.process == .execution and !self.opened_once;
+            const fresh = (e.process == .execution or e.process == .launch) and !self.opened_once;
             const options: std.Io.Dir.CreateFileOptions = .{ .read = true, .truncate = false, .exclusive = fresh, .resolve_beneath = true };
             const file = dir.createFile(e.io, self.name(), options) catch |err| claim: {
                 if (!fresh or err != error.PathAlreadyExists) return err;
@@ -310,6 +310,7 @@ pub fn currentFilename(process: log.Process, buffer: []u8) ![]const u8 {
     return switch (process) {
         .ui => std.fmt.bufPrint(buffer, "ui.log", .{}),
         .execution => std.fmt.bufPrint(buffer, "execution.{d}.log", .{pid()}),
+        .launch => std.fmt.bufPrint(buffer, "launch.{d}.log", .{pid()}),
         .renderer => error.InvalidOptions,
     };
 }
@@ -331,15 +332,15 @@ fn line(buffer: []u8, e: *Engine, seq: u64, entry: *const Entry) ![]const u8 {
 fn isArchive(name: []const u8) bool {
     var parts = std.mem.splitScalar(u8, name, '.');
     const owner = parts.next().?;
-    if (!std.mem.eql(u8, owner, "ui") and !std.mem.eql(u8, owner, "execution")) return false;
+    if (!std.mem.eql(u8, owner, "ui") and !std.mem.eql(u8, owner, "execution") and !std.mem.eql(u8, owner, "launch")) return false;
     for (0..3) |_| _ = std.fmt.parseUnsigned(u64, parts.next() orelse return false, 10) catch return false;
     return std.mem.eql(u8, parts.next() orelse return false, "log") and parts.next() == null;
 }
 
 // A PID-specific current file becomes eligible for retention once the
 // process is gone. If its identity cannot be checked, leave it in place.
-fn isRetiredExecution(name: []const u8) bool {
-    const prefix = "execution.";
+fn isRetiredProcessFile(name: []const u8) bool {
+    const prefix: []const u8 = if (std.mem.startsWith(u8, name, "launch.")) "launch." else "execution.";
     const suffix = ".log";
     if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix) or name.len <= prefix.len + suffix.len) return false;
     const digits = name[prefix.len .. name.len - suffix.len];
@@ -371,7 +372,7 @@ fn clean(io: std.Io, dir: std.Io.Dir, limit: u64, own_name: []const u8) !void {
         while (try iter.next(io)) |entry| {
             if (entry.kind != .file) continue;
             const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
-            if (!std.mem.eql(u8, entry.name, own_name) and (isArchive(entry.name) or isRetiredExecution(entry.name))) {
+            if (!std.mem.eql(u8, entry.name, own_name) and (isArchive(entry.name) or isRetiredProcessFile(entry.name))) {
                 if (stat.mtime.toMilliseconds() < cutoff) {
                     try dir.deleteFile(io, entry.name);
                     continue;

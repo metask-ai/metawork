@@ -640,6 +640,7 @@ async function buildWindowsInstaller(distribution, signing, env) {
       `-Dtarget=${bundle.target}`,
       "-Doptimize=ReleaseSafe",
       "-Dautomatic-update-check=true",
+      "-Ddistribution=true",
       "--prefix",
       distribution.releaseBuildPath,
     ],

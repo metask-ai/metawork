@@ -2,7 +2,7 @@
 const std = @import("std");
 const component = @import("office_component.zig");
 const model = @import("metawork_product_office_component");
-const Instance = @import("single_instance_coordinator.zig").Coordinator;
+const instance = @import("single_instance_coordinator.zig");
 const Engine = @import("metawork_http_transport").Engine;
 const Adapter = @import("update_http_transport.zig").Adapter;
 
@@ -10,8 +10,9 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const io = init.io;
-    var primary: Instance = undefined;
-    if (try primary.init(io, a, init.minimal.args, args[1], "office-component-fixture", false, true) != .primary)
+    var primary: instance.Coordinator = undefined;
+    var report: instance.LaunchReport = .{};
+    if (try primary.init(io, a, init.minimal.args, args[1], "office-component-fixture", false, true, &report) != .primary)
         return error.PrimaryRequired;
     defer primary.deinit();
     var engine: Engine = undefined;

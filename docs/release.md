@@ -29,6 +29,8 @@
 }
 ```
 
+> 当前 `src/product/update_public_key.txt` 为空，应用内安装已关闭。清单只发布 `version` 和 `downloads`，不发布 `installers`；下面的安装器签名、macOS 更新 ZIP 及其签名暂不使用。
+
 Windows 应用内安装还需要可选的 `installers` 字段，每个 Windows 架构一项，结构见 [Product 更新合同](product-architecture.md#应用内安装windows)。`installers` 是旧客户端忽略的扩展字段，`downloads` 保持原样。发布者在持有签名私钥的机器上，对最终上传的、已 Authenticode 签名的安装器逐个运行：
 
 ```bash

@@ -63,7 +63,7 @@ Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](age
 
 Node、Native 与打包作业共用 Zig 依赖包缓存。Native 编译缓存按平台、工具链和依赖区分。推送到 `main` 时，若缓存恢复步骤成功且主键未命中，Native 测试图成功或失败（含单测超时）后均保存编译缓存。作业取消或测试步骤跳过时跳过保存。PR 的 Native 作业只读恢复。打包作业每次从零编译。缓存未命中时由正常验证入口准备依赖并编译。四个作业还共用按平台与 lock 区分的 node_modules 缓存：命中时跳过 `npm ci`（该命令会先删除已安装目录再安装，跳过才能用上恢复结果），未命中或没有该缓存步骤时照常安装。
 
-`npm run dev` 先验证 canonical AgentCore bundle 与平台前置条件，在独立目录构建 Renderer 资源和 Debug Host，完成所需签名，再启动自有 Vite server 与新 primary Host。Host 通过 Native SDK 加载本次 Vite 地址，前端 UI 使用 HMR；Zig、Bridge wire/语义或构建配置变化后必须退出并重新运行该入口，不承诺运行中 Host 与已修改合同的 Renderer 兼容。Vite 仅使用已有的本机开发 origin；端口占用、构建、依赖、签名或服务启动失败必须明确失败，不连接其他实例或启动旧产物。Host 退出或启动失败后关闭本次 Vite server；正常退出清理自有运行目录，异常退出无法证明后代停止时保留资源。开发脚本的 Node 回归负责真实 HMR 消息、服务清理、端口冲突与开发/发布 CSP 隔离；真实 WebView 中的更新、Bridge 可达性和平台退出行为仍须由对应平台实测。
+`npm run dev` 先验证 canonical AgentCore bundle 与平台前置条件，在独立目录构建 Renderer 资源和 Debug Host，完成所需签名，再启动自有 Vite server 与新 primary Host。Host 通过 Native SDK 加载本次 Vite 地址，前端 UI 使用 HMR；Zig、Bridge wire/语义或构建配置变化后必须退出并重新运行该入口，不承诺运行中 Host 与已修改合同的 Renderer 兼容。Vite 仅使用已有的本机开发 origin；端口占用、构建、依赖、签名或服务启动失败必须明确失败，不连接其他实例或启动旧产物。Host 退出或启动失败后关闭本次 Vite server；正常退出清理自有运行目录，异常退出无法证明后代停止时保留资源。启动时若已有实例，开发入口应明确提示先退出该实例。验证非交互转交时设置 `METAWORK_NONINTERACTIVE=1`。开发脚本的 Node 回归负责真实 HMR 消息、服务清理、端口冲突与开发/发布 CSP 隔离；真实 WebView 中的更新、Bridge 可达性和平台退出行为仍须由对应平台实测。
 
 `npm test` 必须校验 npm 安装的 AgentCore bundle、执行 Renderer typecheck，并运行自动发现的 Node tests 与正式 Native test graph。Node 和 Native 阶段都必须得到结果；一侧失败不得遮蔽另一侧。bundle 缺失或不匹配时必须明确失败，不能跳过 AgentCore 用例后报告成功。
 
@@ -410,6 +410,8 @@ Runtime 已提供语义等价能力的 Application effect 不能作为 compatibi
 E-MACOS-DIALOG-ASYNC-20261104（`git show 6018338e203aa8550473ecea735aedbce4f140af:docs/evidence/native-dialog-async-macos-20261104.json`） 记录真实附件、Workspace、Automatic Root、Skill 导入/导出、Save As 确认/取消、多页 MCP 确认与打开选择器时正常 Quit。附件选择期间已观察到唯一到期 occurrence/Task 完成；附件、Workspace、Save As 的既有 Agent 在关闭窗口前完成。当前证据不关闭 Windows 逐页 Esc/关闭矩阵、macOS 隐藏窗口 OAuth consent 的 timer/wake/退出、未批准 legacy 配置的真实 saved/apply，以及证据文件列出的完整竞态矩阵；消息分页结果或确定性 fixture 不能代替这些验收。
 
 主循环 wake 按[高层架构](architecture.md#35-native-sdk)属于正常 SDK 消费，不再等待缺口确认或独立 compatibility seam。Application 回归由正式 Native graph 与 `zig build test-single-instance` 覆盖：服务缺失、启动绑定与 pending 交接、显式通知失败、已消费与较早需求的结算、停止入口及在途 callback join。架构 guard 约束启动前不发布回调、绑定晚于平台启动、join 早于平台清理；Agent 的有界重试/合并与 required completion 的失败策略保持各自 owner。macOS 真实 SDK 投递与竞态对照见 `E-MACOS-WAKE-20261019`；Windows Named Pipe、原生 wake 投递及 OS enqueue 失败的错误传播仍需独立平台证据，不能用注入错误或 SDK 返回成功代替。
+
+版本切换的系统验收使用两个支持 v2 的构建，目标为安装版，保持同一产品数据根，验证托盘恢复、稍后再开、确认后 PID 变化及新主实例启动头的 SHA；运行任务期间验二次确认。macOS 另以 v0.3.2 验证双语旧版提示和启动日志的未知对端字段。Windows 实机验证开着 v0.3.2 安装新版，分别观察安装器已关闭旧进程和旧进程仍在时的打开结果。
 
 Account 凭据操作的返回与恢复语义由 [Account 架构](account-architecture.md)定义。SDK 维护方负责其公开凭据 API 的合同与行为验证；MetaWork 通过 Account credential store 与 Runtime 的故障注入回归，验证写入失败保留已提交凭据、删除失败保留身份、轮换保存失败阻断后续刷新，以及重启后的收敛。平台安全存储的真实行为由对应平台验收负责，故障注入不替代 SDK 或系统安全存储的行为验证。
 

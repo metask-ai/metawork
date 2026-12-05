@@ -9,7 +9,7 @@ const socklen_t = u32;
 const af_unix: c_int = 1;
 const sock_stream: c_int = 1;
 const shut_rdwr: c_int = 2;
-const response_timeout_ms: c_int = 3000;
+const so_nosigpipe = 0x1022;
 const cs_darwin_user_temp_dir: c_int = 65537;
 const endpoint_digest_bytes = 16;
 
@@ -99,13 +99,15 @@ const State = struct {
             peer_uid != self.owner_uid)
             return;
 
-        const request_len = readFrame(client, &self.request) catch return;
+        const deadline = contract.Deadline.init(std.Io.Threaded.global_single_threaded.io());
+        disableSigpipe(client) catch return;
+        const request_len = readFrame(client, &self.request, deadline) catch return;
         const response_len = self.handler.handle(
             self.request[0..request_len],
             &self.response,
         );
         if (response_len == 0 or response_len > self.response.len) return;
-        writeFrame(client, self.response[0..response_len]) catch return;
+        writeFrame(client, self.response[0..response_len], deadline) catch return;
     }
 };
 
@@ -177,6 +179,7 @@ pub fn forward(
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
+    deadline: contract.Deadline,
 ) !usize {
     const endpoint = try endpointPath(allocator, canonical_data_root);
     defer allocator.free(endpoint);
@@ -184,15 +187,20 @@ pub fn forward(
     const client = socket(af_unix, sock_stream, 0);
     if (client < 0) return error.EndpointUnavailable;
     defer _ = close(client);
-    try setTimeout(client);
+    try disableSigpipe(client);
+    try setTimeout(client, deadline);
     if (connect(client, &address, @sizeOf(SockAddrUn)) != 0)
         return error.EndpointUnavailable;
-    writeFrame(client, request) catch return error.TransferFailed;
-    return readFrame(client, response) catch return error.ResponseTimeout;
+    writeFrame(client, request, deadline) catch return error.TransferFailed;
+    return readFrame(client, response, deadline) catch |err| return switch (err) {
+        error.InvalidFrame => error.InvalidFrame,
+        error.ResponseTimeout => error.ResponseTimeout,
+        else => error.TransferFailed,
+    };
 }
 
-pub fn reportFailure(failure: contract.Failure) void {
-    const message = contract.failureMessage(failure);
+pub fn reportFailure(failure: contract.Failure, chinese: bool) void {
+    const message = contract.failureMessage(failure, chinese);
     const title = CFStringCreateWithCString(null, "MetaWork", utf8_encoding) orelse return;
     defer CFRelease(title);
     const body = CFStringCreateWithCString(null, message.ptr, utf8_encoding) orelse return;
@@ -270,48 +278,90 @@ fn socketAddress(endpoint: []const u8) !SockAddrUn {
     return address;
 }
 
-fn setTimeout(socket_fd: fd_t) !void {
+fn disableSigpipe(socket_fd: fd_t) !void {
+    const yes: c_int = 1;
+    if (setsockopt(socket_fd, sol_socket, so_nosigpipe, &yes, @sizeOf(c_int)) != 0) return error.TransferFailed;
+}
+
+fn setTimeout(socket_fd: fd_t, deadline: contract.Deadline) !void {
+    const response_timeout_ms: c_int = @intCast(deadline.remaining());
+    if (response_timeout_ms == 0) return error.ResponseTimeout;
     const timeout = TimeVal{
         .seconds = @divFloor(response_timeout_ms, 1000),
         .microseconds = @mod(response_timeout_ms, 1000) * 1000,
     };
     if (setsockopt(socket_fd, sol_socket, so_sndtimeo, &timeout, @sizeOf(TimeVal)) != 0 or
         setsockopt(socket_fd, sol_socket, so_rcvtimeo, &timeout, @sizeOf(TimeVal)) != 0)
-        return error.EndpointUnavailable;
+        return error.TransferFailed;
 }
 
-fn readFrame(socket_fd: fd_t, output: []u8) !usize {
+fn readFrame(socket_fd: fd_t, output: []u8, deadline: contract.Deadline) !usize {
     var header: [4]u8 = undefined;
-    try readAll(socket_fd, &header);
+    try readAll(socket_fd, &header, deadline);
     const length = std.mem.readInt(u32, &header, .little);
     if (length == 0 or length > output.len) return error.InvalidFrame;
-    try readAll(socket_fd, output[0..length]);
+    try readAll(socket_fd, output[0..length], deadline);
     return length;
 }
 
-fn writeFrame(socket_fd: fd_t, bytes: []const u8) !void {
+fn writeFrame(socket_fd: fd_t, bytes: []const u8, deadline: contract.Deadline) !void {
     if (bytes.len == 0 or bytes.len > contract.max_transport_request_bytes)
         return error.InvalidFrame;
     var header: [4]u8 = undefined;
     std.mem.writeInt(u32, &header, @intCast(bytes.len), .little);
-    try writeAll(socket_fd, &header);
-    try writeAll(socket_fd, bytes);
+    try writeAll(socket_fd, &header, deadline);
+    try writeAll(socket_fd, bytes, deadline);
 }
 
-fn readAll(socket_fd: fd_t, output: []u8) !void {
+fn readAll(socket_fd: fd_t, output: []u8, deadline: contract.Deadline) !void {
     var cursor: usize = 0;
     while (cursor < output.len) {
+        // The peer may have closed immediately after writing its ACK.
+        // Darwin can reject setsockopt on that socket while its buffered
+        // response is still readable.
+        var fds = [_]std.c.pollfd{.{ .fd = socket_fd, .events = std.c.POLL.IN, .revents = 0 }};
+        const ms = deadline.remaining();
+        if (ms == 0) return error.ResponseTimeout;
+        const ready = std.c.poll(&fds, 1, @intCast(ms));
+        if (ready == 0) return error.ResponseTimeout;
+        if (ready < 0) {
+            if (std.posix.errno(ready) == .INTR) continue;
+            return error.TransferFailed;
+        }
         const count = read(socket_fd, output[cursor..].ptr, output.len - cursor);
         if (count <= 0) return error.TransferFailed;
         cursor += @intCast(count);
     }
 }
 
-fn writeAll(socket_fd: fd_t, bytes: []const u8) !void {
+fn writeAll(socket_fd: fd_t, bytes: []const u8, deadline: contract.Deadline) !void {
     var cursor: usize = 0;
     while (cursor < bytes.len) {
+        try setTimeout(socket_fd, deadline);
         const count = write(socket_fd, bytes[cursor..].ptr, bytes.len - cursor);
         if (count <= 0) return error.TransferFailed;
         cursor += @intCast(count);
     }
+}
+
+extern "CoreFoundation" fn CFURLCreateFromFileSystemRepresentation(?*const anyopaque, [*]const u8, isize, u8) ?*const anyopaque;
+extern "CoreFoundation" fn CFBundleCopyInfoDictionaryForURL(*const anyopaque) ?*const anyopaque;
+extern "CoreFoundation" fn CFDictionaryGetValue(*const anyopaque, *const anyopaque) ?*const anyopaque;
+extern "CoreFoundation" fn CFEqual(*const anyopaque, *const anyopaque) u8;
+
+pub fn bundleMatches(bundle: []const u8, id: [:0]const u8, executable: [:0]const u8) bool {
+    const url = CFURLCreateFromFileSystemRepresentation(null, bundle.ptr, @intCast(bundle.len), 1) orelse return false;
+    defer CFRelease(url);
+    const info = CFBundleCopyInfoDictionaryForURL(url) orelse return false;
+    defer CFRelease(info);
+    return infoMatches(info, "CFBundleIdentifier", id) and infoMatches(info, "CFBundleExecutable", executable);
+}
+
+fn infoMatches(info: *const anyopaque, key: [:0]const u8, value: [:0]const u8) bool {
+    const name = CFStringCreateWithCString(null, key.ptr, utf8_encoding) orelse return false;
+    defer CFRelease(name);
+    const expected = CFStringCreateWithCString(null, value.ptr, utf8_encoding) orelse return false;
+    defer CFRelease(expected);
+    const actual = CFDictionaryGetValue(info, name) orelse return false;
+    return CFEqual(actual, expected) != 0;
 }
