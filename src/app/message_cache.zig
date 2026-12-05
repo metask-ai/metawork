@@ -264,7 +264,8 @@ fn integer(value: sql.Value) u64 {
 // An empty object means read at an unknown time. An absent key means unread.
 fn encodeReceipts(a: std.mem.Allocator, recipients: []const inbox.Recipient) ![]const u8 {
     var receipts: std.json.Value = .{ .object = .empty };
-    for (recipients) |recipient| {
+    // The object borrows these ID slices until it is serialized below.
+    for (recipients) |*recipient| {
         if (!recipient.read) continue;
         var receipt: std.json.Value = .{ .object = .empty };
         if (recipient.read_at_ms) |at| try receipt.object.put(a, "at", .{ .integer = @intCast(at) });
@@ -1138,6 +1139,59 @@ test "inbox cache: read receipts only grow" {
     const recipient = (try f.latest("ann")).messages[0].content.message.recipients[0];
     try testing.expect(recipient.read);
     try testing.expectEqual(@as(?u64, 15), recipient.read_at_ms);
+}
+
+const first_uuid = "b59384c0-77e2-4d8d-8cd3-524fcf082209";
+const second_uuid = "316fdbb9-39c6-45cc-bb32-997ecae0e3a1";
+
+fn recipientWithReceipt(id: []const u8, at: ?u64) inbox.Recipient {
+    return .{ .peer = Fixture.peer(id), .read = at != null, .read_at_ms = at };
+}
+
+fn groupMessage(arena: std.mem.Allocator, recipients: []const inbox.Recipient) !inbox.Entry {
+    const from = Fixture.peer("me-id");
+    return .{ .message = .{
+        .id = try .init("group"),
+        .sent_at_ms = 10,
+        .direction = .out,
+        .from = from,
+        .recipients = recipients,
+        .text = "hi both",
+        .task_ids = &.{},
+        .conversations = try inbox.conversationPeers(arena, .out, from, recipients),
+    } };
+}
+
+fn expectGroupReceipts(page: Page, expected: []const inbox.Recipient) !void {
+    try testing.expectEqual(1, page.messages.len);
+    try testing.expect(page.messages[0].content == .message);
+    const actual = page.messages[0].content.message.recipients;
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |*want, *got| {
+        try testing.expectEqualStrings(want.peer.id.slice(), got.peer.id.slice());
+        try testing.expectEqual(want.read, got.read);
+        try testing.expectEqual(want.read_at_ms, got.read_at_ms);
+    }
+}
+
+fn checkGroupReceipts(recipients: []const inbox.Recipient) !void {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const sent = try groupMessage(f.a(), recipients);
+    _ = try f.commit(.forward, 0, &.{sent});
+    try expectGroupReceipts(try f.latest(recipients[0].peer.id.slice()), recipients);
+}
+
+test "inbox cache: two UUID recipients keep their own read times" {
+    try checkGroupReceipts(&.{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, 23) });
+}
+
+test "inbox cache: a single read receipt belongs to the UUID recipient who read" {
+    try checkGroupReceipts(&.{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, null) });
+}
+
+test "inbox cache: a read receipt survives different recipient ID lengths" {
+    try checkGroupReceipts(&.{ recipientWithReceipt("ann", 15), recipientWithReceipt(second_uuid, null) });
 }
 
 test "inbox cache: a member page writes nothing newer than head and registers every entry under the member" {
