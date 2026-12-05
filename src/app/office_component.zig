@@ -234,9 +234,10 @@ pub const Coordinator = struct {
         defer lock.close(self.io);
         self.mutex.lockUncancelable(self.io);
         self.view.phase = .not_installed;
-        self.recover() catch |err| {
+        self.recover() catch {
+            self.transition(.repair_required, .storage);
             self.mutex.unlock(self.io);
-            return err;
+            return;
         };
         const current = self.unchecked;
         self.unchecked = null;
@@ -587,4 +588,40 @@ test "Office component installs and repairs the real pinned runtime and collects
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
     try std.testing.expectError(error.FileNotFound, c.root.access(io, &old, .{}));
+
+    // A second process holds the same OS lock through a partial install, then
+    // exits without cleaning it up. A newly launched owner must wait for it.
+    var pointer: [128]u8 = undefined;
+    const active = Coordinator.generation(try c.root.readFile(io, "current", &pointer)).?;
+    const exe = try std.fs.path.join(a, &.{ c.root_path, &active, c.spec.executable });
+    defer a.free(exe);
+    const hold_lock =
+        \\import os, pathlib, sys
+        \\f = open("install.lock", "r+b")
+        \\if os.name == "nt":
+        \\    import msvcrt
+        \\    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        \\else:
+        \\    import fcntl
+        \\    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        \\pathlib.Path("staging").mkdir()
+        \\pathlib.Path("staging/pending").touch()
+        \\print("R", flush=True)
+        \\sys.stdin.buffer.read(1)
+        \\os._exit(17)
+    ;
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "-I", "-B", "-c", hold_lock }, .cwd = .{ .path = c.root_path }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+    defer child.kill(io);
+    var child_buffer: [32]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &child_buffer);
+    try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
+    var observer = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+    defer observer.deinit();
+    try std.testing.expectEqual(model.Phase.verifying, observer.snapshot().phase);
+    try observer.root.access(io, "staging/pending", .{});
+    try child.stdin.?.writeStreamingAll(io, "x");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 17 }, try child.wait(io));
+    try awaitTest(&observer);
+    try std.testing.expectEqual(model.Phase.ready, observer.snapshot().phase);
+    try std.testing.expectError(error.FileNotFound, observer.root.access(io, "staging", .{}));
 }
