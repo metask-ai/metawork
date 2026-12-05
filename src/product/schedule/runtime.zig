@@ -292,6 +292,11 @@ const Trigger = struct {
     source: OccurrenceSource,
     catch_up: ?struct { recurrence: Recurrence, first_due: u64 } = null,
 
+    fn recordHistoryFailure(self: Trigger, sink: ?log.Sink, err: Error) void {
+        if (err == error.ScheduledOccurrenceCapacity)
+            self.record(sink, .rejected, .capacity_reached, 0, .internal);
+    }
+
     fn record(self: Trigger, sink: ?log.Sink, result: state.OccurrenceResult, reason: ?FailureReason, task_id: u64, origin: ?log.Origin) void {
         const observer = sink orelse return;
         const level: log.Level = switch (result) {
@@ -1147,14 +1152,17 @@ pub const Runtime = struct {
         // No run of a plan overlaps another: this due point is skipped.
         if (blocking_task_id != 0)
             return self.skipOccurrence(trigger, blocking_task_id, redaction);
-        var claim = try self.beginOccurrence(
+        var claim = self.beginOccurrence(
             id,
             planned_at_unix_seconds,
             triggered_at_unix_seconds,
             source,
             catalog_generation,
             redaction,
-        );
+        ) catch |err| {
+            trigger.recordHistoryFailure(self.log_sink, err);
+            return err;
+        };
         defer claim.deinit();
         const completion = &claim.completion.?;
         const launch = tasks.launch(.{
@@ -1240,7 +1248,8 @@ pub const Runtime = struct {
         trigger: Trigger,
         blocking_task_id: u64,
         redaction: Redaction,
-    ) anyerror!u64 {
+    ) Error!u64 {
+        errdefer |err| trigger.recordHistoryFailure(self.log_sink, err);
         const id = trigger.id;
         const model_gone = blocking_task_id == 0;
         const repeated = model_gone and if (self.store.find(id).?.last_occurrence) |last|
@@ -1408,6 +1417,7 @@ pub const Runtime = struct {
         if (self.log_sink == null) return;
         if (admission == .hold) {
             const now_s = self.timer.now() orelse return;
+            if (now_s < item.next_run_at_unix_seconds.?) return;
             self.recordDeferral(item, admission.deferredReason().?, now_s);
             return;
         }
@@ -2015,6 +2025,71 @@ test "held schedule logs account changes even when there is no timer callback" {
     try records.expect(2, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "other_account", .deferred_s = 3605 });
     try std.testing.expectEqual(3, records.count);
     try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
+}
+
+test "a hold that clears before the first due point is not a deferral" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{ .now = 100 };
+    var tasks: TestTasks = .{};
+    var admission: TestAdmission = .{ .value = .{ .hold = .signed_out } };
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const binding = admission.binding();
+    var definition = testDefinition("private-log-sentinel", "private-log-sentinel");
+    definition.recurrence = .{ .once = .{ .at_unix_seconds = 7200 } };
+    const id = try runtime.create(definition, binding, redaction);
+    records.count = 0;
+    _ = runtime.setBackgroundAvailable(true, binding, redaction);
+    effects.now = 3761;
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    effects.now = 4000;
+    admission.value = .{ .run = 1 };
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try std.testing.expectEqual(@as(?u64, 7200), effects.armed_at);
+    try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
+    effects.now = 7200;
+    runtime.onTimer(binding, redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
+
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .task_id = 42, .late_s = 0, .missed_points = 0 });
+    try records.expect(1, .@"schedule.completed", .info, .{ .schedule_id = id });
+}
+
+test "capacity rejection has an occurrence and an attention event" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{ .now = 100 };
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const binding = testBinding();
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), binding, redaction);
+    _ = runtime.setBackgroundAvailable(true, binding, redaction);
+    const item = runtime.store.find(id).?;
+    for (0..state.max_occurrence_history) |index| {
+        const point = 101 + @as(u64, @intCast(index));
+        try runtime.store.claim(item, point, point, .manual);
+    }
+    records.count = 0;
+    effects.now = 207;
+    runtime.onTimer(binding, redaction, tasks.effects());
+    try std.testing.expectEqual(FailureReason.capacity_reached, runtime.store.find(id).?.failure_reason.?);
+    try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
+    try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
+
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"schedule.occurrence", .@"error", .{ .schedule_id = id, .source = "timer", .result = "rejected", .reason = "capacity_reached", .task_id = 0, .late_s = 7, .missed_points = 0, .origin = "internal" });
+    try records.expect(1, .@"schedule.needs_attention", .@"error", .{ .schedule_id = id, .reason = "capacity_reached", .origin = "internal" });
 }
 
 test "startup logs a storage block only for a failed schedule store" {
