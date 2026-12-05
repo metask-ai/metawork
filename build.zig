@@ -80,10 +80,11 @@ pub fn build(b: *std.Build) void {
     // Reserve space so that the new load command cannot overwrite __text.
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
+    const installed_skills = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills";
     const skills = b.addInstallDirectory(.{
         .source_dir = b.path("src/product/skill/builtin"),
         .install_dir = .prefix,
-        .install_subdir = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills",
+        .install_subdir = installed_skills,
     });
     b.getInstallStep().dependOn(&skills.step);
     const target_id = agentCoreTargetId(app_target);
@@ -179,7 +180,8 @@ pub fn build(b: *std.Build) void {
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
     office_pipeline_options.addOption([]const u8, "neutral_skill", b.pathFromRoot("tests/fixtures/skills/qa-resource-context"));
-    office_pipeline_options.addOption([]const u8, "office_builtin_root", b.pathFromRoot("src/product/skill/builtin"));
+    office_pipeline_options.addOption([]const u8, "office_builtin_root", b.getInstallPath(.prefix, installed_skills));
+    office_pipeline_options.step.dependOn(&skills.step);
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
