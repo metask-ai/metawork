@@ -8103,7 +8103,8 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
     fake_core.lock();
     const catalog_releases = fake_core.catalog_releases;
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 3), catalog_releases);
+    // The chooser and the new Run each acquired a workspace catalog.
+    try std.testing.expectEqual(@as(usize, 2), fake_core.catalog_queries);
     try std.testing.expectEqual(fake_core.catalog_queries, catalog_releases);
 }
 
