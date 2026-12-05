@@ -936,7 +936,7 @@ test("Task only renders a permission card when the current request needs a user"
   }
 });
 
-test("automatic review history is hidden while manual decisions remain visible", () => {
+test("resolved approval history is hidden and only manual denial effects are displayed", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = [
     {
@@ -963,6 +963,9 @@ test("automatic review history is hidden while manual decisions remain visible",
         reason: "Confirm this operation.",
       },
     },
+    { state: "allowed_always", answeredBy: "user" },
+    { state: "denied", answeredBy: "user", permission: { toolName: "Write" } },
+    { state: "denied_session", answeredBy: "user", permission: null },
     { state: "cancelled", answeredBy: null },
   ].map((record, index) => ({
     requestId: `request-history-${index}`,
@@ -992,33 +995,48 @@ test("automatic review history is hidden while manual decisions remain visible",
         locale,
       ),
     );
-    const items = [
-      ...view.container.querySelectorAll("details.projection-note"),
-    ];
-    assert.equal(items.length, 2);
+    assert.equal(view.container.querySelector("details.projection-note"), null);
     assert.deepEqual(
-      items.map((item) => item.querySelector("summary").textContent),
+      screen.getAllByRole("note").map((item) => item.textContent),
       locale === "zh-CN"
-        ? ["人工审批记录 · Bash · 已允许一次", "审批记录 · Bash · 已取消"]
+        ? [
+            "你拒绝了授权，本次 Write 未执行。",
+            "你拒绝了授权，本次操作未执行。",
+          ]
         : [
-            "Manual approval record · Bash · Allowed once",
-            "Approval record · Bash · Cancelled",
+            "Write did not run because you denied permission.",
+            "The operation did not run because you denied permission.",
           ],
     );
-    assert.equal(
-      items[0].querySelector("p").textContent,
-      "Confirm this operation.",
-    );
-    assert.ok(items.every((item) => !item.open));
     assert.doesNotMatch(
       view.container.textContent,
-      /自动评审 ·|自动审核记录 ·|Automatic review(?: record)? ·|(?:Approved|Denied) by reviewer\./,
+      /审批记录|approval record|(?:Approved|Denied) by reviewer\.|Confirm this operation|could not continue|无法继续/i,
     );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",
       ),
     );
+    cleanup();
+  }
+});
+
+test("a run terminated for missing permission explains that it cannot continue", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "permission_required"),
+        output: { ...run().output, response: "", responseKind: null },
+      }),
+    ],
+  });
+  for (const [locale, label] of [
+    ["zh-CN", "缺少所需权限，本轮无法继续"],
+    ["en-US", "The run could not continue without the required permission"],
+  ]) {
+    render(taskContentElement(value, "1", {}, locale));
+    assert.ok(screen.getByText(label));
     cleanup();
   }
 });
@@ -11368,11 +11386,11 @@ const thoughtGroup = {
   runningCount: 0,
   running: null,
 };
-// The manual approval receipt has activity order 1. Bash starts at order 2,
+// The rejected Write request has activity order 1. Bash starts at order 2,
 // after the first commentary slot. Retained receipts can lack an output anchor.
 for (const afterOutputCount of [undefined, 1]) {
-  test(`expanded manual approval follows commentary and precedes Bash and final (anchor ${afterOutputCount ?? "legacy"})`, () => {
-    const commentary = "I will run the approval order fixture.";
+  test(`permission denial stays visible before the next tool and final answer (anchor ${afterOutputCount ?? "legacy"})`, () => {
+    const commentary = "I will try to write the file.";
     const response = "Approval fixture completed.";
     const r = runWithProcess(
       [
@@ -11392,14 +11410,14 @@ for (const afterOutputCount of [undefined, 1]) {
       requestId: "1",
       runId: r.id,
       order: "1",
-      state: "allowed_once",
+      state: "denied",
       answeredBy: "user",
-      permission: { toolName: "Bash" },
+      permission: { toolName: "Write" },
       ...(afterOutputCount === undefined ? {} : { afterOutputCount }),
     };
     for (const [locale, label] of [
-      ["zh-CN", "人工审批记录 · Bash · 已允许一次"],
-      ["en-US", "Manual approval record · Bash · Allowed once"],
+      ["zh-CN", "你拒绝了授权，本次 Write 未执行。"],
+      ["en-US", "Write did not run because you denied permission."],
     ]) {
       const view = render(
         taskContentElement(
@@ -11409,14 +11427,17 @@ for (const afterOutputCount of [undefined, 1]) {
           locale,
         ),
       );
-      const fold = view.container.querySelector(".run-process-fold button");
-      assert.equal(fold.getAttribute("aria-expanded"), "false");
+      const notice = screen.getByText(label);
+      assert.equal(notice.closest(".run-process-fold"), null);
       assert.equal(screen.queryByText(commentary), null);
       assert.ok(screen.getByText(response));
-      fireEvent.click(fold);
+      for (const fold of view.container.querySelectorAll(
+        ".run-process-fold > button",
+      ))
+        fireEvent.click(fold);
       const nodes = [
         screen.getByText(commentary),
-        screen.getByText(label),
+        notice,
         screen.getByText(/Run the approval order fixture/),
         screen.getByText(response),
       ];

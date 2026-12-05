@@ -1802,8 +1802,9 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
-  "approval.manual_history": "Manual approval record",
-  "approval.history": "Approval record",
+  "approval.tool_not_run": "{tool} did not run because you denied permission.",
+  "approval.operation_not_run":
+    "The operation did not run because you denied permission.",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
@@ -1871,11 +1872,6 @@ export const enUS = {
     "Response received. Updating this task before another action is allowed…",
   "approval.retry_response": "Response result not yet confirmed",
   "ui.kind.permission": "Permission request",
-  "ui.state.allowed_once": "Allowed once",
-  "ui.state.allowed_always": "Allowed for this session",
-  "ui.state.denied": "Denied",
-  "ui.state.denied_session": "Denied for this session",
-  "ui.state.cancelled": "Cancelled",
   "view.refresh_after_commit_failed":
     "{operation} succeeded, but the latest state has not loaded. Retry syncing to confirm it.",
   "operation.task_create": "Task creation",
@@ -2220,7 +2216,8 @@ export const enUS = {
   "cause.skill_unavailable":
     "Skill execution did not start because it is unavailable in the current execution environment",
   "cause.resource_limit": "Task runtime resource limit reached",
-  "cause.permission_required": "Permission required",
+  "cause.permission_required":
+    "The run could not continue without the required permission",
   "workspace.selection_unavailable":
     "That workspace is no longer available. Refresh and choose another one.",
   "account.options_updated":

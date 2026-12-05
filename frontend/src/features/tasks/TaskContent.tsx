@@ -57,7 +57,6 @@ import type {
   RunOutcome,
   RunView,
   TaskView,
-  UiRecord,
   UiResponsePayload,
 } from "../../bridge/contracts.ts";
 import {
@@ -510,29 +509,6 @@ function TaskInput({
     </>
   );
 }
-function PermissionReviewRecord({ record }: { record: UiRecord }) {
-  const { t } = useI18n();
-  return (
-    <details className="projection-note">
-      <summary>
-        {t(
-          record.answeredBy === "user"
-            ? "approval.manual_history"
-            : "approval.history",
-        )}
-        {record.permission?.toolName && <> · {record.permission.toolName}</>} ·{" "}
-        {t(`ui.state.${record.state}`)}
-      </summary>
-      <p>
-        {record.review?.reason ??
-          (record.review?.cause
-            ? t(`approval.handoff.${record.review.cause}`)
-            : null)}
-      </p>
-    </details>
-  );
-}
-
 type TaskContentProps = {
   /** Opens a feedback report; the Task's session may go along. */
   onReport?: (request: FeedbackRequest) => void;
@@ -1887,7 +1863,7 @@ const RunExchange = memo(function RunExchange({
                 {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
               </small>
             )}
-            {(hasChangeFold || entry.identity !== changeFoldId) && (
+            {entry.count > 0 && (
               <small>
                 {t(entry.count === 1 ? "process.step" : "process.steps", {
                   n: entry.count,
@@ -1929,9 +1905,17 @@ const RunExchange = memo(function RunExchange({
         />
       );
     }
-    if (entry.kind === "review")
+    if (entry.kind === "permission-denied")
       return (
-        <PermissionReviewRecord key={entry.identity} record={entry.record} />
+        <p
+          className="projection-notice"
+          data-reading-id={entry.identity}
+          role="note"
+        >
+          {entry.toolName
+            ? t("approval.tool_not_run", { tool: entry.toolName })
+            : t("approval.operation_not_run")}
+        </p>
       );
     if (entry.kind === "pending")
       return (

@@ -1592,8 +1592,8 @@ export const zhCN: Record<MessageId, string> = {
   "approval.action.web_fetch": "允许访问这个网址吗？",
   "approval.manual_mode": "当前为人工审批模式，请确认本次操作。",
   "approval.confirm_request": "请确认是否继续执行本次操作。",
-  "approval.manual_history": "人工审批记录",
-  "approval.history": "审批记录",
+  "approval.tool_not_run": "你拒绝了授权，本次 {tool} 未执行。",
+  "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
   "approval.reviewer_note": "审核意见：",
   "approval.agent_purpose": "Agent 说明：",
   "approval.command": "将执行的命令",
@@ -1646,11 +1646,6 @@ export const zhCN: Record<MessageId, string> = {
     "回复已收到。正在更新此任务，完成前不能再次操作…",
   "approval.retry_response": "回复结果尚未确认",
   "ui.kind.permission": "权限请求",
-  "ui.state.allowed_once": "已允许一次",
-  "ui.state.allowed_always": "已在本会话中允许",
-  "ui.state.denied": "已拒绝",
-  "ui.state.denied_session": "已在本会话中拒绝",
-  "ui.state.cancelled": "已取消",
   "view.refresh_after_commit_failed":
     "{operation}已成功，但最新状态尚未加载，请重试同步后确认。",
   "operation.task_create": "创建任务",
@@ -1960,7 +1955,7 @@ export const zhCN: Record<MessageId, string> = {
   "cause.skill_policy_violation": "技能未开始执行：当前任务不允许使用",
   "cause.skill_unavailable": "技能未开始执行：当前执行环境不支持该技能",
   "cause.resource_limit": "任务运行资源已达上限",
-  "cause.permission_required": "需要权限",
+  "cause.permission_required": "缺少所需权限，本轮无法继续",
   "account.options_updated":
     "\u53ef\u7528\u9009\u9879\u5df2\u66f4\u65b0\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002",
   "workspace.selection_unavailable":

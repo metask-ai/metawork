@@ -44,9 +44,14 @@ export type ReadingSubmission = WaitingInputView & {
 };
 
 export type ProcessSegment = RunProcess["segments"][number];
+type DeniedOperation = Pick<
+  UiRecord,
+  "runId" | "requestId" | "order" | "afterOutputCount"
+> & { toolName: string | null };
+
 export type RunReadingEntry =
   | { kind: "group"; identity: string; segment: ProcessSegment }
-  | { kind: "review"; identity: string; record: UiRecord }
+  | { kind: "permission-denied"; identity: string; toolName: string | null }
   | { kind: "pending"; identity: string }
   | {
       kind: "assistant";
@@ -111,7 +116,7 @@ function runPlan(
   submissions: readonly ReadingSubmission[],
   local: readonly LocalReadingInput[],
   showRoot: boolean,
-  reviews: readonly UiRecord[],
+  denials: readonly DeniedOperation[],
   pendingOrder: string | null,
 ) {
   const presentation = deriveRunPresentation(run);
@@ -123,7 +128,7 @@ function runPlan(
     run.fileReferences?.media ?? [],
     local,
     run.process.segments,
-    reviews,
+    denials,
     pendingOrder,
   );
   const boundary = presentation.active
@@ -134,7 +139,7 @@ function runPlan(
           entry.kind === "image" ||
           entry.kind === "video" ||
           entry.kind === "group" ||
-          entry.kind === "review"
+          entry.kind === "permission-denied"
             ? index + 1
             : last,
         0,
@@ -156,7 +161,7 @@ function runPlan(
     showRoot,
     submissions,
     local,
-    reviews,
+    denials,
     pendingOrder,
   };
 }
@@ -193,9 +198,7 @@ export function foldProcessEntries(
       beforeAnswer = false;
     if (
       beforeAnswer &&
-      (entry.kind === "group" ||
-        entry.kind === "assistant" ||
-        entry.kind === "review")
+      (entry.kind === "group" || entry.kind === "assistant")
     ) {
       if (!fold) {
         fold = {
@@ -250,7 +253,7 @@ function groupAtRun<T>(
   }
   return groups;
 }
-const noReviews: readonly UiRecord[] = [];
+const noDenials: readonly DeniedOperation[] = [];
 const noSubmissions: readonly ReadingSubmission[] = [];
 const noLocal: readonly LocalReadingInput[] = [];
 
@@ -346,16 +349,28 @@ export function deriveTaskReadingPlan(
     pending,
     (input) => input.anchor.anchorRunId ?? task.runs[0]?.id ?? null,
   );
-  const reviewsByRun = groupAtRun(
-    (task.uiHistory ?? []).filter(
-      (record) =>
-        record.answeredBy === "user" ||
-        (record.answeredBy === null && record.review === null),
-    ),
+  const denialsByRun = groupAtRun(
+    (task.uiHistory ?? []).flatMap((record): DeniedOperation[] => {
+      if (
+        record.answeredBy !== "user" ||
+        (record.state !== "denied" && record.state !== "denied_session")
+      )
+        return [];
+      const { runId, requestId, order, afterOutputCount } = record;
+      return [
+        {
+          runId,
+          requestId,
+          order,
+          afterOutputCount,
+          toolName: record.permission?.toolName || null,
+        },
+      ];
+    }),
     (record) => record.runId,
   );
   const runs = task.runs.map((run) => {
-    const reviews = reviewsByRun.get(run.id) ?? noReviews;
+    const denials = denialsByRun.get(run.id) ?? noDenials;
     const pendingOrder =
       task.pendingUi?.runId === run.id ? task.pendingUi.order : null;
     const anchored = byRun.get(run.id) ?? noSubmissions;
@@ -369,7 +384,7 @@ export function deriveTaskReadingPlan(
       previous &&
       previous.showRoot === showRoot &&
       previous.pendingOrder === pendingOrder &&
-      sameMembers(previous.reviews, reviews, sameSnapshotValue) &&
+      sameMembers(previous.denials, denials, sameSnapshotValue) &&
       sameMembers(previous.submissions, anchored, sameSnapshotValue) &&
       sameMembers(previous.local, localInputs)
     )
@@ -379,7 +394,7 @@ export function deriveTaskReadingPlan(
       anchored,
       localInputs,
       showRoot,
-      reviews,
+      denials,
       pendingOrder,
     );
     cache?.set(run, next);
@@ -418,7 +433,7 @@ export function deriveRunReadingFlow(
   media: readonly FileReferenceView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
-  reviews: readonly UiRecord[] = [],
+  denials: readonly DeniedOperation[] = [],
   pendingOrder: string | null = null,
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
@@ -472,22 +487,22 @@ export function deriveRunReadingFlow(
         segment,
       },
     })),
-    ...reviews.map((record, index) => ({
-      // Pre-anchor receipts can still precede their following tool in the
+    ...denials.map((denial, index) => ({
+      // Pre-anchor denials can still precede their following tool in the
       // same output slot. Without a later group, keep them before the answer.
       anchor:
-        record.afterOutputCount ??
+        denial.afterOutputCount ??
         segments.find(
-          (segment) => BigInt(segment.firstOrder) > BigInt(record.order),
+          (segment) => BigInt(segment.firstOrder) > BigInt(denial.order),
         )?.afterOutputCount ??
         output.commentary.length,
-      order: BigInt(record.order),
+      order: BigInt(denial.order),
       localSequence: 0,
       index,
       entry: {
-        kind: "review" as const,
-        identity: runId + ":review:" + record.requestId,
-        record,
+        kind: "permission-denied" as const,
+        identity: runId + ":permission-denied:" + denial.requestId,
+        toolName: denial.toolName,
       },
     })),
     ...(pendingOrder === null
