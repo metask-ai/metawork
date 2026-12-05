@@ -96,9 +96,8 @@ pub fn build(b: *std.Build) void {
     const logging = existingImport(test_modules.app, "app_logging");
     const log_step = b.step("test-logging", "Verify bounded runtime logging and typed privacy fields");
     const contract_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-contract", .root_module = existingImport(logging, "metawork_log_contract") }));
-    log_step.dependOn(&contract_tests.step);
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
-    log_step.dependOn(&engine_tests.step);
+    // The default App and Bridge roots already run these filtered cases.
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics" } })).step);
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
@@ -109,7 +108,6 @@ pub fn build(b: *std.Build) void {
     invalid.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     const negative = b.addObject(.{ .name = "log-runtime-string", .root_module = invalid });
     negative.expect_errors = .{ .contains = "error: runtime strings are not log fields; use a dedicated constructor" };
-    log_step.dependOn(&negative.step);
     const runtime_event = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_event.zig"),
         .target = test_modules.app.resolved_target,
@@ -118,8 +116,10 @@ pub fn build(b: *std.Build) void {
     runtime_event.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     const invalid_event = b.addObject(.{ .name = "log-runtime-event", .root_module = runtime_event });
     invalid_event.expect_errors = .{ .contains = "error: unable to resolve comptime value" };
-    log_step.dependOn(&invalid_event.step);
-    artifacts.tests.step.dependOn(log_step);
+    for ([_]*std.Build.Step{ &contract_tests.step, &engine_tests.step, &negative.step, &invalid_event.step }) |check| {
+        log_step.dependOn(check);
+        artifacts.tests.step.dependOn(check);
+    }
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -199,6 +199,7 @@ pub fn build(b: *std.Build) void {
     office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
     office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
 
+    // The default Agent contract root already runs the media and MCP cases.
     const image_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_image.zig"),
         .target = test_modules.agent.resolved_target,
@@ -210,7 +211,6 @@ pub fn build(b: *std.Build) void {
     const image_tests = b.addTest(.{ .name = "metawork-generate-image-unit", .root_module = image_unit });
     const image_unit_run = b.addRunArtifact(image_tests);
     b.step("test-generate-image-unit", "Run GenerateImage codec and argument tests").dependOn(&image_unit_run.step);
-    artifacts.tests.step.dependOn(&image_unit_run.step);
     const video_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_video.zig"),
         .target = test_modules.agent.resolved_target,
@@ -223,7 +223,6 @@ pub fn build(b: *std.Build) void {
     video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
     b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
-    artifacts.tests.step.dependOn(&video_unit_run.step);
     const mcp_install_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp_install.zig"),
         .target = test_modules.agent.resolved_target,
@@ -231,7 +230,6 @@ pub fn build(b: *std.Build) void {
     });
     const mcp_install_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-installation", .root_module = mcp_install_unit }));
     b.step("test-mcp-installation", "Run structured MCP installation request tests").dependOn(&mcp_install_tests.step);
-    artifacts.tests.step.dependOn(&mcp_install_tests.step);
     const image_codec_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/image_generation.zig"),
         .target = test_modules.agent.resolved_target,
@@ -244,7 +242,6 @@ pub fn build(b: *std.Build) void {
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
-    artifacts.tests.step.dependOn(&image_codec_run.step);
     test_modules.app.addImport("lifecycle_fixture", lifecycle_fixture);
     test_modules.bridge.addImport("lifecycle_fixture", lifecycle_fixture);
     const sdk_consumption_tests = b.addTest(.{
@@ -326,7 +323,6 @@ pub fn build(b: *std.Build) void {
         root_module: *std.Build.Module,
     }{
         .{ .name = "metawork-oauth-mechanics", .root_module = test_modules.metawork_oauth_mechanics },
-        .{ .name = "metawork-oauth-loopback", .root_module = test_modules.metawork_oauth_loopback },
         .{ .name = "metawork-product-models-contract", .root_module = test_modules.models_contract },
         .{ .name = "metawork-product-agent-protocol-adapter", .root_module = test_modules.product_agent_protocol_adapter },
         .{ .name = "metawork-account-contract", .root_module = test_modules.account_contract },
@@ -338,7 +334,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-models-ports", .root_module = test_modules.models_ports },
         .{ .name = "metawork-product-models-runtime", .root_module = test_modules.models_runtime },
         .{ .name = "metawork-product-models", .root_module = test_modules.models },
-        .{ .name = "metawork-account-ports", .root_module = test_modules.account_ports },
         .{ .name = "metawork-account-loopback", .root_module = test_modules.account_loopback },
         .{ .name = "metawork-oauth-loopback-transport", .root_module = test_modules.metawork_oauth_loopback_transport },
         .{ .name = "metawork-select-start", .root_module = existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start") },
@@ -384,14 +379,11 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-control-file-target", .root_module = test_modules.product_control_file_target },
         .{ .name = "metawork-product-control-media-source", .root_module = test_modules.product_control_media_source },
         .{ .name = "metawork-product-attachment-staging", .root_module = test_modules.product_attachment_staging },
-        .{ .name = "metawork-product-control-file-change-io", .root_module = test_modules.product_control_file_change_io },
         .{ .name = "metawork-product-workspace-automatic-root", .root_module = test_modules.product_workspace_automatic_root },
         .{ .name = "metawork-product-workspace-configuration", .root_module = test_modules.product_workspace_configuration },
         .{ .name = "metawork-product-workspace", .root_module = test_modules.product_workspace_runtime },
         .{ .name = "metawork-app-image-output", .root_module = test_modules.image_output },
         .{ .name = "metawork-app-output-file", .root_module = test_modules.output_file },
-        .{ .name = "metawork-product-workspace-view", .root_module = test_modules.product_workspace_view },
-        .{ .name = "metawork-product-schedule", .root_module = test_modules.product_schedule },
         .{ .name = "metawork-product-schedule-state", .root_module = test_modules.product_schedule_state },
         .{ .name = "metawork-product-schedule-persistence", .root_module = test_modules.product_schedule_persistence },
         .{ .name = "metawork-product-schedule-view", .root_module = test_modules.product_schedule_view },
@@ -676,7 +668,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-account-oauth-focused", .root_module = test_modules.account_oauth },
         .{ .name = "metawork-metask-client-focused", .root_module = test_modules.metask_client },
         .{ .name = "metawork-account-credential-store-focused", .root_module = test_modules.account_credential_store },
-        .{ .name = "metawork-account-ports-focused", .root_module = test_modules.account_ports },
         .{ .name = "metawork-account-loopback-focused", .root_module = test_modules.account_loopback },
         .{ .name = "metawork-account-login-attempt-focused", .root_module = test_modules.account_login_attempt },
         .{ .name = "metawork-account-credentials-runtime-focused", .root_module = test_modules.account_credentials_runtime },

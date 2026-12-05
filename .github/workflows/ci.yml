@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
 
@@ -19,12 +20,21 @@ env:
   INNO_SETUP_SHA256: 0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  # Each manual job and the automatic PR checks supersede only their own runs.
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event_name == 'pull_request' && github.event.action != 'labeled' && github.ref ||
+      github.event.action == 'labeled' &&
+      (github.event.label.name == 'full-native' || github.event.label.name == 'unsigned-package') &&
+      format('{0}-{1}', github.ref, github.event.label.name) ||
+      github.run_id
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   static:
-    name: Static checks
+    if: &automatic-ci github.event.action != 'labeled'
+    name: ${{ github.event.action == 'labeled' && 'Static checks (label event)' || 'Static checks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -78,6 +88,7 @@ jobs:
         run: npm --workspace @metawork/renderer run typecheck
 
   node-tests:
+    if: *automatic-ci
     name: Node tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -126,6 +137,9 @@ jobs:
         run: npm run test:node
 
   native-tests:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'full-native')
     name: Native tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     # Every timeout in this workflow is about twice the job's measured wall
@@ -182,6 +196,9 @@ jobs:
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
   packaging:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package')
     name: Unsigned package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     # Twice the 10 minutes the Windows installer measures on this image. The
