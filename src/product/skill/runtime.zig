@@ -294,7 +294,6 @@ const EnablementAuthorityCandidate = struct {
 
 pub const Configuration = struct {
     state: state.Configuration,
-    max_workspaces: usize,
     canonical_user_home: ?[]const u8,
 };
 
@@ -311,6 +310,7 @@ pub const Runtime = struct {
     shutting_down: bool = false,
     prepared_import: ?PreparedImport = null,
     next_preparation_id: u64 = 1,
+    inventory_revision: u64 = 0,
 
     pub fn init(
         io: std.Io,
@@ -326,19 +326,48 @@ pub const Runtime = struct {
         else
             null;
         errdefer if (home) |value| allocator.free(value);
-        const workspaces = try allocator.alloc(?WorkspaceCatalog, configuration.max_workspaces);
-        @memset(workspaces, null);
         return .{
             .allocator = allocator,
             .io = io,
             .ports = effect_ports,
             .state = product_state,
             .canonical_user_home = home,
-            .workspaces = workspaces,
+            .workspaces = &.{},
         };
     }
 
     pub const SourceDiscoveryView = state.SourceDiscoveryView;
+
+    /// Fingerprint of the small authority facts that affect a live reader.
+    /// Request/completion generations also cover a rescan with unchanged names.
+    pub fn scopeVersion(self: *const Runtime, scope: management.Scope, management_reader: bool) u64 {
+        const control, const pending = switch (scope) {
+            .personal => .{ &self.state.catalog, self.personal_job != null or self.personal_reschedule_pending },
+            .project => |project| blk: {
+                const workspace = self.findWorkspaceConst(project.workspace_id) orelse return 0;
+                if (workspace.epoch != project.workspace_epoch or !workspace.authorized) return 0;
+                break :blk .{ &workspace.control, workspace.job != null or workspace.reschedule_pending };
+            },
+        };
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, scope);
+        std.hash.autoHash(&hash, control.request_generation);
+        std.hash.autoHash(&hash, control.completed_generation);
+        std.hash.autoHash(&hash, control.slot.availability(pending));
+        std.hash.autoHash(&hash, self.enablementRevision(scope));
+        std.hash.autoHash(&hash, self.state.enablement_health);
+        if (management_reader) {
+            std.hash.autoHash(&hash, self.inventory_revision);
+            std.hash.autoHash(&hash, self.state.management_health);
+            if (self.state.import_operation) |op| {
+                std.hash.autoHash(&hash, op.id);
+                std.hash.autoHash(&hash, op.revision);
+                std.hash.autoHash(&hash, op.phase);
+                std.hash.autoHash(&hash, op.reason);
+            }
+        }
+        return hash.final();
+    }
 
     pub fn personalSourceDiscovery(self: *const Runtime) ?SourceDiscoveryView {
         if (self.canonical_user_home == null) return null;
@@ -406,19 +435,40 @@ pub const Runtime = struct {
         self.* = undefined;
     }
 
-    /// Reserve before publishing Workspace authority; registration stays no-fail.
-    pub fn reserveWorkspaceCapacity(self: *Runtime, count: usize) std.mem.Allocator.Error!void {
-        if (count <= self.workspaces.len) return;
-        const old = self.workspaces.len;
-        self.workspaces = try self.allocator.realloc(self.workspaces, @max(count, @max(4, old * 2)));
-        @memset(self.workspaces[old..], null);
+    pub fn updateWorkspaceAuthority(self: *Runtime, id: u64, epoch: u64, authorized: bool, budget: ProjectionBudget) void {
+        const workspace = self.findWorkspace(id) orelse return;
+        if (workspace.epoch == epoch) {
+            self.setWorkspaceCatalogAuthorized(id, epoch, authorized, budget) catch unreachable;
+            return;
+        }
+        workspace.epoch = epoch;
+        workspace.authorized = authorized;
+        self.invalidateSourceControl(&workspace.control, budget);
+        workspace.control.slot = .uninitialized;
+        workspace.reschedule_pending = false;
+    }
+
+    pub fn hasWorkspace(self: *const Runtime, id: u64) bool {
+        return self.findWorkspaceConst(id) != null;
+    }
+
+    pub fn hasWorkspaceAssets(self: *const Runtime, id: u64) bool {
+        for (self.state.inventoryConst().items()) |asset| {
+            if (asset.owner == .project and asset.owner.project == id) return true;
+        }
+        return false;
+    }
+
+    pub fn needsWorkspaceRecovery(self: *const Runtime, id: u64) bool {
+        return self.state.inventoryConst().hasRecoveryFor(id);
     }
 
     pub fn registerWorkspaceOwned(
         self: *Runtime,
         binding: WorkspaceBinding,
         budget: ProjectionBudget,
-    ) void {
+    ) std.mem.Allocator.Error!void {
+        errdefer self.allocator.free(binding.canonical_root);
         std.debug.assert(binding.id != 0 and binding.epoch != 0);
         if (self.findWorkspace(binding.id)) |workspace| {
             if (workspace.epoch == binding.epoch and
@@ -441,7 +491,12 @@ pub const Runtime = struct {
         }
         const index = for (self.workspaces, 0..) |entry, index| {
             if (entry == null) break index;
-        } else unreachable;
+        } else slot: {
+            const old = self.workspaces.len;
+            self.workspaces = try self.allocator.realloc(self.workspaces, @max(4, old * 2));
+            @memset(self.workspaces[old..], null);
+            break :slot old;
+        };
         self.workspaces[index] = .{
             .id = binding.id,
             .epoch = binding.epoch,
@@ -545,6 +600,13 @@ pub const Runtime = struct {
         self.invalidateControlWithBudget(control, budget);
         control.slot = .uninitialized;
         control.source_checks = null;
+        if (scope == .project and job == null) {
+            const id = scope.project.workspace_id;
+            const workspace = self.findWorkspaceConst(id) orelse return;
+            if (workspace.personal_only or self.hasWorkspaceAssets(id)) return;
+            if (self.prepared_import) |prepared| if (prepared.scope.eql(scope)) return;
+            _ = self.unregisterWorkspace(id, budget);
+        }
     }
 
     pub fn refreshPersonal(self: *Runtime) Error!void {
@@ -1416,9 +1478,10 @@ pub const Runtime = struct {
     }
 
     pub fn takeManagementChanged(self: *Runtime) bool {
-        if (self.state.transactions) |*transactions| return transactions.inventory.takeChanged();
-        if (self.state.inventory) |*inventory| return inventory.takeChanged();
-        return false;
+        const inventory = if (self.state.transactions) |*transactions| &transactions.inventory else &(self.state.inventory orelse return false);
+        const changed = inventory.takeChanged();
+        if (changed) self.inventory_revision +%= 1;
+        return changed;
     }
     pub fn isSkillEnabled(
         self: *const Runtime,
@@ -2260,13 +2323,10 @@ fn testRuntime(harness: *TestHarness) !Runtime {
         harness.effectPorts(),
         .{
             .state = .{},
-            .max_workspaces = 3,
             .canonical_user_home = "/home/tester",
         },
         .{
             .max_assets = 4,
-            .max_workspaces = 2,
-            .max_policy_keys = 4,
             .max_policy_key_bytes = 64,
         },
     );
@@ -2276,7 +2336,7 @@ test "Run preparation shares a query and rejects last-good as fresh after failur
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -2309,7 +2369,7 @@ test "Run preparation retains a single ticket through executor queue pressure" {
     var harness: TestHarness = .{ .queue_blocked = true };
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -2339,13 +2399,13 @@ test "Skill restore ceiling retains pinned IDs under current source and Workspac
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
     runtime.state.enablement_health = .ready;
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
         .canonical_root = try std.testing.allocator.dupe(u8, "/manual"),
     }, harness.budget());
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 10,
         .epoch = 1,
         .catalog_authorized = true,
@@ -2456,13 +2516,10 @@ fn exerciseManagementCommitFailure(
                 .file_store = &persistence,
                 .staging_root = staging_path_storage[0..staging_path_len],
             } },
-            .max_workspaces = 1,
             .canonical_user_home = home_path_storage[0..home_path_len],
         },
         .{
             .max_assets = 4,
-            .max_workspaces = 1,
-            .max_policy_keys = 4,
             .max_policy_key_bytes = 64,
         },
     );
@@ -2499,7 +2556,7 @@ test "asset ownership follows the registered Workspace id across fencing epochs"
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -2516,7 +2573,7 @@ test "asset ownership follows the registered Workspace id across fencing epochs"
     });
     try std.testing.expect((try runtime.assetScope(created)).eql(.{ .project = .{ .workspace_id = 9, .workspace_epoch = 1 } }));
     // A failed removal leaves the same registry record at a higher epoch.
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 2,
         .catalog_authorized = true,
@@ -2570,9 +2627,8 @@ test "retiring a Workspace id drops policy and provenance in both stores and kee
         .state = .{
             .management = .{ .file_store = &persistence, .staging_root = staging_path_storage[0..staging_path_len] },
         },
-        .max_workspaces = 2,
         .canonical_user_home = "/home/tester",
-    }, .{ .max_assets = 8, .max_workspaces = 2, .max_policy_keys = 4, .max_policy_key_bytes = 64 });
+    }, .{ .max_assets = 8, .max_policy_key_bytes = 64 });
     defer runtime.deinit();
     var enablement_file: enablement.FileStore = .{ .io = std.testing.io, .dir = enablement_dir.dir };
     runtime.testSetEnablementPersistence(&enablement_file);
@@ -2651,9 +2707,9 @@ test "rename failures recover only their asset and explicit retry preserves admi
                 .state = .{
                     .management = .{ .file_store = &persistence, .staging_root = source_path },
                 },
-                .max_workspaces = 1,
+
                 .canonical_user_home = home_path,
-            }, .{ .max_assets = 4, .max_workspaces = 1, .max_policy_keys = 4, .max_policy_key_bytes = 64 });
+            }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
             defer runtime.deinit();
             var preview = try package.previewDirectory(std.testing.io, std.testing.allocator, source.dir, .{});
             defer preview.deinit();
@@ -2845,10 +2901,9 @@ test "recovery persistence failure freezes ahead memory and restarts from strict
             .state = .{
                 .management = .{ .file_store = &persistence, .staging_root = source_path },
             },
-            .max_workspaces = 1,
             .canonical_user_home = home_path,
         };
-        const limits: state.Limits = .{ .max_assets = 4, .max_workspaces = 1, .max_policy_keys = 4, .max_policy_key_bytes = 64 };
+        const limits: state.Limits = .{ .max_assets = 4, .max_policy_key_bytes = 64 };
         var id: management.InstallId = undefined;
         {
             var harness: TestHarness = .{};
@@ -2935,13 +2990,10 @@ test "management mutation and failed catalog reconciliation stay inside Runtime"
                 .file_store = &persistence,
                 .staging_root = staging_path,
             } },
-            .max_workspaces = 1,
             .canonical_user_home = home_path,
         },
         .{
             .max_assets = 4,
-            .max_workspaces = 1,
-            .max_policy_keys = 4,
             .max_policy_key_bytes = 64,
         },
     );
@@ -3125,13 +3177,10 @@ test "installed definition read and export resolve managed root inside Runtime" 
                 .staging_root = staging_storage[0..staging_len],
                 .restored_bytes = restored,
             } },
-            .max_workspaces = 1,
             .canonical_user_home = home_storage[0..home_len],
         },
         .{
             .max_assets = 4,
-            .max_workspaces = 1,
-            .max_policy_keys = 4,
             .max_policy_key_bytes = 64,
         },
     );
@@ -3157,7 +3206,7 @@ test "catalog job failure is committed by the Product Skill owner" {
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 7,
         .epoch = 3,
         .catalog_authorized = true,
@@ -3192,13 +3241,13 @@ test "expiry queries each catalog again and does not take the answer of a query 
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 7,
         .epoch = 3,
         .catalog_authorized = true,
         .canonical_root = try std.testing.allocator.dupe(u8, "/workspace/a"),
     }, harness.budget());
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 8,
         .epoch = 1,
         .catalog_authorized = true,
@@ -3243,7 +3292,7 @@ test "workspace identity replacement discards stale completion and reschedules" 
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -3251,7 +3300,7 @@ test "workspace identity replacement discards stale completion and reschedules" 
     }, harness.budget());
     try runtime.refreshWorkspace(9, 1);
 
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 2,
         .catalog_authorized = true,
@@ -3285,7 +3334,7 @@ test "Workspace invalidation cancels replacement reschedule after stale completi
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -3293,7 +3342,7 @@ test "Workspace invalidation cancels replacement reschedule after stale completi
     }, harness.budget());
     try runtime.refreshWorkspace(9, 1);
 
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 2,
         .catalog_authorized = true,
@@ -3320,7 +3369,7 @@ test "Workspace catalog authorization changes discard old work and coalesce reau
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -3329,7 +3378,7 @@ test "Workspace catalog authorization changes discard old work and coalesce reau
     try runtime.refreshWorkspace(9, 1);
     const old_generation = runtime.findWorkspace(9).?.control.request_generation;
     // Registration must apply revocation even when identity/root did not change.
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = false,
@@ -3343,7 +3392,7 @@ test "Workspace catalog authorization changes discard old work and coalesce reau
     try runtime.setWorkspaceCatalogAuthorized(9, 1, true, harness.budget());
     const latest_generation = runtime.findWorkspace(9).?.control.request_generation;
     try std.testing.expect(latest_generation > old_generation);
-    runtime.registerWorkspaceOwned(.{
+    try runtime.registerWorkspaceOwned(.{
         .id = 9,
         .epoch = 1,
         .catalog_authorized = true,
@@ -3431,9 +3480,8 @@ test "source worker resolves real fixed roots and refuses partial catalog on blo
     effect_ports.source_roots = .{};
     var runtime = try Runtime.init(std.testing.io, std.testing.allocator, effect_ports, .{
         .state = .{},
-        .max_workspaces = 1,
         .canonical_user_home = home,
-    }, .{ .max_assets = 2, .max_workspaces = 1, .max_policy_keys = 2, .max_policy_key_bytes = 64 });
+    }, .{ .max_assets = 2, .max_policy_key_bytes = 64 });
     defer runtime.deinit();
     try runtime.refreshPersonal();
     harness.runQueued();
@@ -3579,7 +3627,7 @@ test "builtin replacement makes captured jobs stale while keeping the exact old 
     const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     // Keep a workspace query active too: both scopes must reject old results.
-    runtime.registerWorkspaceOwned(.{ .id = 9, .epoch = 1, .catalog_authorized = true, .canonical_root = try std.testing.allocator.dupe(u8, root) }, harness.budget());
+    try runtime.registerWorkspaceOwned(.{ .id = 9, .epoch = 1, .catalog_authorized = true, .canonical_root = try std.testing.allocator.dupe(u8, root) }, harness.budget());
     runtime.ports.source_roots.builtin_root = root;
     runtime.ports.source_roots.builtin_lifetime = first.port();
     try runtime.refreshPersonal();
@@ -3650,9 +3698,8 @@ test "import preparation binds revision source and target while managed updates 
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "one" });
     var runtime = try Runtime.init(std.testing.io, std.testing.allocator, harness.effectPorts(), .{
         .state = .{ .management = .{ .file_store = &persistence, .staging_root = staging_path } },
-        .max_workspaces = 1,
         .canonical_user_home = home_path,
-    }, .{ .max_assets = 4, .max_workspaces = 1, .max_policy_keys = 4, .max_policy_key_bytes = 64 });
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
     defer runtime.deinit();
     const initial = try runtime.prepareImport(source_path, .local_directory, .{ .scope = .personal });
     try std.testing.expectEqual(ImportEffect.create, initial.effect);
@@ -3733,9 +3780,8 @@ test "managed imports bind source grants and publish effective bytes through exp
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "wrapper/qa-reference.txt", .data = "resource marker" });
     var runtime = try Runtime.init(std.testing.io, std.testing.allocator, harness.effectPorts(), .{
         .state = .{ .management = .{ .file_store = &persistence, .staging_root = staging_path } },
-        .max_workspaces = 1,
         .canonical_user_home = home_path,
-    }, .{ .max_assets = 4, .max_workspaces = 1, .max_policy_keys = 4, .max_policy_key_bytes = 64 });
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
     defer runtime.deinit();
     var preview = try runtime.previewDirectory(source_path);
     defer preview.deinit();
@@ -3809,9 +3855,8 @@ test "managed imports bind source grants and publish effective bytes through exp
     var archive_harness: TestHarness = .{};
     var archive_runtime = try Runtime.init(std.testing.io, std.testing.allocator, archive_harness.effectPorts(), .{
         .state = .{ .management = .{ .file_store = &archive_store, .staging_root = staging_path } },
-        .max_workspaces = 1,
         .canonical_user_home = archive_home_path,
-    }, .{ .max_assets = 4, .max_workspaces = 1, .max_policy_keys = 4, .max_policy_key_bytes = 64 });
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
     defer {
         archive_runtime.beginShutdown();
         archive_runtime.finishShutdownAfterExecutorJoin(archive_harness.budget(), test_snapshot_limits);

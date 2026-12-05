@@ -475,8 +475,15 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
-        if (spec.root_module == test_modules.product_control_runtime)
+        if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
+            const audit = b.addTest(.{
+                .name = "workspace-boundary-audit",
+                .root_module = spec.root_module,
+                .filters = &.{"workspace byte boundary audit"},
+            });
+            b.step("workspace-boundary-audit", "Verify the production workspace snapshot limit").dependOn(&b.addRunArtifact(audit).step);
+        }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)

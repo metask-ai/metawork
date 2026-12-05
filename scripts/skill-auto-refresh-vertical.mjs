@@ -24,7 +24,7 @@ export async function runAutomaticFirstSkillVertical({
   const before = await poll(
     async () => {
       const state = await snapshot();
-      const { catalog } = await readSkills(null, "management", state);
+      const { catalog } = await readSkills(null, state);
       return catalog.skills.some((skill) => skill.invocationName === name)
         ? { state, catalog }
         : null;

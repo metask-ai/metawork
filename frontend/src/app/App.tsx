@@ -269,7 +269,7 @@ import {
   searchWorkbench,
   boundedSearchQuery,
   selectActiveTask,
-  orderedProjects,
+  orderedDirectories,
   pendingInputContinuation,
   taskDisplayState,
   type SearchResult,
@@ -1702,14 +1702,16 @@ export default function App() {
     )
       clearFileChanges();
   }, [reviewTab?.taskId, reviewTab?.runId]);
-  const projects = useMemo(
-    () => orderedProjects(snapshot.workspaces),
+  const directories = useMemo(
+    () => orderedDirectories(snapshot.workspaces),
     [snapshot.workspaces],
   );
   const initialNewTaskProjectId =
     route === "workbench"
-      ? (projects.find(
-          (workspace) => workspace.id === selectedTaskSummary?.projectId,
+      ? (directories.find(
+          (workspace) =>
+            workspace.projectEntry &&
+            workspace.id === selectedTaskSummary?.projectId,
         )?.id ?? null)
       : null;
   const navigableTaskItems = useMemo(
@@ -2011,12 +2013,12 @@ export default function App() {
   const personalComposerCatalog =
     newTaskDraftActive && draftDirectoryId === null;
   const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
-  const { catalog: skillCatalog } = useSkillScope(
+  const composerSkills = useSkillScope(
     client,
     "composer",
     bridgeGeneration,
     snapshot.securityEpoch,
-    snapshot.revision,
+    snapshot.capabilities.composerSkillVersion,
     canReadSkills &&
       route === "workbench" &&
       (personalComposerCatalog ||
@@ -2035,10 +2037,11 @@ export default function App() {
     "management",
     bridgeGeneration,
     snapshot.securityEpoch,
-    snapshot.revision,
+    snapshot.capabilities.managementSkillVersion,
     canReadSkills && route === "skills",
     managementWorkspace,
   );
+  const skillCatalog = composerSkills.catalog;
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
   useEffect(() => {
     inputHistoryReader.clear();
@@ -3369,7 +3372,7 @@ export default function App() {
     if (!beginDraftContextChange()) return;
     if (
       workspaceId !== automaticWorkspaceOptionId &&
-      !projects.some(
+      !directories.some(
         (workspace) =>
           workspace.id === workspaceId &&
           workspace.authorization === "available",
@@ -5453,6 +5456,23 @@ export default function App() {
         selectedTaskSummary.deletionStatus === "deleting" ||
         selectedTaskSummary.lifecycle === "closing")),
   );
+  function skillReadFailure(scope: typeof composerSkills) {
+    return (
+      scope.error && (
+        <div role="alert" className="projection-note">
+          {t("skills.read_failed")} {scope.error}{" "}
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={scope.retry}
+          >
+            {t("skills.retry")}
+          </Button>
+        </div>
+      )
+    );
+  }
   const composerFooter = (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
@@ -5549,6 +5569,7 @@ export default function App() {
           )}
         </div>
       )}
+      {skillReadFailure(composerSkills)}
       <ComposerFooter
         onOpenConnectors={() => openWorkbenchPage("mcp")}
         contextHeader={
@@ -5720,7 +5741,8 @@ export default function App() {
             disabled:
               Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
-          ...projects.map((workspace) => ({
+          ...directories.map((workspace) => ({
+            path: workspace.redacted ? undefined : workspace.canonicalRoot,
             id: workspace.id,
             label: workspace.displayName || workspace.canonicalRoot,
             authorization: workspace.authorization,
@@ -6828,18 +6850,21 @@ export default function App() {
               managementWorkspace?.displayName ?? t("skills.scope.personal")
             }
             scopeSelector={
-              <select
-                aria-label={t("skills.scope_label")}
-                value={managementWorkspace?.id ?? ""}
-                onChange={(event) => setSkillsDirectory(event.target.value)}
-              >
-                <option value="">{t("skills.scope.personal")}</option>
-                {skillDirectories.map((directory) => (
-                  <option key={directory.id} value={directory.id}>
-                    {directory.canonicalRoot || directory.displayName}
-                  </option>
-                ))}
-              </select>
+              <>
+                {skillReadFailure(managementSkills)}
+                <select
+                  aria-label={t("skills.scope_label")}
+                  value={managementWorkspace?.id ?? ""}
+                  onChange={(event) => setSkillsDirectory(event.target.value)}
+                >
+                  <option value="">{t("skills.scope.personal")}</option>
+                  {skillDirectories.map((directory) => (
+                    <option key={directory.id} value={directory.id}>
+                      {directory.canonicalRoot || directory.displayName}
+                    </option>
+                  ))}
+                </select>
+              </>
             }
             management={
               managementSkills.view?.management ?? {

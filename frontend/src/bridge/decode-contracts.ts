@@ -6495,6 +6495,8 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     "backgroundScheduleWake",
     "localSkillManagement",
     "skillManagementHealth",
+    "composerSkillVersion",
+    "managementSkillVersion",
     "customProviderManagement",
     "customProviderSecretCapture",
     "customModelTest",
@@ -6599,6 +6601,14 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     localSkillManagement: booleanValue(
       capabilityItem.localSkillManagement,
       "$.capabilities.localSkillManagement",
+    ),
+    composerSkillVersion: u64WireInteger(
+      capabilityItem.composerSkillVersion,
+      "$.capabilities.composerSkillVersion",
+    ),
+    managementSkillVersion: u64WireInteger(
+      capabilityItem.managementSkillVersion,
+      "$.capabilities.managementSkillVersion",
     ),
     skillManagementHealth: enumValue(
       capabilityItem.skillManagementHealth,

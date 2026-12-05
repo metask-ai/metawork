@@ -609,8 +609,6 @@ test "snapshot structure bounds cover maximum identities arguments issues and un
     const bounds: SnapshotStructureBounds = .{};
     var product_state = try state.State.init(std.testing.io, std.testing.allocator, .{}, .{
         .max_assets = 2,
-        .max_workspaces = 1,
-        .max_policy_keys = 2,
         .max_policy_key_bytes = 128,
     });
     defer product_state.inventory.?.deinit();
@@ -708,8 +706,6 @@ test "same-name external winner is not suppressed or attached to a managed asset
     };
     var product_state = try state.State.init(std.testing.io, std.testing.allocator, .{}, .{
         .max_assets = 2,
-        .max_workspaces = 1,
-        .max_policy_keys = 2,
         .max_policy_key_bytes = 64,
     });
     // No acquired lease is installed by this pure view fixture.

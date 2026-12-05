@@ -31,7 +31,7 @@ export async function runTaskProjectMembershipVertical({
   const personal = await poll(
     async () => {
       const current = await snapshot();
-      const { catalog } = await readSkills(null, "management", current);
+      const { catalog } = await readSkills(null, current);
       return ["ready", "degraded"].includes(catalog.availability)
         ? { current, catalog }
         : null;

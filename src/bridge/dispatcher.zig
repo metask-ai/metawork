@@ -6903,7 +6903,6 @@ fn skillMutationRejection(err: anyerror) ?[]const u8 {
         error.ProjectionCapacity,
         error.QueueFull,
         error.WorkspaceCapacity,
-        error.SkillCapacity,
         error.RevisionExhausted,
         error.StoreTooLarge,
         error.StoreEncodeFailed,

@@ -2703,7 +2703,7 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   const projects = within(screen.getByRole("region", { name: "Projects" }));
   await user.click(projects.getByRole("button", { name: "Add project" }));
   await projects.findByText(
-    "The working directory limit is reached. Choose a previously registered directory.",
+    "Adding this directory would exceed the directory list size limit. Choose a previously registered directory.",
   );
   assert.equal(
     projects.queryByRole("button", { name: "Working directories" }),

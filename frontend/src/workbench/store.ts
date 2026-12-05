@@ -108,6 +108,8 @@ export const initialWorkbenchState: WorkbenchState = {
       scheduledTaskRecoveryAvailable: false,
       backgroundScheduleWake: false,
       localSkillManagement: false,
+      composerSkillVersion: "0",
+      managementSkillVersion: "0",
       skillManagementHealth: "unavailable",
       customProviderManagement: false,
       customProviderSecretCapture: false,

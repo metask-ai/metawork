@@ -1540,8 +1540,7 @@ desktopVertical: try {
     poll(
       async () => {
         const current = await snapshot();
-        const catalog = (await readSkills(workspaceId, "composer", current))
-          ?.catalog;
+        const catalog = (await readSkills(workspaceId, current))?.catalog;
         if (
           (catalog?.availability !== "ready" &&
             catalog?.availability !== "degraded") ||
@@ -1588,7 +1587,7 @@ desktopVertical: try {
       poll(
         async () => {
           const current = await snapshot();
-          const view = await readSkills(null, "management", current);
+          const view = await readSkills(null, current);
           if (view.catalog.availability !== "ready") return null;
           const personal = view.management.assets.filter(
             (asset) => asset.scope.kind === "personal",
@@ -1624,7 +1623,6 @@ desktopVertical: try {
         commandTimeoutMs,
         "built-in Skill management provenance",
       );
-    await verifyBuiltinManagement();
     const verifyNewTask = async (catalog) => {
       const modelSnapshot = await snapshot();
       const created = await invokeBridge("metawork.tasks.create", {
@@ -1647,6 +1645,7 @@ desktopVertical: try {
       return created;
     };
     const officeTask = await verifyNewTask(catalogSnapshot.catalog);
+    await verifyBuiltinManagement();
     const deliveredOffice = await runOfficeDeliveryHostProbe({
       created: officeTask,
       workspaceRoot: canonicalWorkspace,
@@ -1684,12 +1683,12 @@ desktopVertical: try {
       true,
     );
     const cold = await readCatalog();
-    await verifyBuiltinManagement();
     for (const name of builtinSkillNames)
       assert.ok(
         cold.catalog.skills.some((item) => item.invocationName === name),
       );
     await verifyNewTask(cold.catalog);
+    await verifyBuiltinManagement();
     const restoredOffice = (await snapshot()).tasks
       .find((t) => t.id === deliveredOffice.taskId)
       ?.runs.find((r) => r.id === deliveredOffice.runId);
@@ -2413,7 +2412,7 @@ desktopVertical: try {
     await poll(
       async () => {
         const current = await snapshot();
-        const view = await readSkills(scopeId, "management", current);
+        const view = await readSkills(scopeId, current);
         if (view?.catalog.availability !== "ready") return null;
         const expected = [
           ...builtinSkillNames,
@@ -3768,17 +3767,12 @@ async function snapshot(options) {
   }
 }
 
-async function readSkills(
-  workspaceId,
-  reader = workspaceId ? "composer" : "management",
-  state,
-) {
+async function readSkills(workspaceId, state) {
   const view = await readProbeSkillScope(
     invokeBridge,
     rendererConnectionGeneration,
     state ?? (await snapshot()),
     workspaceId,
-    reader,
   );
   assert.ok(
     !JSON.stringify(view).includes("metawork-agentcore-vertical-fixture-key"),
