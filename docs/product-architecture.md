@@ -462,7 +462,7 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 #### 应用内安装（Windows）
 
-manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`；为空时不提供应用内安装，只保留浏览器下载。
+manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`；为空时不提供应用内安装，只保留浏览器下载。当前该文件为空：Windows 与 macOS 的应用内安装都已关闭，只保留浏览器下载，后续基于 Native SDK 的更新器重新设计。
 
 `prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 先清空数据目录下的 `updates`，再把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。
 
