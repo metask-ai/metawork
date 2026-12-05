@@ -401,7 +401,8 @@ export const zhCN: Record<MessageId, string> = {
   "components.unavailable": "无法读取组件状态。",
   "components.loading": "正在读取组件状态…",
   "components.reload": "重新读取",
-  "components.detail": "版本 {version} · Python {python} · 下载 {download} B · 安装文件 {installed} B",
+  "components.detail":
+    "版本 {version} · Python {python} · 下载 {download} B · 安装文件 {installed} B",
   "components.phase.not_installed": "未安装",
   "components.phase.cancelled": "已取消",
   "components.phase.failed": "安装失败",

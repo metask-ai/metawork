@@ -6528,7 +6528,13 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
-            componentsContent={<OfficeComponentSettings key={bridgeGeneration} client={client} generation={bridgeGeneration} />}
+            componentsContent={
+              <OfficeComponentSettings
+                key={bridgeGeneration}
+                client={client}
+                generation={bridgeGeneration}
+              />
+            }
             aboutContent={
               <AboutSettingsContent
                 updates={snapshot.updates}

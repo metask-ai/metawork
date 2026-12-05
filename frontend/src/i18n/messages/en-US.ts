@@ -453,7 +453,8 @@ export const enUS = {
   "components.unavailable": "Component status is unavailable.",
   "components.loading": "Reading component status…",
   "components.reload": "Reload",
-  "components.detail": "Version {version} · Python {python} · Download {download} B · Installed files {installed} B",
+  "components.detail":
+    "Version {version} · Python {python} · Download {download} B · Installed files {installed} B",
   "components.phase.not_installed": "Not installed",
   "components.phase.cancelled": "Cancelled",
   "components.phase.failed": "Installation failed",
