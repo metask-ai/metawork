@@ -219,7 +219,7 @@ pub const Limits = struct {
     max_events_per_drain: usize = 64,
     max_event_drain_ns: u64 = 8 * std.time.ns_per_ms,
     max_tasks: usize = 50,
-    max_manual_directories: usize = 32,
+    max_workspace_list_bytes: usize = view_cache.blockByteLimit(.workspaces),
     max_scheduled_tasks: usize = 16,
     max_skill_assets: usize = 256,
     max_runs_per_task: usize = 16,
@@ -604,12 +604,9 @@ const account_snapshot_overhead: usize = 1024 +
 const model_metadata_snapshot_bytes: usize = 1024;
 const custom_provider_snapshot_overhead: usize = 1024 +
     models_contract.Limits.custom_provider_entries * 256;
-const workspace_snapshot_overhead: usize = 512;
 const task_snapshot_overhead: usize = 1024;
 const scheduled_task_snapshot_overhead: usize = 1024;
 const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
-const skill_asset_snapshot_overhead = skill_snapshot_structure.asset;
-const skill_source_discovery_snapshot_bytes: usize = 1024;
 // Output identities, decimal sizes and object syntax are fixed overhead;
 // locator bytes already belong to the globally bounded text projection.
 const run_snapshot_overhead: usize = 1024 + 128 * lifecycle.max_file_deliveries_per_run;
@@ -1488,7 +1485,8 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
-    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64 } = @splat(null),
+    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, fingerprint: u64 = 0 } = @splat(null),
+    skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     executor: *executor_impl.Executor,
@@ -1561,7 +1559,7 @@ pub const Runtime = struct {
         agent_runtime.* = agent_port;
         if (limits.worker_count == 0 or limits.queue_capacity == 0 or
             limits.max_events_per_drain == 0 or limits.max_event_drain_ns == 0 or
-            limits.max_tasks == 0 or limits.max_manual_directories == 0 or
+            limits.max_tasks == 0 or limits.max_workspace_list_bytes == 0 or limits.max_workspace_list_bytes > view_cache.blockByteLimit(.workspaces) or
             limits.max_scheduled_tasks == 0 or
             limits.max_skill_assets == 0 or
             limits.max_pending_inputs_per_task == 0 or limits.max_pending_inputs_per_task > 64 or
@@ -1616,12 +1614,9 @@ pub const Runtime = struct {
             break :home_copy try allocator.dupe(u8, home);
         } else null;
         errdefer if (canonical_user_home) |home| allocator.free(home);
-        const workspace_capacity = workspaceRecordCapacity(limits) orelse
-            return error.ProjectionCapacity;
         var workspace = try product_workspace.Runtime.init(
             allocator,
             io,
-            limits.max_manual_directories,
             limits.max_tasks,
             limits.max_workspace_bytes,
             .{
@@ -1767,13 +1762,10 @@ pub const Runtime = struct {
                     .management = configuration.skill_management,
                     .enablement = configuration.skill_enablement,
                 },
-                .max_workspaces = workspace_capacity,
                 .canonical_user_home = canonical_user_home,
             },
             .{
                 .max_assets = limits.max_skill_assets,
-                .max_workspaces = limits.max_manual_directories,
-                .max_policy_keys = limits.max_catalog_skills,
                 .max_policy_key_bytes = limits.max_tool_field_bytes,
             },
         );
@@ -3748,11 +3740,19 @@ pub const Runtime = struct {
         return self.openWorkspaceInternal(input);
     }
 
+    fn workspaceListBytes(self: *Runtime) Error!usize {
+        const text = self.liveViewText();
+        const context: WorkspaceViewContext = .{ .runtime = self, .text = &text };
+        var buffer: [512]u8 = undefined;
+        var counter = std.Io.Writer.Discarding.init(&buffer);
+        try product_workspace.writeProjectionList(&counter.writer, &self.workspace, workspaceViewProvider(&context));
+        return @intCast(counter.fullCount());
+    }
+
     fn openWorkspaceInternal(
         self: *Runtime,
         input: TaskCreateInput,
     ) Error!u64 {
-        try self.skill.reserveWorkspaceCapacity(self.workspace.historyCount() + 1);
         var preparation = try self.workspace.prepareOpen(
             input.workspace_root,
             switch (input.trust) {
@@ -3772,9 +3772,8 @@ pub const Runtime = struct {
         errdefer if (preparation.isActive())
             self.workspace.rollbackOpen(&preparation, self.workspaceStorage());
         const workspace = self.workspace.preparedFacts(&preparation);
-        const skill_root = try self.allocator.dupe(u8, workspace.canonical_root);
-        var skill_root_owned = true;
-        defer if (skill_root_owned) self.allocator.free(skill_root);
+        if (try self.workspaceListBytes() > self.limits.max_workspace_list_bytes)
+            return error.WorkspaceDirectoryCapacity;
         self.commitTaskStateBestEffort() catch |err| {
             self.workspace.rollbackOpen(&preparation, self.workspaceStorage());
             return err;
@@ -3788,20 +3787,31 @@ pub const Runtime = struct {
             // policy retire with it. Files under the old root are untouched.
             _ = self.skill.retireWorkspace(displaced_id, self.skillProjectionBudget());
         }
-        self.skill.registerWorkspaceOwned(.{
-            .id = workspace.id,
-            .epoch = workspace.epoch,
-            .catalog_authorized = workspaceSkillCatalogAuthorized(workspace),
-            .personal_only = workspace.kind == .automatic,
-            .canonical_root = skill_root,
-        }, self.skillProjectionBudget());
-        skill_root_owned = false;
+        self.updateBoundSkillWorkspace(workspace);
         self.recoverSkillTransactionsForScopeNoFail(.{ .project = .{
             .workspace_id = workspace.id,
             .workspace_epoch = workspace.epoch,
         } });
         self.bumpRevision();
         return workspace.id;
+    }
+
+    // Dormant manual directories have only their registry record. Materialize
+    // Skill state at an actual reader, Run, mutation or recovery boundary.
+    fn bindSkillWorkspace(self: *Runtime, id: u64) Error!void {
+        if (self.skill.hasWorkspace(id)) return;
+        const workspace = self.workspace.facts(id) orelse return error.UnknownWorkspace;
+        try self.skill.registerWorkspaceOwned(.{
+            .id = id,
+            .epoch = workspace.epoch,
+            .catalog_authorized = workspaceSkillCatalogAuthorized(workspace),
+            .personal_only = workspace.kind == .automatic,
+            .canonical_root = try self.allocator.dupe(u8, workspace.canonical_root),
+        }, self.skillProjectionBudget());
+    }
+
+    fn updateBoundSkillWorkspace(self: *Runtime, workspace: product_workspace.Facts) void {
+        self.skill.updateWorkspaceAuthority(workspace.id, workspace.epoch, workspaceSkillCatalogAuthorized(workspace), self.skillProjectionBudget());
     }
 
     fn workspaceSkillCatalogAuthorized(workspace: product_workspace.Facts) bool {
@@ -3894,8 +3904,8 @@ pub const Runtime = struct {
         self: *const Runtime,
         workspace_id: u64,
     ) Error!CatalogProjection {
-        const workspace = self.workspace.binding(workspace_id) orelse
-            return error.UnknownWorkspace;
+        const workspace = self.workspace.facts(workspace_id) orelse return error.UnknownWorkspace;
+        if (!self.skill.hasWorkspace(workspace_id)) return .{ .availability = if (workspaceSkillCatalogAuthorized(workspace)) .uninitialized else .unavailable };
         return self.skill.workspaceCatalogProjection(workspace.id, workspace.epoch);
     }
 
@@ -3938,10 +3948,10 @@ pub const Runtime = struct {
             if (facts.kind == .manual and !workspaceSkillCatalogAuthorized(facts)) return error.WorkspaceUnavailable;
             if (facts.kind == .automatic and (facts.authorization != .available or reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
                 !self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())))) return error.WorkspaceUnavailable;
+            try self.bindSkillWorkspace(facts.id);
             if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
         }
-        slot.* = .{ .scope = scope, .security_epoch = self.projectionSecurityEpoch() };
-        return switch (scope) {
+        const projection = switch (scope) {
             .personal => blk: {
                 self.skill.ensurePersonalCatalog(self.skillProjectionBudget());
                 break :blk self.skill.personalCatalogProjection();
@@ -3951,6 +3961,12 @@ pub const Runtime = struct {
                 break :blk try self.skill.workspaceCatalogProjection(project.workspace_id, project.workspace_epoch);
             },
         };
+        slot.* = .{
+            .scope = scope,
+            .security_epoch = self.projectionSecurityEpoch(),
+            .fingerprint = self.skillScopeFingerprint(reader, scope),
+        };
+        return projection;
     }
 
     pub fn readSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope, output: []u8) Error![]const u8 {
@@ -3969,6 +3985,25 @@ pub const Runtime = struct {
         if (reader == .management) try self.writeSkillManagement(&writer, &text, scope) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return writer.buffered();
+    }
+
+    fn skillScopeFingerprint(self: *const Runtime, reader: SkillReader, scope: SkillReadScope) u64 {
+        const version = self.skill.scopeVersion(scope, reader == .management);
+        if (reader == .management and self.task_runtime.hasActiveOperation(if (scope == .project) scope.project.workspace_id else null))
+            return ~version;
+        return version;
+    }
+
+    fn skillReaderVersion(self: *Runtime, reader: SkillReader) u64 {
+        const index = @intFromEnum(reader);
+        if (self.skill_readers[index]) |*active| {
+            const current = self.skillScopeFingerprint(reader, active.scope);
+            if (active.fingerprint != current) {
+                active.fingerprint = current;
+                self.skill_reader_versions[index] +%= 1;
+            }
+        }
+        return self.skill_reader_versions[index];
     }
 
     pub fn skillCatalog(self: *const Runtime) CatalogProjection {
@@ -4067,6 +4102,7 @@ pub const Runtime = struct {
         if (workspace.kind == .automatic and (self.task_runtime.taskPermissionInteraction(workspace.automatic_task_id) != .interactive or
             !self.task_runtime.continuationAvailable(workspace.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText()))))
             return error.WorkspaceUnavailable;
+        try self.bindSkillWorkspace(workspace.id);
         try self.skill.refreshWorkspace(workspace.id, workspace.epoch);
         self.bumpRevision();
     }
@@ -4092,6 +4128,7 @@ pub const Runtime = struct {
             return error.RecoveryUnavailable;
         if (workspace.epoch != facts.workspace_epoch)
             return error.WorkspaceEpochMismatch;
+        try self.bindSkillWorkspace(workspace.id);
         const authority = switch (try self.skill.workspaceCatalogAuthority(
             workspace.id,
             workspace.epoch,
@@ -4137,6 +4174,7 @@ pub const Runtime = struct {
             .done => return,
             .install => return self.installTaskCatalog(task_id, binding_epoch),
             .start => |workspace| {
+                try self.bindSkillWorkspace(workspace.workspace_id);
                 const generation = self.skill.prepareWorkspaceCatalog(workspace.workspace_id, workspace.workspace_epoch) catch |err| switch (err) {
                     error.CatalogUnavailable => {
                         action = try self.task_runtime.advanceSkillPreparation(task_id, binding_epoch, .unavailable);
@@ -4321,22 +4359,12 @@ pub const Runtime = struct {
         );
         errdefer if (preparation.isActive()) self.workspace.rollbackRemoval(&preparation);
         const workspace = self.workspace.preparedRemovalFacts(&preparation);
-        const skill_root = try self.allocator.dupe(u8, workspace.canonical_root);
-        var skill_root_owned = true;
-        defer if (skill_root_owned) self.allocator.free(skill_root);
         self.commitTaskStateBestEffort() catch |err| {
             self.workspace.rollbackRemoval(&preparation);
             return err;
         };
         self.workspace.commitRemoval(&preparation);
-        self.skill.registerWorkspaceOwned(.{
-            .id = workspace.id,
-            .epoch = workspace.epoch,
-            .catalog_authorized = workspaceSkillCatalogAuthorized(workspace),
-            .personal_only = workspace.kind == .automatic,
-            .canonical_root = skill_root,
-        }, self.skillProjectionBudget());
-        skill_root_owned = false;
+        self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
         if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, .{
@@ -4345,7 +4373,7 @@ pub const Runtime = struct {
         })) {
             self.workspace.failRemovalStart(workspace_id);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
-            self.skill.setWorkspaceCatalogAuthorized(restored.id, restored.epoch, workspaceSkillCatalogAuthorized(restored), self.skillProjectionBudget()) catch unreachable;
+            self.updateBoundSkillWorkspace(restored);
             self.commitTaskStateNoFail();
             self.bumpRevision();
             return error.TaskClosing;
@@ -4587,12 +4615,10 @@ pub const Runtime = struct {
             snapshot.deinit();
         };
         var catalog_lease: ?*lifecycle.CatalogLease = null;
-        switch (try self.skill.workspaceCatalogAuthority(
-            workspace_view.id,
-            workspace_view.epoch,
-        )) {
-            .ready, .degraded => |authority| {
-                const current = authority.snapshot;
+        const authority = if (self.skill.hasWorkspace(workspace_view.id)) try self.skill.workspaceCatalogAuthority(workspace_view.id, workspace_view.epoch) else .uninitialized;
+        switch (authority) {
+            .ready, .degraded => |binding| {
+                const current = binding.snapshot;
                 if (expected_skill_catalog_revision) |expected|
                     if (!std.mem.eql(u8, expected, current.revision))
                         return error.StaleCatalog;
@@ -4608,7 +4634,7 @@ pub const Runtime = struct {
                     self.historyByteLimit() - self.projection_bytes,
                 );
                 self.projection_bytes += pinned_catalog.?.projected_bytes;
-                catalog_lease = authority.lease;
+                catalog_lease = binding.lease;
             },
             .loading => if (expected_skill_catalog_revision != null)
                 return error.CatalogLoading,
@@ -4864,6 +4890,7 @@ pub const Runtime = struct {
         errdefer if (skill) |value| self.agent_runtime.releaseSkillRestoreInputs(value) catch {};
         if (original.skill) |captured| {
             const catalog = facts.catalog orelse return error.CatalogUnavailable;
+            try self.bindSkillWorkspace(facts.workspace_id);
             const ids = try self.skill.restoreCeiling(self.allocator, facts.workspace_id, facts.workspace_epoch, catalog);
             defer self.allocator.free(ids);
             skill = try self.agent_runtime.narrowSkillRestoreInputs(captured, .{ .granted_skill_ids = ids });
@@ -7607,7 +7634,7 @@ pub const Runtime = struct {
             mcp_runtime.Capabilities{ .management = false, .host = .{} };
         writer.writeByte('{') catch return error.SnapshotTooLarge;
         if (include_revision) writer.print("\"revision\":\"{d}\",", .{self.revision}) catch return error.SnapshotTooLarge;
-        writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
+        writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"composerSkillVersion\":\"{d}\",\"managementSkillVersion\":\"{d}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
             task_persistence_ready,
             @tagName(self.task_persistence_health),
             self.taskHistoryRecoveryAvailable(),
@@ -7622,6 +7649,8 @@ pub const Runtime = struct {
             background_schedule_wake,
             self.skill.managementHealth() == .ready,
             @tagName(self.skill.managementHealth()),
+            self.skillReaderVersion(.composer),
+            self.skillReaderVersion(.management),
             self.custom_provider_capabilities.management,
             self.custom_provider_capabilities.secret_capture,
             self.custom_provider_capabilities.model_test,
@@ -8877,7 +8906,6 @@ pub const Runtime = struct {
     fn restoreTaskState(self: *Runtime, recovered: *task_persistence.RecoveredState) Error!void {
         std.debug.assert(self.workspace.historyCount() == 0);
         std.debug.assert(self.task_runtime.taskCount() == 0);
-        try self.skill.reserveWorkspaceCapacity(recovered.value.workspaces.len);
         // Defaults are a preference, not history; an unreadable value falls
         // back instead of discarding every restorable record.
         const defaults = task_persistence.recoveredDefaults(recovered.value);
@@ -8888,9 +8916,6 @@ pub const Runtime = struct {
         for (recovered.preserved.retained) |record|
             try self.task_runtime.retainRecord(record);
         for (recovered.value.workspaces, 0..) |workspace, frame_index| {
-            const skill_root = try self.allocator.dupe(u8, workspace.canonical_root);
-            var skill_root_owned = true;
-            defer if (skill_root_owned) self.allocator.free(skill_root);
             const kind = task_persistence.parseEnum(WorkspaceKind, workspace.kind) orelse {
                 recovered.dropped_workspaces += 1;
                 try self.retainRestoredWorkspace(recovered, frame_index);
@@ -8913,15 +8938,8 @@ pub const Runtime = struct {
                     continue;
                 },
             };
-            const restored = self.workspace.facts(workspace.id) orelse unreachable;
-            self.skill.registerWorkspaceOwned(.{
-                .id = restored.id,
-                .epoch = restored.epoch,
-                .catalog_authorized = workspaceSkillCatalogAuthorized(restored),
-                .personal_only = restored.kind == .automatic,
-                .canonical_root = skill_root,
-            }, self.skillProjectionBudget());
-            skill_root_owned = false;
+            if (kind == .automatic or self.skill.hasWorkspaceAssets(workspace.id))
+                try self.bindSkillWorkspace(workspace.id);
         }
         recovered.dropped_tasks += try self.task_runtime.restoreTasks(
             recovered.value.tasks,
@@ -9596,7 +9614,6 @@ pub const Runtime = struct {
     }
 
     fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
-        try self.skill.reserveWorkspaceCapacity(self.workspace.historyCount() + 1);
         const had_root = self.workspace.automaticRootAvailable();
         var preparation = self.workspace.prepareAutomatic(
             "",
@@ -9613,15 +9630,8 @@ pub const Runtime = struct {
             );
         };
         const workspace = self.workspace.preparedAutomaticFacts(&preparation);
-        const skill_root = try self.allocator.dupe(u8, workspace.canonical_root);
-        errdefer self.allocator.free(skill_root);
-        self.skill.registerWorkspaceOwned(.{
-            .id = workspace.id,
-            .epoch = workspace.epoch,
-            .catalog_authorized = workspaceSkillCatalogAuthorized(workspace),
-            .personal_only = workspace.kind == .automatic,
-            .canonical_root = skill_root,
-        }, self.skillProjectionBudget());
+        if (try self.workspaceListBytes() > self.limits.max_workspace_list_bytes) return error.WorkspaceDirectoryCapacity;
+        try self.bindSkillWorkspace(workspace.id);
         return .{ .workspace = preparation };
     }
 
@@ -9658,7 +9668,8 @@ pub const Runtime = struct {
         scope: skill_runtime.ManagementScope,
     ) Error!void {
         self.syncLifecycle();
-        return self.checkSkillMutationAuthority(scope);
+        try self.checkSkillMutationAuthority(scope);
+        if (scope == .project) try self.bindSkillWorkspace(scope.project.workspace_id);
     }
 
     fn skillRetryAvailable(context: *const anyopaque, install_id: skill_runtime.InstallId) bool {
@@ -9704,6 +9715,7 @@ pub const Runtime = struct {
                 if (workspace.kind != .manual or !workspace.visible or
                     workspace.authorization != .available)
                     return error.WorkspaceUnavailable;
+                try self.bindSkillWorkspace(project.workspace_id);
             },
         }
     }
@@ -9712,6 +9724,10 @@ pub const Runtime = struct {
         self: *Runtime,
         scope: skill_runtime.ManagementScope,
     ) void {
+        if (scope == .project) {
+            if (!self.skill.needsWorkspaceRecovery(scope.project.workspace_id)) return;
+            self.bindSkillWorkspace(scope.project.workspace_id) catch return;
+        }
         self.checkSkillMutationAuthority(scope) catch return;
         const previous_health = self.skill.managementHealth();
         self.skill.recoverTransactionsForScopeNoFail(
@@ -9746,7 +9762,7 @@ pub const Runtime = struct {
             };
             if (self.workspace.applyRemovalState(workspace.id, state)) {
                 const updated = self.workspace.facts(workspace.id) orelse unreachable;
-                self.skill.setWorkspaceCatalogAuthorized(updated.id, updated.epoch, workspaceSkillCatalogAuthorized(updated), self.skillProjectionBudget()) catch unreachable;
+                self.updateBoundSkillWorkspace(updated);
                 changed = true;
             }
         }
@@ -12057,10 +12073,6 @@ fn takeActivityOrder(run: *TestRunRecord) u64 {
     return result;
 }
 
-fn workspaceRecordCapacity(limits: Limits) ?usize {
-    return std.math.add(usize, limits.max_manual_directories, std.math.mul(usize, limits.max_tasks, 2) catch return null) catch null;
-}
-
 fn accountFileChangeSnapshotTier(
     total: *usize,
     remaining_slots: *usize,
@@ -12147,34 +12159,6 @@ fn fileChangeSnapshotAdditionalBytes(limits: Limits) ?usize {
     return total;
 }
 
-// Management can show every managed install AND every unassociated runtime
-// winner. Catalog fields are serialized again in these rows; source settings
-// and root checks are additional bounded structure, never Task catalog data.
-fn skillManagementAdditionalSnapshotBytes(limits: Limits) ?usize {
-    const scopes = std.math.add(usize, limits.max_manual_directories, 1) catch return null;
-    const catalog_text = std.math.mul(usize, scopes, limits.max_catalog_projection_bytes) catch return null;
-    const text = std.math.mul(usize, @min(catalog_text, limits.max_projection_bytes), json_string_expansion) catch return null;
-    const arguments = std.math.mul(usize, limits.max_skill_arguments, catalog_argument_snapshot_overhead) catch return null;
-    const asset_structure = std.math.add(usize, skill_asset_snapshot_overhead, arguments) catch return null;
-    const rows = std.math.mul(usize, scopes, limits.max_catalog_skills) catch return null;
-    const structure = std.math.mul(usize, rows, asset_structure) catch return null;
-    // Each exact source/invocation issue associates with at most one asset in
-    // its context; the catalog's issue array itself is budgeted separately.
-    const issues = std.math.mul(usize, scopes, limits.max_catalog_issues) catch return null;
-    const issue_codes = std.math.mul(usize, issues, 32) catch return null;
-    const discovery = std.math.mul(usize, scopes, skill_source_discovery_snapshot_bytes) catch return null;
-    // An unmatched managed install uses its untracked inventory target entry
-    // for both invocationName and displayName, independently of catalog text.
-    const target_text_per_asset = skill_snapshot_structure.managed_target_text;
-    const target_text = std.math.mul(usize, limits.max_skill_assets, target_text_per_asset) catch return null;
-    var total = std.math.add(usize, text, structure) catch return null;
-    total = std.math.add(usize, total, target_text) catch return null;
-    total = std.math.add(usize, total, issue_codes) catch return null;
-    total = std.math.add(usize, total, discovery) catch return null;
-    total = std.math.add(usize, total, skill_snapshot_structure.import_operation) catch return null;
-    return total;
-}
-
 fn pendingUiSnapshotBytes(limits: Limits) ?usize {
     return std.math.add(usize, limits.max_pending_ui_json_bytes, pending_ui_snapshot_overhead) catch null;
 }
@@ -12212,16 +12196,6 @@ fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
             json_string_expansion,
         ) catch return null,
     ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_skill_assets,
-            skill_asset_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, skillManagementAdditionalSnapshotBytes(limits) orelse return null) catch return null;
     total = std.math.add(usize, total, root_snapshot_overhead) catch return null;
     total = std.math.add(
         usize,
@@ -12245,15 +12219,7 @@ fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
     ) catch return null;
     total = std.math.add(usize, total, custom_provider_snapshot_overhead) catch
         return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            workspaceRecordCapacity(limits) orelse return null,
-            workspace_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
+    total = std.math.add(usize, total, limits.max_workspace_list_bytes) catch return null;
     total = std.math.add(
         usize,
         total,
@@ -12294,22 +12260,12 @@ fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
             ) catch return null,
         ) catch return null,
     ) catch return null;
-    const workspace_and_task_catalogs = std.math.add(
-        usize,
-        limits.max_manual_directories,
-        limits.max_tasks,
-    ) catch return null;
-    const catalog_copies = std.math.add(
-        usize,
-        workspace_and_task_catalogs,
-        1,
-    ) catch return null;
     total = std.math.add(
         usize,
         total,
         std.math.mul(
             usize,
-            catalog_copies,
+            limits.max_tasks,
             catalog_structure,
         ) catch return null,
     ) catch return null;
@@ -12411,7 +12367,7 @@ fn testLimits() Limits {
 fn testTaskPersistenceLimits() task_persistence.Limits {
     const limits = testLimits();
     return .{
-        .max_workspaces = workspaceRecordCapacity(limits).?,
+        .max_workspaces = std.math.maxInt(u32),
         .max_tasks = limits.max_tasks,
         .max_runs_per_task = limits.max_runs_per_task,
         .max_compacts_per_task = limits.max_compacts_per_task,
@@ -12602,7 +12558,7 @@ fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: C
         .display_name_len = "metawork-test".len,
         .recent_order = 1,
     });
-    control.skill.registerWorkspaceOwned(.{
+    try control.skill.registerWorkspaceOwned(.{
         .id = 1,
         .epoch = 1,
         .catalog_authorized = true,
@@ -13509,7 +13465,6 @@ test "Workspace registry owns empty selection recent use authorization and capac
         std.testing.io,
         test_agent_port,
         .{
-            .max_manual_directories = 2,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -13565,6 +13520,7 @@ test "Workspace registry owns empty selection recent use authorization and capac
         error.WorkspaceCapacity,
         control.copyWorkspaceProjections(&no_space),
     );
+    control.limits.max_workspace_list_bytes = try control.workspaceListBytes();
     try std.testing.expectError(
         error.WorkspaceDirectoryCapacity,
         control.openWorkspace(.{
@@ -13572,6 +13528,43 @@ test "Workspace registry owns empty selection recent use authorization and capac
             .trust = .{ .temporary = root_path },
         }),
     );
+}
+
+test "manual registration grows with encoded directory bytes and keeps dormant Skills unallocated" {
+    const a = std.testing.allocator;
+    var control = try Runtime.init(a, std.testing.io, test_agent_port, .{}, .{});
+    defer control.deinit();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const output = try a.alloc(u8, view_cache.blockByteLimit(.workspaces));
+    defer a.free(output);
+    var previous_bytes: usize = 0;
+    for (0..501) |count| {
+        if (count > 0) {
+            var name_buffer: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "directory-{d:0>4}", .{count});
+            try temp.dir.createDir(std.testing.io, name, .default_dir);
+            const path = try temp.dir.realPathFileAlloc(std.testing.io, name, a);
+            defer a.free(path);
+            const id = try control.openWorkspace(.{ .workspace_root = path, .intent = .directory, .trust = .explicitly_trusted });
+            try std.testing.expectEqual(count, id);
+            try std.testing.expect(!control.skill.hasWorkspace(id));
+        }
+        if (count == 0 or count == 32 or count == 200 or count == 500) {
+            const bytes = try control.writeViewFixture(output, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+            defer parsed.deinit();
+            const list = parsed.value.object.get("workspaces").?.array.items;
+            try std.testing.expectEqual(count, list.len);
+            const list_bytes = try control.workspaceListBytes();
+            try std.testing.expect(list_bytes > previous_bytes);
+            const encoded_list = try std.json.Stringify.valueAlloc(a, parsed.value.object.get("workspaces").?, .{});
+            defer a.free(encoded_list);
+            try std.testing.expectEqual(encoded_list.len, list_bytes);
+            previous_bytes = list_bytes;
+            std.debug.print("directories={d} snapshot={d} workspaces={d} rootBytes={d}\n", .{ count, bytes.len, list_bytes, if (count == 0) 0 else list[0].object.get("canonicalRoot").?.string.len });
+        }
+    }
 }
 
 test "Workspace upsert unknown outcome stays usable and heals on retry" {
@@ -20045,12 +20038,6 @@ test "Runtime snapshot budget includes JSON escaping and structural overhead" {
     const worst_case = admittedSnapshotBudgetBytes(limits).?;
     try std.testing.expect(worst_case <= limits.max_snapshot_bytes);
     try std.testing.expect(worst_case > 1024 * 1024);
-    const additional_skill_bytes = skillManagementAdditionalSnapshotBytes(limits).?;
-    try std.testing.expect(additional_skill_bytes >= (limits.max_manual_directories + 1) * limits.max_catalog_skills * skill_asset_snapshot_overhead);
-    try std.testing.expect(additional_skill_bytes >= @min((limits.max_manual_directories + 1) * limits.max_catalog_projection_bytes, limits.max_projection_bytes) * json_string_expansion);
-    var exhausted_skill_limits = limits;
-    exhausted_skill_limits.max_manual_directories = std.math.maxInt(usize);
-    try std.testing.expectEqual(@as(?usize, null), skillManagementAdditionalSnapshotBytes(exhausted_skill_limits));
     try std.testing.expectEqual(@as(usize, 1536 * 1024), limits.max_projection_bytes);
     try std.testing.expectEqual(@as(usize, 16), limits.max_runs_per_task);
     const file_change_budget = fileChangeSnapshotAdditionalBytes(limits).?;
@@ -20135,7 +20122,7 @@ fn maximumProjectionFixtureWithTools(control: *Runtime, tool_inputs: bool, limit
             "/maximum-task-{d}",
             .{task_index + 1},
         );
-        const manual = task_index < limits.max_manual_directories;
+        const manual = task_index % 2 == 0;
         product_workspace.testing.installOwned(&control.workspace, task_index, .{
             .id = @intCast(task_index + 1),
             .kind = if (manual) .manual else .automatic,
@@ -20148,7 +20135,7 @@ fn maximumProjectionFixtureWithTools(control: *Runtime, tool_inputs: bool, limit
             .display_name_len = "maximum".len,
             .recent_order = if (manual) @intCast(task_index + 1) else 0,
         });
-        control.skill.registerWorkspaceOwned(.{
+        try control.skill.registerWorkspaceOwned(.{
             .id = @intCast(task_index + 1),
             .epoch = 1,
             .catalog_authorized = true,
@@ -23625,7 +23612,7 @@ test "Tool slots grow while a snapshot read and a file preview are in flight" {
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
     // The preview fixture's Workspace also needs a catalog to be projected.
-    control.skill.registerWorkspaceOwned(.{
+    try control.skill.registerWorkspaceOwned(.{
         .id = 2,
         .epoch = control.workspace.facts(2).?.epoch,
         .catalog_authorized = true,
@@ -27505,7 +27492,6 @@ test "history allowance admits more than sixteen Runs beyond the old shared proj
 test "directory selection at capacity preserves entry intent until successful creation or explicit add" {
     var control = try testRuntime();
     defer control.deinit();
-    control.workspace.max_directories = 2;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -27561,7 +27547,6 @@ test "Task project membership is last-writer-wins and keeps execution and hidden
 test "revoking a project directory releases directory quota without projecting its retained identity" {
     var control = try testRuntime();
     defer control.deinit();
-    control.workspace.max_directories = 2;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     try temporary.dir.createDir(std.testing.io, "p", .default_dir);
@@ -27573,6 +27558,7 @@ test "revoking a project directory releases directory quota without projecting i
     const project = try control.openWorkspace(.{ .workspace_root = project_root, .trust = .explicitly_trusted });
     try control.setTaskProject(3, project);
     const other_input: TaskCreateInput = .{ .workspace_root = other_root, .intent = .directory, .trust = .explicitly_trusted };
+    control.limits.max_workspace_list_bytes = try control.workspaceListBytes() + 1;
     try std.testing.expectError(error.WorkspaceDirectoryCapacity, control.openWorkspace(other_input));
     try control.removeWorkspaceAtEpoch(project, control.workspace.facts(project).?.epoch);
     const other = try control.openWorkspace(other_input);

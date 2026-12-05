@@ -145,7 +145,6 @@ pub const Storage = struct {
 pub const Error = StorageError || error{
     InvalidWorkspace,
     WorkspaceNotTrusted,
-    WorkspaceDirectoryCapacity,
     WorkspaceIdentityExhausted,
     WorkspaceIdentityUntrusted,
     WorkspaceOrderExhausted,
@@ -296,8 +295,6 @@ pub const Runtime = struct {
     io: std.Io,
     records: []?Record,
     pending_automatic: []?automatic_root.Allocation,
-    max_directories: usize,
-    max_automatic: usize,
     max_workspace_bytes: usize,
     automatic_allocator: ?automatic_root.Allocator,
     automatic_root_configuration: root_configuration.Runtime,
@@ -309,8 +306,7 @@ pub const Runtime = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
-        max_directories: usize,
-        max_automatic: usize,
+        initial_capacity: usize,
         max_workspace_bytes: usize,
         automatic_root_inputs: AutomaticRootInputs,
     ) Error!Runtime {
@@ -336,20 +332,16 @@ pub const Runtime = struct {
         else
             try root_configuration.Runtime.bootstrap(allocator, automatic_root_inputs.store);
         errdefer configuration.deinit();
-        const capacity = std.math.add(usize, max_directories, std.math.mul(usize, max_automatic, 2) catch return error.ProjectionCapacity) catch
-            return error.ProjectionCapacity;
-        const records = try allocator.alloc(?Record, capacity);
+        const records = try allocator.alloc(?Record, initial_capacity);
         errdefer allocator.free(records);
         @memset(records, null);
-        const pending_automatic = try allocator.alloc(?automatic_root.Allocation, capacity);
+        const pending_automatic = try allocator.alloc(?automatic_root.Allocation, initial_capacity);
         @memset(pending_automatic, null);
         var runtime: Runtime = .{
             .allocator = allocator,
             .io = io,
             .records = records,
             .pending_automatic = pending_automatic,
-            .max_directories = max_directories,
-            .max_automatic = max_automatic,
             .max_workspace_bytes = max_workspace_bytes,
             .automatic_allocator = null,
             .automatic_root_configuration = configuration,
@@ -602,15 +594,6 @@ pub const Runtime = struct {
         return result;
     }
 
-    fn directoryCapacityAvailable(self: *const Runtime) bool {
-        var used: usize = 0;
-        for (self.records) |entry| {
-            const record = entry orelse continue;
-            if (record.kind == .manual and record.visible) used += 1;
-        }
-        return used < self.max_directories;
-    }
-
     pub fn automaticCapacityAvailable(self: *const Runtime) bool {
         return self.next_id != std.math.maxInt(u64);
     }
@@ -817,7 +800,6 @@ pub const Runtime = struct {
             if (record.kind == .automatic) return error.InvalidWorkspace;
             if (record.authorization == .removing)
                 return error.WorkspaceRemovalInProgress;
-            if (!record.visible and !self.directoryCapacityAvailable()) return error.WorkspaceDirectoryCapacity;
             const reopening_removed = !record.visible;
             if (reopening_removed and record.epoch == std.math.maxInt(u64))
                 return error.WorkspaceEpochExhausted;
@@ -870,7 +852,6 @@ pub const Runtime = struct {
                 if (slot) |index| self.records[index] = replaced;
             }
         }
-        if (!self.directoryCapacityAvailable()) return error.WorkspaceDirectoryCapacity;
         if (slot == null) slot = findEmpty(self.records);
         const target = slot orelse try self.reserveSlot();
         if (!authority.allocation_allowed) return error.WorkspaceIdentityUntrusted;
@@ -1598,8 +1579,7 @@ test "automatic root candidate conflicts preserve old records and allow ancestor
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        1,
-        1,
+        4,
         1024,
         .{},
     );
@@ -1668,8 +1648,7 @@ test "automatic root replacement affects only new allocations and old automatic 
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        1,
-        2,
+        4,
         std.Io.Dir.max_path_bytes,
         .{ .testing_root = &root_a },
     );
@@ -1742,8 +1721,7 @@ test "automatic Workspace preparation owns capacity and settles its private allo
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        0,
-        1,
+        4,
         std.Io.Dir.max_path_bytes,
         .{ .testing_root = &root },
     );
@@ -1806,8 +1784,7 @@ test "typed authorities invalidate stale Workspace consumers" {
     var runtime = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
-        1,
-        1,
+        4,
         1024,
         .{},
     );

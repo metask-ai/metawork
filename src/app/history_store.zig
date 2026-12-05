@@ -1244,10 +1244,10 @@ test "SQLite history exceeding the old store size commits and survives restart" 
     try std.testing.expectEqualDeep(candidate.value, restored.value);
 }
 
-test "SQLite history projects all legacy directories above the registration quota" {
+test "SQLite history restores legacy directories and admits another directory" {
     const a = std.testing.allocator;
     const limits: product.Limits = .{};
-    const directory_count = limits.max_manual_directories + 1;
+    const directory_count = 201;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
@@ -1303,7 +1303,7 @@ test "SQLite history projects all legacy directories above the registration quot
         try std.testing.expectEqual(id == 1, entry.object.get("projectEntry").?.bool);
         try std.testing.expectEqualStrings("available", entry.object.get("authorization").?.string);
     }
-    try std.testing.expectError(error.WorkspaceDirectoryCapacity, control.openWorkspace(.{ .workspace_root = root, .intent = .directory, .trust = .explicitly_trusted }));
+    _ = try control.openWorkspace(.{ .workspace_root = root, .intent = .directory, .trust = .explicitly_trusted });
 }
 
 test "SQLite history newer schema cannot be replaced through recovery" {

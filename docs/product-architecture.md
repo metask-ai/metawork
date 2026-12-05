@@ -143,7 +143,7 @@ Workspace 是 Product Control-owned 产品对象；产品语义和用户操作�
 
 Manual Workspace 的项目入口状态由 Workspace owner 独立持有，并进入 Product history；它不具有执行授权语义。入口使用正向 `project_entry`，满足有入口必有目录登记；已登记目录可以没有入口。目录登记与显式添加项目共用 canonical identity，但目录选择不建立或恢复入口。移除入口不改变 Workspace epoch、授权或 Task/Session；撤销目录授权则沿实际 Workspace 收口 Session，成功时在同一次状态转换中移除登记与入口，失败保持当时有效状态。未登记 Manual record 不投影，引用只保护 Host 内的稳定身份。
 
-Task owner 独立持有 nullable `project_id`，非空时引用 Manual record，实际执行、目录 Skill、权限和恢复继续使用 `workspace_id`。整理按主线程接纳顺序后写生效，不改执行绑定、排序或完成提醒；入口移除、目录撤销和归档都保留归属。创建在同一 Task candidate 中同时建立归属与实际 Workspace。按工作目录建立项目的请求校验 Workspace authority，并由 Workspace owner 复用或建立入口；新增入口与 Task 进入同一历史候选，创建回滚时一并撤下新增入口。归属变化先登记 history dirty，再进入普通 best-effort 提交，后台旧候选只能收口自身操作，后续提交从当前 Task 重建。Workspace 退休必须同时检查 Task 的实际目录与项目引用，不能因记录未投影而复用其身份。新增 Manual 目录受登记额度约束，保留的身份继续受实际存储与资源约束。升级保留超出当前额度的合法登记，达到额度时拒绝新的登记，撤销已有目录可释放名额。准入额度用于估算新建记录所需的内部预算，恢复后的 Snapshot 按实编码并检查各区块的字节上限。
+Task owner 独立持有 nullable `project_id`，非空时引用 Manual record，实际执行、目录 Skill、权限和恢复继续使用 `workspace_id`。整理按主线程接纳顺序后写生效，不改执行绑定、排序或完成提醒；入口移除、目录撤销和归档都保留归属。创建在同一 Task candidate 中同时建立归属与实际 Workspace。按工作目录建立项目的请求校验 Workspace authority，并由 Workspace owner 复用或建立入口；新增入口与 Task 进入同一历史候选，创建回滚时一并撤下新增入口。归属变化先登记 history dirty，再进入普通 best-effort 提交，后台旧候选只能收口自身操作，后续提交从当前 Task 重建。Workspace 退休必须同时检查 Task 的实际目录与项目引用，不能因记录未投影而复用其身份。Manual 目录登记在持久化前按快照编码器计量整个 workspaces 块，包含本次新增或恢复可见的摘要。超出区块字节上限时回滚本次登记。已有目录、项目关系和 Task 继续可用。
 
 Manual Workspace 与 Automatic Workspace 共用一个 registry 和 Task 引用关系，`kind` 在 record 生命周期内不可改变。Manual intent 必须重新校验 Workspace identity、epoch 与 authorization；Automatic intent 必须取得 Workspace Runtime 当前已安装的 automatic-root capability。Renderer 不提交物理路径、automatic root 或目录授权 token。已严格恢复的可见 Manual record 保留用户先前的目录选择：Workspace owner 重新解析精确 canonical root 并打开目录验证实际可用性，成功恢复为 available，失败保留 record 为不可用供重新选择；不把重启本身视为撤销选择，不恢复已移除记录的可见性、不改变 epoch，也不接受路径已重定向的目录。此检查不代表后续文件访问永久成功，执行仍遵循既有准入和实际 I/O 结果。
 
@@ -234,7 +234,7 @@ Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + 
 
 Product Skill aggregate 拥有本地资产 inventory、management transaction、enablement policy、Workspace catalog authority 与其持久化健康。Agent 拥有 AgentCore catalog acquisition、opaque lease 与运行时 catalog identity；Application 只注入 FileStore、受限文件能力、原生 picker 和经过验证的内置 Skill 根。Product Control 负责 Workspace/Task authority、shared Executor admission、全局 revision 与完整 snapshot，不读取 Skill 内部 state 或拼装物理路径。
 
-Manual Workspace 登记和启动恢复只建立目录身份与授权记录。工作台快照的目录行只承担摘要展示。Composer 或管理页选中一个范围时，Control 使用该范围的 CatalogJob 在共享 Executor 上取得结果。同一范围和查询代的消费者共用一次扫描。最后一个消费者离开时释放 current snapshot 与 Agent lease，再次进入从 loading 开始。Run 准备和资产验证可以独立持有该范围至操作收口。Task 已绑定的执行快照依其自身生命周期释放。目录登记额度仍沿用现行容量规则。
+Manual Workspace 登记和启动恢复只建立目录身份与授权记录。工作台快照的目录行只承担摘要展示。Composer 或管理页选中一个范围时，Control 使用该范围的 CatalogJob 在共享 Executor 上取得结果。同一范围和查询代的消费者共用一次扫描。最后一个消费者离开时释放 current snapshot 与 Agent lease，再次进入从 loading 开始。Run 准备和资产验证可以独立持有该范围至操作收口。Task 已绑定的执行快照依其自身生命周期释放。启用设置按目录身份保存，读写均以文件的实际编码字节为界。
 
 本地导入准备由 Skill aggregate 有界持有一份：来源 locator、解析后的唯一 root、源摘要、元数据、目标 scope/epoch、目标 inventory identity 与实际内容摘要，以及单调 revision。准备、改选目标和放弃均不修改 canonical 文件或 durable inventory；准备允许已有 Task 运行，只投影正式提交的当前 blocker。改选 scope 必须复核来源并重新观察目标，产生新 revision；提交仅接受该 revision 与明确的 create、managed update 或未登记目录替换确认。managed update 保留 install identity，不能通过同名重新安装建立第二条记录。
 

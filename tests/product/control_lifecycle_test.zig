@@ -6593,9 +6593,21 @@ test "scoped Skill readers share a cold query and release the last catalog lease
     try std.testing.expect(std.mem.indexOf(u8, cold, "\"availability\":\"loading\"") != null);
     _ = try workbench.readSkillScope(.management, scope, &out);
     _ = try workbench.readSkillScope(.composer, scope, &out);
+    const Version = struct {
+        fn read(control: *product_control.Runtime, storage: []u8) !u64 {
+            const bytes = try control.writeViewFixture(storage, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const capabilities = parsed.value.object.get("context").?.object.get("capabilities").?;
+            return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
+        }
+    };
+    const loading_version = try Version.read(&workbench, &out);
     probe.hold_queries.store(false, .release);
     try settleWorkspaceSkillQueries(&workbench, workspace_id);
     try probe.expectQueries(1);
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
     const ready = (try workbench.selectSkillScope(.composer, scope)).?;
     try std.testing.expect(ready.skills.len > 0);
     _ = try workbench.selectSkillScope(.composer, null);

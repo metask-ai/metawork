@@ -55,8 +55,6 @@ pub const Configuration = struct {
 
 pub const Limits = struct {
     max_assets: usize,
-    max_workspaces: usize,
-    max_policy_keys: usize,
     max_policy_key_bytes: usize,
 };
 
@@ -417,8 +415,6 @@ pub const State = struct {
         } else null;
         errdefer if (staging_root) |root| allocator.free(root);
         const enablement_limits: enablement.Limits = .{
-            .max_workspaces = limits.max_workspaces,
-            .max_policy_keys = limits.max_policy_keys,
             .max_policy_key_bytes = limits.max_policy_key_bytes,
         };
         var enablement_health: EnablementHealth =
@@ -515,8 +511,6 @@ test "undecodable persisted Skill records are abandoned without recovery" {
         },
     }, .{
         .max_assets = 4,
-        .max_workspaces = 4,
-        .max_policy_keys = 4,
         .max_policy_key_bytes = 64,
     });
     defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
@@ -543,8 +537,6 @@ test "undecodable persisted Skill records are abandoned without recovery" {
         std.testing.allocator,
         enablement_bytes,
         .{
-            .max_workspaces = 4,
-            .max_policy_keys = 4,
             .max_policy_key_bytes = 64,
         },
     );
@@ -572,8 +564,6 @@ test "failed abandoned management replacement remains corrupt" {
         },
     }, .{
         .max_assets = 4,
-        .max_workspaces = 4,
-        .max_policy_keys = 4,
         .max_policy_key_bytes = 64,
     });
     defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });

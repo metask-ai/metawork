@@ -1784,6 +1784,8 @@ export type WorkbenchSnapshot = {
     scheduledTaskRecoveryAvailable: boolean;
     backgroundScheduleWake: boolean;
     localSkillManagement: boolean;
+    composerSkillVersion: string;
+    managementSkillVersion: string;
     skillManagementHealth:
       | "unavailable"
       | "ready"
