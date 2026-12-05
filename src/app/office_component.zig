@@ -38,7 +38,7 @@ pub const Coordinator = struct {
         var self = Coordinator{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .transport = transport, .log_sink = sink, .cancellation = .{ .io = io }, .view = .{ .version = spec.version, .python = spec.python, .bytes = spec.bytes, .installedBytes = spec.installedBytes } };
         if (try self.tryInstallLock()) |lock| {
             defer lock.close(io);
-            try self.recover();
+            try self.recover(true);
         } else {
             self.observe_owner = true;
             self.view.phase = .verifying;
@@ -58,8 +58,9 @@ pub const Coordinator = struct {
         defer self.mutex.unlock(self.io);
         if (self.unchecked != null or self.observe_owner) {
             self.unchecked = null;
+            const deferred_startup = self.observe_owner;
             self.observe_owner = false;
-            self.thread = std.Thread.spawn(.{}, checkInstalled, .{self}) catch null;
+            self.thread = std.Thread.spawn(.{}, checkInstalled, .{ self, deferred_startup }) catch null;
             if (self.thread == null) self.transition(.failed, .storage);
         }
         var view = self.view;
@@ -107,7 +108,8 @@ pub const Coordinator = struct {
             .stage = phase,
             .elapsed_ms = if (self.started) |start| start.durationTo(.now(self.io, .awake)).toMilliseconds() else @as(i64, 0),
             .origin = if (reason) |why| @as(log.Origin, switch (why) {
-                .network, .checksum, .archive => .external_service,
+                .network, .archive => .external_service,
+                .checksum => if (phase == .repair_required) .environment else .external_service,
                 .no_space, .storage, .imports, .signature => .environment,
             }) else @as(?log.Origin, null),
             .reason = reason,
@@ -176,9 +178,9 @@ pub const Coordinator = struct {
         _ = std.fmt.hexToBytes(&hash, raw) catch return false;
         return true;
     }
-    fn recover(self: *Coordinator) !void {
+    fn recover(self: *Coordinator, startup: bool) !void {
         var buf: [128]u8 = undefined;
-        self.root.deleteTree(self.io, "staging") catch {};
+        if (startup) self.root.deleteTree(self.io, "staging") catch {};
         var active: ?Gen = if (self.root.readFile(self.io, "current", &buf)) |data| generation(data) orelse {
             self.transition(.repair_required, .storage);
             return; // Preserve generations until a repaired pointer is published.
@@ -200,6 +202,7 @@ pub const Coordinator = struct {
                 } else self.transition(.repair_required, .storage);
             } else |_| self.transition(.repair_required, .storage);
         }
+        if (!startup) return;
         var it = self.root.iterate();
         while (try it.next(self.io)) |entry| {
             const gen = generation(entry.name) orelse continue;
@@ -207,34 +210,61 @@ pub const Coordinator = struct {
             var d = self.root.openDir(self.io, &gen, .{ .follow_symlinks = false }) catch continue;
             var mark: [80]u8 = undefined;
             const owned = if (d.readFile(self.io, "owner.sha256", &mark)) |m| validMarker(m) else |_| false;
-            // A running interpreter owner holds a shared OS lock on in-use.
-            // An abandoned lease is released by the OS when the owner exits.
-            const retained = if (d.openFile(self.io, "in-use", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false })) |lease| blk: {
-                lease.close(self.io);
-                break :blk false;
-            } else |err| err != error.FileNotFound;
-            d.close(self.io);
-            if (owned and !retained) {
+            defer d.close(self.io);
+            if (!owned) continue;
+            // Keep any explicit lease through retirement. Ordinary Shell jobs
+            // launch the interpreter directly and are identified by its OS image.
+            const lease = d.openFile(self.io, "in-use", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => continue,
+            };
+            defer if (lease) |file| file.close(self.io);
+            if (self.interpreterIdle(d)) {
                 self.root.deleteTree(self.io, &gen) catch continue;
                 if (self.log_sink) |s| s.record(.info, .@"component.retired", .{ .component = log.literal("office-python"), .target = log.literal(model.target) });
             }
         }
     }
 
-    fn checkInstalled(self: *Coordinator) void {
-        self.inspectInstalled() catch |err| {
+    extern "c" fn metawork_office_generation_idle(directory: [*:0]const u8) bool;
+
+    fn interpreterIdle(self: *Coordinator, dir: Dir) bool {
+        switch (builtin.os.tag) {
+            .macos => {
+                const path = dir.realPathFileAlloc(self.io, ".", self.arena.child_allocator) catch return false;
+                defer self.arena.child_allocator.free(path);
+                return metawork_office_generation_idle(path);
+            },
+            .windows => {
+                // A mapped executable image refuses FILE_WRITE_DATA. Probe before
+                // recursive deletion, which could otherwise remove its libraries first.
+                for ([_][]const u8{ self.spec.executable, "python/pythonw.exe" }) |path| {
+                    const image = dir.openFile(self.io, path, .{ .mode = .write_only, .follow_symlinks = false }) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return false,
+                    };
+                    image.close(self.io);
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn checkInstalled(self: *Coordinator, deferred_startup: bool) void {
+        self.inspectInstalled(deferred_startup) catch |err| {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (err == error.Cancelled) self.transition(.cancelled, null) else self.transition(.repair_required, .checksum);
         };
     }
 
-    fn inspectInstalled(self: *Coordinator) !void {
+    fn inspectInstalled(self: *Coordinator, deferred_startup: bool) !void {
         const lock = try self.acquireInstallLock();
         defer lock.close(self.io);
         self.mutex.lockUncancelable(self.io);
         self.view.phase = .not_installed;
-        self.recover() catch {
+        self.recover(deferred_startup) catch {
             self.transition(.repair_required, .storage);
             self.mutex.unlock(self.io);
             return;
@@ -447,14 +477,14 @@ const Download = struct {
     }
 };
 
-const TestDownload = struct {
+pub const TestDownload = struct {
     archive: ?[]const u8 = null,
     reject: bool = false,
     pause: bool = false,
     full: bool = false,
     calls: usize = 0,
 
-    fn transport(self: *TestDownload) http.Transport {
+    pub fn transport(self: *TestDownload) http.Transport {
         return .{ .context = self, .download_fn = download, .perform_fn = unused };
     }
     fn unused(_: *anyopaque, _: http.Request, _: []u8, _: *http.Cancellation, _: *?updates.CheckDiagnostic) http.Error!http.Response {
@@ -565,9 +595,18 @@ test "Office component installs and repairs the real pinned runtime and collects
         try c.root.deleteFile(io, name);
     }
     {
-        var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+        var records: log.testing.Records = .{ .only = .@"component.state_changed" };
+        var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), records.sink());
         defer c.deinit();
         try awaitTest(&c);
+        try records.expect(0, .@"component.state_changed", .warn, .{
+            .stage = "repair_required",
+            .reason = "checksum",
+            .origin = "environment",
+            .version = version,
+            .component = "office-python",
+            .target = model.target,
+        });
         try std.testing.expectEqual(model.Phase.repair_required, c.snapshot().phase);
         try std.testing.expect(c.request(c.snapshot().revision, .repair));
         try awaitTest(&c);

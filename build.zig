@@ -125,7 +125,8 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{"Office component"},
     }));
-    b.step("test-office-component", "Exercise the Office component installation lifecycle").dependOn(&component_tests.step);
+    const component_test_step = b.step("test-office-component", "Exercise the Office component installation lifecycle");
+    component_test_step.dependOn(&component_tests.step);
     artifacts.tests.step.dependOn(&component_tests.step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
@@ -161,7 +162,24 @@ pub fn build(b: *std.Build) void {
         test_modules.app.linkFramework("AppKit", .{});
     }
     const lifecycle_fixture = createLifecycleFixture(b, test_modules, bundle.link_libc);
+    const office_host_module = b.createModule(.{
+        .root_source_file = b.path("src/app/office_component_test_host.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = true,
+    });
+    for ([_][]const u8{ "metawork_app_single_instance_compat", "metawork_product_office_component", "metawork_log_contract", "metawork_product_identity", "metawork_http_transport", "metawork_product_update", "office_component_manifest" }) |name|
+        office_host_module.addImport(name, existingImport(test_modules.app, name));
+    if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        office_host_module.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
+    }
+    const office_host = b.addExecutable(.{ .name = "office-component-test-host", .root_module = office_host_module });
+    b.step("build-office-component-test-host", "Build the isolated component acceptance host").dependOn(&b.addInstallArtifact(office_host, .{}).step);
     const office_pipeline_options = b.addOptions();
+    office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
     office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
@@ -173,6 +191,9 @@ pub fn build(b: *std.Build) void {
     });
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
+    const managed_shell_test = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-component-shell", .root_module = office_pipeline_cases, .filters = &.{"Office component production Bash"} }));
+    managed_shell_test.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    component_test_step.dependOn(&managed_shell_test.step);
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
     office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
@@ -3214,6 +3235,8 @@ fn wireAgentCore(
     app.addImport("app_execution_server", app_execution_server);
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_office_component", office_component);
+    if (target.result.os.tag == .macos)
+        app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
     const component_manifest: std.Build.LazyPath = if (b.graph.environ_map.get("METAWORK_OFFICE_COMPONENT_MANIFEST")) |path|
         .{ .cwd_relative = path }
     else

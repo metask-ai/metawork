@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { componentHost } from "../tests/fixtures/office_component_host.mjs";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
@@ -111,3 +114,72 @@ test("component wire rejects an external URL and an impossible progress count", 
   );
   assert.throws(() => decodeOfficeComponent({ ...initial, received: 2049 }));
 });
+
+test(
+  "clean Settings installs the published component through the native HTTPS transport",
+  {
+    skip: !process.env.METAWORK_OFFICE_COMPONENT_TEST_HOST,
+  },
+  async () => {
+    const data = mkdtempSync(join(tmpdir(), "office-settings-"));
+    const host = componentHost(
+      process.env.METAWORK_OFFICE_COMPONENT_TEST_HOST,
+      data,
+    );
+    let actions = 0;
+    let latest;
+    const client = {
+      async describeOfficeComponent() {
+        latest = decodeOfficeComponent(await host.request("snapshot"));
+        return latest;
+      },
+      async changeOfficeComponent(_generation, revision, action) {
+        actions++;
+        return host.request({ revision, action });
+      },
+    };
+    try {
+      const locale = "en-US";
+      render(
+        createElement(
+          I18nContext.Provider,
+          {
+            value: {
+              locale,
+              setLocale() {},
+              t: (id, values) => translate(locale, id, values),
+            },
+          },
+          createElement(OfficeComponentSettings, { client, generation: "1" }),
+        ),
+      );
+      const button = await screen.findByRole("button", {
+        name: "Download and install",
+      });
+      assert.equal(latest.phase, "not_installed");
+      assert.equal(actions, 0);
+      fireEvent.click(button);
+      await waitFor(
+        () => assert.ok(["ready", "failed"].includes(latest.phase)),
+        { timeout: 120000 },
+      );
+      const published = existsSync(
+        join(data, "components", "office-python", "current"),
+      );
+      assert.equal(actions, 1);
+      assert.equal(published, latest.phase === "ready");
+      assert.equal(
+        latest.phase,
+        "ready",
+        `${screen.getByRole("status").textContent}; received ${latest.received}/${latest.bytes} B; current=${published}`,
+      );
+    } finally {
+      cleanup();
+      try {
+        await host.close();
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    }
+  },
+);
