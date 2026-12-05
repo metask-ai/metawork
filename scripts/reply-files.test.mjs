@@ -1745,11 +1745,11 @@ test("the files of a reply follow its last output and come before what supplemen
   });
   const plan = (value) =>
     deriveTaskReadingPlan({ id: "3", runs: [value], inputSubmissions: [] })
-      .runs[0].entries;
+      .runs[0].flow;
   const entries = plan(run());
   assert.deepEqual(
     entries.map((entry) => entry.kind),
-    ["assistant", "image", "files", "supplement"],
+    ["fold", "assistant", "image", "files", "supplement"],
   );
   assert.deepEqual(
     entries.find((entry) => entry.kind === "files").outputs.map((o) => o.id),

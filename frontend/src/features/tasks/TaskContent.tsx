@@ -1533,7 +1533,7 @@ const RunExchange = memo(function RunExchange({
   nowUnixMs,
   followDeferredOutput,
 }: RunExchangeProps) {
-  const { run, presentation, entries: readingFlow, showRoot } = plan;
+  const { run, presentation, flow: readingFlow, showRoot } = plan;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -1594,10 +1594,9 @@ const RunExchange = memo(function RunExchange({
       ? run.fileChanges.changes
       : null;
   const changeFoldId =
-    plan.flow.find((entry) => entry.kind === "fold" && entry.last)?.identity ??
-    plan.flow.find((entry) => entry.kind === "fold")?.identity ??
+    readingFlow.find((entry) => entry.kind === "fold")?.identity ??
     `run-changes:${run.id}`;
-  const hasChangeFold = plan.flow.some(
+  const hasChangeFold = readingFlow.some(
     (entry) => entry.identity === changeFoldId,
   );
   const changeSummary = visibleChanges && (
@@ -1850,18 +1849,15 @@ const RunExchange = memo(function RunExchange({
           >
             <Icon name="chevron" />
             <strong>
-              {t(entry.last ? "process.complete" : "process.process")}
+              {t(
+                run.phase === "completed"
+                  ? "process.complete"
+                  : "file_changes.title",
+              )}
             </strong>
-            {entry.last && run.elapsedMs != null && (
+            {run.phase === "completed" && run.elapsedMs != null && (
               <small>
                 {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
-              </small>
-            )}
-            {entry.count > 0 && (
-              <small>
-                {t(entry.count === 1 ? "process.step" : "process.steps", {
-                  n: entry.count,
-                })}
               </small>
             )}
           </button>
@@ -2080,14 +2076,14 @@ const RunExchange = memo(function RunExchange({
     ) : null;
   }
   const detailsBefore =
-    plan.flow.find(
+    readingFlow.find(
       (entry) =>
         entry.kind === "assistant" &&
         entry.parts.some(
           (part) =>
             part.disposition === "final" || part.disposition === "partial",
         ),
-    )?.identity ?? plan.flow[0]?.identity;
+    )?.identity ?? readingFlow[0]?.identity;
   return (
     <section className="ai-exchange" data-run-id={run.id}>
       {showRoot && renderRunInput(readingInputRun(run))}
@@ -2109,7 +2105,7 @@ const RunExchange = memo(function RunExchange({
                 formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
           </div>
         )}
-        {plan.flow.map((entry) => (
+        {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
             {visibleChanges &&
               !hasChangeFold &&
@@ -2118,8 +2114,6 @@ const RunExchange = memo(function RunExchange({
                 kind: "fold",
                 identity: changeFoldId,
                 entries: [],
-                count: 0,
-                last: run.phase === "completed",
               })}
             {renderEntry(entry)}
           </Fragment>

@@ -156,8 +156,10 @@ function runPlan(
   return {
     run,
     presentation,
-    entries,
-    flow: foldProcessEntries(entries, run),
+    flow:
+      run.phase === "completed"
+        ? completedReadingFlow(entries, boundary, run.id)
+        : entries,
     showRoot,
     submissions,
     local,
@@ -170,60 +172,82 @@ export type ProcessFold = {
   kind: "fold";
   identity: string;
   entries: RunReadingEntry[];
-  count: number;
-  last: boolean;
 };
 
-export function foldProcessEntries(
+function completedReadingFlow(
   entries: RunReadingEntry[],
-  run: RunView,
+  endOfActivity: number,
+  runId: string,
 ): (RunReadingEntry | ProcessFold)[] {
-  if (
-    run.phase !== "completed" ||
-    !entries.some((entry) => entry.kind === "group")
-  )
-    return entries;
-  const flow: (RunReadingEntry | ProcessFold)[] = [];
-  let fold: ProcessFold | undefined;
-  let lastFold: ProcessFold | undefined;
-  let beforeAnswer = true;
-  for (const entry of entries) {
-    if (
+  const answerIndex = entries.findIndex(
+    (entry) =>
       entry.kind === "assistant" &&
       entry.parts.some(
         (part) =>
           part.disposition === "final" || part.disposition === "partial",
-      )
-    )
-      beforeAnswer = false;
+      ),
+  );
+  let answer = entries[answerIndex];
+  const processEnd = answerIndex === -1 ? endOfActivity : answerIndex;
+  const fold: ProcessFold = {
+    kind: "fold",
+    identity: `fold:${runId}`,
+    entries: [],
+  };
+  const before: (RunReadingEntry | ProcessFold)[] = [];
+  const deliveries: RunReadingEntry[] = [];
+  const after: RunReadingEntry[] = [];
+  const collapseCommentary =
+    (answer?.kind === "assistant" && Boolean(answer.parts.at(-1)?.content)) ||
+    entries.some(
+      (entry, index) =>
+        entry.kind === "image" ||
+        entry.kind === "video" ||
+        (entry.kind === "files" && entry.outputs.length > 0) ||
+        (entry.kind === "group" && index < processEnd),
+    );
+
+  // The finished turn groups the work together without hiding user input or
+  // permission notices. Deliveries keep their preview identities as they move.
+  for (const [index, entry] of entries.entries()) {
     if (
-      beforeAnswer &&
-      (entry.kind === "group" || entry.kind === "assistant")
+      entry.kind === "image" ||
+      entry.kind === "video" ||
+      entry.kind === "files"
     ) {
-      if (!fold) {
-        fold = {
-          kind: "fold",
-          identity: "fold:" + entry.identity,
-          entries: [],
-          count: 0,
-          last: false,
-        };
-        flow.push(fold);
-        lastFold = fold;
+      deliveries.push(entry);
+    } else if (index < processEnd) {
+      if (
+        entry.kind === "group" ||
+        (entry.kind === "assistant" &&
+          collapseCommentary &&
+          entry.parts.some((part) => part.content.length > 0))
+      ) {
+        fold.entries.push(entry);
+      } else {
+        before.push(entry);
       }
-      fold.entries.push(entry);
-      if (entry.kind === "group")
-        fold.count += Object.values(entry.segment.tools).reduce(
-          (sum, n) => sum + n,
-          0,
-        );
-    } else {
-      fold = undefined;
-      flow.push(entry);
+    } else if (index !== answerIndex) {
+      after.push(entry);
     }
   }
-  if (lastFold) lastFold.last = true;
-  return flow;
+  if (answer?.kind === "assistant") {
+    const commentary = answer.parts.slice(0, -1);
+    if (
+      collapseCommentary &&
+      commentary.some((part) => part.content.length > 0)
+    ) {
+      fold.entries.push({
+        ...answer,
+        parts: commentary,
+        redacted: false,
+      });
+      answer = { ...answer, parts: answer.parts.slice(-1) };
+    }
+  }
+  if (fold.entries.length > 0) before.push(fold);
+  if (answer) before.push(answer);
+  return [...before, ...deliveries, ...after];
 }
 
 export type RunReadingPlan = ReturnType<typeof runPlan>;
