@@ -1228,3 +1228,17 @@ test "calendar selections reject empty duplicate unordered or invalid days" {
     const daily: Recurrence = .{ .calendar = .{ .start_at_unix_seconds = 1000, .timezone = .UTC, .frequency = .daily } };
     try std.testing.expectError(error.InvalidSchedule, daily.calendar.withDays(&.{1}));
 }
+
+test "bulk missed point counts match calendar selection across offset changes and sparse dates" {
+    for ([_]CalendarFrequency{ .hourly, .daily, .weekly, .monthly, .yearly }) |frequency| {
+        var rule: calendar.Rule = .{ .timezone = .@"Australia/Lord_Howe", .start_at_unix_seconds = 1_775_227_500, .frequency = frequency };
+        if (frequency == .weekly) rule = try rule.withDays(&.{ 2, 3, 7 });
+        if (frequency == .monthly) rule = try rule.withDays(&.{ 1, 29, 31 });
+        const first = (try rule.firstAtOrAfter(rule.start_at_unix_seconds)).?;
+        const latest = (try rule.lastAtOrBefore(first + 2 * 366 * 86400)).?;
+        var point = first;
+        var expected: u64 = 0;
+        while (point < latest) : (expected += 1) point = (try rule.firstAtOrAfter(point + 1)).?;
+        try std.testing.expectEqual(expected, rule.missedPoints(first, latest).?);
+    }
+}

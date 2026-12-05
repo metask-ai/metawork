@@ -1848,6 +1848,201 @@ fn testDefinition(title: []const u8, input: []const u8) Definition {
     };
 }
 
+test "schedule logs the final outcome of timer and manual attempts with their actual task" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("private-log-sentinel", "Bearer sk-private-log-sentinel");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 60 } };
+    const id = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    records.count = 0;
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try records.expect(0, .@"schedule.occurrence", .info, .{
+        .schedule_id = id,
+        .source = "timer",
+        .result = "submitted",
+        .reason = null,
+        .late_s = 0,
+        .missed_points = 0,
+        .task_id = 42,
+    });
+    tasks.active_task_id = 42;
+    try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
+    try records.expect(1, .@"schedule.occurrence", .@"error", .{
+        .schedule_id = id,
+        .source = "manual",
+        .result = "rejected",
+        .reason = "previous_task_running",
+        .late_s = 0,
+        .missed_points = 0,
+        .task_id = 42,
+        .origin = "user",
+    });
+    effects.now = 387; // Skip 260 and 320, then judge the point at 380.
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try records.expect(2, .@"schedule.occurrence", .warn, .{
+        .schedule_id = id,
+        .source = "timer",
+        .result = "skipped",
+        .reason = "previous_task_running",
+        .late_s = 7,
+        .missed_points = 2,
+        .task_id = 42,
+        .origin = "user",
+    });
+    tasks.active_task_id = 0;
+    tasks.rejection = .{ .cause = error.WorkspaceUnavailable, .reason = .workspace_unavailable, .task_id = 43 };
+    try std.testing.expectError(error.WorkspaceUnavailable, runtime.runNow(id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
+    try records.expect(3, .@"schedule.occurrence", .@"error", .{
+        .schedule_id = id,
+        .source = "manual",
+        .result = "rejected",
+        .reason = "workspace_unavailable",
+        .task_id = 43,
+        .origin = "environment",
+    });
+    try records.expect(4, .@"schedule.needs_attention", .@"error", .{ .schedule_id = id, .reason = "workspace_unavailable", .origin = "environment" });
+    try std.testing.expectEqual(5, records.count);
+}
+
+test "schedule logs one time completion only for the submitted timer run" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    records.count = 0;
+    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    effects.now = 205;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "manual", .result = "submitted", .task_id = 42, .reason = null, .late_s = 0, .missed_points = 0 });
+    try records.expect(1, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .task_id = 43, .reason = null, .late_s = 5, .missed_points = 0 });
+    try records.expect(2, .@"schedule.completed", .info, .{ .schedule_id = id });
+    try std.testing.expectEqual(3, records.count);
+}
+
+test "schedule deferral logs span retries and reason changes and reset after submission" {
+    var records: log.testing.Records = .{ .only = .@"schedule.deferred" };
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var admission: TestAdmission = .{ .value = .wait };
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 2, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("private-log-sentinel", "secret private-log-sentinel");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 60 } };
+    const id = try runtime.create(definition, admission.binding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, admission.binding(), redaction);
+    for (0..61) |minute| {
+        effects.now = 200 + minute * 60;
+        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        if (minute == 5) {
+            var other = testDefinition("other", "other");
+            other.recurrence = .{ .once = .{ .at_unix_seconds = 9000 } };
+            _ = try runtime.create(other, admission.binding(), redaction);
+        }
+    }
+    try records.expect(0, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "wait", .deferred_s = 0 });
+    try std.testing.expectEqual(1, records.count); // Exactly one hour.
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    try records.expect(1, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "wait", .deferred_s = 3660 });
+    admission.value = .catalog_loading;
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    try records.expect(2, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "catalog_loading", .deferred_s = 3780 });
+    admission.value = .{ .run = 1 };
+    tasks.preflight_result = .{ .retry = error.ExecutionInUse };
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    try records.expect(3, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "preflight_retry", .deferred_s = 3840 });
+    tasks.preflight_result = .ready;
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    admission.value = .wait;
+    effects.now += 60;
+    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    try records.expect(4, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "wait", .deferred_s = 0 });
+    try std.testing.expectEqual(5, records.count);
+}
+
+test "held schedule logs account changes even when there is no timer callback" {
+    var records: log.testing.Records = .{ .only = .@"schedule.deferred" };
+    var effects: TestEffects = .{};
+    var admission: TestAdmission = .{ .value = .{ .hold = .signed_out } };
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), admission.binding(), redaction);
+    effects.now = 200;
+    _ = runtime.setBackgroundAvailable(true, admission.binding(), redaction);
+    _ = runtime.refreshAdmissionNoFail(admission.binding(), redaction);
+    try std.testing.expectEqual(null, effects.armed_at);
+    effects.now += 5;
+    admission.value = .{ .hold = .other_account };
+    _ = runtime.refreshAdmissionNoFail(admission.binding(), redaction);
+    effects.now += 3600;
+    admission.value = .{ .run = 1 };
+    _ = runtime.refreshAdmissionNoFail(admission.binding(), redaction);
+    try records.expect(0, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "signed_out", .deferred_s = 0 });
+    try records.expect(1, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "other_account", .deferred_s = 5 });
+    try records.expect(2, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "other_account", .deferred_s = 3605 });
+    try std.testing.expectEqual(3, records.count);
+    try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
+}
+
+test "failed attention commit reports only the storage block with its cause origin" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    var binding = testBinding();
+    binding.automatic_workspace_available = false;
+    records.count = 0;
+    effects.commit_result = .environment_failed;
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try std.testing.expect(runtime.store.find(id).?.enabled);
+    try std.testing.expectEqual(null, effects.armed_at);
+    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "schedules", .from = "ready", .to = "write_failed", .origin = "environment" });
+    try records.expect(1, .@"schedule.persistence_blocked", .@"error", .{ .health = "write_failed", .origin = "environment" });
+    try std.testing.expectEqual(2, records.count);
+}
+
 test "source rebinding moves one source's identity and nothing else" {
     var effects: TestEffects = .{};
     var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 5, .max_projection_bytes = 16 * 1024 }, .{ .timer = effects.timer(), .persistence = effects.persistence() });
@@ -3110,9 +3305,10 @@ test "unrelated mutations retain in-process redaction facts" {
 }
 
 test "late calendar wake selects one latest local occurrence and advances past the DST fold" {
+    var records: log.testing.Records = .{ .only = .@"schedule.occurrence" };
     var effects: TestEffects = .{ .now = 1_793_424_600 };
     var tasks: TestTasks = .{};
-    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence() });
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .log_sink = records.sink(), .timer = effects.timer(), .persistence = effects.persistence() });
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     var definition = testDefinition("calendar", "inspect");
@@ -3121,6 +3317,8 @@ test "late calendar wake selects one latest local occurrence and advances past t
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 1_793_513_400; // Second 01:10, after the first 01:30 has passed.
     runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .late_s = 2400, .missed_points = 1, .task_id = 42 });
+    try std.testing.expectEqual(1, records.count);
     const occurrence = runtime.store.find(id).?.occurrences()[0];
     try std.testing.expectEqual(@as(u64, 1_793_511_000), occurrence.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(?u64, 1_793_601_000), effects.armed_at);
