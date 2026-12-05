@@ -120,6 +120,13 @@ pub fn build(b: *std.Build) void {
         log_step.dependOn(check);
         artifacts.tests.step.dependOn(check);
     }
+    const component_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-office-component",
+        .root_module = test_modules.app,
+        .filters = &.{"Office component"},
+    }));
+    b.step("test-office-component", "Exercise the Office component installation lifecycle").dependOn(&component_tests.step);
+    artifacts.tests.step.dependOn(&component_tests.step);
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -2022,6 +2029,11 @@ fn wireAgentCore(
     app_execution_client.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
     app_execution_client.addImport("metawork_agent_link", agent_link);
     app_execution_client.addImport("app_execution_host", app_execution_host);
+    const office_component = b.createModule(.{
+        .root_source_file = b.path("src/product/office_component.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const product_update = b.createModule(.{
         .root_source_file = b.path("src/product/update.zig"),
         .target = target,
@@ -3066,6 +3078,7 @@ fn wireAgentCore(
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
+    bridge.addImport("metawork_product_office_component", office_component);
     bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
     bridge.addImport("metawork_product_feedback", product_feedback);
@@ -3200,6 +3213,12 @@ fn wireAgentCore(
     app.addImport("app_execution_client", app_execution_client);
     app.addImport("app_execution_server", app_execution_server);
     app.addImport("event_pump", event_pump);
+    app.addImport("metawork_product_office_component", office_component);
+    const component_manifest: std.Build.LazyPath = if (b.graph.environ_map.get("METAWORK_OFFICE_COMPONENT_MANIFEST")) |path|
+        .{ .cwd_relative = path }
+    else
+        b.path("build_support/office-python-packages.json");
+    app.addAnonymousImport("office_component_manifest", .{ .root_source_file = component_manifest });
     app.addImport("metawork_product_update", product_update);
     app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);

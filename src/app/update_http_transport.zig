@@ -28,6 +28,7 @@ pub const Transport = struct {
 
 pub const Adapter = struct {
     http: *http.Engine,
+    download_consumer: http.Consumer = .update,
 
     pub fn transport(self: *Adapter) Transport {
         return .{ .context = self, .perform_fn = perform, .download_fn = download };
@@ -42,7 +43,7 @@ pub const Adapter = struct {
 
     fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration) Error!u16 {
         const result = self.http.run(.{
-            .consumer = .update,
+            .consumer = self.download_consumer,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
             .cancellation = .atomic(&cancellation.state),

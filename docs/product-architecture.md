@@ -268,6 +268,12 @@ Automatic 的 Skill query authority 来自 owning interactive Task 的可用 Ses
 
 管理资产关联必须同时证明 query purpose、provider、固定 source identity/scope 与 invocation，不能仅凭同名 winner 借用外部来源的健康、policy 或文件权限。管理记录与同名 external winner 可同时存在。验证 job 绑定 install identity、operation、scope/epoch 和 request generation；普通刷新不得完成 pending transaction，取消只清理匹配的 active verification，不丢弃 durable pending。发布验证还必须核对授权目标的实际 package 与 candidate 摘要；卸载验证证明该精确管理目标不存在，不要求其他来源的同名 Skill 一并消失。
 
+#### Office Python 组件
+
+组件与应用版本、目标架构、布局版本和最终归档摘要绑定。Product 管理安装状态和用户动作，Application 在获得该动作后执行下载、校验、安装探测和原子发布。设置页按 revision 提交操作。多个窗口或重复请求共享一份进度，一次只接纳一个有效作业。取消与切换当前代次在同一提交边界排序。安装失败保留原来的已发布目录；重新安装产生新代次。
+
+组件保存在产品私有数据目录。单实例取得所有权后、Session 启动前收拾未提交的 staging，并清理带产品归属标记且已退役的代次。带有 Shell 占用标记或操作系统拒绝删除的代次保留到后续启动。恢复时按需在 worker 校验已安装文件清单、内容摘要及额外文件，确认后才返回 ready。下载地址、解释器路径、文件内容均由 Host 持有。
+
 #### 内置 Office Skill
 
 Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本；发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
