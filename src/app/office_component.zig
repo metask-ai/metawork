@@ -652,7 +652,7 @@ fn awaitTest(self: *Coordinator) !void {
     return error.InstallTimeout;
 }
 
-test "task requests fence superseded runs, other tasks and declined downloads" {
+test "Office component task requests fence superseded runs, other tasks and declined downloads" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
