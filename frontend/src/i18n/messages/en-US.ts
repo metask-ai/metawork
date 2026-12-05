@@ -214,7 +214,7 @@ export const enUS = {
   "app.name": "MetaWork",
   "app.account_and_application_menu": "Account and application menu",
   "app.toggle_sidebar": "Toggle task sidebar",
-  "app.toggle_icon_navigation": "Toggle navigation rail",
+  "app.sidebar_unavailable": "No collapsible sidebar on this page",
   "app.toggle_navigation": "Toggle navigation drawer",
   "app.navigation": "Primary navigation",
   "app.workbench": "Workbench",
@@ -279,8 +279,6 @@ export const enUS = {
   "inbox.message_unavailable_invalid": "1 message can’t be shown",
   "inbox.message_unavailable_credential":
     "1 message contained a device credential and is hidden",
-  "inbox.storage_temporary":
-    "Messages from this run won’t be kept on this device",
   "inbox.storage_full": "This device’s disk is full; messages stopped syncing",
   "inbox.storage_failed": "The local message store isn’t available",
   "inbox.attachment_unknown": "Linked item #{id}",
@@ -1121,27 +1119,19 @@ export const enUS = {
   "skills.issue.invalid_resource": "Invalid Skill resource",
   "skills.issue.invalid_invocation_name": "Invalid Skill invocation name",
   "task.empty_title": "What would you like to do today?",
+  "task.poke_logo": "Poke the MetaWork logo",
   "task.starter.automation.label": "Scheduled automation",
-  "task.starter.automation.summary": "Run recurring checks and summaries",
+  "task.starter.automation.summary": "Run on a schedule",
   "task.starter.automation.prompt":
     "Help me set up a daily 9:30 AM scheduled task that checks recent changes and open items in the current workspace and writes a brief morning summary.",
   "task.starter.plugins.label": "Plugin collaboration",
-  "task.starter.plugins.summary": "Combine skills and connected tools",
+  "task.starter.plugins.summary": "Use skills and connectors",
   "task.starter.plugins.prompt":
     "Use my enabled plugins to review recent task and repository activity and list the top priorities to handle next.",
   "task.starter.workspace.label": "Local workspace",
-  "task.starter.workspace.summary": "Inspect changes and prepare outputs",
+  "task.starter.workspace.summary": "Analyze and edit files",
   "task.starter.workspace.prompt":
     "Review the latest changes in this workspace, flag potential risks, and suggest a minimal set of improvements.",
-  "account.avatar.title": "Avatar icon",
-  "account.avatar.person": "Person",
-  "account.avatar.cube": "Cube",
-  "account.avatar.infinity": "Infinity",
-  "account.avatar.prism": "Prism",
-  "account.avatar.terminal": "Terminal",
-  "account.avatar.orbit": "Orbit",
-  "account.avatar.grid": "Grid",
-  "account.avatar.spark": "Spark",
   "task.created_empty_body":
     "This task is ready. Enter its first instruction to begin.",
   "task.conversation_history_excluded":
@@ -1334,6 +1324,7 @@ export const enUS = {
   "composer.old_file": "Add the original file again to use it",
   "composer.older_files": "Load earlier files",
   "composer.loading_files": "Loading earlier files…",
+  "composer.add_connector": "Add Connector",
   "composer.add_skill": "Add Skill",
   "composer.add_skill_selected":
     "Each message uses one Skill. Remove the selected Skill to choose another.",
@@ -1667,7 +1658,7 @@ export const enUS = {
   "file_card.state.changing": "The file is changing",
   "file_card.state.error": "This file cannot be read right now",
   "outputs.delivered_size": "Delivered · {bytes} bytes",
-  "file_changes.title": "File changes",
+  "file_changes.title": "Changes this turn",
   "file_changes.file_count.one": "{fileCount} file",
   "file_changes.file_count.other": "{fileCount} files",
   "file_changes.incomplete_label": "Record may be incomplete",

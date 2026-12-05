@@ -11,6 +11,9 @@
     .platforms = .{ "macos", "windows" },
     .permissions = .{ "window", "notifications" },
     .capabilities = .{ "webview", "js_bridge", "file_drops", "tray", "notifications" },
+    .url_schemes = .{
+        .{ .scheme = "metawork", .role = "viewer" },
+    },
     .shortcuts = .{
         .{ .id = "settings.open", .key = ",", .modifiers = .{"primary"} },
     },

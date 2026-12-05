@@ -53,7 +53,7 @@ export function RunFileChangesSummary({
       <span className="text-sm text-(--ui-content-muted)" aria-hidden="true">
         <Icon name="file-diff" />
       </span>
-      <span className="min-w-0 flex items-center gap-1.5 text-xs">
+      <span className="min-w-0 flex items-center gap-1.5">
         <span className="font-normal text-(--ui-content-muted)">
           {t("file_changes.title")}
         </span>

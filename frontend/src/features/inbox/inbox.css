@@ -39,7 +39,6 @@
   flex: none;
   align-items: center;
   padding-inline: 12px;
-  border-bottom: 1px solid var(--ui-border);
 }
 
 .inbox-list-search > svg {
@@ -167,9 +166,8 @@
   min-height: 72px;
   flex: none;
   align-items: center;
-  gap: 12px;
+  justify-content: center;
   padding: 10px clamp(16px, 3vw, 32px);
-  border-bottom: 1px solid var(--ui-border);
   background: var(--ui-surface-panel);
 }
 
@@ -225,17 +223,9 @@
   display: flex;
   width: min(100%, var(--content-measure));
   align-items: center;
-  gap: 12px;
+  justify-content: center;
   margin: 0 auto 24px;
   font-variant-numeric: tabular-nums;
-}
-
-.inbox-transcript-date::before,
-.inbox-transcript-date::after {
-  height: 1px;
-  flex: 1;
-  background: var(--ui-border);
-  content: "";
 }
 
 .inbox-transcript {
@@ -752,7 +742,6 @@
   align-items: center;
   gap: 8px;
   padding: 8px clamp(12px, 3vw, 32px);
-  border-bottom: 1px solid var(--ui-border);
   background: var(--ui-surface-panel-2);
   color: var(--ui-content-muted);
 }
@@ -895,4 +884,55 @@
 .inbox-row-meta time {
   font-size: 11px;
   font-weight: 400;
+}
+
+/* The transient visual sits above the scroll clip, while the real row keeps its place. */
+.inbox-message[data-direction="outgoing"] .inbox-bubble[data-send-enter] {
+  opacity: 0;
+}
+.inbox-bubble.inbox-send-flight {
+  position: fixed;
+  z-index: 45;
+  isolation: isolate;
+  box-sizing: border-box;
+  margin: 0;
+  max-width: none;
+  border-start-start-radius: 12px;
+  border-start-end-radius: 4px;
+  border-color: transparent;
+  background: transparent;
+  pointer-events: none;
+  transform-origin: left top;
+  will-change: transform;
+}
+.inbox-send-flight::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border: 1px solid var(--ui-border);
+  border-radius: inherit;
+  background: var(--ui-surface-panel-2);
+  animation: inbox-send-surface var(--inbox-send-duration) ease-in-out both;
+}
+@keyframes inbox-send-surface {
+  0%,
+  35% {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  85%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .inbox-bubble.inbox-send-flight {
+    animation: none;
+    display: none;
+  }
+  .inbox-message[data-direction="outgoing"] .inbox-bubble[data-send-enter] {
+    opacity: 1;
+  }
 }

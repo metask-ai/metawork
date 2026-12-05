@@ -3837,6 +3837,12 @@ test("provider failure notices explain impact without duplicating diagnostics", 
   }
 });
 
+test("completed replies do not add a menu only to report a problem", () => {
+  render(taskContentElement(task({ runs: [run()] }), "1", { onReport() {} }));
+  assert.equal(screen.queryByRole("button", { name: "Run actions" }), null);
+  assert.equal(screen.queryByText("Report a problem"), null);
+});
+
 async function openRunDiagnostics(user) {
   await user.click(screen.getByRole("button", { name: "Run actions" }));
   await user.click(
@@ -5165,27 +5171,42 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
     ],
   });
   const hidden = renderToStaticMarkup(taskContentElement(recorded));
-  assert.doesNotMatch(hidden, /File changes|Review changes/);
+  assert.doesNotMatch(hidden, /Changes this turn|Review changes/);
 
-  const visible = renderToStaticMarkup(
+  const view = render(
     taskContentElement(recorded, "1", { fileChangesEnabled: true }),
   );
-  assert.match(visible, />File changes</);
+  assert.equal(
+    view.container.querySelectorAll('[data-change-details="true"]').length,
+    1,
+  );
+  assert.equal(view.container.querySelector(".run-change-details"), null);
+  assert.equal(
+    screen.queryByRole("button", { name: /Changes this turn.*Review changes/ }),
+    null,
+  );
+  expandChangeDetails();
+  const visible = view.container.innerHTML;
+  assert.match(visible, />Changes this turn</);
   assert.match(visible, />1 file</);
   assert.doesNotMatch(visible, /1 changes/);
   assert.match(visible, />Review changes</);
   assert.match(
     visible,
-    /<button[^>]*>.*File changes.*Review changes.*<\/button>/,
+    /<button[^>]*>.*Changes this turn.*Review changes.*<\/button>/,
   );
   assert.ok(
-    visible.indexOf(">File changes<") <
+    visible.indexOf(">Changes this turn<") <
       visible.indexOf('class="message-info-bar" data-role="assistant"'),
+  );
+  assert.ok(
+    visible.indexOf("run-process-fold") < visible.indexOf("agent-response"),
   );
   assert.match(visible, /run-process-fold/);
   assert.match(visible, />0:12</);
   assert.ok(
-    visible.indexOf("run-process-fold") < visible.indexOf(">File changes<"),
+    visible.indexOf("run-process-fold") <
+      visible.indexOf(">Changes this turn<"),
   );
 
   const incomplete = task({
@@ -5195,9 +5216,11 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
       }),
     ],
   });
-  const incompleteMarkup = renderToStaticMarkup(
+  view.rerender(
     taskContentElement(incomplete, "1", { fileChangesEnabled: true }),
   );
+  expandChangeDetails();
+  const incompleteMarkup = view.container.innerHTML;
   assert.match(
     incompleteMarkup,
     /File changes for this run could not be fully verified/,
@@ -8157,7 +8180,10 @@ test("App marks retained Run state unsynchronized and disables stop until refres
     screen.getByRole("button", { name: "Stop task" }).disabled,
     true,
   );
-  assert.equal(document.querySelector(".run-process").dataset.active, "false");
+  assert.equal(
+    document.querySelector(".run-process-group").dataset.active,
+    "false",
+  );
   assert.equal(
     document.querySelectorAll('.task-signal[data-signal="running"]').length,
     0,
@@ -8597,10 +8623,12 @@ test("App pages through all retained history while keeping the current Run live"
   await waitFor(() => assert.equal(oldestPageRequested, true), {
     timeout: 5_000,
   });
-  const updatedRunFileChanges = () =>
-    within(
+  const updatedRunFileChanges = () => {
+    expandChangeDetails();
+    return within(
       document.querySelector(`[data-run-id="${updatedRun.id}"]`),
-    ).getByRole("button", { name: /File changes.*Review changes/ });
+    ).getByRole("button", { name: /Changes this turn.*Review changes/ });
+  };
   assert.equal(screen.queryByText("History input 1"), null);
   assert.equal(
     document.querySelector(".conversation-history-loading").textContent,
@@ -8646,12 +8674,21 @@ test("App pages through all retained history while keeping the current Run live"
   assert.equal(screen.queryByText("History input 1"), null);
 });
 
+function expandChangeDetails() {
+  for (const button of document.querySelectorAll(
+    '.run-process-fold[data-change-details="true"][data-expanded="false"] > button',
+  )) {
+    fireEvent.click(button);
+  }
+}
+
 function fileChangesOpener() {
+  expandChangeDetails();
   return screen
     .getAllByRole("button")
     .find(
       (button) =>
-        button.textContent.includes("File changes") &&
+        button.textContent.includes("Changes this turn") &&
         button.textContent.includes("Review changes"),
     );
 }
@@ -9002,11 +9039,12 @@ test("App keeps preview and Review resources independent and rejects stale respo
   await act(async () => publish());
   let reviewOpeners = [];
   await waitFor(() => {
+    expandChangeDetails();
     reviewOpeners = screen
       .getAllByRole("button")
       .filter(
         (button) =>
-          button.textContent.includes("File changes") &&
+          button.textContent.includes("Changes this turn") &&
           button.textContent.includes("Review changes"),
       );
     assert.equal(reviewOpeners.length, 2);
@@ -9296,15 +9334,18 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
     screen.getByRole("button", { name: "Connectors", exact: true }),
   );
   assert.equal(plugins.getAttribute("aria-current"), "page");
-  const toggle = screen.getByRole("button", { name: "Toggle navigation rail" });
-  fireEvent.click(toggle);
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  const toggle = screen.getByRole("button", { name: "Toggle task sidebar" });
+  assert.equal(toggle.disabled, true);
   assert.equal(
-    screen.queryByRole("navigation", { name: "Primary navigation" }),
-    null,
+    toggle.getAttribute("title"),
+    "No collapsible sidebar on this page",
   );
+  assert.equal(toggle.getAttribute("aria-expanded"), null);
   fireEvent.click(toggle);
-  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(
+    screen.getByRole("navigation", { name: "Primary navigation" }),
+    navigation,
+  );
   fireEvent.click(
     screen.getByRole("button", { name: "Workbench", exact: true }),
   );
