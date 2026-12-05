@@ -32,6 +32,7 @@ pub const Event = enum {
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",
     @"feedback.upload_finished",
+    @"feedback.archive_finished",
     @"account.state_changed",
     @"account.attempt_finished",
     @"account.credential_rejected",

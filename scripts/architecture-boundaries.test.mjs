@@ -4196,7 +4196,9 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "update.download_checked": "result http_status http_request origin",
     "update.handed_off": "version outcome origin",
     "update.install_finished": "stage result version origin http_status",
-    "feedback.upload_finished": "http_status body_bytes outcome origin",
+    "feedback.upload_finished":
+      "http_status http_request body_bytes outcome origin reason",
+    "feedback.archive_finished": "outcome origin reason",
     "app.previous_exit_unclean": "fault report_bytes origin",
     "app.fault_capture_unavailable": "error origin",
     "app.office_skill_unavailable": "error origin",
