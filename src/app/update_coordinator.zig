@@ -232,8 +232,7 @@ pub const Coordinator = struct {
     fn recordLastInstall(self: *Coordinator) void {
         const sink = self.log_sink orelse return;
         const backend = self.macos orelse return;
-        // The SDK can return the same receipt again when it cannot unlink it.
-        // Claim it in the app's own data directory before emitting the event.
+        // Serialize the SDK reads and the retained-receipt mark across launches.
         const directory_path = self.receipt_directory orelse return;
         var directory = std.Io.Dir.openDirAbsolute(self.io, directory_path, .{}) catch return;
         defer directory.close(self.io);
@@ -245,28 +244,44 @@ pub const Coordinator = struct {
             .resolve_beneath = true,
         }) catch return;
         defer mark.close(self.io);
-        var prior: [2 * update.Limits.version_bytes + 1]u8 = undefined;
-        const len = mark.readPositionalAll(self.io, &prior, 0) catch return;
-        var buffer: [prior.len]u8 = undefined;
-        const receipt = backend.take_last_update(backend.context, &buffer) orelse {
-            // A later install may legitimately repeat the same version switch.
-            if (len > 0) mark.setLength(self.io, 0) catch {};
-            return;
-        };
-        if (std.mem.eql(u8, prior[0..len], receipt)) return;
-        const separator = std.mem.indexOfScalar(u8, receipt, ' ') orelse return;
-        _ = update.Version.parse(receipt[0..separator]) catch return;
-        const version = update.Version.parse(receipt[separator + 1 ..]) catch return;
-        mark.writePositionalAll(self.io, receipt, 0) catch return;
-        mark.setLength(self.io, receipt.len) catch return;
-        mark.sync(self.io) catch return;
-        sink.record(.info, .@"update.install_finished", .{
-            .stage = .install,
-            .result = .installed,
-            .version = log.Version.init(version.text.slice()),
-            .origin = @as(?log.Origin, null),
-            .http_status = @as(?u16, null),
-        });
+        const prefix = "retained ";
+        var buffers: [2][2 * update.Limits.version_bytes + 1]u8 = undefined;
+        var saved: [prefix.len + buffers[0].len]u8 = undefined;
+        const len = mark.readPositionalAll(self.io, &saved, 0) catch return;
+        var previous = saved[0..len];
+        var i: usize = 0;
+        var current = backend.take_last_update(backend.context, &buffers[i]);
+        while (current) |receipt| {
+            const separator = std.mem.indexOfScalar(u8, receipt, ' ') orelse return;
+            _ = update.Version.parse(receipt[0..separator]) catch return;
+            const version = update.Version.parse(receipt[separator + 1 ..]) catch return;
+
+            // take_last_update also returns a value when the SDK's unlink failed.
+            // Confirm consumption now, while no new install can be started by this app.
+            i ^= 1;
+            current = backend.take_last_update(backend.context, &buffers[i]);
+            const retained = if (current) |next| std.mem.eql(u8, next, receipt) else false;
+            const confirmed = std.mem.startsWith(u8, previous, prefix) and std.mem.eql(u8, previous[prefix.len..], receipt);
+            // Older marks contain only a version pair, even for consumed receipts.
+            const duplicate = confirmed or (retained and std.mem.eql(u8, previous, receipt));
+            if (retained and !confirmed) {
+                const value = std.fmt.bufPrint(&saved, "{s}{s}", .{ prefix, receipt }) catch unreachable;
+                mark.writePositionalAll(self.io, value, 0) catch return;
+                mark.setLength(self.io, value.len) catch return;
+                mark.sync(self.io) catch return;
+            }
+            if (!duplicate) sink.record(.info, .@"update.install_finished", .{
+                .stage = .install,
+                .result = .installed,
+                .version = log.Version.init(version.text.slice()),
+                .origin = @as(?log.Origin, null),
+                .http_status = @as(?u16, null),
+            });
+            if (retained) return;
+            previous = saved[0..0];
+            // A different value returned by the confirming read is itself a receipt.
+        }
+        if (len != 0) mark.setLength(self.io, 0) catch return;
     }
 
     fn startJob(self: *Coordinator, work: Work) !*Job {
@@ -1089,6 +1104,26 @@ test "updates macOS only restarts the confirmed staged version once and retains 
     try std.testing.expect(backend.staged);
 }
 
+pub fn testInstallReceiptStartup(backend: macos_update.Backend, directory: []const u8) !usize {
+    var host = try TestMacos.validHost();
+    var records: log.testing.Records = .{};
+    var coordinator = host.coordinator();
+    coordinator.macos = backend;
+    coordinator.receipt_directory = directory;
+    coordinator.log_sink = records.sink();
+    coordinator.start(false);
+    // This fixture exercises startup only. Discarding a staged bundle is a separate SDK effect.
+    coordinator.macos = null;
+    defer coordinator.shutdown();
+    for (0..records.count) |i| try records.expect(i, .@"update.install_finished", .info, .{
+        .stage = "install",
+        .result = "installed",
+        .version = "0.2.8",
+        .origin = null,
+    });
+    return records.count;
+}
+
 test "updates macOS records the SDK install receipt once across launches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1107,11 +1142,37 @@ test "updates macOS records the SDK install receipt once across launches" {
             coordinator.log_sink = records.sink();
             coordinator.start(false);
             defer coordinator.shutdown();
-            try std.testing.expectEqual(i + 1, backend.receipt_reads);
             try std.testing.expectEqual(@as(usize, if (i == 3) 2 else 1), records.count);
             try records.expect(0, .@"update.install_finished", .info, .{ .stage = "install", .result = "installed", .version = "0.2.8", .origin = null, .http_status = null });
         }
         try tmp.dir.deleteFile(std.testing.io, "last-install-receipt");
+    }
+}
+
+test "updates macOS upgrades old marks and clears a retained mark when the SDK consumes its receipt" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const receipt = "0.2.7 0.2.8";
+    for ([_]bool{ false, true }) |retained| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "last-install-receipt", .data = receipt });
+        var backend: TestMacos = .{ .keep_receipt = retained };
+        const counts = if (retained) [3]usize{ 0, 0, 1 } else [3]usize{ 1, 1, 1 };
+        for (counts, 0..) |expected, launch| {
+            // Restore write access on the second launch. Reissue only consumed receipts.
+            if (launch == 1) backend.keep_receipt = false;
+            if (backend.receipt == null) backend.receipt = receipt;
+            var host = try TestMacos.validHost();
+            var records: log.testing.Records = .{};
+            var coordinator = host.coordinator();
+            coordinator.macos = backend.backend();
+            coordinator.receipt_directory = directory;
+            coordinator.log_sink = records.sink();
+            coordinator.start(false);
+            defer coordinator.shutdown();
+            try std.testing.expectEqual(expected, records.count);
+        }
     }
 }
 

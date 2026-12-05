@@ -48,6 +48,7 @@ const builtin = @import("builtin");
 const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
+pub const testInstallReceiptStartup = update_coordinator.testInstallReceiptStartup;
 const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");

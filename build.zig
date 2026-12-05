@@ -258,6 +258,27 @@ pub fn build(b: *std.Build) void {
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
     const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const receipt_module = b.createModule(.{
+            .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
+            .target = modules.app.resolved_target,
+            .optimize = test_modules.app.optimize,
+        });
+        // Use the SDK's desktop link configuration for the actual AppKit backend.
+        receipt_module.addImport("desktop", artifacts.exe.root_module);
+        receipt_module.addImport("metawork_app", modules.app);
+        receipt_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+        const receipt_child = b.addTest(.{
+            .name = "metawork-macos-install-receipt",
+            .root_module = receipt_module,
+            .filters = &.{"startup with a macOS SDK install receipt"},
+        });
+        const receipts = b.addSystemCommand(&.{"node"});
+        receipts.addFileArg(b.path("tests/integration/macos_install_receipts.mjs"));
+        receipts.addArtifactArg(receipt_child);
+        update_host_step.dependOn(&receipts.step);
+        artifacts.tests.step.dependOn(&receipts.step);
+    }
     update_host_step.dependOn(&run_update_tests.step);
     update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-control", .root_module = test_modules.product_control_runtime, .filters = &.{ "updates", "snapshot serializer matches", "Automatic Workspace snapshot exposes" } })).step);
     update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-host", .root_module = test_modules.app, .filters = &.{"updates"} })).step);
