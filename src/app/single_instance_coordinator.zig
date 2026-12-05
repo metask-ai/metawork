@@ -48,34 +48,48 @@ pub const Target = struct {
     }
 
     pub fn bundlePath(pathname: []const u8) ![]const u8 {
+        return bundleUnder("/Applications", pathname);
+    }
+
+    fn bundleUnder(root: []const u8, pathname: []const u8) ![]const u8 {
         const suffix = "/Contents/MacOS/metawork";
-        if (!std.mem.startsWith(u8, pathname, "/Applications/") or !std.mem.endsWith(u8, pathname, suffix)) return error.InvalidTarget;
+        if (!std.mem.startsWith(u8, pathname, root) or pathname.len <= root.len or pathname[root.len] != '/' or !std.mem.endsWith(u8, pathname, suffix)) return error.InvalidTarget;
         const bundle = pathname[0 .. pathname.len - suffix.len];
         if (!std.mem.endsWith(u8, bundle, ".app")) return error.InvalidTarget;
         return bundle;
     }
 
     fn inspect(io: std.Io, pathname: []const u8) !std.Io.File.Stat {
+        var root_buf: [protocol.max_path]u8 = undefined;
+        const root = switch (builtin.os.tag) {
+            .windows => try compat.platform.installRoot(&root_buf),
+            .macos => "/Applications",
+            else => return error.Unsupported,
+        };
+        return inspectUnder(io, root, pathname);
+    }
+
+    fn inspectUnder(io: std.Io, root: []const u8, pathname: []const u8) !std.Io.File.Stat {
+        var buffer: [protocol.max_path]u8 = undefined;
+        const bundle = switch (builtin.os.tag) {
+            .macos => try bundleUnder(root, pathname),
+            .windows => blk: {
+                const expected = try std.fmt.bufPrint(&buffer, "{s}\\bin\\metawork.exe", .{root});
+                if (!std.ascii.eqlIgnoreCase(pathname, expected)) return error.InvalidTarget;
+                break :blk "";
+            },
+            else => return error.Unsupported,
+        };
         const file = try std.Io.Dir.openFileAbsolute(io, pathname, .{ .follow_symlinks = false });
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.InvalidTarget;
-        var buffer: [protocol.max_path]u8 = undefined;
         const final = buffer[0..try file.realPath(io, &buffer)];
-        switch (builtin.os.tag) {
-            .macos => {
-                if (stat.permissions.toMode() & 0o111 == 0) return error.InvalidTarget;
-                if (!std.mem.eql(u8, final, pathname)) return error.InvalidTarget;
-                if (!compat.platform.bundleMatches(try bundlePath(final), product.bundle_id, "metawork")) return error.InvalidTarget;
-            },
-            .windows => {
-                var root_buf: [protocol.max_path]u8 = undefined;
-                const root = try compat.platform.installRoot(&root_buf);
-                var storage: [protocol.max_path]u8 = undefined;
-                const expected = try std.fmt.bufPrint(&storage, "{s}\\bin\\metawork.exe", .{root});
-                if (!std.ascii.eqlIgnoreCase(final, expected) or !std.ascii.eqlIgnoreCase(pathname, expected)) return error.InvalidTarget;
-            },
-            else => return error.Unsupported,
+        if (builtin.os.tag == .windows) {
+            if (!std.ascii.eqlIgnoreCase(final, pathname)) return error.InvalidTarget;
+        } else {
+            if (!std.mem.eql(u8, final, pathname) or stat.permissions.toMode() & 0o111 == 0) return error.InvalidTarget;
+            if (!compat.platform.bundleMatches(bundle, product.bundle_id, "metawork")) return error.InvalidTarget;
         }
         return stat;
     }
@@ -148,7 +162,12 @@ pub fn awaitPrevious(io: std.Io, allocator: std.mem.Allocator, args: std.process
     const previous = try parseAfterExit(args, allocator) orelse return false;
     const dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
     defer dir.close(io);
-    const end = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(15) });
+    try waitUntilExit(io, dir, previous, 15_000);
+    return true;
+}
+
+fn waitUntilExit(io: std.Io, dir: std.Io.Dir, previous: AfterExit, timeout_ms: u32) !void {
+    const end = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(timeout_ms) });
     const handle = if (builtin.os.tag == .windows) try compat.platform.previousProcess(previous.pid) else {};
     defer if (builtin.os.tag == .windows) compat.platform.closePrevious(handle);
     while (true) {
@@ -165,7 +184,6 @@ pub fn awaitPrevious(io: std.Io, allocator: std.mem.Allocator, args: std.process
         try io.sleep(.fromMilliseconds(50), .awake);
     }
     if (previous.ticket) |ticket| try checkTicket(io, dir, ticket, true);
-    return true;
 }
 
 const handoff_attempts = 60;
@@ -176,6 +194,7 @@ pub const LaunchReport = struct {
     result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
     attempts: usize = 0,
     failure: ?compat.Failure = null,
+    detail: ?anyerror = null,
     reply_storage: [compat.max_transport_response_bytes]u8 = undefined,
     reply_len: usize = 0,
 
@@ -371,19 +390,33 @@ fn competeForOwnership(
             request,
             &report.reply_storage,
             deadline,
-        ) catch |err| switch (err) {
-            error.EndpointUnavailable => {
-                if (attempt + 1 == handoff_attempts) break :competition;
-                io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
+        ) catch |err| {
+            report.detail = err;
+            switch (err) {
+                error.EndpointUnavailable => {
+                    if (attempt + 1 == handoff_attempts) break :competition;
+                    io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
+                        return report.fail(.primary_unresponsive);
+                    continue :competition;
+                },
+                error.InvalidFrame => {
+                    report.stage = .reply;
+                    return report.fail(.incompatible);
+                },
+                error.ResponseTimeout => {
+                    report.stage = .reply;
                     return report.fail(.primary_unresponsive);
-                continue :competition;
-            },
-            error.InvalidFrame => return report.fail(.incompatible),
-            else => return report.fail(.primary_unresponsive),
+                },
+                else => return report.fail(.startup_failed),
+            }
         };
+        report.detail = null;
         report.stage = .reply;
         report.reply_len = response_len;
-        const status = report.peer() orelse return report.fail(.incompatible);
+        const status = protocol.decodeResponse(report.reply_storage[0..report.reply_len]) catch |err| {
+            report.detail = err;
+            return report.fail(.incompatible);
+        };
         if (status.revision == 1) return report.fail(.legacy);
         switch (status.status) {
             .accepted, .switch_prompted => {
@@ -391,10 +424,10 @@ fn competeForOwnership(
                 return .secondary;
             },
             .unresponsive => return report.fail(.primary_unresponsive),
-            .incompatible => return report.fail(.incompatible),
+            .incompatible, .unsupported_revision, .identity_mismatch => return report.fail(.incompatible),
             .interaction_required => return report.fail(.interaction_required),
             .invalid_target => return report.fail(.invalid_target),
-            .busy, .rejected => return report.fail(.rejected),
+            .busy, .rejected, .invalid_request => return report.fail(.rejected),
             .stopping => {
                 if (attempt + 1 == handoff_attempts) break :competition;
                 io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
@@ -414,10 +447,6 @@ const DelayedLeaseRelease = struct {
         self.lease.deinit();
     }
 };
-
-fn ignoreNotify(_: ?*anyopaque) bool {
-    return true;
-}
 
 const DelayedEndpoint = struct {
     io: std.Io,
@@ -694,3 +723,114 @@ test "single-instance coordinator reports SDK wake failure over real transport a
 }
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";
+
+test "single-instance coordinator recognizes the released v1 reply over local transport" {
+    const Legacy = struct {
+        fn answer(_: *anyopaque, request: []const u8, output: []u8) usize {
+            // Frozen wire reply from v0.3.2 for an unsupported revision.
+            if (!std.mem.startsWith(u8, request, "MWACTV01\x02\x00")) return 0;
+            const bytes = "MWACK001\x01\x00\x03\x00";
+            @memcpy(output[0..bytes.len], bytes);
+            return bytes.len;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var lease = (try compat.tryAcquireLease(io, root)).acquired;
+    defer lease.deinit();
+    var unused: u8 = 0;
+    var server = try compat.Server.init(std.testing.allocator, root, .{ .state = &unused, .handle_fn = Legacy.answer });
+    defer server.deinit();
+    var buffer: [protocol.max_frame_bytes]u8 = undefined;
+    const request = try protocol.encodeRequest(&buffer, .init("bundle", root), "/", &.{}, .{ .path = test_executable });
+    var report: LaunchReport = .{};
+    try std.testing.expectError(error.ActivationFailed, competeForOwnership(io, std.testing.allocator, root, request, &report));
+    try std.testing.expectEqual(.legacy_unsupported, report.result);
+    try std.testing.expectEqual(1, report.peer().?.revision);
+    try std.testing.expect(report.peer().?.build == null);
+    try std.testing.expectEqual(1, report.attempts);
+    try std.testing.expect((try compat.tryAcquireLease(io, root)) == .occupied);
+}
+
+test "single-instance coordinator binds a relaunch to a committed quit" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try prepareTicket(io, tmp.dir);
+    try checkTicket(io, tmp.dir, first, false);
+    try std.testing.expectError(error.QuitNotCommitted, checkTicket(io, tmp.dir, first, true));
+    clearTicket(io, tmp.dir);
+    try std.testing.expectError(error.SwitchCancelled, checkTicket(io, tmp.dir, first, false));
+    const second = try prepareTicket(io, tmp.dir);
+    try commitTicket(io, tmp.dir);
+    try checkTicket(io, tmp.dir, second, true);
+    try std.testing.expectError(error.SwitchCancelled, checkTicket(io, tmp.dir, first, true));
+}
+
+test "single-instance coordinator rejects an executable outside the installation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = if (builtin.os.tag == .windows) "metawork.exe" else "metawork";
+    const file = try tmp.dir.createFile(io, name, .{});
+    file.close(io);
+    const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const launch: protocol.LaunchIdentity = .{ .build = .{ .kind = .distribution, .commit = "2" ** 40 }, .path = path };
+    if (Target.init(io, launch)) |_| return error.AcceptedOutsideInstallation else |_| {}
+    try std.testing.expectError(error.InvalidTarget, Target.init(io, .{ .path = path }));
+    try std.testing.expectError(error.InvalidTarget, Target.bundlePath("/Applications-copy/MetaWork.app/Contents/MacOS/metawork"));
+    try std.testing.expectError(error.InvalidTarget, Target.bundlePath("/Applications/MetaWork.app/Contents/MacOS/other"));
+}
+
+test "single-instance coordinator times out on a live PID and honors cancellation before lease competition" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const previous: AfterExit = .{ .pid = currentPid() };
+    try std.testing.expectError(error.PreviousInstanceStillRunning, waitUntilExit(io, tmp.dir, previous, 5));
+    const ticket = try prepareTicket(io, tmp.dir);
+    clearTicket(io, tmp.dir);
+    try std.testing.expectError(error.SwitchCancelled, waitUntilExit(io, tmp.dir, .{ .pid = previous.pid, .ticket = ticket }, 3000));
+}
+
+test "single-instance installation rechecks the file and bundle the user confirmed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mac = builtin.os.tag == .macos;
+    const directory = if (mac) "MetaWork.app/Contents/MacOS" else "bin";
+    try tmp.dir.createDirPath(io, directory);
+    const name = if (mac) "MetaWork.app/Contents/MacOS/metawork" else "bin/metawork.exe";
+    const file = try tmp.dir.createFile(io, name, .{ .permissions = if (mac) .fromMode(0o700) else .default_file });
+    file.close(io);
+    const plist = "MetaWork.app/Contents/Info.plist";
+    if (mac) {
+        const info = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>" ++ product.bundle_id ++ "</string><key>CFBundleExecutable</key><string>metawork</string></dict></plist>";
+        try tmp.dir.writeFile(io, .{ .sub_path = plist, .data = info });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const confirmed = try Target.inspectUnder(io, root, path);
+    try std.testing.expect(Target.sameFile(confirmed, try Target.inspectUnder(io, root, path)));
+    const updated = try tmp.dir.openFile(io, name, .{ .mode = .write_only });
+    try updated.writePositionalAll(io, "updated", 0);
+    updated.close(io);
+    try std.testing.expect(!Target.sameFile(confirmed, try Target.inspectUnder(io, root, path)));
+    if (mac) {
+        try tmp.dir.createDir(io, "install", .default_dir);
+        try tmp.dir.symLink(io, "../MetaWork.app", "install/MetaWork.app", .{ .is_directory = true });
+        const install = try std.fs.path.join(std.testing.allocator, &.{ root, "install" });
+        defer std.testing.allocator.free(install);
+        const linked = try std.fs.path.join(std.testing.allocator, &.{ install, name });
+        defer std.testing.allocator.free(linked);
+        try std.testing.expectError(error.InvalidTarget, Target.inspectUnder(io, install, linked));
+        try tmp.dir.writeFile(io, .{ .sub_path = plist, .data = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>other.app</string></dict></plist>" });
+        try std.testing.expectError(error.InvalidTarget, Target.inspectUnder(io, root, path));
+    }
+}

@@ -276,6 +276,10 @@ const App = struct {
     fn offerSwitch(self: *App, request: app_single_instance.Request) app_single_instance.Status {
         if (!self.interactive_launch or !request.launch.interactive) return .interaction_required;
         const target = app_single_instance.Target.init(self.io, request.launch) catch return .invalid_target;
+        return self.presentSwitch(target);
+    }
+
+    fn presentSwitch(self: *App, target: app_single_instance.Target) app_single_instance.Status {
         if (self.switch_target) |*pending| return if (pending.matches(&target)) .switch_prompted else .busy;
         const runtime = self.platform.native_runtime orelse return .rejected;
         if (!self.platform.supportsAsyncDialogs()) return .rejected;
@@ -285,8 +289,14 @@ const App = struct {
         const zh = systemChinese();
         var buffer: [512]u8 = undefined;
         const current = product_identity.commit;
-        const args = .{ target.version(), target.commit[0..8], product_identity.version, current[0..@min(8, current.len)] };
-        const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是 {s} ({s})，当前运行的是 {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened {s} ({s}). MetaWork {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
+        const kind: []const u8 = switch (product_identity.build_kind) {
+            .development => if (zh) "开发版" else "development",
+            .distribution => if (zh) "安装版" else "installed",
+            .automation => if (zh) "自动化版" else "automation",
+        };
+        const sha = if (current.len == 0) "?" else current[0..@min(8, current.len)];
+        const args = .{ target.version(), target.commit[0..8], product_identity.version, kind, sha };
+        const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是安装版 {s} ({s})，当前运行的是 {s} {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened installed MetaWork {s} ({s}). MetaWork {s} {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
         self.switch_target = target;
         self.askSwitch(runtime, message, "switch", zh) catch {
             self.switch_target = null;
@@ -301,7 +311,7 @@ const App = struct {
 
     fn switchChoice(context: *anyopaque, runtime: *native_sdk.Runtime, tag: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context));
-        const target = if (self.switch_target) |*value| value else return;
+        if (self.switch_target == null) return;
         if (result.outcome == .failed) return self.switchFailed(runtime, error.DialogUnavailable);
         if (result.outcome != .selected or result.button != .primary) {
             self.recordSwitch(.later);
@@ -309,10 +319,15 @@ const App = struct {
             return;
         }
         const count = if (self.control) |control| control.runningTaskCount() else 0;
-        if (count != 0 and std.mem.eql(u8, tag, "switch")) {
+        self.confirmSwitch(runtime, std.mem.eql(u8, tag, "confirm_tasks"), count);
+    }
+
+    fn confirmSwitch(self: *App, runtime: *native_sdk.Runtime, tasks_confirmed: bool, count: usize) void {
+        const target = if (self.switch_target) |*value| value else return;
+        if (count != 0 and !tasks_confirmed) {
             const zh = systemChinese();
             var buf: [192]u8 = undefined;
-            const message = if (zh) try std.fmt.bufPrint(&buf, "重启将中断 {d} 个运行中的任务。继续吗？", .{count}) else try std.fmt.bufPrint(&buf, "Restarting will interrupt {d} running tasks. Continue?", .{count});
+            const message = (if (zh) std.fmt.bufPrint(&buf, "重启将中断 {d} 个运行中的任务。继续吗？", .{count}) else std.fmt.bufPrint(&buf, "Restarting will interrupt {d} running tasks. Continue?", .{count})) catch unreachable;
             self.askSwitch(runtime, message, "confirm_tasks", zh) catch |err| self.switchFailed(runtime, err);
             return;
         }
@@ -340,7 +355,6 @@ const App = struct {
         var pid_buf: [16]u8 = undefined;
         const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}", .{app_single_instance.currentPid()});
         const token = std.fmt.bytesToHex(ticket, .lower);
-        try target.recheck(self.io);
         const argv: []const []const u8 = switch (builtin.os.tag) {
             .windows => &.{ target.path(), "--after-exit", pid_text, "--switch-ticket", &token },
             .macos => &.{ "/usr/bin/open", "-n", try app_single_instance.Target.bundlePath(target.path()), "--args", "--after-exit", pid_text, "--switch-ticket", &token },
@@ -351,6 +365,7 @@ const App = struct {
         var env = try self.env_map.clone(std.heap.c_allocator);
         defer env.deinit();
         for ([_][]const u8{ "NATIVE_SDK_FRONTEND_URL", "NATIVE_SDK_HMR", "NATIVE_SDK_MODE", "METAWORK_DEV_REQUIRE_PRIMARY", "METAWORK_LOCAL_ARCHIVE_PYTHON", "METAWORK_LOCAL_ARCHIVE_HELPER" }) |key| _ = env.swapRemove(key);
+        try target.recheck(self.io);
         var child = try process_spawn.spawn(self.io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
         if (builtin.os.tag == .macos) {
             const term = try child.wait(self.io);
@@ -1237,7 +1252,7 @@ fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const app_single_i
         .peer_commit = if (build) |b| log.BuildCommit.init(b.commit) else null,
         .peer_build_type = if (build) |b| @as(?@TypeOf(b.kind), b.kind) else null,
         .reason = report.failure,
-        .@"error" = failure,
+        .@"error" = if (report.detail != null) report.detail else failure,
         .origin = @as(?log.Origin, if (failure != null) .environment else null),
     });
 }
@@ -2592,4 +2607,68 @@ test "OS activation restores the main window after a browser handoff" {
     const shown = harness.runtime.listWindows(&windows);
     try std.testing.expectEqual(@as(usize, 1), shown.len);
     try std.testing.expect(shown[0].open and !shown[0].hidden);
+}
+
+test "single-instance switch restores a hidden window and Later allows another prompt" {
+    const io = std.testing.io;
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    const app: native_sdk.App = .{ .context = harness, .name = "switch", .source = native_sdk.WebViewSource.html("") };
+    try harness.runtime.dispatchPlatformEvent(app, .app_start);
+    harness.null_platform.useAsyncDialogs(&harness.runtime.options.platform.services);
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = undefined, .frontend_asset_root = "", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = &harness.runtime;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "target", .{});
+    defer file.close(io);
+    var target: app_single_instance.Target = .{ .path_len = 1, .version_len = 1, .commit = @splat('2'), .stat = try file.stat(io) };
+    target.version_bytes[0] = '2';
+    target.path_bytes[0] = 'x';
+    try harness.runtime.hideWindow(app_window.main_window_id);
+    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(target));
+    var windows: [1]native_sdk.WindowInfo = undefined;
+    try std.testing.expect(!harness.runtime.listWindows(&windows)[0].hidden);
+    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(target));
+    var other = target;
+    other.commit[0] = '3';
+    try std.testing.expectEqual(.busy, host.presentSwitch(other));
+    try std.testing.expectEqual(1, harness.runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(1, .selected, "", .secondary);
+    while (harness.null_platform.takeWake()) |event| try harness.runtime.dispatchPlatformEvent(app, event);
+    try std.testing.expect(host.switch_target == null);
+    host.switch_target = target;
+    host.confirmSwitch(&harness.runtime, false, 2);
+    try std.testing.expectEqual(1, harness.runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(2, .cancelled, "", .secondary);
+    while (harness.null_platform.takeWake()) |event| try harness.runtime.dispatchPlatformEvent(app, event);
+    try std.testing.expect(host.switch_target == null and !host.switch_quitting);
+    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(other));
+    var request: app_single_instance.Request = undefined;
+    request.launch = .{ .path = "", .build = .{ .kind = .distribution, .commit = "3" ** 40 }, .interactive = false };
+    try std.testing.expectEqual(.interaction_required, host.handleInstanceRequest(request));
+}
+
+test "single-instance secondary file contains only header and legacy result" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var report: app_single_instance.LaunchReport = .{ .result = .legacy_unsupported, .stage = .reply, .attempts = 1, .failure = .legacy, .reply_len = 12 };
+    @memcpy(report.reply_storage[0..12], "MWACK001\x01\x00\x03\x00");
+    logSecondary(io, .{ .directory = path, .session = @splat(1) }, &report, error.ActivationFailed);
+    var name_buffer: [32]u8 = undefined;
+    const filename = try logging.testing.currentFilename(.launch, &name_buffer);
+    const bytes = try tmp.dir.readFileAlloc(io, filename, std.testing.allocator, .limited(8192));
+    defer std.testing.allocator.free(bytes);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    const header = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"event\":\"log.header\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"build_commit\":") != null);
+    const result = lines.next().?;
+    for ([_][]const u8{ "\"event\":\"app.launch_result\"", "\"peer_protocol\":1", "\"peer_reply\":\"incompatible\"", "\"peer_version\":null", "\"peer_commit\":null", "\"peer_build_type\":null" }) |field|
+        try std.testing.expect(std.mem.indexOf(u8, result, field) != null);
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ui.log", .{}));
 }

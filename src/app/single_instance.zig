@@ -78,6 +78,9 @@ pub const Status = enum(u8) {
     invalid_target,
     busy,
     unresponsive,
+    identity_mismatch,
+    unsupported_revision,
+    invalid_request,
 };
 
 pub const EncodeError = error{
@@ -343,8 +346,9 @@ pub const ActivationQueue = struct {
     /// thread can acknowledge the window effect. User choice comes later.
     pub fn accept(self: *ActivationQueue, frame: []const u8) Status {
         const decoded = decodeRequest(frame, self.identity) catch |err| return switch (err) {
-            error.UnsupportedRevision, error.IdentityMismatch => .incompatible,
-            else => .rejected,
+            error.UnsupportedRevision => if (isLegacyRequest(frame)) .incompatible else .unsupported_revision,
+            error.IdentityMismatch => .identity_mismatch,
+            else => .invalid_request,
         };
         self.mutex.lockUncancelable(self.io);
         if (self.stopping) {
@@ -422,10 +426,6 @@ fn readU32(input: *const [4]u8) u32 {
     return std.mem.readInt(u32, input, .little);
 }
 
-fn ignoreNotify(_: ?*anyopaque) bool {
-    return true;
-}
-
 test "activation request round trips bounded argv and cwd" {
     const identity = Identity.init("com.metask.metawork.dev", "C:/Data/MetaWork");
     var storage: [max_frame_bytes]u8 = undefined;
@@ -495,3 +495,30 @@ pub const TestConsumer = if (@import("builtin").is_test) struct {
 } else void;
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";
+
+test "single-instance wire keeps the legacy incompatibility distinct from corruption" {
+    var output: [response_frame_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("MWACK001\x01\x00\x03\x00", encodeResponse(&output, .accepted, true));
+    try std.testing.expectError(error.Malformed, decodeResponse("MWACK001\x01\x00\x03\x01"));
+    try std.testing.expectError(error.UnsupportedRevision, decodeResponse("MWACK001\x03\x00\x03\x00"));
+    var buffer: [max_frame_bytes]u8 = undefined;
+    const identity = Identity.init("bundle", "root");
+    const request = try encodeRequest(&buffer, identity, "/", &.{"metawork"}, .{ .build = .{ .commit = "1" ** 40 }, .path = test_executable });
+    const decoded = try decodeRequest(request, identity);
+    try std.testing.expect(!decoded.launch.build.eql(.{ .commit = "2" ** 40 }));
+    try std.testing.expect(!decoded.launch.build.eql(.{ .kind = .distribution, .commit = "1" ** 40 }));
+    try std.testing.expect(!(Build{ .commit = "" }).eql(.{ .commit = "" }));
+    writeU16(buffer[8..10], 1);
+    try std.testing.expect(isLegacyRequest(request));
+    var queue: ActivationQueue = .init(std.testing.io, identity);
+    try std.testing.expectEqual(Status.incompatible, queue.accept(request));
+}
+
+test "activation queue never acts on a request whose caller deadline expired" {
+    var buffer: [max_frame_bytes]u8 = undefined;
+    const identity = Identity.init("bundle", "root");
+    const frame = try encodeRequest(&buffer, identity, "/", &.{}, .{ .path = test_executable, .expires_at_ns = 0 });
+    var queue: ActivationQueue = .init(std.testing.io, identity);
+    try std.testing.expectEqual(Status.unresponsive, queue.accept(frame));
+    try std.testing.expect(queue.pending == null);
+}

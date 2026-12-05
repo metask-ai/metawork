@@ -194,7 +194,8 @@ pub fn forward(
     writeFrame(client, request, deadline) catch return error.TransferFailed;
     return readFrame(client, response, deadline) catch |err| return switch (err) {
         error.InvalidFrame => error.InvalidFrame,
-        else => error.ResponseTimeout,
+        error.ResponseTimeout => error.ResponseTimeout,
+        else => error.TransferFailed,
     };
 }
 
