@@ -808,7 +808,10 @@ test "feedback upload records the response or transport outcome once even when s
         var coordinator = harness.coordinator();
         coordinator.log_sink = records.sink();
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
-        if (case.err == error.Cancelled) settle(&coordinator);
+        if (case.state == .cancelled) {
+            settle(&coordinator);
+            try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"unavailable\"") != null);
+        }
         coordinator.shutdown();
         coordinator.drain();
         try std.testing.expectEqual(1, records.count);
