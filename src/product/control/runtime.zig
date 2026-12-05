@@ -3335,6 +3335,15 @@ pub const Runtime = struct {
         return if (facts.installed) |installed| installed.is_metask else false;
     }
 
+    pub fn runningTaskCount(self: *const Runtime) usize {
+        var count: usize = 0;
+        var cursor: task_runtime.Runtime.OperationCursor = .{};
+        while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
+            if (active.operation == .run) count += 1;
+        }
+        return count;
+    }
+
     /// The Tasks signing out would stop now, for the sign-out confirmation.
     pub fn metaskStopTargets(self: *Runtime) usize {
         var count: usize = 0;

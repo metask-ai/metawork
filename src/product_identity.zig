@@ -15,6 +15,9 @@ pub const artifact_kind = std.meta.stringToEnum(
 
 pub const bundle_id = app_manifest.id;
 pub const version = app_manifest.version;
+pub const commit = artifact_options.commit;
+pub const build_kind: enum(u8) { development, distribution, automation } =
+    if (artifact_kind == .automation) .automation else if (artifact_options.distribution) .distribution else .development;
 pub const automatic_update_checks = artifact_options.automatic_update_checks;
 pub const macos_data_directory_name = "MetaWork Dev";
 pub const windows_data_directory_name = "MetaWork";
