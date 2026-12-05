@@ -58,6 +58,36 @@ pub const Rule = struct {
             if (self.anchorSelected()) self.start_at_unix_seconds else null;
     }
 
+    pub fn missedPoints(self: Rule, first_due: u64, latest: u64) ?u64 {
+        const period: u64 = switch (self.frequency) {
+            .hourly => 3600,
+            .daily => 86400,
+            .weekly => 7 * 86400,
+            .monthly, .yearly => 0,
+        };
+        const per_period: u64 = if (self.frequency == .weekly) @popCount(self.selectedDays()) else 1;
+        var count: u64 = 0;
+        var point = first_due;
+        while (point < latest) {
+            // On a constant-offset stretch whole grid periods can be counted
+            // together. Cross the transition itself with the usual fold/gap
+            // resolver. The anchor can be the later instant in a fold.
+            if (period != 0 and point != self.start_at_unix_seconds and latest - point >= period) {
+                const span = offsetSpan(self.timezone, @intCast(point));
+                const last: u64 = if (span.end) |end| @min(latest, @as(u64, @intCast(end - 1))) else latest;
+                const periods = (last - point) / period;
+                if (periods != 0) {
+                    point += periods * period;
+                    count += periods * per_period;
+                    continue;
+                }
+            }
+            point = (self.firstAtOrAfter(point + 1) catch return null) orelse return null;
+            count += 1;
+        }
+        return count;
+    }
+
     fn aligned(self: Rule, query: u64, direction: Direction) error{InvalidSchedule}!?u64 {
         if (query > max_timestamp) return error.InvalidSchedule;
         const start: i64 = @intCast(self.start_at_unix_seconds);
@@ -204,12 +234,17 @@ fn wallDate(wall: i64) tempora.Date {
 }
 
 pub fn offsetAt(zone: Zone, timestamp: i64) i64 {
+    return offsetSpan(zone, timestamp).offset;
+}
+
+fn offsetSpan(zone: Zone, timestamp: i64) struct { offset: i64, end: ?i64 } {
     const value = data.entries[@intFromEnum(zone)];
     const transitions = value.transitions;
     if (transitions.len == 0 or timestamp > transitions[transitions.len - 1].at) {
         if (value.footer) |footer| {
             const rule = tempora.Timezone.Posix.parse(footer) catch unreachable;
-            return rule.info(timestamp, if (transitions.len == 0) null else transitions[transitions.len - 1].at).utc_offset_seconds;
+            const info = rule.info(timestamp, if (transitions.len == 0) null else transitions[transitions.len - 1].at);
+            return .{ .offset = info.utc_offset_seconds, .end = info.end_ts };
         }
     }
     var low: usize = 0;
@@ -218,7 +253,10 @@ pub fn offsetAt(zone: Zone, timestamp: i64) i64 {
         const middle = low + (high - low) / 2;
         if (transitions[middle].at <= timestamp) low = middle + 1 else high = middle;
     }
-    return if (low == 0) value.initial_offset else transitions[low - 1].offset;
+    return .{
+        .offset = if (low == 0) value.initial_offset else transitions[low - 1].offset,
+        .end = if (low < transitions.len) transitions[low].at else if (value.footer != null) timestamp + 1 else null,
+    };
 }
 
 fn resolveWall(zone: Zone, wall: i64) ?i64 {
