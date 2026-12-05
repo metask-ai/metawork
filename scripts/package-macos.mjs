@@ -1,4 +1,4 @@
-import { stageOfficeSkill } from "./office-skill-assets.mjs";
+import { stageOfficeSkill, verifyOfficeSkill } from "./office-skill-assets.mjs";
 import { withReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -608,6 +608,7 @@ export function verifyMacosMinimumSystemVersion(appPath) {
 // An unsigned run stops after this, because it is the last thing that can be
 // proven rather than faked.
 function verifyPackagedMacosAppContents(appIconArtifact) {
+  verifyOfficeSkill(path.join(packagedAppPath, "Contents", "Resources"));
   const sourceAssets = path.join(repositoryRoot, "frontend", "dist");
   const packagedAssets = path.join(
     packagedAppPath,

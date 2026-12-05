@@ -21,6 +21,7 @@ const packagingInputs = new Set([
   "scripts/build.mjs",
   "scripts/package-metadata.mjs",
   "scripts/main-package-contents.mjs",
+  "scripts/office-skill-assets.mjs",
   "scripts/macos-executable-integrity.mjs",
   "scripts/native-sdk-compat/macos-icon-composer.mjs",
   "scripts/verify-native-automation-isolation.mjs",
