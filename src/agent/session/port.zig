@@ -279,6 +279,7 @@ pub const SessionPort = struct {
         snapshot: *const fn (?*anyopaque) surface.SessionSnapshot,
         update_permission_mode: *const fn (?*anyopaque, session_control.PermissionMode, session_control.PermissionMode) Error!surface.PermissionModeUpdate,
         conversation_bounds: *const fn (?*anyopaque) Error!surface.ConversationBounds,
+        saved_session_state: *const fn (?*anyopaque) Error!surface.SavedSessionState,
         rewind_to_user_message: *const fn (?*anyopaque, u64) Error!surface.RewindOutcome,
         set_instructions: *const fn (?*anyopaque, surface.Instructions) Error!surface.InstructionsApplied,
         update_credential: *const fn (?*anyopaque, []const u8) Error!void,
@@ -373,6 +374,12 @@ pub const SessionPort = struct {
     /// `message_count + 1`; see `surface.ConversationBounds`.
     pub fn conversationBounds(self: SessionPort) Error!surface.ConversationBounds {
         return self.vtable.conversation_bounds(self.context);
+    }
+
+    /// What AgentCore holds of a Session opened as a saved session; see
+    /// `surface.SavedSessionState`. Idle-only.
+    pub fn savedSessionState(self: SessionPort) Error!surface.SavedSessionState {
+        return self.vtable.saved_session_state(self.context);
     }
 
     /// Drops the user message at `position` and everything after it. Only the

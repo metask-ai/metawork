@@ -474,6 +474,11 @@ pub const Configuration = struct {
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
+    /// Where a new Task's Conversation is kept. The Application chooses
+    /// `.saved_session`, having given AgentCore a state root to keep them in;
+    /// a composition that says nothing keeps new Tasks on checkpoints, the
+    /// way every Task created before saved sessions still runs.
+    new_task_conversation: task_runtime.TaskConversation = .checkpoint,
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
@@ -1461,6 +1466,7 @@ pub const Runtime = struct {
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
+    new_task_conversation: task_runtime.TaskConversation,
     allocator: std.mem.Allocator,
     io: std.Io,
     agent_runtime: *lifecycle.RuntimePort,
@@ -1801,6 +1807,7 @@ pub const Runtime = struct {
             .run_notifier = configuration.run_notifier,
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
+            .new_task_conversation = configuration.new_task_conversation,
             .updates = update.Runtime.init(product_identity.version, .{
                 .os = if (builtin.os.tag == .windows) .windows else .macos,
                 .arch = if (builtin.cpu.arch == .aarch64) .arm64 else .x64,
@@ -4690,6 +4697,7 @@ pub const Runtime = struct {
             .unavailable;
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
+            .conversation = self.new_task_conversation,
             .agent_runtime = self.agent_runtime.*,
             .execution = execution_input,
             .protocol = execution_input.target.protocol,

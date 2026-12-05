@@ -16,6 +16,8 @@ const checkpointColumns = [
   "checkpoint_binding_epoch",
 ];
 
+const blobColumns = checkpointColumns.slice(0, 3);
+
 function blob(value, length) {
   if (
     !(value instanceof Uint8Array) ||
@@ -46,7 +48,7 @@ export async function readFixtureCheckpoint(historyPath, taskId) {
   try {
     const row = database
       .prepare(
-        `SELECT id, checkpoint_anchor, ${checkpointColumns.join(", ")} FROM tasks WHERE id = ?`,
+        `SELECT id, saved_session_id, checkpoint_anchor, ${checkpointColumns.join(", ")} FROM tasks WHERE id = ?`,
       )
       .get(id);
     if (!row) return null;
@@ -57,19 +59,32 @@ export async function readFixtureCheckpoint(historyPath, taskId) {
     )
       throw new Error("Invalid checkpoint anchor");
     const empty = checkpointColumns.every((key) => row[key] === null);
-    if (!empty && checkpointColumns.some((key) => row[key] === null))
+    // A Task that keeps an AgentCore saved session has a record without the
+    // blob's three columns; every other record has all ten.
+    const blobless = blobColumns.every((key) => row[key] === null);
+    if (
+      !empty &&
+      (blobless !== (row.saved_session_id !== null) ||
+        checkpointColumns.some(
+          (key) =>
+            row[key] === null && !(blobless && blobColumns.includes(key)),
+        ))
+    )
       throw new Error("Incomplete checkpoint SQL field group");
     return {
       id: u64(row.id),
+      savedSessionId: row.saved_session_id,
       checkpointAnchor: row.checkpoint_anchor,
       checkpoint: empty
         ? null
         : {
-            blob: {
-              generation: u64(row.checkpoint_generation),
-              byte_size: u64(row.checkpoint_byte_size),
-              digest: blob(row.checkpoint_digest, 32).toString("hex"),
-            },
+            blob: blobless
+              ? null
+              : {
+                  generation: u64(row.checkpoint_generation),
+                  byte_size: u64(row.checkpoint_byte_size),
+                  digest: blob(row.checkpoint_digest, 32).toString("hex"),
+                },
             session: {
               logical_session_id: text(row.checkpoint_logical_session_id),
               last_run_id: u64(row.checkpoint_last_run_id),

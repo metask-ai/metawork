@@ -753,6 +753,9 @@ pub const TaskWire = struct {
     /// The highest compaction boundary this Task has observed. Positions at
     /// or below it were summarized away and can no longer be named.
     compact_boundary: u64 = 0,
+    /// AgentCore's id of the saved session holding the Conversation; absent
+    /// on a Task that predates saved sessions.
+    saved_session_id: ?[]const u8 = null,
     active_operation: ?OperationWire,
     runs: []RunWire,
     input_submissions: []InputSubmissionWire = &.{},
@@ -764,7 +767,8 @@ pub const TaskWire = struct {
 };
 
 pub const CheckpointWire = struct {
-    blob: CheckpointBlobWire,
+    /// Absent on a Task whose Conversation is an AgentCore saved session.
+    blob: ?CheckpointBlobWire,
     session: CheckpointSessionWire,
     anchor: CheckpointAnchorWire,
 };
@@ -1324,8 +1328,8 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
         allocator.free(task.runs);
         allocator.free(task.compacts);
         allocator.free(task.ui_history);
-        if (task.checkpoint) |checkpoint|
-            allocator.free(@constCast(checkpoint.blob.digest));
+        if (task.checkpoint) |checkpoint| if (checkpoint.blob) |blob|
+            allocator.free(@constCast(blob.digest));
     }
 }
 
@@ -1351,9 +1355,10 @@ pub fn projectTask(
         task_state.CheckpointAttempt.none
     else
         task.durable.checkpoint_attempt;
-    const checkpoint_digest = if (checkpoint) |value| blk: {
+    const checkpoint_blob: ?checkpoint_store.Identity = if (checkpoint) |value| value.blob else null;
+    const checkpoint_digest = if (checkpoint_blob) |blob| blk: {
         const digest = try allocator.alloc(u8, checkpoint_store.digest_bytes * 2);
-        const encoded = std.fmt.bytesToHex(value.blob.digest, .lower);
+        const encoded = std.fmt.bytesToHex(blob.digest, .lower);
         @memcpy(digest, &encoded);
         break :blk digest;
     } else null;
@@ -1505,6 +1510,7 @@ pub fn projectTask(
         },
         .next_run_generation = task.durable.next_run_generation,
         .compact_boundary = task.durable.compact_boundary,
+        .saved_session_id = if (task.durable.saved_session_id) |*id| id.slice() else null,
         .active_operation = switch (task.runtime.active_operation) {
             .none => null,
             .run => |id| .{ .kind = "run", .id = id },
@@ -1516,11 +1522,11 @@ pub fn projectTask(
         .compacts = compacts,
         .ui_history = ui_history,
         .checkpoint = if (checkpoint) |value| .{
-            .blob = .{
-                .generation = value.blob.generation,
-                .byte_size = value.blob.byte_size,
+            .blob = if (value.blob) |blob| .{
+                .generation = blob.generation,
+                .byte_size = blob.byte_size,
                 .digest = checkpoint_digest.?,
-            },
+            } else null,
             .session = .{
                 .logical_session_id = value.session.logical_session_id,
                 .last_run_id = value.session.last_run_id,
@@ -1538,6 +1544,13 @@ pub fn projectTask(
         .checkpoint_anchor = @tagName(checkpoint_anchor),
         .checkpoint_attempt = @tagName(checkpoint_attempt),
     };
+}
+
+/// A Task that keeps an AgentCore saved session has a record without a blob
+/// that names that session; every other Task has a record with one.
+fn checkpointBelongsToTask(checkpoint: CheckpointWire, saved_session_id: ?[]const u8) bool {
+    const saved = saved_session_id orelse return checkpoint.blob != null;
+    return checkpoint.blob == null and std.mem.eql(u8, checkpoint.session.logical_session_id, saved);
 }
 
 fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord) std.mem.Allocator.Error!RunInputWire {
@@ -2030,12 +2043,16 @@ pub fn restoreTask(
     wire: TaskWire,
 ) RestoreError!task_state.Task {
     validatePresentation(wire, projection.limits) catch return error.TaskStoreCorrupt;
+    const saved_session_id = if (wire.saved_session_id) |id|
+        agent.SavedSessionId.parse(id) orelse return error.TaskStoreCorrupt
+    else
+        null;
     const checkpoint_anchor = parseEnum(task_state.CheckpointAnchor, wire.checkpoint_anchor) orelse
         return error.TaskStoreCorrupt;
     const checkpoint_attempt = parseEnum(task_state.CheckpointAttempt, wire.checkpoint_attempt) orelse
         return error.TaskStoreCorrupt;
     var checkpoint = if (wire.checkpoint) |value|
-        try restoreCheckpointRecord(projection.allocator, wire.id, value, projection.limits)
+        try restoreCheckpointRecord(projection.allocator, wire.id, value, saved_session_id, projection.limits)
     else
         null;
     errdefer if (checkpoint) |*value| value.deinit(projection.allocator);
@@ -2196,6 +2213,7 @@ pub fn restoreTask(
             .compacts = compacts,
             .next_run_generation = wire.next_run_generation,
             .compact_boundary = wire.compact_boundary,
+            .saved_session_id = saved_session_id,
             .ui_history = ui_history,
             .ui_history_count = wire.ui_history.len,
             .ui_history_next = wire.ui_history.len,
@@ -2212,16 +2230,28 @@ fn restoreCheckpointRecord(
     allocator: std.mem.Allocator,
     task_id: u64,
     wire: CheckpointWire,
+    saved_session_id: ?agent.SavedSessionId,
     limits: Limits,
 ) RestoreError!checkpoint_record.Record {
-    var digest: [checkpoint_store.digest_bytes]u8 = undefined;
-    if (wire.blob.digest.len != digest.len * 2) return error.TaskStoreCorrupt;
-    _ = std.fmt.hexToBytes(&digest, wire.blob.digest) catch return error.TaskStoreCorrupt;
-    const canonical_digest = std.fmt.bytesToHex(digest, .lower);
-    if (!std.mem.eql(u8, &canonical_digest, wire.blob.digest))
+    // A saved-session Task has no blob and names its own session; any other
+    // Task is restored from a blob. Neither kind may carry the other's record.
+    if (!checkpointBelongsToTask(wire, if (saved_session_id) |*id| id.slice() else null))
         return error.TaskStoreCorrupt;
-    if (wire.blob.byte_size == 0 or
-        wire.session.logical_session_id.len == 0 or
+    const blob: ?checkpoint_store.Identity = if (wire.blob) |wire_blob| blob: {
+        var digest: [checkpoint_store.digest_bytes]u8 = undefined;
+        if (wire_blob.digest.len != digest.len * 2) return error.TaskStoreCorrupt;
+        _ = std.fmt.hexToBytes(&digest, wire_blob.digest) catch return error.TaskStoreCorrupt;
+        const canonical_digest = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &canonical_digest, wire_blob.digest) or wire_blob.byte_size == 0)
+            return error.TaskStoreCorrupt;
+        break :blob .{
+            .task_id = task_id,
+            .generation = wire_blob.generation,
+            .byte_size = wire_blob.byte_size,
+            .digest = digest,
+        };
+    } else null;
+    if (wire.session.logical_session_id.len == 0 or
         wire.session.logical_session_id.len > 4096 or
         wire.session.model.len == 0 or
         wire.session.model.len > limits.max_execution_model_bytes or
@@ -2245,12 +2275,7 @@ fn restoreCheckpointRecord(
     else
         return error.TaskStoreCorrupt;
     return .{
-        .blob = .{
-            .task_id = task_id,
-            .generation = wire.blob.generation,
-            .byte_size = wire.blob.byte_size,
-            .digest = digest,
-        },
+        .blob = blob,
         .session = .{
             .logical_session_id = logical_session_id,
             .last_run_id = wire.session.last_run_id,
@@ -4041,6 +4066,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
+    if (task.saved_session_id) |id| if (agent.SavedSessionId.parse(id) == null) return error.Invalid;
+    if (task.checkpoint) |checkpoint| if (!checkpointBelongsToTask(checkpoint, task.saved_session_id)) return error.Invalid;
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
@@ -6405,6 +6432,69 @@ test "legacy Task missing model intent preserves unknown source" {
     try std.testing.expect(parsed.value.model_intent == null);
     try validateTask(parsed.value, testLimits());
     try std.testing.expectEqualStrings("m", parsed.value.binding.model);
+}
+
+test "Task saved session identity survives framed history and is absent on a Task that predates it" {
+    var tasks = [_]TaskWire{reviewTestTask()};
+    tasks[0].saved_session_id = "000001a2431a8119c7b05378";
+    var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
+    var output: [64 * 1024]u8 = undefined;
+    const bytes = try encode(&output, .{ .next_workspace_id = 2, .next_workspace_recent_order = 2, .next_task_id = 2, .next_task_recent_order = 2, .workspaces = &workspaces, .tasks = &tasks }, testLimits());
+    var parsed = try decode(std.testing.allocator, bytes, testLimits());
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("000001a2431a8119c7b05378", parsed.value.tasks[0].saved_session_id.?);
+
+    const allocator = std.testing.allocator;
+    const current = try std.json.Stringify.valueAlloc(allocator, reviewTestTask(), .{});
+    defer allocator.free(current);
+    const legacy = try std.mem.replaceOwned(u8, allocator, current, "\"saved_session_id\":null,", "");
+    defer allocator.free(legacy);
+    try std.testing.expect(legacy.len < current.len);
+    var predating = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
+    defer predating.deinit();
+    try std.testing.expect(predating.value.saved_session_id == null);
+    try validateTask(predating.value, testLimits());
+}
+
+test "Task saved session identity rejects anything that is not a session id" {
+    for ([_][]const u8{
+        "",
+        "000001a2431a8119c7b0537",
+        "000001a2431a8119c7b053789",
+        "000001A2431A8119C7B05378",
+        "../../1a2431a8119c7b05378",
+    }) |invalid| {
+        var task = reviewTestTask();
+        task.saved_session_id = invalid;
+        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    }
+}
+
+test "a record without a blob belongs only to the Task that names the same saved session" {
+    const saved_id = "000001a2431a8119c7b05378";
+    const blob: CheckpointBlobWire = .{ .generation = 1, .byte_size = 1, .digest = "00" ** 32 };
+    const anchor: CheckpointAnchorWire = .{ .terminal = .{ .kind = "approval", .id = 1 }, .binding_epoch = 1 };
+    const cases = [_]struct { saved_session_id: ?[]const u8, blob: ?CheckpointBlobWire, logical_session_id: []const u8, valid: bool }{
+        .{ .saved_session_id = saved_id, .blob = null, .logical_session_id = saved_id, .valid = true },
+        .{ .saved_session_id = null, .blob = blob, .logical_session_id = "logical-session", .valid = true },
+        .{ .saved_session_id = saved_id, .blob = blob, .logical_session_id = saved_id, .valid = false },
+        .{ .saved_session_id = saved_id, .blob = null, .logical_session_id = "000001a2431a8119c7b05379", .valid = false },
+        .{ .saved_session_id = null, .blob = null, .logical_session_id = saved_id, .valid = false },
+    };
+    for (cases) |case| {
+        var task = reviewTestTask();
+        task.saved_session_id = case.saved_session_id;
+        task.checkpoint_anchor = "available";
+        task.checkpoint = .{
+            .blob = case.blob,
+            .session = .{ .logical_session_id = case.logical_session_id, .last_run_id = 0, .last_compact_id = 0, .model = "m" },
+            .anchor = anchor,
+        };
+        if (case.valid)
+            try validateTask(task, testLimits())
+        else
+            try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    }
 }
 
 test "Task model intent rejects malformed identity and zero revision" {

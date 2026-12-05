@@ -734,6 +734,8 @@ pub const CreateCandidate = struct {
     workspace_root: []u8,
     title: []u8,
     binding: task_agent_session.Binding,
+    /// The saved session `binding` was opened as, when it was opened as one.
+    saved_session_id: ?agent.SavedSessionId = null,
     execution: owned_task_execution.OwnedTaskExecution,
     pinned_catalog: ?product_skill.catalog.Snapshot,
     mcp_authority: task_attachment.McpAuthorityAtCreation,
@@ -744,7 +746,18 @@ pub const CreateWorkspaceTrust = union(enum) {
     temporary: []const u8,
 };
 
+/// Where a new Task's Conversation is kept between processes.
+pub const TaskConversation = enum {
+    /// In a checkpoint blob MetaWork exports and restores. Every Task created
+    /// before saved sessions is kept this way, and stays so.
+    checkpoint,
+    /// In an AgentCore saved session, which the MetaCodes CLI reads and
+    /// continues too.
+    saved_session,
+};
+
 pub const CreateTaskInput = struct {
+    conversation: TaskConversation,
     agent_runtime: agent.RuntimePort,
     execution: models_contract.ConfigInput,
     protocol: task_state.Protocol,
@@ -1701,6 +1714,7 @@ pub const Runtime = struct {
                 .expected_mode = agentSessionPermission(task.durable.permission_profile, task.durable.permission_interaction).mode,
                 .target_mode = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode,
                 .mutate = mutate,
+                .saved_session_id = task.durable.saved_session_id,
             } },
         };
         // The job owns resources even if executor admission rejects it.
@@ -2520,6 +2534,12 @@ pub const Runtime = struct {
                 .granted_skill_ids = input.granted_skill_ids,
             } else null,
             .mcp_selection = input.mcp_selection,
+            .saved_session = switch (input.conversation) {
+                .checkpoint => .none,
+                // Where the MetaCodes CLI keeps its own, so either can
+                // continue the other's.
+                .saved_session => .create,
+            },
         });
         var pinned: ?product_skill.catalog.Snapshot = input.pinned_catalog.*;
         input.pinned_catalog.* = null;
@@ -2545,6 +2565,14 @@ pub const Runtime = struct {
         workspace_live = false;
         title_live = false;
         pinned = null;
+        // The Task has to name its saved session before it is durable: the
+        // next process opens the Conversation by this id and nothing else.
+        if (input.conversation == .saved_session) {
+            candidate.saved_session_id = savedSessionId(&candidate.binding) catch |err| {
+                deinitCreateCandidate(self, &candidate, input.release);
+                return err;
+            };
+        }
         input.workspace_order.apply();
         const result = self.create(
             &candidate,
@@ -2614,6 +2642,7 @@ pub const Runtime = struct {
                 .title = owned.title,
                 .runs = runs,
                 .compacts = compacts,
+                .saved_session_id = owned.saved_session_id,
                 .ui_history = ui_history,
             },
             .runtime = .{
@@ -3922,6 +3951,7 @@ pub const Runtime = struct {
             .last_run_id = run_id,
             .last_compact_id = task_policy.lastConversationCompactId(task),
             .model = run_record.execution_model,
+            .saved_session_id = task.durable.saved_session_id,
         };
 
         const previous_title = task.durable.title;
@@ -4050,6 +4080,7 @@ pub const Runtime = struct {
             .last_run_id = after_run_id,
             .last_compact_id = operation_id,
             .model = task.durable.execution_model,
+            .saved_session_id = task.durable.saved_session_id,
         };
         const previous_active_operation = task.runtime.active_operation;
         const previous_recent_order = task.durable.recent_order;
@@ -6768,7 +6799,9 @@ pub const Runtime = struct {
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             const record = task.durable.checkpoint orelse continue;
-            store.verify(record.blob) catch |err| {
+            // A saved-session record has no blob in this store to verify.
+            const blob = record.blob orelse continue;
+            store.verify(blob) catch |err| {
                 const anchor: task_state.CheckpointAnchor = switch (err) {
                     error.BlobMissing => .blob_missing,
                     error.BlobMismatch => .blob_mismatch,
@@ -6791,7 +6824,7 @@ pub const Runtime = struct {
         }
         var reference_count: usize = 0;
         for (self.tasks) |entry| if (entry) |task|
-            if (task.durable.checkpoint != null) {
+            if (task.durable.checkpoint) |record| if (record.blob != null) {
                 reference_count += 1;
             };
         const references = self.allocator.alloc(
@@ -6804,8 +6837,8 @@ pub const Runtime = struct {
         defer self.allocator.free(references);
         var index: usize = 0;
         for (self.tasks) |entry| if (entry) |task|
-            if (task.durable.checkpoint) |record| {
-                references[index] = record.blob;
+            if (task.durable.checkpoint) |record| if (record.blob) |blob| {
+                references[index] = blob;
                 index += 1;
             };
         store.cleanupOrphans(self.allocator, references) catch |err| {
@@ -6901,7 +6934,7 @@ pub const Runtime = struct {
                     postprocess.payload = .none;
                     postprocess.state.store(.settled, .release);
                     releaseCheckpointLease(postprocess);
-                    effects.delete(rejected_identity);
+                    if (rejected_identity) |identity| effects.delete(identity);
                     return true;
                 };
                 switch (effects.commit(.{
@@ -7889,7 +7922,7 @@ pub const Runtime = struct {
         if (input.workspace_id != task.durable.workspace_id or
             input.workspace_epoch != task.durable.workspace_epoch or
             (!attached_rebind and checkpoint == null and !freshConversationAllowed(task)) or
-            (checkpoint != null and input.checkpoint_store == null))
+            (checkpoint != null and checkpoint.?.blob != null and input.checkpoint_store == null))
             return error.RecoveryUnavailable;
         if (input.execution.execution_generation == 0 or
             (input.rebind == null and input.execution.target.protocol != task.durable.execution_protocol))
@@ -7991,6 +8024,7 @@ pub const Runtime = struct {
                 .permission_mode = permission.mode,
                 .shell_policy = permission.shell,
                 .permission_interaction = permission.interaction,
+                .saved_session_id = task.durable.saved_session_id,
             },
         };
         job.continuation_source_id = input.continuation_source_id;
@@ -8169,7 +8203,7 @@ pub const Runtime = struct {
     ) task_recovery.RecoveryAdmissionFacts {
         const checkpoint = task.durable.checkpoint;
         const checkpoint_binding_valid = if (checkpoint) |record| binding: {
-            if (record.blob.generation == 0) break :binding false;
+            if (record.blob) |blob| if (blob.generation == 0) break :binding false;
             record.validateBinding(task.durable.id, task.durable.binding_epoch) catch
                 break :binding false;
             break :binding true;
@@ -8570,9 +8604,28 @@ pub const Runtime = struct {
         return changed;
     }
 
+    /// Names the saved session an installed Session holds. It is the Task's
+    /// own unless the Task had none AgentCore could open, which is only a
+    /// Task whose Conversation is still empty; a record of that empty
+    /// Conversation follows the Task to the new session.
+    fn adoptSavedSession(self: *Runtime, task: *task_state.Task, installed: ?agent.SavedSessionId) bool {
+        const next = installed orelse return false;
+        if (task.durable.saved_session_id) |current| if (current.eql(next)) return false;
+        if (task.durable.checkpoint) |*record| if (record.blob == null) {
+            std.debug.assert(record.session.last_run_id == 0 and record.session.last_compact_id == 0);
+            const renamed = self.allocator.dupe(u8, next.slice()) catch return false;
+            self.allocator.free(record.session.logical_session_id);
+            record.session.logical_session_id = renamed;
+        };
+        task.durable.saved_session_id = next;
+        return true;
+    }
+
     fn retireUnusedRecoveryCheckpoint(task: *const task_state.Task, record: checkpoint_record.Record, effects: RecoveryEffects) void {
-        if (task.durable.checkpoint) |current| if (checkpointIdentityEqual(current.blob, record.blob)) return;
-        if (effects.retire_checkpoint_fn) |retire| retire(effects.context, record.blob);
+        // Only a blob is anything to retire: a saved-session record owns no file.
+        const blob = record.blob orelse return;
+        if (task.durable.checkpoint) |current| if (current.samePoint(record)) return;
+        if (effects.retire_checkpoint_fn) |retire| retire(effects.context, blob);
     }
 
     fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects) void {
@@ -8816,8 +8869,8 @@ pub const Runtime = struct {
                         const candidate: task_state.CheckpointCandidate = .{ .record = rebind.baseline.?, .metrics = .{ .chunk_count = 0, .export_duration_ns = 0 } };
                         _ = beginCheckpointCoverageOverlay(task, &candidate) orelse unreachable;
                         if (task.durable.checkpoint) |*old| {
-                            if (!checkpointIdentityEqual(old.blob, rebind.baseline.?.blob))
-                                if (effects.retire_checkpoint_fn) |retire| retire(effects.context, old.blob);
+                            if (!old.samePoint(rebind.baseline.?)) if (old.blob) |blob|
+                                if (effects.retire_checkpoint_fn) |retire| retire(effects.context, blob);
                             old.deinit(self.allocator);
                         }
                         task.durable.checkpoint = rebind.baseline;
@@ -8972,7 +9025,7 @@ pub const Runtime = struct {
                         current.session.last_run_id == expected.session.last_run_id and current.session.last_compact_id == expected.session.last_compact_id;
                 } else if (job.attempt.checkpoint) |expected|
                     if (task.durable.checkpoint) |record|
-                        checkpointIdentityEqual(record.blob, expected.blob) and task_policy.checkpointMatchesCurrentHistory(task, record)
+                        record.samePoint(expected) and task_policy.checkpointMatchesCurrentHistory(task, record)
                     else
                         false
                 else
@@ -9086,9 +9139,9 @@ pub const Runtime = struct {
                                         // The original baseline is still needed
                                         // for a possible rollback. A superseded
                                         // committed target is no longer needed.
-                                        const baseline_owned = if (job.attempt.checkpoint) |baseline| checkpointIdentityEqual(old.blob, baseline.blob) else false;
-                                        if (!baseline_owned and !checkpointIdentityEqual(old.blob, record.blob))
-                                            if (effects.retire_checkpoint_fn) |retire| retire(effects.context, old.blob);
+                                        const baseline_owned = if (job.attempt.checkpoint) |baseline| old.samePoint(baseline) else false;
+                                        if (!baseline_owned and !old.samePoint(record)) if (old.blob) |blob|
+                                            if (effects.retire_checkpoint_fn) |retire| retire(effects.context, blob);
                                         old.deinit(self.allocator);
                                     }
                                     task.durable.checkpoint = record;
@@ -9164,6 +9217,7 @@ pub const Runtime = struct {
                         .execution = candidate.takeExecution(),
                         .pinned_catalog = pinned,
                     } };
+                    if (self.adoptSavedSession(task, candidate.saved_session_id)) result.durable_changed = true;
                     if (task.runtime.parked_capabilities) |*inputs| {
                         inputs.release() catch {};
                         task.runtime.parked_capabilities = null;
@@ -10590,6 +10644,12 @@ fn releaseProjectedSlice(
     self.allocator.free(value);
 }
 
+fn savedSessionId(binding: *task_agent_session.Binding) agent.Error!agent.SavedSessionId {
+    var access = try binding.acquireAccess();
+    defer access.deinit();
+    return (try access.savedSessionState()).session_id;
+}
+
 fn deinitCreateCandidate(
     self: *Runtime,
     candidate: *CreateCandidate,
@@ -11604,6 +11664,9 @@ fn exportRecoveryCheckpoint(job: *recovery_job.Job, access: *task_agent_session.
         .expected_mode = job.attempt.permission_mode,
         .target_mode = job.attempt.permission_mode,
         .mutate = false,
+        // The Session being exported: the one this job opened, else the
+        // Task's own, which a rebind exports before closing it.
+        .saved_session_id = job.saved_session_id orelse job.attempt.saved_session_id,
     };
     return switch (approval_job.exportCheckpoint(job.allocator, &job.cancellation, &work)) {
         .checkpoint => |record| .{ .checkpoint = record },

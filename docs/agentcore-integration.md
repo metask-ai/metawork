@@ -73,7 +73,13 @@ Agent 复制官方 MCP catalog 的 `fresh` 与 `ttl_remaining_ms`，供宿主判
 
 Agent 将官方 descriptor 调用前的单调时钟观测与该不可变目录一同持有，向 Product 提供可扣除的观测 age；缺少时钟观测、时间倒退或溢出均不能证明 freshness。官方 refresh 入口明确返回 busy、out-of-memory 或 resource-limit 的未发布拒绝时，保留原 generation 并提供 typed `refresh_rejected` 事实；describe/解码/投影失败及未知状态不能按此处理，因为 Core 可能已经发布新目录。此事实只证明未发生替换，不刷新旧 TTL，也不把单服务 `tools/list` 失败发布的收缩目录解释为未发布。
 
-`agent/checkpoint.zig` 独占流式 export 与 typed Session description；`agent/checkpoint_restore.zig` 独占 source callback、restore config/report、post-restore description 与 expectation 对账。Product Control 持久化 opaque blob 和无 secret `CheckpointRecord`；冷启动恢复把经过 size/hash 再校验的 source、精确 Workspace/ExecutionConfig 与 null Skill catalog/policy、null MCP selection、null durable permission rules交给 Agent。AgentCore 可以返回 complete 或 degraded 的有效 Session；二者都保留同一 Conversation，degraded report 精确说明被安全失效的可选 authority。restore 不读取私有 transcript，不从 CLI 行为推断 resume，也不在 `agent/` 外复制 ABI。
+`agent/checkpoint.zig` 独占流式 export 与 typed Session description；`agent/checkpoint_restore.zig` 独占 source callback、restore config/report、post-restore description 与 expectation 对账。Product Control 持久化 opaque blob 和无 secret `CheckpointRecord`；冷启动恢复把经过 size/hash 再校验的 source、精确 Workspace/ExecutionConfig 与 null Skill catalog/policy、null MCP selection、null durable permission rules交给 Agent。AgentCore 可以返回 complete 或 degraded 的有效 Session；二者都保留同一 Conversation，degraded report 精确说明被安全失效的可选 authority。
+
+Conversation 有两条并存的恢复路径，由 Session 打开选项 `saved_session` 区分。`.none` 是上述 checkpoint 路径，AgentCore 不为它保存会话；`.create` 让 AgentCore 把 Conversation 保存为新的已保存会话（`SessionCreateConfigV1.persist_transcript = 1`），`.open` 以 `saved_session_id` 打开一个已保存会话并续写。checkpoint restore 只接受 `.none`。已保存会话的位置、格式与读写完全由 AgentCore 拥有，MetaCodes CLI 读写的是同一种记录：MetaWork 不读取或写入会话文件，不从 CLI 行为推断 resume，只通过官方 `transcript` 表读取确认所需的消息计数，也不在 `agent/` 外复制 ABI。打开失败保留官方含义：其余配置已由 Host 校验时，`invalid_argument` 表示该 Workspace 下没有这个已保存会话，`logical_session_conflict` 表示已有 live Session 持有它，`invalid_state` 表示 AgentCore 没有可用的 state root。
+
+state root 是进程级设置，同一进程内的 Runtime 必须指向同一位置。`Limits.state_root` 为空时不传 `RuntimeSettingsV1`，由库按 MetaCodes CLI 的规则解析，这是双方能找到对方会话的原因；Application 仅在用户目录被显式配置时把其下的 `.metacodes` 交给执行进程。
+
+`Session.savedSessionState` 是 idle-only 的 describe-backed 读取，返回会话 id，以及 live Conversation 与已保存会话各自的消息数和 compact 边界。AgentCore 在 Run、compact 与 rewind 之后写入已保存会话且不报告写入失败，调用方以两侧比较确认；compact 只移动边界、不改变消息数，所以两个量都要比较。以已保存会话打开的 Session 的 Run/compact 计数从零开始，不能作为 checkpoint export 的 expectation 来源，因此同一 Session 不同时走两条路径。
 
 `Runtime.restoreSessionRoute` 按 catalog query 的既有并发范式工作：在 `sessions_mutex` 内预留 Session slot 并递增 active restore count，解锁后执行可能流式读取整个 checkpoint 的 ABI 调用，返回后重新加锁对账并在 shutdown 已开始时拒绝安装。`Runtime.shutdown()` 自己等待 restore、catalog 与 MCP in-flight 调用归零，然后关闭 Sessions、检查 catalog leases 并调用 `RuntimeApi.destroy`；Product Control/Application 的正常关闭顺序不能替代这条 Agent-owned fence。
 

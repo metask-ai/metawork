@@ -198,6 +198,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).conversationBounds();
         }
     }.call,
+    .saved_session_state = struct {
+        fn call(context: ?*anyopaque) surface.Error!surface.SavedSessionState {
+            return sessionOf(context).savedSessionState();
+        }
+    }.call,
     .rewind_to_user_message = struct {
         fn call(context: ?*anyopaque, position: u64) surface.Error!surface.RewindOutcome {
             return sessionOf(context).rewindToUserMessage(position);

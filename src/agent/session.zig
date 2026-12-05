@@ -27,6 +27,7 @@ const ModelBinding = model_binding.ModelBinding;
 // Session remains the composition root for the Session-bound domain object.
 const session_runtime = @import("session/runtime.zig");
 const session_prompt = @import("session/prompt.zig");
+const session_saved = @import("session/saved.zig");
 const session_guidance = @import("session/guidance.zig");
 const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
@@ -41,6 +42,9 @@ pub const max_submitted_inputs = surface.max_submitted_inputs;
 pub const max_submitted_input_bytes = surface.max_submitted_input_bytes;
 pub const PermissionModeUpdate = surface.PermissionModeUpdate;
 pub const ConversationBounds = surface.ConversationBounds;
+pub const SavedSession = surface.SavedSession;
+pub const SavedSessionId = surface.SavedSessionId;
+pub const SavedSessionState = surface.SavedSessionState;
 pub const RewindRefusal = surface.RewindRefusal;
 pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
@@ -504,6 +508,13 @@ pub const Limits = struct {
     /// its own: Product routes events to a Task by route id, and Tasks it has
     /// not touched since still hold the dead process's ids.
     session_id_floor: u64 = 0,
+    /// The absolute state root AgentCore keeps saved sessions under.
+    ///
+    /// Empty leaves the library to resolve it the way the MetaCodes CLI does
+    /// (`METACODES_HOME`, else the user's `.metacodes`), which is what makes
+    /// a session saved here one the CLI finds. The setting belongs to the
+    /// process: every Runtime in it has to name the same root.
+    state_root: []const u8 = "",
 };
 
 const max_core_session_id_bytes: usize = @intCast(wire.MAX_SESSION_ID_BYTES_V1);
@@ -604,6 +615,8 @@ pub const Session = struct {
     skill_restore_inputs: ?*SkillRestoreInputs = null,
     mcp_restore_selection: ?*McpRestoreSelection = null,
     core_session_identity: CoreSessionIdentity = .unbound,
+    /// Whether AgentCore keeps this Session as a saved session.
+    saved: bool = false,
     cancel_requested: bool = false,
     active_refs: usize = 0,
     active_callback_refs: usize = 0,
@@ -1279,6 +1292,49 @@ pub const Session = struct {
             else => return error.SessionNotIdle,
         }
         return self.conversationBoundsLocked();
+    }
+
+    /// Reads what AgentCore holds of this saved Session. Idle-only, for the
+    /// reason `conversationBounds` is: both counts are of a Conversation
+    /// that must not be moving while they are read.
+    pub fn savedSessionState(self: *Session) Error!SavedSessionState {
+        self.lock();
+        defer self.unlock();
+        if (self.agent_runtime.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
+        switch (self.state) {
+            .idle => {},
+            .poisoned => return error.SessionPoisoned,
+            .closing, .closed => return error.SessionClosing,
+            else => return error.SessionNotIdle,
+        }
+        if (!self.saved) return error.SavedSessionStateUnavailable;
+        const bounds = self.conversationBoundsLocked() catch |err| return switch (err) {
+            error.RewindFailed => error.SavedSessionStateUnavailable,
+            else => err,
+        };
+        // The describe above bound the identity or failed.
+        const identity = self.core_session_identity.bound;
+        const session_id = SavedSessionId.parse(identity.bytes[0..identity.len]) orelse {
+            self.dependency_contract_failure = true;
+            self.state = .poisoned;
+            self.broadcast();
+            return error.SavedSessionStateUnavailable;
+        };
+        const raw_runtime = self.agent_runtime.runtime orelse return error.RuntimeShuttingDown;
+        const saved = session_saved.extent(
+            self.agent_runtime.allocator,
+            self.agent_runtime.api,
+            raw_runtime,
+            self.workspace_root,
+            session_id,
+        ) catch return error.SavedSessionStateUnavailable;
+        return .{
+            .session_id = session_id,
+            .message_count = bounds.message_count,
+            .saved_message_count = saved.message_count,
+            .compact_boundary = bounds.compact_boundary,
+            .saved_compact_boundary = saved.compact_boundary,
+        };
     }
 
     /// Drops the user message at `position` and everything after it, so the
