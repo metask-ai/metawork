@@ -242,9 +242,14 @@ fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Argum
         .powerpoint => "pptx",
         .excel => "xlsx",
     };
+    const scope = switch (kind) {
+        .word => "Headers, footers, footnotes, endnotes and comments are omitted.",
+        .excel => "Dates and numbers are returned as stored. Comments are omitted.",
+        .powerpoint => "Speaker notes and comments are omitted.",
+    };
     // Keep null nextCursor explicit while omitting unused per-format item fields.
     const items = try std.json.Stringify.valueAlloc(a, page.items.items, .{ .emit_null_optional_fields = false });
-    const response = try std.fmt.allocPrint(allocator, "{{\"status\":\"ok\",\"format\":\"{s}\",\"items\":{s},\"nextCursor\":{s},\"warnings\":[\"Text and stored values only; images and embedded objects are omitted.\"]}}", .{ format, items, if (next) |token| try std.json.Stringify.valueAlloc(a, @as([]const u8, &token), .{}) else "null" });
+    const response = try std.fmt.allocPrint(allocator, "{{\"status\":\"ok\",\"format\":\"{s}\",\"items\":{s},\"nextCursor\":{s},\"warnings\":[\"Text and stored values only. Images and embedded objects are omitted.\",\"{s}\"]}}", .{ format, items, if (next) |token| try std.json.Stringify.valueAlloc(a, @as([]const u8, &token), .{}) else "null", scope });
     std.debug.assert(response.len <= 32768);
     return response;
 }
@@ -306,5 +311,27 @@ test "ReadOffice enforces per-part and aggregate decompressed byte limits" {
         defer file.close(io);
         const result = read(io, std.testing.allocator, file, .{ .path = name }, @splat(17), &.init(false));
         try std.testing.expectEqual(tool.Failure.size_limit, result.failed);
+    }
+}
+
+test "ReadOffice warnings name the omitted parts and stored number semantics" {
+    const io = std.testing.io;
+    var dir = try fixtures();
+    defer dir.close(io);
+    for ([_][2][]const u8{
+        .{ "pages.docx", "Headers, footers, footnotes, endnotes and comments are omitted." },
+        .{ "pages.xlsx", "Dates and numbers are returned as stored. Comments are omitted." },
+        .{ "pages.pptx", "Speaker notes and comments are omitted." },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const file = try dir.openFile(io, case[0], .{});
+        defer file.close(io);
+        const result = read(io, arena.allocator(), file, .{ .path = case[0], .limit = 1 }, @splat(5), &.init(false));
+        try std.testing.expect(result == .page);
+        const parsed = try std.json.parseFromSliceLeaky(struct { warnings: []const []const u8 }, arena.allocator(), result.page, .{ .ignore_unknown_fields = true });
+        for (parsed.warnings) |warning| {
+            if (eq(u8, warning, case[1])) break;
+        } else return error.MissingScopeWarning;
     }
 }
