@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main]
 
@@ -136,10 +136,39 @@ jobs:
       - name: Run Node tests
         run: npm run test:node
 
-  native-tests:
+  pr-check-plan:
+    name: Plan automatic PR checks
     if: >-
-      github.event_name == 'push' ||
-      (github.event.action == 'labeled' && github.event.label.name == 'full-native')
+      github.event_name == 'pull_request' &&
+      github.event.action != 'labeled' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.select.outputs.native }}
+      packaging: ${{ steps.select.outputs.packaging }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+
+      - name: Classify merge candidate changes
+        id: select
+        run: node scripts/classify-ci-inputs.mjs
+
+  native-tests:
+    needs: pr-check-plan
+    # The planning job is skipped for main pushes and manual label runs.
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'full-native') ||
+        (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.native == 'true')
+      )
     name: Native tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     # Every timeout in this workflow is about twice the job's measured wall
@@ -196,9 +225,13 @@ jobs:
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
   packaging:
+    needs: pr-check-plan
     if: >-
-      github.event_name == 'push' ||
-      (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package')
+      !cancelled() && (
+        github.event_name == 'push' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package') ||
+        (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.packaging == 'true')
+      )
     name: Unsigned package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     # Twice the 10 minutes the Windows installer measures on this image. The
