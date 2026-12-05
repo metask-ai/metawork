@@ -288,15 +288,14 @@ pub const Coordinator = struct {
         return null;
     }
 
-    /// Accepts the request and answers it later through `responder`; false
-    /// means the request itself was invalid and nothing was taken.
+    /// Returns true once this owner has answered or taken responsibility for the reply.
     pub fn submit(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: feedback.Submission) bool {
         self.assertMain();
-        if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(request.delivery);
+        if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(request.delivery) else null;
-        const crash = if (request.crash) self.crash orelse return self.reject(request.delivery) else null;
+        const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
+        const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
         } else return self.failNow(reply, request.delivery, .busy);
@@ -309,7 +308,7 @@ pub const Coordinator = struct {
             .diagnostics = if (crash != null) .{ .source = .crash } else request.diagnostics,
         }) catch |err| return switch (err) {
             error.OutOfMemory => self.failNow(reply, request.delivery, .encoding),
-            error.InvalidReport => self.reject(request.delivery),
+            error.InvalidReport => self.reject(responder, bridge_id, request.delivery),
         };
         const job = self.prepare(reply, request, report_json, transcript, crash) catch {
             self.allocator.free(report_json);
@@ -334,10 +333,11 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn reject(self: *Coordinator, delivery: feedback.Delivery) bool {
-        const result: Result = .{ .state = .rejected, .reason = .invalid_request, .origin = .user };
+    fn reject(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, delivery: feedback.Delivery) bool {
+        const result: Result = .{ .state = .rejected, .reason = .invalid_request, .origin = .internal };
         result.record(self.log_sink, delivery);
-        return false;
+        responder.fail(bridge_id, .handler_failed, "Feedback was not sent") catch {};
+        return true;
     }
 
     fn failNow(self: *Coordinator, reply: Reply, delivery: feedback.Delivery, reason: Reason) bool {
@@ -621,10 +621,10 @@ test "feedback uploads a staged transcript as the only session file" {
         .key = key,
         .transcript_bytes = first.len,
     };
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     request.key = "9f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
     request.transcript_bytes = first.len + second.len;
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     request.key = key;
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     settle(&coordinator);
@@ -647,7 +647,7 @@ test "feedback refuses a crash report when this launch holds no crash record" {
     var coordinator = harness.coordinator();
     coordinator.log_sink = records.sink();
     defer coordinator.shutdown();
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-3", .{
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-3", .{
         .delivery = .upload,
         .request_id = 9,
         .kind = .@"error",
@@ -656,7 +656,7 @@ test "feedback refuses a crash report when this launch holds no crash record" {
         .crash = true,
     }));
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "user" });
+    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "internal" });
 }
 
 fn submission(delivery: feedback.Delivery) feedback.Submission {
@@ -694,14 +694,15 @@ test "feedback submit records each direct refusal once for either delivery" {
             coordinator.log_sink = records.sink();
             const accepted = coordinator.submit(harness.responder(), "bridge", request);
             coordinator.drain();
-            try std.testing.expectEqual(case != .invalid_report, accepted);
-            try std.testing.expectEqual(@intFromBool(accepted), harness.responses);
+            try std.testing.expect(accepted);
+            try std.testing.expectEqual(1, harness.responses);
+            if (case == .invalid_report) try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
             try std.testing.expectEqual(1, records.count);
             const reason: Reason = if (case == .invalid_report) .invalid_request else std.meta.stringToEnum(Reason, @tagName(case)).?;
             const expected = .{
-                .outcome = if (!accepted) State.rejected else if (delivery == .upload) State.unavailable else State.failed,
+                .outcome = if (case == .invalid_report) State.rejected else if (delivery == .upload) State.unavailable else State.failed,
                 .reason = reason,
-                .origin = if (accepted) log.Origin.internal else log.Origin.user,
+                .origin = log.Origin.internal,
             };
             try records.expect(0, if (delivery == .upload) .@"feedback.upload_finished" else .@"feedback.archive_finished", .@"error", expected);
         }

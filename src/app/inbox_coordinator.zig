@@ -538,16 +538,7 @@ const Job = struct {
     fn rejected(self: *Job, request: std.meta.Tag(inbox.Request), response: ?http.Response, reason: enum { http_status, invalid_response, transport }, body_bytes: ?usize) void {
         const sink = self.log_sink orelse return;
         const status: ?u16 = if (response) |r| r.status else null;
-        const retry = switch (self.work) {
-            .stream, .forward => true,
-            .sync => |s| switch (s.work) {
-                .list_backfill => false,
-                .read => if (self.failure) |failure| failure == .transport else false,
-                else => true,
-            },
-            else => false,
-        };
-        sink.record(if (retry and status != 401 and status != 403) .warn else .@"error", .@"inbox.request_rejected", .{
+        sink.record(.info, .@"inbox.request_rejected", .{
             .request = request,
             .reason = reason,
             .http_status = status,
@@ -2884,6 +2875,8 @@ const TestTransport = struct {
     member: []const u8 = empty_list,
     backward: []const u8 = empty_list,
     member_status: u16 = 200,
+    read_status: u16 = 200,
+    backfill_status: u16 = 200,
     /// Holds every request until cleared, to keep a job in flight.
     block: std.atomic.Value(bool) = .init(false),
     /// Holds only member pages.
@@ -2954,6 +2947,8 @@ const TestTransport = struct {
                 self.first,
         };
         var status = self.status;
+        if (request == .messages and (request.messages.before_id != null or request.messages.before_ms != null)) status = self.backfill_status;
+        if (request == .read) status = self.read_status;
         if (request == .send) status = self.send_status orelse {
             self.mutex.unlock(testing.io);
             return error.Network;
@@ -3308,7 +3303,7 @@ test "inbox coordinator: a refused key stops everything until the user retries; 
     fixture.settle();
     try testing.expectEqual(inbox.State.reauthorize, fixture.view().state);
     try states.expect(1, .@"inbox.state_changed", .@"error", .{ .from = "checking", .to = "reauthorize", .storage = "temporary", .origin = "external_service" });
-    try rejects.expect(0, .@"inbox.request_rejected", .@"error", .{ .request = "me", .reason = "http_status", .http_status = 401, .origin = "external_service" });
+    try rejects.expect(0, .@"inbox.request_rejected", .info, .{ .request = "me", .reason = "http_status", .http_status = 401, .origin = "external_service" });
     try testing.expect(fixture.host.timer_ms == null);
     const asked = fixture.transport.count;
     fixture.host.now_ms += 10 * inbox.Limits.poll_interval_ms;
@@ -3333,6 +3328,29 @@ test "inbox coordinator: a refused key stops everything until the user retries; 
     const finds = fixture.source.finds;
     _ = fixture.coordinator.retry(fixture.binding());
     try testing.expectEqual(finds + 1, fixture.source.finds);
+}
+
+test "inbox coordinator records read and list backfill 404 replies at info" {
+    for ([_]bool{ false, true }) |backfill| {
+        var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+        fixture.transport.first = incomplete_first;
+        fixture.init();
+        defer fixture.deinit();
+        fixture.coordinator.start(true);
+        fixture.settle();
+        var records: log.testing.Records = .{ .only = .@"inbox.request_rejected" };
+        fixture.coordinator.log_sink = records.sink();
+        if (backfill) {
+            fixture.transport.backfill_status = 404;
+            try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.loadEarlier(fixture.binding()));
+        } else {
+            fixture.transport.read_status = 404;
+            try testing.expectEqual(inbox.CommandOutcome.accepted, fixture.coordinator.markRead(fixture.binding(), "ann", "7"));
+        }
+        fixture.settle();
+        try testing.expect(records.count > 0);
+        for (0..records.count) |index| try records.expect(index, .@"inbox.request_rejected", .info, .{ .request = @as([]const u8, if (backfill) "messages" else "read"), .reason = "http_status", .http_status = 404, .origin = "external_service" });
+    }
 }
 
 test "inbox send 403 keeps the caller key on the wire and out of every log field" {
@@ -3360,7 +3378,7 @@ test "inbox send 403 keeps the caller key on the wire and out of every log field
         defer parsed.deinit();
         const id = parsed.value.client_request_key;
         try testing.expectEqual(36, id.len);
-        try records.expect(i, .@"inbox.request_rejected", .@"error", .{ .request = "send", .reason = "http_status", .http_status = 403, .origin = "external_service", .client_request_key = id });
+        try records.expect(i, .@"inbox.request_rejected", .info, .{ .request = "send", .reason = "http_status", .http_status = 403, .origin = "external_service", .client_request_key = id });
         if (i == 0) @memcpy(&first_id, id) else try testing.expect(!std.mem.eql(u8, &first_id, id));
     }
 }

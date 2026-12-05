@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
     const contract_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-contract", .root_module = existingImport(logging, "metawork_log_contract") }));
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     // The default App and Bridge roots already run these filtered cases.
-    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics", "startup reports an unclean" } })).step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics", "startup reports an unclean", "startup classifies Office Skill" } })).step);
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),

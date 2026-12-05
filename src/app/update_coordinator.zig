@@ -323,7 +323,7 @@ pub const Coordinator = struct {
     }
 
     fn recordDownload(self: *Coordinator, result: update.HeadResult, status: ?u16, request_id: ?u64, origin: ?log.Origin) void {
-        if (self.log_sink) |sink| sink.record(if (result == .accessible) .info else .@"error", .@"update.download_checked", .{
+        if (self.log_sink) |sink| sink.record(if (result == .accessible or result == .unsupported) .info else .@"error", .@"update.download_checked", .{
             .result = result,
             .http_status = status,
             .http_request = request_id,
@@ -417,7 +417,14 @@ pub const Coordinator = struct {
         };
         defer self.allocator.free(path);
         const launched = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
-        if (launched) result = .handed_off;
+        if (launched) {
+            if (self.launcher.quit_fn) |quit| quit(self.launcher.context) catch {
+                result = .quit_failed;
+                self.management.launch_result_fn(self.management.context, false);
+                return .unavailable;
+            };
+            result = .handed_off;
+        }
         self.management.launch_result_fn(self.management.context, launched);
         return if (launched) .accepted else .unavailable;
     }
@@ -745,20 +752,22 @@ test "updates download errors never auto-open the website and unsupported HEAD s
     try std.testing.expectEqual(@as(usize, 0), host.opened);
     try std.testing.expect(coordinator.openWebsite());
     try std.testing.expectEqualStrings(update.website_url, host.last_url[0..host.last_url_len]);
-    host.head_status = 501;
+    host.head_status = 405;
     try std.testing.expectEqual(Outcome.accepted, coordinator.requestDownload("0.2.8"));
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(@as(usize, 2), host.opened);
     try std.testing.expectEqualStrings("https://downloads.metask-ai.com/metawork/new.dmg?release=0.2.8", host.last_url[0..host.last_url_len]);
     try std.testing.expectEqual(update.DownloadState.opened, host.state.view().downloadState);
     try std.testing.expect(host.state.view().updateAvailable);
+    host.head_status = 501;
     host.browser_fails = true;
     _ = coordinator.requestDownload("0.2.8");
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(update.DownloadError.browser_unavailable, host.state.view().downloadError);
     try records.expect(1, .@"update.download_checked", .@"error", .{ .result = "invalid_link", .http_status = 404, .origin = "external_service" });
-    try records.expect(2, .@"update.download_checked", .@"error", .{ .result = "unsupported", .http_status = 501, .origin = "external_service" });
+    try records.expect(2, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 405, .origin = "external_service" });
     try records.expect(3, .@"update.handed_off", .info, .{ .version = "0.2.8", .outcome = "opened", .origin = null });
+    try records.expect(4, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 501, .origin = "external_service" });
     try records.expect(5, .@"update.handed_off", .@"error", .{ .version = "0.2.8", .outcome = "failed", .origin = "environment" });
 }
 
@@ -933,20 +942,32 @@ test "updates refuse a tampered, truncated or oversized installer and never name
     }
 }
 
-test "updates report a launch failure and keep the application running" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    var host = try signedWindowsHost("installer", "installer", 9);
-    host.launch_fails = true;
-    var coordinator = host.coordinatorAt(root);
-    coordinator.start(false);
-    defer coordinator.shutdown();
-    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
-    try TestHost.settle(&coordinator);
-    try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
-    try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
+test "updates distinguish a Windows installer spawn failure from failure to quit after spawn" {
+    const Quit = struct {
+        fn fail(_: ?*anyopaque) !void {
+            return error.InjectedQuitFailure;
+        }
+    };
+    for ([_]bool{ true, false }) |spawn_fails| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(root);
+        var host = try signedWindowsHost("installer", "installer", 9);
+        host.launch_fails = spawn_fails;
+        var coordinator = host.coordinatorAt(root);
+        var records: log.testing.Records = .{};
+        coordinator.log_sink = records.sink();
+        coordinator.launcher.quit_fn = Quit.fail;
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+        try TestHost.settle(&coordinator);
+        try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+        try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
+        try std.testing.expectEqual(@intFromBool(!spawn_fails), host.launched);
+        try records.expect(1, .@"update.install_finished", .@"error", .{ .stage = "launch", .version = "0.2.8", .result = @as([]const u8, if (spawn_fails) "launch_failed" else "quit_failed"), .origin = "environment" });
+    }
 }
 
 test "updates remove an installer left by an earlier update when they start" {
