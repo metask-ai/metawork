@@ -212,10 +212,10 @@ profile 的 owned copy、子代理与 isolated Skill 继承、checkpoint 编码�
 
 ### Session 行为指引
 
-除产品身份外，Agent 还通过 `host:<name>` 段注入行为约束——约束模型在本机写出什么命令、把哪些文件作为结果交给用户，而不是声明身份。两类段组合进同一个 `PromptProfileV1`：ABI 的模型是逐条独立编辑，组合即拼接。`src/agent/session/prompt.zig` 唯一持有该组合与 profile setter 调用，身份段与行为段各是独立模块；fresh create 与 restore 走同一个组合后的基础 profile，用户指令段只在其后由运行时拼装追加。
+除产品身份外，Agent 还约定模型在本机写出什么命令、交付哪些结果，以及何时向用户说明进展。两类段组合进同一个 `PromptProfileV1`：ABI 的模型是逐条独立编辑，组合即拼接。`src/agent/session/prompt.zig` 唯一持有该组合与 profile setter 调用，身份段与行为段各是独立模块；fresh create 与 restore 走同一个组合后的基础 profile，用户指令段只在其后由运行时拼装追加。
 
-- 只用 `PROMPT_OP_ADD`，不替换也不移除 AgentCore 的内核段。替换内核段会让 MetaWork 永久跟踪上游对那段文字的改动，而行为约束不需要改写内核规则；
-- `order` 决定渲染位置（ties 按 id）。收窄既有规则的段排在被收窄的内核段之后：`host:windows-downloads` 取 1100，落在 `metacodes:using-tools`(1000) 之后、`metacodes:tone`(2000) 之前，两侧留出后续 host 段的空位。`host:outputs` 取 1200，细化工具使用规则，排在 `host:windows-downloads` 之后；不靠近 `metacodes:validation`(300)，避免交付被读成检查步骤。身份段是 `PROMPT_OP_REPLACE`，`order` 为零并落在被替换内核段的原位，因此两类段之间没有次序关系需要协调；
+- 行为指引通常用 `PROMPT_OP_ADD` 追加 `host:<name>` 段。唯一例外是 `metacodes:progress`。内核要求单步任务省略进展说明，与主会话首次调工具前说明做法的约定直接冲突，追加段无法消除原规则。MetaWork 因此用 `PROMPT_OP_REPLACE` 原位替换并负责维护这段文字。替换操作的 `order` 为 0，主会话以 host 来源渲染在原位（2200）。子代理和 isolated Skill 没有这个内核段，Core 会跳过替换。
+- `order` 决定渲染位置（ties 按 id）。收窄既有规则的段排在被收窄的内核段之后：`host:windows-downloads` 取 1100，落在 `metacodes:using-tools`(1000) 之后、`metacodes:tone`(2000) 之前，两侧留出后续 host 段的空位。`host:outputs` 取 1200，细化工具使用规则，排在 `host:windows-downloads` 之后；不靠近 `metacodes:validation`(300)，避免交付被读成检查步骤。身份段和进展段的替换都沿用内核段的位置；
 - 平台条件由 Host 侧决定，不写进段文字。`interpolate` 能替换 `{{platform}}` 却不能据此分支，所以按平台选段发生在组合处，非目标平台不携带该平台专有的建议，与平台无关的段在所有平台携带；
 - 这类注入改变的是模型倾向，不构成保证，也不是能力或权限控制的替代品。必须被阻止的事情由 built-in tool 选择与 Task-owned `PermissionProfile` 决定，不靠提示段；
 - 段文字进入每个 Session 的 system prompt，长度有真实成本：写成约束，不写成教程。
