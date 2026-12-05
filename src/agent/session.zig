@@ -1321,7 +1321,7 @@ pub const Session = struct {
             return error.SavedSessionStateUnavailable;
         };
         const raw_runtime = self.agent_runtime.runtime orelse return error.RuntimeShuttingDown;
-        const saved_message_count = session_saved.messageCount(
+        const saved = session_saved.extent(
             self.agent_runtime.allocator,
             self.agent_runtime.api,
             raw_runtime,
@@ -1331,7 +1331,9 @@ pub const Session = struct {
         return .{
             .session_id = session_id,
             .message_count = bounds.message_count,
-            .saved_message_count = saved_message_count,
+            .saved_message_count = saved.message_count,
+            .compact_boundary = bounds.compact_boundary,
+            .saved_compact_boundary = saved.compact_boundary,
         };
     }
 

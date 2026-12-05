@@ -294,16 +294,24 @@ pub const SavedSession = union(enum) {
 ///
 /// AgentCore writes the saved session after every Run, compact and rewind,
 /// and does not report a write that failed. A caller that needs to know the
-/// saved session reaches the live Conversation compares the two counts.
+/// saved session reaches the live Conversation compares the two sides.
 pub const SavedSessionState = struct {
     session_id: SavedSessionId,
     /// Messages in the live Conversation; a compaction does not lower it.
     message_count: u64,
     /// Messages in the saved session; zero before its first write.
     saved_message_count: u64,
+    /// How far the live Conversation has been summarized away.
+    compact_boundary: u64,
+    /// The same boundary as the saved session records it.
+    saved_compact_boundary: u64,
 
+    /// Both numbers, because a compaction moves only the boundary: a saved
+    /// session with every message and an older boundary would be reopened
+    /// uncompacted.
     pub fn reachesConversation(self: SavedSessionState) bool {
-        return self.saved_message_count >= self.message_count;
+        return self.saved_message_count >= self.message_count and
+            self.saved_compact_boundary >= self.compact_boundary;
     }
 };
 

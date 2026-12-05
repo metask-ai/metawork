@@ -13,23 +13,30 @@ pub const ReadError = error{ OutOfMemory, SavedSessionUnreadable };
 
 const Page = struct {
     total: u64,
+    compact_boundary: u64,
+};
+
+/// How far a saved session reaches.
+pub const Extent = struct {
+    message_count: u64 = 0,
+    compact_boundary: u64 = 0,
 };
 
 const Refusal = struct {
     @"error": []const u8,
 };
 
-/// Messages in the saved session `id` of the Workspace at `cwd`.
+/// The extent of the saved session `id` of the Workspace at `cwd`.
 ///
-/// Zero when AgentCore has not written the session yet: it creates the
+/// Nothing when AgentCore has not written the session yet: it creates the
 /// record with the first Run, not with the Session.
-pub fn messageCount(
+pub fn extent(
     allocator: std.mem.Allocator,
     api: sdk.Api,
     runtime: *wire.RuntimeHandle,
     cwd: []const u8,
     id: surface.SavedSessionId,
-) ReadError!u64 {
+) ReadError!Extent {
     const request = std.json.Stringify.valueAlloc(allocator, .{
         .cwd = cwd,
         .session_id = id.slice(),
@@ -50,12 +57,12 @@ pub fn messageCount(
         .ok => {
             const page = try decode(Page, allocator, bytes);
             defer page.deinit();
-            return page.value.total;
+            return .{ .message_count = page.value.total, .compact_boundary = page.value.compact_boundary };
         },
         .invalid_argument => {
             const refusal = try decode(Refusal, allocator, bytes);
             defer refusal.deinit();
-            if (std.mem.eql(u8, refusal.value.@"error", "session_not_found")) return 0;
+            if (std.mem.eql(u8, refusal.value.@"error", "session_not_found")) return .{};
             return error.SavedSessionUnreadable;
         },
         .out_of_memory => return error.OutOfMemory,

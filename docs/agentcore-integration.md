@@ -79,7 +79,7 @@ Conversation 有两条并存的恢复路径，由 Session 打开选项 `saved_se
 
 state root 是进程级设置，同一进程内的 Runtime 必须指向同一位置。`Limits.state_root` 为空时不传 `RuntimeSettingsV1`，由库按 MetaCodes CLI 的规则解析，这是双方能找到对方会话的原因；Application 仅在用户目录被显式配置时把其下的 `.metacodes` 交给执行进程。
 
-`Session.savedSessionState` 是 idle-only 的 describe-backed 读取，返回会话 id、live Conversation 的消息数与已保存的消息数。AgentCore 在 Run、compact 与 rewind 之后写入已保存会话且不报告写入失败，调用方以二者比较确认。以已保存会话打开的 Session 的 Run/compact 计数从零开始，不能作为 checkpoint export 的 expectation 来源，因此同一 Session 不同时走两条路径。
+`Session.savedSessionState` 是 idle-only 的 describe-backed 读取，返回会话 id，以及 live Conversation 与已保存会话各自的消息数和 compact 边界。AgentCore 在 Run、compact 与 rewind 之后写入已保存会话且不报告写入失败，调用方以两侧比较确认；compact 只移动边界、不改变消息数，所以两个量都要比较。以已保存会话打开的 Session 的 Run/compact 计数从零开始，不能作为 checkpoint export 的 expectation 来源，因此同一 Session 不同时走两条路径。
 
 `Runtime.restoreSessionRoute` 按 catalog query 的既有并发范式工作：在 `sessions_mutex` 内预留 Session slot 并递增 active restore count，解锁后执行可能流式读取整个 checkpoint 的 ABI 调用，返回后重新加锁对账并在 shutdown 已开始时拒绝安装。`Runtime.shutdown()` 自己等待 restore、catalog 与 MCP in-flight 调用归零，然后关闭 Sessions、检查 catalog leases 并调用 `RuntimeApi.destroy`；Product Control/Application 的正常关闭顺序不能替代这条 Agent-owned fence。
 

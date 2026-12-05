@@ -4360,6 +4360,36 @@ test "a saved session that falls behind leaves its Run pending until a later one
     try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
 }
 
+test "a compaction the saved session missed stays pending although no message is missing" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const task_id = try scenario.control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "summarized later" });
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+
+    // A compaction moves only the boundary. The saved session keeps every
+    // message and the boundary it had, which reopened would be uncompacted.
+    fake_core.saved_session_write_failures.store(1, .release);
+    const compact_id = try scenario.control.compactTaskAtBinding(task_id, try scenario.control.taskBindingEpoch(task_id));
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"checkpoint_attempt\":\"io_failed\"");
+    {
+        const saved = SavedSessionScenario.saved(0);
+        try std.testing.expectEqual(@as(usize, 2), saved.message_count);
+        try std.testing.expectEqual(@as(usize, 0), saved.compact_boundary);
+    }
+    const task = scenario.control.testTaskConst(task_id).?;
+    try std.testing.expectEqual(@as(u64, 0), task.durable.checkpoint.?.session.last_compact_id);
+    for (task.durable.compacts) |entry| if (entry) |compact| {
+        if (compact.id == compact_id) try std.testing.expectEqual(.pending, compact.coverage);
+    };
+
+    // The next write carries the boundary, and the record moves past both.
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "written with the boundary" });
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"last_run_id\":2,\"last_compact_id\":1,");
+    try std.testing.expectEqual(@as(usize, 2), SavedSessionScenario.saved(0).compact_boundary);
+}
+
 test "a saved-session Task that never ran is given a new saved session after a restart" {
     var scenario: SavedSessionScenario = undefined;
     try scenario.init();
