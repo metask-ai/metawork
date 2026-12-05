@@ -2921,8 +2921,7 @@ function startApplication({ installProvider = true } = {}) {
 }
 
 function sessionLogDirectory() {
-  return;
-  process.platform === "win32"
+  return process.platform === "win32"
     ? join(platformHome, automationDataDirectoryName, "Logs")
     : join(platformHome, "Library", "Logs", automationDataDirectoryName);
 }
