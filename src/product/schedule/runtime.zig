@@ -105,9 +105,8 @@ fn bootstrapStore(
 ) Error!state.Store {
     errdefer |err| if (health.* == .ready) log.storageOpenFailed(sink, .schedules, err);
 
-    if (health.* != .ready) {
-        recordPersistenceBlocked(sink, health.*, if (persistence_capability.restore_error) |err| log.storageFailureOrigin(err) else .unknown);
-    }
+    if (persistence_capability.restore_error) |err|
+        recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(err));
     if (health.* != .ready or persistence_capability.restored_bytes == null)
         return state.Store.init(allocator, limits);
     return persistence.decode(
@@ -2016,6 +2015,18 @@ test "held schedule logs account changes even when there is no timer callback" {
     try records.expect(2, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "other_account", .deferred_s = 3605 });
     try std.testing.expectEqual(3, records.count);
     try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
+}
+
+test "startup logs a storage block only for a failed schedule store" {
+    var records: log.testing.Records = .{};
+    const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
+    var unconfigured = try Runtime.init(std.testing.allocator, limits, .{ .log_sink = records.sink() });
+    defer unconfigured.deinit();
+    try std.testing.expectEqual(0, records.count);
+    var failed = try Runtime.init(std.testing.allocator, limits, .{ .log_sink = records.sink(), .persistence = .{ .restore_error = error.AccessDenied } });
+    defer failed.deinit();
+    try records.expect(0, .@"schedule.persistence_blocked", .@"error", .{ .health = "read_failed", .origin = "environment" });
+    try std.testing.expectEqual(1, records.count);
 }
 
 test "failed attention commit reports only the storage block with its cause origin" {
