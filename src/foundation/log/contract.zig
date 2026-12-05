@@ -27,6 +27,11 @@ pub const Event = enum {
     @"account.revoke_failed",
     @"models.catalog_refreshed",
     @"models.source_changed",
+    @"schedule.occurrence",
+    @"schedule.deferred",
+    @"schedule.needs_attention",
+    @"schedule.completed",
+    @"schedule.persistence_blocked",
     @"storage.opened",
     @"storage.quarantined",
     @"task.history_invariant_rejected",
@@ -84,6 +89,10 @@ pub const Event = enum {
     @"agent.runtime_shutdown_failed",
     @"app.timer_gap",
     @"host_tool.failed",
+    @"http.request_failed",
+    @"http.stats",
+    @"http.connections_retired",
+    @"http.ca_rescan_failed",
 
     pub fn producer(self: Event, writer: Process) Process {
         return switch (self) {
@@ -348,6 +357,25 @@ pub const HttpSummary = struct {
     }
 };
 
+pub const HttpLatency = struct {
+    le_50ms: u64,
+    le_100ms: u64,
+    le_250ms: u64,
+    le_500ms: u64,
+    le_1000ms: u64,
+    le_2000ms: u64,
+    le_5000ms: u64,
+    over_5000ms: u64,
+};
+
+pub const HttpProbeCounts = struct {
+    idle: u64,
+    fin: u64,
+    rst: u64,
+    extra_data: u64,
+    unknown: u64,
+};
+
 /// Immutable encoded fields, copied into the queue before caller storage expires.
 /// Reserve room for the bounded envelope (including the largest sequence number).
 pub const Fields = struct {
@@ -421,7 +449,7 @@ pub const Fields = struct {
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
                 if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
-                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == Model) {
+                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model) {
                     try stream.beginObject();
                     inline for (@typeInfo(T).@"struct".fields) |field| {
                         try stream.objectField(field.name);
@@ -448,6 +476,8 @@ pub const Fields = struct {
 
 pub fn storageFailureOrigin(err: anyerror) Origin {
     return switch (err) {
+        // The device, filesystem, permissions, path, locks or OS limits can
+        // prevent an otherwise valid operation on the user's store.
         error.IoFailed,
         error.StorageFull,
         error.NoSpaceLeft,
@@ -463,10 +493,61 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
         error.DeviceBusy,
         error.FileNotFound,
         error.NotDir,
+        error.FileBusy,
+        error.LockViolation,
+        error.AntivirusInterference,
+        error.InputOutput,
+        error.NoDevice,
+        error.NetworkNotFound,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.HardwareFailure,
+        error.NameTooLong,
+        error.SymLinkLoop,
+        error.PipeBusy,
+        error.FileLocksUnsupported,
+        error.FileTooBig,
+        error.LinkQuotaExceeded,
+        error.CrossDevice,
+        error.BrokenPipe,
+        error.ConnectionResetByPeer,
+        error.EntropyUnavailable,
+        error.IsDir,
+        error.PathAlreadyExists,
+        error.BadPathName,
+        error.DirNotEmpty,
+        error.FileSystem,
         => .environment,
+        // The user must open this version of the store with a compatible app.
         error.VersionUnknown => .user,
-        error.InvalidMigrations, error.MigrationFailed, error.InvalidTarget, error.OutOfMemory => .internal,
-        error.Corrupt, error.MigrationMismatch, error.MigrationOutcomeUnknown, error.ProfileMismatch => .unknown,
+        // App-owned migrations, allocation, or a handle unsuitable for the
+        // requested operation. The caller must handle cancellation upstream.
+        error.InvalidMigrations,
+        error.MigrationFailed,
+        error.InvalidTarget,
+        error.OutOfMemory,
+        error.WouldBlock,
+        error.NotOpenForReading,
+        error.NotOpenForWriting,
+        error.Streaming,
+        error.Unseekable,
+        error.SocketUnconnected,
+        error.Canceled,
+        => .internal,
+        // A streaming reader signals normal completion with EndOfStream.
+        // The owner must consume that signal (or diagnose a short record)
+        // before reporting a storage failure.
+        error.EndOfStream => .internal,
+        // Ambiguous data or I/O outcomes give no evidence of who caused them.
+        error.Corrupt,
+        error.MigrationMismatch,
+        error.MigrationOutcomeUnknown,
+        error.ProfileMismatch,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.Unexpected,
+        => .unknown,
         else => .unknown,
     };
 }
@@ -561,6 +642,25 @@ pub const testing = if (@import("builtin").is_test) struct {
         return .{ .context = context, .emit_log_fn = collect };
     }
 } else struct {};
+
+test "storage origins account for public file operation errors" {
+    const Io = std.Io;
+    // openFile and createFile share OpenError. Include both the underlying
+    // file errors and the Reader/Writer interfaces that can erase their cause.
+    const Errors = Io.File.OpenError || Io.File.ReadStreamingError || Io.File.Writer.Error ||
+        Io.File.Reader.SizeError || Io.File.ReadPositionalError || Io.File.WritePositionalError ||
+        Io.Reader.ShortError || Io.Writer.Error || Io.File.SyncError ||
+        Io.Dir.RenameError || Io.Dir.DeleteFileError || Io.RandomSecureError;
+    inline for (@typeInfo(Errors).error_set.?) |field| {
+        const err: Errors = @field(Errors, field.name);
+        const expected: Origin = switch (err) {
+            error.ReadFailed, error.WriteFailed, error.Unexpected => .unknown,
+            error.WouldBlock, error.NotOpenForReading, error.NotOpenForWriting, error.Streaming, error.Unseekable, error.SocketUnconnected, error.Canceled, error.EndOfStream => .internal,
+            else => .environment,
+        };
+        try std.testing.expectEqual(expected, storageFailureOrigin(err));
+    }
+}
 
 test "failure origin is a closed set of JSON enum names" {
     const names = [_][]const u8{ "internal", "external_service", "environment", "user", "unknown" };

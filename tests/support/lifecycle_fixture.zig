@@ -212,6 +212,8 @@ pub const Plan = enum {
     terminal_abort_mismatch,
     fatal_returned_ok,
     unknown_stop_result,
+    budget_stop_result,
+    backgrounded_stop_result,
     invalid_result_layout,
     invalid_checkpoint_outcome,
     invalid_result_flags,
@@ -310,7 +312,7 @@ pub const CallbackSignal = struct {
 // its tail and its digest are kept with the head, so equality never misses a
 // change and a test can read both ends of a long section.
 pub const FakePromptProfile = struct {
-    pub const max_sections = 8;
+    pub const max_sections = 9;
     pub const kept_head_bytes = 2048;
     pub const kept_tail_bytes = 512;
 
@@ -1186,6 +1188,7 @@ pub fn runtimeCreate(
     std.debug.assert(config.?.enable_teams == 0);
     std.debug.assert(config.?.preview == 0);
     std.debug.assert(config.?.progress_updates == 0);
+    std.debug.assert(config.?.settings == null);
     fake_core.lock();
     defer fake_core.unlock();
     fake_core.runtime_created += 1;
@@ -1265,6 +1268,8 @@ pub fn sessionCreate(
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     }
+    std.debug.assert(config.?.persist_transcript == 0);
+    std.debug.assert(config.?.saved_session_id.len == 0);
     const profile = FakePromptProfile.copy(config.?.prompt_profile) orelse return wire.STATUS_INVALID_ARGUMENT;
     const host = config.?.host orelse {
         diagnostic(out_error);
@@ -2819,6 +2824,8 @@ pub fn sessionRunInput(
             wire.STOP_API_ERROR
         else switch (plan) {
             .unknown_stop_result => 42,
+            .budget_stop_result => wire.STOP_BUDGET,
+            .backgrounded_stop_result => wire.STOP_BACKGROUNDED,
             .max_turns => wire.STOP_MAX_TURNS,
             .tool_loop => wire.STOP_TOOL_LOOP,
             .checkpoint_budget_exhausted => wire.STOP_CHECKPOINT_BUDGET_EXHAUSTED,
@@ -2985,16 +2992,82 @@ fn fakeCompletionTransport() lifecycle.CompletionTransport {
     };
 }
 
+fn unopenedProcessSpawnLock() callconv(.c) void {
+    @panic("MetaWork called an unused AgentCore entry: ProcessSpawnLock");
+}
+
+fn unopenedSessionJsonRequest(_: ?*wire.SessionHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: SessionJsonRequest");
+}
+
+fn unopenedSessionRequestBackground(_: ?*wire.SessionHandle, _: u64, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: SessionRequestBackground");
+}
+
+fn unopenedJsonRequest(_: ?*wire.RuntimeHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: JsonRequest");
+}
+
+fn unopenedMcpBeginLogin(_: ?*wire.RuntimeHandle, _: wire.BytesViewV1, _: ?*?*wire.McpLoginHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: McpBeginLogin");
+}
+
+fn unopenedMcpPollLogin(_: ?*wire.McpLoginHandle, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: McpPollLogin");
+}
+
+fn unopenedMcpSubmitLoginInput(_: ?*wire.McpLoginHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: McpSubmitLoginInput");
+}
+
+fn unopenedMcpCancelLogin(_: ?*wire.McpLoginHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: McpCancelLogin");
+}
+
+fn unopenedMcpReleaseLogin(_: ?*wire.McpLoginHandle) callconv(.c) void {
+    @panic("MetaWork called an unused AgentCore entry: McpReleaseLogin");
+}
+
+fn unopenedRuntimeQuery(_: ?*wire.RuntimeHandle, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: RuntimeQuery");
+}
+
+fn unopenedAuthBeginLogin(_: ?*wire.RuntimeHandle, _: wire.BytesViewV1, _: ?*?*wire.LoginHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: AuthBeginLogin");
+}
+
+fn unopenedAuthPollLogin(_: ?*wire.LoginHandle, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: AuthPollLogin");
+}
+
+fn unopenedAuthSubmitLoginInput(_: ?*wire.LoginHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: AuthSubmitLoginInput");
+}
+
+fn unopenedAuthCompleteLogin(_: ?*wire.LoginHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: AuthCompleteLogin");
+}
+
+fn unopenedAuthCancelLogin(_: ?*wire.LoginHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: AuthCancelLogin");
+}
+
+fn unopenedAuthReleaseLogin(_: ?*wire.LoginHandle) callconv(.c) void {
+    @panic("MetaWork called an unused AgentCore entry: AuthReleaseLogin");
+}
+
+fn unopenedKeyedRequest(_: ?*wire.RuntimeHandle, _: wire.BytesViewV1, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore entry: KeyedRequest");
+}
+
 const fake_runtime_api = wire.RuntimeApiV1{
     .struct_size = @sizeOf(wire.RuntimeApiV1),
     .reserved0 = 0,
     .create = runtimeCreate,
     .destroy = runtimeDestroy,
-    .lock_process_spawn = processSpawnFence,
-    .unlock_process_spawn = processSpawnFence,
+    .lock_process_spawn = unopenedProcessSpawnLock,
+    .unlock_process_spawn = unopenedProcessSpawnLock,
 };
-
-fn processSpawnFence() callconv(.c) void {}
 
 const fake_session_api = wire.SessionApiV1{
     .struct_size = @sizeOf(wire.SessionApiV1),
@@ -3005,8 +3078,8 @@ const fake_session_api = wire.SessionApiV1{
     .abort = sessionAbort,
     .submit_input = sessionSubmitInput,
     .update_credential = sessionUpdateCredential,
-    .run_shell = @ptrCast(&unopenedEntry),
-    .request_background = @ptrCast(&unopenedEntry),
+    .run_shell = unopenedSessionJsonRequest,
+    .request_background = unopenedSessionRequestBackground,
 };
 
 fn sessionUpdateCredential(handle: ?*wire.SessionHandle, value: wire.BytesViewV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3100,44 +3173,8 @@ const fake_team_api = wire.TeamApiV1{
     .reserved0 = 0,
     .describe = unopenedSessionJson,
     .poll = unopenedSessionJson,
-    .deliver_message = unopenedTeamRequest,
-    .read_inbox = unopenedTeamRequest,
-};
-
-fn unopenedTeamRequest(_: ?*wire.SessionHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    @panic("MetaWork must not call Goal or Team entries");
-}
-
-fn unopenedEntry() callconv(.c) noreturn {
-    @panic("MetaWork must not call this AgentCore table");
-}
-
-/// Discovery requires every slot of every table. A table MetaWork never
-/// calls gets one entry that panics, whatever the slot's signature.
-fn unopenedTable(comptime Table: type) Table {
-    var table: Table = undefined;
-    inline for (@typeInfo(Table).@"struct".fields) |field| {
-        @field(table, field.name) = if (comptime std.mem.eql(u8, field.name, "struct_size"))
-            @sizeOf(Table)
-        else if (comptime std.mem.eql(u8, field.name, "reserved0"))
-            0
-        else
-            @ptrCast(&unopenedEntry);
-    }
-    return table;
-}
-
-const fake_auth_api = unopenedTable(wire.AuthApiV1);
-const fake_provider_api = unopenedTable(wire.ProviderApiV1);
-const fake_models_api = unopenedTable(wire.ModelsApiV1);
-const fake_agents_api = unopenedTable(wire.AgentsApiV1);
-const fake_transcript_api = wire.TranscriptApiV1{
-    .struct_size = @sizeOf(wire.TranscriptApiV1),
-    .reserved0 = 0,
-    .list_sessions = @ptrCast(&unopenedEntry),
-    .read_messages = transcriptReadMessages,
-    .resolve_session_id = @ptrCast(&unopenedEntry),
-    .import_session = @ptrCast(&unopenedEntry),
+    .deliver_message = unopenedSessionJsonRequest,
+    .read_inbox = unopenedSessionJsonRequest,
 };
 
 /// Answers with the page header alone: MetaWork reads the total, and the
@@ -3175,9 +3212,6 @@ fn transcriptReadMessages(
     out.* = .{ .ptr = @constCast(refusal.ptr), .len = refusal.len };
     return wire.STATUS_INVALID_ARGUMENT;
 }
-const fake_jobs_api = unopenedTable(wire.JobsApiV1);
-const fake_kg_api = unopenedTable(wire.KgApiV1);
-const fake_teamwork_api = unopenedTable(wire.TeamworkApiV1);
 
 fn sessionSetPromptProfile(handle: ?*wire.SessionHandle, profile: ?*const wire.PromptProfileV1, out_diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     if (out_diagnostic) |output| output.* = std.mem.zeroes(wire.OwnedBytesV1);
@@ -3334,8 +3368,8 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,
-    .set_run_policy = @ptrCast(&unopenedEntry),
-    .reload_hooks = @ptrCast(&unopenedEntry),
+    .set_run_policy = unopenedSessionJsonRequest,
+    .reload_hooks = unopenedSessionJsonRequest,
 };
 
 const fake_skill_api = wire.SkillApiV1{
@@ -3344,7 +3378,7 @@ const fake_skill_api = wire.SkillApiV1{
     .resolve_catalog = runtimeQuerySkillCatalog,
     .release_catalog = skillCatalogRelease,
     .bind_policy = sessionBindSkillPolicy,
-    .set_overrides = @ptrCast(&unopenedEntry),
+    .set_overrides = unopenedJsonRequest,
 };
 
 const fake_mcp_api = wire.McpApiV1{
@@ -3354,14 +3388,89 @@ const fake_mcp_api = wire.McpApiV1{
     .refresh = runtimeRefreshMcp,
     .describe = runtimeDescribeMcp,
     .update_selection = sessionUpdateMcp,
-    .list_configuration = @ptrCast(&unopenedEntry),
-    .edit_configuration = @ptrCast(&unopenedEntry),
-    .begin_login = @ptrCast(&unopenedEntry),
-    .poll_login = @ptrCast(&unopenedEntry),
-    .submit_login_input = @ptrCast(&unopenedEntry),
-    .cancel_login = @ptrCast(&unopenedEntry),
-    .release_login = @ptrCast(&unopenedEntry),
-    .logout = @ptrCast(&unopenedEntry),
+    .list_configuration = unopenedJsonRequest,
+    .edit_configuration = unopenedJsonRequest,
+    .begin_login = unopenedMcpBeginLogin,
+    .poll_login = unopenedMcpPollLogin,
+    .submit_login_input = unopenedMcpSubmitLoginInput,
+    .cancel_login = unopenedMcpCancelLogin,
+    .release_login = unopenedMcpReleaseLogin,
+    .logout = unopenedJsonRequest,
+};
+
+const fake_auth_api = wire.AuthApiV1{
+    .struct_size = @sizeOf(wire.AuthApiV1),
+    .reserved0 = 0,
+    .status = unopenedRuntimeQuery,
+    .begin_login = unopenedAuthBeginLogin,
+    .poll_login = unopenedAuthPollLogin,
+    .submit_login_input = unopenedAuthSubmitLoginInput,
+    .complete_login = unopenedAuthCompleteLogin,
+    .cancel_login = unopenedAuthCancelLogin,
+    .release_login = unopenedAuthReleaseLogin,
+    .logout = unopenedJsonRequest,
+    .import_token_response = unopenedKeyedRequest,
+};
+
+const fake_provider_api = wire.ProviderApiV1{
+    .struct_size = @sizeOf(wire.ProviderApiV1),
+    .reserved0 = 0,
+    .list = unopenedRuntimeQuery,
+    .describe = unopenedJsonRequest,
+    .add_custom = unopenedKeyedRequest,
+    .remove_custom = unopenedJsonRequest,
+    .set_default = unopenedJsonRequest,
+    .probe = unopenedKeyedRequest,
+};
+
+const fake_models_api = wire.ModelsApiV1{
+    .struct_size = @sizeOf(wire.ModelsApiV1),
+    .reserved0 = 0,
+    .list_offers = unopenedJsonRequest,
+    .validate_selection = unopenedJsonRequest,
+    .resolve_selection = unopenedJsonRequest,
+    .usage_quota = unopenedJsonRequest,
+};
+
+const fake_agents_api = wire.AgentsApiV1{
+    .struct_size = @sizeOf(wire.AgentsApiV1),
+    .reserved0 = 0,
+    .list = unopenedJsonRequest,
+};
+
+const fake_transcript_api = wire.TranscriptApiV1{
+    .struct_size = @sizeOf(wire.TranscriptApiV1),
+    .reserved0 = 0,
+    .list_sessions = unopenedJsonRequest,
+    .read_messages = transcriptReadMessages,
+    .resolve_session_id = unopenedJsonRequest,
+    .import_session = unopenedJsonRequest,
+};
+
+const fake_jobs_api = wire.JobsApiV1{
+    .struct_size = @sizeOf(wire.JobsApiV1),
+    .reserved0 = 0,
+    .list = unopenedSessionJsonRequest,
+    .describe = unopenedSessionJsonRequest,
+    .cancel = unopenedSessionJsonRequest,
+    .take_due = unopenedSessionJsonRequest,
+};
+
+const fake_kg_api = wire.KgApiV1{
+    .struct_size = @sizeOf(wire.KgApiV1),
+    .reserved0 = 0,
+    .status = unopenedJsonRequest,
+    .plan_view = unopenedJsonRequest,
+    .sync = unopenedJsonRequest,
+};
+
+const fake_teamwork_api = wire.TeamworkApiV1{
+    .struct_size = @sizeOf(wire.TeamworkApiV1),
+    .reserved0 = 0,
+    .snapshot = unopenedJsonRequest,
+    .prepare = unopenedSessionJsonRequest,
+    .interview = unopenedSessionJsonRequest,
+    .start = unopenedSessionJsonRequest,
 };
 
 pub const fake_api = wire.ApiV1{

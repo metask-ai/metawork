@@ -883,6 +883,9 @@ const App = struct {
             },
             // The inbox asks MetaTeam only while MetaWork is in front.
             .lifecycle => |phase| if (phase == .activate or phase == .deactivate) {
+                // OS URL opens activate the existing process on macOS. Restore
+                // its main window as well, including a tray-hidden window.
+                if (phase == .activate) self.platform.activateMainWindow();
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
@@ -1164,6 +1167,7 @@ pub fn run(init: std.process.Init) !void {
         if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
     }
     http_engine.init(std.heap.c_allocator, init.io);
+    http_engine.log_sink = logging.sink();
     defer if (!account_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 
@@ -1300,7 +1304,7 @@ pub fn run(init: std.process.Init) !void {
             .context = if (stores_state.scheduled_task) |*store| store else null,
             .enabled = stores_state.scheduled_task != null,
             .restored_bytes = stores_state.scheduled_task_restored_bytes,
-            .restore_failed = stores_state.scheduled_task_restore_failed,
+            .restore_error = stores_state.scheduled_task_restore_error,
             .commit_fn = app_stores.commitScheduledTaskStore,
             .recover_fn = app_stores.recoverScheduledTaskStore,
         },
@@ -2337,4 +2341,25 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     try Host.request(native, "metawork.scheduledTasks.runNow", "{}", "\"message\":\"BridgeStopping\"");
     logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--bridge");
+}
+
+test "OS activation restores the main window after a browser handoff" {
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    try harness.runtime.hideWindow(1);
+    var composition: App = .{
+        .env_map = undefined,
+        .io = std.testing.io,
+        .frontend_asset_root = "",
+        .main_thread_id = std.Thread.getCurrentId(),
+        .automation = undefined,
+        .platform = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
+        .completion_transport = undefined,
+    };
+    try App.event(&composition, &harness.runtime, .{ .lifecycle = .activate });
+    var windows: [1]native_sdk.WindowInfo = undefined;
+    const shown = harness.runtime.listWindows(&windows);
+    try std.testing.expectEqual(@as(usize, 1), shown.len);
+    try std.testing.expect(shown[0].open and !shown[0].hidden);
 }

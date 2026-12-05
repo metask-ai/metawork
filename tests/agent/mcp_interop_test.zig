@@ -761,7 +761,7 @@ test "canonical compatible MCP allow once asks again for identical calls across 
     try expectRepeatedMcpPermission("2025-11-25", .valid);
 }
 
-test "canonical MCP expiry keeps the Session's tools and still asks before each call" {
+test "canonical MCP catalog expiry preserves bound tool calls across Runs" {
     try expectRepeatedMcpPermission("2026-07-28", .expired);
 }
 
@@ -1837,6 +1837,18 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !
 
 const McpRepeatTiming = enum { valid, expired, refreshed, refreshed_allow, refreshed_deny, schema_changed, expanded, source_replaced };
 
+fn expectExpiredMcpCatalog(runtime: *agent.Runtime, generation: u64) !void {
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer runtime.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(sdk.Status.ok, try sdk.Status.fromCode(runtime.api.mcp().describe()(runtime.runtime.?, &descriptor, null)));
+    var catalog = try sdk.decodeMcpCatalog(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len }));
+    defer catalog.deinit();
+    try std.testing.expectEqual(generation, catalog.value.catalog_generation);
+    try std.testing.expectEqual(@as(usize, 1), catalog.value.servers.len);
+    try std.testing.expect(!catalog.value.servers[0].fresh);
+    try std.testing.expectEqual(0, catalog.value.servers[0].ttl_remaining_ms);
+}
+
 fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTiming) !void {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
@@ -1899,6 +1911,7 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
     for (0..3) |index| {
         if (index == 1 or (timing == .refreshed_deny and index == 2)) {
             if (expire_between_runs) try std.Io.sleep(std.testing.io, .fromMilliseconds(1_250), .awake);
+            if (timing == .expired) try expectExpiredMcpCatalog(runtime, activation.catalogGeneration());
             if (timing == .schema_changed) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.schema", .data = "schema" });
             if (timing == .expanded) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.extra", .data = "extra" });
             if (timing == .source_replaced) {
@@ -1920,12 +1933,9 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
                 refreshed.deinit();
             }
         }
-        // A catalog past its TTL is stale, not withdrawn: AgentCore keeps
-        // offering its tools until a refresh publishes something else. Only a
-        // changed schema takes the tool away.
         const withdrawn = timing == .schema_changed and index > 0;
         const deny = timing == .refreshed_deny and index > 0;
-        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (withdrawn) "Call the expired echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
+        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (withdrawn) "Call the withdrawn echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
         const choice: agent.PermissionChoice = if (deny) .deny_session else if (timing == .refreshed_allow or timing == .source_replaced) .allow_session else .allow_once;
         const result = try runWithPermission(runtime, session, run_id, choice);
         var terminal = result.terminal;
@@ -2728,7 +2738,7 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     }
 }
 
-test "an expired MCP catalog still binds a Session and a refresh publishes a fresh one" {
+test "MCP Selection made before catalog expiry can still open a Session" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -2773,9 +2783,9 @@ test "an expired MCP catalog still binds a Session and a refresh publishes a fre
         else => return error.TestUnexpectedResult,
     };
     defer first_activation.deinit();
-    const expired_selection = first_activation.takeSelection() orelse
+    const original_selection = first_activation.takeSelection() orelse
         return error.TestUnexpectedResult;
-    defer expired_selection.deinit();
+    defer original_selection.deinit();
     const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(
         std.testing.io,
         ".",
@@ -2800,17 +2810,16 @@ test "an expired MCP catalog still binds a Session and a refresh publishes a fre
             .canonical_root = workspace_root,
             .trust = .explicitly_trusted,
         },
-        .mcp_selection = expired_selection,
+        .mcp_selection = original_selection,
     };
     std.Io.Timeout.sleep(.{ .duration = .{
         .raw = std.Io.Duration.fromMilliseconds(250),
         .clock = .awake,
     } }, std.testing.io) catch return error.TestUnexpectedResult;
-    // Past its TTL the catalog is stale, which asks for a refresh and takes
-    // nothing away: AgentCore binds the selection it last published.
-    const stale_session = try runtime.createSession(open_options);
-    try stale_session.close(.session_close);
-    try runtime.releaseClosedSession(stale_session);
+    try expectExpiredMcpCatalog(runtime, first_activation.catalogGeneration());
+    const original_session = try runtime.createSession(open_options);
+    try original_session.close(.session_close);
+    try runtime.releaseClosedSession(original_session);
 
     const refreshed_activation = switch (try runtime.activateMcp()) {
         .activated => |value| value,
@@ -4028,13 +4037,13 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     // existing cleanup worker, while its new canonical witness stays usable.
     for (0..5000) |_| {
         control.syncLifecycle();
-        checkpoints.verify(before.blob.?) catch |err| {
+        checkpoints.verify(before.blob) catch |err| {
             try std.testing.expectEqual(error.BlobMissing, err);
             break;
         };
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
-    try checkpoints.verify(task.durable.checkpoint.?.blob.?);
+    try checkpoints.verify(task.durable.checkpoint.?.blob);
     const after_switch_file = try tmp.dir.statFile(std.testing.io, "permission-boundary.txt", .{});
     try std.testing.expectEqual(original_file.mtime, after_switch_file.mtime);
     // Restore itself preserves its captured ceiling. A new Run separately

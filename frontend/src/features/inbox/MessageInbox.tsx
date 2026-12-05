@@ -132,11 +132,12 @@ export type OpenedConversation = Contact & {
   revision: string | null;
   /**
    * What arrived unread while this conversation was open: marked New until
-   * the user leaves it.
+   * the Host accepts the read receipt covering it.
    */
   fresh: ReadonlySet<string>;
   /** Sent messages shown before the sync brings them. */
   echoes: readonly InboxMessage[];
+  lastSentMessageId?: string;
   /**
    * The latest row seen during this visit, in conversation order: a mark
    * never goes back when the user scrolls up.
@@ -302,10 +303,8 @@ function unavailableText(reason: "invalid" | "credential" | null) {
     : "inbox.message_unavailable_invalid";
 }
 
-function storageText(storage: "temporary" | "full" | "failed") {
+function storageText(storage: "full" | "failed") {
   switch (storage) {
-    case "temporary":
-      return "inbox.storage_temporary";
     case "full":
       return "inbox.storage_full";
     case "failed":
@@ -376,6 +375,8 @@ export function useInbox(
   conversationRef.current = conversation;
   const bindingRef = useRef(binding);
   bindingRef.current = binding;
+  const accountScopeRef = useRef(inbox.accountScope);
+  accountScopeRef.current = inbox.accountScope;
   const updateComposer = (
     key: string,
     change: (current: Composer) => Composer,
@@ -602,13 +603,35 @@ export function useInbox(
       return;
     const timer = window.setTimeout(() => {
       const mark = { key, unread: rowUnread };
+      const accountScope = accountScopeRef.current;
       sent.current = mark;
       // Not taken: the next time it shows, it goes again.
       const forget = () => {
         if (sent.current === mark) sent.current = null;
       };
       client.markInboxRead(binding, seenPeer, seenUpTo).then((result) => {
-        if (result.outcome !== "accepted") forget();
+        if (result.outcome !== "accepted") {
+          forget();
+          return;
+        }
+        if (
+          bindingRef.current !== binding ||
+          accountScopeRef.current !== accountScope
+        )
+          return;
+        setConversation((current) => {
+          if (!current || current.peerId !== seenPeer) return current;
+          const through = current.messages.findIndex(
+            (message) => message.id === seenUpTo,
+          );
+          if (through < 0) return current;
+          const fresh = new Set(current.fresh);
+          for (const message of current.messages.slice(0, through + 1))
+            fresh.delete(message.id);
+          return fresh.size === current.fresh.size
+            ? current
+            : { ...current, fresh };
+        });
       }, forget);
     }, markReadDelayMs);
     return () => window.clearTimeout(timer);
@@ -786,13 +809,17 @@ export function useInbox(
         // Show it at once; the sync brings the kept one, which replaces it.
         const echo = result.message;
         if (echo)
-          setConversation((current) =>
-            current?.key !== key ||
-            current.messages.some((message) => message.id === echo.id) ||
-            current.echoes.some((message) => message.id === echo.id)
-              ? current
-              : { ...current, echoes: [...current.echoes, echo] },
-          );
+          setConversation((current) => {
+            if (current?.key !== key) return current;
+            const known =
+              current.messages.some((message) => message.id === echo.id) ||
+              current.echoes.some((message) => message.id === echo.id);
+            return {
+              ...current,
+              lastSentMessageId: echo.id,
+              echoes: known ? current.echoes : [...current.echoes, echo],
+            };
+          });
         return;
       }
       const failure = sendFailure(result?.state ?? "failed");
@@ -1938,6 +1965,128 @@ export function InboxComposer({
   );
 }
 
+type InboxSendOrigin = { key: string; x: number; y: number };
+
+function InboxMessageBubble({
+  animate,
+  origin,
+  children,
+}: {
+  animate: boolean;
+  origin: InboxSendOrigin | null;
+  children: ReactNode;
+}) {
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const [entering, setEntering] = useState(false);
+  const finishFlight = useRef<(() => void) | null>(null);
+  const originRef = useRef(origin);
+  originRef.current = origin;
+  useLayoutEffect(() => {
+    const origin = originRef.current;
+    if (
+      !animate ||
+      !origin ||
+      (typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    )
+      return;
+    const bubble = bubbleRef.current;
+    const scroll = bubble?.closest<HTMLElement>(".inbox-transcript-scroll");
+    if (!bubble || !scroll) return;
+    scroll.scrollTop = scroll.scrollHeight;
+    const target = bubble.getBoundingClientRect();
+    if (target.width <= 0 || target.height <= 0) return;
+    const style = getComputedStyle(bubble);
+    const flight = bubble.cloneNode(true) as HTMLDivElement;
+    flight.classList.add("inbox-send-flight");
+    flight.removeAttribute("data-send-enter");
+    flight.setAttribute("aria-hidden", "true");
+    flight.inert = true;
+    flight.removeAttribute("id");
+    flight
+      .querySelectorAll("[id]")
+      .forEach((node) => node.removeAttribute("id"));
+    Object.assign(flight.style, {
+      left: `${target.left}px`,
+      top: `${target.top}px`,
+      width: `${target.width}px`,
+      height: `${target.height}px`,
+      fontFamily: style.fontFamily,
+      fontSize: style.fontSize,
+      lineHeight: style.lineHeight,
+    });
+    const fromX = origin.x - target.left - (parseFloat(style.paddingLeft) || 0);
+    const fromY = origin.y - target.top - (parseFloat(style.paddingTop) || 0);
+    const duration = 400;
+    flight.style.setProperty("--inbox-send-duration", `${duration}ms`);
+    // Critically damped travel, with a zero-velocity finish and a tiny late settle.
+    // The browser interpolates these frames; no JavaScript runs on each frame.
+    const normalization = 1 - 11 * Math.exp(-10);
+    const endVelocity = (100 * Math.exp(-10)) / normalization;
+    const frames: Keyframe[] = Array.from({ length: 61 }, (_, index) => {
+      const t = index / 60;
+      const progress =
+        (1 - (1 + 10 * t) * Math.exp(-10 * t)) / normalization -
+        endVelocity * t * t * (t - 1);
+      const settle =
+        t > 0.7 ? -0.6 * Math.sin((Math.PI * (t - 0.7)) / 0.3) ** 2 : 0;
+      const x = Number((fromX * (1 - progress)).toFixed(3));
+      const y = Number((fromY * (1 - progress) + settle).toFixed(3));
+      return { offset: t, transform: `translate3d(${x}px, ${y}px, 0)` };
+    });
+    let motion: Animation | null = null;
+    const cleanup = () => {
+      if (motion) {
+        motion.onfinish = null;
+        motion.oncancel = null;
+        motion.cancel();
+        motion = null;
+      }
+      flight.remove();
+      window.removeEventListener("resize", finish);
+      scroll.removeEventListener("wheel", finish);
+      scroll.removeEventListener("touchmove", finish);
+      scroll.removeEventListener("pointerdown", finish);
+      finishFlight.current = null;
+    };
+    const finish = () => {
+      cleanup();
+      setEntering(false);
+    };
+    window.addEventListener("resize", finish);
+    // Follow-to-bottom and receipt synchronization must not cancel this flight.
+    scroll.addEventListener("wheel", finish, { passive: true });
+    scroll.addEventListener("touchmove", finish, { passive: true });
+    scroll.addEventListener("pointerdown", finish, { passive: true });
+    document.body.append(flight);
+    motion = flight.animate(frames, {
+      duration,
+      easing: "linear",
+      fill: "both",
+    });
+    motion.onfinish = finish;
+    motion.oncancel = finish;
+    finishFlight.current = finish;
+    setEntering(true);
+    return () => {
+      cleanup();
+      setEntering(false);
+    };
+  }, [animate]);
+  return (
+    <div
+      ref={bubbleRef}
+      className="inbox-bubble"
+      data-send-enter={entering || undefined}
+      onAnimationEnd={(event) => {
+        if (event.target === event.currentTarget) finishFlight.current?.();
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 function InboxConversationView({
   name,
   conversation,
@@ -1966,7 +2115,18 @@ function InboxConversationView({
 }) {
   const { t } = useI18n();
   const formats = useTimeFormats();
+  const initialSent = useRef({
+    key: conversation.key,
+    id: conversation.lastSentMessageId,
+  });
+  if (initialSent.current.key !== conversation.key) {
+    initialSent.current = {
+      key: conversation.key,
+      id: conversation.lastSentMessageId,
+    };
+  }
   const transcript = useRef<HTMLDivElement>(null);
+  const sendOrigin = useRef<InboxSendOrigin | null>(null);
   // A sent message shows at once, until the sync brings the kept one.
   const shownMessages = useMemo(
     () => [...conversation.messages, ...conversation.echoes],
@@ -2114,7 +2274,18 @@ function InboxConversationView({
                       </Badge>
                     )}
                   </div>
-                  <div className="inbox-bubble">
+                  <InboxMessageBubble
+                    origin={
+                      sendOrigin.current?.key === conversation.key
+                        ? sendOrigin.current
+                        : null
+                    }
+                    animate={
+                      outgoing &&
+                      message.id === conversation.lastSentMessageId &&
+                      message.id !== initialSent.current.id
+                    }
+                  >
                     {message.text && <p>{message.text}</p>}
                     {message.taskIds.map((id) => (
                       <MessageAttachment
@@ -2124,7 +2295,7 @@ function InboxConversationView({
                         onOpen={() => onOpenTask(id, message)}
                       />
                     ))}
-                  </div>
+                  </InboxMessageBubble>
                   <ReadReceipts recipients={receipts} />
                   {message.truncated && (
                     <p className="inbox-message-note">
@@ -2144,7 +2315,24 @@ function InboxConversationView({
           sending={composer.sending}
           failure={composer.failure}
           onChange={onDraft}
-          onSend={onSend}
+          onSend={() => {
+            const input = transcript.current
+              ?.closest(".inbox-detail")
+              ?.querySelector<HTMLTextAreaElement>(".inbox-composer textarea");
+            if (input) {
+              const rect = input.getBoundingClientRect();
+              const style = getComputedStyle(input);
+              sendOrigin.current = {
+                key: conversation.key,
+                x: rect.left + (parseFloat(style.paddingLeft) || 0),
+                y:
+                  rect.top +
+                  (parseFloat(style.paddingTop) || 0) -
+                  input.scrollTop,
+              };
+            }
+            onSend();
+          }}
         />
       )}
     </section>
@@ -2201,7 +2389,7 @@ export function InboxMain({
       </InboxNotice>
     );
   const stale = inbox.state === "unreachable";
-  const storage = inbox.storage !== "persistent" && (
+  const storage = (inbox.storage === "full" || inbox.storage === "failed") && (
     <div className="inbox-banner" role="status" data-storage={inbox.storage}>
       <span>{t(storageText(inbox.storage))}</span>
     </div>

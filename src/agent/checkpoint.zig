@@ -404,10 +404,10 @@ fn exportCheckpoint(
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
-        .config_conflict,
         .ok,
         => dependencyFailure(.checkpoint_export),
     } };
@@ -472,10 +472,10 @@ pub fn describe(
             .image_input_unsupported,
             .image_input_capability_unknown,
             .goal_conflict,
+            .config_conflict,
             .message_position_out_of_range,
             .not_user_message,
             .message_position_compacted,
-            .config_conflict,
             => dependencyFailure(.describe),
         } };
     }

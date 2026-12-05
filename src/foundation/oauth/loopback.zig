@@ -26,6 +26,7 @@ pub const Request = struct {
 pub const Response = struct {
     status: enum { ok, bad_request },
     body: []const u8,
+    content_type: enum { plain, html } = .plain,
     complete: bool,
 };
 

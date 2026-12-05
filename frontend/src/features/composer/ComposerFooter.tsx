@@ -179,6 +179,7 @@ export function ComposerFooter({
   onStop,
   onSlashCommand,
   onRefreshSkillCatalog,
+  onOpenConnectors,
   onConfirmAccess,
   onSelectWorkspace,
   onSelectModel,
@@ -259,6 +260,7 @@ export function ComposerFooter({
   onStop: () => void;
   onSlashCommand: (command: SlashCommandName) => void;
   onRefreshSkillCatalog: () => void;
+  onOpenConnectors?: () => void;
   onConfirmAccess: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectModel: (id: string) => void;
@@ -1050,7 +1052,9 @@ export function ComposerFooter({
             aria-label={t("run.context")}
           >
             <div className="composer-context-actions">
-              {(draft.kind !== "skill" || attachmentsEnabled) &&
+              {(draft.kind !== "skill" ||
+                attachmentsEnabled ||
+                onOpenConnectors) &&
                 (attachmentBusy ? (
                   <Button
                     type="button"
@@ -1100,6 +1104,7 @@ export function ComposerFooter({
                     onReferenceFiles={referenceFiles && openReferencePicker}
                     onRefreshSkills={onRefreshSkillCatalog}
                     onChooseSkill={chooseCandidate}
+                    onOpenConnectors={onOpenConnectors}
                   />
                 ))}
               {approvalModeControl}
