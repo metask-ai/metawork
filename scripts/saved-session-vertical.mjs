@@ -125,13 +125,50 @@ export async function runSavedSessionVertical({
     await turn("saved-second", "which fruit was it", "it was kiwi", 2),
     ["remember kiwi", "noted kiwi", "which fruit was it"],
   );
+  // A manual compaction changes the Conversation without a Run. AgentCore
+  // writes the saved session after it too, and the record moves to it.
+  provider.enqueue(textSse("saved-compact", "kiwi was the fruit"));
+  const bindingEpoch = (await read(taskId)).binding.epoch;
+  const compacting = await invoke("metawork.tasks.compact", {
+    taskId,
+    expectedBindingEpoch: bindingEpoch,
+  });
+  assert.equal(compacting.accepted, true, JSON.stringify(compacting));
+  const compact = await poll(
+    async () => {
+      const current = (await read(taskId)).compacts.find(
+        (item) => item.operationId === compacting.operationId,
+      );
+      return current &&
+        !["queued", "compacting", "stopping"].includes(current.phase)
+        ? current
+        : null;
+    },
+    30_000,
+    "saved session compaction",
+  );
+  assert.ok(
+    ["compacted", "no_change", "degraded"].includes(compact.phase),
+    JSON.stringify(compact),
+  );
+  const compacted = await poll(
+    async () => {
+      const task = await readFixtureCheckpoint(historyPath, taskId);
+      return task?.checkpoint?.anchor.terminal.kind === "compact" ? task : null;
+    },
+    20_000,
+    "saved session record for the compaction",
+  );
+  assert.equal(compacted.checkpoint.blob, null);
+  assert.equal(compacted.checkpoint.session.logical_session_id, named);
+  evidence.compactPhase = compact.phase;
   const transcript = await savedTranscript(stateRoot, named);
   assert.ok(transcript.bytes > 0);
   // Nothing was exported: the Task has no checkpoint directory.
   await assert.rejects(stat(join(checkpointRoot, taskId)), { code: "ENOENT" });
   evidence.transcriptPath = transcript.path;
   evidence.cases.push(
-    "two Runs covered by a record without a blob; saved session written; no checkpoint exported",
+    "two Runs and a manual compaction covered by a record without a blob; saved session written; no checkpoint exported",
   );
 
   return {
