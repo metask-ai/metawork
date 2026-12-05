@@ -4385,6 +4385,115 @@ test "a saved-session Task that never ran is given a new saved session after a r
     try std.testing.expectEqual(@as(usize, 2), SavedSessionScenario.saved(1).message_count);
 }
 
+test "a saved-session Task changes its approval mode by confirming the saved session, not by exporting" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    var input = productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try scenario.control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+    _ = try runPreparedTask(&scenario.control, task_id, .{ .text = "before the mode change" });
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+
+    const task = scenario.control.testTask(task_id).?;
+    const revision = task.durable.approval_revision;
+    try std.testing.expectEqual(revision + 1, try scenario.control.setApprovalMode(task_id, .full_access, task.durable.binding_epoch, revision));
+    for (0..5000) |_| {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (task.approval_change == null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(product_control.ApprovalMode.full_access, try scenario.control.taskApprovalMode(task_id));
+
+    // The record moved to the approval and still names the saved session.
+    const record = task.durable.checkpoint.?;
+    try std.testing.expect(record.blob == null);
+    try std.testing.expectEqualStrings("000000000000000000000001", record.session.logical_session_id);
+    try std.testing.expectEqual(@as(u64, 1), record.session.last_run_id);
+    try std.testing.expectEqual(revision + 1, record.anchor.terminal.approval);
+    fake_core.lock();
+    defer fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_exports);
+}
+
+test "a saved-session Task switches model by closing its Session and reopening the saved session" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    var persistence = TaskPersistenceProbe{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.new_task_conversation = .saved_session;
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = persistence.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var vault: TaskModelsVault = .{};
+    defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
+    defer {
+        control.stopCustomProviders();
+        control.deinit();
+    }
+    try control.startCustomProviders(home, vault.port());
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const probe = try configureTaskRebindTarget(&control);
+    const ready = control.modelsView().custom_providers[0];
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = .manual;
+    const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, id, .{ .text = "context that survives the switch" });
+    try waitCheckpointRecord(&control, &persistence);
+
+    const task = control.testTaskConst(id).?;
+    const old_epoch = task.durable.binding_epoch;
+    _ = try control.selectTaskModel(id, .{
+        .target = probe.model,
+        .expected_selection_revision = task.durable.model_intent.?.revision,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    try std.testing.expect(try control.restoreTaskConversation(id, old_epoch) != 0);
+    for (0..5000) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    if (task.runtime.last_restore_failure) |failure| std.debug.print("saved-session rebind failed: {s}\n", .{@tagName(failure)});
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
+    try std.testing.expectEqual(old_epoch + 1, task.durable.binding_epoch);
+
+    // The target Session is the same saved session, read back by AgentCore.
+    const record = task.durable.checkpoint.?;
+    try std.testing.expect(record.blob == null);
+    try std.testing.expectEqualStrings("000000000000000000000001", record.session.logical_session_id);
+    try std.testing.expectEqualStrings("other-model", record.session.model);
+    try std.testing.expectEqualStrings("000000000000000000000001", task.durable.saved_session_id.?.slice());
+    fake_core.lock();
+    defer fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_opens);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_exports);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_restores);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.saved_sessions[0].message_count);
+    try std.testing.expect(fake_core.saved_sessions[0].held);
+}
+
 test "Run checkpoint commits immutable blob before durable descriptor" {
     fake_core.reset();
     const runtime = try createTestComposition(.{
