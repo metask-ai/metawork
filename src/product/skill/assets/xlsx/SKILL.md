@@ -9,7 +9,7 @@ description: Create, read, edit, clean, and format spreadsheets with formulas an
 
 ## Creation, editing, verification and delivery
 
-Read [the XLSX verification workflow](verification.md) before creating, editing or checking a workbook. Use the current XLSX Skill's `scripts/verify.py` through its private run entry. This XLSX workflow requires checks of the final saved candidate; structured text from `read.py` does not check formatting.
+Read [the XLSX verification workflow](verification.md) before creating, editing or checking a workbook. Use the current XLSX Skill's `scripts/verify.py` through its private run entry. This XLSX workflow requires checks of the final saved candidate; structured text from `ReadOffice` does not check formatting.
 
 For a verification-only request, use the authorized existing workbook as the read-only candidate and preserve it. Record necessary unavailable checks with `unsupported` and run the checker to produce the structured incomplete result. A prose explanation can accompany that result; it does not replace the necessary-check mapping. Do not edit a workbook just to report that a required operation is unavailable.
 
