@@ -38,6 +38,7 @@ pub const UsageStatsRange = struct {
 pub const Response = transport_api.Response;
 pub const TransportError = transport_api.TransportError;
 pub const Cancellation = transport_api.Cancellation;
+pub const Observation = transport_api.Observation;
 pub const RequestControl = transport_api.RequestControl;
 
 pub const Transport = struct {
@@ -55,7 +56,9 @@ pub const Transport = struct {
         request: Request,
         response_buffer: []u8,
     ) TransportError!Response {
-        return self.perform_fn(self.context, request, response_buffer);
+        const response = try self.perform_fn(self.context, request, response_buffer);
+        if (request.control) |control| if (control.observation) |http| http.received(response.status, response.request_id);
+        return response;
     }
 
     pub fn retire(self: Transport, principal: []const u8) void {

@@ -1,4 +1,4 @@
-import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
+import logoMarkUrl from "../../../../assets/brand/logo-ui-mark.svg?url";
 import { productVersion } from "../../app/product-identity.ts";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";

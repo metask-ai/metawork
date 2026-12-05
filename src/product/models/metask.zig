@@ -13,23 +13,7 @@ pub const Limits = struct {
     pub const json_scratch_bytes: usize = 8 * 1024 * 1024;
 };
 
-pub const Error = error{
-    /// 401: the token was refused. Account decides what that means; the
-    /// catalog is only tried again.
-    Unauthorized,
-    /// 403: the account may not use this, whatever its token.
-    Forbidden,
-    RateLimited,
-    ServiceUnavailable,
-    Cancelled,
-    DeadlineExceeded,
-    ProtocolInvalid,
-    CatalogTooLarge,
-    CatalogFieldTooLarge,
-    ModelNotFound,
-    SourceCandidateInvalid,
-    OutOfMemory,
-};
+pub const Error = contract.CatalogError;
 
 pub fn errorCode(err: Error) contract.ModelsError {
     return switch (err) {
@@ -61,6 +45,7 @@ pub const retry_delay_ms: u64 = 2 * 1000;
 pub fn failure(err: Error) contract.CatalogFailure {
     return .{
         .code = errorCode(err),
+        .cause = err,
         .retryable = err == error.ServiceUnavailable or err == error.DeadlineExceeded or err == error.Unauthorized,
     };
 }
@@ -114,10 +99,7 @@ pub const CatalogSession = struct {
     allocator: std.mem.Allocator,
     models: std.ArrayList(ModelEntry) = .empty,
     owner_account_id: AccountId = .{},
-    /// HTTP status of the most recent catalog request, 0 before any request
-    /// or after a transport-level failure. Owned by the single in-flight
-    /// worker; read by the same worker to build the failure diagnostic.
-    last_http_status: u16 = 0,
+    http: contract.CatalogHttp = .{},
 
     pub fn init(allocator: std.mem.Allocator) CatalogSession {
         return .{ .allocator = allocator };
@@ -150,15 +132,15 @@ pub const CatalogSession = struct {
         account_id: []const u8,
         control: ?transport_api.RequestControl,
     ) Error!void {
+        self.http = .{};
         const validated_account_id = try AccountId.init(account_id);
-        self.last_http_status = 0;
         var replacement = try fetchModels(
             self.allocator,
             transport,
             oauth_access_token,
             validated_account_id.view(),
             control,
-            &self.last_http_status,
+            &self.http,
         );
         errdefer replacement.deinit();
         if (oauth_access_token.len != 0) for (replacement.entries.items) |*entry| {
@@ -330,6 +312,14 @@ pub const CatalogSession = struct {
             if (!sameEntry(&self.models.items[index], entry)) return false;
         }
         return true;
+    }
+
+    pub fn droppedModels(self: *const CatalogSession, replacement: *const CatalogSession) usize {
+        var dropped: usize = 0;
+        for (self.models.items) |*model| {
+            if (replacement.findModel(model.id.view()) == null) dropped += 1;
+        }
+        return dropped;
     }
 
     /// Every parsed field takes part, so a field added later does too.
@@ -546,7 +536,7 @@ fn fetchModels(
     access_token: []const u8,
     principal: []const u8,
     control: ?transport_api.RequestControl,
-    status_out: *u16,
+    http: *contract.CatalogHttp,
 ) Error!ParsedModels {
     const response_buffer = allocator.alloc(
         u8,
@@ -560,9 +550,9 @@ fn fetchModels(
         .kind = .models,
         .principal = principal,
         .bearer = access_token,
-        .control = control,
+        .control = if (control) |c| .{ .cancellation = c.cancellation, .deadline = c.deadline, .observation = http } else null,
     }, response_buffer) catch |err| return transportError(err);
-    status_out.* = response.status;
+    http.received(response.status, response.request_id);
     try requireSuccess(response.status);
     return parseModels(allocator, response.body);
 }

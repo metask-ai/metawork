@@ -134,6 +134,7 @@ pub fn Result(comptime T: type) type {
     return struct {
         outcome: union(enum) { completed: T, failed: Error },
         send: contract.Send,
+        http_request: u64,
         /// The request was attempted on a pooled idle connection.
         reused: bool = false,
         /// That attempt failed safely and the request ran once more on a new
@@ -362,15 +363,15 @@ pub const Engine = struct {
                 attempts.tls.load(.monotonic), attempts.connect.load(.monotonic), attempts.capped.load(.monotonic),
             });
         };
-        operation.check() catch |err| return .{ .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.diagnose(err) };
+        operation.check() catch |err| return .{ .http_request = id, .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.diagnose(err) };
         // A continuation answers a held stream; it is never itself one.
         if (control.continuation and control.standing)
-            return .{ .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.diagnose(error.InvalidRequest) };
+            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.diagnose(error.InvalidRequest) };
         const lane: usize = if (control.standing) 2 else @intFromBool(control.continuation);
         self.mutex.lockUncancelable(self.io);
         if (self.active[lane] == lane_limits[lane]) {
             self.mutex.unlock(self.io);
-            return .{ .outcome = .{ .failed = operation.fail(error.ResourceLimit) }, .send = .not_sent, .diagnostic = operation.diagnose(error.ResourceLimit) };
+            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.ResourceLimit) }, .send = .not_sent, .diagnostic = operation.diagnose(error.ResourceLimit) };
         }
         self.active[lane] += 1;
         self.mutex.unlock(self.io);
@@ -420,6 +421,7 @@ pub const Engine = struct {
         operation.stop();
         selection.cancelDiscard();
         var result: Result(T) = .{
+            .http_request = id,
             .send = operation.sendFact(),
             .reused = operation.reused,
             .retried = operation.retried,

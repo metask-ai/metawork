@@ -1375,6 +1375,7 @@ pub fn run(init: std.process.Init) !void {
             .notify_fn = app_platform.Adapter.notifyRequired,
         },
     );
+    account_runtime.log_sink = logging.sink();
     defer account_detached = app.closeAfterRunner(account_runtime);
 
     var account_coordinator_state = account_coordinator.Coordinator.init(

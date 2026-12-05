@@ -254,7 +254,7 @@ pub const Coordinator = struct {
     /// Any thread. Reports fold into one: the newest generation, and the
     /// token kind if a report of that generation said it. One for an older
     /// token says nothing.
-    fn reportUnauthorized(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+    fn reportUnauthorized(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, consumer: account_contract.CredentialConsumer) void {
         const self: *Coordinator = @ptrCast(@alignCast(context));
         if (generation == 0 or generation > std.math.maxInt(u64) >> 1) return;
         const token: u64 = @intFromBool(kind == .token);
@@ -267,7 +267,10 @@ pub const Coordinator = struct {
         }
         self.report_lock.lockUncancelable(self.io);
         defer self.report_lock.unlock(self.io);
-        if (!self.closed) self.runtime.wakeFromAnyThread();
+        if (!self.closed) {
+            self.runtime.recordCredentialRejection(kind, consumer);
+            self.runtime.wakeFromAnyThread();
+        }
     }
 
     fn readyGeneration(self: *Coordinator) ?u64 {
@@ -1296,14 +1299,18 @@ test "Account folds 401 reports into one and takes it on its next turn" {
     );
     const generation = runtime.credentials.current.?.generation;
     const report = coordinator.unauthorizedReport();
+    var records: @import("metawork_log_contract").testing.Records = .{ .only = .@"account.credential_rejected" };
+    runtime.log_sink = records.sink();
     const Reporter = struct {
         fn run(port: account_contract.UnauthorizedReport, value: u64) void {
-            port.report(value, .token);
+            port.report(value, .token, .run);
         }
     };
-    report.report(generation, .other);
+    report.report(generation, .other, .run);
     const thread = try std.Thread.spawn(.{}, Reporter.run, .{ report, generation });
     thread.join();
+    try records.expect(0, .@"account.credential_rejected", .warn, .{ .kind = "other", .consumer = "run", .origin = "external_service" });
+    try records.expect(1, .@"account.credential_rejected", .warn, .{ .kind = "token", .consumer = "run", .origin = "external_service" });
     // Nothing is decided in a reporter's call.
     try std.testing.expect(runtime.unauthorized == null);
     _ = coordinator.tick();
@@ -1313,10 +1320,10 @@ test "Account folds 401 reports into one and takes it on its next turn" {
 
     // A token complaint belongs to its generation: a newer report starts
     // over, an older one changes nothing.
-    report.report(generation, .token);
-    report.report(generation + 1, .other);
+    report.report(generation, .token, .run);
+    report.report(generation + 1, .other, .run);
     try std.testing.expectEqual((generation + 1) << 1, coordinator.unauthorized.load(.acquire));
-    report.report(generation, .token);
+    report.report(generation, .token, .run);
     try std.testing.expectEqual((generation + 1) << 1, coordinator.unauthorized.load(.acquire));
     _ = coordinator.unauthorized.swap(0, .acq_rel);
     runtime.unauthorized = .{ .generation = generation - 1, .kind = .token };
@@ -1354,12 +1361,12 @@ test "a 401 reported after Account closed wakes nobody and folds only" {
     account_api.TestSupport.joinSummary(&runtime);
     coordinator.drain();
     const report = coordinator.unauthorizedReport();
-    report.report(3, .other);
+    report.report(3, .other, .run);
     try std.testing.expect(Wakes.count.load(.acquire) != 0);
     coordinator.shutdown();
     try std.testing.expect(!runtime.effects.detached);
     const before = Wakes.count.load(.acquire);
-    report.report(4, .token);
+    report.report(4, .token, .run);
     try std.testing.expectEqual(before, Wakes.count.load(.acquire));
     try std.testing.expectEqual((4 << 1) | 1, coordinator.unauthorized.load(.acquire));
 }

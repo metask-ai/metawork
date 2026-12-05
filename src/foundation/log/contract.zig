@@ -21,6 +21,12 @@ pub const Event = enum {
     @"bridge.wake_schedule_failed",
     @"workspace.open_failed",
     @"app.started",
+    @"account.state_changed",
+    @"account.attempt_finished",
+    @"account.credential_rejected",
+    @"account.revoke_failed",
+    @"models.catalog_refreshed",
+    @"models.source_changed",
     @"storage.opened",
     @"storage.quarantined",
     @"task.history_invariant_rejected",
@@ -261,9 +267,19 @@ pub const Model = struct {
 };
 
 pub const RequestId = struct {
-    value: CheckedText,
+    // Response headers can expire before an owner settles on another thread.
+    encoded: [256]CheckedText.Byte,
+    len: u16,
+
+    pub fn bytes(self: *const RequestId) []const u8 {
+        return @ptrCast(self.encoded[0..self.len]);
+    }
+
     pub fn init(value: []const u8) ?RequestId {
-        return if (validId(value, false)) .{ .value = .init(value) } else null;
+        if (!validId(value, false)) return null;
+        var id: RequestId = .{ .encoded = undefined, .len = @intCast(value.len) };
+        @memcpy(id.encoded[0..value.len], @as([]const CheckedText.Byte, @ptrCast(value)));
+        return id;
     }
 };
 
@@ -402,7 +418,8 @@ pub const Fields = struct {
                     truncated.* = truncated.* or value.truncated;
                     return writeText(stream, value.value.bytes(), cap);
                 }
-                if (T == Version or T == LanguageTag or T == RequestId or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
+                if (T == RequestId) return writeText(stream, value.bytes(), cap);
+                if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
                 if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == Model) {
                     try stream.beginObject();

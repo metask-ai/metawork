@@ -6021,7 +6021,7 @@ export default function App() {
         ) : null
       }
       onSearch={openGlobalSearch}
-      onNewTask={showingNewTaskDraft ? undefined : beginNewTask}
+      onNewTask={showingNewTaskDraft || inboxOpen ? undefined : beginNewTask}
       newTaskDisabled={bridgeUnavailable}
       searchButtonRef={searchButton}
       taskStageRef={taskStage}
@@ -6142,6 +6142,9 @@ export default function App() {
                 }}
               >
                 <Icon name="workbench" />
+                <span className="primary-navigation-label" aria-hidden="true">
+                  {t("app.workbench")}
+                </span>
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Positioner side="right">
@@ -6190,6 +6193,12 @@ export default function App() {
                     }}
                   >
                     <Icon name={icon} />
+                    <span
+                      className="primary-navigation-label"
+                      aria-hidden="true"
+                    >
+                      {t(label)}
+                    </span>
                   </Tooltip.Trigger>
                   <Tooltip.Portal>
                     <Tooltip.Positioner side="right">
@@ -6227,19 +6236,21 @@ export default function App() {
           ? null
           : (dismissDrawer) => (
               <div className="sidebar-primary">
-                <button
-                  type="button"
-                  className="sidebar-action sidebar-new-task focus-ring"
-                  data-active={showingNewTaskDraft}
-                  disabled={bridgeUnavailable}
-                  onClick={() => {
-                    dismissDrawer();
-                    beginNewTask();
-                  }}
-                >
-                  <Icon name="new-task" />
-                  <span>{t("task.new")}</span>
-                </button>
+                {!inboxOpen && (
+                  <button
+                    type="button"
+                    className="sidebar-action sidebar-new-task focus-ring"
+                    data-active={showingNewTaskDraft}
+                    disabled={bridgeUnavailable}
+                    onClick={() => {
+                      dismissDrawer();
+                      beginNewTask();
+                    }}
+                  >
+                    <Icon name="new-task" />
+                    <span>{t("task.new")}</span>
+                  </button>
+                )}
                 <div
                   className={
                     inboxOpen
