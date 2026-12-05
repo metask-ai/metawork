@@ -1350,6 +1350,22 @@ test "ViewImage first restore invalidates a legacy Write grant, matching policy 
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {
+    // The Host marks its event-consumer thread for that thread's lifetime.
+    // Give this Product scenario its own consumer, just as the app does.
+    const Scenario = struct {
+        fn run(failure: *?anyerror) void {
+            readOfficeAttachments() catch |err| {
+                failure.* = err;
+            };
+        }
+    };
+    var failure: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Scenario.run, .{&failure});
+    thread.join();
+    if (failure) |err| return err;
+}
+
+fn readOfficeAttachments() !void {
     const control_api = image_product.control_api;
     var h: Harness = undefined;
     try h.init("read-office", .{});
