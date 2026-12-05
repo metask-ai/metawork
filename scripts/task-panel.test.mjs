@@ -2840,7 +2840,7 @@ test("reply metadata stays with its response before a later user interjection", 
   }
 });
 
-test("inline reply files replace the redundant outputs entry and precede metadata", () => {
+test("inline reply files precede the lightweight all-outputs link and reply metadata", () => {
   const file = {
     id: "output-1",
     displayPath: "result.png",
@@ -2855,13 +2855,15 @@ test("inline reply files replace the redundant outputs entry and precede metadat
   });
   const options = { outputsEnabled: true, onShowOutputs() {} };
   const view = render(taskContentElement(value, "1", options));
-  const entry = view.container.querySelector(".run-outputs-entry");
+  const entry = view.container.querySelector(".run-outputs-link");
   const info = view.container.querySelector(
     '.message-info-bar[data-role="assistant"]',
   );
   const details = view.container.querySelector(".run-process-fold");
-  assert.equal(entry, null);
-  assert.ok(info.previousElementSibling?.querySelector("[data-output-id]"));
+  assert.ok(entry);
+  assert.equal(entry.textContent, "View all outputs (1)");
+  assert.equal(info.previousElementSibling, entry);
+  assert.ok(entry.previousElementSibling?.querySelector("[data-output-id]"));
   assert.ok(
     details.compareDocumentPosition(info) &
       dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
@@ -2875,6 +2877,7 @@ test("inline reply files replace the redundant outputs entry and precede metadat
   view.rerender(
     taskContentElement({ ...value, runs: [emptyReply] }, "2", options),
   );
+  assert.equal(view.container.querySelectorAll(".run-outputs-link").length, 1);
   assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 0);
   assert.equal(
     view.container.querySelector('.message-info-bar[data-role="assistant"]'),
@@ -8104,6 +8107,85 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
   assert.equal(screen.queryByRole("treeitem"), null);
 });
 
+test("the conversation outputs link opens a persistent output tab beside file previews and the internal tree", async (ctx) => {
+  let listings = 0;
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      describeFile: async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "12", previewable: true },
+      }),
+      listWorkspaceDirectory: async () => {
+        listings++;
+        return {
+          state: "ready",
+          entries: [{ name: "source.md", kind: "file" }],
+          truncated: false,
+          redacted: false,
+        };
+      },
+    },
+  );
+  const output = {
+    id: "0a".repeat(16),
+    displayPath: "report.txt",
+    sizeBytes: "12",
+    redacted: false,
+  };
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [
+    { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
+  ];
+  fixture.snapshot.tasks[0].runs[0].outputs = [output];
+  fixture.snapshot.revision = String(BigInt(fixture.snapshot.revision) + 1n);
+  await act(async () => fixture.publish());
+  await selectRecentTask(/First task/);
+  assert.equal(
+    screen.queryByRole("button", { name: "Browse working directory files" }),
+    null,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
+  assert.ok(screen.getByRole("tab", { name: "Delivered files" }));
+  assert.equal(listings, 0);
+  fireEvent.click(
+    await within(document.querySelector("#task-panel")).findByRole("button", {
+      name: "report.txt",
+    }),
+  );
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "Delivered report",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.equal(
+    screen
+      .getByRole("tab", { name: "report.txt" })
+      .getAttribute("aria-selected"),
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "source.md" });
+  assert.equal(listings, 1);
+  fireEvent.click(screen.getByRole("tab", { name: "Delivered files" }));
+  assert.equal(screen.queryByText("Delivered report"), null);
+  fireEvent.click(screen.getByRole("tab", { name: "report.txt" }));
+  assert.ok(screen.getByText("Delivered report"));
+  assert.equal(fixture.previews.length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Close report.txt" }));
+  assert.equal(
+    screen
+      .getByRole("tab", { name: "Delivered files" })
+      .getAttribute("aria-selected"),
+    "true",
+  );
+});
+
 test("App opens conversation Markdown file links through Workspace authority", async (ctx) => {
   const fixture = await renderAppFixture(ctx, 1440);
   const reads = fixture.previews;
@@ -8810,13 +8892,17 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
     ),
   );
   assert.deepEqual(diffs[2].ids, ["3", "7", "change-b"]);
-  const closeReview = panel().getByRole("button", { name: "Hide side panel" });
+  const closeReview = screen.getByRole("button", { name: "Hide side panel" });
+  assert.equal(
+    panel().queryByRole("button", { name: "Hide side panel" }),
+    null,
+  );
   closeReview.focus();
   fireEvent.click(closeReview);
   await act(
     async () => new Promise((resolve) => window.requestAnimationFrame(resolve)),
   );
-  assert.equal(document.activeElement === reviewOpener, true);
+  assert.equal(document.activeElement === closeReview, true);
   assertTaskPanelShellHidden();
   fireEvent.click(toggle);
   assert.ok(panel().getByText("+first a"));
@@ -8841,6 +8927,194 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   );
   cleanup();
 });
+
+test("panel exits retain live inert content until motion ends and a reversal preserves the mounted preview", async (ctx) => {
+  const { previews } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    previews[0].resolve({
+      state: "ready",
+      content: "Animated preview",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  const shell = document.querySelector("#task-panel");
+  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const body = screen.getByText("Animated preview");
+  let complete;
+  shell.getAnimations = () => [
+    {
+      finished: new Promise((resolve) => {
+        complete = resolve;
+      }),
+    },
+  ];
+  fireEvent.click(toggle);
+  assert.equal(shell.getAttribute("aria-hidden"), "true");
+  assert.equal(shell.hasAttribute("inert"), true);
+  assert.equal(
+    shell.contains(body),
+    true,
+    "the content slides away with its shell",
+  );
+  fireEvent.click(toggle);
+  await act(async () => complete());
+  assert.equal(shell.getAttribute("aria-hidden"), "false");
+  assert.equal(
+    screen.getByText("Animated preview"),
+    body,
+    "reversing keeps the same preview DOM",
+  );
+  fireEvent.click(toggle);
+  assert.equal(shell.contains(body), true);
+  await act(async () => complete());
+  assertTaskPanelShellHidden();
+  shell.getAnimations = () => [];
+  fireEvent.click(toggle);
+  assert.ok(screen.getByText("Animated preview"));
+  assert.equal(previews.length, 1);
+  fireEvent.click(toggle);
+  assertTaskPanelShellHidden();
+});
+
+test("clicking blank conversation space hides the panel without consuming edits, selection or drags", async (ctx) => {
+  const { previews } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    previews[0].resolve({
+      state: "ready",
+      content: "Retained preview",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  const viewport = document.querySelector(".ai-conversation-viewport");
+  const textarea = document.querySelector(".composer-bar textarea");
+  await user.click(textarea);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  await user.click(screen.getByText("Retained preview"));
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  await user.click(document.querySelector('.ai-message[data-role="user"] p'));
+  assert.equal(
+    toggle.getAttribute("aria-expanded"),
+    "true",
+    "message text is not blank conversation space",
+  );
+  const press = (options = {}) =>
+    fireEvent.pointerDown(viewport, {
+      button: 0,
+      clientX: 20,
+      clientY: 20,
+      ...options,
+    });
+  const click = (options = {}) =>
+    fireEvent.click(viewport, {
+      button: 0,
+      detail: 1,
+      clientX: 20,
+      clientY: 20,
+      ...options,
+    });
+  press();
+  click({ clientX: 60 });
+  assert.equal(
+    toggle.getAttribute("aria-expanded"),
+    "true",
+    "a drag is not an outside click",
+  );
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(screen.getByText("Retained preview"));
+  selection.removeAllRanges();
+  selection.addRange(range);
+  assert.equal(selection.isCollapsed, false);
+  press();
+  selection.removeAllRanges();
+  click();
+  assert.equal(
+    toggle.getAttribute("aria-expanded"),
+    "true",
+    "clearing a selection does not dismiss",
+  );
+  press({ ctrlKey: true });
+  click({ ctrlKey: true });
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  await user.click(viewport);
+  assertTaskPanelShellHidden();
+  fireEvent.click(toggle);
+  assert.ok(screen.getByText("Retained preview"));
+  assert.equal(previews.length, 1);
+  for (const selector of [".ai-message", ".ai-message > .file-menu-scope"]) {
+    const gap = document.querySelector(selector);
+    assert.ok(gap, selector);
+    await user.click(gap);
+    assertTaskPanelShellHidden();
+    fireEvent.click(toggle);
+    assert.ok(screen.getByText("Retained preview"));
+    assert.equal(previews.length, 1, "reopening retains the preview cache");
+  }
+});
+
+for (const width of [1000, 1440]) {
+  test(`blank delivery and media gutters dismiss the panel at ${width}px`, async (ctx) => {
+    const fixture = await renderAppFixture(
+      ctx,
+      width,
+      {},
+      {
+        describeFile: async (target) => ({
+          state: "ready",
+          file:
+            target.outputId === "01".repeat(16)
+              ? { kind: "image", width: 1, height: 1, sizeBytes: "42" }
+              : { kind: "file", sizeBytes: "42", previewable: true },
+        }),
+      },
+    );
+    const completed = fixture.snapshot.tasks[0].runs[0];
+    completed.outputs = ["picture.png", "report.md"].map(
+      (displayPath, index) => ({
+        id: (index === 0 ? "01" : "02").repeat(16),
+        displayPath,
+        sizeBytes: "42",
+        redacted: false,
+        open: "default_app",
+      }),
+    );
+    fixture.snapshot.capabilities.typedOutputs = true;
+    fixture.snapshot.tasks[0].conversationOutputs = completed.outputs.map(
+      (output) => ({ ...output, runId: completed.id }),
+    );
+    await publishAppFixture(fixture);
+    await selectRecentTask(/First task/);
+    const user = userEvent.setup({ document });
+    const toggle = document.querySelector(".commandbar-task-panel-toggle");
+    if (toggle.getAttribute("aria-expanded") !== "true")
+      fireEvent.click(toggle);
+    for (const selector of [
+      ".file-menu-scope.reply-media",
+      ".run-deliverables",
+      ".run-files",
+      ".run-files-list",
+      ".run-files-list > li",
+    ]) {
+      const gap = await waitFor(() => {
+        const node = document.querySelector(`.task-stage ${selector}`);
+        assert.ok(node, selector);
+        return node;
+      });
+      await user.click(gap);
+      assertTaskPanelShellHidden();
+      fireEvent.click(toggle);
+      assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    }
+  });
+}
 
 test("layout visibility and share survive Task changes, invalidation, and non-Task pages", async (ctx) => {
   const { snapshot, previews, publish } = await renderAppFixture(ctx);
@@ -8949,7 +9223,7 @@ test("App keeps preview and Review resources independent and rejects stale respo
   openPreview();
   assert.deepEqual(previews[0].target, referenceTarget("ref-a"));
   fireEvent.click(
-    within(document.querySelector("#task-panel")).getByRole("button", {
+    screen.getByRole("button", {
       name: "Hide side panel",
     }),
   );
@@ -9268,7 +9542,7 @@ test("App previews exact operation references, rejects superseded reads, and ref
   assert.equal(screen.queryByText("selected reference"), null);
   await act(async () => previews[2].resolve(ready("refreshed reference")));
   assert.ok(screen.getByText("refreshed reference"));
-  fireEvent.click(panel.getByRole("button", { name: "Hide side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide side panel" }));
   fireEvent.click(openers[1]);
   assert.equal(previews.length, 3);
   assert.ok(screen.getByText("refreshed reference"));
@@ -9557,7 +9831,7 @@ test("App attention only locates the original approval in docked and overlay lay
     );
     if (width === 1440)
       fireEvent.click(
-        within(document.querySelector("#task-panel")).getByRole("button", {
+        screen.getByRole("button", {
           name: "Hide side panel",
         }),
       );

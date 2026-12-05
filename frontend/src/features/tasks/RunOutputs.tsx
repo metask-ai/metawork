@@ -6,7 +6,10 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type { DeliveredOutputView } from "../../bridge/contracts.ts";
+import type {
+  DeliveredOutputView,
+  FileDescription,
+} from "../../bridge/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,
@@ -18,7 +21,13 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { fileName } from "./FileCard.tsx";
-import { menuFile, type FileDescriber } from "./reply-files.ts";
+import {
+  menuFile,
+  type FileDescriber,
+  type FilePreviewLoader,
+} from "./reply-files.ts";
+import { ReplyImage } from "./ReplyImage.tsx";
+import { ReplyVideo } from "./ReplyVideo.tsx";
 
 type OutputPreview = (
   taskId: string,
@@ -27,20 +36,20 @@ type OutputPreview = (
 ) => void;
 type Output = DeliveredOutputView & { runId: string };
 
-const none: ReadonlySet<string> = new Set();
+const none: ReadonlyMap<string, FileDescription> = new Map();
 
 /// The rows the file preview shows anything for, by what the Host says each
 /// file holds now. Until it has answered, and for a file it does not preview,
 /// a row is not a preview button, so clicking it does nothing.
-function usePreviewableOutputs(
+function useOutputDescriptions(
   root: RefObject<HTMLUListElement | null>,
   taskId: string,
   outputs: readonly Output[],
   describe: FileDescriber | undefined,
-): ReadonlySet<string> {
+): ReadonlyMap<string, FileDescription> {
   const [answered, setAnswered] = useState<{
     identity: string;
-    ids: ReadonlySet<string>;
+    files: ReadonlyMap<string, FileDescription>;
   } | null>(null);
   const focused = useRef<string | null>(null);
   const identity = JSON.stringify([
@@ -61,19 +70,14 @@ function usePreviewableOutputs(
     const controller = new AbortController();
     const [task, rows] = JSON.parse(identity) as [string, [string, string][]];
     void (async () => {
-      const ids = new Set<string>();
+      const files = new Map<string, FileDescription>();
       for (const [runId, outputId] of rows) {
         const result = await ask(
           { kind: "output", taskId: task, runId, outputId },
           { signal: controller.signal, priority: "prefetch" },
         ).catch(() => null);
         if (controller.signal.aborted) return;
-        if (
-          result?.state === "ready" &&
-          (result.file.kind === "image" ||
-            (result.file.kind === "file" && result.file.previewable))
-        )
-          ids.add(outputId);
+        if (result?.state === "ready") files.set(outputId, result.file);
       }
       // A row that becomes a button is a new element: keep the focus it held.
       focused.current =
@@ -82,7 +86,7 @@ function usePreviewableOutputs(
             ?.closest("[data-output-id]")
             ?.getAttribute("data-output-id")) ||
         null;
-      setAnswered({ identity, ids });
+      setAnswered({ identity, files });
     })();
     return () => controller.abort();
   }, [root, identity, describe]);
@@ -98,7 +102,7 @@ function usePreviewableOutputs(
     if (row && !row.contains(document.activeElement))
       row.focus({ preventScroll: true });
   }, [root, answered]);
-  return describe && answered?.identity === identity ? answered.ids : none;
+  return describe && answered?.identity === identity ? answered.files : none;
 }
 
 export function RunOutputs({
@@ -107,6 +111,7 @@ export function RunOutputs({
   disabled = false,
   onPreview,
   describe,
+  loadPreview,
 }: {
   outputs: readonly Output[];
   taskId: string;
@@ -114,41 +119,107 @@ export function RunOutputs({
   onPreview?: OutputPreview;
   /** Asks the Host what each file holds now; only a previewable row previews. */
   describe?: FileDescriber;
+  loadPreview?: FilePreviewLoader;
 }) {
   const root = useRef<HTMLUListElement>(null);
-  const previewable = usePreviewableOutputs(
+  const descriptions = useOutputDescriptions(
     root,
     taskId,
     outputs,
-    onPreview && !disabled ? describe : undefined,
+    !disabled ? describe : undefined,
   );
   if (!outputs.length) return null;
   return (
     <ul ref={root} className="run-outputs-list">
-      {outputs.map((output) => (
-        <li key={output.id} className="run-output" data-output-id={output.id}>
-          <FileMenuScope
-            resetKey={JSON.stringify([
-              taskId,
-              output.runId,
-              output.id,
-              output.displayPath,
-              output.redacted,
-              output.open,
-              output.sizeBytes,
-              disabled,
-              !!onPreview,
-            ])}
+      {outputs.map((output) => {
+        const description = descriptions.get(output.id);
+        const previewable =
+          description?.kind === "image" ||
+          description?.kind === "video" ||
+          (description?.kind === "file" && description.previewable);
+        const media =
+          !disabled &&
+          !output.redacted &&
+          loadPreview &&
+          (description?.kind === "image" || description?.kind === "video");
+        const target = {
+          kind: "output" as const,
+          taskId,
+          runId: output.runId,
+          outputId: output.id,
+        };
+        return (
+          <li
+            key={output.id}
+            className="run-output"
+            data-output-id={output.id}
+            data-kind={description?.kind ?? "file"}
           >
-            <OutputRow
-              output={output}
-              taskId={taskId}
-              disabled={disabled}
-              onPreview={previewable.has(output.id) ? onPreview : undefined}
-            />
-          </FileMenuScope>
-        </li>
-      ))}
+            <FileMenuScope
+              className={
+                media
+                  ? "run-output-card run-output-card-media"
+                  : "run-output-card"
+              }
+              resetKey={JSON.stringify([
+                taskId,
+                output.runId,
+                output.id,
+                output.displayPath,
+                output.redacted,
+                output.open,
+                output.sizeBytes,
+                disabled,
+                !!onPreview,
+              ])}
+            >
+              {media && (
+                <div className="run-output-media" key={JSON.stringify(output)}>
+                  {description.kind === "image" ? (
+                    <ReplyImage
+                      target={target}
+                      displayPath={output.displayPath}
+                      size={description}
+                      openable={!!output.open}
+                      enabled
+                      load={loadPreview}
+                      describe={describe}
+                      thumbnail
+                      onOpen={
+                        onPreview
+                          ? (opener) =>
+                              onPreview(taskId, output.displayPath, opener)
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    <ReplyVideo
+                      target={target}
+                      displayPath={output.displayPath}
+                      openable={!!output.open}
+                      load={loadPreview}
+                      describe={describe}
+                      thumbnail
+                      onOpen={
+                        onPreview
+                          ? (opener) =>
+                              onPreview(taskId, output.displayPath, opener)
+                          : undefined
+                      }
+                    />
+                  )}
+                </div>
+              )}
+              <OutputRow
+                output={output}
+                taskId={taskId}
+                disabled={disabled}
+                onPreview={previewable ? onPreview : undefined}
+              />
+            </FileMenuScope>
+          </li>
+        );
+      })}
     </ul>
   );
 }

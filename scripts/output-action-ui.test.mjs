@@ -28,7 +28,7 @@ Object.defineProperty(globalThis, "navigator", {
   value: dom.window.navigator,
 });
 
-const { cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -325,4 +325,168 @@ test("references use the current-file check first; the menu respects composition
   finish("ready");
   await waitFor(() => assert.equal(references.length, 1));
   assert.deepEqual(references[0], [target, "results/index.html", checks[0][2]]);
+});
+
+test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {
+  const outputs = [
+    { ...output, id: "11".repeat(16), displayPath: "results/report.mp4" },
+    { ...output, id: "22".repeat(16), displayPath: "results/visual.dat" },
+    { ...output, id: "33".repeat(16), displayPath: "results/clip.bin" },
+  ];
+  const loads = [],
+    released = [],
+    previews = [];
+  ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {});
+  const props = {
+    outputs,
+    describe: async (target) => ({
+      state: "ready",
+      file:
+        target.outputId === outputs[0].id
+          ? { kind: "file", sizeBytes: "42", previewable: true }
+          : target.outputId === outputs[1].id
+            ? { kind: "image", width: 1, height: 1, sizeBytes: "42" }
+            : { kind: "video", sizeBytes: "42" },
+    }),
+    onPreview: (...args) => previews.push(args),
+    loadPreview: async (target, options) => {
+      loads.push([target, options]);
+      const lifetime = { valid: () => true, subscribe: () => () => {} };
+      return {
+        state: "ready",
+        content: "",
+        truncated: false,
+        redacted: false,
+        ...(target.outputId === outputs[1].id
+          ? {
+              image: {
+                ...lifetime,
+                id: "output-image",
+                width: 1,
+                height: 1,
+                mediaType: "image/png",
+                securityEpoch: "1",
+                current: () => true,
+                src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=",
+                beginDecode: async () => () => {},
+              },
+            }
+          : { video: { ...lifetime, src: "blob:output-video" } }),
+        release: () => released.push(target.outputId),
+      };
+    },
+  };
+  const rendered = render(view(props));
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".run-output-media").length, 2),
+  );
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".run-output-media img").length, 1),
+  );
+  await waitFor(() =>
+    assert.ok(document.querySelector(".run-output-media video")),
+  );
+  assert.deepEqual(
+    [...document.querySelectorAll("[data-output-id]")].map((e) => [
+      e.dataset.outputId,
+      e.dataset.kind,
+    ]),
+    outputs.map((o, i) => [o.id, ["file", "image", "video"][i]]),
+  );
+  assert.equal(
+    loads.length,
+    2,
+    "only the Host-described image and video fetch media",
+  );
+  assert.ok(
+    loads.every(
+      ([target]) =>
+        target.kind === "output" &&
+        target.taskId === "3" &&
+        target.runId === "7",
+    ),
+  );
+  const video = document.querySelector(".run-output-media video");
+  assert.ok(
+    !video.controls && !video.autoplay,
+    "a thumbnail has no player controls",
+  );
+  fireEvent.loadedData(video);
+  assert.equal(video.hidden, false);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Preview results/visual.dat" }),
+  );
+  assert.deepEqual(previews[0].slice(0, 2), ["3", "results/visual.dat"]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Preview results/clip.bin" }),
+  );
+  assert.deepEqual(previews[1].slice(0, 2), ["3", "results/clip.bin"]);
+  rendered.rerender(view({ ...props, disabled: true }));
+  assert.equal(document.querySelectorAll(".run-output-media").length, 0);
+  assert.equal(
+    document.querySelectorAll("[data-output-id]").length,
+    3,
+    "all delivered file entries remain visible",
+  );
+  assert.deepEqual(released.sort(), [outputs[1].id, outputs[2].id].sort());
+  assert.ok(loads.every(([, options]) => options.signal.aborted));
+});
+
+test("a selected video plays in the file preview and loses its source when authority expires", async (ctx) => {
+  const { FilePreviewView } = await vite.ssrLoadModule(
+    "/src/features/task-panel/FilePreviewView.tsx",
+  );
+  let valid = true,
+    paused = 0;
+  const listeners = new Set();
+  ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {
+    paused++;
+  });
+  const video = {
+    src: "blob:selected-video",
+    valid: () => valid,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(FilePreviewView, {
+        state: {
+          selected: { id: "clip", title: "clip.mp4", displayPath: "clip.mp4" },
+          phase: "settled",
+          preview: {
+            state: "ready",
+            content: "",
+            truncated: false,
+            redacted: false,
+            video,
+          },
+        },
+        mode: "preview",
+        scrollTop: 0,
+        onModeChange() {},
+        onScrollTopChange() {},
+        onRetry() {},
+      }),
+    ),
+  );
+  const player = document.querySelector(".task-panel-preview-video");
+  assert.ok(player && player.controls && !player.autoplay);
+  assert.equal(player.getAttribute("src"), "blob:selected-video");
+  await act(async () => {
+    valid = false;
+    for (const listener of listeners) listener();
+  });
+  assert.equal(document.querySelector("video"), null);
+  assert.equal(paused, 1);
+  assert.ok(screen.getByRole("status"));
 });
