@@ -1394,9 +1394,6 @@ export const enUS = {
   "run.conversation_history_excluded":
     "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
   "process.complete": "Completed",
-  "process.process": "Process",
-  "process.steps": "{n} steps",
-  "process.step": "1 step",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",

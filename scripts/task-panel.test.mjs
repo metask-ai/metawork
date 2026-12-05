@@ -1446,7 +1446,7 @@ test("conversation renders commentary, provisional, and response through one Mar
     runs: [
       run({
         output: {
-          commentary: ["A historical update"],
+          commentary: ["A historical **update**"],
           response: "**Ready**",
           responseKind: "final",
           provisional: "",
@@ -1456,10 +1456,13 @@ test("conversation renders commentary, provisional, and response through one Mar
       }),
     ],
   });
-  const completedMarkup = renderTaskContent(completed);
-  assert.doesNotMatch(completedMarkup, /aria-expanded=/);
-  assert.match(completedMarkup, /A historical update/);
-  assert.match(completedMarkup, /<strong>Ready<\/strong>/);
+  render(taskContentElement(completed));
+  const fold = screen.getByRole("button", { name: /^Completed/ });
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.equal(screen.queryByText("update"), null);
+  assert.equal(screen.getByText("Ready").tagName, "STRONG");
+  fireEvent.click(fold);
+  assert.equal(screen.getByText("update").tagName, "STRONG");
 });
 
 test("provisional Markdown is formatted from the first bytes but remains inert", () => {
@@ -2656,7 +2659,7 @@ test("completed process summaries keep their disclosure state across revisions a
   assert.equal(getDisclosure().getAttribute("aria-expanded"), "true");
 });
 
-test("successful terminal keeps commentary and collapsed technical process visible", () => {
+test("a successful terminal folds commentary and tools before the final response", () => {
   const activeRun = run({
     phase: "running",
     terminal: null,
@@ -10845,7 +10848,7 @@ test("a reply shows each of its files once, before what supplements it, and repe
   assert.equal(footers.length, 1);
   const details = content.querySelector(".run-process");
   assert.ok(
-    player.compareDocumentPosition(response) & Node.DOCUMENT_POSITION_FOLLOWING,
+    response.compareDocumentPosition(player) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.ok(
     player.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -11705,13 +11708,14 @@ for (const afterOutputCount of [undefined, 1]) {
       assert.equal(notice.closest(".run-process-fold"), null);
       assert.equal(screen.queryByText(commentary), null);
       assert.ok(screen.getByText(response));
-      for (const fold of view.container.querySelectorAll(
+      const folds = view.container.querySelectorAll(
         ".run-process-fold > button",
-      ))
-        fireEvent.click(fold);
+      );
+      assert.equal(folds.length, 1);
+      fireEvent.click(folds[0]);
       const nodes = [
-        screen.getByText(commentary),
         notice,
+        screen.getByText(commentary),
         screen.getByText(/Run the approval order fixture/),
         screen.getByText(response),
       ];
@@ -11724,17 +11728,126 @@ for (const afterOutputCount of [undefined, 1]) {
     }
   });
 }
-test("a completed thinking-only run keeps commentary and the answer without a process fold", () => {
+test("a completed run folds visible commentary while keeping private thinking hidden", () => {
   const r = runWithProcess([thoughtGroup], {
     output: { ...run().output, commentary: ["I will check the release."] },
   });
   const view = render(
     taskContentElement(task({ approvalMode: "auto_review", runs: [r] })),
   );
-  assert.equal(view.container.querySelector(".run-process-fold"), null);
+  const fold = screen.getByRole("button", { name: "Completed 0:12" });
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
   assert.equal(view.container.querySelector(".run-process-group"), null);
-  assert.ok(screen.getByText("I will check the release."));
+  assert.equal(screen.queryByText("I will check the release."), null);
   assert.ok(screen.getByText("Release is ready"));
+  fireEvent.click(fold);
+  assert.ok(screen.getByText("I will check the release."));
+});
+
+test("a completed image turn shows elapsed time and keeps both tool groups in one fold", () => {
+  const picture = {
+    id: "west-lake",
+    title: "",
+    displayPath: "generated-images/west-lake.png",
+    generatedImage: true,
+    presentationAnchor: { afterOutputCount: 1, presentationOrder: "4" },
+  };
+  const output = {
+    id: "a".repeat(32),
+    displayPath: picture.displayPath,
+    sizeBytes: "1024",
+    redacted: false,
+  };
+  const completed = runWithProcess(
+    [
+      {
+        ...thoughtGroup,
+        firstOrder: "1",
+        lastOrder: "3",
+        afterOutputCount: 1,
+        thinking: 0,
+        tools: { generate_image: 3 },
+        firstTool: { kind: "generate_image", target: null },
+      },
+      {
+        ...thoughtGroup,
+        firstOrder: "5",
+        lastOrder: "6",
+        afterOutputCount: 2,
+        thinking: 0,
+        tools: { read: 2 },
+        firstTool: { kind: "read", target: "west-lake.png" },
+      },
+    ],
+    {
+      output: {
+        ...run().output,
+        commentary: ["正在生成图片", "正在核对图片"],
+        response: "西湖图片已生成。",
+      },
+      elapsedMs: "126000",
+      fileReferences: { media: [picture], links: [], linksComplete: true },
+      outputs: [output],
+    },
+  );
+  const conversation = {
+    approvalMode: "auto_review",
+    conversationOutputs: [{ ...output, runId: completed.id }],
+  };
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const active = task({
+    ...conversation,
+    currentRunId: completed.id,
+    currentRunPhase: "running",
+    runs: [
+      {
+        ...completed,
+        phase: "running",
+        terminal: null,
+        activity: { kind: "executing_tools", inFlight: "1" },
+        output: { ...completed.output, response: "", responseKind: null },
+      },
+    ],
+  });
+  const view = render(taskContentElement(active, "1", options, "zh-CN"));
+  const imageNode = view.container.querySelector(".reply-image");
+  assert.ok(imageNode);
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+  assert.ok(screen.getByText("正在核对图片"));
+
+  const finished = task({ ...conversation, runs: [completed] });
+  view.rerender(taskContentElement(finished, "2", options, "zh-CN"));
+  const folds = view.container.querySelectorAll(".run-process-fold > button");
+  assert.equal(folds.length, 1);
+  const fold = screen.getByRole("button", { name: "已完成 2:06" });
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.equal(screen.queryByText("正在生成图片"), null);
+  assert.equal(screen.queryByText("正在核对图片"), null);
+  assert.equal(view.container.querySelector(".reply-image"), imageNode);
+  assert.equal(view.container.querySelector(".run-files"), null);
+
+  const order = [
+    fold,
+    screen.getByText("西湖图片已生成。"),
+    imageNode,
+    view.container.querySelector(".run-outputs-link"),
+    view.container.querySelector('.message-info-bar[data-role="assistant"]'),
+  ];
+  assert.match(order[3]?.textContent ?? "", /查看全部成果.*1/);
+  for (let i = 1; i < order.length; i++) {
+    assert.ok(
+      order[i - 1].compareDocumentPosition(order[i]) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  }
+  fireEvent.click(fold);
+  assert.ok(screen.getByText("正在生成图片").closest(".run-process-fold"));
+  assert.ok(screen.getByText("正在核对图片").closest(".run-process-fold"));
+  assert.equal(
+    fold.closest(".run-process-fold").querySelectorAll(".run-process-group")
+      .length,
+    2,
+  );
 });
 test("tool failure details omit thinking text and duration from the process page", async () => {
   const r = runWithProcess([

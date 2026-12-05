@@ -1217,9 +1217,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.conversation_history_excluded":
     "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
   "process.complete": "已完成",
-  "process.process": "过程",
-  "process.steps": "{n} 个步骤",
-  "process.step": "1 个步骤",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
