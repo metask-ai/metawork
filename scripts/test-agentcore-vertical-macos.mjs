@@ -884,7 +884,22 @@ desktopVertical: try {
     if (compact !== null) assert.equal(compact.accepted, true);
     const compactId = await terminalId("compact");
     if (compact !== null) assert.equal(compact.operationId, compactId);
-    const log = await stopApplication("Run logging desktop verification");
+    const uiLog = await stopApplication("Run logging desktop verification");
+    const dir = sessionLogDirectory();
+    const files = (await readdir(dir)).filter((name) =>
+      /^execution\.\d+\.log$/.test(name),
+    );
+    assert.ok(files.length > 0, "missing execution process log");
+    const logs = await Promise.all(
+      files.map((name) => readFile(join(dir, name), "utf8")),
+    );
+    for (const text of logs) {
+      const header = JSON.parse(text.split("\n", 1)[0]);
+      assert.equal(header.event, "log.header");
+      assert.equal(header.proc, "execution");
+      assert.equal(header.session, JSON.parse(uiLog.split("\n", 1)[0]).session);
+    }
+    const log = [uiLog, ...logs].join("");
     const rows = log
       .trimEnd()
       .split("\n")
@@ -896,7 +911,7 @@ desktopVertical: try {
     );
     assert.doesNotMatch(
       log,
-      /private-log-sentinel|agentcore-vertical-before|fixture\.txt|metawork-agentcore-vertical-fixture-key/,
+      /legacy\.metawork|private-log-sentinel|agentcore-vertical-before|fixture\.txt|metawork-agentcore-vertical-fixture-key/,
     );
     const started = rows.filter((row) => row.event === "run.started");
     const finished = rows.filter((row) => row.event === "run.finished");
@@ -2905,12 +2920,15 @@ function startApplication({ installProvider = true } = {}) {
   });
 }
 
+function sessionLogDirectory() {
+  return;
+  process.platform === "win32"
+    ? join(platformHome, automationDataDirectoryName, "Logs")
+    : join(platformHome, "Library", "Logs", automationDataDirectoryName);
+}
+
 function readUiLog() {
-  const logDir =
-    process.platform === "win32"
-      ? join(platformHome, automationDataDirectoryName, "Logs")
-      : join(platformHome, "Library", "Logs", automationDataDirectoryName);
-  return readFile(join(logDir, "ui.log"), "utf8");
+  return readFile(join(sessionLogDirectory(), "ui.log"), "utf8");
 }
 
 function waitForUiEvent(event, timeout) {
