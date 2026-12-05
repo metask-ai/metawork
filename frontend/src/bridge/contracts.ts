@@ -1,3 +1,4 @@
+import type { OfficeTaskRequest } from "./office-component.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
@@ -1724,6 +1725,7 @@ export type WorkbenchSnapshot = {
   }[];
   searchIndex: SearchPage | null;
   taskPage: {
+    officeRequest: OfficeTaskRequest | null;
     beforeRunId: string | null;
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];

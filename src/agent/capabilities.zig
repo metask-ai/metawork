@@ -15,6 +15,9 @@ const mcp_install = @import("mcp_install.zig");
 /// A same-named MCP or built-in tool does not inherit this description.
 pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace, name: []const u8) ?[]const u8 {
     if (namespace != .host) return null;
+    const office = @import("read_office.zig");
+    if (std.mem.eql(u8, name, office.name)) return office.description;
+    if (std.mem.eql(u8, name, office.dependencies.name)) return office.dependencies.description;
     const vision = @import("view_image.zig");
     if (std.mem.eql(u8, name, vision.name)) return vision.description;
     if (std.mem.eql(u8, name, generate_image.name)) return generate_image.description;

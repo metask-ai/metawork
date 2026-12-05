@@ -1,3 +1,5 @@
+import { OfficeTaskCard } from "../features/tasks/OfficeTaskCard.tsx";
+import { OfficeComponentSettings } from "../features/settings/OfficeComponentSettings.tsx";
 import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
@@ -5419,6 +5421,27 @@ export default function App() {
   );
   const composerFooter = (
     <>
+      {!newTaskDraftActive &&
+        activeTask &&
+        !bridgeUnavailable &&
+        !activeTask.archived &&
+        activeTask.lifecycle === "open" &&
+        snapshot.taskPage?.task.id === activeTask.id &&
+        snapshot.taskPage.officeRequest && (
+          <OfficeTaskCard
+            key={
+              bridgeGeneration +
+              ":" +
+              activeTask.id +
+              ":" +
+              snapshot.taskPage.officeRequest.requestId
+            }
+            taskId={activeTask.id}
+            generation={bridgeGeneration}
+            card={snapshot.taskPage.officeRequest}
+            client={client}
+          />
+        )}
       {activeTask?.sessionCloseRetryAvailable && (
         <div>
           <p className="projection-note" role="status">
@@ -6527,6 +6550,13 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
+            componentsContent={
+              <OfficeComponentSettings
+                key={bridgeGeneration}
+                client={client}
+                generation={bridgeGeneration}
+              />
+            }
             aboutContent={
               <AboutSettingsContent
                 updates={snapshot.updates}

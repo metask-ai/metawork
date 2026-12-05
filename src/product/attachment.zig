@@ -118,7 +118,7 @@ pub fn originalExtension(format: Format) []const u8 {
     };
 }
 /// How a sent file is to be read, after where it is.
-const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
+const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX and PPTX use ReadOffice with path and follow nextCursor; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
 pub const BorrowedPart = union(enum) {
     image: struct { id: u64, format: Format, bytes: []const u8, reference: []const u8 },
     text: struct { id: u64, bytes: []const u8 },

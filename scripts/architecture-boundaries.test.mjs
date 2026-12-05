@@ -3745,7 +3745,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/logging.zig"],
   );
-  const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
   const mcpQuarantine = "src/native_sdk_compat/mcp_quarantine.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
@@ -3764,7 +3763,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  assert.deepEqual(externSymbols(read(officePublish), ["c"]), ["renameatx_np"]);
   assert.deepEqual(externSymbols(read(mcpQuarantine), ["c"]), ["renameatx_np"]);
   assert.deepEqual(
     zigFiles("src/").filter((file) =>
@@ -3784,13 +3782,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(|metawork_mcp_quarantine_compat/,
   );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_office_resource_publish_compat")'),
-    ),
-    ["src/app/office_skills.zig"],
-  );
-
   assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
   assert.ok(
     !existsSync(

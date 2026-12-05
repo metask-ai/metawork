@@ -3,6 +3,7 @@ const product_log = @import("metawork_log_contract");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
+const office_component = @import("metawork_product_office_component");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
@@ -493,7 +494,8 @@ pub const Configuration = struct {
     builtin_skill_root: ?[]const u8 = null,
     custom_providers: CustomProviderCapabilities = .{},
     mcp: McpStartupConfiguration = .{},
-    vision: ?@import("vision_run.zig").Effects = null,
+    office_host: ?office_component.Host = null,
+    file_readers: ?@import("file_readers.zig").Effects = null,
     completion_factory: CompletionFactory = .{},
 };
 
@@ -1531,7 +1533,9 @@ pub const Runtime = struct {
     custom_providers: models_aggregate.Runtime,
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
-    vision: ?@import("vision_run.zig").Effects,
+    office_host: ?office_component.Host,
+    file_readers: ?@import("file_readers.zig").Effects,
+    office_cursor_secret: [32]u8,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -1827,9 +1831,12 @@ pub const Runtime = struct {
             .custom_providers = custom_providers,
             .canonical_user_home = canonical_user_home,
             .custom_provider_capabilities = configuration.custom_providers,
-            .vision = configuration.vision,
+            .office_host = configuration.office_host,
+            .file_readers = configuration.file_readers,
+            .office_cursor_secret = undefined,
             .completion_factory = configuration.completion_factory,
         };
+        io.random(&control.office_cursor_secret);
         control.inbox.log_sink = configuration.log_sink;
         skill_owned = false;
         executor_owned = false;
@@ -4738,7 +4745,7 @@ pub const Runtime = struct {
         defer if (delivery) |*value| value.deinit();
         run_effects.image_execution = &image;
         run_effects.file_delivery = &delivery;
-        run_effects.vision = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        run_effects.file_readers = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         run_effects.model_target = binding.modelTarget();
         // A scheduled Task always runs in its own Automatic Workspace, so only
         // the global file applies.
@@ -5427,6 +5434,47 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn writeOfficeRequest(self: *Runtime, writer: *std.Io.Writer, task: u64) error{SnapshotTooLarge}!void {
+        if (!self.shutting_down) if (self.office_host) |host| {
+            if (host.card_fn(host.context, task)) |card| {
+                if (self.task_runtime.officeRequestCurrent(task, card.run, false)) {
+                    std.json.Stringify.value(.{
+                        .requestId = @as([]const u8, &card.ticket),
+                        .component = card.component,
+                        .canContinue = card.component.phase == .ready and self.task_runtime.officeRequestCurrent(task, card.run, true),
+                    }, .{}, writer) catch return error.SnapshotTooLarge;
+                    return;
+                }
+            }
+        };
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
+
+    fn writeOfficePageRequest(ctx: *anyopaque, writer: *std.Io.Writer, task: u64) error{SnapshotTooLarge}!void {
+        return controlOwner(ctx).writeOfficeRequest(writer, task);
+    }
+
+    pub fn syncOfficeRequest(self: *Runtime) void {
+        const host = self.office_host orelse return;
+        if (!host.take_changed_fn(host.context)) return;
+        self.encoded_views.invalidate(.taskPage);
+        self.markSnapshotChanged();
+    }
+
+    pub fn actOnOfficeRequest(self: *Runtime, host: office_component.Host, task: u64, id: []const u8, revision: u32, action: office_component.TaskAction) Error!bool {
+        const card = host.card_fn(host.context, task) orelse return false;
+        const continuation = action == .@"continue";
+        if (!self.task_runtime.officeRequestCurrent(task, card.run, continuation) or !host.action_fn(host.context, task, id, revision, action)) return false;
+        if (!continuation) return true;
+        // Claim the ticket before admitting the one fixed input. Restore it only
+        // when admission fails, never after the input has been accepted.
+        errdefer host.restore_fn(host.context, task, id);
+        const result = try self.sendInput(id, task, .{ .text = "Continue the Office task. The user confirmed and the managed Office Python component is ready." });
+        if (result.outcome == .accepted) return true;
+        host.restore_fn(host.context, task, id);
+        return false;
+    }
+
     pub fn taskBindingEpoch(self: *const Runtime, task_id: u64) Error!u64 {
         return self.task_runtime.taskBindingEpoch(task_id) orelse error.UnknownTask;
     }
@@ -5714,7 +5762,7 @@ pub const Runtime = struct {
         operation_effects.image_execution = &image;
         operation_effects.video_execution = &video;
         operation_effects.file_delivery = &delivery;
-        operation_effects.vision = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         var instructions = try self.prepareRunInstructions(task_id, workspace);
         defer instructions.deinit();
@@ -7605,6 +7653,7 @@ pub const Runtime = struct {
         self.cancelSnapshot();
         errdefer self.cancelSnapshot();
         try request_input.validate();
+        self.syncOfficeRequest();
         if (self.projection_security_epoch == 0 or self.projection_history_epoch == 0 or self.task_runtime.searchRevision() == 0) return error.InvalidViewRequest;
         const storage = self.snapshotStorage();
         const request = try self.snapshot.begin(self.allocator, request_input, self.projection_security_epoch);
@@ -8473,6 +8522,7 @@ pub const Runtime = struct {
             .max_pending_inputs_per_task = self.limits.max_pending_inputs_per_task,
             .context = self,
             .authority_fn = taskProjectionAuthority,
+            .office_request_fn = writeOfficePageRequest,
             .text = text.task(),
             .output_path_validator = if (self.file_delivery_preparation) |preparation| preparation.validate_path_fn else null,
             .file_open = if (self.file_effects) |effects| .{ .context = effects.context, .kind_fn = effects.open_kind_fn } else null,
@@ -10958,6 +11008,10 @@ pub const Runtime = struct {
 
     fn bumpRevision(self: *Runtime) void {
         self.encoded_views.invalidateAll();
+        self.markSnapshotChanged();
+    }
+
+    fn markSnapshotChanged(self: *Runtime) void {
         self.snapshot.markChanged();
         if (self.revision != std.math.maxInt(u64)) self.revision += 1;
     }
@@ -11021,7 +11075,7 @@ test "updates Control publishes committed facts through the canonical live conte
 
 pub const TestSupport = if (builtin.is_test) struct {
     pub const RunLog = TestRunLog;
-    pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
+    pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 

@@ -7,6 +7,8 @@ import { createReadStream, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
+  cp,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -199,10 +201,8 @@ assert.ok(
   ["win32", "darwin"].includes(process.platform),
   "Office desktop qualification requires a supported native platform",
 );
-const builtinSkillNames = ["docx", "pptx", "xlsx"];
-const officeNamespace = JSON.parse(
-  await readFile(join(root, "build_support/office-environment.json"), "utf8"),
-).namespace.split("/");
+const builtinSkillNames = ["office"];
+let launchBinary = binary;
 const builtinOfficeOnly = process.env.METAWORK_BUILTIN_OFFICE_ONLY === "1";
 const skillAutoRefreshOnly =
   process.env.METAWORK_SKILL_AUTO_REFRESH_ONLY === "1";
@@ -1714,25 +1714,28 @@ desktopVertical: try {
       "Actual Office DeliverFile receipt and cold-history projection passed; Renderer output gestures are separately scoped.\n",
     );
     await assert.rejects(
-      readdir(
-        process.platform === "win32"
-          ? join(platformHome, ...officeNamespace)
-          : join(
-              platformHome,
-              "Library",
-              "Application Support",
-              ...officeNamespace,
-            ),
-      ),
+      stat(join(dataRoot, "components", "office-python", "current")),
       { code: "ENOENT" },
     );
-    await stopApplication("built-in Office publication failure fixture");
-    const published = await readdir(join(dataRoot, "builtin-office"));
-    assert.equal(published.length, 1);
-    await writeFile(
-      join(dataRoot, "builtin-office", published[0], "docx", "SKILL.md"),
-      "changed fixture",
-    );
+    await stopApplication("built-in Office resource failure fixture");
+    // Keep the user's installation intact. Run an isolated copy with no skills root.
+    const isolatedBin = join(fixtureRoot, "missing-skill", "bin");
+    await mkdir(isolatedBin, { recursive: true });
+    launchBinary = join(isolatedBin, path.basename(binary));
+    await copyFile(binary, launchBinary);
+    for (const name of await readdir(path.dirname(binary))) {
+      if (/\.(dylib|dll)$/i.test(name))
+        await copyFile(
+          join(path.dirname(binary), name),
+          join(isolatedBin, name),
+        );
+    }
+    if (!process.env.NATIVE_SDK_FRONTEND_URL)
+      await cp(
+        join(root, "frontend", "dist"),
+        join(isolatedBin, "frontend", "dist"),
+        { recursive: true },
+      );
     await rm(automationDir, { recursive: true, force: true });
     startApplication();
     await waitForBridge();
@@ -2875,7 +2878,7 @@ desktopVertical: try {
 
 function startApplication({ installProvider = true } = {}) {
   exitState = null;
-  app = spawn(binary, [], {
+  app = spawn(launchBinary, [], {
     cwd: appCwd,
     env: {
       ...appEnvironment,

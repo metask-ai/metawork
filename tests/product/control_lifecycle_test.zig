@@ -4637,7 +4637,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 15), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, fixture.session_tool_names.len), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;

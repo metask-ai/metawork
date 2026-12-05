@@ -864,20 +864,21 @@ fn answerSession(
                 entry.installation.input(value.task_id)
             else
                 null;
-            if (request.image == null and request.video == null and !request.delivery and request.vision == null) {
+            if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
                 break :prepared reply(self, method, if (installation) |value|
                     session.prepareRunWithTools(request.input, null, null, value, null)
                 else
                     session.prepareRun(request.input));
             }
             const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
-            const run_id = session.prepareRunWithVision(
+            const run_id = session.prepareRunWithReaders(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
                 installation,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.officeDependencies } else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -1401,6 +1402,26 @@ const RunEffects = struct {
             .credential = .{ .context = &self.video_side, .read_fn = readCredential },
             .transport = .{ .context = &self.video_side, .perform_fn = perform },
             .output = .{ .context = self, .commit_fn = commitVideo },
+        };
+    }
+
+    fn officeDependencies(ctx: *anyopaque, allocator: std.mem.Allocator, id: u64, cancel: *const std.atomic.Value(bool)) ?[]u8 {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        if (id != self.run_id) return null;
+        var answer = callBack(self.server, .office_dependencies, self.handle, .{ .run_id = id }, .flag(cancel)) orelse return null;
+        defer answer.deinit();
+        const value = answer.value orelse return null;
+        if (value.len > 16384) return null;
+        return allocator.dupe(u8, value) catch null;
+    }
+
+    fn readOffice(ctx: *anyopaque, allocator: std.mem.Allocator, args: contract.read_office.Arguments, cancel: *const std.atomic.Value(bool)) contract.read_office.Outcome {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .office_read, self.handle, .{ .run_id = self.run_id, .args = args }, .flag(cancel)) orelse return .{ .failed = if (cancel.load(.acquire)) .cancelled else .unavailable };
+        defer answer.deinit();
+        return switch (answer.value) {
+            .failed => answer.value,
+            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .capacity } } else .{ .failed = .size_limit },
         };
     }
 

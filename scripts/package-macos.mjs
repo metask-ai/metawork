@@ -1,3 +1,5 @@
+import { stageOfficeSkill, verifyOfficeSkill } from "./office-skill-assets.mjs";
+import { withReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -169,6 +171,7 @@ function run(command, args, options = {}) {
     cwd: repositoryRoot,
     encoding: "utf8",
     input: options.input,
+    env: options.env,
     stdio: options.capture ? "pipe" : "inherit",
   });
   if (result.error) throw result.error;
@@ -499,8 +502,8 @@ function runNative(args) {
   run(process.execPath, [nativeDispatcher, ...args]);
 }
 
-function runNode(script, args = []) {
-  run(process.execPath, [path.join(repositoryRoot, script), ...args]);
+function runNode(script, args = [], options) {
+  run(process.execPath, [path.join(repositoryRoot, script), ...args], options);
 }
 
 export function stageMacosTrayIcon(
@@ -605,6 +608,7 @@ export function verifyMacosMinimumSystemVersion(appPath) {
 // An unsigned run stops after this, because it is the last thing that can be
 // proven rather than faked.
 function verifyPackagedMacosAppContents(appIconArtifact) {
+  verifyOfficeSkill(path.join(packagedAppPath, "Contents", "Resources"));
   const sourceAssets = path.join(repositoryRoot, "frontend", "dist");
   const packagedAssets = path.join(
     packagedAppPath,
@@ -949,27 +953,27 @@ async function buildPackagedMacosApp(
   distribution,
   appIconArtifact,
   agentCoreBundle,
+  env,
 ) {
-  runNode("scripts/build.mjs", [
-    "release",
-    distribution.targetId,
-    "--automatic-update-check",
-  ]);
-  const executableSections = macosExecutableSections(
-    readFileSync(
-      path.join(
-        repositoryRoot,
-        "zig-out",
-        "bin",
-        localProductIdentity.executableName,
-      ),
-    ),
+  runNode(
+    "scripts/build.mjs",
+    ["release", distribution.targetId, "--automatic-update-check"],
+    { env },
   );
+  const binary = path.join(
+    repositoryRoot,
+    "zig-out",
+    "bin",
+    localProductIdentity.executableName,
+  );
+  const executableSections = macosExecutableSections(readFileSync(binary));
   rmSync(packagedAppPath, { recursive: true, force: true });
   runNative([
     "package",
     "--target",
     "macos",
+    "--binary",
+    binary,
     "--optimize",
     "ReleaseSafe",
     "--assets",
@@ -977,6 +981,10 @@ async function buildPackagedMacosApp(
     "--signing",
     "none",
   ]);
+  stageOfficeSkill(
+    path.join(repositoryRoot, "zig-out", "Resources"),
+    path.join(packagedAppPath, "Contents", "Resources"),
+  );
   stageMacosAppIcon(appIconArtifact, packagedAppPath);
   stageMacosMinimumSystemVersion(packagedAppPath);
   stageMacosTrayIcon();
@@ -1085,6 +1093,14 @@ export function parseMacosPackageArguments(arguments_) {
 
 async function packageMacos(selection, signing) {
   requireMacos();
+  if (signing === "required")
+    return withReleaseComponents((env) =>
+      packageMacosTargets(selection, signing, env),
+    );
+  return packageMacosTargets(selection, signing);
+}
+
+async function packageMacosTargets(selection, signing, env) {
   const distributions = macosPackageTargetIds(selection).map(
     macosDistributionForAgentCoreTarget,
   );
@@ -1113,6 +1129,7 @@ async function packageMacos(selection, signing) {
         distribution,
         appIconArtifact,
         agentCoreBundles.get(distribution.targetId),
+        env,
       );
       if (identity === null) {
         console.log(

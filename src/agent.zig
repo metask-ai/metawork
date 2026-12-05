@@ -22,6 +22,7 @@ pub const McpInstallationRequest = session_impl.McpInstallationRequest;
 pub const McpInstallationResult = session_impl.McpInstallationResult;
 pub const max_mcp_installation_bytes = session_impl.max_mcp_installation_bytes;
 pub const view_image = session_impl.view_image;
+pub const read_office = session_impl.read_office;
 pub const FileDeliveryInput = session_impl.FileDeliveryInput;
 pub const FileDeliveryInspection = session_impl.FileDeliveryInspection;
 pub const max_file_deliveries_per_run = session_impl.max_file_deliveries_per_run;

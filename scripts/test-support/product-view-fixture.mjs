@@ -145,7 +145,7 @@ export function productViewFixture(
     mcp,
     scheduledTasks,
     taskIndex: ignoredIndex,
-    taskPage: ignoredPage,
+    taskPage: currentPage,
     scope: ignoredScope,
     searchIndex: ignoredSearch,
     historyPage: ignoredHistory,
@@ -162,6 +162,10 @@ export function productViewFixture(
   const taskPage = selected
     ? {
         beforeRunId: null,
+        officeRequest:
+          currentPage?.task?.id === selected.id
+            ? (currentPage.officeRequest ?? null)
+            : null,
         nextBeforeRunId:
           selected.runs.length > scope.runLimit
             ? selected.runs.at(-scope.runLimit).id

@@ -262,7 +262,7 @@ pub const Access = struct {
         return self.get().prepareRun(input);
     }
 
-    pub fn prepareRunWithVision(
+    pub fn prepareRunWithReaders(
         self: *Access,
         input: agent.RunInput,
         image: ?agent.ImageGenerationRunInput,
@@ -270,8 +270,9 @@ pub const Access = struct {
         mcp: ?agent.McpInstallationInput,
         video: ?agent.VideoGenerationRunInput,
         vision: ?agent.view_image.Input,
+        office: ?agent.read_office.Input,
     ) !u64 {
-        return self.get().prepareRunWithVision(input, image, delivery, mcp, video, vision);
+        return self.get().prepareRunWithReaders(input, image, delivery, mcp, video, vision, office);
     }
 
     pub fn beginRunOutcome(self: *Access, run_id: u64) agent.BeginRunOutcome {

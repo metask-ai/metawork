@@ -335,35 +335,15 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 
 ## Office Skill 与私有环境验证
 
-完整资源一致性由 `node --test scripts/office-resources.test.mjs` 和 `node scripts/build-office-skills.mjs --check` 验证；有界附件 ZIP helper 的行为回归继续使用 `python scripts/check-office-archives.py`。发布单测覆盖无解释器发布及损坏来源拒绝，应用层另验发布失败不阻止启动。
+`zig build test-read-office` 验证离线原生分页和上限；`zig build test-office-pipeline test-skill-resource-context` 验证生产 Core 的工具权限、事件、取消、历史、按需读取三份格式参考及中性 fixture 两条入口。桌面目录探针覆盖内置 `office` 的首次发现、刷新、冷启动和资源不可用时的独立降级，并检查持久化的交付回执。
 
-资源生成器写入产物时使用 `build_support/office-environment.json` 锁定的 Node/zlib，缺少该工具链明确失败；gzip 使用固定的未知 OS 标记。`--check` 使用项目支持的 Node 版本，无须匹配生成器的 Node/zlib 精确版本；将现有 gzip 完整解压后与源码生成的完整 tar 逐字节比较，覆盖内容、顺序、header 与 padding，压缩编码差异不影响结果，损坏压缩包仍须失败。该 manifest 是四目标发行输入、布局与下载量的唯一机器真源，requirements 按目标锁定 wheel；Windows x64 身份由迁移前固定向量验证。当前主机检查不替代 Windows/macOS 使用锁定工具链的同输入产物字节比对。
+在本机将 `METAWORK_OFFICE_COMPONENT_ARCHIVE` 指向与开发清单匹配的归档，运行 `zig build test-office-pipeline test-office-component`。默认自动审批下，真实 Core 发起组件请求。测试在点击确认前、安装完成后各取两次当前 Task 的 Product 快照，用两份快照分别挂载、重挂载 Renderer，并禁止独立的任务卡查询。确认前两次均应显示「下载并继续」，传输数为 0；安装完成后均应对同一请求显示「继续」，传输数为 1。两个阶段的 Run 数均为 1。双击「继续」后，核对 Product 中仅有一条与请求标识匹配的后续输入，Run 总数为 2。
 
-私有环境的显式联网入口为 `python -X utf8 scripts/check-office-private-environment.py --download`，macOS 使用 `python3`：在隔离 profile 真实下载，覆盖并发首次发布、离线复用、改名后调用、中文空格与引号路径、DOCX/PPTX 新建、XLSX 修改、三格式读取与环境文件不变。可传 `--target windows-x86_64|windows-aarch64|macos-aarch64|macos-x86_64`，默认当前原生目标；请求其他目标明确失败，不能把静态检查报告为执行通过。macOS 先并发准备 Python，再并发准备 Node，并验证 Node 已就绪时无需 Python 即可复用。追加 `--network-config-probe` 使用隔离的 pip/npm 用户配置和本地转发镜像，观察锁内默认 registry URL 的实际请求，并验证 npm 全局安装配置不能改变私有目标。
-
-`python -X utf8 scripts/check-office-preparation-failures.py --download` 采用相同目标规则，覆盖缺失环境、无效目标、损坏正式目录保留、目标被占用、下载失败及摘要拒绝后的清理；Windows 保留原生负退出码用例，macOS 追加缺 Python 前置条件、空目录/普通文件/符号链接拒绝。还验证精确目录恢复指引，以及调用方在确认无人使用的隔离 fixture 中明确清理单个目录后重新准备、离线复用和兄弟目录保留。准备的外层预算覆盖生产下载、安装、发布后检查和有界收尾，文档执行仍保留独立短预算。`python3 scripts/check-office-publication.py` 在 macOS 覆盖 ctypes 排他发布的占位保留、并发唯一赢家及取消后子进程 join；Host seam 的对应回归接入正式 Native graph。
-
-真实 Core 的临时物化与 Shell 入口先用 `zig build build-office-skill-shell -Doptimize=Debug -p .zig-cache/office-core-qualification` 构建当前原生目标，跨构建显式传 `-Dtarget` 时仍须安装与目标匹配的 npm 平台包 并在对应机器执行。然后运行 `python -X utf8 scripts/check-office-skill-shell.py --profile <上述隔离测试profile>`，macOS 使用 `python3`；`--target` 遵守相同原生目标规则。该入口使用 canonical Core 和 loopback Provider fixture，验证三个 Skill 的临时物化绝对入口、相对脚本路径新建（Node 含嵌套目录）、原件保护、工作副本修改、重新读取与私有环境内容不变；XLSX 同时检查公式字符串、空缓存和真实 Read 工具读取报告尾部身份及必要检查状态，不请求远端模型。Read 场景显式声明对应工具及三步有限交互，权限探针仍保留原 Bash-only 输入。`python3 scripts/check-office-validators.py <展开的docx/scripts/office> --entry <对应run入口>` 须由准备好的私有 Python 经 run 入口调用，不为测试全局安装库。
-
-XLSX 质量资格使用 `<对应run入口> python scripts/check-office-xlsx.py --entry <对应run入口>`；macOS 在入口前加 `/bin/sh`。合成输入与独立数值、合计定位和样式 oracle 由测试持有，读取正文成功不能替代样式检查；私有环境资格入口在准备后调用同一 suite。该入口须使用已准备的固定私有 Python，不安装全局库。整包内容更新还运行 `zig build test-office-resources`，验证 Application 资源发布、三格式入口完整性及来源损坏拒绝；catalog 和临时物化另由真实 Core 入口验证，不以资源存在代替执行。
-
-固定 Node 生成器与现有严格 validator 的组合资格使用 `<Python run入口> python scripts/check-office-generation.py --node-entry <Node run入口> --python-entry <Python run入口> --report <新报告路径>`；macOS 在入口前加 `/bin/sh`。它检查代表性 DOCX 创建、文本定向修改及原件保持，以及 PPTX 文字/备注和图表组合，记录实际生成器身份及所用 part schema。任何正式生成物校验失败都返回非零；隔离的诊断副本只用于定位差异，不是产品修复或查看器兼容性证据。已知未闭合项不得从组合资格里排除或改报通过。
-
-PPTX 正式新建链使用 `<Python run入口> python scripts/check-office-pptx.py --entry <Python run入口> --node-entry <Node run入口>`，macOS 同样在入口前加 `/bin/sh`。它在固定生成后实际执行格式专属收尾，再检查候选、定向编辑及复验、备注/图表内容与非目标包内文件保持、候选身份和未知结构/已有目标/归档/XML 反例。原始生成器的缺陷记录继续保留，不能用生成后处理覆盖原始基线。适用的 slide、master、layout 和 notes 部分必须选择对应 Schema；缺少路由不能报告该部分通过。有限查看器兼容性证据与精确输入/往返文件见 MetaskOffice 验收记录（`git show 6018338e203aa8550473ecea735aedbce4f140af:docs/evidence/office-pptx-metaskoffice-20261030.json`），由同一 suite 复核身份和严格结构；它不替代 PowerPoint 或本次生成文件的视觉验收，也不替代远端模型实际执行该流程。
-
-正式事件消费链使用 `zig build test-office-pipeline`，并纳入 Native test graph。该入口让当前 canonical Core 调用实际工具，经生产 Agent callback、event pump、Product 事件投影及 terminal drain 收口；本机 Provider 与临时凭据存储为受控 fixture，覆盖工具非零退出、实际缺环境入口、权限拒绝、重试、中断、取消和跨轮。暂缓唯一消费者的场景保持生产队列上限，通过真实合法流触发背压，在恢复消费后核对完整输出、正式终态、Session 可复用及历史保存；它只证明消费者暂停/恢复的机制，不冒充原生对话框或主线程真实阻塞的体验验收。长 Run 的完整 Tool 记录由 Product Control 的分页与冷恢复用例、Application 的 SQLite 提交与重开用例验证。Office 的持续产出和慢提交场景须在生产队列限制内形成积压，记录提交、drain 返回及 Stop 到正式终态的耗时，并核对普通 Stop 不造成事件交付缺口。注入延迟的 framed fixture 只证明调度活性，不代表生产 SQLite 的性能分位。该入口与只验证 Skill 资源/Shell 的探针分别结算，不替代远端模型规划或 PowerPoint 兼容性证据。拒绝观测回归还须证明首个拒绝不被后续收口覆盖、缺省/不可用及小容量诊断不改变运行结果、非法输入仍被拒绝且不泄露正文或 secret。
-
-同一入口追加 `--permission-probe`，在已准备的 profile 上验证默认 permission mode 的拒绝/`allow_once` 及 `full_access`：必须实际收到对应权限 callback，拒绝后无文档副作用，允许后从 Core 临时物化入口完成 XLSX 创建、修改和读取，环境内容不变。fixture 使用 unrestricted Shell policy；它验证 Core 工具权限，不证明 OS sandbox、模型下载同意或真实窗口审批。
-
-桌面目录验收使用 `METAWORK_BUILTIN_OFFICE_ONLY=1 node scripts/test-agentcore-vertical-macos.mjs`，Windows 仍用同模式的 `scripts/run-agentcore-vertical-windows.mjs` wrapper。入口覆盖精确三项 catalog、新 Task、刷新、冷启动、来源损坏后非致命失败，以及真实 Office `DeliverFile` 回执和冷历史投影；使用结构校验通过的合成 DOCX fixture，不准备私有环境。该模式不替代通用键盘焦点或 Renderer 成果按钮手势，后者继续由 `METAWORK_OUTPUT_VERTICAL_ONLY=1` 的 Windows 桌面入口拥有，macOS 开发版的检查/继续修改草稿手势证据见 [E-MAC-OFFICE-DEV-20261024](#e-mac-office-dev-20261024)，不替代正式包或其他平台。
-
-这些入口不证明所有公司执行策略、代理、证书或镜像，也不证明远端模型质量、复杂文档布局和未覆盖的原生手势。旧组件安装、UNO、重算和文档预览已退出产品范围，不再承担其验收职责。
-
-Office 各平台、模型和发行产物的实测结果按原始版本登记在[长期证据账本](#office-实测记录)。
+正式源首次创作须另在干净安装上执行，先只读附件并确认零下载，再确认组件、等待就绪、点击继续、重开回读并交付。真实模型以三个格式分别新建、修改，共六个新 Task，记录提交、模型、平台、结果及未验证的视觉或公式行为。历史版本证据见[Office 实测记录](#office-实测记录)。
 
 ## 受管 Skill 资源定位验证
 
-受管内容变换以[产品需求](requirements.md)的 Skill 导入/导出合同为准。`zig build test-product-skill-runtime` 验证源摘要确认、规范化候选的有效摘要及导出后再导入；候选定义的字节保留、幂等和容量边界由 package 单测负责。`zig build test-skill-resource-context` 复用正式 Native module graph 和当前 canonical Core，从真实受管导入分别经过普通 `Skill` 工具与 typed `runSkill`，按本次上下文中的目录调用真实 `Read` 取得标记；Provider fixture 不得从预知安装根生成路径或直接读取标记。该回归也纳入 `test-office-pipeline` 与正式 Native graph。
+受管内容变换以[产品需求](requirements.md)的 Skill 导入/导出合同为准。`zig build test-product-skill-runtime` 验证源摘要确认、规范化候选的有效摘要及导出后再导入；候选定义的字节保留、幂等和容量边界由 package 单测负责。`zig build test-skill-resource-context` 复用正式 Native module graph 和当前 canonical Core，从真实受管导入分别经过普通 `Skill` 工具与 typed `runSkill`，按本次上下文中的目录调用真实 `Read` 取得标记；Provider fixture 不得从预知安装根生成路径或直接读取标记。通用生命周期用例使用中性测试资源，环境失败与修复由组件测试覆盖。同一入口还从指定的内置目录加载 `office`，分别验证三种格式只读取本次请求的参考文件。这些回归也纳入 `test-office-pipeline` 与正式 Native graph。
 
 真实模型及共享目录读取方的观测范围见 [E-MAC-SKILL-RESOURCE-20261030](#e-mac-skill-resource-20261030)。
 
@@ -803,3 +783,9 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 - 长期证据 ID 是稳定引用；既有 ID 的证据对象、结论与有效范围不得改写为另一项验收，新证据使用新 ID 追加。
 - 新增普通测试、测试改名、测试文件移动、artifact rebuild、checksum 或 lock refresh 不要求更新本文；只有测试层或归属规则、标准入口、证据结论或未闭合缺口变化时才更新。
 - `rg`、格式检查、文件存在性和源码关键词检查只属于卫生或结构验证，不能替代合同、运行时和平台行为测试。
+
+## Office Python 组件验收
+
+运行 `zig build test-office-component` 验证用户确认、并发、取消、完整性失败、磁盘空间不足及崩溃遗留清理。设置 `METAWORK_OFFICE_COMPONENT_ARCHIVE` 为本机目标、与内嵌清单匹配的归档绝对路径，可在同一入口实际安装解释器，删除解释器后冷启动修复，并通过生产 Bash 工具保持旧解释器运行：新单实例宿主启动后由该解释器读取同代清单，退出后的下一次启动必须回收该目录。运行 `zig build build-office-component-test-host`，将生成的测试宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs` 可通过干净设置页验收正式 HTTPS 安装。自建 CI 包可将其记录组成 JSON 数组，通过 `METAWORK_OFFICE_COMPONENT_MANIFEST` 绑定测试构建。
+
+用 `node --test scripts/office-component-settings.test.mjs` 验证设置页点击前只读、下载进度与取消。各目标用 `python scripts/office-component/test_package.py <目标记录>` 执行最终包。macOS 分别记录 Developer ID 完整签名、公证票据、带隔离属性的 Gatekeeper 评估和扩展加载结果。[正式包验收](release.md#office-python-组件)

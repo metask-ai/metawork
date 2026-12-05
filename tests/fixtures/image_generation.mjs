@@ -232,6 +232,87 @@ const server = createServer(async (request, response) => {
       return image(response);
     }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
+    if (mode === "read-office") {
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const references = blocks
+        .filter((p) => p.type === "text")
+        .flatMap((p) =>
+          [...p.text.matchAll(/file_path=("(?:[^"\\]|\\.)*")/g)].map((m) =>
+            JSON.parse(m[1]),
+          ),
+        );
+      const path = references.at(-1);
+      const format = path?.split(".").at(-1);
+      const expected = {
+        docx: ["表前", "表内"],
+        xlsx: ["A&B", "1+1", "2", "E3+1", "inline"],
+        pptx: ["首页", "末页"],
+      }[format];
+      if (!expected || !payload.tools.some((t) => t.name === "ReadOffice"))
+        throw Error("missing Office attachment or tool");
+      const uses = blocks.filter(
+        (p) =>
+          p.type === "tool_use" &&
+          p.name === "ReadOffice" &&
+          p.input.path === path,
+      );
+      let args = { path, limit: 1 };
+      if (uses.length) {
+        const returned = blocks.findLast(
+          (p) => p.type === "tool_result" && p.tool_use_id === uses.at(-1).id,
+        );
+        const body =
+          typeof returned?.content === "string"
+            ? returned.content
+            : returned?.content?.[0]?.text;
+        const page = JSON.parse(body);
+        const item = page.items?.[0];
+        if (
+          page.status !== "ok" ||
+          page.format !== format ||
+          page.items.length !== 1 ||
+          item.text !== expected[uses.length - 1]
+        )
+          throw Error("unexpected Office page: " + body);
+        if (
+          format === "docx" &&
+          uses.length === 2 &&
+          (item.row !== 1 || item.column !== 1)
+        )
+          throw Error("table coordinates");
+        if (
+          format === "xlsx" &&
+          (item.sheet !== "数据" ||
+            item.address !== ["B3", "E3", "E3", "F3", "G3"][uses.length - 1] ||
+            (uses.length === 2 && !item.hasCachedValue) ||
+            (uses.length === 4 && item.hasCachedValue !== false))
+        )
+          throw Error("cell coordinates or cache");
+        if (format === "pptx" && item.slide !== uses.length)
+          throw Error("slide order");
+        if (uses.length === expected.length) {
+          if (page.nextCursor !== null) throw Error("nonterminal last page");
+          trace({ kind: "office_pages_verified", format, pages: uses.length });
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          return response.end(protocolTextSse("anthropic", "Read all pages."));
+        }
+        if (!page.nextCursor) throw Error("missing page cursor");
+        args.cursor = page.nextCursor;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        protocolToolSse(
+          "anthropic",
+          payload.messages.length,
+          "ReadOffice",
+          args,
+        ),
+      );
+    }
     if (mode === "view-image") {
       const blocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"
@@ -346,7 +427,8 @@ const server = createServer(async (request, response) => {
       if (text.includes("Continue without vision.")) {
         const original = payload.messages.find(
           (m) =>
-            m.role === "user" && JSON.stringify(m.content).includes("Direct image"),
+            m.role === "user" &&
+            JSON.stringify(m.content).includes("Direct image"),
         );
         if (
           payload.model !== "claude-sonnet-4-20250514" ||
@@ -357,7 +439,9 @@ const server = createServer(async (request, response) => {
         )
           throw Error("text model lost the historical image placeholder");
         trace({ kind: "text_model_history" });
-        return response.end(protocolTextSse("anthropic", "Text turn completed."));
+        return response.end(
+          protocolTextSse("anthropic", "Text turn completed."),
+        );
       }
       if (
         image ||
@@ -731,6 +815,11 @@ const server = createServer(async (request, response) => {
     response.end(body);
   } catch (error) {
     trace({ kind: "fixture_error", message: error.message });
+    if (mode === "read-office") {
+      // End this turn so the test can report its missing verification record.
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(protocolTextSse("anthropic", "Fixture assertion failed."));
+    }
     response.writeHead(500);
     response.end("fixture assertion failed");
   }

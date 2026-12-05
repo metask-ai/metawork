@@ -1,3 +1,5 @@
+import { stageOfficeSkill, verifyOfficeSkill } from "./office-skill-assets.mjs";
+import { withReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -513,6 +515,7 @@ export function verifyWindowsRuntimeStage(
   distribution,
   manifest = packageManifest,
 ) {
+  verifyOfficeSkill(path.join(stagePath, "resources"));
   const executablePath = path.join(
     stagePath,
     "bin",
@@ -616,6 +619,14 @@ async function packageWindows() {
   const options = parseWindowsPackageArguments(process.argv.slice(2));
   const distribution = windowsDistributionForArchitecture(options.architecture);
   const signing = windowsSigningConfiguration(options);
+  if (signing)
+    return withReleaseComponents((env) =>
+      buildWindowsInstaller(distribution, signing, env),
+    );
+  return buildWindowsInstaller(distribution, signing);
+}
+
+async function buildWindowsInstaller(distribution, signing, env) {
   const compiler = resolveInnoSetupCompiler();
   const compilerMajor = verifyInnoSetupCompiler(compiler);
 
@@ -637,6 +648,7 @@ async function packageWindows() {
     ],
     {
       cwd: repositoryRoot,
+      env,
       label: "Isolated Windows ReleaseSafe build",
       timeoutMs: null,
     },
@@ -671,6 +683,10 @@ async function packageWindows() {
       label: "Native SDK Windows runtime package",
       timeoutMs: null,
     },
+  );
+  stageOfficeSkill(
+    path.join(distribution.releaseBuildPath, "resources"),
+    path.join(distribution.runtimeStagePath, "resources"),
   );
   stageWindowsTrayIcon(distribution.runtimeStagePath);
   stageWindowsWindowIcon(distribution.runtimeStagePath);
