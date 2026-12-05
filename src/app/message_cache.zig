@@ -14,6 +14,13 @@ const sqlite = @import("metawork_storage_sqlite");
 
 pub const migrations = [_]sql.Migration{
     .{ .version = 1, .name = "message_cache", .sql = inbox.cache_schema },
+    .{ .version = 2, .name = "rebuild_receipt_keys", .sql =
+    \\DELETE FROM conversation_messages;
+    \\DELETE FROM conversations;
+    \\DELETE FROM messages;
+    \\UPDATE sync_state SET head_id = NULL, head_at_ms = NULL, tail_id = NULL, tail_at_ms = NULL, history_complete = 0,
+    \\  revision = revision + 1, reset_revision = revision + 1;
+    },
 };
 
 /// The account scope as Product publishes it: hex of the service and member.
@@ -1360,6 +1367,54 @@ test "inbox cache: a page keeps to its size and text budget; changes go on from 
     try testing.expect(reads >= 2);
 }
 
+test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection owner" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try temp.dir.realPathFileAlloc(testing.io, ".", a);
+    const path = try std.fs.path.join(a, &.{ dir, inbox.cache_database_name });
+    const scopes = [_]Scope{ @splat('a'), @splat('b') };
+    const recipients = [_]inbox.Recipient{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, 23) };
+    const sent = try groupMessage(a, &recipients);
+    const me = sent.message.from.id;
+    var revisions: [scopes.len]u64 = undefined;
+    {
+        const v1 = try sqlite.Database.create(testing.io, testing.allocator, .{ .file = path }, migrations[0..1]);
+        defer v1.destroy() catch unreachable;
+        const store: Store = .{ .db = v1.capability() };
+        try store.rememberOwner("connection", me);
+        for (&scopes, &revisions) |*scope, *revision| {
+            const result = try store.commit(a, scope, .{ .r0 = 0, .me = me, .source = .forward, .entries = &.{sent}, .history_complete = true });
+            revision.* = result.committed.revision;
+        }
+        const duplicate_receipts = "{\"" ++ second_uuid ++ "\":{\"at\":15},\"" ++ second_uuid ++ "\":{\"at\":23}}";
+        try testing.expect(store.db.mutate(&.{.{ .statement = .{
+            .sql = "UPDATE messages SET read_receipts = ?",
+            .params = &.{.{ .text = duplicate_receipts }},
+        }, .expected_changes = .{ .exactly = scopes.len } }}) == .committed);
+    }
+
+    const opened = open(testing.io, testing.allocator, dir, null).?;
+    defer opened.database.destroy() catch unreachable;
+    try testing.expectEqual(Storage.persistent, opened.storage);
+    try testing.expectEqual(migrations.len, opened.database.schemaVersion());
+    const store: Store = .{ .db = opened.database.capability() };
+    try testing.expectEqualStrings(me.slice(), (try store.knownOwner("connection")).?.slice());
+    for (&scopes, revisions) |*scope, previous| {
+        const sync = (try store.readState(scope)).?;
+        try testing.expect(sync.head == null and sync.tail == null and !sync.history_complete);
+        try testing.expectEqual(previous + 1, sync.revision);
+        try testing.expectEqual(sync.revision, sync.reset_revision);
+        inline for (.{ "conversation_messages", "conversations", "messages" }) |table| {
+            try testing.expectEqual(0, try store.count(scope, "SELECT count(*) FROM " ++ table ++ " WHERE scope = ?1", &.{}));
+        }
+        _ = try store.commit(a, scope, .{ .r0 = sync.revision, .me = me, .source = .forward, .entries = &.{sent} });
+        try expectGroupReceipts(try store.page(a, scope, first_uuid, .latest), &recipients);
+    }
+}
+
 test "inbox cache: a damaged file is set aside with its write-ahead files; a newer client's file is left alone" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
@@ -1409,7 +1464,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
 
     // A file written by a newer client: kept as it is; this run is in memory.
     try temp.dir.deleteFile(testing.io, inbox.cache_database_name);
-    const newer = migrations ++ [_]sql.Migration{.{ .version = 2, .name = "future", .sql = "CREATE TABLE future (x INTEGER) STRICT;" }};
+    const newer = migrations ++ [_]sql.Migration{.{ .version = migrations.len + 1, .name = "future", .sql = "CREATE TABLE future (x INTEGER) STRICT;" }};
     (try sqlite.Database.create(testing.io, testing.allocator, .{ .file = path }, &newer)).destroy() catch unreachable;
     const before = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});
     {
