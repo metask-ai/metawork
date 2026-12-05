@@ -1,0 +1,118 @@
+import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const sharedInputs = new Set([
+  "package.json",
+  "package-lock.json",
+  "app.zon",
+  "build.zig.zon",
+  "build_support/agentcore_bundle.zig",
+  "scripts/agentcore-package.mjs",
+  "scripts/classify-ci-inputs.mjs",
+  ".github/workflows/ci.yml",
+  ".github/workflows/release.yml",
+]);
+
+const packagingInputs = new Set([
+  "scripts/package-macos.mjs",
+  "scripts/package-windows.mjs",
+  "scripts/build.mjs",
+  "scripts/package-metadata.mjs",
+  "scripts/main-package-contents.mjs",
+  "scripts/macos-executable-integrity.mjs",
+  "scripts/native-sdk-compat/macos-icon-composer.mjs",
+  "scripts/verify-native-automation-isolation.mjs",
+  "scripts/verify-frontend-build.mjs",
+  "scripts/generate-renderer-wire.mjs",
+  "scripts/agentcore-runtime-assets.mjs",
+  "frontend/vite.config.ts",
+  "frontend/index.html",
+  "frontend/package.json",
+]);
+
+export function classifyChangedPaths(paths) {
+  const native = [];
+  const packaging = [];
+  for (const file of paths) {
+    const shared = sharedInputs.has(file);
+    if (shared || file === "scripts/run-tests.mjs") native.push(file);
+    if (
+      shared ||
+      packagingInputs.has(file) ||
+      file.startsWith("packaging/") ||
+      file.startsWith("assets/icons/")
+    ) {
+      packaging.push(file);
+    }
+  }
+  return { native, packaging };
+}
+
+export function readMergePaths(cwd, candidate) {
+  if (!/^[0-9a-f]{40}$/u.test(candidate ?? "")) {
+    throw new Error("GITHUB_SHA must identify a PR merge candidate");
+  }
+
+  try {
+    const options = {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    };
+    const [head, base] = execFileSync(
+      "git",
+      ["rev-parse", "HEAD", "HEAD^1", "HEAD^2"],
+      options,
+    )
+      .trim()
+      .split(/\r?\n/u);
+    if (head !== candidate) {
+      throw new Error("Checkout HEAD does not match GITHUB_SHA");
+    }
+
+    // Comparing with the first parent excludes changes already on the target.
+    // Reporting renames as deletes and adds lets either path select a check.
+    const diff = execFileSync(
+      "git",
+      ["diff", "--name-only", "--no-renames", "-z", base, candidate, "--"],
+      { ...options, maxBuffer: 8 * 1024 * 1024 },
+    );
+    return diff.split("\0").filter(Boolean);
+  } catch (cause) {
+    throw new Error("Cannot read the complete PR merge candidate diff", {
+      cause,
+    });
+  }
+}
+
+if (
+  process.argv[1] &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
+) {
+  const candidate = process.env.GITHUB_SHA;
+  const paths = readMergePaths(process.cwd(), candidate);
+  const checks = classifyChangedPaths(paths);
+  appendFileSync(
+    process.env.GITHUB_STEP_SUMMARY,
+    "### Automatic PR checks\n\n" +
+      "The paths below select each job. An empty list skips that job.\n\n" +
+      "~~~json\n" +
+      JSON.stringify(
+        { candidate, changedFiles: paths.length, ...checks },
+        null,
+        2,
+      ) +
+      "\n~~~\n",
+  );
+  appendFileSync(
+    process.env.GITHUB_OUTPUT,
+    "native=" +
+      (checks.native.length > 0) +
+      "\n" +
+      "packaging=" +
+      (checks.packaging.length > 0) +
+      "\n",
+  );
+}
