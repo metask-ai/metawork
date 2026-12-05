@@ -2269,7 +2269,7 @@ test "malformed compact result poisons Session and queued compact can be cancell
     try closeSession(session, .session_close);
 }
 
-test "Runtime rejects missing revision 26 child tables and entries" {
+test "Runtime rejects missing required ABI tables and entries" {
     var api = fake_api;
     api.skill = null;
     try std.testing.expectError(
@@ -2302,7 +2302,7 @@ test "Runtime rejects missing revision 26 child tables and entries" {
         &api,
         .{ .max_sessions = 1 },
     ));
-    inline for (.{ "goal", "team" }) |field| {
+    inline for (.{ "goal", "team", "auth", "provider", "models", "agents", "transcript", "jobs", "kg", "teamwork" }) |field| {
         api = fake_api;
         @field(api, field) = null;
         try std.testing.expectError(error.UnsupportedAbi, lifecycle.Runtime.initWithApi(
@@ -5002,6 +5002,8 @@ test "status is validated before RunResult and invalid results poison the Sessio
         expected_stop: ?u32,
     }{
         .{ .plan = .unknown_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = 42 },
+        .{ .plan = .budget_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = wire.STOP_BUDGET },
+        .{ .plan = .backgrounded_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = wire.STOP_BACKGROUNDED },
         .{ .plan = .invalid_result_layout, .expected_status = wire.STATUS_OK, .expected_stop = null },
         .{ .plan = .invalid_checkpoint_outcome, .expected_status = wire.STATUS_OK, .expected_stop = null },
         .{ .plan = .invalid_result_flags, .expected_status = wire.STATUS_OK, .expected_stop = null },

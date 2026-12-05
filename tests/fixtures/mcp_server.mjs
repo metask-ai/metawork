@@ -339,17 +339,17 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Call the revoked echo tool."),
             );
-          const expiredCall = payload.messages
+          const withdrawnCall = payload.messages
             ?.at(-1)
             ?.content?.some(
               (part) =>
                 part.type === "text" &&
-                part.text?.includes("Call the expired echo tool."),
+                part.text?.includes("Call the withdrawn echo tool."),
             );
           if (revokedCall && (mcpTools.length !== 0 || !selectedMcpToolName))
             throw new Error("revoked MCP authority was still offered");
-          if (expiredCall && (mcpTools.length !== 0 || !selectedMcpToolName))
-            throw new Error("expired MCP authority was still offered");
+          if (withdrawnCall && (mcpTools.length !== 0 || !selectedMcpToolName))
+            throw new Error("withdrawn MCP authority was still offered");
           if (
             restoredCall &&
             (!toolResult || !mcpTool || mcpTools.length !== 1)
@@ -365,20 +365,20 @@ function startHttp() {
                 part.text?.includes("Write the permission boundary file."),
             );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
-          if (expiredCall) unavailableCallId = toolCallId;
+          if (withdrawnCall) unavailableCallId = toolCallId;
           const providerBody =
             providerCalls === 0 ||
             restoredCall ||
             deniedCall ||
             revokedCall ||
-            expiredCall ||
+            withdrawnCall ||
             writeCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
                   toolCallId,
                   writeCall
                     ? "Write"
-                    : revokedCall || expiredCall
+                    : revokedCall || withdrawnCall
                       ? selectedMcpToolName
                       : mcpTool.name,
                   writeCall

@@ -2357,7 +2357,7 @@ pub const Session = struct {
                     };
                     raw_stop_reason_code = result.stop_reason_code;
                     if (sdk.StopReason.fromCode(result.stop_reason_code)) |reason| {
-                        if (runCheckpointOutcomeMatchesStop(result.checkpoint_outcome_code, reason)) {
+                        if (runStopReasonValid(result.checkpoint_outcome_code, reason)) {
                             stop_reason = reason;
                         } else {
                             self.dependency_contract_failure = true;
@@ -4033,6 +4033,7 @@ fn compactStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4068,6 +4069,7 @@ fn isCompactAbortStatus(status: sdk.Status) bool {
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4108,6 +4110,7 @@ fn skillUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4151,6 +4154,7 @@ fn runStatusDisposition(status: sdk.Status, has_images: bool) ?SessionStatusDisp
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4171,8 +4175,10 @@ fn runCheckpointFieldsValid(result: wire.RunResultV1) bool {
     };
 }
 
-fn runCheckpointOutcomeMatchesStop(outcome: u32, stop_reason: sdk.StopReason) bool {
+fn runStopReasonValid(outcome: u32, stop_reason: sdk.StopReason) bool {
     return switch (stop_reason) {
+        // MetaWork has no run budget and never requests background execution.
+        .budget, .backgrounded => false,
         .checkpoint_budget_exhausted => outcome == wire.RUN_CHECKPOINT_BUDGET_EXHAUSTED,
         .checkpoint_resource_limit => outcome == wire.RUN_CHECKPOINT_RESOURCE_LIMIT,
         else => outcome == wire.RUN_CHECKPOINT_NONE,
@@ -4212,6 +4218,7 @@ fn isAbortStatus(status: sdk.Status) bool {
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4252,6 +4259,7 @@ fn isSessionDestroyStatus(status: sdk.Status) bool {
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
@@ -4292,6 +4300,7 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
         .image_input_unsupported,
         .image_input_capability_unknown,
         .goal_conflict,
+        .config_conflict,
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
