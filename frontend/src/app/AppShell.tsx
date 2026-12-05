@@ -39,7 +39,7 @@ const minimumTaskStageWidth = 360;
 const minimumDockedWorkAreaWidth = minimumTaskStageWidth + minimumRightWidth;
 const rightWidthStep = 16;
 const blankStageSelector =
-  ".task-stage, .workbench-view, .task-workspace, .new-task-scroll, .new-task-view, .new-task-content, .new-task-upper, .new-task-hero, .ai-conversation, .ai-conversation-viewport, .ai-conversation-content, .ai-conversation-empty, .ai-exchange, .run-reading-flow";
+  ".task-stage, .workbench-view, .task-workspace, .new-task-scroll, .new-task-view, .new-task-content, .new-task-upper, .new-task-hero, .ai-conversation, .ai-conversation-viewport, .ai-conversation-content, .ai-conversation-empty, .ai-exchange, .run-reading-flow, .ai-message, .ai-message > .file-menu-scope, .run-deliverables, .run-files, .run-files-list, .run-files-list > li, .file-menu-scope.reply-media";
 
 function normalizeRightShare(value: number) {
   return Number.isFinite(value) && value > 0 && value < 1
@@ -262,6 +262,30 @@ export function AppShell({
   const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
   const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
   const effectiveRightPanelOpen = rightPanelOpen;
+  const [rightPanelPresent, setRightPanelPresent] = useState(rightPanelOpen);
+  const rightPanelElement = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (rightPanelOpen) {
+      setRightPanelPresent(true);
+      return;
+    }
+    // Keep live content through the exit; CSS owns its duration, including
+    // reduced motion. Reopening invalidates this completion without remounting.
+    const animations = rightPanelElement.current?.getAnimations?.() ?? [];
+    if (animations.length === 0) {
+      setRightPanelPresent(false);
+      return;
+    }
+    let current = true;
+    void Promise.allSettled(
+      animations.map((animation) => animation.finished),
+    ).then(() => {
+      if (current) setRightPanelPresent(false);
+    });
+    return () => {
+      current = false;
+    };
+  }, [rightPanelOpen]);
   const blankStagePress = useRef<{
     target: EventTarget;
     x: number;
@@ -783,6 +807,7 @@ export function AppShell({
         )}
         <aside
           id="task-panel"
+          ref={rightPanelElement}
           className="task-panel"
           aria-labelledby={
             effectiveRightPanelOpen ? "task-panel-title" : undefined
@@ -790,7 +815,7 @@ export function AppShell({
           aria-hidden={!effectiveRightPanelOpen}
           inert={!effectiveRightPanelOpen}
         >
-          {effectiveRightPanelOpen ? rightPanel : null}
+          {effectiveRightPanelOpen || rightPanelPresent ? rightPanel : null}
         </aside>
       </div>
 

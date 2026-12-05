@@ -6387,7 +6387,7 @@ export default function App() {
       onToggleRightPanel={toggleRightPanel}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
-        !settingsOpen && !inboxOpen && rightPanelOpen ? (
+        !settingsOpen && !inboxOpen ? (
           <TaskPanel
             title={panelTitle}
             fileTreeOpen={fileTreeOpen}

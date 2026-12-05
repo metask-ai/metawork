@@ -8928,6 +8928,57 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   cleanup();
 });
 
+test("panel exits retain live inert content until motion ends and a reversal preserves the mounted preview", async (ctx) => {
+  const { previews } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    previews[0].resolve({
+      state: "ready",
+      content: "Animated preview",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  const shell = document.querySelector("#task-panel");
+  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const body = screen.getByText("Animated preview");
+  let complete;
+  shell.getAnimations = () => [
+    {
+      finished: new Promise((resolve) => {
+        complete = resolve;
+      }),
+    },
+  ];
+  fireEvent.click(toggle);
+  assert.equal(shell.getAttribute("aria-hidden"), "true");
+  assert.equal(shell.hasAttribute("inert"), true);
+  assert.equal(
+    shell.contains(body),
+    true,
+    "the content slides away with its shell",
+  );
+  fireEvent.click(toggle);
+  await act(async () => complete());
+  assert.equal(shell.getAttribute("aria-hidden"), "false");
+  assert.equal(
+    screen.getByText("Animated preview"),
+    body,
+    "reversing keeps the same preview DOM",
+  );
+  fireEvent.click(toggle);
+  assert.equal(shell.contains(body), true);
+  await act(async () => complete());
+  assertTaskPanelShellHidden();
+  shell.getAnimations = () => [];
+  fireEvent.click(toggle);
+  assert.ok(screen.getByText("Animated preview"));
+  assert.equal(previews.length, 1);
+  fireEvent.click(toggle);
+  assertTaskPanelShellHidden();
+});
+
 test("clicking blank conversation space hides the panel without consuming edits, selection or drags", async (ctx) => {
   const { previews } = await renderAppFixture(ctx);
   await selectRecentTask(/First task/);
@@ -8948,6 +8999,12 @@ test("clicking blank conversation space hides the panel without consuming edits,
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   await user.click(screen.getByText("Retained preview"));
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  await user.click(document.querySelector('.ai-message[data-role="user"] p'));
+  assert.equal(
+    toggle.getAttribute("aria-expanded"),
+    "true",
+    "message text is not blank conversation space",
+  );
   const press = (options = {}) =>
     fireEvent.pointerDown(viewport, {
       button: 0,
@@ -8992,7 +9049,72 @@ test("clicking blank conversation space hides the panel without consuming edits,
   fireEvent.click(toggle);
   assert.ok(screen.getByText("Retained preview"));
   assert.equal(previews.length, 1);
+  for (const selector of [".ai-message", ".ai-message > .file-menu-scope"]) {
+    const gap = document.querySelector(selector);
+    assert.ok(gap, selector);
+    await user.click(gap);
+    assertTaskPanelShellHidden();
+    fireEvent.click(toggle);
+    assert.ok(screen.getByText("Retained preview"));
+    assert.equal(previews.length, 1, "reopening retains the preview cache");
+  }
 });
+
+for (const width of [1000, 1440]) {
+  test(`blank delivery and media gutters dismiss the panel at ${width}px`, async (ctx) => {
+    const fixture = await renderAppFixture(
+      ctx,
+      width,
+      {},
+      {
+        describeFile: async (target) => ({
+          state: "ready",
+          file:
+            target.outputId === "01".repeat(16)
+              ? { kind: "image", width: 1, height: 1, sizeBytes: "42" }
+              : { kind: "file", sizeBytes: "42", previewable: true },
+        }),
+      },
+    );
+    const completed = fixture.snapshot.tasks[0].runs[0];
+    completed.outputs = ["picture.png", "report.md"].map(
+      (displayPath, index) => ({
+        id: (index === 0 ? "01" : "02").repeat(16),
+        displayPath,
+        sizeBytes: "42",
+        redacted: false,
+        open: "default_app",
+      }),
+    );
+    fixture.snapshot.capabilities.typedOutputs = true;
+    fixture.snapshot.tasks[0].conversationOutputs = completed.outputs.map(
+      (output) => ({ ...output, runId: completed.id }),
+    );
+    await publishAppFixture(fixture);
+    await selectRecentTask(/First task/);
+    const user = userEvent.setup({ document });
+    const toggle = document.querySelector(".commandbar-task-panel-toggle");
+    if (toggle.getAttribute("aria-expanded") !== "true")
+      fireEvent.click(toggle);
+    for (const selector of [
+      ".file-menu-scope.reply-media",
+      ".run-deliverables",
+      ".run-files",
+      ".run-files-list",
+      ".run-files-list > li",
+    ]) {
+      const gap = await waitFor(() => {
+        const node = document.querySelector(`.task-stage ${selector}`);
+        assert.ok(node, selector);
+        return node;
+      });
+      await user.click(gap);
+      assertTaskPanelShellHidden();
+      fireEvent.click(toggle);
+      assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    }
+  });
+}
 
 test("layout visibility and share survive Task changes, invalidation, and non-Task pages", async (ctx) => {
   const { snapshot, previews, publish } = await renderAppFixture(ctx);
