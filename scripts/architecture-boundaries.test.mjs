@@ -3613,11 +3613,31 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
-const standardLog = /(?:\bstd|@import\s*\(\s*"std"\s*\))\s*\.\s*log\b/;
+function usesStandardLog(source) {
+  const code = source
+    .replace(/@"([A-Za-z_]\w*)"/gu, "$1")
+    .replace(/@import\s*\(\s*"std"\s*\)/gu, "std");
+  const name = /(?:@"[^"\n]+"|\b[A-Za-z_]\w*)/.source;
+  const members = [
+    ...code.matchAll(new RegExp(`(${name})\\s*\\.\\s*log\\b`, "gu")),
+  ];
+  if (!members.length) return false;
+  const bindings = [
+    ...code.matchAll(
+      new RegExp(`\\bconst\\s+(${name})\\s*=\\s*(${name})\\s*;`, "gu"),
+    ),
+  ];
+  const standard = new Set(["std"]);
+  // Zig declarations can refer to aliases declared later in the same file.
+  for (const parent of standard)
+    for (const [, alias, value] of bindings)
+      if (value === parent) standard.add(alias);
+  return members.some(([, receiver]) => standard.has(receiver));
+}
 
 test("product logging uses registered events", () => {
   for (const file of zigFiles("src/"))
-    assert.doesNotMatch(read(file), standardLog, file);
+    assert.equal(usesStandardLog(read(file)), false, file);
 });
 
 test("the logging guard rejects standard logging including aliases and other scopes", () => {
@@ -3626,14 +3646,18 @@ test("the logging guard rejects standard logging including aliases and other sco
     'const L = std.log; L.info("x", .{});',
     "std.log.scoped(.updates)",
     '@import("std").log',
+    'const standard = @import("std"); const L = standard.log; L.warn("x", .{});',
+    'std.@"log".warn("x", .{});',
+    'const L = S.@"log"; const S = @"std lib"; const @"std lib" = @import("std");',
   ])
-    assert.match(source, standardLog);
+    assert.equal(usesStandardLog(source), true, source);
   for (const source of [
     "logging.warn(event, fields);",
     "rule.info();",
     "std.log2(x)",
+    'const other = @import("other"); other.@"log"();',
   ])
-    assert.doesNotMatch(source, standardLog);
+    assert.equal(usesStandardLog(source), false, source);
 });
 
 test("only the typed logging contract submits fields to the sink", () => {
