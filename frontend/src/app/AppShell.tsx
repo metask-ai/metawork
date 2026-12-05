@@ -38,6 +38,8 @@ const minimumRightWidth = 360;
 const minimumTaskStageWidth = 360;
 const minimumDockedWorkAreaWidth = minimumTaskStageWidth + minimumRightWidth;
 const rightWidthStep = 16;
+const blankStageSelector =
+  ".task-stage, .workbench-view, .task-workspace, .new-task-scroll, .new-task-view, .new-task-content, .new-task-upper, .new-task-hero, .ai-conversation, .ai-conversation-viewport, .ai-conversation-content, .ai-conversation-empty, .ai-exchange, .run-reading-flow";
 
 function normalizeRightShare(value: number) {
   return Number.isFinite(value) && value > 0 && value < 1
@@ -260,6 +262,12 @@ export function AppShell({
   const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
   const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
   const effectiveRightPanelOpen = rightPanelOpen;
+  const blankStagePress = useRef<{
+    target: EventTarget;
+    x: number;
+    y: number;
+    hadSelection: boolean;
+  } | null>(null);
   const columns = resolveWorkbenchColumns({
     containerWidth: workbenchWidth,
     leftOpen: effectiveLeftOpen,
@@ -707,6 +715,49 @@ export function AppShell({
         )}
         <section
           className="task-stage"
+          onPointerDown={(event) => {
+            const target = event.target;
+            blankStagePress.current =
+              effectiveRightPanelOpen &&
+              !overlay &&
+              !drawerOpen &&
+              event.button === 0 &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              !event.shiftKey &&
+              target instanceof HTMLElement &&
+              event.currentTarget.contains(target) &&
+              target.matches(blankStageSelector)
+                ? {
+                    target,
+                    x: event.clientX,
+                    y: event.clientY,
+                    hadSelection: window.getSelection()?.isCollapsed === false,
+                  }
+                : null;
+          }}
+          onPointerCancel={() => {
+            blankStagePress.current = null;
+          }}
+          onClick={(event) => {
+            const pressed = blankStagePress.current;
+            blankStagePress.current = null;
+            if (
+              !effectiveRightPanelOpen ||
+              overlay ||
+              drawerOpen ||
+              event.defaultPrevented ||
+              event.detail !== 1 ||
+              !pressed ||
+              pressed.target !== event.target ||
+              pressed.hadSelection ||
+              window.getSelection()?.isCollapsed === false ||
+              Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) >
+                5
+            )
+              return;
+            onDismissRightPanel();
+          }}
           inert={drawerOpen}
           ref={taskStageRef}
           aria-label={taskStageLabel}

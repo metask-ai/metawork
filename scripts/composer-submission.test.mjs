@@ -1914,7 +1914,11 @@ test("App keeps Workspace selection in the draft toolbar and hides the automatic
   await user.click(
     await screen.findByRole("button", { name: "Task information" }),
   );
-  assert.ok(!screen.queryByText("Working directory"));
+  assert.ok(
+    !within(document.querySelector(".task-information")).queryByText(
+      "Working directory",
+    ),
+  );
   assert.ok(!screen.queryByText(path));
   await fixture.settle();
 });
@@ -3591,6 +3595,7 @@ async function renderReferenceApp(ctx) {
     sizeBytes: "12",
     redacted: false,
   };
+  run.outputs = [output];
   Object.assign(fixture.task, {
     activeOperation: null,
     currentRunPhase: null,
@@ -3724,7 +3729,9 @@ test("App keeps the whole draft when a referenced file fails its check before se
 test("App explains a file menu reference that cannot be added in one place, with its reason", async (ctx) => {
   const app = await renderReferenceApp(ctx);
   app.rejectAddsWith("file_too_large");
-  fireEvent.click(await screen.findByRole("button", { name: "View outputs" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "View all outputs (1)" }),
+  );
   const row = await screen
     .findByRole("button", { name: "report.txt" })
     .catch(() => screen.findByRole("group", { name: "report.txt" }));
@@ -3921,4 +3928,58 @@ test("App capability starter card applies its preset prompt after the morph anim
       ?.getAttribute("data-hidden"),
     "false",
   );
+});
+
+test("the reply links to all outputs beneath its files while the header remains an icon", async (ctx) => {
+  const app = await renderReferenceApp(ctx);
+  const opener = await screen.findByRole("button", {
+    name: "View all outputs (1)",
+  });
+  assert.ok(opener.classList.contains("run-outputs-link"));
+  assert.ok(opener.closest(".ai-exchange"));
+  assert.ok(
+    opener.previousElementSibling?.classList.contains("run-deliverables"),
+  );
+  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  assert.equal(toggle.textContent.trim(), "");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  fireEvent.click(toggle);
+  await waitFor(() =>
+    assert.equal(
+      document.querySelectorAll("#task-panel [data-output-id]").length,
+      1,
+    ),
+  );
+  fireEvent.click(toggle);
+  fireEvent.click(opener);
+  await waitFor(() =>
+    assert.equal(
+      document.querySelectorAll("#task-panel [data-output-id]").length,
+      1,
+    ),
+  );
+  fireEvent.click(toggle);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  app.fixture.task.conversationOutputs.push({
+    ...app.output,
+    id: "0b".repeat(16),
+    runId: app.run.id,
+    displayPath: "results/second.txt",
+  });
+  await app.fixture.publish();
+  const updated = await screen.findByRole("button", {
+    name: "View all outputs (2)",
+  });
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  fireEvent.click(updated);
+  await waitFor(() =>
+    assert.equal(
+      document.querySelectorAll("#task-panel [data-output-id]").length,
+      2,
+    ),
+  );
+  app.fixture.task.conversationOutputs = [];
+  await app.fixture.publish();
+  await screen.findByText("No outputs yet. Generated files will appear here.");
+  assert.equal(document.querySelector(".run-outputs-link"), null);
 });

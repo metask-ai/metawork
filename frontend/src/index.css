@@ -4151,8 +4151,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .commandbar-task {
   overflow: hidden;
   color: var(--ui-content-primary);
-  font-size: var(--text-body);
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4173,9 +4173,65 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   align-items: center;
   gap: 4px;
 }
-
+.commandbar-context-actions > .icon-button {
+  height: 32px;
+  border-radius: 7px;
+  font-size: 16px;
+  cursor: pointer;
+}
+.commandbar-context-actions > .icon-button:hover,
+.commandbar-context-actions > .icon-button[aria-expanded="true"] {
+  background: var(--ui-action-hover-surface);
+  color: var(--ui-content-primary);
+}
+.commandbar-context-actions > .icon-button > svg {
+  width: 16px;
+  height: 16px;
+}
 .commandbar-task-panel-toggle {
   flex: 0 0 auto;
+}
+
+@media (pointer: coarse) {
+  .commandbar-context-actions > .icon-button {
+    width: 44px;
+    height: 44px;
+  }
+}
+.run-outputs-link {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  min-height: 28px;
+  margin: 10px 0 0;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-content-muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.run-outputs-link > svg {
+  width: 14px;
+  height: 14px;
+}
+.run-outputs-link:hover:not(:disabled) {
+  color: var(--ui-content-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.run-outputs-link:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+@media (pointer: coarse) {
+  .run-outputs-link {
+    min-height: 44px;
+  }
 }
 
 .commandbar-alert {
@@ -6684,6 +6740,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: block;
   width: auto;
   height: 24px;
+}
+.brand-logo > img,
+.new-task-logo {
+  filter: saturate(0.6) brightness(1.05);
 }
 
 .brand-logo-wordmark {
@@ -10088,8 +10148,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: 0 0 32px;
   place-items: center;
 }
-.task-panel-header-action,
-.task-panel-close {
+.task-panel-header-action {
   display: grid;
   width: 32px;
   height: 32px;
@@ -10104,8 +10163,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   cursor: default;
   opacity: 0.42;
 }
-.task-panel-header-action:not(:disabled):hover,
-.task-panel-close:hover {
+.task-panel-header-action:not(:disabled):hover {
   background: var(--ui-action-hover-surface);
 }
 .task-attention-locator {
@@ -10913,7 +10971,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .app-window[data-right-panel-open="true"][data-right-panel-docked="false"]
   .task-panel {
   transform: translateX(0);
-  box-shadow: -16px 0 40px rgba(24, 50, 71, 0.12);
+  box-shadow: -6px 0 20px rgba(28, 30, 36, 0.045);
 }
 
 @media (max-width: 819px) {
@@ -11310,10 +11368,10 @@ button.reply-image-open {
   gap: 12px;
   padding: 10px 14px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--ui-action-primary) 4%, white);
+  background: color-mix(in srgb, var(--ui-content-muted) 8%, white);
 }
 .run-files button.file-card:hover {
-  background: color-mix(in srgb, var(--ui-action-primary) 6%, white);
+  background: color-mix(in srgb, var(--ui-content-muted) 12%, white);
 }
 .run-files .file-card-name {
   font-size: 16px;
@@ -11427,44 +11485,112 @@ button.file-card:hover {
     min-height: 44px;
   }
 }
-.run-outputs-entry {
-  justify-self: start;
-  align-self: start;
-  width: fit-content;
-  gap: 7px;
-  padding-inline: 10px 7px;
-  border: 1px solid var(--ui-border);
-  color: var(--ui-content-primary);
-  font-size: var(--text-label);
-}
-.ai-message > .run-outputs-entry {
-  min-height: 32px;
-  padding-inline: 4px;
-  border: 0;
-  background: transparent;
-  color: var(--ui-content-muted);
-  font-size: 12px;
-  font-weight: 400;
-}
-.run-outputs-entry svg:last-child {
-  color: var(--ui-content-muted);
-}
-.ai-message > .run-outputs-entry {
-  margin-block-start: 8px;
-}
 .run-outputs-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
+  gap: 10px;
   margin: 0;
   padding: 10px 8px;
   list-style: none;
+}
+.run-output {
+  min-width: 0;
+  padding: 6px;
+  border-radius: 10px;
+  background: color-mix(
+    in srgb,
+    var(--ui-action-primary) 4%,
+    var(--ui-surface-panel)
+  );
+}
+.run-output-media {
+  min-width: 0;
+  width: 48px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--ui-surface-panel-2);
+}
+.run-output-card-media {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 9px;
+  padding-left: 9px;
+}
+.run-output-card-media .run-output-file {
+  padding-inline: 0;
+}
+.run-output-media .reply-media {
+  margin: 0;
+  max-width: 100%;
+}
+.run-output-media .reply-image-open {
+  max-width: 100%;
+  margin-inline: auto;
+  border: 0;
+  border-radius: 4px;
+}
+.run-output-media .reply-video {
+  width: 48px;
+  height: 36px;
+  aspect-ratio: auto;
+  background: var(--ui-surface-panel-2);
+}
+.reply-video-thumbnail-open {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  overflow: hidden;
+  border-radius: inherit;
+}
+.reply-video-play-mark {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: white;
+  background: rgb(0 0 0 / 12%);
+  pointer-events: none;
+}
+.reply-video-play-mark svg {
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+}
+.run-output-card-media .run-output-file > .file-type-icon {
+  display: none;
+}
+.run-output:not([data-kind="image"]):not([data-kind="video"])
+  .run-output-file
+  > .file-type-icon {
+  width: 48px;
+  height: 36px;
+  flex-basis: 48px;
+  padding: 8px 14px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: var(--ui-surface-panel-2);
+}
+.run-output-card-media .file-menu-status {
+  grid-column: 1 / -1;
+}
+.task-panel-preview-video {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  background: #111;
+  border-radius: 8px;
 }
 .run-output-row {
   display: flex;
   align-items: center;
   min-width: 0;
-  min-height: 34px;
+  min-height: 44px;
   border-radius: 7px;
 }
 .run-output-row:hover,
@@ -11483,7 +11609,7 @@ button.file-card:hover {
   border-radius: inherit;
   text-align: start;
   color: var(--ui-content-primary);
-  font-size: 13px;
+  font-size: 14px;
 }
 button.run-output-file,
 .run-output-more {

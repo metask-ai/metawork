@@ -571,7 +571,6 @@ type TaskContentProps = {
   responseDisabled: boolean;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
-  onShowOutputs?: (opener: HTMLButtonElement) => void;
   webLink: MarkdownWebLink;
   onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
@@ -619,6 +618,7 @@ type TaskContentProps = {
     path: string,
     opener: HTMLButtonElement,
   ) => void;
+  onShowOutputs?: (taskId: string, opener: HTMLButtonElement) => void;
   onReviewFileChanges: (
     taskId: string,
     runId: string,
@@ -682,11 +682,11 @@ export function TaskContent({
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
+  const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
-  const onShowOutputs = useEventCallback(onShowOutputsProp);
   const report = useEventCallback(
     onReport && task
       ? (request: FeedbackRequest) => onReport({ ...request, task })
@@ -978,11 +978,6 @@ export function TaskContent({
     ],
   );
 
-  const firstOutputRunId =
-    task?.conversationOutputs?.reduce<bigint | null>((first, output) => {
-      const id = BigInt(output.runId);
-      return first === null || id < first ? id : first;
-    }, null) ?? null;
   const hasExcludedCompactHistory =
     task?.compacts.some(
       (compact) => compact.conversationCoverage === "excluded",
@@ -1392,9 +1387,6 @@ export function TaskContent({
               isCurrent={isCurrent}
               latestCopyable={run.id === latestCopyableId}
               latestInput={run.id === latestInputId}
-              hasOutputs={
-                firstOutputRunId !== null && BigInt(run.id) >= firstOutputRunId
-              }
               pendingUi={
                 isCurrent &&
                 task.pendingUi &&
@@ -1424,11 +1416,12 @@ export function TaskContent({
               responseDisabled={responseDisabled}
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
+              outputsCount={task.conversationOutputs?.length ?? 0}
+              onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
               webLink={webLink}
               workspaceIdentity={workspaceIdentity}
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-              onShowOutputs={onShowOutputs}
               onPrepareRetry={onPrepareRetry}
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
@@ -1481,11 +1474,11 @@ type RunExchangeProps = Pick<
   | "responseDisabled"
   | "fileChangesEnabled"
   | "outputsEnabled"
+  | "onShowOutputs"
   | "webLink"
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
-  | "onShowOutputs"
   | "onPrepareRetry"
   | "onRetryInput"
   | "onDiscardInputRetry"
@@ -1501,11 +1494,11 @@ type RunExchangeProps = Pick<
   | "snapshotReceivedAt"
 > & {
   taskId: string;
+  outputsCount: number;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestCopyable: boolean;
   latestInput: boolean;
-  hasOutputs: boolean;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
@@ -1530,11 +1523,12 @@ const RunExchange = memo(function RunExchange({
   responseDisabled,
   fileChangesEnabled,
   outputsEnabled,
+  outputsCount,
+  onShowOutputs,
   webLink,
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
-  onShowOutputs,
   onPrepareRetry,
   onRetryInput,
   onDiscardInputRetry,
@@ -1551,7 +1545,6 @@ const RunExchange = memo(function RunExchange({
   isCurrent,
   latestCopyable,
   latestInput,
-  hasOutputs,
   pendingUi,
   reviewingPermission,
   retryDisabled,
@@ -1656,28 +1649,30 @@ const RunExchange = memo(function RunExchange({
       else if (entry.kind !== "video" && entry.kind !== "files") break;
     }
   }
+  const lastDeliveryEntry = [...readingFlow]
+    .reverse()
+    .find(
+      (entry) =>
+        (entry.kind === "files" && entry.outputs.length > 0) ||
+        entry.kind === "image" ||
+        entry.kind === "video",
+    )?.identity;
   const outputsEntry = outputsEnabled &&
-    !readingFlow.some(
-      (entry) => entry.kind === "files" && entry.outputs.length > 0,
-    ) &&
-    !presentation.active &&
-    onShowOutputs &&
-    hasOutputs && (
-      <Button
+    outputsCount > 0 &&
+    run.outputs.length > 0 &&
+    onShowOutputs && (
+      <button
         type="button"
-        variant="ghost"
-        size="sm"
-        className="run-outputs-entry"
-        onClick={(event) => onShowOutputs(event.currentTarget)}
+        className="run-outputs-link focus-ring"
+        disabled={!synchronized || responseDisabled}
+        onClick={(event) => onShowOutputs(taskId, event.currentTarget)}
       >
-        <Icon name="folder-open" />
-        {t("outputs.view")}
+        <span>{t("outputs.view_all", { count: outputsCount })}</span>
         <Icon name="chevron-right" />
-      </Button>
+      </button>
     );
   const responseFooter = (
     <>
-      {outputsEntry}
       <MessageInfoBar
         role="assistant"
         time={finishedTime}
@@ -1775,7 +1770,6 @@ const RunExchange = memo(function RunExchange({
             reviewingPermission={reviewingPermission}
           />
         )}
-      {!responseInfoAt && outputsEntry}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -2020,6 +2014,7 @@ const RunExchange = memo(function RunExchange({
             onPreviewFile(taskId, run.id, entry.reference, opener)
           }
         />
+        {entry.identity === lastDeliveryEntry && outputsEntry}
         {entry.identity === responseInfoAt && responseFooter}
       </Message>
     ) : entry.kind === "video" ? (
@@ -2040,6 +2035,7 @@ const RunExchange = memo(function RunExchange({
             load={videoPreviewLoader}
             describe={describeFile}
           />
+          {entry.identity === lastDeliveryEntry && outputsEntry}
           {entry.identity === responseInfoAt && responseFooter}
         </Message>
       )
@@ -2071,6 +2067,7 @@ const RunExchange = memo(function RunExchange({
               />
             )}
           </section>
+          {entry.identity === lastDeliveryEntry && outputsEntry}
           {entry.identity === responseInfoAt && responseFooter}
         </Message>
       )

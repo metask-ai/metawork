@@ -20,8 +20,15 @@ const maxWidth = 288;
 const maxHeight = 180;
 
 /** The box an image of this size is shown in, so nothing moves when it loads. */
-function imageBox(size: { width: number; height: number }): CSSProperties {
-  const scale = Math.min(1, maxWidth / size.width, maxHeight / size.height);
+function imageBox(
+  size: { width: number; height: number },
+  thumbnail = false,
+): CSSProperties {
+  const scale = Math.min(
+    1,
+    (thumbnail ? 48 : maxWidth) / size.width,
+    (thumbnail ? 36 : maxHeight) / size.height,
+  );
   return {
     width: `${Math.max(1, Math.round(size.width * scale))}px`,
     aspectRatio: `${size.width} / ${size.height}`,
@@ -39,6 +46,7 @@ export function ReplyImage(props: {
   load?: FilePreviewLoader;
   describe?: FileDescriber;
   onOpen?: (opener: HTMLButtonElement) => void;
+  thumbnail?: boolean;
 }) {
   return (
     <FileMenuScope
@@ -59,6 +67,7 @@ function ReplyImageContent({
   load,
   describe,
   onOpen,
+  thumbnail,
 }: Parameters<typeof ReplyImage>[0]) {
   const root = useRef<HTMLElement | null>(null);
   const identity = JSON.stringify(target);
@@ -163,6 +172,7 @@ function ReplyImageContent({
       size={size}
       enabled={enabled}
       onOpen={onOpen}
+      thumbnail={thumbnail}
       onFailure={() => {
         preview?.release?.();
         setResult({
@@ -188,6 +198,7 @@ function ImageFigure({
   size,
   enabled,
   onOpen,
+  thumbnail,
   onFailure,
   onRetry,
 }: {
@@ -198,6 +209,7 @@ function ImageFigure({
   size?: { width: number; height: number };
   enabled: boolean;
   onOpen?: (opener: HTMLButtonElement) => void;
+  thumbnail?: boolean;
   onFailure: () => void;
   onRetry: () => void;
 }) {
@@ -240,7 +252,7 @@ function ImageFigure({
         <button
           type="button"
           className="reply-image-open focus-ring"
-          style={natural && imageBox(natural)}
+          style={natural && imageBox(natural, thumbnail)}
           aria-label={t("file_preview.open", { path: displayPath })}
           onClick={(event) => onOpen(event.currentTarget)}
           {...trigger}
@@ -252,7 +264,7 @@ function ImageFigure({
           role="group"
           tabIndex={0}
           className="reply-image-open focus-ring"
-          style={natural && imageBox(natural)}
+          style={natural && imageBox(natural, thumbnail)}
           aria-label={displayPath}
           {...trigger}
         >
