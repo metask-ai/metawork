@@ -535,6 +535,10 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
         error.SocketUnconnected,
         error.Canceled,
         => .internal,
+        // A streaming reader signals normal completion with EndOfStream.
+        // The owner must consume that signal (or diagnose a short record)
+        // before reporting a storage failure.
+        error.EndOfStream => .internal,
         // Ambiguous data or I/O outcomes give no evidence of who caused them.
         error.Corrupt,
         error.MigrationMismatch,
@@ -643,7 +647,7 @@ test "storage origins account for public file operation errors" {
     const Io = std.Io;
     // openFile and createFile share OpenError. Include both the underlying
     // file errors and the Reader/Writer interfaces that can erase their cause.
-    const Errors = Io.File.OpenError || Io.File.Reader.Error || Io.File.Writer.Error ||
+    const Errors = Io.File.OpenError || Io.File.ReadStreamingError || Io.File.Writer.Error ||
         Io.File.Reader.SizeError || Io.File.ReadPositionalError || Io.File.WritePositionalError ||
         Io.Reader.ShortError || Io.Writer.Error || Io.File.SyncError ||
         Io.Dir.RenameError || Io.Dir.DeleteFileError || Io.RandomSecureError;
@@ -651,7 +655,7 @@ test "storage origins account for public file operation errors" {
         const err: Errors = @field(Errors, field.name);
         const expected: Origin = switch (err) {
             error.ReadFailed, error.WriteFailed, error.Unexpected => .unknown,
-            error.WouldBlock, error.NotOpenForReading, error.NotOpenForWriting, error.Streaming, error.Unseekable, error.SocketUnconnected, error.Canceled => .internal,
+            error.WouldBlock, error.NotOpenForReading, error.NotOpenForWriting, error.Streaming, error.Unseekable, error.SocketUnconnected, error.Canceled, error.EndOfStream => .internal,
             else => .environment,
         };
         try std.testing.expectEqual(expected, storageFailureOrigin(err));
