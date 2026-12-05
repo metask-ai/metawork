@@ -3054,16 +3054,6 @@ summary::-webkit-details-marker {
   color: var(--ui-content-muted);
 }
 
-.run-thinking-text {
-  max-height: 9rem;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 4px 0;
-  font: inherit;
-  color: var(--ui-content-muted);
-}
-.run-live-thinking,
 .run-terminal-heading {
   font-size: var(--text-control);
   color: var(--ui-content-muted);
@@ -3083,13 +3073,13 @@ summary::-webkit-details-marker {
 .run-process-fold[data-expanded="false"] > button > svg {
   transform: rotate(-90deg);
 }
+.run-process-fold [data-output-disposition="commentary"] {
+  color: var(--ui-content-muted);
+}
 .run-deliverables {
   display: grid;
   gap: 8px;
   min-width: 0;
-}
-.run-commentary-item {
-  color: var(--ui-content-muted);
 }
 .run-process-header {
   display: grid;
@@ -3133,15 +3123,6 @@ button.run-process-header:hover {
   animation: ai-activity-pulse 1.5s ease-in-out infinite;
 }
 
-.run-process-group[data-active="true"] .run-process-mark {
-  width: 10px;
-  height: 10px;
-  background: transparent;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  animation: task-signal-spin 1s linear infinite;
-}
-
 .run-process-heading {
   display: flex;
   min-width: 0;
@@ -3173,22 +3154,6 @@ button.run-process-header:hover {
   white-space: nowrap;
 }
 
-.run-process-chevron {
-  display: inline-flex;
-  color: var(--ui-content-muted);
-}
-
-.run-process-chevron svg {
-  transition: transform 140ms ease;
-}
-
-.run-process[data-expanded="true"]
-  > .run-process-header
-  .run-process-chevron
-  svg {
-  transform: rotate(180deg);
-}
-
 .run-process-body {
   padding: 2px 0 8px 13px;
 }
@@ -3198,11 +3163,6 @@ button.run-process-header:hover {
   padding: 0;
   border-top: 1px solid var(--ui-border);
   list-style: none;
-}
-
-.run-process-tools .run-process-thought-toggle {
-  display: flex;
-  align-items: center;
 }
 
 .run-process-tools-status {
@@ -3323,6 +3283,12 @@ button.run-process-tool:hover {
   gap: 8px;
   font-size: var(--text-micro);
   white-space: nowrap;
+}
+
+.run-process-tool-failure {
+  max-width: min(36ch, 30vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .run-process-tool-chevron {
@@ -7998,12 +7964,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 @media (prefers-reduced-motion: reduce) {
   .ai-activity-mark,
-  .run-process-group[data-active="true"] .run-process-mark,
   .run-process-mark {
     animation: none;
   }
 
-  .run-process-chevron svg,
   .task-panel-change-chevron svg {
     transition: none;
   }
@@ -10501,22 +10465,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-panel-change-identity small,
 .task-panel-code {
   font-family: var(--font-mono);
-}
-
-.task-panel-review-warning {
-  margin: 0;
-  padding: 9px 16px;
-  border-bottom: 1px solid var(--ui-border);
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
-  line-height: 1.5;
-}
-
-.task-panel-review-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  color: var(--ui-content-warning);
 }
 
 .task-panel-resource-body {

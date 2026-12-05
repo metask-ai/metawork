@@ -43,7 +43,7 @@ test("submission anchors interleave ordinary input without fragmenting adjacent 
   assert.deepEqual(readingOrder(out, [input("1", 0)]), ["user:1", [0, 1, 2]]);
 });
 
-test("approval keeps its own output slot when commentary follows before the next tool", () => {
+test("a denied operation keeps its output slot before later commentary and tools", () => {
   const out = output({
     commentary: ["Before approval", "Before Bash"],
     responseKind: "final",
@@ -56,8 +56,8 @@ test("approval keeps its own output slot when commentary follows before the next
     [],
     [],
     [],
-    [{ firstOrder: "2", afterOutputCount: 2 }],
-    [{ requestId: "1", order: "1", afterOutputCount: 1 }],
+    [{ firstOrder: "2", afterOutputCount: 2, firstTool: { kind: "bash" } }],
+    [{ requestId: "1", order: "1", afterOutputCount: 1, toolName: "Write" }],
   );
   assert.deepEqual(
     flow.map((entry) =>
@@ -65,7 +65,13 @@ test("approval keeps its own output slot when commentary follows before the next
         ? entry.parts.map((part) => part.content)
         : entry.kind,
     ),
-    [["Before approval"], "review", ["Before Bash"], "group", ["Done"]],
+    [
+      ["Before approval"],
+      "permission-denied",
+      ["Before Bash"],
+      "group",
+      ["Done"],
+    ],
   );
 });
 

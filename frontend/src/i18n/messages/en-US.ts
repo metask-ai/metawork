@@ -1404,13 +1404,9 @@ export const enUS = {
   "process.calls": "{n} calls",
   "process.one_call": "1 call",
   "process.parallel": "{n} running",
-  "process.thinking": "Thinking",
-  "process.thought": "Thought for {time}",
-  "process.thought_unknown": "Thinking finished",
   "process.less_second": "less than 1 second",
   "process.one_second": "1 second",
   "process.seconds": "{n} seconds",
-  "process.truncated": "Only part of this thinking was retained.",
   "process.exit": "exit {code}",
   "process.deliverables": "Deliverables",
   "process.read.running": "Reading",
@@ -1660,13 +1656,8 @@ export const enUS = {
   "file_changes.title": "Changes this turn",
   "file_changes.file_count.one": "{fileCount} file",
   "file_changes.file_count.other": "{fileCount} files",
-  "file_changes.incomplete_label": "Record may be incomplete",
-  "file_changes.incomplete_empty":
-    "File changes for this run could not be fully verified",
   "file_changes.review": "Review changes",
   "file_changes.review_file": "Review changes to {path}",
-  "file_changes.incomplete_notice":
-    "Some file change records may be missing. The changes shown below are still available for review.",
   "file_changes.load_diff": "Load recorded diff",
   "file_changes.kind.created": "Added",
   "file_changes.kind.modified": "Modified",
@@ -1803,8 +1794,6 @@ export const enUS = {
   "outputs.view_all": "View all outputs ({count})",
   "outputs.empty": "No outputs yet. Generated files will appear here.",
   "task_panel.close": "Close side panel",
-  "approval.answered_by_reviewer": "Automatic review",
-  "approval.review_approved_count": "Automatic approvals ({count})",
   "approval.action.command": "Allow this command to run?",
   "approval.action.read": "Allow reading “{target}”?",
   "approval.action.write": "Allow writing “{target}”?",
@@ -1814,9 +1803,9 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
-  "approval.manual_history": "Manual approval record",
-  "approval.history": "Approval record",
-  "approval.review_history": "Automatic review record",
+  "approval.tool_not_run": "{tool} did not run because you denied permission.",
+  "approval.operation_not_run":
+    "The operation did not run because you denied permission.",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
@@ -1884,11 +1873,6 @@ export const enUS = {
     "Response received. Updating this task before another action is allowed…",
   "approval.retry_response": "Response result not yet confirmed",
   "ui.kind.permission": "Permission request",
-  "ui.state.allowed_once": "Allowed once",
-  "ui.state.allowed_always": "Allowed for this session",
-  "ui.state.denied": "Denied",
-  "ui.state.denied_session": "Denied for this session",
-  "ui.state.cancelled": "Cancelled",
   "view.refresh_after_commit_failed":
     "{operation} succeeded, but the latest state has not loaded. Retry syncing to confirm it.",
   "operation.task_create": "Task creation",
@@ -2233,7 +2217,8 @@ export const enUS = {
   "cause.skill_unavailable":
     "Skill execution did not start because it is unavailable in the current execution environment",
   "cause.resource_limit": "Task runtime resource limit reached",
-  "cause.permission_required": "Permission required",
+  "cause.permission_required":
+    "The run could not continue without the required permission",
   "workspace.selection_unavailable":
     "That workspace is no longer available. Refresh and choose another one.",
   "account.options_updated":

@@ -46,6 +46,7 @@ export function withToolSummary(run) {
       kind: fixtureKind(tool.name),
       target:
         tool.presentation?.target ??
+        tool.presentation?.query ??
         tool.bash?.description ??
         tool.bash?.command ??
         null,

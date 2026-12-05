@@ -1287,10 +1287,12 @@ pub const ProcessEntry = union(enum) {
             for (run.additional_inputs) |message| if (message) |input| {
                 if (input.submission) |sub| try addSubmissionBoundary(&items, scratch, run.id, sub) else if (input.order) |order_value| try items.append(scratch, .{ .boundary = order_value });
             };
-            for (owner.durable.ui_history) |record| if (record != null and record.?.run_id == run.id)
-                try items.append(scratch, .{ .boundary = record.?.order });
-            if (owner.runtime.active_run_id == run.id and owner.runtime.pending_ui_order != 0)
-                try items.append(scratch, .{ .boundary = owner.runtime.pending_ui_order });
+            for (owner.durable.ui_history) |*slot| if (slot.*) |*record| {
+                if (record.run_id == run.id and record.isUserDenial())
+                    try items.append(scratch, .{ .boundary = record.order });
+            };
+            if (owner.pendingApprovalOrder(run.id)) |order_value|
+                try items.append(scratch, .{ .boundary = order_value });
         }
         if (!std.sort.isSorted(ProcessEntry, items.items, {}, before)) std.mem.sort(ProcessEntry, items.items, {}, before);
         return items;

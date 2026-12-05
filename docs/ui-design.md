@@ -61,9 +61,9 @@ MetaWork 的视觉记忆点不是装饰性的暖色、通用衬线大标题、�
 - Workspace current / Task pinned Skill catalog、typed Skill Run 与独立 Skill rejection；
 - Run 状态、六种终止原因，以及 Session 是否仍可继续；当前 AgentCore typed `run_state` observation 由 Product 投影为 Current activity，并按 transition sequence 丢弃过期观察。
 
-因此当前产品在 Task 内容区显示用户输入、Agent 可见输出、权限决策面、唯一当前状态、紧凑 Tool 摘要和必要的终止结果；Tool input/progress/result 按需在所属 Tool 行下方展开，不展示 Run 用量，context pressure 提醒按需出现在 Composer 附近，历史自动压缩记录不单独占据入口。普通信息不足时，Agent 通过可见回复说明问题并结束当前 Run，用户从 Composer 继续，不进入结构化 Question wait。工具与思考按 Host 锚点呈现在所属 Run 的阅读流中。当前 PermissionProfile 只定义并开放 `请求批准 | 完全访问`；Plan、plan approval、空的 Files changed 概览模块、持久权限管理和 custom UI 均保持隐藏。成果只在所属 Run 存在可信交付记录时展示紧凑文件列表，不显示空模块；文件名、相对路径和大小描述交付时的记录，不能当作当前文件仍存在或未变更的证明。脱敏时隐藏整条路径，不显示猜测的文件名。文件动作由 Host 重新验证后开放，普通工具文字和文件变化不产生该列表。Renderer 不解析工具参数、stdout 或普通文本来猜测这些状态；Current activity 只来自 Host 对受序列保护的 `run_state` 以及 typed text、Tool、retry、context 和 output control event 的产品投影。当前 Renderer 合同已提供独立 Workspace projection、Task-bound ExecutionConfig facts、正式设置 route、设置与 New task 共享的默认 API/模型选择，以及 New task 的 PermissionProfile 选择；跨重启 rebind 等仍须等对应 capability 落地后才能宣称可用，差距由 [验证规范](validation.md)明确记录。
+因此当前产品在 Task 内容区显示用户输入、Agent 可见输出、权限决策面、唯一当前状态、紧凑 Tool 摘要和必要的终止结果；工具异常详情按需在所属 Tool 行下方展开，不展示 Run 用量，context pressure 提醒按需出现在 Composer 附近，历史自动压缩记录不单独占据入口。普通信息不足时，Agent 通过可见回复说明问题并结束当前 Run，用户从 Composer 继续，不进入结构化 Question wait。可见的工具摘要按 Host 锚点呈现在所属 Run 的阅读流中。当前 PermissionProfile 只定义并开放 `请求批准 | 完全访问`；Plan、plan approval、空的 Files changed 概览模块、持久权限管理和 custom UI 均保持隐藏。成果只在所属 Run 存在可信交付记录时展示紧凑文件列表，不显示空模块；文件名、相对路径和大小描述交付时的记录，不能当作当前文件仍存在或未变更的证明。脱敏时隐藏整条路径，不显示猜测的文件名。文件动作由 Host 重新验证后开放，普通工具文字和文件变化不产生该列表。Renderer 不解析工具参数、stdout 或普通文本来猜测这些状态；Current activity 只来自 Host 对受序列保护的 `run_state` 以及 typed text、Tool、retry、context 和 output control event 的产品投影。当前 Renderer 合同已提供独立 Workspace projection、Task-bound ExecutionConfig facts、正式设置 route、设置与 New task 共享的默认 API/模型选择，以及 New task 的 PermissionProfile 选择；跨重启 rebind 等仍须等对应 capability 落地后才能宣称可用，差距由 [验证规范](validation.md)明确记录。
 
-上述边界同时约束 Agent 对话渲染：工作过程必须在 terminal 前随真实 Snapshot revision 可见，存在 Tool 或已自动允许的记录时在 terminal 后继续提供折叠的历史检查入口；过程与正式回复保持主次层级，用户可以检查 Tool 证据而无需离开阅读上下文。仅呈现 Host 已脱敏并允许展示的思考，不从文本猜测结构化事实。该信息架构只呈现实际到达的 commentary、思考与 typed activity，不承诺 Provider 在每个 Tool turn 输出自然语言，也不允许 Renderer 为提高信息密度而生成中间对话、推断模型意图或补造进度。
+上述边界同时约束 Agent 对话渲染：工作过程必须在 terminal 前随真实 Snapshot revision 可见，终态的折叠入口遵循[对话渲染机制](#72-agent-对话渲染机制)；过程与正式回复保持主次层级，用户可以检查 Tool 证据而无需离开阅读上下文。该信息架构只呈现实际到达的 commentary 与 typed activity，不承诺 Provider 在每个 Tool turn 输出自然语言，也不允许 Renderer 为提高信息密度而生成中间对话、推断模型意图或补造进度。
 
 ### 2.2 Capability 标记
 
@@ -599,12 +599,14 @@ AgentCore typed CoreEvent
 | ----------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | User instruction  | Run 存在                                                                  | 历史稳定；正文下方始终有复制动作，可用时带弱化提交时间                                         |
 | Assistant output  | 至少一个非空 commentary、provisional、final/partial 或必要 redaction note | 按插话锚点分为连续阅读块；closed part 稳定，尾部原位增长、定性或回滚                           |
-| Process surface   | Host 投影的工具组与思考块                                                 | 当前工具和开放思考直接可见，组内明细按需读取                                                   |
+| Process surface   | Host 投影的工具组                                                         | 运行中以说明或当前动作为主，终态保留过程摘要和异常详情                                         |
 | Intervention      | 当前 Run 存在 pending UI                                                  | 只显示唯一可操作控件，不伪装成 Assistant 文本                                                  |
 | Terminal notice   | partial、非 completed outcome 或完成但无 response                         | 与 partial 合并为唯一准确提示，不重复成功结果                                                  |
 | Response metadata | Run 已 terminal 且存在非空 final/partial response                         | 位于所属回复块末尾，有生成图片或视频时排在最后一个预览下方；复制动作、完成时间和本轮模型同一行 |
 
-运行中，本轮顶部显示来自 Host 样本的计时。每组最多 20 次工具调用，折叠标题概括已发生的操作。并行跨组时，最后一个有活动调用的组显示当前动作。开放思考展开为「思考中」和有界末尾文字，静默期间不显示时长。关闭后按首末 chunk 显示时长，未满一秒显示「不到 1 秒」。当前没有活动工具或开放思考时，在流底部显示 Host 阶段。
+运行中，本轮顶部显示来自 Host 样本的计时。主阅读流优先显示 `commentary` 和已到达的 `provisional`。缺少说明时，在流底部用一行显示当前工具动作，或在没有活动工具时显示 Host 阶段。并行跨组时采用最后一个活动组的工具动作，`thinking` 阶段只显示「正在思考」。需要人工决定、停止或恢复连接的状态独立呈现。思考块的正文和耗时不进入阅读流或展开明细，仅有思考块的过程段不占位。
+
+连续工具调用按 [Renderer Bridge 的过程分组边界](renderer-bridge-contract.md#run-输出活动与记录)呈现。审批流程中，只有需要用户操作的审批卡和用户拒绝后的影响提示隔开工具组。
 
 终态辅助内容整体位于本轮最后一个 Assistant 内容条目之后、尾部用户消息之前；没有 Assistant 内容时位于根指令之后、尾部消息之前。Assistant 内容包含文字与可信生成图片、视频；位于输出段落之间的插话保持原位置。已采纳但没有后续输出的尾部插话也遵守此阅读规则，结束提示表达所属 Run 的结果。
 
@@ -614,11 +616,13 @@ AgentCore typed CoreEvent
 
 隐藏输入前必须确认当前加载范围有实际展示位置。根输入的锚点 Run 不在范围内时显示该 Run 已有根输入；接续原始消息可见时逐条展示并省略重复根输入，来源未加载时展示目标已有输入，不重建未知消息。补载后重新关联、去重。阅读恢复优先使用消息、输出 part 或图片的稳定 identity 与视口偏移，条目失效时选择最近存活条目，再使用 Run 位置；图片运行态与终态保持同一父级与 key，安全失效仍撤销资源和迟到结果。
 
-审批记录按请求发生时的输出锚点和活动顺序展示。标题注明实际答复方，用户点击「允许一次」显示人工审批记录，审核器答复沿用自动评审文案。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。
+[拒绝导致的操作跳过提示](#101-permission-request)按请求发生时的输出锚点和活动顺序留在主阅读流。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。
 
-完成后，正文之前的过程说明、工具、思考和已处理的审批收起为「已完成 · 用时 · N 个步骤」；该折叠标题使用400常规字重，上方不显示横向分隔线，仅用留白分隔。N 为工具调用数。用户在运行中展开过过程时默认展开。插话与媒体分隔各段并保持可见。末段之前的折叠行显示「过程 · N 个步骤」。没有工具或思考时省略折叠行。正文之后实际发生的工具组留在正文之后。停止、中断或失败时保留阅读流，最后一个工具组默认展开，未完成数及失败数分别显示。存在非空 final/partial response 时，复制元数据紧随所属回复正文，位于同一 Assistant 阅读块内，不被后续插话、文件更改、历史 process surface 或 terminal notice 隔开；复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
+完成后，正文之前的过程说明和工具收起为「已完成 · 用时 · N 个步骤」；该折叠标题使用400常规字重，上方不显示横向分隔线，仅用留白分隔。N 为工具调用数。用户在运行中展开过异常详情或文件更改时默认展开。插话与媒体分隔各段并保持可见。末段之前的折叠行显示「过程 · N 个步骤」。没有工具记录时直接呈现说明与正文。正文之后实际发生的工具组留在正文之后。展开过程后，成功的例行工具组仅显示摘要，失败原因和已验证的文件审查入口随组呈现。停止、中断或失败时保留阅读流及相关工具摘要，失败原因和未完成调用可直接查看。存在非空 final/partial response 时，复制元数据紧随所属回复正文，位于同一 Assistant 阅读块内，不被后续插话、文件更改、历史 process surface 或 terminal notice 隔开；复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
 
 #### Output projection 与可见迁移
+
+`commentary`、`provisional` 和 `final/partial` 共用正文的字号和行高。在主阅读流中使用正文色，完成后位于过程折叠内的 `commentary` 展开时使用次级文字色。
 
 Renderer 每次只读取当前完整 `RunOutput`，不在本地累积 text chunk：
 
@@ -648,7 +652,7 @@ provisional 与 closed output 复用同一个安全 GFM 渲染根并始终跳过
 
 #### Activity 与 Tool presentation
 
-非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。开放思考块的内容与关闭后的用时取自本节规定的 Host 过程投影。`executing_tools.inFlight` 为已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
+非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。缺少可呈现的活动工具时使用 `executing_tools.inFlight`，已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
 
 Tool start/progress/result 按 Host 顺序更新对应组内的同一条调用记录。运行中可展开组查看明细，终态按本节的完成、停止和失败规则保留展开入口。Tool record 的 running 状态显示“处理中”，表示调用尚未收口，不承诺实际已执行。每条 Tool 主记录固定为单行：左侧依次显示名称及至多一项 Host 安全摘要，右侧固定显示状态、Host elapsed 与可用的 disclosure 箭头；摘要依次取 Bash description、有限 progress 摘录或结构化 fileRefs 的 `displayPath`，空间不足时单行省略，不把不同来源拆成多行。fileRefs 在这里仅作为只读文件名摘要，不提供图标、按钮或预览交互；存在可呈现的 input/progress/result、Bash 字段、截断或脱敏说明时，用户点击对应 Tool 后在该行下方独立展开详情，多个 Tool disclosure 可以同时打开。没有详情正文或说明的 Tool 行保持只读摘要，不提供空 disclosure。
 
@@ -658,7 +662,7 @@ ProductDelivery 可以合并短窗口 revision；Renderer 原子接纳当前页�
 
 历史阅读不提供独立的“加载更多”按钮或常驻占位。用户向上浏览进入顶部附近时按页补载；已到顶部或当前内容不足一屏时，继续向上滚轮、触控板或键盘翻阅仍可请求更早内容，内嵌代码和工具区域优先消费自己的滚动。沿用同一分页与阅读锚点恢复，补载不得跳到最新或把用户移到新页开头。仅正在读取且已同步时，在已加载内容顶部留白内居中显示 16px 中性圆环加载图标，不显示可见状态文字，保留本地化读屏状态；图标随内容滚动，不覆盖可见正文或占用正文布局，减少动效时停止旋转。失败沿用既有同步恢复反馈，新的向上浏览动作可再次触发读取，不以计时器循环重试。初次打开、Task 切换、布局变化和恢复滚动位置不主动发起补载；请求等待响应、未同步或没有更早历史时不重复请求。
 
-Provider 没有提交新文字时，既有说明和正文保持原样。新的工具或思考事件仍更新各自的组；开放思考显示 Host 已脱敏的末尾文字。没有活动工具或开放思考时，使用当前阶段行。界面只随真实投影更新过程，不从工具结果编写说明或用动画模拟进度。
+Provider 没有提交新文字时，既有说明和正文保持原样。工具组和阶段行随 Host 投影更新，界面不从工具结果编写说明或用动画模拟进度。
 
 #### 本轮耗时
 
@@ -722,7 +726,7 @@ Provider 没有提交新文字时，既有说明和正文保持原样。新的�
 - 已确认未执行的消息在原条目显示 Host 的失败原因。有保留输入时在同一条目提供「重发原消息」与次要的「放弃重发」。重发进入正常阅读顺序并保留原失败条目。接收前拒绝可恢复原草稿及仍有效的附件；目标已有新内容时保留原提交的恢复入口。
 - 已有 Task 的 Composer 按 Host 提供的原因显示 Metask 目录等待、目录加载失败或授权变化。目录失败时可从当前 Task 重试刷新；历史失败条目仍说明当时的结果。
 - 当前 Task 的 Session 关闭失败且可重试时，在 Composer 附近提供「重试关闭会话」。关闭成功后按普通发送恢复会话，已失败的提交仍由用户显式重发。
-- 运行中的当前动作优先显示真实工具或开放思考，其余阶段沿用 canonical activity。
+- 运行中的当前动作优先使用 Agent 说明，缺少说明时呈现活动工具或 canonical activity。
 - 展开组时从组首活动序号按页读取到组末，工具与思考按顺序显示。详情以 Task、Run、安全代次和过程版本区分。收取失败提供原位重试，正文保持可读。
 - pending UI 位于当前 Assistant 回复之后、Composer 之前，并提供唯一可操作控件；
 - Host 明确标记记录不完整时，在所属 Run 的唯一终态 notice 中说明“部分过程或回复未完整保留”；即使真实结果为 completed 且有 final response 也须可见。与已有失败原因或 partial 提示合并，不改称执行失败，不推断缺失的是最终回复，也不据此自动重试。
@@ -931,7 +935,7 @@ Host 确认创建后，若用户仍在原 New task，则以 canonical Snapshot �
 
 重复请求说明只能依据可关联到该请求的诊断事实归因。restore 的规则失效总数只能作为“部分会话规则曾失效”的补充信息，并明确与当前请求的关系未知，不得宣称当前规则未能恢复或覆盖具体请求的诊断。
 
-审批卡只在当前权限请求需要人工决定时显示，不仅按 Task 的审批模式判断。自动评审期间不显示审批卡、参数或批准与拒绝按钮，仅在执行状态中以 `aria-live` 说明“自动评审中”；用户仍可停止任务。评审中计入处理中，不计入人工关注数、不按人工待处理置顶，也不显示“需要你处理”的定位提醒；评审无法决定、失败或超时转人工后，立即显示审批卡并恢复人工关注与提醒，人工按钮与键盘决定保持可用。不改变底层 Run 等待审批的事实。不显示伪倒计时、自动重试或“已验证安全”。有效人工决定与自动结果仍由谁先被 Host 接纳谁生效，后来的回答按过期处理。审核器已允许或拒绝的请求不显示审批卡；已允许的记录按活动序号进入过程，完成时随所属过程折叠，主阅读流不逐条展示。拒绝记录在所属 Run 的主阅读流中默认折叠。单条记录的摘要只展示来源、可用的工具名称和本次结果，展开后展示 Host 脱敏理由，不重放参数。
+审批卡只在当前权限请求需要人工决定时显示，不仅按 Task 的审批模式判断。自动评审期间不显示审批卡、参数或批准与拒绝按钮，仅在执行状态中以 `aria-live` 说明“自动评审中”；用户仍可停止任务。评审中计入处理中，不计入人工关注数、不按人工待处理置顶，也不显示“需要你处理”的定位提醒；评审无法决定、失败或超时转人工后，立即显示审批卡并恢复人工关注与提醒，人工按钮与键盘决定保持可用。不改变底层 Run 等待审批的事实。不显示伪倒计时、自动重试或“已验证安全”。有效人工决定与自动结果仍由谁先被 Host 接纳谁生效，后来的回答按过期处理。已处理的审批决定保留在 Host 审计中。用户拒绝且 Host 接纳决定后，对话告知本次操作未执行，已知工具身份时显示工具名。整轮因缺少权限而终止时，终态提示说明本轮无法继续。提示使用 Host 确认的请求和终态事实，参数与评审理由留在原有边界内。
 
 ### 10.2 审批模式
 
@@ -960,7 +964,7 @@ Renderer 只显示 Host capability projection 声明的模式，不独立审核�
 
 > Capability：**当前**。右侧栏是应用三栏布局的辅助容器，Task Panel 是其中承载任务内容的视图；布局开关不属于该视图或任一具体功能，不提供概览根页、日志时间线、任意文件浏览、文件编辑或 Git 操作。
 
-主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具和思考组。默认折叠规则见 §7.2；用户展开 Work process 后，可以在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新，不打开或替换右栏内容。不复制整份 Tool 列表，不从 Tool 内容推断 Agent 发言、File Changes 或 Output。Tool 行只承担动作对象、状态与耗时摘要；详情只呈现未在行内表达且具有审计价值的证据，不重复 progress。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
+主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具组。默认折叠规则见 §7.2；成功的例行调用只使用组摘要，失败或未完成的调用在所属组内呈现。需要排查时，可在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新。已验证的 Write/Edit 路径入口复用文件审查。Renderer 不从 Tool 内容推断 Agent 发言、File Changes 或 Output。详情只呈现未在行内表达且具有诊断价值的证据。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
 
 信息按事实的生命周期放置：
 
@@ -1012,12 +1016,12 @@ Plan、typed Outputs 与尚未开放的能力不渲染空壳或占位符。
 
 > Capability：File Changes 与可信文件交付记录 **当前**；其余 typed Output 形式尚未开放。File Changes 只消费 AgentCore typed `file_changes` observation，不能从 Tool 文本、Bash 输出、Git、文件后缀或 File Preview reference 推断。它是已记录副作用的审查视图，不承诺 Workspace 当前净状态。
 
-- 每个 Run 将实际变更记录入口收在本轮答案上方既有的「已完成」过程折叠内，没有过程但存在变更时也只显示一个折叠入口，名称为「本次改动」，不在正文或成果文件旁重复显示。至少一条记录时，整行使用一个原生按钮，只显示低饱和品牌紫 diff 图标、中性灰“本次改动 · 唯一文件数”和“审查更改”动作；不使用卡片、图标底板、过程竖线或第二行状态，也不暴露内部修改记录次数。`incomplete` 在同一行明确提示记录可能不完整；`incomplete` 且零记录时只显示非交互警告，不提供空 Review 动作；其他零记录状态不占位；
+- 每个 Run 将实际变更记录入口收在本轮答案上方既有的「已完成」过程折叠内，没有过程但存在变更时也只显示一个折叠入口，名称为「本次改动」，不在正文或成果文件旁重复显示。至少一条记录时，整行使用一个原生按钮，只显示低饱和品牌紫 diff 图标、中性灰“本次改动 · 唯一文件数”和“审查更改”动作；不使用卡片、图标底板、过程竖线或第二行状态，也不暴露内部修改记录次数。零条记录时，文件更改区块不占位；
 - “审查更改”在既有右侧 Task Panel 打开为 singleton 对象标签，不建立独立 route 或占用整个工作区。Review 绑定一个明确 Task + Run，标签使用“审查更改”，活动正文立即进入按文件首次出现顺序排列的连续差异文档；不重复显示类型、标题或常规说明区。Run 级入口打开即请求并展示首个文件的首条 diff；Edit/Write 的已验证路径入口则展开、滚动并聚焦对应文件头，优先请求该文件的首条 diff。同文件后续记录在该文件区块接近可见区域时按稳定 `order` 逐条接入，后续文件纵向衔接，不经过列表页、单条详情页或返回动作。打开时显式展开右栏；切换其他标签保留已读 diff、折叠与滚动状态，关闭 Review 标签才释放这些内容；
 - 每个文件使用一个克制文件头区分身份和边界：文件名前以 Git 惯例的 `A/M/D/R` 等宽字母和对应语义色表示聚合后的 created/modified/deleted/moved，不再重复状态文字；partial 是正交的异常事实，只在文件名后显示 warning 图标，并以“更改可能未完整应用”的可访问说明解释。文件头继续显示完整可取得的 `displayPath`、moved 的 `from → to` 与增删摘要，不显示同路径记录序号。文件默认展开，整个文件头是带 `aria-expanded` 的原生按钮，点击、Enter 或 Space 只折叠/展开所属文件的 diff、加载状态和错误说明，文件身份及增删摘要保持可见；折叠状态只属于当前挂载的 Review，不持久化，也不触发尚未开始的按需读取。ready 后可从已经汇入该文件区块的 recorded diff 派生增删行数，但不得据此宣称 Workspace、Git 或 Run 的当前净变化。区块使用分隔线形成连续文档，不包装成可导航卡片；底层多条记录、稳定顺序、独立读取失败与 stale identity 不得因呈现聚合而丢失。停靠、左栏互斥和窄窗全宽 overlay 仅沿用 Task Panel 的统一响应式规则；
 - diff 只通过 `metawork.files.diff` 读取 Product 已记录的 credential-safe unified diff。首条立即读取；其余区块仅在进入或接近 Review 可见区域时各自按需读取，不因打开而批量预取。已读取正文只在当前 Task 的 Review 标签内并存，不形成跨 Task、跨关闭或持久化的 Renderer cache。每条请求绑定精确 `taskId + runId + changeId + request generation`；关闭 Review 标签、替换其 Run、切换 Task、目标 Run/记录消失或同记录后续请求开始，都必须使对应旧 Promise stale，不能覆盖其他记录或新 Review；
 - ready diff 使用等宽 unified-diff 视图，显示新旧双行号与整行增删背景；Renderer 使用 hunk header 计算行号和可证明的未修改行缺口，但不重复显示原始 `@@ … @@` 文本。长行在正文区域横向滚动，路径可截断但必须能取得完整值。malformed 或未识别行安全降级为原文，不执行正文或依赖颜色表达唯一语义；
-- `diffComplete=false`、redacted、observation incomplete、not recorded、capacity、missing 与 corrupt 都显示明确说明；ready artifact 不提供刷新，只有瞬时 capacity 或普通请求失败提供重试。第一版不合并为累计或 Git 净 diff，不汇总可能失真的 Run 级增删行数，不扫描 Workspace，不重读当前文件，也不提供语法 token 高亮、Accept/Reject、revert、stage 或 Output 标记；
+- 单条记录的 `diffComplete=false`、redacted、not recorded、capacity、missing 与 corrupt 都显示明确说明；ready artifact 不提供刷新，只有瞬时 capacity 或普通请求失败提供重试。第一版不合并为累计或 Git 净 diff，不汇总可能失真的 Run 级增删行数，不扫描 Workspace，不重读当前文件，也不提供语法 token 高亮、Accept/Reject、revert、stage 或 Output 标记；
 - `Outputs` 展示本轮作为结果交给用户、需要打开才能用上的文件：由 Agent 交付或用户从文件更改中加入，Host 记录交付时的身份；呈现不表示文件内容经过检查。登记或观测到内容变化的轮次在回复里呈现对应成果，规则见[回复里的文件](#123-回复里的文件)。成果卡片或媒体下方以轻量文字「查看全部成果（数量）」打开当前 Task 的成果列表，文件本身仍可直接操作。顶部侧栏图标仅控制右栏显隐。右栏每项显示类型图标与单行文件名，长文件名截断时保留扩展名。悬停提示与辅助说明提供完整相对路径及交付时大小或更新状态；脱敏项隐藏名称、位置和操作。单击可预览的行进入右栏文件预览。右键、菜单键、Shift+F10 或行末的更多按钮打开同一文件菜单；更多按钮在鼠标悬停、键盘聚焦或触屏时显示。成果菜单另提供“检查文件”，HTML 可在浏览器中打开并在当前工作区可预览时查看源码。选择文件操作后，Host 按该命令复核目标。操作期间可从同一菜单取消，取消以 Host 实际终态为准。主动检查在文件行下显示检查结果，一致性仅代表检查时刻。定位结果只说明系统已接收请求；断连禁用操作，换 Task、失效或卸载取消在途请求并丢弃旧响应。另存只在系统对话框选择目标，不在 Renderer 编辑或显示目标路径；对话框允许正常停留，取消或关闭由系统交互完成。成功和取消按文件菜单规则静默处理，目标已变化、失败或清理未完成时显示具体原因；发布提交点之后取消被拒绝时继续呈现实际结果。未取得保存终态的 transport 失败只能显示结果未确认并提示检查所选位置，不能断言目标未变化或操作已取消，也不自动重试。在对话中引用须先由 Host 核对文件当前可达，再在同一 Task 的 Composer 加入与“添加文件”一致的附件卡片并聚焦输入。已有文字、Skill 选择和附件保留，由用户手动发送。冲突、容量不足和陈旧 audience 在操作所在位置解释，切换 Task 或断连后的旧结果不得填入新输入框。链接与结构化成果尚未开放。
 
 ### 12.3 回复里的文件
@@ -1500,7 +1504,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。OAuth 尚未完成
 - one-time permission；
 - permission 请求只针对当前 authority 未覆盖且执行层能兑现的决定；Workspace picker、Task profile、MCP/Skill authority 与系统授权不重复请求；
 - capability 未验收时 Plan、plan approval、跨 Session 持久授权与 Output 完全不出现；File Changes 只在 Host `typedFileChanges=true` 时出现；
-- File Changes 覆盖 created/modified/deleted/moved、applied/partial、同路径多记录聚合且底层身份独立、嵌套 Agent 记录、diff incomplete/redacted、observation incomplete、零记录丢失、missing/corrupt/capacity、Task 切换 stale response，以及宽窗/窄窗、键盘焦点和无颜色状态；
+- File Changes 覆盖 created/modified/deleted/moved、applied/partial、同路径多记录聚合且底层身份独立、嵌套 Agent 记录、diff incomplete/redacted、观测不完整时有记录可审查及零记录隐藏、missing/corrupt/capacity、Task 切换 stale response，以及宽窗/窄窗、键盘焦点和无颜色状态；
 - 回复里的文件覆盖图片、视频、文件三类及其顺序，生成媒体与成果去重，骨架只排定一次，可点击与不可点击的卡片，描述失败、路径脱敏、本轮更新、不能内联的图片与视频退为卡片，以及信息栏和执行详情的先后；
 - 对应 capability 未来验收后，Plan 创建/更新、计划确认与 Output 的目标状态按各章节启用；
 - 后台 Task 通知；

@@ -1324,7 +1324,12 @@ pub const RunRecord = struct {
     }
 
     pub fn noteProcessBoundary(self: *RunRecord) void {
-        if (!self.finishThinking()) self.process_state_revision +%= 1;
+        if (!self.finishThinking()) return self.noteProcessGroupChange();
+        self.noteProjectionChange();
+    }
+
+    pub fn noteProcessGroupChange(self: *RunRecord) void {
+        self.process_state_revision +%= 1;
         self.noteProjectionChange();
     }
 
@@ -1416,6 +1421,10 @@ pub const UiRecord = struct {
     item_count: u32 = 0,
     detail_truncated: bool = false,
     redacted: bool = false,
+
+    pub fn isUserDenial(self: *const UiRecord) bool {
+        return self.answered_by == .user and (self.state == .denied or self.state == .denied_session);
+    }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {
         return self.detail[0..self.detail_len];
@@ -1666,6 +1675,13 @@ pub const Task = struct {
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {
         if (ApprovalMode.fromFacts(self.durable.permission_profile, self.durable.permission_review_delegated) != .auto_review) return .idle;
         return self.runtime.permission_review.phaseForRequest(self.runtime.active_run_id, self.runtime.pending_ui_request_id);
+    }
+
+    pub fn pendingApprovalOrder(self: *const Task, run_id: u64) ?u64 {
+        if (self.runtime.active_run_id != run_id or self.runtime.pending_ui_request_id == 0 or
+            self.runtime.pending_ui_order == 0 or self.permissionReviewPhase() == .reviewing)
+            return null;
+        return self.runtime.pending_ui_order;
     }
 };
 

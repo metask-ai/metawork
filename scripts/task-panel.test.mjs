@@ -254,16 +254,19 @@ function RunProcess(props) {
         synchronized,
       }),
     segment &&
+      (!presentation.active || segment.failed > 0) &&
       createElement(ProcessGroup, {
         expandedToolIds: new Set(),
         onToolExpandedChange() {},
         ...props,
         terminal: !presentation.active,
-        current: !!segment.running,
       }),
     presentation.active &&
-      (!segment?.running || !synchronized || props.requestingStop) &&
-      createElement(RunStage, { ...props, synchronized }),
+      createElement(RunStage, {
+        ...props,
+        synchronized,
+        runningTool: segment?.running,
+      }),
   );
 }
 
@@ -420,7 +423,7 @@ test("Bash detail updates when readable projection becomes unavailable", () => {
   assert.ok(screen.getByText("raw envelope"));
 });
 
-test("expanded process keeps each Tool summary to one bounded line", async () => {
+test("failed tool summaries keep tool descriptions to one bounded line", async () => {
   const value = run({
     phase: "running",
     activity: { kind: "executing_tools", inFlight: "1" },
@@ -429,6 +432,8 @@ test("expanded process keeps each Tool summary to one bounded line", async () =>
       technicalTool({
         id: "bash-1",
         name: "Bash",
+        state: "failed",
+        isError: true,
         progress: "<script>" + "x".repeat(500),
         bash: {
           command: "pwd",
@@ -439,11 +444,15 @@ test("expanded process keeps each Tool summary to one bounded line", async () =>
       technicalTool({
         id: "read-1",
         name: "Read",
+        state: "failed",
+        isError: true,
         progress: "Reading " + "p".repeat(300),
       }),
       technicalTool({
         id: "write-1",
         name: "Write",
+        state: "failed",
+        isError: true,
         fileRefs: [{ id: "file-1", displayPath: "src/report.html" }],
       }),
     ],
@@ -452,8 +461,6 @@ test("expanded process keeps each Tool summary to one bounded line", async () =>
     localizedView(
       createElement(RunProcess, {
         ...runProcessProps(value),
-        expanded: true,
-        onExpandedChange() {},
       }),
     ),
   );
@@ -598,7 +605,7 @@ test("Edit and Write replace raw protocol details with matching file audit links
     screen.queryByRole("button", { name: "Review changes to index.html" }),
     null,
   );
-  assert.ok(screen.getByText("index.html"));
+  assert.equal(screen.queryByText("index.html"), null);
   assert.ok(screen.getByRole("button", { name: "Review changes to app.js" }));
   assert.doesNotMatch(
     document.body.textContent,
@@ -625,9 +632,8 @@ test("WebSearch keeps its useful summary without exposing provider protocol deta
   });
   render(runProcessElement(value));
 
-  assert.ok(screen.getByText("Hangzhou weather forecast"));
-  assert.ok(screen.getByText("Searched the web"));
-  assert.ok(screen.getByText("13 seconds"));
+  assert.ok(screen.getByText("Searched the web Hangzhou weather forecast"));
+  assert.equal(screen.queryByText("13 seconds"), null);
   assert.equal(
     screen.queryByRole("button", {
       name: "Show or hide details for WebSearch",
@@ -930,58 +936,107 @@ test("Task only renders a permission card when the current request needs a user"
   }
 });
 
-test("permission records appear in order with reasons collapsed", () => {
+test("resolved approval history is hidden and only manual denial effects are displayed", () => {
   const waiting = run({ phase: "running", terminal: null });
-  const records = ["allowed_once", "allowed_once", "denied"].map(
-    (state, index) => ({
-      requestId: `request-history-${index}`,
-      runId: waiting.id,
-      order: String(index + 1),
-      kind: "permission",
-      state,
+  const records = [
+    {
+      state: "allowed_once",
       answeredBy: "reviewer",
-      review: null,
-      reviewReason:
-        state === "denied"
-          ? "Outside the requested scope."
-          : `Approved operation ${index}.`,
-      agentRequestId: `agent-request-${index}`,
-      permission: index === 0 ? { toolName: "Bash" } : null,
-      detail: '{"command":"permission-arguments-must-not-be-replayed"}',
-      itemCount: 1,
-      detailTruncated: false,
-      redacted: false,
-    }),
-  );
+      reviewReason: "Approved by reviewer.",
+    },
+    {
+      state: "denied",
+      answeredBy: "reviewer",
+      reviewReason: "Denied by reviewer.",
+    },
+    {
+      state: "cancelled",
+      answeredBy: null,
+      review: { outcome: "failed", cause: "timeout", reason: null },
+    },
+    {
+      state: "allowed_once",
+      answeredBy: "user",
+      review: {
+        outcome: "needs_user",
+        cause: "reviewer_concern",
+        reason: "Confirm this operation.",
+      },
+    },
+    { state: "allowed_always", answeredBy: "user" },
+    { state: "denied", answeredBy: "user", permission: { toolName: "Write" } },
+    { state: "denied_session", answeredBy: "user", permission: null },
+    { state: "cancelled", answeredBy: null },
+  ].map((record, index) => ({
+    requestId: `request-history-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-request-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"permission-arguments-must-not-be-replayed"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
   for (const locale of ["en-US", "zh-CN"]) {
     const view = render(
       taskContentElement(
-        task({ runs: [waiting], uiHistory: records }),
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
         "1",
         {},
         locale,
       ),
     );
-    const items = [
-      ...view.container.querySelectorAll("details.projection-note"),
-    ];
-    assert.equal(items.length, 3);
-    assert.equal(
-      items[0].querySelector("summary").textContent,
-      locale === "zh-CN"
-        ? "自动评审 · Bash · 已允许一次"
-        : "Automatic review · Bash · Allowed once",
-    );
+    assert.equal(view.container.querySelector("details.projection-note"), null);
     assert.deepEqual(
-      items.map((item) => item.querySelector("p").textContent),
-      records.map((record) => record.reviewReason),
+      screen.getAllByRole("note").map((item) => item.textContent),
+      locale === "zh-CN"
+        ? [
+            "你拒绝了授权，本次 Write 未执行。",
+            "你拒绝了授权，本次操作未执行。",
+          ]
+        : [
+            "Write did not run because you denied permission.",
+            "The operation did not run because you denied permission.",
+          ],
     );
-    assert.ok(items.every((item) => !item.open));
+    assert.doesNotMatch(
+      view.container.textContent,
+      /审批记录|approval record|(?:Approved|Denied) by reviewer\.|Confirm this operation|could not continue|无法继续/i,
+    );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",
       ),
     );
+    cleanup();
+  }
+});
+
+test("a run terminated for missing permission explains that it cannot continue", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "permission_required"),
+        output: { ...run().output, response: "", responseKind: null },
+      }),
+    ],
+  });
+  for (const [locale, label] of [
+    ["zh-CN", "缺少所需权限，本轮无法继续"],
+    ["en-US", "The run could not continue without the required permission"],
+  ]) {
+    render(taskContentElement(value, "1", {}, locale));
+    assert.ok(screen.getByText(label));
     cleanup();
   }
 });
@@ -1171,20 +1226,20 @@ test("Task supplements retain canonical Task and Run identity when tools were no
   ]);
 });
 
-test("ViewImage process row shows the filename and the vision model together", () => {
+test("ViewImage contributes a summary without repeating the vision model details", () => {
   const tool = technicalTool({
     name: "ViewImage",
     progress: "page.png · fixture-vision",
     fileRefs: [{ id: "file-1", title: "page.png", displayPath: "page.png" }],
   });
   render(runProcessElement(run({ tools: [tool] })));
-  assert.ok(screen.getByText("page.png · fixture-vision"));
+  assert.ok(
+    screen.getByText(translate("en-US", "process.view_image.completed")),
+  );
+  assert.equal(screen.queryByText("page.png · fixture-vision"), null);
 });
 
-function runProcessElement(
-  value,
-  { expanded = true, onExpandedChange = () => {}, onReviewFileChanges } = {},
-) {
+function runProcessElement(value, { onReviewFileChanges } = {}) {
   function Harness() {
     const [expandedToolIds, setExpandedToolIds] = useState(new Set());
     return createElement(RunProcess, {
@@ -1192,8 +1247,6 @@ function runProcessElement(
       reviewingPermission: false,
       fileChanges: value.fileChanges ?? null,
       elapsedMs: value.elapsedMs,
-      expanded,
-      onExpandedChange,
       onReviewFileChanges,
       expandedToolIds,
       onToolExpandedChange(toolId, nextExpanded) {
@@ -1379,7 +1432,7 @@ test("conversation renders commentary, provisional, and response through one Mar
     ],
   });
   const activeMarkup = renderTaskContent(active);
-  assert.match(activeMarkup, />Generating content</);
+  assert.doesNotMatch(activeMarkup, />Generating content</);
   assert.doesNotMatch(activeMarkup, /aria-expanded=/);
   assert.match(activeMarkup, /Checked <strong>two files<\/strong>\./);
   assert.match(activeMarkup, /Draft <strong>not Markdown<\/strong>/);
@@ -2340,19 +2393,27 @@ test("Markdown file links follow Workspace availability without remounting outpu
   ]);
 });
 
-test("live revisions replace the fallback stage with the active tool group", () => {
+test("live commentary replaces the one-line tool action", () => {
   const activeRun = run({
     phase: "running",
     terminal: null,
-    activity: { kind: "thinking" },
+    activity: { kind: "executing_tools", inFlight: "1" },
     output: {
-      commentary: ["I will inspect the structure."],
+      commentary: [],
       response: "",
       responseKind: null,
       provisional: "",
       redacted: false,
       provisionalRedacted: false,
     },
+    tools: [
+      technicalTool({
+        name: "Bash",
+        bash: { description: "Inspect the structure", result: null },
+        state: "running",
+        elapsedMs: "0",
+      }),
+    ],
   });
   const activeTask = task({
     currentRunId: "9",
@@ -2361,7 +2422,8 @@ test("live revisions replace the fallback stage with the active tool group", () 
   });
   const view = render(taskContentElement(activeTask));
   assert.ok(document.querySelector(".run-stage"));
-  assert.ok(screen.getByText("Thinking"));
+  assert.ok(screen.getByText("Running Inspect the structure"));
+  assert.equal(screen.queryByRole("button", { name: /^Running/ }), null);
 
   view.rerender(
     taskContentElement(
@@ -2378,13 +2440,6 @@ test("live revisions replace the fallback stage with the active tool group", () 
                 "The structure is clear; now updating it.",
               ],
             },
-            tools: [
-              technicalTool({
-                name: "Bash",
-                state: "running",
-                elapsedMs: "0",
-              }),
-            ],
           },
         ],
       },
@@ -2392,13 +2447,11 @@ test("live revisions replace the fallback stage with the active tool group", () 
     ),
   );
 
-  assert.equal(document.querySelectorAll(".run-process").length, 1);
-  assert.ok(document.querySelector(".run-process-group[data-active=true]"));
+  assert.equal(document.querySelectorAll(".run-process").length, 0);
   assert.equal(document.querySelector(".run-stage"), null);
   assert.equal(document.querySelectorAll(".run-commentary-item").length, 2);
   assert.ok(screen.getByText("The structure is clear; now updating it."));
-  assert.ok(screen.getByRole("button", { name: "Running" }));
-  assert.equal(screen.queryByText("Bash"), null);
+  assert.equal(screen.queryByText("Running Inspect the structure"), null);
 });
 
 test("discarded provisional output disappears on the next Snapshot revision", () => {
@@ -2442,101 +2495,72 @@ test("discarded provisional output disappears on the next Snapshot revision", ()
   assert.ok(screen.getByText("Working"));
 });
 
-test("Run status keeps technical Tool details behind nested disclosures", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const expandedChanges = [];
-  const value = run({
-    phase: "running",
-    terminal: null,
-    activity: { kind: "executing_tools", inFlight: "1" },
-    output: {
-      commentary: ["Checked **two files**."],
-      response: "",
-      responseKind: null,
-      provisional: "Live **plain text**",
-      redacted: false,
-      provisionalRedacted: false,
-    },
-    tools: [
-      {
-        id: "tool-1",
-        order: "1",
-        name: "Read",
-        input: "private input",
-        progress: "private progress",
-        content: "private result",
-        state: "running",
-        isError: false,
-        elapsedMs: "0",
-        inputTruncated: false,
-        progressTruncated: false,
-        contentTruncated: false,
-        redacted: false,
-        fileRefs: [],
-      },
+test("a completed routine tool renders a summary without loading its details", () => {
+  let reads = 0;
+  const value = task({
+    approvalMode: "auto_review",
+    runs: [
+      run({
+        tools: [
+          technicalTool({
+            name: "Read",
+            presentation: { kind: "read", target: "src/main.zig" },
+            input: "private input",
+            content: "private result",
+          }),
+        ],
+      }),
     ],
   });
-  render(
-    runProcessElement(value, {
-      onExpandedChange: (expanded) => expandedChanges.push(expanded),
+  const view = render(
+    taskContentElement(value, "1", {
+      runToolsCache: runToolsCacheFor(null),
+      loadRunTools: async () => {
+        reads += 1;
+        throw new Error("Routine tool details should not be loaded");
+      },
     }),
   );
 
-  const header = screen.getByRole("button", {
-    name: /^Reading/,
-  });
-  assert.equal(header.getAttribute("aria-expanded"), "true");
-  assert.equal(screen.queryByText("two files", { selector: "strong" }), null);
-  assert.equal(screen.queryByText("Live **plain text**"), null);
-  assert.equal(screen.queryByText("private input"), null);
-  assert.ok(screen.getByText("private progress"));
-  assert.equal(screen.queryByText("private result"), null);
-
-  await user.click(
-    screen.getByRole("button", { name: "Show or hide details for Read" }),
-  );
-  assert.ok(screen.getByRole("region", { name: "Details for Read" }));
-  assert.ok(screen.getByText("private input"));
-  assert.ok(screen.getByText("private result"));
-  await user.click(header);
-  assert.deepEqual(expandedChanges, [false]);
+  fireEvent.click(screen.getByRole("button", { name: /^Completed/ }));
+  const group = view.container.querySelector(".run-process-group");
+  assert.ok(within(group).getByText("Read src/main.zig"));
+  assert.equal(within(group).queryByRole("button"), null);
+  assert.equal(group.querySelector(".run-process-tools"), null);
+  assert.doesNotMatch(group.textContent, /private input|private result/);
+  assert.equal(reads, 0);
 });
 
-test("Tool disclosures expand independently and survive Work process collapse", async () => {
+test("failure disclosures expand independently and survive Work process collapse", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  const value = run({
-    phase: "running",
-    terminal: null,
-    activity: { kind: "executing_tools", inFlight: "1" },
-    tools: [
-      technicalTool({ id: "read-1", name: "Read", content: "read result" }),
-      technicalTool({ id: "bash-1", name: "Bash", content: "bash result" }),
+  const value = task({
+    runs: [
+      run({
+        tools: [
+          technicalTool({
+            id: "read-1",
+            name: "Read",
+            state: "failed",
+            isError: true,
+            errorDetail: "Read was rejected",
+            content: "read result",
+          }),
+          technicalTool({
+            id: "bash-1",
+            order: "2",
+            name: "Bash",
+            state: "failed",
+            isError: true,
+            errorDetail: "Command returned an error",
+            content: "bash result",
+          }),
+        ],
+      }),
     ],
   });
 
-  function Harness() {
-    const [expanded, setExpanded] = useState(false);
-    const [expandedToolIds, setExpandedToolIds] = useState(new Set());
-    return createElement(RunProcess, {
-      ...runProcessProps(value),
-      expanded,
-      onExpandedChange: setExpanded,
-      expandedToolIds,
-      onToolExpandedChange(toolId, nextExpanded) {
-        setExpandedToolIds((current) => {
-          const next = new Set(current);
-          if (nextExpanded) next.add(toolId);
-          else next.delete(toolId);
-          return next;
-        });
-      },
-    });
-  }
-
-  render(localizedView(createElement(Harness)));
-  const process = screen.getByRole("button", {
-    name: /files read|file read/,
-  });
+  render(taskContentElement(value));
+  const process = screen.getByRole("button", { name: /^Completed/ });
   await user.click(process);
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
@@ -2557,106 +2581,65 @@ test("Tool disclosures expand independently and survive Work process collapse", 
   assert.ok(screen.getByRole("region", { name: "Details for Bash" }));
 });
 
-test("terminal Run keeps Tool process evidence behind a collapsed summary", () => {
-  const value = run({
-    output: {
-      commentary: ["Finished checking"],
-      response: "Done",
-      responseKind: "final",
-      provisional: "",
-      redacted: false,
-      provisionalRedacted: false,
-    },
-    tools: [
-      {
-        id: "tool-1",
-        order: "1",
-        name: "Read",
-        input: "",
-        progress: "",
-        content: "",
-        state: "completed",
-        isError: false,
-        elapsedMs: "12",
-        inputTruncated: false,
-        progressTruncated: false,
-        contentTruncated: false,
-        redacted: false,
-        fileRefs: [],
-      },
-      {
-        id: "tool-2",
-        order: "2",
-        name: "Bash",
-        input: "",
-        progress: "",
-        content: "",
-        state: "failed",
-        isError: true,
-        elapsedMs: "4",
-        inputTruncated: false,
-        progressTruncated: false,
-        contentTruncated: false,
-        redacted: false,
-        fileRefs: [],
-      },
-    ],
-  });
-  const markup = renderToStaticMarkup(
-    runProcessElement(value, { expanded: false }),
-  );
-  assert.match(markup, /2 calls · 1 failed/);
-  assert.doesNotMatch(markup, /run-process-tools/);
-
-  const untimedMarkup = renderToStaticMarkup(
-    runProcessElement({ ...value, elapsedMs: null }, { expanded: false }),
-  );
-  assert.match(untimedMarkup, /2 calls · 1 failed/);
-  assert.doesNotMatch(untimedMarkup, /Turn time/);
-});
-
-test("technical process disclosure remains user-controlled across revisions and Task switches", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const active = task({
-    id: "task-a",
-    currentRunId: "9",
-    currentRunPhase: "running",
+test("completed mixed groups summarize successful calls and keep the failure reason", () => {
+  const value = task({
+    approvalMode: "auto_review",
     runs: [
       run({
-        phase: "running",
-        terminal: null,
-        activity: { kind: "writing_response" },
-        output: {
-          commentary: ["Checking the workspace"],
-          response: "",
-          responseKind: null,
-          provisional: "",
-          redacted: false,
-          provisionalRedacted: false,
-        },
-        tools: [technicalTool({ state: "running", elapsedMs: "0" })],
+        tools: [
+          technicalTool({
+            name: "Read",
+            progress: "Read routine workspace config",
+          }),
+          technicalTool({
+            id: "tool-2",
+            order: "2",
+            name: "Bash",
+            state: "failed",
+            isError: true,
+            errorDetail: "Could not access build output",
+          }),
+        ],
       }),
     ],
   });
-  const view = render(taskContentElement(active));
-  let disclosure = screen.getByRole("button", {
-    name: "Reading",
+
+  const view = render(taskContentElement(value));
+  assert.equal(view.container.querySelector(".run-process-group"), null);
+  fireEvent.click(screen.getByRole("button", { name: /^Completed/ }));
+  const group = view.container.querySelector(".run-process-group");
+  assert.ok(within(group).getByText("2 calls · 1 failed"));
+  assert.ok(within(group).getByText("Could not access build output"));
+  assert.equal(group.querySelectorAll(".run-process-tools > li").length, 1);
+  assert.doesNotMatch(group.textContent, /Read routine workspace config/);
+  assert.equal(
+    within(group).queryByRole("button", { name: "2 calls · 1 failed" }),
+    null,
+  );
+});
+
+test("completed process summaries keep their disclosure state across revisions and Task switches", () => {
+  const first = task({
+    id: "task-a",
+    runs: [run({ tools: [technicalTool()] })],
   });
-  assert.equal(disclosure.getAttribute("aria-expanded"), "false");
-  await user.click(disclosure);
-  disclosure = screen.getByRole("button", { name: "Reading" });
-  assert.equal(disclosure.getAttribute("aria-expanded"), "true");
+  const view = render(taskContentElement(first));
+  const getDisclosure = () =>
+    screen.getByRole("button", { name: /^Completed/ });
+  assert.equal(getDisclosure().getAttribute("aria-expanded"), "false");
+  fireEvent.click(getDisclosure());
+  assert.equal(getDisclosure().getAttribute("aria-expanded"), "true");
 
   view.rerender(
     taskContentElement(
       {
-        ...active,
+        ...first,
         runs: [
           {
-            ...active.runs[0],
+            ...first.runs[0],
             output: {
-              ...active.runs[0].output,
-              commentary: ["Checking the workspace", "Still working"],
+              ...first.runs[0].output,
+              commentary: ["Checked the workspace"],
             },
           },
         ],
@@ -2664,14 +2647,13 @@ test("technical process disclosure remains user-controlled across revisions and 
       "2",
     ),
   );
-  disclosure = screen.getByRole("button", { name: "Reading" });
-  assert.equal(disclosure.getAttribute("aria-expanded"), "true");
+  assert.equal(getDisclosure().getAttribute("aria-expanded"), "true");
+  assert.ok(screen.getByText("Checked the workspace"));
 
   view.rerender(taskContentElement(task({ id: "task-b" }), "3"));
-  assert.equal(screen.queryByRole("button", { name: "Reading" }), null);
-  view.rerender(taskContentElement(active, "4"));
-  disclosure = screen.getByRole("button", { name: "Reading" });
-  assert.equal(disclosure.getAttribute("aria-expanded"), "true");
+  assert.equal(screen.queryByRole("button", { name: /^Completed/ }), null);
+  view.rerender(taskContentElement(first, "4"));
+  assert.equal(getDisclosure().getAttribute("aria-expanded"), "true");
 });
 
 test("successful terminal keeps commentary and collapsed technical process visible", () => {
@@ -2727,7 +2709,7 @@ test("successful terminal keeps commentary and collapsed technical process visib
   );
 });
 
-test("terminal transition preserves an explicitly expanded Tool detail", async () => {
+test("terminal transition preserves an explicitly expanded failure detail", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const activeRun = run({
     phase: "running",
@@ -2735,7 +2717,8 @@ test("terminal transition preserves an explicitly expanded Tool detail", async (
     activity: { kind: "executing_tools", inFlight: "1" },
     tools: [
       technicalTool({
-        state: "running",
+        state: "failed",
+        isError: true,
         elapsedMs: "0",
         content: "live evidence",
       }),
@@ -2750,7 +2733,6 @@ test("terminal transition preserves an explicitly expanded Tool detail", async (
       }),
     ),
   );
-  await user.click(screen.getByRole("button", { name: /^Reading/ }));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
   );
@@ -2771,7 +2753,12 @@ test("terminal transition preserves an explicitly expanded Tool detail", async (
               responseKind: "final",
             },
             tools: [
-              technicalTool({ content: "recorded evidence", elapsedMs: "12" }),
+              technicalTool({
+                state: "failed",
+                isError: true,
+                content: "recorded evidence",
+                elapsedMs: "12",
+              }),
             ],
           },
         ],
@@ -3243,6 +3230,8 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
         tools: [
           technicalTool({
             id: "tool-preserved",
+            state: "failed",
+            isError: true,
             content: "preserved tool output",
           }),
         ],
@@ -3259,7 +3248,6 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
   });
   fireEvent.scroll(viewport);
   fireEvent.click(document.querySelector(".run-process-fold > button"));
-  fireEvent.click(document.querySelector(".run-process-group > button"));
   fireEvent.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
   );
@@ -3628,7 +3616,7 @@ test("the keys and the wheel of a menu do not page the conversation it is in", a
   assert.equal(loads, 1);
 });
 
-test("Tool summary expands its exact inline details", async () => {
+test("a failed tool keeps its exact inline troubleshooting details", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const value = task({
     currentRunId: "9",
@@ -3646,8 +3634,9 @@ test("Tool summary expands its exact inline details", async () => {
             input: "private input",
             progress: "",
             content: "",
-            state: "running",
-            isError: false,
+            state: "failed",
+            isError: true,
+            errorDetail: "Operation failed",
             elapsedMs: "0",
             inputTruncated: false,
             progressTruncated: false,
@@ -3660,12 +3649,13 @@ test("Tool summary expands its exact inline details", async () => {
     ],
   });
   render(taskContentElement(value));
-  await user.click(screen.getByRole("button", { name: "Running" }));
+  assert.ok(screen.getByText("Operation failed"));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Bash" }),
   );
-  assert.ok(screen.getByRole("region", { name: "Details for Bash" }));
-  assert.ok(screen.getByText("private input"));
+  const detail = screen.getByRole("region", { name: "Details for Bash" });
+  assert.ok(within(detail).getByText("Operation failed"));
+  assert.equal(screen.queryByText("private input"), null);
 });
 
 test("restored terminal notices stay silent and only observed active-to-terminal transitions announce", () => {
@@ -4146,7 +4136,7 @@ test("payment guidance offers settings only for a Metask account without claimin
                 provisionalRedacted: false,
               },
               tools: [technicalTool({ state: "failed", isError: true })],
-              fileChanges: { observation: "complete", changes: [] },
+              fileChanges: { observation: "incomplete", changes: [] },
               terminal: {
                 ...terminal("failed", "provider_failure"),
                 modelError: {
@@ -4204,10 +4194,8 @@ test("payment guidance offers settings only for a Metask account without claimin
           /登录|sign-in|balance|余额|operations completed|操作完成/i,
         );
         assert.equal(
-          view.container.textContent.includes(
-            translate(locale, "file_changes.incomplete_empty"),
-          ),
-          false,
+          view.container.querySelector('[data-change-details="true"]'),
+          null,
         );
         if (source === "metask") {
           const settings = screen.getByRole("button", {
@@ -4968,9 +4956,7 @@ test("tool activity describes open calls without inferring execution from Tool r
       ? "mcp"
       : names[0].replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
     const title = translate(locale, "process." + kind + ".running");
-    return names.length > 1
-      ? title + " " + translate(locale, "process.parallel", { n: names.length })
-      : title;
+    return title;
   }
   for (const [inFlight, names, english, chinese] of cases) {
     const value = run({
@@ -5066,23 +5052,8 @@ test("Work process does not duplicate Tool file references", () => {
     screen.queryByRole("button", { name: "Preview index.html" }),
     null,
   );
-  fireEvent.click(document.querySelector(".run-process-header"));
-  const rows = [...document.querySelectorAll(".run-process-tools > li")];
-  assert.equal(rows.length, 8);
-  for (const row of rows) {
-    assert.ok(within(row).getByText("index.html"));
-    assert.equal(
-      within(row).queryByRole("button", { name: "Preview index.html" }),
-      null,
-    );
-    assert.equal(
-      within(row).queryByRole("button", {
-        name: "Show or hide details for Read",
-      }),
-      null,
-    );
-  }
-  fireEvent.click(document.querySelector(".run-process-header"));
+  assert.ok(screen.getByText("Processing 1 tool call"));
+  assert.equal(document.querySelector(".run-process-tools"), null);
   assert.equal(
     screen.queryByRole("button", { name: "Preview index.html" }),
     null,
@@ -5147,13 +5118,13 @@ test("conversation references stay in their owning Run and become plain text whe
   assert.equal(document.querySelector(".run-process-files"), null);
 });
 
-test("Run File Changes summary is capability-gated and preserves incomplete zero-record truth", () => {
+test("Run File Changes summary is capability-gated and only shows recorded changes", () => {
   const recorded = task({
     runs: [
       run({
         tools: [technicalTool()],
         fileChanges: {
-          observation: "complete",
+          observation: "incomplete",
           changes: [
             {
               id: "change-1",
@@ -5184,12 +5155,14 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
     1,
   );
   assert.equal(view.container.querySelector(".run-change-details"), null);
+  assert.doesNotMatch(view.container.textContent, /Record may be incomplete/);
   assert.equal(
     screen.queryByRole("button", { name: /Changes this turn.*Review changes/ }),
     null,
   );
   expandChangeDetails();
   const visible = view.container.innerHTML;
+  assert.doesNotMatch(visible, /Record may be incomplete/);
   assert.match(visible, />Changes this turn</);
   assert.match(visible, />1 file</);
   assert.doesNotMatch(visible, /1 changes/);
@@ -5222,13 +5195,14 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
   view.rerender(
     taskContentElement(incomplete, "1", { fileChangesEnabled: true }),
   );
-  expandChangeDetails();
-  const incompleteMarkup = view.container.innerHTML;
-  assert.match(
-    incompleteMarkup,
-    /File changes for this run could not be fully verified/,
+  assert.equal(
+    view.container.querySelector('[data-change-details="true"]'),
+    null,
   );
-  assert.doesNotMatch(incompleteMarkup, />Review changes</);
+  assert.doesNotMatch(
+    view.container.textContent,
+    /Changes this turn|Review changes|File changes for this run could not be fully verified/,
+  );
 });
 
 function StatefulFileChangesView(props) {
@@ -5280,7 +5254,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   const view = render(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "incomplete",
         changes,
         diffs: {
           "change-1": {
@@ -5304,11 +5277,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   assert.equal(screen.queryByRole("navigation"), null);
   assert.equal(screen.queryByRole("heading", { name: "Review changes" }), null);
   assert.equal(screen.queryByText("Recorded changes"), null);
-  assert.ok(screen.getByRole("status"));
-  assert.match(
-    document.body.textContent,
-    /Some file change records may be missing/,
-  );
   assert.doesNotMatch(document.body.textContent, /Change 1|Change 2/);
   assert.equal(
     document.querySelectorAll(".task-panel-change-section").length,
@@ -5350,7 +5318,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   view.rerender(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "incomplete",
         changes,
         diffs: {
           "change-1": {
@@ -5413,7 +5380,6 @@ test("file headers independently collapse their diff with pointer and keyboard",
   render(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "complete",
         changes,
         diffs: {
           "change-a": {
@@ -5490,7 +5456,6 @@ test("Task Panel review locally positions and focuses an audited file", () => {
     fileChange({ id: "change-b", order: "2", displayPath: "src/b.ts" }),
   ];
   const props = {
-    observation: "complete",
     changes,
     diffs: {
       "change-a": { phase: "idle", diff: null },
@@ -5622,7 +5587,6 @@ test("continuous Review requests an idle record when its section nears the viewp
     render(
       localizedView(
         createElement(StatefulFileChangesView, {
-          observation: "complete",
           changes: [
             {
               id: "lazy-change",
@@ -5679,7 +5643,6 @@ test("recorded diff failures expose only valid retry actions", () => {
     renderToStaticMarkup(
       localizedView(
         createElement(StatefulFileChangesView, {
-          observation: "complete",
           changes: [change],
           diffs: { [change.id]: { phase, diff } },
           onLoad() {},
@@ -8262,10 +8225,7 @@ test("App marks retained Run state unsynchronized and disables stop until refres
     screen.getByRole("button", { name: "Stop task" }).disabled,
     true,
   );
-  assert.equal(
-    document.querySelector(".run-process-group").dataset.active,
-    "false",
-  );
+  assert.equal(document.querySelector(".run-stage").dataset.active, "false");
   assert.equal(
     document.querySelectorAll('.task-signal[data-signal="running"]').length,
     0,
@@ -8885,6 +8845,15 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
     }),
   );
   assert.ok(panel().getByText("+first a"));
+  snapshot.tasks[0].runs[0].fileChanges.observation = "incomplete";
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+  assert.ok(panel().getByText("+first a"));
+  assert.doesNotMatch(
+    panel().getByRole("region", { name: "Review changes" }).textContent,
+    /Some file change records may be missing/,
+  );
+  assert.equal(diffs.length, 2);
   fireEvent.click(
     within(document.querySelector('[data-change-id="change-b"]')).getByRole(
       "button",
@@ -10946,11 +10915,12 @@ test("a reply shows each of its files once, before what supplements it, and repe
   const executionDetails = view.container.querySelector(".run-process-body");
   assert.ok(executionDetails);
   assert.equal(executionDetails.querySelector("[data-output-id]"), null);
-  await user.click(
+  assert.ok(executionDetails.querySelector(".run-process-group"));
+  assert.equal(
     executionDetails.querySelector(".run-process-group > button"),
+    null,
   );
-  // A tool names the file it wrote; nothing there acts on it.
-  assert.match(executionDetails.textContent, /clip\.mp4/);
+  assert.doesNotMatch(executionDetails.textContent, /clip\.mp4/);
   assert.doesNotMatch(executionDetails.textContent, /Open folder|Save as/);
   assert.equal(
     executionDetails.querySelector('[aria-keyshortcuts="Shift+F10"]'),
@@ -11690,11 +11660,11 @@ const thoughtGroup = {
   runningCount: 0,
   running: null,
 };
-// The manual approval receipt has activity order 1. Bash starts at order 2,
+// The rejected Write request has activity order 1. Bash starts at order 2,
 // after the first commentary slot. Retained receipts can lack an output anchor.
 for (const afterOutputCount of [undefined, 1]) {
-  test(`expanded manual approval follows commentary and precedes Bash and final (anchor ${afterOutputCount ?? "legacy"})`, () => {
-    const commentary = "I will run the approval order fixture.";
+  test(`permission denial stays visible before the next tool and final answer (anchor ${afterOutputCount ?? "legacy"})`, () => {
+    const commentary = "I will try to write the file.";
     const response = "Approval fixture completed.";
     const r = runWithProcess(
       [
@@ -11714,14 +11684,14 @@ for (const afterOutputCount of [undefined, 1]) {
       requestId: "1",
       runId: r.id,
       order: "1",
-      state: "allowed_once",
+      state: "denied",
       answeredBy: "user",
-      permission: { toolName: "Bash" },
+      permission: { toolName: "Write" },
       ...(afterOutputCount === undefined ? {} : { afterOutputCount }),
     };
     for (const [locale, label] of [
-      ["zh-CN", "人工审批记录 · Bash · 已允许一次"],
-      ["en-US", "Manual approval record · Bash · Allowed once"],
+      ["zh-CN", "你拒绝了授权，本次 Write 未执行。"],
+      ["en-US", "Write did not run because you denied permission."],
     ]) {
       const view = render(
         taskContentElement(
@@ -11731,14 +11701,17 @@ for (const afterOutputCount of [undefined, 1]) {
           locale,
         ),
       );
-      const fold = view.container.querySelector(".run-process-fold button");
-      assert.equal(fold.getAttribute("aria-expanded"), "false");
+      const notice = screen.getByText(label);
+      assert.equal(notice.closest(".run-process-fold"), null);
       assert.equal(screen.queryByText(commentary), null);
       assert.ok(screen.getByText(response));
-      fireEvent.click(fold);
+      for (const fold of view.container.querySelectorAll(
+        ".run-process-fold > button",
+      ))
+        fireEvent.click(fold);
       const nodes = [
         screen.getByText(commentary),
-        screen.getByText(label),
+        notice,
         screen.getByText(/Run the approval order fixture/),
         screen.getByText(response),
       ];
@@ -11751,23 +11724,69 @@ for (const afterOutputCount of [undefined, 1]) {
     }
   });
 }
-test("thinking after text in the same final segment folds before the answer", () => {
-  const r = runWithProcess([thoughtGroup]);
-  const view = render(taskContentElement(task({ runs: [r] })));
-  const fold = view.container.querySelector(".run-process-fold button");
-  assert.equal(fold.getAttribute("aria-expanded"), "false");
-  assert.equal(screen.queryByText("Thought for less than 1 second"), null);
-  assert.ok(screen.getByText("Release is ready"));
-  fireEvent.click(fold);
-  assert.ok(
-    within(fold.parentElement).getByText("Thought for less than 1 second"),
+test("a completed thinking-only run keeps commentary and the answer without a process fold", () => {
+  const r = runWithProcess([thoughtGroup], {
+    output: { ...run().output, commentary: ["I will check the release."] },
+  });
+  const view = render(
+    taskContentElement(task({ approvalMode: "auto_review", runs: [r] })),
   );
-  assert.ok(
-    fold.compareDocumentPosition(screen.getByText("Release is ready")) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+  assert.equal(view.container.querySelector(".run-process-group"), null);
+  assert.ok(screen.getByText("I will check the release."));
+  assert.ok(screen.getByText("Release is ready"));
+});
+test("tool failure details omit thinking text and duration from the process page", async () => {
+  const r = runWithProcess([
+    {
+      ...thoughtGroup,
+      lastOrder: "2",
+      tools: { read: 1 },
+      failed: 1,
+      firstTool: { kind: "read", target: "release.md" },
+      thinkingElapsedMs: "5000",
+    },
+  ]);
+  const view = render(
+    taskContentElement(task({ approvalMode: "auto_review", runs: [r] }), "1", {
+      loadRunTools: async () => ({
+        generation: "1",
+        requestId: "1",
+        state: "ready",
+        securityEpoch: "1",
+        revision: r.process.revision,
+        total: "2",
+        entries: [
+          {
+            kind: "thinking",
+            order: "1",
+            afterOutputCount: 0,
+            text: "Compare release options privately",
+            truncated: false,
+            redacted: false,
+            elapsedMs: "5000",
+          },
+          technicalTool({
+            order: "2",
+            state: "failed",
+            isError: true,
+            errorDetail: "Could not read release.md",
+          }),
+        ],
+        nextAfterOrder: null,
+      }),
+    }),
+  );
+  fireEvent.click(view.container.querySelector(".run-process-fold button"));
+  const group = view.container.querySelector(".run-process-group");
+  assert.ok(await within(group).findByText("Could not read release.md"));
+  assert.equal(group.querySelector(".run-process-tools").children.length, 1);
+  assert.doesNotMatch(
+    group.textContent,
+    /Thought for|5 seconds|Compare release options privately/,
   );
 });
-test("a tool started after final remains visible after the answer when the process folds", () => {
+test("a tool started after final remains visible after the answer without an earlier thinking fold", () => {
   const late = {
     ...thoughtGroup,
     afterOutputCount: 1,
@@ -11779,15 +11798,14 @@ test("a tool started after final remains visible after the answer when the proce
   };
   const r = runWithProcess([thoughtGroup, late]);
   const view = render(taskContentElement(task({ runs: [r] })));
-  const fold = view.container.querySelector(".run-process-fold");
-  const tool = screen.getByRole("button", { name: "Read late.md" });
-  assert.equal(fold.contains(tool), false);
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+  const tool = screen.getByText("Read late.md");
   assert.ok(
     screen.getByText("Release is ready").compareDocumentPosition(tool) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
 });
-test("parallel groups expose the last active group and quiet thinking never displays a clock", () => {
+test("only the current tool action or quiet thinking stage appears without commentary", () => {
   const groups = [1, 21].map((n) => ({
     ...thoughtGroup,
     firstOrder: String(n),
@@ -11803,20 +11821,28 @@ test("parallel groups expose the last active group and quiet thinking never disp
       startedAtMs: null,
     },
   }));
-  const r = runWithProcess(groups, { phase: "running", terminal: null });
+  const r = runWithProcess(groups, {
+    phase: "running",
+    terminal: null,
+    activity: { kind: "executing_tools", inFlight: "2" },
+  });
   const view = render(
     taskContentElement(task({ currentRunId: r.id, runs: [r] })),
   );
-  assert.equal(
-    view.container.querySelectorAll(".run-process-group[data-active=true]")
-      .length,
-    1,
-  );
+  assert.equal(view.container.querySelectorAll(".run-stage").length, 1);
   assert.ok(screen.getByText("Reading active-21"));
   assert.equal(screen.queryByText("Reading active-1"), null);
+  assert.equal(view.container.querySelector(".run-process-group"), null);
   const quiet = runWithProcess([thoughtGroup], {
     phase: "running",
     terminal: null,
+    activity: { kind: "thinking" },
+    output: {
+      ...run().output,
+      commentary: [],
+      response: "",
+      responseKind: null,
+    },
   });
   quiet.process.thinkingLive = {
     order: "1",
@@ -11824,14 +11850,25 @@ test("parallel groups expose the last active group and quiet thinking never disp
     startedAtMs: "1000",
   };
   view.rerender(
-    taskContentElement(task({ currentRunId: quiet.id, runs: [quiet] }), "2"),
+    taskContentElement(
+      task({
+        approvalMode: "auto_review",
+        currentRunId: quiet.id,
+        runs: [quiet],
+      }),
+      "2",
+      {},
+      "zh-CN",
+    ),
   );
-  const block = view.container.querySelector(".run-live-thinking");
-  assert.ok(within(block).getByText("Thinking"));
-  assert.ok(within(block).getByText("Considering both options"));
-  assert.doesNotMatch(block.textContent, /second|[0-9]/);
+  assert.equal(
+    view.container.querySelector(".run-stage").textContent,
+    "正在思考",
+  );
+  assert.equal(view.container.querySelector(".run-process-group"), null);
+  assert.equal(screen.queryByText("Considering both options"), null);
 });
-test("stopped, interrupted and failed runs show the last tool group expanded", () => {
+test("stopped, interrupted and failed runs summarize unfinished tool groups", () => {
   for (const phase of ["stopped", "interrupted", "failed"]) {
     const last = {
       ...thoughtGroup,
@@ -11848,11 +11885,10 @@ test("stopped, interrupted and failed runs show the last tool group expanded", (
     });
     const view = render(taskContentElement(task({ runs: [r] })));
     assert.equal(view.container.querySelector(".run-process-fold"), null);
+    assert.ok(screen.getByText("1 call · 1 unfinished"));
     assert.equal(
-      screen
-        .getByRole("button", { name: "1 call · 1 unfinished" })
-        .getAttribute("aria-expanded"),
-      "true",
+      screen.queryByRole("button", { name: "1 call · 1 unfinished" }),
+      null,
     );
     cleanup();
   }

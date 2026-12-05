@@ -57,7 +57,6 @@ import type {
   RunOutcome,
   RunView,
   TaskView,
-  UiRecord,
   UiResponsePayload,
 } from "../../bridge/contracts.ts";
 import {
@@ -510,34 +509,6 @@ function TaskInput({
     </>
   );
 }
-function PermissionReviewRecord({ record }: { record: UiRecord }) {
-  const { t } = useI18n();
-  return (
-    <details className="projection-note">
-      <summary>
-        {t(
-          record.answeredBy === "reviewer"
-            ? "approval.answered_by_reviewer"
-            : record.answeredBy === "user"
-              ? "approval.manual_history"
-              : record.review
-                ? "approval.review_history"
-                : "approval.history",
-        )}
-        {record.permission?.toolName && <> · {record.permission.toolName}</>} ·{" "}
-        {t(`ui.state.${record.state}`)}
-      </summary>
-      <p>
-        {record.review?.reason ??
-          record.reviewReason ??
-          (record.review?.cause
-            ? t(`approval.handoff.${record.review.cause}`)
-            : null)}
-      </p>
-    </details>
-  );
-}
-
 type TaskContentProps = {
   /** Opens a feedback report; the Task's session may go along. */
   onReport?: (request: FeedbackRequest) => void;
@@ -1620,7 +1591,7 @@ const RunExchange = memo(function RunExchange({
     : -1;
   const visibleChanges =
     fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
-      ? run.fileChanges
+      ? run.fileChanges.changes
       : null;
   const changeFoldId =
     plan.flow.find((entry) => entry.kind === "fold" && entry.last)?.identity ??
@@ -1631,7 +1602,7 @@ const RunExchange = memo(function RunExchange({
   );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
-      fileChanges={visibleChanges}
+      changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
@@ -1745,14 +1716,13 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
-  const segments = run.process.segments;
-  let current: RunView["process"]["segments"][number] | undefined;
-  let lastToolGroup: typeof current;
-  for (const segment of segments) {
-    if (segment.runningCount) current = segment;
-    if (segment.firstTool) lastToolGroup = segment;
+  let runningTool: RunView["process"]["segments"][number]["running"] = null;
+  for (const segment of run.process.segments) {
+    if (segment.running) runningTool = segment.running;
   }
-  const live = run.process.thinkingLive;
+  const hasNarration =
+    run.output.commentary.some((text) => text.trim().length > 0) ||
+    run.output.provisional.trim().length > 0;
   const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
@@ -1761,15 +1731,16 @@ const RunExchange = memo(function RunExchange({
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
-      {presentation.active &&
-        ((!current && !live) || !synchronized || requestingStop) && (
-          <RunStage
-            presentation={presentation}
-            synchronized={synchronized}
-            requestingStop={requestingStop}
-            reviewingPermission={reviewingPermission}
-          />
-        )}
+      {presentation.active && (
+        <RunStage
+          presentation={presentation}
+          synchronized={synchronized}
+          requestingStop={requestingStop}
+          reviewingPermission={reviewingPermission}
+          hasNarration={hasNarration}
+          runningTool={runningTool}
+        />
+      )}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -1886,19 +1857,13 @@ const RunExchange = memo(function RunExchange({
                 {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
               </small>
             )}
-            {(hasChangeFold || entry.identity !== changeFoldId) && (
+            {entry.count > 0 && (
               <small>
                 {t(entry.count === 1 ? "process.step" : "process.steps", {
                   n: entry.count,
                 })}
               </small>
             )}
-            {entry.identity === changeFoldId &&
-              visibleChanges?.observation === "incomplete" && (
-                <small className="text-(--ui-content-warning)">
-                  {t("file_changes.incomplete_label")}
-                </small>
-              )}
           </button>
           {open && (
             <div className="run-process-body">
@@ -1911,27 +1876,12 @@ const RunExchange = memo(function RunExchange({
     }
     if (entry.kind === "group") {
       const { segment } = entry;
-      const groupKey =
-        stopped && segment === lastToolGroup
-          ? entry.identity + ":terminal"
-          : entry.identity;
-      const open =
-        processDisclosure.get(disclosureKey + ":" + groupKey) ??
-        (stopped && segment === lastToolGroup);
+      if (presentation.active && !segment.failed) return null;
       return (
         <RunProcess
           key={entry.identity}
           segment={segment}
-          current={current === segment}
-          synchronized={synchronized}
           terminal={!presentation.active}
-          live={
-            live &&
-            BigInt(live.order) >= BigInt(segment.firstOrder) &&
-            BigInt(live.order) <= BigInt(segment.lastOrder)
-              ? live
-              : undefined
-          }
           toolSource={{
             loader: loadRunTools,
             cache: toolsCache,
@@ -1940,8 +1890,6 @@ const RunExchange = memo(function RunExchange({
             securityEpoch,
             revision: run.process.revision,
           }}
-          expanded={open}
-          onExpandedChange={(value) => toggle(groupKey, value)}
           fileChanges={fileChangesEnabled ? run.fileChanges : null}
           expandedToolIds={expandedToolIds}
           onToolExpandedChange={setToolExpanded}
@@ -1951,9 +1899,17 @@ const RunExchange = memo(function RunExchange({
         />
       );
     }
-    if (entry.kind === "review")
+    if (entry.kind === "permission-denied")
       return (
-        <PermissionReviewRecord key={entry.identity} record={entry.record} />
+        <p
+          className="projection-notice"
+          data-reading-id={entry.identity}
+          role="note"
+        >
+          {entry.toolName
+            ? t("approval.tool_not_run", { tool: entry.toolName })
+            : t("approval.operation_not_run")}
+        </p>
       );
     if (entry.kind === "pending")
       return (
