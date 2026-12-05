@@ -222,9 +222,28 @@ pub const Coordinator = struct {
     pub fn start(self: *Coordinator, automatic: bool) void {
         self.assertMain();
         self.stopped = false;
+        self.recordLastInstall();
         self.management.start_fn(self.management.context, self.now(), automatic);
         if (self.installer_directory.len > 0) self.install = self.startJob(.cleanup) catch null;
         self.reconcileTimer();
+    }
+
+    fn recordLastInstall(self: *Coordinator) void {
+        const sink = self.log_sink orelse return;
+        const backend = self.macos orelse return;
+        var buffer: [2 * update.Limits.version_bytes + 1]u8 = undefined;
+        const receipt = backend.take_last_update(backend.context, &buffer) orelse return;
+        // The SDK consumes one successful switch, formatted as "<from> <to>".
+        const separator = std.mem.indexOfScalar(u8, receipt, ' ') orelse return;
+        _ = update.Version.parse(receipt[0..separator]) catch return;
+        const version = update.Version.parse(receipt[separator + 1 ..]) catch return;
+        sink.record(.info, .@"update.install_finished", .{
+            .stage = .install,
+            .result = .installed,
+            .version = log.Version.init(version.text.slice()),
+            .origin = @as(?log.Origin, null),
+            .http_status = @as(?u16, null),
+        });
     }
 
     fn startJob(self: *Coordinator, work: Work) !*Job {
@@ -327,12 +346,12 @@ pub const Coordinator = struct {
         self.assertMain();
         if (self.stopped) return .unavailable;
         const version = self.management.begin_launch_fn(self.management.context, expected_version) orelse return .rejected;
-        var launched = false;
-        defer if (self.log_sink) |sink| sink.record(if (launched) .info else .@"error", .@"update.install_finished", .{
+        var result: enum { handed_off, launch_failed, quit_failed } = .launch_failed;
+        defer if (self.log_sink) |sink| sink.record(if (result == .handed_off) .info else .@"error", .@"update.install_finished", .{
             .stage = .launch,
-            .result = @as(enum { handed_off, launch_failed }, if (launched) .handed_off else .launch_failed),
+            .result = result,
             .version = log.Version.init(version.text.slice()),
-            .origin = @as(?log.Origin, if (launched) null else .environment),
+            .origin = @as(?log.Origin, if (result == .handed_off) null else .environment),
             .http_status = @as(?u16, null),
         });
         if (self.macos) |backend| {
@@ -345,10 +364,11 @@ pub const Coordinator = struct {
             }
             self.restarting = true;
             quit.?(self.launcher.context) catch {
+                result = .quit_failed;
                 self.management.launch_result_fn(self.management.context, false);
                 return .unavailable;
             };
-            launched = true;
+            result = .handed_off;
             self.management.launch_result_fn(self.management.context, true);
             return .accepted;
         }
@@ -358,7 +378,8 @@ pub const Coordinator = struct {
             return .unavailable;
         };
         defer self.allocator.free(path);
-        launched = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
+        const launched = if (self.launcher.launch_fn(self.launcher.context, path)) |_| true else |_| false;
+        if (launched) result = .handed_off;
         self.management.launch_result_fn(self.management.context, launched);
         return if (launched) .accepted else .unavailable;
     }
@@ -917,6 +938,8 @@ const TestMacos = struct {
     restarts: usize = 0,
     discards: usize = 0,
     restart_fails: bool = false,
+    receipt: ?[]const u8 = null,
+    receipt_reads: usize = 0,
     block: bool = false,
     entered: std.atomic.Value(bool) = .init(false),
 
@@ -931,8 +954,14 @@ const TestMacos = struct {
         @memcpy(output[0..5], "0.2.8");
         return output[0..5];
     }
-    fn last(_: *anyopaque, _: []u8) ?[]const u8 {
-        return null;
+    fn last(context: *anyopaque, output: []u8) ?[]const u8 {
+        const self = get(context);
+        self.receipt_reads += 1;
+        const receipt = self.receipt orelse return null;
+        self.receipt = null;
+        if (receipt.len > output.len) return null;
+        @memcpy(output[0..receipt.len], receipt);
+        return output[0..receipt.len];
     }
     fn fetch(_: *anyopaque, _: []const u8, _: @import("native_sdk").updater.feed.UrlPolicy, _: []u8) @import("native_sdk").updater.engine.FetchError![]const u8 {
         return error.Network;
@@ -1017,7 +1046,9 @@ test "updates macOS only restarts the confirmed staged version once and retains 
     var host = try TestMacos.validHost();
     var backend: TestMacos = .{};
     var coordinator = host.coordinator();
+    var records: log.testing.Records = .{};
     coordinator.macos = backend.backend();
+    coordinator.log_sink = records.sink();
     coordinator.launcher.quit_fn = TestMacos.quit;
     coordinator.start(false);
     defer coordinator.shutdown();
@@ -1026,10 +1057,43 @@ test "updates macOS only restarts the confirmed staged version once and retains 
     try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.9"));
     try std.testing.expectEqual(Outcome.accepted, coordinator.requestRestart("0.2.8"));
     try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"update.install_finished", .info, .{ .stage = "launch", .result = "handed_off", .version = "0.2.8", .origin = null });
     coordinator.shutdown();
     try std.testing.expectEqual(@as(usize, 1), backend.restarts);
     try std.testing.expectEqual(@as(usize, 1), host.launched);
     try std.testing.expect(backend.staged);
+}
+
+test "updates macOS records the SDK install receipt once across launches" {
+    var backend: TestMacos = .{ .receipt = "0.2.7 0.2.8" };
+    var records: log.testing.Records = .{};
+    for (0..2) |i| {
+        var host = try TestMacos.validHost();
+        var coordinator = host.coordinator();
+        coordinator.macos = backend.backend();
+        coordinator.log_sink = records.sink();
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(i + 1, backend.receipt_reads);
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"update.install_finished", .info, .{ .stage = "install", .result = "installed", .version = "0.2.8", .origin = null, .http_status = null });
+    }
+}
+
+test "updates macOS ignores malformed SDK receipts" {
+    for ([_][]const u8{ "0.2.8", "private-log-sentinel 0.2.8", "0.2.7 0.2.8 extra" }) |receipt| {
+        var host = try TestMacos.validHost();
+        var backend: TestMacos = .{ .receipt = receipt };
+        var records: log.testing.Records = .{};
+        var coordinator = host.coordinator();
+        coordinator.macos = backend.backend();
+        coordinator.log_sink = records.sink();
+        coordinator.start(false);
+        defer coordinator.shutdown();
+        try std.testing.expectEqual(1, backend.receipt_reads);
+        try std.testing.expectEqual(0, records.count);
+    }
 }
 
 test "updates macOS ordinary quit discards a ready update and shutdown cancels and joins SDK staging" {
@@ -1060,7 +1124,9 @@ test "updates macOS does not quit when the staged bundle disappears or the helpe
         var host = try TestMacos.validHost();
         var backend: TestMacos = .{};
         var coordinator = host.coordinator();
+        var records: log.testing.Records = .{};
         coordinator.macos = backend.backend();
+        coordinator.log_sink = records.sink();
         coordinator.launcher.quit_fn = TestMacos.quit;
         coordinator.start(false);
         defer coordinator.shutdown();
@@ -1069,6 +1135,8 @@ test "updates macOS does not quit when the staged bundle disappears or the helpe
         backend.staged = !missing;
         backend.restart_fails = true;
         try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+        try std.testing.expectEqual(2, records.count);
+        try records.expect(1, .@"update.install_finished", .@"error", .{ .stage = "launch", .result = "launch_failed", .version = "0.2.8", .origin = "environment" });
         try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
         try std.testing.expectEqual(@as(usize, 0), host.launched);
     }
@@ -1079,13 +1147,17 @@ test "updates macOS preserves the authorized helper package when quitting fails"
     host.launch_fails = true;
     var backend: TestMacos = .{};
     var coordinator = host.coordinator();
+    var records: log.testing.Records = .{};
     coordinator.macos = backend.backend();
+    coordinator.log_sink = records.sink();
     coordinator.launcher.quit_fn = TestMacos.quit;
     coordinator.start(false);
     defer coordinator.shutdown();
     try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(Outcome.unavailable, coordinator.requestRestart("0.2.8"));
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"update.install_finished", .@"error", .{ .stage = "launch", .result = "quit_failed", .version = "0.2.8", .origin = "environment" });
     try std.testing.expectEqual(update.InstallError.launch_failed, host.state.view().installError);
     try std.testing.expectEqual(Outcome.unavailable, coordinator.requestInstall("0.2.8"));
     try std.testing.expectEqual(@as(usize, 1), backend.restarts);
