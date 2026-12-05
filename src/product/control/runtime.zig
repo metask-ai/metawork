@@ -1837,6 +1837,7 @@ pub const Runtime = struct {
             .vision = configuration.vision,
             .completion_factory = configuration.completion_factory,
         };
+        control.inbox.log_sink = configuration.log_sink;
         skill_owned = false;
         executor_owned = false;
         approval_executor_owned = false;
@@ -3339,6 +3340,15 @@ pub const Runtime = struct {
     /// does not move the Run or the compaction underway.
     fn runsOnMetask(facts: task_runtime.Runtime.ModelFacts) bool {
         return if (facts.installed) |installed| installed.is_metask else false;
+    }
+
+    pub fn runningTaskCount(self: *const Runtime) usize {
+        var count: usize = 0;
+        var cursor: task_runtime.Runtime.OperationCursor = .{};
+        while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
+            if (active.operation == .run) count += 1;
+        }
+        return count;
     }
 
     /// The Tasks signing out would stop now, for the sign-out confirmation.
@@ -17956,6 +17966,95 @@ test "45 continuous tools expose the running call in the third compact group" {
     try std.testing.expectEqual(1, last.get("tools").?.object.get("edit").?.integer);
     try std.testing.expectEqualStrings("46", last.get("running").?.object.get("order").?.string);
     try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
+}
+
+fn expectBashProcessGroups(control: *Runtime, expected_counts: []const i64, expected_approvals: usize) !void {
+    var storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const task = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+    const segments = task.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
+    try std.testing.expectEqual(expected_approvals, task.get("uiHistory").?.array.items.len);
+    try std.testing.expectEqual(expected_counts.len, segments.len);
+    for (segments, expected_counts) |segment, count| {
+        try std.testing.expectEqual(count, segment.object.get("tools").?.object.get("bash").?.integer);
+    }
+}
+
+test "Product view groups commands across approval audit entries and splits at user denials" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    task.durable.permission_review_delegated = true;
+    const commands = [_][]const u8{ "one", "two", "three" };
+    for (commands, 0..) |id, i| {
+        task.durable.ui_history[i] = .{
+            .request_id = i + 1,
+            .run_id = run.id,
+            .order = run.next_activity_order,
+            .kind = .permission,
+            .state = .allowed_once,
+            .answered_by = .reviewer,
+        };
+        run.next_activity_order += 1;
+        var event: [256]u8 = undefined;
+        try applyProcessFixture(&control, try std.fmt.bufPrint(&event, "{{\"tool_start\":{{\"id\":\"{s}\",\"name\":\"Bash\",\"input\":\"{{}}\"}}}}", .{id}));
+        try applyProcessFixture(&control, try std.fmt.bufPrint(&event, "{{\"tool_result\":{{\"id\":\"{s}\",\"name\":\"Bash\",\"input\":\"{{}}\",\"content\":\"ok\",\"is_error\":false}}}}", .{id}));
+    }
+    task.durable.ui_history_count = commands.len;
+    task.durable.ui_history_next = commands.len;
+    try expectBashProcessGroups(&control, &.{3}, commands.len);
+
+    const record = &task.durable.ui_history[1].?;
+    record.answered_by = .user;
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{3}, commands.len);
+
+    for ([_]task_test_state.UiRecordState{ .denied, .denied_session }) |state| {
+        record.state = state;
+        control.bumpRevision();
+        try expectBashProcessGroups(&control, &.{ 1, 2 }, commands.len);
+    }
+    record.answered_by = .reviewer;
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{3}, commands.len);
+}
+
+test "Product view splits a pending approval group when review hands the request to the user" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    task.durable.permission_review_delegated = true;
+    try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"before\",\"name\":\"Bash\",\"input\":\"{}\"}}");
+    task.runtime.pending_ui_request_id = 1;
+    task.runtime.pending_ui_order = run.next_activity_order;
+    run.next_activity_order += 1;
+    const identity: task_test_attachment.PermissionReviewIdentity = .{
+        .task_id = task.durable.id,
+        .run_id = run.id,
+        .run_generation = run.generation,
+        .execution_generation = run.execution_generation,
+        .binding_epoch = task.durable.binding_epoch,
+        .workspace_epoch = task.durable.workspace_epoch,
+        .route_id = task.runtime.routeId(),
+        .request_id = task.runtime.pending_ui_request_id,
+        .policy_generation = 1,
+        .delegation_generation = task.runtime.permission_review.generation,
+    };
+    task.runtime.permission_review.phase = .reviewing;
+    task.runtime.permission_review.identity = identity;
+    try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"after\",\"name\":\"Bash\",\"input\":\"{}\"}}");
+    try expectBashProcessGroups(&control, &.{2}, 0);
+
+    const reviewing_revision = run.processRevision();
+    try std.testing.expect(control.task_runtime.finishPermissionReview(identity, .{ .cause = .reviewer_concern }));
+    try std.testing.expectEqual(@as(u64, 1), task.runtime.pending_ui_request_id);
+    try std.testing.expect(run.processRevision() > reviewing_revision);
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{ 1, 1 }, 0);
 }
 
 test "terminal process counts a tool without a result as unfinished" {

@@ -652,31 +652,6 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
     read("src/app/inbox_http_transport.zig"),
     /\.name = "Authorization", \.value = authorization/,
   );
-  // Inbox log lines format closed facts only: a request kind, an error
-  // name, a status code, a byte count. An error name, like a tag name, is
-  // an identifier fixed at compile time and carries no runtime data. A key,
-  // an address, a request key or message text cannot reach a log even by
-  // mistake.
-  let logs = 0;
-  for (const file of [
-    "src/product/inbox.zig",
-    "src/app/inbox_coordinator.zig",
-    "src/app/inbox_http_transport.zig",
-  ]) {
-    for (const call of read(file).matchAll(
-      /std\.log\.(?:scoped\(\.\w+\)\.)?\w+\("[^"]*",\s*\.\{([^}]*)\}\)/g,
-    )) {
-      logs += 1;
-      for (const argument of call[1].split(",").map((part) => part.trim()))
-        if (argument !== "")
-          assert.match(
-            argument,
-            /^(@tagName\(\w+\)|@errorName\(\w+\)|\w+\.status|body_len)$/,
-            `${file}: ${call[0]}`,
-          );
-    }
-  }
-  assert.ok(logs >= 3);
   // The Renderer never reaches the service itself.
   assert.doesNotMatch(
     read("frontend/src/features/inbox/MessageInbox.tsx"),
@@ -3638,8 +3613,54 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
-test("only Application adapts raw legacy fields into the logging sink", () => {
-  const owner = "src/app/logging.zig";
+function usesStandardLog(source) {
+  const code = source
+    .replace(/@"([A-Za-z_]\w*)"/gu, "$1")
+    .replace(/@import\s*\(\s*"std"\s*\)/gu, "std");
+  const name = /(?:@"[^"\n]+"|\b[A-Za-z_]\w*)/.source;
+  const members = [
+    ...code.matchAll(new RegExp(`(${name})\\s*\\.\\s*log\\b`, "gu")),
+  ];
+  if (!members.length) return false;
+  const bindings = [
+    ...code.matchAll(
+      new RegExp(`\\bconst\\s+(${name})\\s*=\\s*(${name})\\s*;`, "gu"),
+    ),
+  ];
+  const standard = new Set(["std"]);
+  // Zig declarations can refer to aliases declared later in the same file.
+  for (const parent of standard)
+    for (const [, alias, value] of bindings)
+      if (value === parent) standard.add(alias);
+  return members.some(([, receiver]) => standard.has(receiver));
+}
+
+test("product logging uses registered events", () => {
+  for (const file of zigFiles("src/"))
+    assert.equal(usesStandardLog(read(file)), false, file);
+});
+
+test("the logging guard rejects standard logging including aliases and other scopes", () => {
+  for (const source of [
+    'std.log.warn("x", .{});',
+    'const L = std.log; L.info("x", .{});',
+    "std.log.scoped(.updates)",
+    '@import("std").log',
+    'const standard = @import("std"); const L = standard.log; L.warn("x", .{});',
+    'std.@"log".warn("x", .{});',
+    'const L = S.@"log"; const S = @"std lib"; const @"std lib" = @import("std");',
+  ])
+    assert.equal(usesStandardLog(source), true, source);
+  for (const source of [
+    "logging.warn(event, fields);",
+    "rule.info();",
+    "std.log2(x)",
+    'const other = @import("other"); other.@"log"();',
+  ])
+    assert.equal(usesStandardLog(source), false, source);
+});
+
+test("only the typed logging contract submits fields to the sink", () => {
   const files = [...zigFiles("src/"), ...zigFiles("tests/")];
   for (const pattern of [
     /\bFields\s*\.\s*legacy\b|\.\s*legacy\s*\(/,
@@ -3647,7 +3668,7 @@ test("only Application adapts raw legacy fields into the logging sink", () => {
   ]) {
     assert.deepEqual(
       files.filter((file) => pattern.test(read(file))),
-      [owner],
+      [],
     );
   }
   assert.deepEqual(
@@ -3845,11 +3866,13 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
       "GetLastError",
       "GetLengthSid",
       "GetNamedPipeServerProcessId",
-      "GetTickCount64",
       "GetTokenInformation",
       "LocalFree",
       "MessageBoxW",
+      "OpenProcess",
       "OpenProcessToken",
+      "RegGetValueW",
+      "WaitForSingleObject",
       "ReadFile",
       "SetNamedPipeHandleState",
       "Sleep",
@@ -3862,6 +3885,10 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
       "CFRelease",
       "CFStringCreateWithCString",
       "CFUserNotificationDisplayNotice",
+      "CFURLCreateFromFileSystemRepresentation",
+      "CFBundleCopyInfoDictionaryForURL",
+      "CFDictionaryGetValue",
+      "CFEqual",
       "accept",
       "bind",
       "chmod",
@@ -4198,6 +4225,69 @@ test("system notification text is one closed vocabulary across Host and Renderer
   assert.doesNotMatch(presentation, /action_label|action_command/u);
   assert.doesNotMatch(presentation, /"[A-Z][a-z]+ [a-z]/u);
   assert.doesNotMatch(presentation, /Scheduled task|View task|MetaWork/u);
+});
+
+test("inbox, update, feedback and startup events expose only reviewed fields", () => {
+  const fields = {
+    "inbox.state_changed": "from to storage origin",
+    "inbox.request_rejected":
+      "request reason http_status http_request retry_after_s body_bytes client_request_key origin",
+    "inbox.event_discarded": "kind reason origin",
+    "inbox.cache_failed": "error action origin",
+    "update.check_finished":
+      "outcome error origin http_status http_request elapsed_ms latest_version",
+    "update.download_checked": "result http_status http_request origin",
+    "update.handed_off": "version outcome origin",
+    "update.install_finished": "stage result version origin http_status",
+    "update.receipt_version_mismatch":
+      "from_version to_version running_version",
+    "feedback.upload_finished":
+      "http_status http_request body_bytes outcome origin reason",
+    "feedback.archive_finished": "outcome origin reason",
+    "app.previous_exit_unclean": "fault report_bytes origin",
+    "app.fault_capture_unavailable": "origin reason",
+    "app.office_skill_unavailable": "error origin",
+  };
+  const seen = new Set();
+  for (const path of [
+    "src/product/inbox.zig",
+    "src/app/inbox_coordinator.zig",
+    "src/app/update_coordinator.zig",
+    "src/app/feedback_coordinator.zig",
+    "src/app.zig",
+  ]) {
+    for (const [, event, args] of read(path).matchAll(
+      /\.@"([a-z_.]+)",\s*\.\{([\s\S]*?)\}\);/gu,
+    )) {
+      if (!Object.hasOwn(fields, event)) continue;
+      seen.add(event);
+      const names = [...args.matchAll(/\.(?:@")?(\w+)"?\s*=(?![=>])/gu)].map(
+        (m) => m[1],
+      );
+      assert.deepEqual(names.sort(), fields[event].split(" ").sort(), event);
+      if (event === "inbox.request_rejected")
+        assert.match(
+          args,
+          /\.client_request_key = if \(self\.work == \.send\) self\.work\.send\.log_id else null,/u,
+        );
+      const checked = args
+        .replaceAll(
+          /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
+          "",
+        )
+        .replace(
+          ".from_version = log.Version.init(from_version.text.slice())",
+          "",
+        )
+        .replace(".running_version = log.Version.init(running)", "");
+      assert.doesNotMatch(
+        checked,
+        /\.slice\(|\b(?:literal|RendererText|Version|RequestId|InboxRequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|request_key|authorization|url|report_json)\b/u,
+        event,
+      );
+    }
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(fields).sort());
 });
 
 test("execution logging owners only emit classified failures, identifiers and measurements", () => {

@@ -70,7 +70,9 @@ fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     const core_version = log.literal(core.version);
     return log.Fields.init(.{
         .product_version = log.literal(identity.version),
-        .build_type = identity.artifact_kind,
+        .build_type = identity.build_kind,
+        .build_commit = log.BuildCommit.init(identity.commit),
+        .optimize = builtin.mode,
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
@@ -96,7 +98,7 @@ fn start(io: std.Io, process: log.Process, launch: Launch) void {
     engine.init(io, launch.directory, process, launch.session, startupHeader(process, launch.process_number)) catch return;
     engine.start() catch return;
     installed.store(true, .release);
-    record(.@"app.started", .{});
+    if (process != .launch) record(.@"app.started", .{});
 }
 
 fn osVersion(buffer: []u8) ?log.Version {
@@ -176,21 +178,4 @@ pub fn flush(until: std.Io.Clock.Timestamp) void {
 pub fn close(until: std.Io.Clock.Timestamp) void {
     if (!installed.swap(false, .acq_rel)) return;
     _ = engine.finish(until);
-}
-
-pub fn legacy(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
-    // Dependencies have their own logging contracts. Only product-owned
-    // call sites have been audited for the local support log.
-    if (scope != .metawork) return std.log.defaultLog(level, scope, format, args);
-    if (level == .debug or !installed.load(.acquire)) return;
-    var buffer: [log.max_line]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    const truncated = if (writer.print(format, args)) |_| false else |_| true;
-    const fields = log.Fields.legacy(writer.buffered(), truncated);
-    engine.sink().submitLegacy(switch (level) {
-        .err => .@"error",
-        .warn => .warn,
-        .info => .info,
-        .debug => unreachable,
-    }, &fields);
 }

@@ -4,10 +4,17 @@ import {
 } from "../../components/FileMenu.tsx";
 import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
-import { useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type {
   FilePreview,
   FilePreviewImage,
+  FilePreviewVideo,
   FileReferenceView,
 } from "../../bridge/contracts.ts";
 import {
@@ -27,6 +34,32 @@ export type FilePreviewViewState = {
   phase: "loading" | "settled";
   preview: FilePreview | null;
 };
+function PreviewedVideo({ video }: { video: FilePreviewVideo }) {
+  const { t } = useI18n();
+  const valid = useSyncExternalStore(video.subscribe, video.valid, video.valid);
+  const [failed, setFailed] = useState(false);
+  const player = useRef<HTMLVideoElement | null>(null);
+  const attach = useCallback((element: HTMLVideoElement | null) => {
+    if (!element) player.current?.pause();
+    player.current = element;
+  }, []);
+  return valid && !failed ? (
+    <video
+      className="task-panel-preview-video"
+      src={video.src}
+      ref={attach}
+      aria-label={t("video_preview.label")}
+      controls
+      playsInline
+      preload="metadata"
+      controlsList="nodownload noremoteplayback"
+      disablePictureInPicture
+      onError={() => setFailed(true)}
+    />
+  ) : (
+    <p role="status">{t("video_preview.failed")}</p>
+  );
+}
 function PreviewedImage({
   image,
   displayPath,
@@ -127,7 +160,7 @@ export function FilePreviewView({
       aria-live="polite"
       aria-busy={state.phase === "loading"}
     >
-      {markdown && ready && !state.preview?.image && (
+      {markdown && ready && !state.preview?.image && !state.preview?.video && (
         <Tabs.List
           className="task-panel-preview-modes"
           aria-label={t("file_preview.mode")}
@@ -167,6 +200,11 @@ export function FilePreviewView({
                 displayPath={state.selected.displayPath}
                 file={file}
                 onFailure={() => state.preview?.release?.()}
+              />
+            ) : state.preview.video ? (
+              <PreviewedVideo
+                key={state.preview.video.src}
+                video={state.preview.video}
               />
             ) : markdown ? (
               <>

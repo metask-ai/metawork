@@ -44,9 +44,14 @@ export type ReadingSubmission = WaitingInputView & {
 };
 
 export type ProcessSegment = RunProcess["segments"][number];
+type DeniedOperation = Pick<
+  UiRecord,
+  "runId" | "requestId" | "order" | "afterOutputCount"
+> & { toolName: string | null };
+
 export type RunReadingEntry =
   | { kind: "group"; identity: string; segment: ProcessSegment }
-  | { kind: "review"; identity: string; record: UiRecord }
+  | { kind: "permission-denied"; identity: string; toolName: string | null }
   | { kind: "pending"; identity: string }
   | {
       kind: "assistant";
@@ -103,10 +108,7 @@ function maxOrder(current: bigint, value: string | null | undefined) {
 export function hasVisibleFileChanges(
   changes: RunFileChanges | null | undefined,
 ): changes is RunFileChanges {
-  return (
-    !!changes &&
-    (changes.changes.length > 0 || changes.observation === "incomplete")
-  );
+  return (changes?.changes.length ?? 0) > 0;
 }
 
 function runPlan(
@@ -114,7 +116,7 @@ function runPlan(
   submissions: readonly ReadingSubmission[],
   local: readonly LocalReadingInput[],
   showRoot: boolean,
-  reviews: readonly UiRecord[],
+  denials: readonly DeniedOperation[],
   pendingOrder: string | null,
 ) {
   const presentation = deriveRunPresentation(run);
@@ -126,7 +128,7 @@ function runPlan(
     run.fileReferences?.media ?? [],
     local,
     run.process.segments,
-    reviews,
+    denials,
     pendingOrder,
   );
   const boundary = presentation.active
@@ -137,7 +139,7 @@ function runPlan(
           entry.kind === "image" ||
           entry.kind === "video" ||
           entry.kind === "group" ||
-          entry.kind === "review"
+          entry.kind === "permission-denied"
             ? index + 1
             : last,
         0,
@@ -154,12 +156,14 @@ function runPlan(
   return {
     run,
     presentation,
-    entries,
-    flow: foldProcessEntries(entries, run),
+    flow:
+      run.phase === "completed"
+        ? completedReadingFlow(entries, boundary, run.id)
+        : entries,
     showRoot,
     submissions,
     local,
-    reviews,
+    denials,
     pendingOrder,
   };
 }
@@ -168,58 +172,82 @@ export type ProcessFold = {
   kind: "fold";
   identity: string;
   entries: RunReadingEntry[];
-  count: number;
-  last: boolean;
 };
 
-export function foldProcessEntries(
+function completedReadingFlow(
   entries: RunReadingEntry[],
-  run: RunView,
+  endOfActivity: number,
+  runId: string,
 ): (RunReadingEntry | ProcessFold)[] {
-  if (run.phase !== "completed" || !run.process.segments.length) return entries;
-  const flow: (RunReadingEntry | ProcessFold)[] = [];
-  let fold: ProcessFold | undefined;
-  let lastFold: ProcessFold | undefined;
-  let beforeAnswer = true;
-  for (const entry of entries) {
-    if (
+  const answerIndex = entries.findIndex(
+    (entry) =>
       entry.kind === "assistant" &&
       entry.parts.some(
         (part) =>
           part.disposition === "final" || part.disposition === "partial",
-      )
-    )
-      beforeAnswer = false;
+      ),
+  );
+  let answer = entries[answerIndex];
+  const processEnd = answerIndex === -1 ? endOfActivity : answerIndex;
+  const fold: ProcessFold = {
+    kind: "fold",
+    identity: `fold:${runId}`,
+    entries: [],
+  };
+  const before: (RunReadingEntry | ProcessFold)[] = [];
+  const deliveries: RunReadingEntry[] = [];
+  const after: RunReadingEntry[] = [];
+  const collapseCommentary =
+    (answer?.kind === "assistant" && Boolean(answer.parts.at(-1)?.content)) ||
+    entries.some(
+      (entry, index) =>
+        entry.kind === "image" ||
+        entry.kind === "video" ||
+        (entry.kind === "files" && entry.outputs.length > 0) ||
+        (entry.kind === "group" && index < processEnd),
+    );
+
+  // The finished turn groups the work together without hiding user input or
+  // permission notices. Deliveries keep their preview identities as they move.
+  for (const [index, entry] of entries.entries()) {
     if (
-      beforeAnswer &&
-      (entry.kind === "group" ||
-        entry.kind === "assistant" ||
-        entry.kind === "review")
+      entry.kind === "image" ||
+      entry.kind === "video" ||
+      entry.kind === "files"
     ) {
-      if (!fold) {
-        fold = {
-          kind: "fold",
-          identity: "fold:" + entry.identity,
-          entries: [],
-          count: 0,
-          last: false,
-        };
-        flow.push(fold);
-        lastFold = fold;
+      deliveries.push(entry);
+    } else if (index < processEnd) {
+      if (
+        entry.kind === "group" ||
+        (entry.kind === "assistant" &&
+          collapseCommentary &&
+          entry.parts.some((part) => part.content.length > 0))
+      ) {
+        fold.entries.push(entry);
+      } else {
+        before.push(entry);
       }
-      fold.entries.push(entry);
-      if (entry.kind === "group")
-        fold.count += Object.values(entry.segment.tools).reduce(
-          (sum, n) => sum + n,
-          0,
-        );
-    } else {
-      fold = undefined;
-      flow.push(entry);
+    } else if (index !== answerIndex) {
+      after.push(entry);
     }
   }
-  if (lastFold) lastFold.last = true;
-  return flow;
+  if (answer?.kind === "assistant") {
+    const commentary = answer.parts.slice(0, -1);
+    if (
+      collapseCommentary &&
+      commentary.some((part) => part.content.length > 0)
+    ) {
+      fold.entries.push({
+        ...answer,
+        parts: commentary,
+        redacted: false,
+      });
+      answer = { ...answer, parts: answer.parts.slice(-1) };
+    }
+  }
+  if (fold.entries.length > 0) before.push(fold);
+  if (answer) before.push(answer);
+  return [...before, ...deliveries, ...after];
 }
 
 export type RunReadingPlan = ReturnType<typeof runPlan>;
@@ -249,7 +277,7 @@ function groupAtRun<T>(
   }
   return groups;
 }
-const noReviews: readonly UiRecord[] = [];
+const noDenials: readonly DeniedOperation[] = [];
 const noSubmissions: readonly ReadingSubmission[] = [];
 const noLocal: readonly LocalReadingInput[] = [];
 
@@ -345,12 +373,28 @@ export function deriveTaskReadingPlan(
     pending,
     (input) => input.anchor.anchorRunId ?? task.runs[0]?.id ?? null,
   );
-  const reviewsByRun = groupAtRun(
-    task.uiHistory ?? [],
+  const denialsByRun = groupAtRun(
+    (task.uiHistory ?? []).flatMap((record): DeniedOperation[] => {
+      if (
+        record.answeredBy !== "user" ||
+        (record.state !== "denied" && record.state !== "denied_session")
+      )
+        return [];
+      const { runId, requestId, order, afterOutputCount } = record;
+      return [
+        {
+          runId,
+          requestId,
+          order,
+          afterOutputCount,
+          toolName: record.permission?.toolName || null,
+        },
+      ];
+    }),
     (record) => record.runId,
   );
   const runs = task.runs.map((run) => {
-    const reviews = reviewsByRun.get(run.id) ?? noReviews;
+    const denials = denialsByRun.get(run.id) ?? noDenials;
     const pendingOrder =
       task.pendingUi?.runId === run.id ? task.pendingUi.order : null;
     const anchored = byRun.get(run.id) ?? noSubmissions;
@@ -364,7 +408,7 @@ export function deriveTaskReadingPlan(
       previous &&
       previous.showRoot === showRoot &&
       previous.pendingOrder === pendingOrder &&
-      sameMembers(previous.reviews, reviews, sameSnapshotValue) &&
+      sameMembers(previous.denials, denials, sameSnapshotValue) &&
       sameMembers(previous.submissions, anchored, sameSnapshotValue) &&
       sameMembers(previous.local, localInputs)
     )
@@ -374,7 +418,7 @@ export function deriveTaskReadingPlan(
       anchored,
       localInputs,
       showRoot,
-      reviews,
+      denials,
       pendingOrder,
     );
     cache?.set(run, next);
@@ -413,10 +457,11 @@ export function deriveRunReadingFlow(
   media: readonly FileReferenceView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
-  reviews: readonly UiRecord[] = [],
+  denials: readonly DeniedOperation[] = [],
   pendingOrder: string | null = null,
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
+  const toolSegments = segments.filter((segment) => segment.firstTool);
   const entries: RunReadingEntry[] = [];
   let start = 0,
     prefixMax = 0;
@@ -431,7 +476,7 @@ export function deriveRunReadingFlow(
       redacted: false,
     };
     if (
-      segments.length &&
+      toolSegments.length &&
       lastAssistant.parts.length > 1 &&
       lastAssistant.parts.at(-1)?.disposition !== "commentary"
     ) {
@@ -455,7 +500,7 @@ export function deriveRunReadingFlow(
     entry: RunReadingEntry;
   };
   const messages: Positioned[] = [
-    ...segments.map((segment, index) => ({
+    ...toolSegments.map((segment, index) => ({
       anchor: segment.afterOutputCount,
       order: BigInt(segment.firstOrder),
       localSequence: 0,
@@ -466,22 +511,22 @@ export function deriveRunReadingFlow(
         segment,
       },
     })),
-    ...reviews.map((record, index) => ({
-      // Pre-anchor receipts can still precede their following tool in the
+    ...denials.map((denial, index) => ({
+      // Pre-anchor denials can still precede their following tool in the
       // same output slot. Without a later group, keep them before the answer.
       anchor:
-        record.afterOutputCount ??
+        denial.afterOutputCount ??
         segments.find(
-          (segment) => BigInt(segment.firstOrder) > BigInt(record.order),
+          (segment) => BigInt(segment.firstOrder) > BigInt(denial.order),
         )?.afterOutputCount ??
         output.commentary.length,
-      order: BigInt(record.order),
+      order: BigInt(denial.order),
       localSequence: 0,
       index,
       entry: {
-        kind: "review" as const,
-        identity: runId + ":review:" + record.requestId,
-        record,
+        kind: "permission-denied" as const,
+        identity: runId + ":permission-denied:" + denial.requestId,
+        toolName: denial.toolName,
       },
     })),
     ...(pendingOrder === null

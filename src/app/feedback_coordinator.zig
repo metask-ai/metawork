@@ -3,6 +3,7 @@
 //! the request; a worker uploads or writes the archive, and the main thread
 //! answers the Renderer. Jobs never hold Product state.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const feedback = @import("metawork_product_feedback");
 const account_contract = @import("metawork_account_contract");
@@ -39,6 +40,50 @@ const Staged = struct {
 
 const State = enum { sent, too_large, rate_limited, rejected, unavailable, saved, cancelled, failed };
 
+const Reason = enum { invalid_request, busy, stopped, encoding, preparation, worker_start, dialog, invalid_path, attachments, archive, write_file, transport };
+
+const Result = struct {
+    state: State,
+    reason: ?Reason = null,
+    origin: ?log.Origin = null,
+    http_request: ?u64 = null,
+    http_status: ?u16 = null,
+    body_bytes: usize = 0,
+
+    fn failure(delivery: feedback.Delivery, reason: Reason, origin: log.Origin) Result {
+        return .{ .state = if (delivery == .upload) .unavailable else .failed, .reason = reason, .origin = origin };
+    }
+
+    fn record(self: Result, port: ?log.Sink, delivery: feedback.Delivery) void {
+        const sink = port orelse return;
+        const level: log.Level = switch (self.state) {
+            .sent, .saved, .cancelled => .info,
+            .rate_limited => .warn,
+            .unavailable => if (self.http_status != null) .warn else .@"error",
+            .rejected, .too_large, .failed => .@"error",
+        };
+        switch (delivery) {
+            .upload => {
+                sink.record(level, .@"feedback.upload_finished", .{
+                    .outcome = self.state,
+                    .reason = self.reason,
+                    .origin = self.origin,
+                    .http_request = self.http_request,
+                    .http_status = self.http_status,
+                    .body_bytes = self.body_bytes,
+                });
+            },
+            .archive => {
+                sink.record(level, .@"feedback.archive_finished", .{
+                    .outcome = self.state,
+                    .reason = self.reason,
+                    .origin = self.origin,
+                });
+            },
+        }
+    }
+};
+
 const Reply = struct {
     responder: native_sdk.bridge.AsyncResponder,
     bridge_id: [max_bridge_id_bytes]u8,
@@ -70,23 +115,28 @@ const Job = struct {
     principal: ?[]u8 = null,
     path: ?[]u8 = null,
     dialog: ?u64 = null,
+    dialog_handle: ?u64 = null,
     cancellation: std.atomic.Value(u32) = .init(0),
     wake_context: ?*anyopaque,
     wake_fn: *const fn (?*anyopaque) anyerror!void,
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
-    state: State = .failed,
+    result: Result = undefined,
     report_id: feedback.ReportId = .{},
+
+    fn spawn(self: *Job) std.Thread.SpawnError!std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
+    }
 
     fn run(self: *Job) void {
         defer {
             self.finished.store(true, .release);
             self.wake_fn(self.wake_context) catch {};
         }
-        switch (self.delivery) {
+        self.result = switch (self.delivery) {
             .upload => self.upload(),
             .archive => self.save(),
-        }
+        };
     }
 
     fn attachments(self: *Job) ![]feedback.Attachment {
@@ -95,9 +145,8 @@ const Job = struct {
         return result;
     }
 
-    fn upload(self: *Job) void {
-        self.state = .unavailable;
-        const list = self.attachments() catch return;
+    fn upload(self: *Job) Result {
+        const list = self.attachments() catch return .failure(.upload, .attachments, .internal);
         defer self.allocator.free(list);
         var boundary_bytes: [16]u8 = undefined;
         self.io.random(&boundary_bytes);
@@ -105,18 +154,25 @@ const Job = struct {
         const boundary_text = std.fmt.bufPrint(&boundary, "metawork-{x}", .{&boundary_bytes}) catch unreachable;
         var content_type: [80]u8 = undefined;
         const multipart = list.len != 0;
-        const body = if (multipart) feedback.multipart(self.allocator, boundary_text, self.report_json, list) catch return else self.report_json;
+        const body = if (multipart) feedback.multipart(self.allocator, boundary_text, self.report_json, list) catch return .failure(.upload, .encoding, .internal) else self.report_json;
         defer if (multipart) self.allocator.free(body);
         var output: [feedback.Limits.response_bytes]u8 = undefined;
+        var http_request: ?u64 = null;
         const response = self.transport.perform_fn(self.transport.context, .{
             .body = body,
             .content_type = if (multipart) std.fmt.bufPrint(&content_type, "multipart/form-data; boundary={s}", .{boundary_text}) catch unreachable else "application/json",
             .key = self.key,
             .authorization = self.authorization,
             .principal = self.principal,
-        }, &output, &self.cancellation) catch return;
+        }, &output, &self.cancellation, &http_request) catch |err| {
+            if (err == error.Cancelled) {
+                const stopping = self.cancellation.load(.acquire) != 0;
+                return .{ .state = .cancelled, .origin = if (stopping) .internal else .user, .reason = if (stopping) .stopped else .transport, .http_request = http_request };
+            }
+            return .{ .state = .unavailable, .origin = .unknown, .reason = .transport, .http_request = http_request };
+        };
         const answer = feedback.classify(self.allocator, response.status, output[0..@min(response.body_len, output.len)]);
-        self.state = switch (answer.outcome) {
+        const state: State = switch (answer.outcome) {
             .sent => .sent,
             .too_large => .too_large,
             .rate_limited => .rate_limited,
@@ -124,19 +180,25 @@ const Job = struct {
             .unavailable => .unavailable,
         };
         if (answer.id) |id| self.report_id = id;
-        if (answer.outcome != .sent)
-            std.log.scoped(.metawork).warn("feedback upload consumer=feedback status={d} body_bytes={d} outcome={s}", .{ response.status, body.len, @tagName(answer.outcome) });
+        return .{
+            .state = state,
+            .origin = if (state == .sent) null else .external_service,
+            .http_request = http_request,
+            .http_status = response.status,
+            .body_bytes = response.body_len,
+        };
     }
 
-    fn save(self: *Job) void {
-        self.state = .failed;
-        const path = self.path orelse return;
-        const list = self.attachments() catch return;
+    fn save(self: *Job) Result {
+        // Only a successful save dialog starts an archive worker.
+        const path = self.path.?;
+        const list = self.attachments() catch return .failure(.archive, .attachments, .internal);
         defer self.allocator.free(list);
-        const zip = feedback.archive(self.allocator, self.report_json, list) catch return;
+        const zip = feedback.archive(self.allocator, self.report_json, list) catch return .failure(.archive, .archive, .internal);
         defer self.allocator.free(zip);
-        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = zip }) catch return;
-        self.state = .saved;
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = zip }) catch |err|
+            return .failure(.archive, .write_file, log.storageFailureOrigin(err));
+        return .{ .state = .saved };
     }
 
     fn destroy(self: *Job) void {
@@ -162,6 +224,7 @@ const Job = struct {
 };
 
 pub const Coordinator = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     transport: http.Transport,
@@ -176,6 +239,7 @@ pub const Coordinator = struct {
     dialog_completion: control_ports.NativeDialog.Completion = undefined,
     next_dialog: u64 = 1,
     stopped: bool = false,
+    spawn_worker: *const fn (*Job) std.Thread.SpawnError!std.Thread = Job.spawn,
 
     fn assertMain(self: *const Coordinator) void {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
@@ -224,56 +288,62 @@ pub const Coordinator = struct {
         return null;
     }
 
-    /// Accepts the request and answers it later through `responder`; false
-    /// means the request itself was invalid and nothing was taken.
+    /// Returns true once this owner has answered or taken responsibility for the reply.
     pub fn submit(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: feedback.Submission) bool {
         self.assertMain();
-        if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return false;
+        if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return false else null;
-        const crash = if (request.crash) self.crash orelse return false else null;
+        const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
+        const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
-        } else {
-            reply.send(if (request.delivery == .upload) .unavailable else .failed, null);
-            return true;
-        };
-        if (self.stopped) {
-            reply.send(if (request.delivery == .upload) .unavailable else .failed, null);
-            return true;
-        }
+        } else return self.failNow(reply, request.delivery, .busy);
+        if (self.stopped) return self.failNow(reply, request.delivery, .stopped);
         const report_json = feedback.encodeReport(self.allocator, .{
             .kind = request.kind,
             .description = request.description,
             .environment = self.environment,
             .model = request.model,
             .diagnostics = if (crash != null) .{ .source = .crash } else request.diagnostics,
-        }) catch |err| return err == error.OutOfMemory and self.failNow(reply, request.delivery);
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => self.failNow(reply, request.delivery, .encoding),
+            error.InvalidReport => self.reject(responder, bridge_id, request.delivery),
+        };
         const job = self.prepare(reply, request, report_json, transcript, crash) catch {
             self.allocator.free(report_json);
-            return self.failNow(reply, request.delivery);
+            return self.failNow(reply, request.delivery, .preparation);
         };
         slot.* = job;
         switch (request.delivery) {
-            .upload => self.start(job),
+            .upload => self.start(slot),
             .archive => {
                 const operation = self.next_dialog;
                 self.next_dialog += 1;
                 job.dialog = operation;
                 self.dialog_completion = .{ .context = self, .result_fn = dialogResult };
-                _ = self.host.request_dialog_fn(self.host.context, operation, 0, .{ .save = .{ .default_name = "metawork-feedback.zip" } }, &self.dialog_completion) catch {
-                    job.dialog = null;
-                    self.finish(slot, .failed);
+                const handle = self.host.request_dialog_fn(self.host.context, operation, 0, .{ .save = .{ .default_name = "metawork-feedback.zip" } }, &self.dialog_completion) catch |err| {
+                    if (slot.* == job and job.dialog == operation)
+                        self.finish(slot, .failure(.archive, .dialog, if (err == error.OutOfMemory) .internal else .environment), true);
+                    return true;
                 };
+                if (slot.* == job and job.dialog == operation) job.dialog_handle = handle;
             },
         }
         return true;
     }
 
-    fn failNow(self: *Coordinator, reply: Reply, delivery: feedback.Delivery) bool {
-        _ = self;
-        reply.send(if (delivery == .upload) .unavailable else .failed, null);
+    fn reject(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, delivery: feedback.Delivery) bool {
+        const result: Result = .{ .state = .rejected, .reason = .invalid_request, .origin = .internal };
+        result.record(self.log_sink, delivery);
+        responder.fail(bridge_id, .handler_failed, "Feedback was not sent") catch {};
+        return true;
+    }
+
+    fn failNow(self: *Coordinator, reply: Reply, delivery: feedback.Delivery, reason: Reason) bool {
+        const result = Result.failure(delivery, reason, .internal);
+        result.record(self.log_sink, delivery);
+        reply.send(result.state, null);
         return true;
     }
 
@@ -312,9 +382,10 @@ pub const Coordinator = struct {
         try job.files.append(self.allocator, .{ .name = name, .bytes = copy });
     }
 
-    fn start(self: *Coordinator, job: *Job) void {
-        job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch {
-            for (&self.jobs) |*slot| if (slot.* == job) self.finish(slot, if (job.delivery == .upload) .unavailable else .failed);
+    fn start(self: *Coordinator, slot: *?*Job) void {
+        const job = slot.*.?;
+        job.thread = self.spawn_worker(job) catch {
+            self.finish(slot, .failure(job.delivery, .worker_start, .internal), true);
             return;
         };
         self.reconcileTimer();
@@ -326,26 +397,33 @@ pub const Coordinator = struct {
             const job = slot.* orelse continue;
             if (job.dialog != operation) continue;
             job.dialog = null;
+            job.dialog_handle = null;
             switch (result) {
                 .files => |files| {
                     const path = std.mem.sliceTo(files.paths, '\n');
-                    if (self.stopped or files.count != 1 or path.len == 0) return self.finish(slot, .failed);
-                    job.path = self.allocator.dupe(u8, path) catch return self.finish(slot, .failed);
-                    self.start(job);
+                    if (self.stopped) return self.finish(slot, .failure(.archive, .stopped, .internal), true);
+                    if (files.count != 1 or !std.fs.path.isAbsolute(path) or
+                        std.mem.indexOfScalar(u8, path, 0) != null or files.paths.len > path.len + 1)
+                        return self.finish(slot, .failure(.archive, .invalid_path, .environment), true);
+                    job.path = self.allocator.dupe(u8, path) catch return self.finish(slot, .failure(.archive, .preparation, .internal), true);
+                    self.start(slot);
                 },
-                .cancelled => self.finish(slot, .cancelled),
-                .button, .failed => self.finish(slot, .failed),
+                .cancelled => self.finish(slot, .{ .state = .cancelled, .reason = if (self.stopped) .stopped else null, .origin = if (self.stopped) .internal else .user }, true),
+                .button, .failed => self.finish(slot, .failure(.archive, .dialog, .environment), true),
             }
             return;
         }
     }
 
-    fn finish(self: *Coordinator, slot: *?*Job, state: State) void {
+    fn finish(self: *Coordinator, slot: *?*Job, result: Result, answer: bool) void {
         const job = slot.* orelse return;
-        job.reply.send(state, null);
-        job.destroy();
         slot.* = null;
-        self.reconcileTimer();
+        defer job.destroy();
+        result.record(self.log_sink, job.delivery);
+        if (answer) {
+            const state = if (job.delivery == .upload and result.state == .cancelled) State.unavailable else result.state;
+            job.reply.send(state, if (state == .sent) job.report_id.slice() else null);
+        }
     }
 
     pub fn drain(self: *Coordinator) void {
@@ -355,9 +433,7 @@ pub const Coordinator = struct {
             if (job.thread == null or !job.finished.load(.acquire)) continue;
             job.thread.?.join();
             job.thread = null;
-            job.reply.send(job.state, if (job.state == .sent) job.report_id.slice() else null);
-            job.destroy();
-            slot.* = null;
+            self.finish(slot, job.result, true);
         }
         self.reconcileTimer();
     }
@@ -380,15 +456,14 @@ pub const Coordinator = struct {
         if (self.stopped) return;
         self.stopped = true;
         self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
-        for (self.jobs) |slot| if (slot) |job| {
+        for (&self.jobs) |*slot| if (slot.*) |job| {
             job.cancellation.store(1, .release);
-            if (job.dialog) |handle| self.host.cancel_dialog_fn(self.host.context, handle);
+            if (job.dialog_handle) |handle| self.host.cancel_dialog_fn(self.host.context, handle);
         };
         for (&self.jobs) |*slot| if (slot.*) |job| {
             if (job.thread) |thread| thread.join();
             job.thread = null;
-            job.destroy();
-            slot.* = null;
+            self.finish(slot, if (job.dialog != null) .{ .state = .cancelled, .reason = .stopped, .origin = .internal } else job.result, false);
         };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
@@ -409,6 +484,13 @@ const TestHarness = struct {
     key: [64]u8 = undefined,
     key_len: usize = 0,
     authorized: bool = false,
+    upload_status: u16 = 201,
+    upload_error: ?http.Error = null,
+    dialog_error: ?anyerror = null,
+    dialog_operation: u64 = 0,
+    completion: ?*const control_ports.NativeDialog.Completion = null,
+    responses: usize = 0,
+    cancel_immediately: bool = false,
 
     fn responder(self: *TestHarness) native_sdk.bridge.AsyncResponder {
         return .{ .context = self, .source = .{}, .respond_fn = respond };
@@ -418,14 +500,17 @@ const TestHarness = struct {
         const self: *TestHarness = @ptrCast(@alignCast(context));
         @memcpy(self.response[0..response.len], response);
         self.response_len = response.len;
+        self.responses += 1;
     }
 
     fn transport(self: *TestHarness) http.Transport {
         return .{ .context = self, .perform_fn = perform };
     }
 
-    fn perform(context: *anyopaque, upload: http.Upload, output: []u8, _: *const std.atomic.Value(u32)) http.Error!http.Response {
+    fn perform(context: *anyopaque, upload: http.Upload, output: []u8, _: *const std.atomic.Value(u32), http_request: *?u64) http.Error!http.Response {
         const self: *TestHarness = @ptrCast(@alignCast(context));
+        http_request.* = 71;
+        if (self.upload_error) |err| return err;
         @memcpy(self.body[0..upload.body.len], upload.body);
         self.body_len = upload.body.len;
         @memcpy(self.content_type[0..upload.content_type.len], upload.content_type);
@@ -435,16 +520,26 @@ const TestHarness = struct {
         self.authorized = upload.authorization != null;
         const answer = "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}";
         @memcpy(output[0..answer.len], answer);
-        return .{ .status = 201, .body_len = answer.len };
+        return .{ .status = self.upload_status, .body_len = answer.len };
     }
 
     fn wake(_: ?*anyopaque) anyerror!void {}
     fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
     fn cancelTimer(_: ?*anyopaque, _: u64) anyerror!void {}
-    fn dialog(_: ?*anyopaque, _: u64, _: u64, _: control_ports.NativeDialog.Options, _: *const control_ports.NativeDialog.Completion) anyerror!u64 {
-        return error.UnsupportedService;
+    fn dialog(context: ?*anyopaque, operation: u64, _: u64, _: control_ports.NativeDialog.Options, completion: *const control_ports.NativeDialog.Completion) anyerror!u64 {
+        const self: *TestHarness = @ptrCast(@alignCast(context.?));
+        if (self.dialog_error) |err| return err;
+        self.completion = completion;
+        self.dialog_operation = operation;
+        return operation + 100;
     }
-    fn cancelDialog(_: ?*anyopaque, _: u64) void {}
+    fn answerDialog(self: *TestHarness, result: control_ports.NativeDialog.Result) void {
+        self.completion.?.result_fn(self.completion.?.context, self.dialog_operation, result);
+    }
+    fn cancelDialog(context: ?*anyopaque, handle: u64) void {
+        const self: *TestHarness = @ptrCast(@alignCast(context.?));
+        if (self.cancel_immediately) self.completion.?.result_fn(self.completion.?.context, handle - 100, .cancelled);
+    }
     fn mainThread(_: ?*anyopaque) bool {
         return true;
     }
@@ -456,7 +551,7 @@ const TestHarness = struct {
             .transport = self.transport(),
             .environment = .{ .version = "0.3.2", .build = "development", .os = "macos", .os_version = "26.1", .arch = "aarch64", .agentcore_version = "0.18.0", .abi_revision = 30 },
             .credentials = null,
-            .host = .{ .context = null, .wake_fn = wake, .start_timer_fn = timer, .cancel_timer_fn = cancelTimer, .request_dialog_fn = dialog, .cancel_dialog_fn = cancelDialog, .on_main_thread_fn = mainThread },
+            .host = .{ .context = self, .wake_fn = wake, .start_timer_fn = timer, .cancel_timer_fn = cancelTimer, .request_dialog_fn = dialog, .cancel_dialog_fn = cancelDialog, .on_main_thread_fn = mainThread },
         };
     }
 };
@@ -490,6 +585,24 @@ test "feedback upload sends the closed report under the caller's key and answers
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "{\"requestId\":\"7\",\"state\":\"sent\",\"reportId\":\"FB-20261203-TESTTEST\"}") != null);
 }
 
+test "feedback upload rejection logs response size and omits private content" {
+    var records: log.testing.Records = .{};
+    var harness: TestHarness = .{ .upload_status = 429 };
+    var coordinator = harness.coordinator();
+    coordinator.log_sink = records.sink();
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
+        .delivery = .upload,
+        .request_id = 1,
+        .kind = .bug,
+        .description = "private-log-sentinel",
+        .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
+    }));
+    settle(&coordinator);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"feedback.upload_finished", .warn, .{ .http_request = 71, .http_status = 429, .body_bytes = @as(usize, "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}".len), .outcome = "rate_limited", .origin = "external_service" });
+}
+
 test "feedback uploads a staged transcript as the only session file" {
     var harness: TestHarness = .{};
     var coordinator = harness.coordinator();
@@ -508,10 +621,10 @@ test "feedback uploads a staged transcript as the only session file" {
         .key = key,
         .transcript_bytes = first.len,
     };
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     request.key = "9f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
     request.transcript_bytes = first.len + second.len;
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-2", request));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     request.key = key;
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     settle(&coordinator);
@@ -530,9 +643,11 @@ test "feedback uploads a staged transcript as the only session file" {
 
 test "feedback refuses a crash report when this launch holds no crash record" {
     var harness: TestHarness = .{};
+    var records: log.testing.Records = .{};
     var coordinator = harness.coordinator();
+    coordinator.log_sink = records.sink();
     defer coordinator.shutdown();
-    try std.testing.expect(!coordinator.submit(harness.responder(), "bridge-3", .{
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-3", .{
         .delivery = .upload,
         .request_id = 9,
         .kind = .@"error",
@@ -540,4 +655,229 @@ test "feedback refuses a crash report when this launch holds no crash record" {
         .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
         .crash = true,
     }));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "internal" });
+}
+
+fn submission(delivery: feedback.Delivery) feedback.Submission {
+    return .{ .delivery = delivery, .request_id = 7, .kind = .bug, .description = "private-log-sentinel", .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607" };
+}
+
+test "feedback submit records each direct refusal once for either delivery" {
+    const Case = enum { stopped, busy, invalid_report, encoding, preparation };
+    for (std.enums.values(feedback.Delivery)) |delivery| {
+        for (std.enums.values(Case)) |case| {
+            var harness: TestHarness = .{};
+            var records: log.testing.Records = .{};
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var coordinator = harness.coordinator();
+            defer coordinator.shutdown();
+            var request = submission(delivery);
+            switch (case) {
+                .stopped => coordinator.shutdown(),
+                .busy => for (0..max_jobs) |_| {
+                    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.archive)));
+                },
+                .invalid_report => request.description = "",
+                .encoding => {
+                    failing.fail_index = 0;
+                    coordinator.allocator = failing.allocator();
+                },
+                .preparation => {
+                    // Fail the first allocation after the report has been encoded.
+                    const report = try feedback.encodeReport(failing.allocator(), .{ .kind = request.kind, .description = request.description, .environment = coordinator.environment });
+                    failing.allocator().free(report);
+                    failing.fail_index = failing.alloc_index * 2;
+                    coordinator.allocator = failing.allocator();
+                },
+            }
+            coordinator.log_sink = records.sink();
+            const accepted = coordinator.submit(harness.responder(), "bridge", request);
+            coordinator.drain();
+            try std.testing.expect(accepted);
+            try std.testing.expectEqual(1, harness.responses);
+            if (case == .invalid_report) try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
+            try std.testing.expectEqual(1, records.count);
+            const reason: Reason = if (case == .invalid_report) .invalid_request else std.meta.stringToEnum(Reason, @tagName(case)).?;
+            const expected = .{
+                .outcome = if (case == .invalid_report) State.rejected else if (delivery == .upload) State.unavailable else State.failed,
+                .reason = reason,
+                .origin = log.Origin.internal,
+            };
+            try records.expect(0, if (delivery == .upload) .@"feedback.upload_finished" else .@"feedback.archive_finished", .@"error", expected);
+        }
+    }
+}
+
+test "feedback archives record one result for each dialog, encoding and file outcome" {
+    const Case = enum { dialog_request, dialog_failed, button, cancelled, empty_path, relative_path, multiple_paths, copy_path, attachments, archive, write_file, saved };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ directory, "private-log-sentinel.zip" });
+    defer std.testing.allocator.free(path);
+    const missing = try std.fs.path.join(std.testing.allocator, &.{ directory, "missing", "private-log-sentinel.zip" });
+    defer std.testing.allocator.free(missing);
+    for (std.enums.values(Case)) |case| {
+        var harness: TestHarness = .{ .dialog_error = if (case == .dialog_request) error.UnsupportedService else null };
+        var records: log.testing.Records = .{};
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var coordinator = harness.coordinator();
+        coordinator.log_sink = records.sink();
+        coordinator.allocator = failing.allocator();
+        defer coordinator.shutdown();
+        var request = submission(.archive);
+        const transcript = "private-log-sentinel";
+        request.transcript_bytes = coordinator.stage(request.key, 0, transcript).?;
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+        if (case != .dialog_request) {
+            // The selected path, attachment list and ZIP are allocated in order.
+            switch (case) {
+                .copy_path => failing.fail_index = failing.alloc_index,
+                .attachments => failing.fail_index = failing.alloc_index + 1,
+                .archive => failing.fail_index = failing.alloc_index + 2,
+                else => {},
+            }
+            harness.answerDialog(switch (case) {
+                .cancelled => .cancelled,
+                .dialog_failed => .failed,
+                .button => .{ .button = .primary },
+                .empty_path => .{ .files = .{ .count = 1, .paths = "" } },
+                .relative_path => .{ .files = .{ .count = 1, .paths = "relative.zip" } },
+                .multiple_paths => .{ .files = .{ .count = 2, .paths = path } },
+                else => .{ .files = .{ .count = 1, .paths = if (case == .write_file) missing else path } },
+            });
+            harness.answerDialog(.failed);
+            settle(&coordinator);
+        }
+        coordinator.shutdown();
+        try std.testing.expectEqual(1, records.count);
+        try std.testing.expectEqual(1, harness.responses);
+        const state: State = switch (case) {
+            .saved => .saved,
+            .cancelled => .cancelled,
+            else => .failed,
+        };
+        const reason: ?Reason = switch (case) {
+            .saved, .cancelled => null,
+            .dialog_request, .dialog_failed, .button => .dialog,
+            .empty_path, .relative_path, .multiple_paths => .invalid_path,
+            .copy_path => .preparation,
+            .attachments => .attachments,
+            .archive => .archive,
+            .write_file => .write_file,
+        };
+        const origin: ?log.Origin = switch (case) {
+            .saved => null,
+            .cancelled => .user,
+            .copy_path, .attachments, .archive => .internal,
+            else => .environment,
+        };
+        try records.expect(0, .@"feedback.archive_finished", if (state == .failed) .@"error" else .info, .{ .outcome = state, .reason = reason, .origin = origin });
+        if (case == .saved) try tmp.dir.access(std.testing.io, "private-log-sentinel.zip", .{});
+    }
+}
+
+test "feedback shutdown settles each pending dialog once with or without a synchronous callback" {
+    for ([_]bool{ false, true }) |immediate| {
+        var records: log.testing.Records = .{};
+        var harness: TestHarness = .{ .cancel_immediately = immediate };
+        var coordinator = harness.coordinator();
+        coordinator.log_sink = records.sink();
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.archive)));
+        coordinator.shutdown();
+        harness.answerDialog(.cancelled);
+        coordinator.drain();
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"feedback.archive_finished", .info, .{ .outcome = "cancelled", .origin = "internal", .reason = "stopped" });
+    }
+}
+
+test "feedback upload records the response or transport outcome once even when shutdown joins the worker" {
+    const Case = struct { status: u16 = 201, err: ?http.Error = null, state: State, level: log.Level, origin: ?log.Origin };
+    for ([_]Case{
+        .{ .state = .sent, .level = .info, .origin = null },
+        .{ .status = 503, .state = .unavailable, .level = .warn, .origin = .external_service },
+        .{ .status = 400, .state = .rejected, .level = .@"error", .origin = .external_service },
+        .{ .err = error.Network, .state = .unavailable, .level = .@"error", .origin = .unknown },
+        .{ .err = error.Timeout, .state = .unavailable, .level = .@"error", .origin = .unknown },
+        .{ .err = error.Cancelled, .state = .cancelled, .level = .info, .origin = .user },
+    }) |case| {
+        var records: log.testing.Records = .{};
+        var harness: TestHarness = .{ .upload_status = case.status, .upload_error = case.err };
+        var coordinator = harness.coordinator();
+        coordinator.log_sink = records.sink();
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+        if (case.state == .cancelled) {
+            settle(&coordinator);
+            try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"unavailable\"") != null);
+        }
+        coordinator.shutdown();
+        coordinator.drain();
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"feedback.upload_finished", case.level, .{
+            .outcome = case.state,
+            .origin = case.origin,
+            .reason = @as(?Reason, if (case.err != null) .transport else null),
+            .http_status = @as(?u16, if (case.err == null) case.status else null),
+            .http_request = 71,
+        });
+    }
+}
+
+test "feedback upload transport failure links to the real HTTP failure" {
+    const execution = @import("metawork_http_transport");
+    var engine: execution.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var detail: log.testing.Records = .{ .only = .@"http.request_failed" };
+    engine.log_sink = detail.sink();
+    // Saturate the regular lane so this request is refused before networking.
+    engine.active[0] = execution.Engine.request_limit;
+    defer engine.active[0] = 0;
+    var adapter: http.Adapter = .{ .http = &engine };
+    var records: log.testing.Records = .{};
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.transport = adapter.transport();
+    coordinator.log_sink = records.sink();
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expectEqual(1, detail.count);
+    const diagnostic = try std.json.parseFromSlice(struct { http_request: u64 }, std.testing.allocator, detail.entries[0].fields.json(), .{ .ignore_unknown_fields = true });
+    defer diagnostic.deinit();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .outcome = "unavailable", .reason = "transport", .origin = "unknown", .http_status = null, .body_bytes = 0, .http_request = diagnostic.value.http_request });
+}
+
+test "feedback worker launch failure records one result and releases its slot" {
+    const FailingWorker = struct {
+        fn spawn(_: *Job) std.Thread.SpawnError!std.Thread {
+            return error.SystemResources;
+        }
+    };
+    for (std.enums.values(feedback.Delivery)) |delivery| {
+        var records: log.testing.Records = .{};
+        var harness: TestHarness = .{};
+        var coordinator = harness.coordinator();
+        coordinator.log_sink = records.sink();
+        coordinator.spawn_worker = FailingWorker.spawn;
+        defer coordinator.shutdown();
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(delivery)));
+        if (delivery == .archive) {
+            const path = if (@import("builtin").os.tag == .windows) "C:\\feedback.zip" else "/feedback.zip";
+            harness.answerDialog(.{ .files = .{ .paths = path, .count = 1 } });
+        }
+        coordinator.drain();
+        try std.testing.expectEqual(1, records.count);
+        try std.testing.expectEqual(1, harness.responses);
+        try std.testing.expectEqual(null, coordinator.jobs[0]);
+        try records.expect(0, if (delivery == .upload) .@"feedback.upload_finished" else .@"feedback.archive_finished", .@"error", .{
+            .outcome = if (delivery == .upload) State.unavailable else State.failed,
+            .reason = "worker_start",
+            .origin = "internal",
+        });
+    }
 }

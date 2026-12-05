@@ -5,6 +5,7 @@ import {
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { Icon } from "../../components/ui/Icon.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import { fileName } from "./FileCard.tsx";
 import {
@@ -20,6 +21,8 @@ type Props = {
   openable?: boolean;
   load: FilePreviewLoader;
   describe?: FileDescriber;
+  thumbnail?: boolean;
+  onOpen?: (opener: HTMLButtonElement) => void;
 };
 
 /** A video of the reply: one the Host generated, or one that was delivered. */
@@ -40,7 +43,10 @@ function ReplyVideoContent({
   openable,
   load,
   describe,
+  thumbnail = false,
+  onOpen,
 }: Props) {
+  const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
   const [playable, setPlayable] = useState(false);
@@ -78,18 +84,46 @@ function ReplyVideoContent({
       role="group"
       aria-label={fileName(displayPath)}
       // The player's own controls take the focus once there are any.
-      tabIndex={near && playable ? -1 : 0}
-      className="reply-video focus-ring"
+      tabIndex={thumbnail ? undefined : near && playable ? -1 : 0}
+      className={
+        thumbnail
+          ? "reply-video reply-video-thumbnail"
+          : "reply-video focus-ring"
+      }
       {...trigger}
     >
-      {near && (
-        <VideoPlayer
-          key={identity}
-          identity={identity}
-          load={load}
-          onPlayable={setPlayable}
-          onNotInline={() => setNotInline(identity)}
-        />
+      {thumbnail ? (
+        <button
+          type="button"
+          className="reply-video-thumbnail-open focus-ring"
+          aria-label={t("file_preview.open", { path: displayPath })}
+          onClick={(event) => onOpen?.(event.currentTarget)}
+          disabled={!onOpen}
+        >
+          {near && (
+            <VideoPlayer
+              key={identity}
+              identity={identity}
+              load={load}
+              onPlayable={setPlayable}
+              onNotInline={() => setNotInline(identity)}
+              thumbnail
+            />
+          )}
+          <span className="reply-video-play-mark">
+            <Icon name="play" />
+          </span>
+        </button>
+      ) : (
+        near && (
+          <VideoPlayer
+            key={identity}
+            identity={identity}
+            load={load}
+            onPlayable={setPlayable}
+            onNotInline={() => setNotInline(identity)}
+          />
+        )
       )}
     </div>
   );
@@ -100,11 +134,13 @@ function VideoPlayer({
   load,
   onPlayable,
   onNotInline,
+  thumbnail = false,
 }: {
   identity: string;
   load: FilePreviewLoader;
   onPlayable: (playable: boolean) => void;
   onNotInline: () => void;
+  thumbnail?: boolean;
 }) {
   const { t } = useI18n();
   const [resource, setResource] = useState<FilePreviewVideo | null>(null);
@@ -167,9 +203,10 @@ function VideoPlayer({
           ref={attach}
           src={resource.src}
           aria-label={t("video_preview.label")}
-          controls
+          controls={!thumbnail}
+          aria-hidden={thumbnail || undefined}
           playsInline
-          preload="auto"
+          preload={thumbnail ? "metadata" : "auto"}
           disablePictureInPicture
           controlsList="nodownload noremoteplayback"
           hidden={!decoded}

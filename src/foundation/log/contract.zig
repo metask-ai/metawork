@@ -4,13 +4,12 @@ const http = @import("metawork_http_contract");
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
 pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox };
-pub const Process = enum { ui, execution, renderer };
+pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
 
 // All on-disk event names are registered here.
 pub const Event = enum {
-    @"legacy.metawork",
     @"log.header",
     @"log.dropped",
     @"renderer.error",
@@ -21,6 +20,20 @@ pub const Event = enum {
     @"bridge.wake_schedule_failed",
     @"workspace.open_failed",
     @"app.started",
+    @"inbox.state_changed",
+    @"inbox.request_rejected",
+    @"inbox.cache_failed",
+    @"inbox.event_discarded",
+    @"update.check_finished",
+    @"update.download_checked",
+    @"update.handed_off",
+    @"update.install_finished",
+    @"update.receipt_version_mismatch",
+    @"app.previous_exit_unclean",
+    @"app.fault_capture_unavailable",
+    @"app.office_skill_unavailable",
+    @"feedback.upload_finished",
+    @"feedback.archive_finished",
     @"account.state_changed",
     @"account.attempt_finished",
     @"account.credential_rejected",
@@ -71,6 +84,8 @@ pub const Event = enum {
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",
+    @"app.launch_result",
+    @"app.instance_switch",
     @"app.tray_command",
     @"app.window_created",
     @"app.window_closed",
@@ -221,6 +236,25 @@ fn lowerHex(value: []const u8) bool {
     for (value) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
     return true;
 }
+
+/// A send attempt's diagnostic identity. Generate it independently of the
+/// caller's idempotency key, which is only for the service.
+pub const InboxRequestId = struct {
+    uuid: [16]u8,
+
+    pub fn generate(io: std.Io) InboxRequestId {
+        var id: InboxRequestId = undefined;
+        io.random(&id.uuid);
+        id.uuid[6] = (id.uuid[6] & 0x0f) | 0x40;
+        id.uuid[8] = (id.uuid[8] & 0x3f) | 0x80;
+        return id;
+    }
+
+    fn text(self: InboxRequestId) [36]u8 {
+        const hex = std.fmt.bytesToHex(self.uuid, .lower);
+        return (hex[0..8] ++ "-" ++ hex[8..12] ++ "-" ++ hex[12..16] ++ "-" ++ hex[16..20] ++ "-" ++ hex[20..32]).*;
+    }
+};
 
 pub const OpaqueId = struct {
     value: CheckedText,
@@ -382,24 +416,13 @@ pub const Fields = struct {
     bytes: [max_line - 256]u8 = undefined,
     len: usize,
 
-    pub fn init(values: anytype) Fields {
-        return encode(values, false);
-    }
-
-    /// The sole untyped ingress, for Application's audited std.log adapter.
-    pub fn legacy(message: []const u8, was_truncated: bool) Fields {
-        return encode(.{ .message = Legacy{ .value = message } }, was_truncated);
-    }
-
     pub fn json(self: *const Fields) []const u8 {
         return self.bytes[0..self.len];
     }
 
-    const Legacy = struct { value: []const u8 };
-
-    fn encode(values: anytype, was_truncated: bool) Fields {
+    pub fn init(values: anytype) Fields {
         var result: Fields = .{ .len = 0 };
-        if (result.render(values, max_line, was_truncated)) return result;
+        if (result.render(values, max_line, false)) return result;
         // Cap all strings at the largest length that fits. Only the longest
         // values shrink, even if two fields tie or contain JSON escapes.
         var low: usize = 0;
@@ -441,11 +464,11 @@ pub const Fields = struct {
             .error_set => try writeText(stream, @errorName(value), cap),
             .optional => if (value) |present| try writeValue(stream, present, cap, truncated) else try stream.write(null),
             .@"struct" => {
-                if (T == Legacy) return writeText(stream, value.value, cap);
                 if (T == RendererText) {
                     truncated.* = truncated.* or value.truncated;
                     return writeText(stream, value.value.bytes(), cap);
                 }
+                if (T == InboxRequestId) return writeText(stream, &value.text(), cap);
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
                 if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
@@ -473,6 +496,20 @@ pub const Fields = struct {
         try stream.write(value[0..n]);
     }
 };
+
+pub fn httpFailureOrigin(cause: http.Cause, phase: http.Phase) ?Origin {
+    return switch (cause) {
+        .dns_failed, .connect_failed, .tls_failed => .environment,
+        .deadline_exceeded => switch (phase) {
+            .resolve, .connect => .environment,
+            .admission, .send, .head, .body, .complete => .unknown,
+        },
+        .invalid_response => .external_service,
+        .response_too_large, .write_failed, .read_failed => .unknown,
+        .invalid_request, .out_of_memory, .resource_limit => .internal,
+        .cancelled => null,
+    };
+}
 
 pub fn storageFailureOrigin(err: anyerror) Origin {
     return switch (err) {
@@ -579,10 +616,6 @@ pub const Sink = struct {
     emit_log_fn: *const fn (*anyopaque, Level, Event, *const Fields) void,
     include_debug: bool = false,
 
-    pub fn submitLegacy(self: Sink, level: Level, fields: *const Fields) void {
-        self.emit_log_fn(self.context, level, .@"legacy.metawork", fields);
-    }
-
     pub fn record(self: Sink, level: Level, comptime event: Event, values: anytype) void {
         if (level == .debug and !self.include_debug) return;
         self.emit_log_fn(self.context, level, event, &Fields.init(values));
@@ -673,6 +706,18 @@ test "failure origin is a closed set of JSON enum names" {
         try std.testing.expectEqualStrings(name, parsed.value.origin);
     }
     try std.testing.expect(std.meta.stringToEnum(Origin, "other") == null);
+}
+
+test "generated inbox log IDs serialize as lowercase UUIDv4" {
+    const id = InboxRequestId.generate(std.testing.io);
+    const text = id.text();
+    for (text, 0..) |c, i| switch (i) {
+        8, 13, 18, 23 => try std.testing.expectEqual('-', c),
+        14 => try std.testing.expectEqual('4', c),
+        19 => try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", c) != null),
+        else => try std.testing.expect(lowerHex(&.{c})),
+    };
+    try std.testing.expectEqualStrings("{\"id\":\"" ++ text ++ "\"}", Fields.init(.{ .id = id }).json());
 }
 
 test "MCP server IDs require the owner prefix and twenty lowercase hex digits" {

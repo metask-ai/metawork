@@ -173,8 +173,7 @@ function resolveTaskPanelTab(
   manifest?: readonly RunManifest[],
 ): TaskPanelTab | null {
   if (!task || tab.taskId !== task.id) return null;
-  if (tab.kind === "outputs")
-    return task.conversationOutputs?.length ? tab : null;
+  if (tab.kind === "outputs") return task.conversationOutputs ? tab : null;
   if (tab.kind === "workspace")
     return task.workspaceId === tab.workspaceId ? tab : null;
   const run = task.runs.find((candidate) => candidate.id === tab.runId);

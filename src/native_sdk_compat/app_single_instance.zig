@@ -28,16 +28,17 @@ const Platform = switch (builtin.os.tag) {
             _: []const u8,
             _: []const u8,
             _: []u8,
+            _: Deadline,
         ) !usize {
             return error.Unavailable;
         }
-        pub fn reportFailure(_: Failure) void {}
+        pub fn reportFailure(_: Failure, _: bool) void {}
     },
 };
 
 pub const lock_file_name = ".metawork-instance.lock";
 pub const max_transport_request_bytes: usize = 64 * 1024;
-pub const max_transport_response_bytes: usize = 64;
+pub const max_transport_response_bytes: usize = 256;
 
 pub const ForwardError = std.mem.Allocator.Error || error{
     InvalidFrame,
@@ -53,6 +54,11 @@ pub const ForwardError = std.mem.Allocator.Error || error{
 
 pub const Failure = enum {
     startup_failed,
+    legacy,
+    development_occupied,
+    after_exit_timeout,
+    interaction_required,
+    invalid_target,
     incompatible,
     primary_unresponsive,
     rejected,
@@ -69,14 +75,42 @@ pub const failure_messages = struct {
         "MetaWork is already running and rejected this launch request.";
 };
 
-pub fn failureMessage(failure: Failure) [:0]const u8 {
+pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
+    if (chinese) return switch (failure) {
+        .invalid_target => "只能切换到已安装的 MetaWork。请先退出正在运行的版本，再打开此版本。",
+        .interaction_required => "切换版本需要在主窗口中确认。",
+        .legacy => "另一个较旧版本的 MetaWork 正在运行。请先从托盘退出它，再打开这个版本。",
+        .after_exit_timeout => "旧版本还没有退出。请退出旧版本，再打开 MetaWork。",
+        .development_occupied => "请先退出正在运行的 MetaWork，再启动开发版。",
+        .startup_failed => "MetaWork 启动失败。请重试，或查看应用日志。",
+        .primary_unresponsive => "正在运行的 MetaWork 没有响应。请返回该窗口，或退出后重试。",
+        .rejected => "正在运行的 MetaWork 拒绝了此次启动。请先退出该版本，再重试。",
+        .incompatible => "正在运行的 MetaWork 协议不兼容。请先退出该版本。",
+    };
     return switch (failure) {
+        .invalid_target => "Only an installed MetaWork can be a switch target. Quit the running app before opening this build.",
+        .interaction_required => "Switching versions requires confirmation in the main window.",
+        .legacy => "An older version of MetaWork is running. Quit it from the tray before opening this version.",
+        .after_exit_timeout => "The previous version has not exited. Quit it before opening MetaWork again.",
+        .development_occupied => "Quit the running MetaWork before starting the development build.",
         .startup_failed => failure_messages.startup_failed,
         .incompatible => failure_messages.incompatible,
         .primary_unresponsive => failure_messages.primary_unresponsive,
         .rejected => failure_messages.rejected,
     };
 }
+
+pub const Deadline = struct {
+    io: std.Io,
+    end: std.Io.Clock.Timestamp,
+
+    pub fn init(io: std.Io) Deadline {
+        return .{ .io = io, .end = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(3000) }) };
+    }
+    pub fn remaining(self: Deadline) u32 {
+        return @intCast(std.math.clamp(self.end.durationFromNow(self.io).raw.toMilliseconds(), 0, 3000));
+    }
+};
 
 pub const Handler = struct {
     state: *anyopaque,
@@ -118,12 +152,14 @@ pub fn tryAcquireLease(io: std.Io, canonical_data_root: []const u8) !LeaseResult
 }
 
 pub const Server = Platform.Server;
+pub const platform = Platform;
 
 pub fn forward(
     allocator: std.mem.Allocator,
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
+    deadline: Deadline,
 ) ForwardError!usize {
     if (request.len == 0 or request.len > max_transport_request_bytes or
         response.len < max_transport_response_bytes)
@@ -133,11 +169,12 @@ pub fn forward(
         canonical_data_root,
         request,
         response[0..max_transport_response_bytes],
+        deadline,
     );
 }
 
-pub fn reportFailure(failure: Failure) void {
-    Platform.reportFailure(failure);
+pub fn reportFailure(failure: Failure, chinese: bool) void {
+    Platform.reportFailure(failure, chinese);
 }
 
 fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
@@ -179,15 +216,15 @@ fn privateFilePermissions() std.Io.File.Permissions {
 test "fixed failure categories distinguish startup from an existing primary" {
     try std.testing.expectEqualStrings(
         failure_messages.startup_failed,
-        failureMessage(.startup_failed),
+        failureMessage(.startup_failed, false),
     );
     try std.testing.expectEqualStrings(
         failure_messages.primary_unresponsive,
-        failureMessage(.primary_unresponsive),
+        failureMessage(.primary_unresponsive, false),
     );
     try std.testing.expect(std.mem.indexOf(
         u8,
-        failureMessage(.startup_failed),
+        failureMessage(.startup_failed, false),
         "already running",
     ) == null);
 }
@@ -240,6 +277,7 @@ test "local transport forwards one bounded frame to the primary" {
         root,
         request,
         &response,
+        .init(std.testing.io),
     );
     try std.testing.expectEqualStrings(request, response[0..response_len]);
 }

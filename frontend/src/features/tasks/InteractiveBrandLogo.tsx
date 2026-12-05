@@ -83,10 +83,16 @@ export function InteractiveBrandLogo() {
       const distance = pointer ? Math.hypot(dx, dy) : Infinity;
       const near = distance < 100;
       const pull = near ? Math.min(1, (100 - distance) / 45) : 0;
-      const tx = Math.max(-10, Math.min(10, dx * 0.2 * pull));
-      const ty = Math.max(-10, Math.min(10, dy * 0.2 * pull));
+      const tx =
+        pressed || pokeAnimation
+          ? 0
+          : Math.max(-10, Math.min(10, dx * 0.2 * pull));
+      const ty =
+        pressed || pokeAnimation
+          ? 0
+          : Math.max(-10, Math.min(10, dy * 0.2 * pull));
       const contact = near && Math.abs(dx - x) < 29 && Math.abs(dy - y) < 29;
-      const targetDent = contact ? 10 : 0;
+      const targetDent = contact && !pressed && !pokeAnimation ? 10 : 0;
       if (contact) drawField(dx - x + 28, dy - y + 28);
       // Higher damping while following; released body makes two small swings.
       const damping = near ? 23 : 11;
@@ -109,7 +115,7 @@ export function InteractiveBrandLogo() {
       ) {
         frame = requestAnimationFrame(tick);
       } else {
-        if (!near && !pressed) reset();
+        if (!near && !pressed && !pokeAnimation) reset();
         else frame = previous = 0;
       }
     };
@@ -135,59 +141,59 @@ export function InteractiveBrandLogo() {
       pointer = null;
       start();
     };
+    const restTransform = "translateY(0) scale(1) rotate(0deg)";
+    const pressedTransform = "translateY(13px) scale(1.25, 0.52) rotate(0deg)";
+    const springFrames = (from: string): Keyframe[] => [
+      {
+        transform: from,
+        offset: 0,
+        easing: "cubic-bezier(0.12, 0.7, 0.25, 1)",
+      },
+      {
+        transform: "translateY(-24px) scale(0.93, 1.1) rotate(0deg)",
+        offset: 0.28,
+        easing: "cubic-bezier(0.45, 0, 0.75, 0.45)",
+      },
+      {
+        transform: "translateY(4px) scale(1.1, 0.86) rotate(0deg)",
+        offset: 0.56,
+        easing: "cubic-bezier(0.16, 0.7, 0.3, 1)",
+      },
+      {
+        transform: "translateY(-6px) scale(0.98, 1.04) rotate(0deg)",
+        offset: 0.75,
+        easing: "cubic-bezier(0.45, 0, 0.75, 0.45)",
+      },
+      {
+        transform: "translateY(1px) scale(1.02, 0.97) rotate(0deg)",
+        offset: 0.9,
+        easing: "ease-out",
+      },
+      { transform: restTransform, offset: 1 },
+    ];
     const poke = (released = false) => {
       const body = pokeBody.current;
       if (!body || motion.matches) return;
-      const from = released
-        ? window.getComputedStyle(body).transform
-        : "translateY(0) scale(1) rotate(0deg)";
+      const from = window.getComputedStyle(body).transform;
       pokeAnimation?.cancel();
       const animation = body.animate(
         released
-          ? [
-              { transform: from, offset: 0 },
-              {
-                transform: "translateY(-7px) scale(0.94, 1.1) rotate(-5deg)",
-                offset: 0.3,
-              },
-              {
-                transform: "translateY(1px) scale(1.04, 0.97) rotate(3deg)",
-                offset: 0.6,
-              },
-              {
-                transform: "translateY(-1px) scale(0.99, 1.02) rotate(-1deg)",
-                offset: 0.8,
-              },
-              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 1 },
-            ]
+          ? springFrames(from)
           : [
-              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 0 },
-              {
-                transform: "translateY(8px) scale(1.22, 0.65) rotate(0deg)",
-                offset: 0.14,
-              },
-              {
-                transform: "translateY(-7px) scale(0.94, 1.1) rotate(-5deg)",
-                offset: 0.38,
-              },
-              {
-                transform: "translateY(1px) scale(1.04, 0.97) rotate(3deg)",
-                offset: 0.62,
-              },
-              {
-                transform: "translateY(-1px) scale(0.99, 1.02) rotate(-1deg)",
-                offset: 0.8,
-              },
-              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 1 },
+              { transform: from, offset: 0, easing: "ease-out" },
+              ...springFrames(pressedTransform).map((keyframe) => ({
+                ...keyframe,
+                offset: 0.14 + Number(keyframe.offset) * 0.86,
+              })),
             ],
-        {
-          duration: released ? 620 : 720,
-          easing: "cubic-bezier(0.22, 0.8, 0.35, 1)",
-        },
+        { duration: released ? 720 : 840, easing: "linear" },
       );
       pokeAnimation = animation;
       animation.onfinish = animation.oncancel = () => {
-        if (pokeAnimation === animation) pokeAnimation = null;
+        if (pokeAnimation === animation) {
+          pokeAnimation = null;
+          start();
+        }
       };
     };
     const press = (event: PointerEvent) => {
@@ -205,12 +211,10 @@ export function InteractiveBrandLogo() {
       pressedPointer = event.pointerId;
       skipPointerClick = false;
       pokeAnimation = body.animate(
-        [
-          { transform: from },
-          { transform: "translateY(8px) scale(1.22, 0.65) rotate(0deg)" },
-        ],
+        [{ transform: from }, { transform: pressedTransform }],
         { duration: 110, easing: "ease-out", fill: "forwards" },
       );
+      start();
     };
     const release = (event: PointerEvent) => {
       if (!pressed || event.pointerId !== pressedPointer) return;

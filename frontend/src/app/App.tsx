@@ -258,7 +258,6 @@ import type {
   FileTarget,
   FileChangeDiffResult,
   FileChangeView,
-  RunFileChanges,
   ApprovalMode,
   WorkbenchSnapshot,
   UiResponsePayload,
@@ -359,7 +358,6 @@ type FileChangeDiffUiState =
 type FileChangesIdentity = {
   taskId: string;
   runId: string;
-  observation: RunFileChanges["observation"];
   changes: FileChangeView[];
   sessionGeneration: number;
   diffs: Record<string, FileChangeDiffUiState>;
@@ -1442,7 +1440,6 @@ export default function App() {
       kind: "open",
       taskId,
       runId,
-      observation: recorded.observation,
       changes,
       sessionGeneration,
       focus,
@@ -1520,7 +1517,6 @@ export default function App() {
       );
       return {
         ...current,
-        observation: recorded.observation,
         changes,
         diffs,
       };
@@ -1538,7 +1534,7 @@ export default function App() {
     panelWorkspace,
   );
   function showConversationOutputs(opener: HTMLButtonElement) {
-    if (!panelTask?.conversationOutputs?.length) return;
+    if (!panelTask?.conversationOutputs) return;
     const tab = createTaskPanelOutputsTab(panelTask.id);
     taskPanelOpeners.current.set(tab.tabId, opener);
     taskPanel.selectTarget({ kind: "outputs", taskId: panelTask.id });
@@ -2812,9 +2808,17 @@ export default function App() {
       dismissTaskPanel(false);
     window.requestAnimationFrame(focusPendingRequest);
   }
-  function toggleRightPanel(_opener: HTMLButtonElement) {
+  function toggleRightPanel(opener: HTMLButtonElement) {
     if (rightPanelOpen) {
       dismissTaskPanel(false);
+      return;
+    }
+    if (
+      taskPanel.target.kind === "empty" &&
+      panelTask?.conversationOutputs &&
+      snapshot.capabilities.typedOutputs
+    ) {
+      showConversationOutputs(opener);
       return;
     }
     setRightPanelOpen(true);
@@ -6379,7 +6383,7 @@ export default function App() {
       onToggleRightPanel={toggleRightPanel}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
-        !settingsOpen && !inboxOpen && rightPanelOpen ? (
+        !settingsOpen && !inboxOpen ? (
           <TaskPanel
             title={panelTitle}
             fileTreeOpen={fileTreeOpen}
@@ -6416,7 +6420,6 @@ export default function App() {
             }
             onSelectTab={taskPanel.selectTab}
             onCloseTab={closeTaskPanelTab}
-            onClose={dismissTaskPanel}
           >
             {taskPanel.waitingForRun ? (
               <p role="status" aria-busy="true">
@@ -6457,8 +6460,12 @@ export default function App() {
             ) : panelTarget.kind === "outputs" &&
               panelTask?.conversationOutputs ? (
               <div className="task-panel-review">
+                {panelTask.conversationOutputs.length === 0 && (
+                  <p className="task-panel-empty">{t("outputs.empty")}</p>
+                )}
                 <RunOutputs
                   outputs={panelTask.conversationOutputs}
+                  loadPreview={loadFilePreview}
                   taskId={panelTask.id}
                   disabled={bridgeUnavailable}
                   onPreview={
@@ -6472,7 +6479,6 @@ export default function App() {
             ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
               <FileChangesView
                 key={`${fileChanges.taskId}:${fileChanges.runId}`}
-                observation={fileChanges.observation}
                 changes={fileChanges.changes}
                 diffs={fileChanges.diffs}
                 expandedFiles={activePanelView?.expandedFiles ?? {}}
@@ -7099,7 +7105,9 @@ export default function App() {
                 responseDisabled={bridgeUnavailable}
                 fileChangesEnabled={snapshot.capabilities.typedFileChanges}
                 outputsEnabled={snapshot.capabilities.typedOutputs}
-                onShowOutputs={showConversationOutputs}
+                onShowOutputs={(taskId, opener) => {
+                  if (panelTask?.id === taskId) showConversationOutputs(opener);
+                }}
                 onPrepareRetry={prepareRetry}
                 onRetryInput={(taskId, operationId) =>
                   void actOnFailedInput(taskId, operationId, false)

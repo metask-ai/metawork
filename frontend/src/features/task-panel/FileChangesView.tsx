@@ -4,7 +4,6 @@ import type {
   FileChangeDiffResult,
   FileChangeView,
   FileActionState,
-  RunFileChanges,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -441,7 +440,6 @@ function RecordedFileSection({
 }
 
 export function FileChangesView({
-  observation,
   changes,
   diffs,
   expandedFiles,
@@ -453,7 +451,6 @@ export function FileChangesView({
   onLoad,
   onRegister,
 }: {
-  observation: RunFileChanges["observation"];
   changes: FileChangeView[];
   diffs: Record<string, FileChangeDiffViewState>;
   expandedFiles: Record<string, boolean>;
@@ -506,12 +503,6 @@ export function FileChangesView({
       aria-label={t("file_changes.review")}
       onScroll={(event) => onScrollTopChange(event.currentTarget.scrollTop)}
     >
-      {observation === "incomplete" && (
-        <div className="task-panel-review-warning" role="status">
-          <Icon name="warning" />
-          {t("file_changes.incomplete_notice")}
-        </div>
-      )}
       <div className="task-panel-review-document">
         {groups.map((group, index) => (
           <RecordedFileSection

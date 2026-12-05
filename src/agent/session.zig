@@ -2748,10 +2748,7 @@ pub const Session = struct {
         var diagnostic = emptyOwnedBytes();
         defer releaseOwned(self.agent_runtime.api, &diagnostic);
         const code = self.agent_runtime.api.sessionControl().describe()(self.raw, &encoded, &diagnostic);
-        if (code == wire.STATUS_BUSY and encoded.ptr == null and encoded.len == 0) {
-            std.log.scoped(.metawork).debug("agent.run_health_confirmation session_id={d} run_id={d} result=busy_unconfirmed", .{ self.id, self.active_run_id });
-            return;
-        }
+        if (code == wire.STATUS_BUSY and encoded.ptr == null and encoded.len == 0) return;
         if (code != wire.STATUS_OK) {
             self.state = .poisoned;
             return;

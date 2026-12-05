@@ -43,7 +43,7 @@ test("submission anchors interleave ordinary input without fragmenting adjacent 
   assert.deepEqual(readingOrder(out, [input("1", 0)]), ["user:1", [0, 1, 2]]);
 });
 
-test("approval keeps its own output slot when commentary follows before the next tool", () => {
+test("a denied operation keeps its output slot before later commentary and tools", () => {
   const out = output({
     commentary: ["Before approval", "Before Bash"],
     responseKind: "final",
@@ -56,8 +56,8 @@ test("approval keeps its own output slot when commentary follows before the next
     [],
     [],
     [],
-    [{ firstOrder: "2", afterOutputCount: 2 }],
-    [{ requestId: "1", order: "1", afterOutputCount: 1 }],
+    [{ firstOrder: "2", afterOutputCount: 2, firstTool: { kind: "bash" } }],
+    [{ requestId: "1", order: "1", afterOutputCount: 1, toolName: "Write" }],
   );
   assert.deepEqual(
     flow.map((entry) =>
@@ -65,7 +65,13 @@ test("approval keeps its own output slot when commentary follows before the next
         ? entry.parts.map((part) => part.content)
         : entry.kind,
     ),
-    [["Before approval"], "review", ["Before Bash"], "group", ["Done"]],
+    [
+      ["Before approval"],
+      "permission-denied",
+      ["Before Bash"],
+      "group",
+      ["Done"],
+    ],
   );
 });
 
@@ -347,9 +353,9 @@ test("generated media follows its assistant text in streaming and terminal Runs"
     assert.deepEqual(
       flowLabels(
         deriveTaskReadingPlan({ runs: [run], inputSubmissions: [] }).runs[0]
-          .entries,
+          .flow,
       ),
-      [[0, 1], "image:picture", "video:clip", "supplement", "user:1"],
+      ["fold", [1], "image:picture", "video:clip", "supplement", "user:1"],
     );
   }
 });
@@ -417,10 +423,10 @@ test("terminal supplements precede trailing messages and missing anchor pages ca
   });
   assert.equal(full.runs[1].showRoot, false);
   assert.deepEqual(
-    full.runs[0].entries.map((entry) => entry.kind),
+    full.runs[0].flow.map((entry) => entry.kind),
     ["assistant", "supplement", "submission"],
   );
-  assert.equal(full.runs[0].entries.at(-1).identity, "submission:continue");
+  assert.equal(full.runs[0].flow.at(-1).identity, "submission:continue");
 });
 
 test("legacy images follow Run text and precede details and old or new continuation messages", () => {
@@ -451,9 +457,9 @@ test("legacy images follow Run text and precede details and old or new continuat
       runs: [previous, next],
       inputSubmissions: [],
     });
-    assert.deepEqual(flowLabels(plan.runs[0].entries), [
-      [0],
+    assert.deepEqual(flowLabels(plan.runs[0].flow), [
       "user:1",
+      "fold",
       [1],
       "image:old-a",
       "image:old-b",
@@ -461,7 +467,7 @@ test("legacy images follow Run text and precede details and old or new continuat
       "submission",
     ]);
     assert.deepEqual(
-      plan.runs[0].entries
+      plan.runs[0].flow
         .filter((entry) => entry.kind === "image")
         .map((entry) => entry.identity),
       ["7:image:old-a", "7:image:old-b"],
@@ -481,14 +487,14 @@ test("legacy image-only Runs place the image and details before trailing input",
       }),
     ],
   });
-  assert.deepEqual(flowLabels(plan.runs[0].entries), [
+  assert.deepEqual(flowLabels(plan.runs[0].flow), [
     "image:old",
     "supplement",
     "user:1",
   ]);
 });
 
-test("a user interjection stays visible between two completed process folds", () => {
+test("a user interjection stays visible before the single completed fold", () => {
   const r = projectedRun("7", {
     output: output({
       commentary: ["Checking", "Resuming"],
@@ -515,16 +521,8 @@ test("a user interjection stays visible between two completed process folds", ()
     .runs[0];
   assert.deepEqual(
     flow.map((entry) => entry.kind),
-    ["fold", "input", "fold", "assistant", "supplement"],
+    ["input", "fold", "assistant", "supplement"],
   );
-  assert.deepEqual(
-    flow
-      .filter((entry) => entry.kind === "fold")
-      .map(({ count, last }) => ({ count, last })),
-    [
-      { count: 1, last: false },
-      { count: 1, last: true },
-    ],
-  );
-  assert.equal(flow[3].parts[0].content, "Ready");
+  assert.deepEqual(flowLabels(flow[1].entries), [[0], "group", [1], "group"]);
+  assert.equal(flow[2].parts[0].content, "Ready");
 });

@@ -57,7 +57,6 @@ import type {
   RunOutcome,
   RunView,
   TaskView,
-  UiRecord,
   UiResponsePayload,
 } from "../../bridge/contracts.ts";
 import {
@@ -510,34 +509,6 @@ function TaskInput({
     </>
   );
 }
-function PermissionReviewRecord({ record }: { record: UiRecord }) {
-  const { t } = useI18n();
-  return (
-    <details className="projection-note">
-      <summary>
-        {t(
-          record.answeredBy === "reviewer"
-            ? "approval.answered_by_reviewer"
-            : record.answeredBy === "user"
-              ? "approval.manual_history"
-              : record.review
-                ? "approval.review_history"
-                : "approval.history",
-        )}
-        {record.permission?.toolName && <> · {record.permission.toolName}</>} ·{" "}
-        {t(`ui.state.${record.state}`)}
-      </summary>
-      <p>
-        {record.review?.reason ??
-          record.reviewReason ??
-          (record.review?.cause
-            ? t(`approval.handoff.${record.review.cause}`)
-            : null)}
-      </p>
-    </details>
-  );
-}
-
 type TaskContentProps = {
   /** Opens a feedback report; the Task's session may go along. */
   onReport?: (request: FeedbackRequest) => void;
@@ -571,7 +542,6 @@ type TaskContentProps = {
   responseDisabled: boolean;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
-  onShowOutputs?: (opener: HTMLButtonElement) => void;
   webLink: MarkdownWebLink;
   onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
@@ -619,6 +589,7 @@ type TaskContentProps = {
     path: string,
     opener: HTMLButtonElement,
   ) => void;
+  onShowOutputs?: (taskId: string, opener: HTMLButtonElement) => void;
   onReviewFileChanges: (
     taskId: string,
     runId: string,
@@ -682,11 +653,11 @@ export function TaskContent({
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
+  const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
-  const onShowOutputs = useEventCallback(onShowOutputsProp);
   const report = useEventCallback(
     onReport && task
       ? (request: FeedbackRequest) => onReport({ ...request, task })
@@ -978,11 +949,6 @@ export function TaskContent({
     ],
   );
 
-  const firstOutputRunId =
-    task?.conversationOutputs?.reduce<bigint | null>((first, output) => {
-      const id = BigInt(output.runId);
-      return first === null || id < first ? id : first;
-    }, null) ?? null;
   const hasExcludedCompactHistory =
     task?.compacts.some(
       (compact) => compact.conversationCoverage === "excluded",
@@ -1392,9 +1358,6 @@ export function TaskContent({
               isCurrent={isCurrent}
               latestCopyable={run.id === latestCopyableId}
               latestInput={run.id === latestInputId}
-              hasOutputs={
-                firstOutputRunId !== null && BigInt(run.id) >= firstOutputRunId
-              }
               pendingUi={
                 isCurrent &&
                 task.pendingUi &&
@@ -1424,11 +1387,12 @@ export function TaskContent({
               responseDisabled={responseDisabled}
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
+              outputsCount={task.conversationOutputs?.length ?? 0}
+              onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
               webLink={webLink}
               workspaceIdentity={workspaceIdentity}
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-              onShowOutputs={onShowOutputs}
               onPrepareRetry={onPrepareRetry}
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
@@ -1481,11 +1445,11 @@ type RunExchangeProps = Pick<
   | "responseDisabled"
   | "fileChangesEnabled"
   | "outputsEnabled"
+  | "onShowOutputs"
   | "webLink"
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
-  | "onShowOutputs"
   | "onPrepareRetry"
   | "onRetryInput"
   | "onDiscardInputRetry"
@@ -1501,11 +1465,11 @@ type RunExchangeProps = Pick<
   | "snapshotReceivedAt"
 > & {
   taskId: string;
+  outputsCount: number;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestCopyable: boolean;
   latestInput: boolean;
-  hasOutputs: boolean;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
@@ -1530,11 +1494,12 @@ const RunExchange = memo(function RunExchange({
   responseDisabled,
   fileChangesEnabled,
   outputsEnabled,
+  outputsCount,
+  onShowOutputs,
   webLink,
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
-  onShowOutputs,
   onPrepareRetry,
   onRetryInput,
   onDiscardInputRetry,
@@ -1551,7 +1516,6 @@ const RunExchange = memo(function RunExchange({
   isCurrent,
   latestCopyable,
   latestInput,
-  hasOutputs,
   pendingUi,
   reviewingPermission,
   retryDisabled,
@@ -1569,7 +1533,7 @@ const RunExchange = memo(function RunExchange({
   nowUnixMs,
   followDeferredOutput,
 }: RunExchangeProps) {
-  const { run, presentation, entries: readingFlow, showRoot } = plan;
+  const { run, presentation, flow: readingFlow, showRoot } = plan;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -1627,18 +1591,17 @@ const RunExchange = memo(function RunExchange({
     : -1;
   const visibleChanges =
     fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
-      ? run.fileChanges
+      ? run.fileChanges.changes
       : null;
   const changeFoldId =
-    plan.flow.find((entry) => entry.kind === "fold" && entry.last)?.identity ??
-    plan.flow.find((entry) => entry.kind === "fold")?.identity ??
+    readingFlow.find((entry) => entry.kind === "fold")?.identity ??
     `run-changes:${run.id}`;
-  const hasChangeFold = plan.flow.some(
+  const hasChangeFold = readingFlow.some(
     (entry) => entry.identity === changeFoldId,
   );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
-      fileChanges={visibleChanges}
+      changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
@@ -1656,28 +1619,30 @@ const RunExchange = memo(function RunExchange({
       else if (entry.kind !== "video" && entry.kind !== "files") break;
     }
   }
+  const lastDeliveryEntry = [...readingFlow]
+    .reverse()
+    .find(
+      (entry) =>
+        (entry.kind === "files" && entry.outputs.length > 0) ||
+        entry.kind === "image" ||
+        entry.kind === "video",
+    )?.identity;
   const outputsEntry = outputsEnabled &&
-    !readingFlow.some(
-      (entry) => entry.kind === "files" && entry.outputs.length > 0,
-    ) &&
-    !presentation.active &&
-    onShowOutputs &&
-    hasOutputs && (
-      <Button
+    outputsCount > 0 &&
+    run.outputs.length > 0 &&
+    onShowOutputs && (
+      <button
         type="button"
-        variant="ghost"
-        size="sm"
-        className="run-outputs-entry"
-        onClick={(event) => onShowOutputs(event.currentTarget)}
+        className="run-outputs-link focus-ring"
+        disabled={!synchronized || responseDisabled}
+        onClick={(event) => onShowOutputs(taskId, event.currentTarget)}
       >
-        <Icon name="folder-open" />
-        {t("outputs.view")}
+        <span>{t("outputs.view_all", { count: outputsCount })}</span>
         <Icon name="chevron-right" />
-      </Button>
+      </button>
     );
   const responseFooter = (
     <>
-      {outputsEntry}
       <MessageInfoBar
         role="assistant"
         time={finishedTime}
@@ -1750,14 +1715,13 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
-  const segments = run.process.segments;
-  let current: RunView["process"]["segments"][number] | undefined;
-  let lastToolGroup: typeof current;
-  for (const segment of segments) {
-    if (segment.runningCount) current = segment;
-    if (segment.firstTool) lastToolGroup = segment;
+  let runningTool: RunView["process"]["segments"][number]["running"] = null;
+  for (const segment of run.process.segments) {
+    if (segment.running) runningTool = segment.running;
   }
-  const live = run.process.thinkingLive;
+  const hasNarration =
+    run.output.commentary.some((text) => text.trim().length > 0) ||
+    run.output.provisional.trim().length > 0;
   const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
@@ -1766,16 +1730,16 @@ const RunExchange = memo(function RunExchange({
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
-      {presentation.active &&
-        ((!current && !live) || !synchronized || requestingStop) && (
-          <RunStage
-            presentation={presentation}
-            synchronized={synchronized}
-            requestingStop={requestingStop}
-            reviewingPermission={reviewingPermission}
-          />
-        )}
-      {!responseInfoAt && outputsEntry}
+      {presentation.active && (
+        <RunStage
+          presentation={presentation}
+          synchronized={synchronized}
+          requestingStop={requestingStop}
+          reviewingPermission={reviewingPermission}
+          hasNarration={hasNarration}
+          runningTool={runningTool}
+        />
+      )}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -1885,26 +1849,17 @@ const RunExchange = memo(function RunExchange({
           >
             <Icon name="chevron" />
             <strong>
-              {t(entry.last ? "process.complete" : "process.process")}
+              {t(
+                run.phase === "completed"
+                  ? "process.complete"
+                  : "file_changes.title",
+              )}
             </strong>
-            {entry.last && run.elapsedMs != null && (
+            {run.phase === "completed" && run.elapsedMs != null && (
               <small>
                 {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
               </small>
             )}
-            {(hasChangeFold || entry.identity !== changeFoldId) && (
-              <small>
-                {t(entry.count === 1 ? "process.step" : "process.steps", {
-                  n: entry.count,
-                })}
-              </small>
-            )}
-            {entry.identity === changeFoldId &&
-              visibleChanges?.observation === "incomplete" && (
-                <small className="text-(--ui-content-warning)">
-                  {t("file_changes.incomplete_label")}
-                </small>
-              )}
           </button>
           {open && (
             <div className="run-process-body">
@@ -1917,27 +1872,12 @@ const RunExchange = memo(function RunExchange({
     }
     if (entry.kind === "group") {
       const { segment } = entry;
-      const groupKey =
-        stopped && segment === lastToolGroup
-          ? entry.identity + ":terminal"
-          : entry.identity;
-      const open =
-        processDisclosure.get(disclosureKey + ":" + groupKey) ??
-        (stopped && segment === lastToolGroup);
+      if (presentation.active && !segment.failed) return null;
       return (
         <RunProcess
           key={entry.identity}
           segment={segment}
-          current={current === segment}
-          synchronized={synchronized}
           terminal={!presentation.active}
-          live={
-            live &&
-            BigInt(live.order) >= BigInt(segment.firstOrder) &&
-            BigInt(live.order) <= BigInt(segment.lastOrder)
-              ? live
-              : undefined
-          }
           toolSource={{
             loader: loadRunTools,
             cache: toolsCache,
@@ -1946,8 +1886,6 @@ const RunExchange = memo(function RunExchange({
             securityEpoch,
             revision: run.process.revision,
           }}
-          expanded={open}
-          onExpandedChange={(value) => toggle(groupKey, value)}
           fileChanges={fileChangesEnabled ? run.fileChanges : null}
           expandedToolIds={expandedToolIds}
           onToolExpandedChange={setToolExpanded}
@@ -1957,9 +1895,17 @@ const RunExchange = memo(function RunExchange({
         />
       );
     }
-    if (entry.kind === "review")
+    if (entry.kind === "permission-denied")
       return (
-        <PermissionReviewRecord key={entry.identity} record={entry.record} />
+        <p
+          className="projection-notice"
+          data-reading-id={entry.identity}
+          role="note"
+        >
+          {entry.toolName
+            ? t("approval.tool_not_run", { tool: entry.toolName })
+            : t("approval.operation_not_run")}
+        </p>
       );
     if (entry.kind === "pending")
       return (
@@ -2020,6 +1966,7 @@ const RunExchange = memo(function RunExchange({
             onPreviewFile(taskId, run.id, entry.reference, opener)
           }
         />
+        {entry.identity === lastDeliveryEntry && outputsEntry}
         {entry.identity === responseInfoAt && responseFooter}
       </Message>
     ) : entry.kind === "video" ? (
@@ -2040,6 +1987,7 @@ const RunExchange = memo(function RunExchange({
             load={videoPreviewLoader}
             describe={describeFile}
           />
+          {entry.identity === lastDeliveryEntry && outputsEntry}
           {entry.identity === responseInfoAt && responseFooter}
         </Message>
       )
@@ -2071,6 +2019,7 @@ const RunExchange = memo(function RunExchange({
               />
             )}
           </section>
+          {entry.identity === lastDeliveryEntry && outputsEntry}
           {entry.identity === responseInfoAt && responseFooter}
         </Message>
       )
@@ -2127,14 +2076,14 @@ const RunExchange = memo(function RunExchange({
     ) : null;
   }
   const detailsBefore =
-    plan.flow.find(
+    readingFlow.find(
       (entry) =>
         entry.kind === "assistant" &&
         entry.parts.some(
           (part) =>
             part.disposition === "final" || part.disposition === "partial",
         ),
-    )?.identity ?? plan.flow[0]?.identity;
+    )?.identity ?? readingFlow[0]?.identity;
   return (
     <section className="ai-exchange" data-run-id={run.id}>
       {showRoot && renderRunInput(readingInputRun(run))}
@@ -2156,7 +2105,7 @@ const RunExchange = memo(function RunExchange({
                 formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
           </div>
         )}
-        {plan.flow.map((entry) => (
+        {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
             {visibleChanges &&
               !hasChangeFold &&
@@ -2165,8 +2114,6 @@ const RunExchange = memo(function RunExchange({
                 kind: "fold",
                 identity: changeFoldId,
                 entries: [],
-                count: 0,
-                last: run.phase === "completed",
               })}
             {renderEntry(entry)}
           </Fragment>
