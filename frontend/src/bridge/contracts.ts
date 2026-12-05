@@ -1784,6 +1784,8 @@ export type WorkbenchSnapshot = {
     scheduledTaskRecoveryAvailable: boolean;
     backgroundScheduleWake: boolean;
     localSkillManagement: boolean;
+    composerSkillVersion: string;
+    managementSkillVersion: string;
     skillManagementHealth:
       | "unavailable"
       | "ready"
@@ -1818,8 +1820,7 @@ export type WorkbenchSnapshot = {
   newTaskAdmission: NewTaskAdmissionView;
   /** Tasks whose Metask Run or compaction signing out would stop now. */
   metaskStopTargets: number;
-  skillCatalog: SkillCatalogView;
-  skillManagement: SkillManagementView | null;
+  skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
   mcpInstallation: McpInstallation;
   workspaces: WorkspaceView[];
@@ -1891,8 +1892,6 @@ export type WorkspaceView = {
   redacted: boolean;
   authorization: "available" | "removing" | "reauthorization_required";
   lastRemovalFailure: "task_close_failed" | null;
-  skillCatalog: SkillCatalogView;
-  skillSourceDiscovery: SkillSourceDiscovery;
   recentOrder: string;
   signals: {
     running: number;
@@ -1948,11 +1947,24 @@ export type SkillSourceDiscovery =
       reason: (typeof skillSourceCheckReasons)[number] | null;
     }[]
   | null;
+export type SkillReadScope = Extract<
+  SkillImportTarget,
+  { kind: "project" | "personal" }
+>;
+export type SkillReader = "composer" | "management";
+export type SkillScopeView = {
+  catalog: SkillCatalogView;
+  sourceDiscovery: SkillSourceDiscovery;
+  management: SkillManagementView | null;
+};
+export type SkillManagementSummary = Pick<
+  SkillManagementView,
+  "availability" | "enablementAvailability" | "importOperation"
+>;
 export type SkillManagementView = {
   importOperation: SkillImportOperation | null;
   availability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
   enablementAvailability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
-  personalSourceDiscovery: SkillSourceDiscovery;
   assets: {
     installId: string | null;
     sourceKind: "local_package" | "local_directory" | "builtin" | "external";

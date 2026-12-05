@@ -43,6 +43,7 @@ pub const retry_automatic_workspace_root = "metawork.workspaces.retryAutomaticRo
 pub const read_global_instructions = "metawork.instructions.readGlobal";
 pub const save_global_instructions = "metawork.instructions.saveGlobal";
 pub const refresh_workspace_skill_catalog = "metawork.workspaces.refreshSkillCatalog";
+pub const read_skill_scope = "metawork.skills.readScope";
 pub const refresh_skill_catalog = "metawork.skills.refreshCatalog";
 pub const set_skill_enabled = "metawork.skills.setEnabled";
 pub const choose_skill_import = "metawork.skills.chooseImport";
@@ -184,6 +185,7 @@ pub const product = [_][]const u8{
     read_global_instructions,
     save_global_instructions,
     refresh_workspace_skill_catalog,
+    read_skill_scope,
     refresh_skill_catalog,
     set_skill_enabled,
     choose_skill_import,

@@ -7,6 +7,8 @@ import type {
   SkillEnablementResult,
   SkillImportPreview,
   SkillImportTarget,
+  SkillReadScope,
+  SkillSourceDiscovery,
   SkillImportEffect,
   SkillMutationReason,
   SkillCatalogView,
@@ -25,10 +27,6 @@ import { useI18n } from "../../i18n/context.ts";
 
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
-type PersonalImportTarget = Extract<
-  SkillImportTarget,
-  { kind: "personal" | "reimport" }
->;
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
 
 function ImportChoices({ onChoose }: { onChoose: (kind: ImportKind) => void }) {
@@ -243,7 +241,11 @@ function SkillRow({
 export function SkillsPage({
   management,
   pluginNavigation,
-  personalCatalog: catalog,
+  catalog,
+  scope,
+  scopeLabel,
+  scopeSelector,
+  sourceDiscovery,
   query,
   refreshRequest,
   disabled,
@@ -261,7 +263,11 @@ export function SkillsPage({
 }: {
   management: SkillManagementView;
   pluginNavigation?: ReactNode;
-  personalCatalog: SkillCatalogView;
+  catalog: SkillCatalogView;
+  scope: SkillReadScope;
+  scopeLabel: string;
+  scopeSelector: ReactNode;
+  sourceDiscovery: SkillSourceDiscovery;
   query: string;
   refreshRequest: { busy: boolean; error: string | null };
   disabled: boolean;
@@ -269,13 +275,13 @@ export function SkillsPage({
   onRefresh: () => void;
   onSetEnabled: (
     skillPolicyKey: string,
-    state: "enabled" | "disabled",
+    state: "enabled" | "disabled" | "inherit",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ) => Promise<SkillEnablementResult>;
   onChooseImport: (
     kind: ImportKind,
-    target: PersonalImportTarget,
+    target: SkillImportTarget,
   ) => Promise<SkillImportPreview>;
   onDiscardImport: (
     previewId: string,
@@ -323,13 +329,10 @@ export function SkillsPage({
     name: string;
   } | null>(null);
 
-  const personalAssets = useMemo(
-    () => management.assets.filter((asset) => asset.scope.kind === "personal"),
-    [management.assets],
-  );
+  const scopeAssets = management.assets;
   const visibleAssets = useMemo(
-    () => filterSkills(personalAssets, query),
-    [personalAssets, query],
+    () => filterSkills(scopeAssets, query),
+    [scopeAssets, query],
   );
   const attention = visibleAssets.filter(
     (asset) =>
@@ -346,7 +349,7 @@ export function SkillsPage({
     t("skills.error.enablement", { skill: enablementFailure.name });
   const shadowsBuiltin =
     preview?.effect === "create" &&
-    personalAssets.some(
+    scopeAssets.some(
       (asset) =>
         asset.sourceKind === "builtin" &&
         asset.invocationName === preview.invocationName,
@@ -361,7 +364,7 @@ export function SkillsPage({
 
   async function setEnablementState(
     asset: Asset,
-    state: "enabled" | "disabled",
+    state: "enabled" | "disabled" | "inherit",
   ) {
     if (
       enablementBusy ||
@@ -417,14 +420,14 @@ export function SkillsPage({
   useEffect(() => {
     if (!selected) return;
     const selectedIdentity = skillRowIdentity(selected);
-    const current = personalAssets.find(
+    const current = scopeAssets.find(
       (asset) => skillRowIdentity(asset) === selectedIdentity,
     );
     if (current) setSelected(current);
     else closeDialog();
-    // closeDialog deliberately follows the committed personal inventory.
+    // closeDialog deliberately follows the committed scope inventory.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [personalAssets]);
+  }, [scopeAssets]);
 
   function rememberTrigger(trigger?: HTMLElement) {
     dialogTrigger.current =
@@ -479,9 +482,9 @@ export function SkillsPage({
       rememberTrigger(trigger ?? undefined);
     discardPreview();
     const audience = ++importAudience.current;
-    const intent: PersonalImportTarget = target?.installId
+    const intent: SkillImportTarget = target?.installId
       ? { kind: "reimport", installId: target.installId }
-      : { kind: "personal" };
+      : scope;
     setSelected(null);
     setImportOpen(false);
     setReimportTarget(target ?? null);
@@ -504,7 +507,12 @@ export function SkillsPage({
         setError(importError(chosen.reason));
         return;
       }
-      if (chosen.scope.kind !== "personal") {
+      if (
+        chosen.scope.kind !== scope.kind ||
+        (scope.kind === "project" &&
+          (scope.workspaceId !== chosen.scope.workspaceId ||
+            scope.workspaceEpoch !== chosen.scope.workspaceEpoch))
+      ) {
         void onDiscardImport(
           chosen.previewId,
           chosen.preparationRevision,
@@ -649,15 +657,18 @@ export function SkillsPage({
     operation &&
     operation.phase !== "prepared" &&
     operation.phase !== "cancelled" &&
-    operation.scope.kind === "personal"
+    operation.scope.kind === scope.kind &&
+    (scope.kind === "personal" ||
+      (operation.scope.workspaceId === scope.workspaceId &&
+        operation.scope.workspaceEpoch === scope.workspaceEpoch))
       ? operation
       : null;
 
-  const personalRootError = management.personalSourceDiscovery?.find(
+  const sourceError = sourceDiscovery?.find(
     (check) => check.state === "error",
   )?.reason;
   const unavailable = management.availability !== "ready";
-  const empty = personalAssets.length === 0;
+  const empty = scopeAssets.length === 0;
   const noResults = !empty && visibleAssets.length === 0;
   const refreshLabel = t(refreshing ? "skills.refreshing" : "skills.refresh");
 
@@ -711,6 +722,7 @@ export function SkillsPage({
           </div>
         </header>
         {pluginNavigation}
+        {scopeSelector}
 
         {visibleOperation && (
           <p className="skill-dialog-notice" role="status">
@@ -751,12 +763,12 @@ export function SkillsPage({
             <p>{t("skills.catalog_issues_help")}</p>
           </section>
         ) : null}
-        {(personalRootError ||
+        {(sourceError ||
           !["ready", "degraded", "loading"].includes(catalog.availability)) && (
           <p className="skill-enablement-error" role="status">
-            {personalRootError
-              ? t("skills.personal_directory_error", {
-                  reason: t(`skills.directory_error.${personalRootError}`),
+            {sourceError
+              ? t("skills.source_directory_error", {
+                  reason: t(`skills.directory_error.${sourceError}`),
                 })
               : t("skills.catalog_unavailable")}
           </p>
@@ -961,7 +973,7 @@ export function SkillsPage({
                       </div>
                       <div className="skill-dialog-notice" role="status">
                         <strong>{t(`skills.effect.${preview.effect}`)}</strong>
-                        <p>{t("skills.scope.personal")}</p>
+                        <p>{scopeLabel}</p>
                         <p>
                           {t(`skills.effect_body.${preview.effect}`, {
                             skill: preview.invocationName,
@@ -1092,6 +1104,25 @@ export function SkillsPage({
                         )}
                       </Button>
                     )}
+                    {scope.kind === "project" &&
+                      selected.canSetEnabled &&
+                      selected.enablementState !== "inherit" && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={
+                            busy ||
+                            disabled ||
+                            enablementBusy ||
+                            !catalog.revision
+                          }
+                          onClick={() =>
+                            void setEnablementState(selected, "inherit")
+                          }
+                        >
+                          {t("skills.enablement.inherit")}
+                        </Button>
+                      )}
                     {selected.installId && selected.canRetry && (
                       <Button
                         variant="secondary"

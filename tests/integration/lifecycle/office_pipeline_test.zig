@@ -510,6 +510,7 @@ test "Office canonical stream survives consumer backpressure and retains the ful
 /// for the fact admission is gated on, and for a snapshot that holds what the
 /// previous step wrote.
 fn awaitPersonalCatalog(control: *control_api.Runtime) !void {
+    _ = try control.selectSkillScope(.management, .personal);
     for (0..5000) |_| {
         try control.drainAgentEvents();
         const available = control.skillCatalog();
@@ -576,6 +577,7 @@ test "Skill resource context reads a managed import through tool and typed input
         const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
         const task = control.testTask(task_id).?;
         const workspace_id = task.durable.workspace_id;
+        _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } });
         for (0..5000) |_| {
             try control.drainAgentEvents();
             const available = try control.workspaceCatalog(workspace_id);

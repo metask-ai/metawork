@@ -497,8 +497,9 @@ test("Global search skips filtered pages and discards a closed search session", 
     null,
   );
 
+  // Close in the same turn, while the search debounce is still pending.
   fireEvent.change(input(), { target: { value: "cancelled" } });
-  await user.click(close());
+  fireEvent.click(close());
   await waitFor(() => assertFocused(launcher));
   await user.click(launcher);
   assert.equal(input().value, "");
@@ -2702,7 +2703,7 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   const projects = within(screen.getByRole("region", { name: "Projects" }));
   await user.click(projects.getByRole("button", { name: "Add project" }));
   await projects.findByText(
-    "The working directory limit is reached. Choose a previously registered directory.",
+    "Adding this directory would exceed the directory list size limit. Choose a previously registered directory.",
   );
   assert.equal(
     projects.queryByRole("button", { name: "Working directories" }),

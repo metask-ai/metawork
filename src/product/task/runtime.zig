@@ -4913,6 +4913,19 @@ pub const Runtime = struct {
         return task.durable.workspace_epoch;
     }
 
+    /// Preparation tickets borrow current authority until admission completes.
+    /// A Task's installed catalog owns its own lease independently.
+    pub fn needsCurrentSkillCatalog(self: *const Runtime, workspace_id: ?u64) bool {
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            if (workspace_id) |id| {
+                if (task.durable.workspace_id == id and (task.skill_preparation != null or
+                    (task.initial_catalog_preparation == .loading and task.runtime.pinnedCatalogConst() == null))) return true;
+            } else if (task.initial_personal_catalog != null) return true;
+        }
+        return false;
+    }
+
     pub fn taskCountInWorkspace(self: *const Runtime, workspace_id: u64) usize {
         var count: usize = if (self.held_create) |held| @intFromBool(held.task.durable.workspace_id == workspace_id) else 0;
         for (self.tasks) |entry| if (entry) |task|
@@ -7560,6 +7573,8 @@ pub const Runtime = struct {
         task_id: u64,
         run_id: u64,
         after_order: u64,
+        /// The last activity order the caller wants; the page ends there.
+        through_order: ?u64,
         source_budget: usize,
     ) task_view.Error!ProcessPage {
         const task = self.findConst(task_id) orelse return .{ .state = .missing };
@@ -7577,6 +7592,8 @@ pub const Runtime = struct {
         var previous_order = after_order;
         for (entries.items) |entry| {
             if (entry.order() <= after_order) continue;
+            // A bounded read stops at its range: nothing after it is read or sent.
+            if (through_order) |end| if (entry.order() > end) break;
             if (written != 0 and source_bytes >= source_budget) {
                 next_after_order = previous_order;
                 break;

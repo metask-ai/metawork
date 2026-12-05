@@ -259,11 +259,11 @@ Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason 
 
 ### Process page command
 
-`metawork.tasks.process` 是 revision 1 command catalog 中的异步 command，按 Run 活动序号混排读取工具与思考块。request 精确为 `{ generation, requestId, taskId, runId, afterOrder }`，五个字段都是 canonical decimal `u64` string。`requestId` 非零，只用于让响应对应请求：读取是幂等的，共用一个连接的调用方各自计数，Host 不比较它们；`afterOrder = "0"` 表示从头读，否则只读 activity order 大于它的记录。Task 与 Run 必须是当前连接可投影的 Task 及其可投影 Run。
+`metawork.tasks.process` 是 revision 1 command catalog 中的异步 command，按 Run 活动序号混排读取工具与思考块。request 精确为 `{ generation, requestId, taskId, runId, afterOrder, throughOrder? }`，各字段都是 canonical decimal `u64` string。`requestId` 非零，只用于让响应对应请求：读取是幂等的，共用一个连接的调用方各自计数，Host 不比较它们；`afterOrder = "0"` 表示从头读，否则只读 activity order 大于它的记录。可选的 `throughOrder` 必须大于 `afterOrder`，表示只读到该 order 为止，Host 不读取也不发送它之后的记录；读取过程分组时传入该组的 lastOrder。Task 与 Run 必须是当前连接可投影的 Task 及其可投影 Run。
 
 响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。1 MiB 上限包含文本缓冲区的预留容量。共享历史预算不足时，Host 将可选思考内容标为 truncated，继续记录 Run。最终正文以 continued 续写时，思考锚点排在待合并文字之前。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
 
-单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
+单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
 
 ## 定时任务
 
@@ -577,17 +577,21 @@ cancel 释放本批 Product 接收资源或本批已发布但未消费的 grant�
 
 ### Skill directory discovery
 
-`skillManagement.personalSourceDiscovery` 与 `workspaces[].skillSourceDiscovery` 是 nullable 根检查数组。非 null 时分别含一个/两个标准根：个人 `agents.user.default`，Workspace 额外包含 `agents.workspace.default`；每项 `{ sourceId, state, reason }`，state 为 `checking | missing | checked | error`，reason 仅 error 时为 `unreadable | unsupported_entry | changed`。无可用 base 或非已授权 Manual Workspace 不得伪造检测结果。checked 只表示根检查通过；Skill winner、冲突和查询健康仍消费既有 catalog。共享 `SkillCatalogView` 与 Task pinned catalog shape 不扩展。不提供兼容目录设置、来源写入或恢复 command，management 不发布来源设置。
+工作台的 context 和 workspaces 块只含工作台与目录摘要。管理块选择 skills 时返回持久化健康、启用策略健康与导入操作。Task 页面保留该 Task 的 pinned catalog。
 
-`skillManagement.assets[].sourceKind` 为 `local_package | local_directory | builtin | external`。`builtin` 仅用于管理投影，须由 Host 核验内置目录的精确 Core 来源、查询范围与贡献身份。内置项无 `installId`，`managementState` 为 `externally_managed`，导出、重新导入、卸载与重试权限为 false。启停继续按现有 catalog 与用户策略授权。
+`metawork.skills.readScope` 在当前窗口连接上读取一个范围。payload 为 `{ generation, securityEpoch, reader, scope, workspaceId, expectedWorkspaceEpoch }`。`reader` 为 `composer` 或 `management`。`workspace` 需要已授权目录的 id 和当前 epoch。管理页只可选 Manual，交互 Task 的 Composer 可读其 Automatic 目录。`personal` 与 `closed` 的两个目录字段均为 null。`closed` 释放该 reader 在请求 epoch 或更早取得的订阅，并返回 null。安全 epoch 改变后，在同一范围继续读取会更新该订阅的 epoch。切换范围会替换旧订阅，断连释放连接的订阅。打开返回 `{ catalog, sourceDiscovery, management }`。管理读取的 `management.assets` 只含本范围资产，Composer 的 `management` 为 null。冷读先返回 loading。`capabilities.composerSkillVersion` 和 `managementSkillVersion` 是当前连接各 reader 的不透明版本。扫描完成或该范围的权威数据变化后，Renderer 根据对应版本重读。切换范围、授权、安全 epoch 和用户重试也可触发读取。`workspaces` 只包含目录摘要，登记时校验该数组的实际编码字节。
 
-`skillManagement.assets[].origin` 为 null 或 `{ ecosystem: agents | claude | codex, scope: personal | project }`；由 Product 通过精确来源关联提供，不代替 asset 的 policy context 或 sourceKind 导入方式。未知 origin 不允许猜测，外部来源不能因 origin 获得文件管理 authority。
+`sourceDiscovery` 是 nullable 根检查数组。非 null 时分别含一个/两个标准根：个人 `agents.user.default`，Workspace 额外包含 `agents.workspace.default`；每项 `{ sourceId, state, reason }`，state 为 `checking | missing | checked | error`，reason 仅 error 时为 `unreadable | unsupported_entry | changed`。无可用 base 或非已授权 Manual Workspace 不得伪造检测结果。checked 只表示根检查通过；Skill winner、冲突和查询健康仍消费既有 catalog。共享 `SkillCatalogView` 与 Task pinned catalog shape 不扩展。不提供兼容目录设置、来源写入或恢复 command，management 不发布来源设置。
 
-`skillManagement.assets[].scope` 精确为 `{ kind: personal | project | external, workspaceId }`，project 时 `workspaceId` 非空，其余为 null；asset 不携带 Workspace epoch。Renderer 只按 `workspaceId` 把 project asset 归入 `workspaces[]` 中的 Workspace；所有携带 `expectedWorkspaceEpoch` 的 command 必须取同一 snapshot 中该 Workspace 的当前 `epoch`。
+`management.assets[].sourceKind` 为 `local_package | local_directory | builtin | external`。`builtin` 仅用于管理投影，须由 Host 核验内置目录的精确 Core 来源、查询范围与贡献身份。内置项无 `installId`，`managementState` 为 `externally_managed`，导出、重新导入、卸载与重试权限为 false。启停继续按现有 catalog 与用户策略授权。
+
+`management.assets[].origin` 为 null 或 `{ ecosystem: agents | claude | codex, scope: personal | project }`；由 Product 通过精确来源关联提供，不代替 asset 的 policy context 或 sourceKind 导入方式。未知 origin 不允许猜测，外部来源不能因 origin 获得文件管理 authority。
+
+`management.assets[].scope` 精确为 `{ kind: personal | project | external, workspaceId }`，project 时 `workspaceId` 非空，其余为 null；asset 不携带 Workspace epoch。Renderer 只按 `workspaceId` 把 project asset 归入 `workspaces[]` 中的 Workspace；所有携带 `expectedWorkspaceEpoch` 的 command 必须取同一 snapshot 中该 Workspace 的当前 `epoch`。
 
 ### 启停、导入与恢复
 
-`metawork.skills.setEnabled` 是 revision 1 内的原地 hard cut command。payload 精确为 `{ scope, workspaceId, expectedWorkspaceEpoch, skillPolicyKey, state, expectedCatalogRevision, expectedSelectionRevision }`：`scope = personal` 时两个 Workspace 字段必须为 null 且 `state = enabled | disabled`；`scope = project` 时两个 Workspace 字段必须是已授权 Manual Workspace 的 canonical identity，且 `state = inherit | enabled | disabled`。`skillPolicyKey` 必须属于对应 current catalog，不能用易随内容变化的 concrete `skillId` 代替。成功返回 `{ applied: true, selectionRevision, reason: null }`，业务拒绝返回 `{ applied: false, selectionRevision: null, reason }`；非法 shape、越权或非 canonical identity 仍 fail closed。Snapshot 中每个 `skillCatalog` 含 nullable `selectionRevision`，每个 descriptor 含 effective `enabled`；ready/degraded catalog 的两份 revision 均非空，其他状态均为 null。`skillManagement` 含 `enablementAvailability`，asset 含 nullable `skillPolicyKey`、nullable effective `enabled`、nullable `enablementState`、`canSetEnabled` 与 nullable `selectionRevision`；Personal 的 state 只取 enabled/disabled，Project 的 state 可以 inherit。管理 authority 与 enablement authority 分离，能够精确映射当前 catalog member 的 external asset 也可启停，但仍不可因此获得导出、重新导入或卸载 authority。
+`metawork.skills.setEnabled` 是 revision 1 内的原地 hard cut command。payload 精确为 `{ scope, workspaceId, expectedWorkspaceEpoch, skillPolicyKey, state, expectedCatalogRevision, expectedSelectionRevision }`：`scope = personal` 时两个 Workspace 字段必须为 null 且 `state = enabled | disabled`；`scope = project` 时两个 Workspace 字段必须是已授权 Manual Workspace 的 canonical identity，且 `state = inherit | enabled | disabled`。`skillPolicyKey` 必须属于对应 current catalog，不能用易随内容变化的 concrete `skillId` 代替。成功返回 `{ applied: true, selectionRevision, reason: null }`，业务拒绝返回 `{ applied: false, selectionRevision: null, reason }`；非法 shape、越权或非 canonical identity 仍 fail closed。按范围读取的 catalog 与 Task pinned catalog 均 含 nullable `selectionRevision`，每个 descriptor 含 effective `enabled`；ready/degraded catalog 的两份 revision 均非空，其他状态均为 null。`skillManagement` 含 `enablementAvailability`，asset 含 nullable `skillPolicyKey`、nullable effective `enabled`、nullable `enablementState`、`canSetEnabled` 与 nullable `selectionRevision`；Personal 的 state 只取 enabled/disabled，Project 的 state 可以 inherit。管理 authority 与 enablement authority 分离，能够精确映射当前 catalog member 的 external asset 也可启停，但仍不可因此获得导出、重新导入或卸载 authority。
 
 Skill management 使用同一 revision 1 数据面发布 bounded preview/detail/projection 与 typed import/export/reimport/uninstall mutation；command catalog、Zig DTO、TypeScript runtime decoder、snapshot fixture 和 automation 必须完全一致，不建立第二 transport 或局部 revision。
 

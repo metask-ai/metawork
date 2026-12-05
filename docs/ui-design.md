@@ -106,7 +106,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - `Turn` 和 `Run` 通常不直接命名，用当前活动、排队、停止和结果表达。
 - 一项 Task 可以包含多次用户补充和多次执行；停止一次执行不会删除 Task。
 
-当前 Renderer 产品合同为 `metawork.renderer-bridge` 固定 revision 1：`connect`精确协商后才开放产品路径，snapshot根节点包含无 secret `capabilities`、`account`、`models`、`newTaskAdmission`、`skillCatalog`、`skillManagement`、`mcp`、`workspaces`、`scheduledTasks`与 `tasks`且不维护局部版本。Account只发布 Metask identity/authorization状态；Models 独立发布 provider catalog、起始偏好、persistence health 与 Custom Provider；Product Control 的 `newTaskAdmission` 只发布通用创建资格，精确 shape 由 [Bridge 合同](renderer-bridge-contract.md)定义。三者可以形成合法的独立状态组合：界面保留账号、模型 intent、历史 Task与恢复动作，只禁用当前选择或通用创建资格不满足的 New task 发送，模型菜单仍可恢复选择，不把 Models或 Product admission失败误报成账号失效。Workspace独立于 Task发布，durable Task不携带 Account identity、API Key元数据或 connection credential locator。快速开发阶段直接原地 hard cut合同内容，不提供临时形态兼容层或可选字段退路；任何合同类版本标识的变更都必须先得到用户显式同意。Agent内部 Session route identity不属于 Renderer产品模型。
+当前 Renderer 产品合同为 `metawork.renderer-bridge` 固定 revision 1：`connect`精确协商后才开放产品路径，snapshot根节点包含无 secret `capabilities`、`account`、`models`、`newTaskAdmission`、`skillManagement`、`mcp`、`workspaces`、`scheduledTasks`与 `tasks`且不维护局部版本。Account只发布 Metask identity/authorization状态；Models 独立发布 provider catalog、起始偏好、persistence health 与 Custom Provider；Product Control 的 `newTaskAdmission` 只发布通用创建资格，精确 shape 由 [Bridge 合同](renderer-bridge-contract.md)定义。三者可以形成合法的独立状态组合：界面保留账号、模型 intent、历史 Task与恢复动作，只禁用当前选择或通用创建资格不满足的 New task 发送，模型菜单仍可恢复选择，不把 Models或 Product admission失败误报成账号失效。Workspace独立于 Task发布，durable Task不携带 Account identity、API Key元数据或 connection credential locator。快速开发阶段直接原地 hard cut合同内容，不提供临时形态兼容层或可选字段退路；任何合同类版本标识的变更都必须先得到用户显式同意。Agent内部 Session route identity不属于 Renderer产品模型。
 
 ### 3.2 规范术语
 
@@ -253,7 +253,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - “项目”“最近”标题左边缘与文件夹图标对齐。组内保持紧凑行间距，项目区与“最近”以分组留白区分；
 - 左栏保留全局 Task 列表，并按 [Task 列表、项目与排序](#56-task-列表项目与排序) 额外展示按归属组织的项目导航，并提供显式“添加项目”；不提供全局 Workspace 切换器。只消费同一 canonical snapshot 中的 Workspace、项目入口状态与所属 Task；项目入口状态不改变全局 Task 列表，Host 撤销授权并移出 Snapshot 的 Workspace 不生成可点击的死入口；
 - Task 被选择后使用自身绑定的 Workspace 路径，不提交额外的全局 Workspace 导航动作；不同路径下的后台 Task 都必须持续可见；
-- 无项目草稿默认选择 Automatic Workspace，项目草稿默认采用项目关联目录，已有明确目录选择优先。Automatic intent 的工具带按钮显示“选择工作目录”；此时不提前创建 Workspace 或 Task，首次发送才请求 Host 分配 Automatic Workspace。用户可以在发送前切换到已有 Manual Workspace 或打开原生目录选择器；用户确认目录后即完成授权并只更新草稿上下文，不得追加 trust 确认、自动创建 Task 或发送已有内容。选定 Manual Workspace 后，按钮显示目录名，悬停可查看完整目录。创建后可在右上角的任务信息查看已选目录。
+- 无项目草稿默认选择 Automatic Workspace，项目草稿默认采用项目关联目录，已有明确目录选择优先。Automatic intent 的工具带按钮显示“选择工作目录”；此时不提前创建 Workspace 或 Task，首次发送才请求 Host 分配 Automatic Workspace。用户可以在发送前切换到已有 Manual Workspace 或打开原生目录选择器；用户确认目录后即完成授权并只更新草稿上下文，不得追加 trust 确认、自动创建 Task 或发送已有内容。选定 Manual Workspace 后，按钮显示目录名，悬停可查看完整目录。创建后可在右上角的任务信息查看已选目录。选择器先显示最近使用的已登记目录，支持展开全部，或按名称、可展示的路径搜索所有目录。输入框和 Skill 管理页在范围读取失败时展示原因，并提供重试。
 - New task 草稿按可空项目身份隔离，目录作为本槽位属性保存默认、明确 Manual 或 Automatic 选择。改目录保留文字与附件；从全局草稿进入项目草稿时，仅在目标没有内容或明确目录选择时迁移，目标已有任一项则保留两份并打开目标，通过轻量提示说明原草稿已保留。项目默认目录在目标槽位解析，已有 Task 草稿仍按 Task identity 保存；
 - Workspace projection 的 `kind` 是 Host 事实；一个 Manual Workspace 可以承载多个 Task，Automatic Workspace 精确归属一个 Task；
 - Composer 的工作目录控件选择、登记或重新授权 New task 路径，目录选择保存在项目草稿内。设置作为覆盖整个 主界面内容区的长期 surface 打开，保留窗口壳层和底层内容的挂载，拥有自己的分区导航与内容滚动，关闭后恢复原工作面；
@@ -277,7 +277,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 ### 5.3 Skill 中心
 
-> Capability：**当前合同**。页面消费个人 Skill 的 catalog、inventory、管理操作和用户级启用策略。项目 Skill 的发现和调用位于对应任务的 Workspace 上下文。
+> Capability：**当前合同**。页面默认显示个人 Skill，范围控件可切换到任一已授权的 Manual 工作目录。展示的目录、管理操作与启用设置对应当前范围。
 
 中央工作面沿用主界面内容底色与轻量标题。技能中心采用最大 1040 px 内容宽度，开放式双列排列；当主面板宽度小于 760 px 时改为单列。只有分组标题下保留分隔线，技能项之间用留白区分，不加卡片描边。
 三个页面的主面板负责纵向滚动，滚动条位于主面板右缘，内容列居中。
@@ -285,18 +285,18 @@ Project（可空归属；Manual Workspace 提供默认目录）
 页面与列表：
 
 - 页首右侧依次放置常驻的圆角搜索框、低强调刷新图标和中性主按钮 `Import`。导入按钮使用与连接器添加按钮相同的加号。搜索按名称、用途和调用名即时筛选，提供清空操作；窄面板将工具栏放到标题下方，搜索框占用剩余宽度。导入、重新导入或卸载成功后仍自动请求 catalog reconciliation；显式 Refresh 是恢复与外部文件变化入口；
-- 资产列表展示个人范围。搜索过滤 display name、description、invocation 和 argument name；资产计数与分组从筛选结果派生。个人目录问题独立展示，搜索时仍可见；
+- 资产列表展示当前范围。搜索过滤 display name、description、invocation 和 argument name；资产计数与分组从筛选结果派生。所选目录的问题独立展示，搜索时仍可见；
 - `pending_verification` 独立进入“等待验证”，其他资产进入「技能」分组（英文为 `Skills`）；空分组不渲染，同一资产不重复。普通技能列表不重复显示「技能」标题、计数或分组横线，直接接在类型标签下；需要处理/等待验证等实际状态分组仍保留名称和计数。目录问题在资产之前按 code 和可空 invocation 独立展示与计数，即使没有 winner/资产也保持可见；asset issueCodes 仅解释关联问题，不再重复计为目录问题。不猜测冲突双方，不提供选择 winner 或通过单 Skill 启停消除冲突的动作；
 - 技能项使用 40 px 中性圆角图标底座，名称为 14 px 常规字重，下一行显示 12 px 单行用途说明，名称与说明左侧对齐；长文本截断并可通过悬停或详情查看完整内容。需处理状态文字保持可见。由 Host 标识为内置的技能在名称旁显示带细边框的「内置」标签。可查看的技能正文在详情弹窗中展示；
-- 能精确映射到个人 catalog 的资产在行尾显示独立启用开关。catalog 或 selection 不可用、身份无法确认时，开关不可操作；
-- 打开详情的按钮与开关是并列控件。开关最小命中区为 44 × 44 px，开启时与连接器、定时任务共用绿色状态 token，关闭时使用中性边框色。控件提供文字和键盘焦点，等待 committed Snapshot 后更新。窄面板仍将开关保留在技能项右侧，状态由开关及其可访问名称表达，不重复常驻「已启用」文字；
+- 能精确映射到当前范围 catalog 的资产在行尾显示独立启用开关。catalog 或 selection 不可用、身份无法确认时，开关不可操作；
+- 打开详情的按钮与开关是并列控件。开关最小命中区为 44 × 44 px，开启时与连接器、定时任务共用绿色状态 token，关闭时使用中性边框色。控件提供文字和键盘焦点，等待已提交的策略与范围读取结果后更新。窄面板仍将开关保留在技能项右侧，状态由开关及其可访问名称表达，不重复常驻「已启用」文字；
 - Skill invocation、display name、description、argument name、文件名和用户内容不翻译；页面标题、范围、状态、动作、错误和空状态进入完整 locale catalog。
 
 目录：
 
-页面不提供兼容目录开关；个人 Skill 通过导入管理。
+页面提供当前范围的 Skill 导入操作。
 
-个人目录问题独立呈现；页首刷新以个人 catalog 为目标，失败时保留最后已提交的视图。正常根检查结果不占用常驻列表。
+当前范围的目录问题独立呈现。页首刷新以该范围的 catalog 为目标，失败时保留最后已提交的视图。正常根检查结果不占用常驻列表。
 
 详情弹窗：
 
@@ -309,7 +309,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 - 页首 `Import` 与详情菜单中的 `Re-import` 提供相同的来源选择，选择 `Choose .skill or .zip` 或 `Choose folder` 后打开对应 Host 原生 picker，再进入同款居中预览弹窗；当前产品合同尚未开放 Skill 导入拖放，因此不显示不可兑现的拖放热区，也不提供 GitHub、skills.sh、URL、市场或代理配置；Renderer 与 Native SDK UI/input 的边界以[高层架构](architecture.md#31-renderer)为准；
 - Native 选择先生成 window-bound、一次性 staged capability；Renderer 只消费 opaque preview identity。Preview 显示名称、description、`SKILL.md`、文件清单、总大小、候选 invocation 和机械安全检查结果；导出同样通过 Host 原生目录选择取得一次性目标 authority，由 Host 生成规范文件名并写入，不让 Renderer提交路径；
-- 导入和重新导入的确认区显示个人范围；
+- 导入和重新导入的确认区显示所选范围；
 - 同名目录、相同 invocation 或 external asset 都必须在确认前说明精确影响，安全默认是取消；不提供自动重命名 invocation、静默覆盖或“仍然继续”绕过失败。新增个人技能与 Host 标记的内置技能具有同一调用名时，提示个人版本安装成功后会优先于内置版本；
 - 确认显示目标调用名及新增、受管更新或未登记目录替换的精确影响。更新说明保留启用设置，替换说明保留原目录副本直至验证完成。同步提交期间显示 Working；发布后通过 Host 最近操作和资产状态显示等待验证、可用、已回滚、需恢复或结果未确认，不伪造后台进度。验证失败后的新尝试重新选择来源，不复用已消费 grant。busy 等接纳前拒绝允许显式再次确认；源/目标变化要求重新准备。传输失败同步最新状态并提示结果未确认，不自动重试。关闭、换页或断连撤销未提交准备；已发布事务继续收口。
 
@@ -425,7 +425,7 @@ Recent
 ```
 
 - 列表不按状态拆分栏目，不显示 `Needs your attention / Running / Queued / Archived` 等状态标题；
-- “项目”区始终提供添加项目入口，即使尚无项目。添加失败在入口下方提示。工作目录额度满时提示选择已登记的目录。仅有入口的 Manual Workspace 生成分组；目录标题使用文件夹图标与单行名称，文件夹图标和名称分别与上方能力导航的图标、文字对齐；完整安全路径放在 hover title 中，redacted 时不显示路径。项目内任务名称与文件夹名称左对齐，空项目提示沿用同一文字起点；任务行的点击区域、悬停与选中底色占满项目列表可用宽度，不随文字缩进。不在每个任务行重复目录说明；同名目录保留 canonical identity，可通过标题的路径区分；
+- “项目”区始终提供添加项目入口，即使尚无项目。添加失败在入口下方提示。目录摘要的编码字节超限时说明原因，并提示选择已登记的目录。仅有入口的 Manual Workspace 生成分组；目录标题使用文件夹图标与单行名称，文件夹图标和名称分别与上方能力导航的图标、文字对齐；完整安全路径放在 hover title 中，redacted 时不显示路径。项目内任务名称与文件夹名称左对齐，空项目提示沿用同一文字起点；任务行的点击区域、悬停与选中底色占满项目列表可用宽度，不随文字缩进。不在每个任务行重复目录说明；同名目录保留 canonical identity，可通过标题的路径区分；
 - 项目任务默认展开。点击目录标题或用 Enter / Space 激活标题可独立展开或收起该项目，标题通过 `aria-expanded` 提供可访问状态。按 Manual Workspace identity 将收起的项目保存在本机界面偏好中，重启后恢复。收起仅隐藏该项目的任务列表及空态提示，不改变当前 Task、工作面或全局“最近”列表。空项目展开时显示无任务说明；全局与项目列表固定隐藏归档任务，不提供归档显示开关；项目只有隐藏的归档任务时说明归档已隐藏，不误称项目没有任务；全局任务计数只计算唯一 Task，不因项目入口重复计数；
 - 当前排序优先级只决定行的位置，不在视觉上形成分组；排序规则后续变化不得重新引入状态栏目；
 - 任务标题使用扣除右侧状态与操作区后的可用宽度，超出时在可见区域末端淡出。悬停或键盘聚焦任务行片刻后，溢出标题在同一区域内横向滚动一次，离开后恢复末端淡出。开启减少动效时保留静态淡出；
@@ -599,12 +599,12 @@ AgentCore typed CoreEvent
 | ----------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | User instruction  | Run 存在                                                                  | 历史稳定；正文下方始终有复制动作，可用时带弱化提交时间                                         |
 | Assistant output  | 至少一个非空 commentary、provisional、final/partial 或必要 redaction note | 按插话锚点分为连续阅读块；closed part 稳定，尾部原位增长、定性或回滚                           |
-| Process surface   | Host 投影的工具组                                                         | 运行中以说明或当前动作为主，终态保留过程摘要和异常详情                                         |
+| Process surface   | Host 投影的工具组                                                         | 运行中与说明穿插显示组摘要并可点开明细，终态只保留摘要、失败原因和文件审查入口                 |
 | Intervention      | 当前 Run 存在 pending UI                                                  | 只显示唯一可操作控件，不伪装成 Assistant 文本                                                  |
 | Terminal notice   | partial、非 completed outcome 或完成但无 response                         | 与 partial 合并为唯一准确提示，不重复成功结果                                                  |
 | Response metadata | Run 已 terminal 且存在非空 final/partial response                         | 位于所属回复块末尾，有生成图片或视频时排在最后一个预览下方；复制动作、完成时间和本轮模型同一行 |
 
-运行中，本轮顶部显示来自 Host 样本的计时。主阅读流优先显示 `commentary` 和已到达的 `provisional`。缺少说明时，在流底部用一行显示当前工具动作，或在没有活动工具时显示 Host 阶段。并行跨组时采用最后一个活动组的工具动作，`thinking` 阶段只显示「正在思考」。需要人工决定、停止或恢复连接的状态独立呈现。思考块的正文和耗时不进入阅读流或展开明细，仅有思考块的过程段不占位。
+运行中，本轮顶部显示来自 Host 样本的计时。主阅读流按 Host 顺序穿插显示 `commentary`、已到达的 `provisional` 与工具组。每组用一行摘要表示，例如「已读取 3 个文件 · 已运行 2 条命令」；含失败、未完成或运行中调用的组显示调用数及对应数量。用户点开组后按页读取组内全部调用，正在执行的调用以动作和对象呈现，例如「正在运行 npm test」；明细随过程版本限频刷新。未点开的组只在需要直接显示失败原因或文件审查入口时读取明细。流底部始终用一行显示当前动作：有活动工具时显示其动作和对象，并行跨组时采用最后一个活动组的工具；没有活动工具时显示 Host 阶段，`thinking` 只显示「正在思考」。只有 `writing_response` 时不显示该行，流式正文本身就是进度。说明与当前动作行互不替代。需要人工决定、停止或恢复连接的状态独立呈现。思考块的正文和耗时不进入阅读流或展开明细，仅有思考块的过程段不占位。
 
 连续工具调用按 [Renderer Bridge 的过程分组边界](renderer-bridge-contract.md#run-输出活动与记录)呈现。审批流程中，只有需要用户操作的审批卡和用户拒绝后的影响提示隔开工具组。
 
@@ -616,9 +616,9 @@ AgentCore typed CoreEvent
 
 隐藏输入前必须确认当前加载范围有实际展示位置。根输入的锚点 Run 不在范围内时显示该 Run 已有根输入；接续原始消息可见时逐条展示并省略重复根输入，来源未加载时展示目标已有输入，不重建未知消息。补载后重新关联、去重。阅读恢复优先使用消息、输出 part 或图片的稳定 identity 与视口偏移，条目失效时选择最近存活条目，再使用 Run 位置；图片运行态与终态保持同一父级与 key，安全失效仍撤销资源和迟到结果。
 
-[拒绝导致的操作跳过提示](#101-permission-request)按请求发生时的输出锚点和活动顺序定位。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。完成后，正文前发生的拒绝提示和用户插话仍在主阅读流，按其发生顺序显示在「已完成」折叠上方。
+[拒绝导致的操作跳过提示](#101-permission-request)按请求发生时的输出锚点和活动顺序定位。旧记录缺失输出锚点时，使用后续最近工具或思考组的输出槽位；无后续组时放在最后一段说明之后。完成后，正文前发生的拒绝提示和本轮已采纳的用户插话仍在主阅读流，按其发生顺序显示在「已完成」折叠上方。本轮没有采纳的消息（排队等待、转入新的 Run 或留待显式重发）开启下一段交流，显示在本轮回答与成果之后、锚定在回答之后的消息之前；用户消息之间的先后顺序始终不变，所以只移动最后一条已采纳消息之后的那些。
 
-完成后，结果之前的 Agent 说明与工具调用按发生顺序收进同一个「已完成」折叠，入口位于结果上方。标题旁只显示可用的整轮用时。仅有说明且没有任何结果或工具调用时，说明直接可见。折叠标题使用 400 常规字重，上方仅用留白分隔。用户在运行中展开过异常详情或文件更改时默认展开。展开后，成功的例行工具组只显示摘要，失败原因和已验证的文件审查入口随组呈现。正文之后发生的工具组保留在结果之后。停止、中断或失败时保留阅读流及相关工具摘要，失败原因和未完成调用可直接查看。存在非空 final/partial response 时，回复元信息跟随正文及所属成果。复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
+完成后，结果之前的 Agent 说明与工具调用按发生顺序收进同一个「已完成」折叠，入口位于结果上方。`writing_response` 不区分中间说明和最终回复，所以开始输出正文时不收起，只在本轮正常完成后收起。标题旁只显示可用的整轮用时。仅有说明且没有任何结果或工具调用时，说明直接可见。折叠标题使用 400 常规字重，上方仅用留白分隔。用户在运行中展开过工具组、异常详情或文件更改时默认展开。展开后，成功的例行工具组只显示摘要，失败原因和已验证的文件审查入口随组呈现。正文之后发生的工具组保留在结果之后。停止、中断或失败时保留阅读流及相关工具摘要，失败原因和未完成调用可直接查看。存在非空 final/partial response 时，回复元信息跟随正文及所属成果。复制图标在左，Product 提供完成时间时在其右侧显示弱化的本地相对时间。
 
 #### Output projection 与可见迁移
 
@@ -652,7 +652,7 @@ provisional 与 closed output 复用同一个安全 GFM 渲染根并始终跳过
 
 #### Activity 与 Tool presentation
 
-非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 显示“正在输出内容”，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。缺少可呈现的活动工具时使用 `executing_tools.inFlight`，已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
+非 terminal Run 必须有唯一 canonical activity；terminal Run 必须没有 activity。Host 的状态依据、优先级和退出条件由 [AgentCore 集成契约](agentcore-integration.md#current-activity-的依据与优先级)定义。Renderer 不复制状态机，只把 Host activity 本地化并做有界呈现：activity 缺失时只能使用同 phase 的防御性通用标签。`waiting_model` 显示“正在处理”，`thinking` 显示“正在思考”，`writing_response` 不显示当前动作行，`finalizing` 显示“正在收尾”。阶段标签仅表示最近已知活动。缺少可呈现的活动工具时使用 `executing_tools.inFlight`，已知正数时显示“正在处理 N 项工具调用”，为 null 时显示“正在处理工具调用”；数量为 1 且只有一条一致的 running 记录时保留“正在检查工作区”“正在更新内容”“正在运行操作”等已知单工具类别，未知名称或记录未到齐则显示数量。数量表示开放调用尝试，不表示实际并发运行。不从 Tool 列表重建数量，也不按 Tool identifier、参数、结果或历史记录推断主状态或 Agent 当前意图。重试显示“正在重试模型请求”，不将缺少原因的 notice 扩写为连接问题。
 
 Tool start/progress/result 按 Host 顺序更新对应组内的同一条调用记录。运行中可展开组查看明细，终态按本节的完成、停止和失败规则保留展开入口。Tool record 的 running 状态显示“处理中”，表示调用尚未收口，不承诺实际已执行。每条 Tool 主记录固定为单行：左侧依次显示名称及至多一项 Host 安全摘要，右侧固定显示状态、Host elapsed 与可用的 disclosure 箭头；摘要依次取 Bash description、有限 progress 摘录或结构化 fileRefs 的 `displayPath`，空间不足时单行省略，不把不同来源拆成多行。fileRefs 在这里仅作为只读文件名摘要，不提供图标、按钮或预览交互；存在可呈现的 input/progress/result、Bash 字段、截断或脱敏说明时，用户点击对应 Tool 后在该行下方独立展开详情，多个 Tool disclosure 可以同时打开。没有详情正文或说明的 Tool 行保持只读摘要，不提供空 disclosure。
 
@@ -726,7 +726,7 @@ Provider 没有提交新文字时，既有说明和正文保持原样。工具�
 - 已确认未执行的消息在原条目显示 Host 的失败原因。有保留输入时在同一条目提供「重发原消息」与次要的「放弃重发」。重发进入正常阅读顺序并保留原失败条目。接收前拒绝可恢复原草稿及仍有效的附件；目标已有新内容时保留原提交的恢复入口。
 - 已有 Task 的 Composer 按 Host 提供的原因显示 Metask 目录等待、目录加载失败或授权变化。目录失败时可从当前 Task 重试刷新；历史失败条目仍说明当时的结果。
 - 当前 Task 的 Session 关闭失败且可重试时，在 Composer 附近提供「重试关闭会话」。关闭成功后按普通发送恢复会话，已失败的提交仍由用户显式重发。
-- 运行中的当前动作优先使用 Agent 说明，缺少说明时呈现活动工具或 canonical activity。
+- 运行中的当前动作行与 Agent 说明同时可见：有活动工具时呈现该工具，否则呈现 canonical activity；只有 `writing_response` 时不显示。
 - 展开组时从组首活动序号按页读取到组末，工具与思考按顺序显示。详情以 Task、Run、安全代次和过程版本区分。收取失败提供原位重试，正文保持可读。
 - pending UI 位于当前 Assistant 回复之后、Composer 之前，并提供唯一可操作控件；
 - Host 明确标记记录不完整时，在所属 Run 的唯一终态 notice 中说明“部分过程或回复未完整保留”；即使真实结果为 completed 且有 final response 也须可见。与已有失败原因或 partial 提示合并，不改称执行失败，不推断缺失的是最终回复，也不据此自动重试。
@@ -784,7 +784,7 @@ Composer 布局与输入规则：
 - 底部工具带左侧放添加菜单与审批，模型选择与唯一的发送或停止主动作组成右侧操作组；中央可用宽度不足时，右侧组整体换到下一行并保持靠右，模型名称可以省略，但发送/停止维持完整点击区。换行由输入框实际可用宽度决定，不只依赖整个窗口的宽度。textarea 与底部工具带共同组成一个完整圆角容器，不得拆成相互竞争的表单块。New task 的工作目录选择器紧跟审批，窄窗可换行。项目归属在创建后通过侧栏分组查看。
 - New task 没有有效模型选择时，在输入框下方显示一份模型准备提示，区分首次配置、授权、目录加载与失效重选。已有候选时直接打开模型列表；所有创建提交明确模型目标，创建失败保留草稿。偏好记忆失败不单独提示，也不把已成功 Task 显示成创建失败。
 - Composer 的模型和工作目录菜单使用基础选择菜单的紧凑布局。工作目录菜单文字为 12.5 px、400 字重、20 px 行高，图标为 16 px，与文字间距为 8 px；选中项以中性背景和勾选标记区分，不额外加粗。
-- New task 工具带内的 Workspace 菜单沿用侧栏项目顺序，每项显示文件夹图标和目录名，不可用的目录保留状态提示。菜单底部依次提供原生目录选择入口和带文件夹叉号图标的“不使用工作目录”。通过文件夹选择器选中的目录在触发按钮上显示目录名，悬停显示完整安全路径。
+- New task 工具带内的 Workspace 菜单按最近使用顺序列出已登记的手动目录，每项显示文件夹图标和目录名，不可用的目录保留状态提示。菜单底部依次提供原生目录选择入口和带文件夹叉号图标的“不使用工作目录”。通过文件夹选择器选中的目录在触发按钮上显示目录名，悬停显示完整安全路径。
 - 输入框不允许用户拖拽改变大小。它随内容自动增高，达到约 7–8 行或视口高度的 28% 后改为内部滚动；
 - Automatic intent 不是 Workspace 缺失；`automaticWorkspaces` 可用时普通 Text 可以直接发送。只有所选 Manual Workspace 缺失或授权失效时发送才保持禁用，并在工作目录控件处提供明确恢复动作；Workspace 选择和发送是两个独立动作。
 
@@ -822,7 +822,7 @@ Composer 输入历史只召回当前 Task 中 Host 已确认接收且可安全�
 Slash 是 Composer 的输入手势，不是 CLI 模式。空 draft 的首个非空白字符为 `/` 时，输入框上方打开与 Composer 等宽的候选面；不位于首 token 的 `/`，以及 token 内仍含 `/` 的 URL、路径和代码片段不触发。单段绝对路径与 Slash identifier 在语法上不可区分，若未命中候选则按 unknown Slash 禁止发送，用户需要补充正文语境或改写。候选只有两处真值：
 
 - `Commands` 来自 Renderer 单一 registry，只注册当前产品真实存在且适合从 Composer 发起的动作；
-- `Skills` 表示下一轮候选。已选工作目录的草稿和已有任务使用对应 Workspace current catalog。未选工作目录的新任务草稿使用 personal catalog，包含已启用的内置与个人 Skill。打开候选面时自动刷新对应范围，只有发送才创建 Task 和 Automatic Workspace。Session 已安装的执行快照不要求用户手动推进；Renderer 只消费 Host 提供的逻辑 policy key 和已授权目录，不扫描或合并来源。
+- `Skills` 表示下一轮候选。已选工作目录的草稿和已有任务使用对应 Workspace current catalog。未选工作目录的新任务草稿使用 personal catalog，包含已启用的内置与个人 Skill。离开后重新选择该目录时先显示读取中，完成后显示该目录的候选。打开候选面时自动刷新对应范围，只有发送才创建 Task 和 Automatic Workspace。Session 已安装的执行快照不要求用户手动推进；Renderer 只消费 Host 提供的逻辑 policy key 和已授权目录，不扫描或合并来源。
 
 菜单贴附于 Composer，而不是全局模态命令面板。Command 与 Skill 分组显示，中文标题为「命令」和「技能」，键盘提示放在首个分组标题同行。命令候选统一使用终端图标，技能候选统一使用拼图图标。名称省略触发字符 `/`。技能候选在宽窄面板均使用两行轻量布局：第一行显示名称优先，调用名以次要等宽小字靠右；第二行显示实际用途说明，无说明时如实提示，不生成示例或猜测能力。「＋ → 添加技能」复用同一候选内容，保留原菜单键盘操作；其下提供插头图标的「添加连接器」，点击打开「插件 → 连接器」管理页，保留当前草稿、附件及任务选择；该入口不冒充本条消息已选择或已调用连接器。高亮使用中性背景。使用确定性的大小写不敏感 prefix/substring 过滤；裸 `ArrowUp / ArrowDown` 移动，裸 `Enter` 选择当前可用候选，裸 `Escape` 或点击候选面与输入框所在容器之外会关闭菜单并保留可见文本。裸 `Tab` 只在当前候选真实可用时选择，否则关闭候选并正常移动焦点；`Shift+Tab` 关闭候选并正常反向移动焦点，`Shift+Enter` 保留换行，修饰方向键保留原生光标与选区操作。目录刷新后高亮候选失效也遵守该规则。菜单打开时 Enter 不得提交普通 Text，即使没有可用候选或带提交修饰键；IME composition 期间不打开、过滤或执行。textarea 使用 combobox 语义，候选容器使用 listbox/group/option，并同步 `aria-expanded`、`aria-controls` 与 `aria-activedescendant`。不可用 Command 保留可发现性并显示真实原因。
 
@@ -964,7 +964,7 @@ Renderer 只显示 Host capability projection 声明的模式，不独立审核�
 
 > Capability：**当前**。右侧栏是应用三栏布局的辅助容器，Task Panel 是其中承载任务内容的视图；布局开关不属于该视图或任一具体功能，不提供概览根页、日志时间线、任意文件浏览、文件编辑或 Git 操作。
 
-主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具组。默认折叠规则见 §7.2；成功的例行调用只使用组摘要，失败或未完成的调用在所属组内呈现。需要排查时，可在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新。已验证的 Write/Edit 路径入口复用文件审查。Renderer 不从 Tool 内容推断 Agent 发言、File Changes 或 Output。详情只呈现未在行内表达且具有诊断价值的证据。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
+主阅读流拥有叙事、当前阶段、审批、失败恢复与所属工具组。默认折叠规则见 §7.2；运行中点开组可查看全部调用，终态中成功的例行调用只使用组摘要，失败或未完成的调用在所属组内呈现。需要排查时，可在精确 `taskId + runId + toolId` 的 Tool 行下方独立展开详情，详情随该 Run 的 Tool 页重读原位更新。已验证的 Write/Edit 路径入口复用文件审查。Renderer 不从 Tool 内容推断 Agent 发言、File Changes 或 Output。详情只呈现未在行内表达且具有诊断价值的证据。Host 为内置 Tool 投影稳定的可读参数与结果，Renderer 不解析 provider 私有文本；未知或动态 Tool 才使用安全原始 input/result 兜底。成功的 `Write`/`Edit` 通过文件变更入口审查，成功的 `WebSearch` 与 `KillShell` 不建立空 disclosure；任何 Tool 失败都必须保留可读失败原因或安全原始结果。`Read`、`Glob`、`Grep`、`BashOutput` 与 `WebFetch` 使用各自的语义字段和证据内容。每个代码面最大高度为 `min(360px, 45vh)`，超出后内部滚动；代码面使用由 Tool 框架拥有的中性低对比表面、等宽排版和细边界，不复用 Agent 回复代码块的高对比背景；统一不提供专用复制动作，用户仍可使用平台原生文本选择与复制。该规则不影响 Agent 回复、文件预览或其他内容界面的代码面与复制策略。Host 提供可读 Bash 字段时，详情只呈现 command、exit status、非空 stdout/stderr 与不完整捕获说明，不重复已经解释的原始 input/result。只有部分 Bash 字段无法解释时，未解释的安全原始字段才进入第二层“未解析数据” disclosure；全部无法解释时直接说明并呈现安全原始字段。空 stdout/stderr 不占位；Renderer 仍不得从空输出推断目录为空或任务完成。
 
 信息按事实的生命周期放置：
 

@@ -3,7 +3,7 @@
     .name = "metawork",
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
-    .version = "0.3.3",
+    .version = "0.3.4",
     .icons = .{
         "assets/icons/app-icon.png",
         "assets/icons/app-icon.ico",
@@ -57,6 +57,7 @@
             .{ .name = "metawork.instructions.readGlobal", .origins = .{"zero://app"} },
             .{ .name = "metawork.instructions.saveGlobal", .origins = .{"zero://app"} },
             .{ .name = "metawork.workspaces.refreshSkillCatalog", .origins = .{"zero://app"} },
+            .{ .name = "metawork.skills.readScope", .origins = .{"zero://app"} },
             .{ .name = "metawork.skills.refreshCatalog", .origins = .{"zero://app"} },
             .{ .name = "metawork.skills.setEnabled", .origins = .{"zero://app"} },
             .{ .name = "metawork.skills.chooseImport", .origins = .{"zero://app"} },
