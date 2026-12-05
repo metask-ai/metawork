@@ -283,8 +283,6 @@ const App = struct {
             self.control_configuration.log_sink,
         );
         var preparation = startup_preparation.preparation;
-        if (preparation.recovery_diagnostic != .none)
-            std.log.scoped(.metawork).warn("MCP startup recovery: {s}", .{@tagName(preparation.recovery_diagnostic)});
         var preparation_owned = true;
         defer if (preparation_owned) preparation.deinit();
         var runtime_manifest = try mcp_startup.emptyRuntimeManifest(std.heap.c_allocator);
@@ -367,6 +365,7 @@ const App = struct {
             mcp_management_host,
             mcp_host_environment,
         );
+        self.mcp_management.?.log_sink = configuration.log_sink;
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).attachMcpManagementHost(
             mcp_bridge_adapter.host(&self.mcp_management.?),
         );
@@ -1162,6 +1161,7 @@ pub fn run(init: std.process.Init) !void {
         if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
     }
     http_engine.init(std.heap.c_allocator, init.io);
+    http_engine.log_sink = logging.sink();
     defer if (!account_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 
@@ -1296,7 +1296,7 @@ pub fn run(init: std.process.Init) !void {
             .context = if (stores_state.scheduled_task) |*store| store else null,
             .enabled = stores_state.scheduled_task != null,
             .restored_bytes = stores_state.scheduled_task_restored_bytes,
-            .restore_failed = stores_state.scheduled_task_restore_failed,
+            .restore_error = stores_state.scheduled_task_restore_error,
             .commit_fn = app_stores.commitScheduledTaskStore,
             .recover_fn = app_stores.recoverScheduledTaskStore,
         },
@@ -1371,6 +1371,7 @@ pub fn run(init: std.process.Init) !void {
             .notify_fn = app_platform.Adapter.notifyRequired,
         },
     );
+    account_runtime.log_sink = logging.sink();
     defer account_detached = app.closeAfterRunner(account_runtime);
 
     var account_coordinator_state = account_coordinator.Coordinator.init(

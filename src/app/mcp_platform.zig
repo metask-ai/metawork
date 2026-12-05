@@ -907,6 +907,9 @@ pub const RuntimeBuild = struct {
 
 pub const DraftHttpObservation = struct {
     const max_redirect_bytes = 4096;
+    detect_draft: bool = true,
+    // Preserve the failing response even if probe teardown later succeeds.
+    response_status: std.atomic.Value(u16) = .init(0),
 
     mutex: std.Io.Mutex = .init,
     status: u16 = 0,
@@ -1869,10 +1872,15 @@ const HttpContext = struct {
     }
 
     fn observeHttpStatus(self: *HttpContext, response: *std.http.Client.Response, status: u16, inspection: *Inspection, observe_draft: bool) void {
+        const probe = if (observe_draft) self.draft_http_observation else null;
+        if (probe) |observation| {
+            if (status >= 300) observation.response_status.store(status, .monotonic);
+        }
+        const draft = if (probe != null and probe.?.detect_draft) probe else null;
         if (status == 307 or status == 308) {
-            if (observe_draft) if (self.draft_http_observation) |observation| {
+            if (draft) |observation| {
                 observation.recordRedirect(self.io, self.url, response);
-            };
+            }
             return;
         }
         if (status != 401 and status != 403) return;
@@ -1893,9 +1901,9 @@ const HttpContext = struct {
                 break;
             };
         }
-        if (observe_draft) if (self.draft_http_observation) |observation| {
+        if (draft) |observation| {
             observation.record(self.io, status, if (authenticate_invalid) "" else authenticate_writer.buffered());
-        };
+        }
         if (self.authorization) |authorization| if (inspection.lease) |lease| {
             var challenge = if (!authenticate_invalid and
                 authenticate_writer.buffered().len != 0)
@@ -3436,6 +3444,7 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
             try self.serveOne(true, .unauthorized);
             try self.serveOne(false, .forbidden);
             try self.serveOne(false, .unauthorized);
+            try self.serveOne(false, .bad_request);
         }
 
         fn serveOne(self: *@This(), include_challenge: bool, status: std.http.Status) !void {
@@ -3491,7 +3500,9 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
     var engine: http_execution.Engine = undefined;
     engine.init(std.testing.allocator, std.testing.io);
     defer engine.deinit();
+    var observation: DraftHttpObservation = .{ .detect_draft = false };
     var context: HttpContext = .{
+        .draft_http_observation = &observation,
         .http_engine = &engine,
         .isolation = .public,
         .allocator = std.testing.allocator,
@@ -3567,7 +3578,13 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
     const bare_response = transport.request_fn(third, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", 1000, .{}).response;
     try std.testing.expectEqual(@as(u32, 401), bare_response.http_status);
     transport.close_fn(third);
+    const fourth = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    const rejected = transport.request_fn(fourth, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}", 1000, .{});
+    transport.close_fn(fourth);
     thread.join();
+    if (rejected == .response) std.testing.allocator.free(rejected.response.body);
+    try std.testing.expectEqual(400, observation.response_status.load(.monotonic));
+    try std.testing.expectEqual(0, observation.challenge_len);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expect((try authorization.snapshotRuntimeAuthFailure(true)) == null);
     var bare_failure = (try authorization.snapshotRuntimeAuthFailure(false)).?;

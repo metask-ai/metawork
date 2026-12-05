@@ -199,8 +199,9 @@ const CatalogJob = struct {
         ) catch |err| {
             // What it means for the next try is Models' to say.
             self.failure = models_metask.failure(err);
+            self.failure.http = session.http;
             // The gateway's reason is not parsed: Account asks Metask itself.
-            if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other);
+            if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other, .catalog);
             return;
         };
         self.completion = models_metask.OwnedCatalogCompletion.init(&session);
@@ -389,7 +390,7 @@ pub const Coordinator = struct {
                 const self: *Owner = @ptrCast(@alignCast(context.?));
                 const response = try self.inner.perform(request, cancellation, buffer);
                 if (response.status == 401) if (self.unauthorized) |report| if (self.generation) |generation|
-                    report.report(generation.current(), .other);
+                    report.report(generation.current(), .other, .media);
                 return response;
             }
 
@@ -724,13 +725,13 @@ test "a catalog refused for its token is worth a second try, one refused for the
         }
         fn modelsHttp(context: *anyopaque, _: metask_transport.Request, _: []u8) metask_transport.TransportError!metask_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .status = self.status, .body = "" };
+            return .{ .status = self.status, .body = "", .request_id = metask_transport.RequestId.init("gw-catalog") };
         }
         fn notDue(_: *anyopaque, _: u64) bool {
             return false;
         }
         fn notify(_: *anyopaque) void {}
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(kind == .other);
             self.reported = generation;
@@ -753,6 +754,7 @@ test "a catalog refused for its token is worth a second try, one refused for the
         // to try again is Models' to decide from its classification.
         try std.testing.expectEqual(@as(models_contract.ModelsError, if (status == 401) .catalog_unavailable else .account_suspended), fixture.failed.?.code);
         try std.testing.expectEqual(status == 401, fixture.failed.?.retryable);
+        try std.testing.expectEqualStrings("gw-catalog", fixture.failed.?.http.request_id.?.bytes());
         // Account hears of the refused token, with the generation it was.
         try std.testing.expectEqual(@as(?u64, if (status == 401) 3 else null), fixture.reported);
     }
@@ -995,7 +997,7 @@ test "a media request refused for its token tells Account the generation it send
             const self: *@This() = @ptrCast(@alignCast(context.?));
             return .{ .status = self.status, .body = "" };
         }
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(kind == .other);
             self.reported = generation;

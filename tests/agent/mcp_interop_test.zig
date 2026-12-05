@@ -761,7 +761,7 @@ test "canonical compatible MCP allow once asks again for identical calls across 
     try expectRepeatedMcpPermission("2025-11-25", .valid);
 }
 
-test "canonical MCP expiry rejects historical tool calls without another permission callback" {
+test "canonical MCP catalog expiry preserves bound tool calls across Runs" {
     try expectRepeatedMcpPermission("2026-07-28", .expired);
 }
 
@@ -1837,6 +1837,18 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !
 
 const McpRepeatTiming = enum { valid, expired, refreshed, refreshed_allow, refreshed_deny, schema_changed, expanded, source_replaced };
 
+fn expectExpiredMcpCatalog(runtime: *agent.Runtime, generation: u64) !void {
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer runtime.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(sdk.Status.ok, try sdk.Status.fromCode(runtime.api.mcp().describe()(runtime.runtime.?, &descriptor, null)));
+    var catalog = try sdk.decodeMcpCatalog(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len }));
+    defer catalog.deinit();
+    try std.testing.expectEqual(generation, catalog.value.catalog_generation);
+    try std.testing.expectEqual(@as(usize, 1), catalog.value.servers.len);
+    try std.testing.expect(!catalog.value.servers[0].fresh);
+    try std.testing.expectEqual(0, catalog.value.servers[0].ttl_remaining_ms);
+}
+
 fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTiming) !void {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
@@ -1899,6 +1911,7 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
     for (0..3) |index| {
         if (index == 1 or (timing == .refreshed_deny and index == 2)) {
             if (expire_between_runs) try std.Io.sleep(std.testing.io, .fromMilliseconds(1_250), .awake);
+            if (timing == .expired) try expectExpiredMcpCatalog(runtime, activation.catalogGeneration());
             if (timing == .schema_changed) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.schema", .data = "schema" });
             if (timing == .expanded) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.extra", .data = "extra" });
             if (timing == .source_replaced) {
@@ -1920,9 +1933,9 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
                 refreshed.deinit();
             }
         }
-        const expired = (timing == .expired or timing == .schema_changed) and index > 0;
+        const withdrawn = timing == .schema_changed and index > 0;
         const deny = timing == .refreshed_deny and index > 0;
-        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (expired) "Call the expired echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
+        const run_id = try session.prepareRun(.{ .text = if (index == 0) "Call the selected echo tool." else if (withdrawn) "Call the withdrawn echo tool." else if (deny) "Deny this echo tool." else "Call the restored echo tool." });
         const choice: agent.PermissionChoice = if (deny) .deny_session else if (timing == .refreshed_allow or timing == .source_replaced) .allow_session else .allow_once;
         const result = try runWithPermission(runtime, session, run_id, choice);
         var terminal = result.terminal;
@@ -1930,15 +1943,15 @@ fn expectRepeatedMcpPermission(protocol_version: []const u8, timing: McpRepeatTi
         const cached = (timing == .refreshed_allow and index > 0) or
             (timing == .source_replaced and index > 1) or
             (timing == .refreshed_deny and index == 2);
-        try std.testing.expectEqual(@as(usize, if (expired or cached) 0 else 1), result.answers);
+        try std.testing.expectEqual(@as(usize, if (withdrawn or cached) 0 else 1), result.answers);
         try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
         try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
     }
     const trace = try tmp.dir.readFileAlloc(std.testing.io, "repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
-    const narrowed = timing == .expired or timing == .schema_changed or timing == .refreshed_deny or timing == .source_replaced;
+    const narrowed = timing == .schema_changed or timing == .refreshed_deny or timing == .source_replaced;
     try std.testing.expectEqual(@as(usize, if (narrowed) 1 else 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
-    if (timing == .expired or timing == .schema_changed)
+    if (timing == .schema_changed)
         // Both later Runs call a name absent from the effective tool set.
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"direction\":\"withdrawn-tool-result\""));
     if (timing == .source_replaced) {
@@ -2594,8 +2607,8 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     // A blocked refresh cannot turn a Task that originally had no MCP into
     // an MCP consumer, or make it depend on unrelated global readiness.
     {
-        current_state.refresh_pending = true;
-        defer current_state.refresh_pending = false;
+        current_state.refresh_pending = .user;
+        defer current_state.refresh_pending = null;
         var while_refreshing = try product_mcp.restoreAuthority(saved.mcp.?);
         defer while_refreshing.deinit();
         try std.testing.expect(while_refreshing.selection != null);
@@ -2725,7 +2738,7 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     }
 }
 
-test "expired MCP authority is typed and the same model succeeds after refresh" {
+test "MCP Selection made before catalog expiry can still open a Session" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -2770,9 +2783,9 @@ test "expired MCP authority is typed and the same model succeeds after refresh" 
         else => return error.TestUnexpectedResult,
     };
     defer first_activation.deinit();
-    const expired_selection = first_activation.takeSelection() orelse
+    const original_selection = first_activation.takeSelection() orelse
         return error.TestUnexpectedResult;
-    defer expired_selection.deinit();
+    defer original_selection.deinit();
     const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(
         std.testing.io,
         ".",
@@ -2797,16 +2810,16 @@ test "expired MCP authority is typed and the same model succeeds after refresh" 
             .canonical_root = workspace_root,
             .trust = .explicitly_trusted,
         },
-        .mcp_selection = expired_selection,
+        .mcp_selection = original_selection,
     };
     std.Io.Timeout.sleep(.{ .duration = .{
         .raw = std.Io.Duration.fromMilliseconds(250),
         .clock = .awake,
     } }, std.testing.io) catch return error.TestUnexpectedResult;
-    try std.testing.expectError(
-        error.McpNotRefreshed,
-        runtime.createSession(open_options),
-    );
+    try expectExpiredMcpCatalog(runtime, first_activation.catalogGeneration());
+    const original_session = try runtime.createSession(open_options);
+    try original_session.close(.session_close);
+    try runtime.releaseClosedSession(original_session);
 
     const refreshed_activation = switch (try runtime.activateMcp()) {
         .activated => |value| value,
@@ -3283,14 +3296,14 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         const previous_generation = mcp.state.activation.?.catalogGeneration();
         refresh_timer.now_ms = @max(refresh_timer.now_ms, mcp.state.refresh_not_before_ms orelse refresh_timer.now_ms);
         restarted_workbench.refreshMcpCatalog() catch |err| switch (err) {
-            error.CatalogLoading => try std.testing.expect(mcp.hasRefreshJob() or mcp.state.refresh_pending),
+            error.CatalogLoading => try std.testing.expect(mcp.hasRefreshJob() or mcp.state.refresh_pending != null),
             else => return err,
         };
-        if (mcp.state.refresh_pending and !mcp.hasRefreshJob()) restarted_workbench.onMcpRefreshTimer();
+        if (mcp.state.refresh_pending != null and !mcp.hasRefreshJob()) restarted_workbench.onMcpRefreshTimer();
         for (0..2000) |_| {
             try restarted_workbench.drainAgentEvents();
             restarted_workbench.syncLifecycle();
-            if (!mcp.hasRefreshJob() and !mcp.state.refresh_pending) break;
+            if (!mcp.hasRefreshJob() and mcp.state.refresh_pending == null) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.TestUnexpectedResult;
         try std.testing.expect(mcp.state.activation != null);
@@ -3517,7 +3530,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         const task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
         try std.testing.expectEqual(fresh_task_id + 1, task_id);
         try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.unavailable, try restarted_workbench.taskMcpAuthority(task_id));
-        try std.testing.expect(restarted_workbench.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_pending);
+        try std.testing.expect(restarted_workbench.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_pending != null);
         // A failed candidate must leave the third and last Session slot free.
         const third = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
         try std.testing.expectEqual(task_id + 1, third);

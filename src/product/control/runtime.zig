@@ -981,8 +981,10 @@ fn productMcpPorts(
     timer: McpRefreshTimer,
     notifier: ChangeNotifier,
     clock: task_runtime.RunClock,
+    log_sink: ?product_log.Sink,
 ) mcp_ports.Ports {
     return .{
+        .log_sink = log_sink,
         .executor = mcpExecutorPort(executor),
         .catalog = catalog,
         .timer = mcpTimerPort(timer),
@@ -1876,6 +1878,7 @@ pub const Runtime = struct {
                     configuration.mcp_refresh_timer,
                     configuration.change_notifier,
                     control.run_clock,
+                    control.log_sink,
                 ),
             );
             mcp_startup = null;
@@ -8581,10 +8584,10 @@ pub const Runtime = struct {
             }
             // Without a catalog for this account its content says nothing
             // yet; a renewal leaves the catalog as it is.
-            _ = self.admittedMetaskGeneration(use) orelse return .wait;
+            _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
         }
         return switch (self.custom_providers.lookup(binding.model_ref, .{ .bound = binding.source_generation })) {
-            .not_ready => .wait,
+            .not_ready => .catalog_loading,
             // A Metask source is one account: another account's catalog is
             // current. A Custom Provider's new key or endpoint never returns.
             .source_changed => if (metask) .{ .hold = .other_account } else .stop,
@@ -10564,7 +10567,7 @@ pub const Runtime = struct {
     fn reportRunUnauthorized(context: *anyopaque, generation: u64, code: ?[]const u8) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         const report = self.account_unauthorized orelse return;
-        report.report(generation, account_contract.Unauthorized.fromCode(code));
+        report.report(generation, account_contract.Unauthorized.fromCode(code), .run);
     }
 
     pub fn metaskCredentialRenewal(self: *Runtime) control_ports.MetaskCredentialRenewal {
@@ -17376,7 +17379,7 @@ test "Skill and MCP Unix time remains available without a Schedule timer" {
     var milliseconds: u64 = 123_456;
     control.run_clock = .{ .context = &milliseconds, .now_unix_ms_fn = Clock.now };
     try std.testing.expect(!control.schedule.timerEnabled());
-    const ports = productMcpPorts(control.executor, mcpCatalogPort(control.agent_runtime), .{}, .{}, control.run_clock);
+    const ports = productMcpPorts(control.executor, mcpCatalogPort(control.agent_runtime), .{}, .{}, control.run_clock, control.log_sink);
     try std.testing.expectEqual(@as(?u64, 123), runClockUnixSeconds(control.run_clock));
     try std.testing.expectEqual(@as(?u64, 123_456), ports.unix_clock.nowMs());
     milliseconds = 0;
@@ -19776,7 +19779,7 @@ test "a Metask Run that ended with 401 tells Account what Metask said" {
         calls: usize = 0,
         generation: u64 = 0,
         kind: account_contract.Unauthorized = .other,
-        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized) void {
+        fn report(context: *anyopaque, generation: u64, kind: account_contract.Unauthorized, _: account_contract.CredentialConsumer) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.calls += 1;
             self.generation = generation;
@@ -24137,6 +24140,7 @@ test "MCP runtime OAuth failure durably reauthorizes and preserves scope step-up
             .{},
             .{},
             control.run_clock,
+            control.log_sink,
         ),
         .{
             .preparation = preparation.take(),
@@ -24325,6 +24329,7 @@ test "MCP pending installation rejects newly known credentials and stale sources
         .{},
         .{},
         control.run_clock,
+        control.log_sink,
     ), .{
         .preparation = try mcp_configuration.prepare(control.allocator, null, true, false, .{}, .{
             .max_servers = 8,
@@ -24522,7 +24527,7 @@ test "empty MCP startup commits a proven manageable runtime" {
     ) != null);
     try control.beginMcpConfigurationApply(1);
     try std.testing.expectError(error.CatalogLoading, control.refreshMcpCatalog());
-    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending != null);
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
     const applying_snapshot = try control.writeAggregateFixture(&output);
     try std.testing.expect(std.mem.indexOf(
@@ -24545,7 +24550,7 @@ test "empty MCP startup commits a proven manageable runtime" {
         McpAdmissionBlockReason.pending_restart,
         mcp_testing.state(&control.mcp.?).admission.blocked,
     );
-    try std.testing.expect(!mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending == null);
     try std.testing.expect(control.mcp.?.hasRefreshJob());
 }
 
@@ -24691,7 +24696,7 @@ test "MCP authorization operation owns product phase and durable token boundary"
         mcp_configuration.ManagementOutcome.saved,
         try control.recoverMcpOauthOperation(durable_id),
     );
-    try std.testing.expect(!mcp_testing.state(&control.mcp.?).refresh_pending);
+    try std.testing.expect(mcp_testing.state(&control.mcp.?).refresh_pending == null);
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
     const oauth = mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].auth.oauth.?;
     try std.testing.expectEqualStrings("reauth_required", oauth.status);
@@ -24965,7 +24970,7 @@ test "MCP startup activation failure stays globally unavailable without inventin
         control.createTaskInWorkspace(1, 1, try TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }),
     );
     mcp_testing.state(&control.mcp.?).activation_failed = false;
-    blocked_job.outcome = .unavailable;
+    blocked_job.outcome = .{ .unavailable = .{ .activation = .refresh_failed } };
     blocked_job.state.store(.completed, .release);
     control.syncLifecycle();
     try std.testing.expect(!control.mcp.?.hasRefreshJob());
@@ -24985,7 +24990,7 @@ test "MCP startup activation failure stays globally unavailable without inventin
         .allowlists = &.{},
         .build_admission = false,
         .state = .init(.completed),
-        .outcome = .unavailable,
+        .outcome = .{ .unavailable = .{ .activation = .refresh_failed } },
     };
     mcp_testing.state(&control.mcp.?).activation_failed = false;
     mcp_testing.state(&control.mcp.?).refresh_request_generation = 3;

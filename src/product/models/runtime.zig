@@ -797,6 +797,18 @@ pub const Runtime = struct {
         return !std.meta.eql(before, self.metaskFacts());
     }
 
+    fn sourceChanged(self: *Runtime, dropped_models: usize, dropped_request: bool) void {
+        if (self.log_sink) |sink| sink.record(.info, .@"models.source_changed", .{
+            .changed = true,
+            .dropped = dropped_request or dropped_models != 0,
+            .dropped_models = dropped_models,
+        });
+    }
+
+    fn metaskModelCount(self: *const Runtime) usize {
+        return if (self.metask.catalog) |*catalog| catalog.models.items.len else 0;
+    }
+
     /// Follows the account an Account publication leaves. The content
     /// belongs to the account: another one, or none, empties it; a new
     /// credential for the same one changes nothing, except that a load
@@ -808,11 +820,15 @@ pub const Runtime = struct {
                 // Signed out only after an account: at a cold start without
                 // one nothing was lost.
                 const changed = !self.metask.signed_out and self.metask.followed_generation != 0;
-                if (changed) self.metask.signed_out = true;
+                if (changed) {
+                    self.metask.signed_out = true;
+                    self.sourceChanged(0, false);
+                }
                 self.metask.followed_generation = 0;
                 return .{ .changed = changed, .dropped = false };
             }
             const dropped = self.metask.request != null;
+            self.sourceChanged(self.metaskModelCount(), dropped);
             self.clearMetask(true);
             return .{ .changed = true, .dropped = dropped };
         };
@@ -831,6 +847,7 @@ pub const Runtime = struct {
             return .{ .changed = false, .dropped = false };
         }
         const dropped = self.metask.request != null;
+        self.sourceChanged(self.metaskModelCount(), dropped);
         self.clearMetask(false);
         self.metask.followed_generation = generation;
         // Account validated the account it gives; one Models could not hold
@@ -883,7 +900,9 @@ pub const Runtime = struct {
                 // Nothing to do with the credential: the one of the moment
                 // is as good as tried, so only another one, or the beat,
                 // asks again.
-                self.settleMetaskFailure(self.metask.catalog == null and self.metask.load == .loading, self.metask.followed_generation, false, .{ .code = .local_resource_exhausted, .retryable = false }, now_ms);
+                const failed: contract.CatalogFailure = .{ .code = .local_resource_exhausted, .retryable = false };
+                self.settleMetaskFailure(self.metask.catalog == null and self.metask.load == .loading, self.metask.followed_generation, false, failed, now_ms);
+                self.logCatalog(null, kind == .user, failed, .{});
                 return .{ .outcome = .{ .rejected = .local_resource_exhausted }, .changed = self.metaskChanged(before) };
             },
         } orelse {
@@ -932,11 +951,16 @@ pub const Runtime = struct {
         const before = self.metaskFacts();
         self.metask.request = null;
         const session = &completion.session;
+        const http = session.http;
         const failure: ?contract.ModelsError = failure: {
             if (!std.mem.eql(u8, session.ownerAccountId(), self.metask.principal.view())) break :failure .catalog_invalid;
             if (self.metask.catalog) |*catalog| if (catalog.sameContent(session)) break :failure null;
             const public_catalog = self.metask_public_catalog orelse break :failure .persistence_unavailable;
             const generation = self.freshGeneration(self.metask.generation) catch break :failure .local_resource_exhausted;
+            if (self.log_sink != null) {
+                const dropped = if (self.metask.catalog) |*catalog| catalog.droppedModels(session) else 0;
+                self.sourceChanged(dropped, false);
+            }
             if (self.metask.catalog) |*catalog| catalog.deinit();
             self.metask.catalog = session.take();
             public_catalog.replaceFromSession(&self.metask.catalog.?);
@@ -945,10 +969,13 @@ pub const Runtime = struct {
             break :failure null;
         };
         if (failure) |code| {
-            self.settleMetaskFailure(request.visible, request.generation, request.followed != self.metask.followed_generation, .{ .code = code, .retryable = false }, now_ms);
+            const failed: contract.CatalogFailure = .{ .code = code, .retryable = false, .http = http };
+            self.settleMetaskFailure(request.visible, request.generation, request.followed != self.metask.followed_generation, failed, now_ms);
+            self.logCatalog(request.id, request.user, failed, http);
         } else {
             self.followContentSource();
             self.persistMetaskSource();
+            self.logCatalog(request.id, request.user, null, http);
             self.metask.next = .{ .beat = now_ms +| metask_provider.refresh_interval_ms };
         }
         return self.metaskChanged(before);
@@ -961,7 +988,36 @@ pub const Runtime = struct {
         const before = self.metaskFacts();
         self.metask.request = null;
         self.settleMetaskFailure(request.visible, request.generation, request.followed != self.metask.followed_generation, failure, now_ms);
+        self.logCatalog(id, request.user, failure, failure.http);
         return self.metaskChanged(before);
+    }
+
+    fn logCatalog(self: *Runtime, id: ?u64, user: bool, failed: ?contract.CatalogFailure, http: contract.CatalogHttp) void {
+        const sink = self.log_sink orelse return;
+        // A new periodic refresh is independent of this load's scheduled retry.
+        const retry = failed != null and self.metask.next == .soon;
+        const cause = if (failed) |f| f.cause else null;
+        const origin: ?log.Origin = if (cause) |err| switch (err) {
+            error.Unauthorized, error.Forbidden, error.RateLimited, error.ServiceUnavailable, error.ProtocolInvalid, error.CatalogTooLarge, error.CatalogFieldTooLarge => .external_service,
+            error.DeadlineExceeded => .environment,
+            error.Cancelled => .user,
+            error.SourceCandidateInvalid, error.ModelNotFound, error.OutOfMemory => .internal,
+        } else if (failed != null) .internal else null;
+        const cancelled = if (cause) |err| err == error.Cancelled else false;
+        const level: log.Level = if (failed == null or cancelled) .info else if (retry) .warn else .@"error";
+        sink.record(level, .@"models.catalog_refreshed", .{
+            .catalog_request_seq = id,
+            .kind = @as(contract.CatalogRequestKind, if (user) .user else .due),
+            .outcome = @as(enum { succeeded, failed, cancelled }, if (cancelled) .cancelled else if (failed != null) .failed else .succeeded),
+            .@"error" = cause,
+            .error_code = if (failed) |f| f.code else contract.ModelsError.none,
+            .origin = origin,
+            .retryable = retry,
+            .model_count = self.metaskModelCount(),
+            .http_request = http.http_request,
+            .http_status = http.http_status,
+            .request_id = http.request_id,
+        });
     }
 
     /// A load gets one more try a moment later when that may help; then it
@@ -3834,6 +3890,7 @@ const MetaskCatalogFixture = struct {
         var session = metask_provider.CatalogSession.init(std.testing.allocator);
         defer session.deinit();
         try metask_provider.TestSupport.replaceOwnedCatalog(&session, principal, models);
+        session.http.received(200, log.RequestId.init("gw-loaded"));
         var completion = metask_provider.OwnedCatalogCompletion.init(&session);
         var port = completion.ownedPort();
         return self.runtime.completeMetaskCatalogRequest(id, &port, now_ms);
@@ -3847,6 +3904,34 @@ const MetaskCatalogFixture = struct {
 const catalog_one = [_]contract.ModelView{.{ .id = "model-1", .display_name = "Model One" }};
 const catalog_two = [_]contract.ModelView{ .{ .id = "model-1", .display_name = "Model One" }, .{ .id = "model-2", .display_name = "Model Two" } };
 const catalog_two_reordered = [_]contract.ModelView{ .{ .id = "model-2", .display_name = "Model Two" }, .{ .id = "model-1", .display_name = "Model One" } };
+
+test "catalog logs a failed load, its retry, and the model a later refresh removed" {
+    var fixture: MetaskCatalogFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const runtime = &fixture.runtime;
+    var records: log.testing.Records = .{};
+    runtime.log_sink = records.sink();
+    _ = runtime.followMetaskPrincipal("principal", 17);
+    const first = fixture.begin(.due, 17, 0).outcome.started;
+    var failed = metask_provider.failure(error.ServiceUnavailable);
+    failed.http.received(503, log.RequestId.init("gw-failed"));
+    _ = runtime.failMetaskCatalogRequest(first, failed, 0);
+    const retry = fixture.begin(.due, 17, metask_provider.retry_delay_ms).outcome.started;
+    _ = try fixture.complete(retry, &catalog_two, metask_provider.retry_delay_ms);
+    const refresh = fixture.begin(.user, 17, 3000).outcome.started;
+    _ = try fixture.complete(refresh, &catalog_one, 3000);
+    const final = fixture.begin(.user, 17, 4000).outcome.started;
+    _ = runtime.failMetaskCatalogRequest(final, metask_provider.failure(error.Forbidden), 4000);
+    try std.testing.expectEqual(@as(usize, 7), records.count);
+    try records.expect(0, .@"models.source_changed", .info, .{ .changed = true, .dropped = false });
+    try records.expect(1, .@"models.catalog_refreshed", .warn, .{ .catalog_request_seq = first, .kind = "due", .outcome = "failed", .@"error" = "ServiceUnavailable", .error_code = "catalog_unavailable", .origin = "external_service", .http_status = 503, .request_id = "gw-failed", .retryable = true, .model_count = 0 });
+    try records.expect(2, .@"models.source_changed", .info, .{ .changed = true, .dropped = false });
+    try records.expect(3, .@"models.catalog_refreshed", .info, .{ .catalog_request_seq = retry, .kind = "due", .outcome = "succeeded", .error_code = "none", .model_count = 2, .request_id = "gw-loaded" });
+    try records.expect(4, .@"models.source_changed", .info, .{ .changed = true, .dropped = true, .dropped_models = 1 });
+    try records.expect(5, .@"models.catalog_refreshed", .info, .{ .catalog_request_seq = refresh, .kind = "user", .outcome = "succeeded", .error_code = "none", .model_count = 1, .request_id = "gw-loaded" });
+    try records.expect(6, .@"models.catalog_refreshed", .@"error", .{ .catalog_request_seq = final, .kind = "user", .outcome = "failed", .@"error" = "Forbidden", .error_code = "account_suspended", .origin = "external_service", .retryable = false });
+}
 
 test "the Metask catalog follows its account: a new credential changes nothing, another account empties it" {
     var fixture: MetaskCatalogFixture = undefined;

@@ -333,11 +333,12 @@ pub fn productCancelCause(
 pub fn classifyAgentTerminal(
     result: *const agent.TerminalResult,
 ) TerminalDecision {
-    if (result.failure == .dependency_contract) return .{
+    const contract_failure: TerminalDecision = .{
         .phase = .failed,
         .outcome = .dependency_contract_failure,
         .cause = .dependency_contract_failure,
     };
+    if (result.failure == .dependency_contract) return contract_failure;
     if (result.termination_signal) |signal| switch (signal) {
         .permission_required => return decisionForSignal(signal),
         else => {},
@@ -383,6 +384,7 @@ pub fn classifyAgentTerminal(
             else
                 .provider_failure,
         },
+        .budget, .backgrounded => contract_failure,
         .checkpoint_budget_exhausted, .checkpoint_resource_limit => .{
             .phase = .stopped,
             .outcome = .stopped,
@@ -391,11 +393,7 @@ pub fn classifyAgentTerminal(
     };
     if (result.termination_signal != null and !result.coreWasInvoked())
         return decisionForSignal(result.termination_signal);
-    return .{
-        .phase = .failed,
-        .outcome = .dependency_contract_failure,
-        .cause = .dependency_contract_failure,
-    };
+    return contract_failure;
 }
 
 fn effectiveTerminationSignal(result: *const agent.TerminalResult) ?agent.TerminationSignal {

@@ -29,7 +29,7 @@ pub const Stores = struct {
     attachments: ?product_control.AttachmentFileStore = null,
     file_change: ?product_task.file_change_store.FileStore = null,
     scheduled_task: ?schedule_persistence.FileStore = null,
-    scheduled_task_restore_failed: bool = true,
+    scheduled_task_restore_error: ?anyerror = error.StoreUnavailable,
     scheduled_task_restored_bytes: ?[]u8 = null,
     skill_management: ?skill_management.FileStore = null,
     skill_management_restore_failed: bool = true,
@@ -83,14 +83,15 @@ pub const Stores = struct {
             paths.fileChangeBlobsDir(),
         ));
 
-        self.scheduled_task = openedOrNull(sink, .schedules, schedule_persistence.FileStore.init(
-            io,
-            paths.workbenchDir(),
-        ));
-        self.scheduled_task_restore_failed = self.scheduled_task == null;
+        self.scheduled_task_restore_error = null;
+        self.scheduled_task = schedule_persistence.FileStore.init(io, paths.workbenchDir()) catch |err| failed: {
+            self.scheduled_task_restore_error = err;
+            log.storageOpenFailed(sink, .schedules, err);
+            break :failed null;
+        };
         self.scheduled_task_restored_bytes = if (self.scheduled_task) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
-                self.scheduled_task_restore_failed = true;
+                self.scheduled_task_restore_error = err;
                 log.storageOpenFailed(sink, .schedules, err);
                 break :failed null;
             }

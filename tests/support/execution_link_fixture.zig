@@ -606,6 +606,7 @@ fn exerciseFailedHttp(io: std.Io) !void {
     };
     var http_engine: http.Engine = undefined;
     http_engine.init(std.heap.c_allocator, io);
+    http_engine.log_sink = logging.sink();
     defer http_engine.deinit();
     const result = http_engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .deadline = logging.deadline(io, 1000) } }, Fetch.run, .{});
     if (result.diagnostic == null) return error.ExpectedHttpFailure;

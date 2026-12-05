@@ -31,7 +31,21 @@ pub const UsageStatsRange = struct {
     before: []const u8,
 };
 
+pub const RequestId = @import("metawork_log_contract").RequestId;
+
+pub const Observation = struct {
+    http_request: ?u64 = null,
+    http_status: ?u16 = null,
+    request_id: ?RequestId = null,
+
+    pub fn received(self: *Observation, status: u16, id: ?RequestId) void {
+        self.http_status = status;
+        self.request_id = id;
+    }
+};
+
 pub const Response = struct {
+    request_id: ?RequestId = null,
     status: u16,
     body: []const u8,
 };
@@ -75,6 +89,7 @@ pub const Cancellation = struct {
 pub const RequestControl = struct {
     cancellation: *const Cancellation,
     deadline: std.Io.Clock.Timestamp,
+    observation: ?*Observation = null,
 };
 
 pub const Transport = struct {

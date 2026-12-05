@@ -192,13 +192,18 @@ const started = ui.find(
 );
 assert(started && started.seq < completed.seq);
 assert.equal(started.fields.process_number, 1);
-assert(
-  execution.some(
-    (r) =>
-      r.fields.message?.includes("http id=") &&
-      r.fields.message.includes("cause="),
-  ),
-);
+for (const header of execution.filter((row) => row.event === "log.header")) {
+  const failures = execution.filter(
+    (row) => row.pid === header.pid && row.event === "http.request_failed",
+  );
+  assert.equal(failures.length, 1);
+  const [{ level, fields }] = failures;
+  assert.equal(level, "info");
+  assert.equal(fields.summary.phase, "connect");
+  assert.equal(fields.summary.cause, "connect_failed");
+  assert.equal(fields.origin, "environment");
+  assert(!Object.hasOwn(fields, "message"));
+}
 assert(execution.some((r) => r.event === "execution.serving"));
 assert.equal(
   new Set(execution.filter((r) => r.event === "log.header").map((r) => r.pid))

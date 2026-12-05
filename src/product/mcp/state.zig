@@ -485,6 +485,8 @@ pub const McpTaskReference = struct {
     }
 };
 
+pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry };
+
 pub const McpProductState = struct {
     preparation: mcp_configuration.Preparation,
     activation: ?*lifecycle.McpActivation,
@@ -492,7 +494,7 @@ pub const McpProductState = struct {
     management: ?mcp_configuration.ManagementPort,
     admission: McpAdmissionAuthority,
     refresh_request_generation: u64 = 0,
-    refresh_pending: bool = false,
+    refresh_pending: ?RefreshCause = null,
     refresh_deadline_ms: ?u64 = null,
     expiry_deadline_ms: ?u64 = null,
     catalog_observed_at_ms: ?u64 = null,
