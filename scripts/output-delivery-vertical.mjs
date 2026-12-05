@@ -407,13 +407,28 @@ export async function runOutputDeliveryVertical({
           items[index],
         );
     }
+    async function showOutputs() {
+      if (
+        await webview.evaluate(
+          "Boolean(document.querySelector('#task-panel-tabpanel .run-outputs-list'))",
+        )
+      )
+        return;
+      const count = (await task()).conversationOutputs?.length ?? 0;
+      await clickLabel(
+        labels("outputs.view_all").map((label) =>
+          label.replace("{count}", String(count)),
+        ),
+        ".run-outputs-link",
+      );
+    }
     // `check` is in the outputs list; everything else is in the file's menu.
     // A file that was opened or shown in its folder answers for itself.
     async function click(action, expected, record = output) {
       const before = await webview.evaluate(`window.__outputActions.length`);
       const list = action === "check";
       if (list) {
-        await clickLabel(labels("outputs.view"));
+        await showOutputs();
         await clickLabel(labels("outputs.more"), `${listed(record.id)} button`);
         await clickLabel(
           labels("outputs.check"),
@@ -718,7 +733,7 @@ export async function runOutputDeliveryVertical({
       "Manually registered HTML output",
     );
     assert.equal(htmlOutput.runId, page.id);
-    await clickLabel(labels("outputs.view"));
+    await showOutputs();
     const htmlButtons = `#task-panel-tabpanel [data-output-id="${htmlOutput.id}"] button`;
     await clickLabel(labels("outputs.more"), htmlButtons);
     await clickLabel(
@@ -736,7 +751,7 @@ export async function runOutputDeliveryVertical({
     );
     assert.equal(browser.observed(), undefined);
     if (nativeOutputProbe) {
-      await clickLabel(labels("outputs.view"));
+      await showOutputs();
       await clickLabel(labels("outputs.more"), htmlButtons);
       await clickLabel(
         labels("outputs.open_browser"),

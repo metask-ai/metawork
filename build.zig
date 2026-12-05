@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
     const contract_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-contract", .root_module = existingImport(logging, "metawork_log_contract") }));
     const engine_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-log-engine", .root_module = existingImport(logging, "metawork_log_engine") }));
     // The default App and Bridge roots already run these filtered cases.
-    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics" } })).step);
+    log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-renderer-log", .root_module = test_modules.app, .filters = &.{ "Renderer error reports", "Bridge diagnostics", "startup reports an unclean", "startup classifies Office Skill" } })).step);
     log_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-bridge-log", .root_module = test_modules.bridge, .filters = &.{"Bridge diagnostics"} })).step);
     const invalid = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/log_runtime_string.zig"),
@@ -258,6 +258,27 @@ pub fn build(b: *std.Build) void {
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
     const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const receipt_module = b.createModule(.{
+            .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
+            .target = modules.app.resolved_target,
+            .optimize = test_modules.app.optimize,
+        });
+        // Use the SDK's desktop link configuration for the actual AppKit backend.
+        receipt_module.addImport("desktop", artifacts.exe.root_module);
+        receipt_module.addImport("metawork_app", modules.app);
+        receipt_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+        const receipt_child = b.addTest(.{
+            .name = "metawork-macos-install-receipt",
+            .root_module = receipt_module,
+            .filters = &.{"startup with a macOS SDK install receipt"},
+        });
+        const receipts = b.addSystemCommand(&.{"node"});
+        receipts.addFileArg(b.path("tests/integration/macos_install_receipts.mjs"));
+        receipts.addArtifactArg(receipt_child);
+        update_host_step.dependOn(&receipts.step);
+        artifacts.tests.step.dependOn(&receipts.step);
+    }
     update_host_step.dependOn(&run_update_tests.step);
     update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-control", .root_module = test_modules.product_control_runtime, .filters = &.{ "updates", "snapshot serializer matches", "Automatic Workspace snapshot exposes" } })).step);
     update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-host", .root_module = test_modules.app, .filters = &.{"updates"} })).step);
@@ -1003,6 +1024,7 @@ fn addRendererWireGenerator(b: *std.Build) void {
     renderer_errors.addImport("metawork_log_contract", metawork_log_contract);
     module.addImport("renderer_errors", renderer_errors);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
+    inbox.addImport("metawork_log_contract", metawork_log_contract);
     inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
     inbox.addImport("metawork_product_update", update);
@@ -2153,6 +2175,7 @@ fn wireAgentCore(
     // stays Application-only.
     account_oauth.addImport("metawork_http_contract", metawork_http_contract);
     product_update.addImport("metawork_http_contract", metawork_http_contract);
+    product_inbox.addImport("metawork_log_contract", metawork_log_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
     product_inbox.addImport("metawork_http_sse", metawork_http_sse);

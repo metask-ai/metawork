@@ -153,6 +153,7 @@ pub const Stream = struct {
 };
 
 pub const Response = struct {
+    http_request: ?u64 = null,
     status: u16,
     body_len: usize = 0,
     /// For 429 and 503: the server's wait, in whole seconds.
@@ -248,7 +249,11 @@ pub const Adapter = struct {
             .elapsed = .fromMilliseconds(evidence.elapsed_ms),
         } else null;
         return switch (result.outcome) {
-            .completed => |response| response catch |err| mapError(err, cancellation),
+            .completed => |answer| completed: {
+                var response = answer catch |err| return mapError(err, cancellation);
+                response.http_request = result.http_request;
+                break :completed response;
+            },
             .failed => |err| mapError(err, cancellation),
         };
     }

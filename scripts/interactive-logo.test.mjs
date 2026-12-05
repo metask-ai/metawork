@@ -232,9 +232,9 @@ test("click pokes squash then bounce on an independent layer; repeated clicks re
   const transform = view.container.querySelector("svg").style.transform;
   act(() => button.click());
   assert.equal(pokes.length, 1);
-  assert.equal(pokes[0].options.duration, 720);
-  assert.match(pokes[0].keyframes[1].transform, /scale\(1.22, 0.65\)/);
-  assert.match(pokes[0].keyframes[2].transform, /translateY\(-7px\)/);
+  assert.equal(pokes[0].options.duration, 840);
+  assert.match(pokes[0].keyframes[1].transform, /scale\(1.25, 0.52\)/);
+  assert.match(pokes[0].keyframes[2].transform, /translateY\(-24px\)/);
   assert.equal(
     pokes[0].keyframes.at(-1).transform,
     "translateY(0) scale(1) rotate(0deg)",
@@ -276,18 +276,25 @@ test("pointer down holds a squash until release, releasing outside rebounds once
   assert.equal(pokes[0].options.fill, "forwards");
   assert.match(
     pokes[0].keyframes.at(-1).transform,
-    /translateY\(8px\)/,
+    /translateY\(13px\)/,
     "press sinks the body while keeping the button still",
   );
-  assert.match(pokes[0].keyframes.at(-1).transform, /scale\(1.22, 0.65\)/);
+  assert.match(pokes[0].keyframes.at(-1).transform, /scale\(1.25, 0.52\)/);
   step(90);
   assert.equal(pokes.length, 1, "holding does not start a bounce");
   assert.equal(pokes[0].cancelled, false);
   pointer(window, "pointerup");
   assert.equal(pokes.length, 2);
   assert.equal(pokes[0].cancelled, true);
-  assert.equal(pokes[1].options.duration, 620);
-  assert.match(pokes[1].keyframes[1].transform, /translateY\(-7px\)/);
+  assert.equal(pokes[1].options.duration, 720);
+  assert.match(pokes[1].keyframes[1].transform, /translateY\(-24px\)/);
+  move(250, 250);
+  step(90);
+  assert.equal(
+    pokes[1].cancelled,
+    false,
+    "settled hover motion must not cancel an outside release jump",
+  );
   act(() =>
     button.dispatchEvent(
       new window.MouseEvent("click", { bubbles: true, detail: 1 }),

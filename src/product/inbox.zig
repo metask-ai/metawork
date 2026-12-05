@@ -7,6 +7,7 @@
 //! connection state, the identity, the unread facts, the sync work and when
 //! it runs, and the conversation list. It never holds the device key.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const http = @import("metawork_http_contract");
 const sse = @import("metawork_http_sse");
 const update = @import("metawork_product_update");
@@ -2055,7 +2056,7 @@ pub const Failure = union(enum) {
     /// No answer, a server error or 429, or no byte for too long. Retried
     /// after the next delay, at least `retry_after_s`; any success on the
     /// binding clears the delay.
-    transport: struct { diagnostic: ?Diagnostic = null, retry_after_s: ?u32 = null },
+    transport: struct { diagnostic: ?Diagnostic = null, retry_after_s: ?u32 = null, http_status: ?u16 = null },
     /// 400, an answer this client cannot use, or one message past its
     /// bound: a success elsewhere does not clear it.
     content: ?Diagnostic,
@@ -2301,6 +2302,7 @@ pub const Management = struct {
 };
 
 pub const Runtime = struct {
+    log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
     available: bool = false,
     /// The current binding, or none. Bumped on every change so a result or a
@@ -2458,6 +2460,8 @@ pub const Runtime = struct {
 
     /// One call from Application; whether the projection changed.
     pub fn dispatch(self: *Runtime, value: Call) std.mem.Allocator.Error!bool {
+        const previous = self.state();
+        defer if (self.log_sink) |sink| self.recordTransition(sink, previous, value);
         switch (value) {
             .start => |active| self.start(active),
             .stop => {
@@ -2518,6 +2522,36 @@ pub const Runtime = struct {
             .complete_stream => |call| return self.completeStream(call.now_ms, call.id, call.end),
         }
         return false;
+    }
+
+    fn recordTransition(self: *const Runtime, sink: log.Sink, previous: State, call: Call) void {
+        const current = self.state();
+        if (current == previous) return;
+        const level: log.Level = switch (current) {
+            .reauthorize => .@"error",
+            .@"unreachable" => .warn,
+            else => .info,
+        };
+        const origin: ?log.Origin = switch (current) {
+            .reauthorize => .external_service,
+            .@"unreachable" => switch (call) {
+                .binding_failed => .environment,
+                .complete_sync => |c| if (c.result == .failed) failureOrigin(c.result.failed) else .unknown,
+                .complete_forward => |c| if (c.result.failure) |failure| failureOrigin(failure) else .unknown,
+                else => .unknown,
+            },
+            else => null,
+        };
+        sink.record(level, .@"inbox.state_changed", .{ .from = previous, .to = current, .storage = self.storage, .origin = origin });
+    }
+
+    fn failureOrigin(failure: Failure) log.Origin {
+        return switch (failure) {
+            .transport => |fact| if (fact.http_status != null) .external_service else if (fact.diagnostic) |d| log.httpFailureOrigin(d.cause, d.phase) orelse .user else .environment,
+            .content => |diagnostic| if (diagnostic) |d| log.httpFailureOrigin(d.cause, d.phase) orelse .user else .external_service,
+            .refused, .not_found => .external_service,
+            .storage => .unknown,
+        };
     }
 
     pub fn start(self: *Runtime, active: bool) void {

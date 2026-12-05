@@ -87,7 +87,6 @@ type TaskPanelProps = {
   actions?: ReactNode;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
-  onClose: () => void;
 };
 
 export function TaskPanel(props: TaskPanelProps) {
@@ -115,7 +114,6 @@ function TaskPanelFrame({
   actions,
   onSelectTab,
   onCloseTab,
-  onClose,
 }: TaskPanelProps) {
   const { t } = useI18n();
   const openMenu = useOpenFileMenu();
@@ -316,16 +314,6 @@ function TaskPanelFrame({
               </Tooltip.Positioner>
             </Tooltip.Portal>
           </Tooltip.Root>
-          {tabs.length > 0 && (
-            <button
-              type="button"
-              className="task-panel-close focus-ring"
-              aria-label={t("task_panel.hide")}
-              onClick={onClose}
-            >
-              <Icon name="close" />
-            </button>
-          )}
         </div>
       </header>
       <div
