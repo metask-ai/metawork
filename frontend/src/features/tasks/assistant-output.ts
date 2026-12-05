@@ -174,6 +174,23 @@ export type ProcessFold = {
   entries: RunReadingEntry[];
 };
 
+/**
+ * A message this Run never took in starts the next exchange, so it reads
+ * after this answer: a queued or local message, or an interjection that was
+ * not adopted (carried into a continuation, moved to a new Run, or left for
+ * an explicit retry). Adopted ones, and old ones whose fate is unknown, stay
+ * where they happened.
+ */
+function laterUserInput(entry: RunReadingEntry) {
+  return (
+    entry.kind === "submission" ||
+    entry.kind === "local" ||
+    (entry.kind === "input" &&
+      entry.input.state !== "adopted" &&
+      entry.input.state !== "unknown")
+  );
+}
+
 function completedReadingFlow(
   entries: RunReadingEntry[],
   endOfActivity: number,
@@ -197,6 +214,20 @@ function completedReadingFlow(
   const before: (RunReadingEntry | ProcessFold)[] = [];
   const deliveries: RunReadingEntry[] = [];
   const after: RunReadingEntry[] = [];
+  const later: RunReadingEntry[] = [];
+  // User messages never change order among themselves: only the ones after
+  // the last message this Run took in can move below its answer.
+  const lastKeptMessage = entries.reduce(
+    (last, entry, index) =>
+      index < processEnd &&
+      (entry.kind === "input" ||
+        entry.kind === "submission" ||
+        entry.kind === "local") &&
+      !laterUserInput(entry)
+        ? index
+        : last,
+    -1,
+  );
   const collapseCommentary =
     (answer?.kind === "assistant" && Boolean(answer.parts.at(-1)?.content)) ||
     entries.some(
@@ -216,6 +247,12 @@ function completedReadingFlow(
       entry.kind === "files"
     ) {
       deliveries.push(entry);
+    } else if (
+      index < processEnd &&
+      index > lastKeptMessage &&
+      laterUserInput(entry)
+    ) {
+      later.push(entry);
     } else if (index < processEnd) {
       if (
         entry.kind === "group" ||
@@ -239,6 +276,8 @@ function completedReadingFlow(
     ) {
       fold.entries.push({
         ...answer,
+        // Its own identity: the answer's footer belongs under the answer only.
+        identity: `${answer.identity}:commentary`,
         parts: commentary,
         redacted: false,
       });
@@ -247,6 +286,15 @@ function completedReadingFlow(
   }
   if (fold.entries.length > 0) before.push(fold);
   if (answer) before.push(answer);
+  // Earlier unread messages go before messages anchored after the answer,
+  // and after this Run's own closing entries.
+  const firstMessage = after.findIndex(
+    (entry) =>
+      entry.kind === "input" ||
+      entry.kind === "submission" ||
+      entry.kind === "local",
+  );
+  after.splice(firstMessage === -1 ? after.length : firstMessage, 0, ...later);
   return [...before, ...deliveries, ...after];
 }
 
