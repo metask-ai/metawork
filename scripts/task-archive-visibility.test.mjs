@@ -497,8 +497,9 @@ test("Global search skips filtered pages and discards a closed search session", 
     null,
   );
 
+  // Close in the same turn, while the search debounce is still pending.
   fireEvent.change(input(), { target: { value: "cancelled" } });
-  await user.click(close());
+  fireEvent.click(close());
   await waitFor(() => assertFocused(launcher));
   await user.click(launcher);
   assert.equal(input().value, "");

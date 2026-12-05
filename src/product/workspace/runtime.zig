@@ -672,17 +672,6 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn availableManualBindingAt(self: *const Runtime, index: usize) ?Binding {
-        const fact = self.factsAt(index) orelse return null;
-        if (fact.kind != .manual or !fact.visible or
-            fact.authorization != .available) return null;
-        return .{
-            .id = fact.id,
-            .epoch = fact.epoch,
-            .canonical_root = fact.canonical_root,
-        };
-    }
-
     pub fn visibleManualBindingAt(self: *const Runtime, index: usize) ?Binding {
         const fact = self.factsAt(index) orelse return null;
         if (fact.kind != .manual or !fact.visible) return null;

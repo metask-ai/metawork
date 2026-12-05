@@ -1,5 +1,8 @@
 import { fixtureModelSelection } from "./test-support/fixture-model-selection.mjs";
-import { readProbeProductState } from "./probe-product-state.mjs";
+import {
+  readProbeSkillScope,
+  readProbeProductState,
+} from "./probe-product-state.mjs";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -228,7 +231,15 @@ try {
       const item = current.workspaces?.find(
         (candidate) => candidate.id === workspaceId,
       );
-      const catalog = item?.skillCatalog;
+      const catalog = (
+        await readProbeSkillScope(
+          invokeBridge,
+          "1",
+          current,
+          workspaceId,
+          "composer",
+        )
+      )?.catalog;
       return item?.authorization === "available" &&
         (catalog?.availability === "ready" ||
           catalog?.availability === "degraded") &&

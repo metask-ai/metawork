@@ -842,7 +842,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.confirm.delete.body":
     "这会移除配置，新任务不再使用该服务。现有任务继续使用当前连接，并遵守工具授权。",
   "mcp.confirm.delete.action": "删除连接器",
-  "skills.subtitle": "管理 MetaWork 中的个人技能。",
+  "skills.subtitle": "管理个人或工作目录的技能。",
   "skills.import": "导入技能",
   "skills.import.action": "导入",
   "skills.import_first": "导入第一个技能",
@@ -854,6 +854,9 @@ export const zhCN: Record<MessageId, string> = {
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",
   "skills.section.skills": "技能",
+  "skills.enablement.inherit": "使用个人设置",
+  "skills.scope_label": "技能范围",
+  "skills.source_directory_error": "技能目录检查失败：{reason}。",
   "skills.scope.personal": "个人",
   "skills.status.pending": "等待验证",
   "skills.status.recovery_required": "需要恢复",

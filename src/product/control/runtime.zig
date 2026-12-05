@@ -1488,6 +1488,7 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
+    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64 } = @splat(null),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     executor: *executor_impl.Executor,
@@ -1867,7 +1868,6 @@ pub const Runtime = struct {
         );
         if (control.schedule.takeChanged()) control.bumpRevision();
         control.recoverSkillTransactionsForScopeNoFail(.personal);
-        control.skill.ensurePersonalCatalog(control.skillProjectionBudget());
         // This is the last ownership move in init: no later operation may fail.
         // The first health observation is committed before App exposes Bridge
         // ingress or loads the Renderer window.
@@ -3800,11 +3800,6 @@ pub const Runtime = struct {
             .workspace_id = workspace.id,
             .workspace_epoch = workspace.epoch,
         } });
-        self.skill.ensureWorkspaceCatalog(
-            workspace.id,
-            workspace.epoch,
-            self.skillProjectionBudget(),
-        ) catch unreachable;
         self.bumpRevision();
         return workspace.id;
     }
@@ -3902,6 +3897,78 @@ pub const Runtime = struct {
         const workspace = self.workspace.binding(workspace_id) orelse
             return error.UnknownWorkspace;
         return self.skill.workspaceCatalogProjection(workspace.id, workspace.epoch);
+    }
+
+    pub const SkillReader = enum { composer, management };
+    pub const SkillReadScope = skill_runtime.ManagementScope;
+
+    fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
+        for (self.skill_readers) |reader| if (reader) |active| {
+            if (active.scope.eql(scope)) return;
+        };
+        if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
+        self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
+    }
+
+    pub fn closeSkillReader(self: *Runtime, reader: SkillReader, epoch: ?u64) void {
+        const slot = &self.skill_readers[@intFromEnum(reader)];
+        const active = slot.* orelse return;
+        if (epoch) |released_epoch| if (released_epoch < active.security_epoch) return;
+        slot.* = null;
+        self.releaseUnusedSkillScope(active.scope);
+    }
+
+    pub fn clearSkillReaders(self: *Runtime) void {
+        inline for (std.meta.tags(SkillReader)) |reader| self.closeSkillReader(reader, null);
+    }
+
+    /// One replaceable subscription per visible surface of the live connection.
+    pub fn selectSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope) Error!?CatalogProjection {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const slot = &self.skill_readers[@intFromEnum(reader)];
+        if (slot.*) |previous| {
+            if (requested == null or !previous.scope.eql(requested.?)) self.closeSkillReader(reader, null);
+        }
+        const scope = requested orelse return null;
+        errdefer self.closeSkillReader(reader, null);
+        if (scope == .project) {
+            const project = scope.project;
+            const facts = self.workspace.facts(project.workspace_id) orelse return error.UnknownWorkspace;
+            if (facts.epoch != project.workspace_epoch) return error.WorkspaceEpochMismatch;
+            if (facts.kind == .manual and !workspaceSkillCatalogAuthorized(facts)) return error.WorkspaceUnavailable;
+            if (facts.kind == .automatic and (facts.authorization != .available or reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
+                !self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())))) return error.WorkspaceUnavailable;
+            if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+        }
+        slot.* = .{ .scope = scope, .security_epoch = self.projectionSecurityEpoch() };
+        return switch (scope) {
+            .personal => blk: {
+                self.skill.ensurePersonalCatalog(self.skillProjectionBudget());
+                break :blk self.skill.personalCatalogProjection();
+            },
+            .project => |project| blk: {
+                try self.skill.ensureWorkspaceCatalog(project.workspace_id, project.workspace_epoch, self.skillProjectionBudget());
+                break :blk try self.skill.workspaceCatalogProjection(project.workspace_id, project.workspace_epoch);
+            },
+        };
+    }
+
+    pub fn readSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope, output: []u8) Error![]const u8 {
+        const projection = (try self.selectSkillScope(reader, requested)) orelse return "null";
+        const scope = requested.?;
+        const text = self.liveViewText();
+        var writer = std.Io.Writer.fixed(output);
+        writer.writeAll("{\"catalog\":") catch return error.SnapshotTooLarge;
+        try skill_runtime.Runtime.writeCatalogProjection(&writer, skillTextProjection(&text), projection);
+        writer.writeAll(",\"sourceDiscovery\":") catch return error.SnapshotTooLarge;
+        switch (scope) {
+            .personal => try self.skill.writePersonalSourceDiscovery(&writer),
+            .project => |project| try self.skill.writeWorkspaceSourceDiscovery(&writer, project.workspace_id, project.workspace_epoch),
+        }
+        writer.writeAll(",\"management\":") catch return error.SnapshotTooLarge;
+        if (reader == .management) try self.writeSkillManagement(&writer, &text, scope) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return writer.buffered();
     }
 
     pub fn skillCatalog(self: *const Runtime) CatalogProjection {
@@ -6500,6 +6567,9 @@ pub const Runtime = struct {
         // Required history commits get this wake before an opportunistic projection.
         // A confirmed full snapshot already includes the ordinary lifecycle facts.
         if (durable_changed and self.approval_history_dirty) self.commitTaskStateNoFail();
+        for (0..self.skill.catalogScopeCount()) |index| {
+            if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
+        }
         self.flushApprovalProjectionNoFail();
         if (changed) self.bumpRevision();
         return task_sync.mcp_refresh_needed;
@@ -7592,13 +7662,6 @@ pub const Runtime = struct {
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeInstallation(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("{\"operations\":[],\"notice\":null}") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"skillCatalog\":") catch
-            return error.SnapshotTooLarge;
-        try skill_runtime.Runtime.writeCatalogProjection(
-            writer,
-            skillTextProjection(text),
-            self.skill.personalCatalogProjection(),
-        );
     }
 
     pub fn writeSnapshot(self: *Runtime, output: []u8, request_input: ViewRequest) (Error || error{InvalidViewRequest})!SnapshotRead {
@@ -7692,7 +7755,7 @@ pub const Runtime = struct {
                 writer.print("{{\"kind\":\"{s}\",\"value\":", .{@tagName(request.management)}) catch return error.SnapshotTooLarge;
                 switch (request.management) {
                     .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
-                    .skills => try self.writeSkillManagement(writer, text),
+                    .skills => try self.writeSkillManagement(writer, text, null),
                     .mcp => try self.writeMcpProjection(writer, text),
                     .schedules => {
                         const authority = self.scheduleAuthority();
@@ -8061,37 +8124,13 @@ pub const Runtime = struct {
             return error.SnapshotTooLarge;
     }
 
-    fn workspaceViewWriteCatalog(
-        context: *const anyopaque,
-        writer: *std.Io.Writer,
-        workspace_id: u64,
-        workspace_epoch: u64,
-    ) product_workspace.ViewError!void {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        const workspace = view.runtime.workspace.facts(workspace_id) orelse unreachable;
-        std.debug.assert(workspace.epoch == workspace_epoch);
-        const projection = view.runtime.skill.workspaceCatalogProjection(workspace_id, workspace_epoch) catch unreachable;
-        skill_runtime.Runtime.writeCatalogProjection(
-            writer,
-            skillTextProjection(view.text),
-            projection,
-        ) catch return error.SnapshotTooLarge;
-    }
-
     fn workspaceViewProvider(context: *const WorkspaceViewContext) product_workspace.ViewProvider {
         return .{
             .context = context,
             .signals_fn = workspaceViewSignals,
             .contains_sensitive_fn = workspaceViewContainsSensitive,
             .write_json_fn = workspaceViewWriteJson,
-            .write_catalog_fn = workspaceViewWriteCatalog,
-            .write_skill_source_discovery_fn = workspaceViewWriteSourceDiscovery,
         };
-    }
-
-    fn workspaceViewWriteSourceDiscovery(context: *const anyopaque, writer: *std.Io.Writer, id: u64, epoch: u64) product_workspace.ViewError!void {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        return view.runtime.skill.writeWorkspaceSourceDiscovery(writer, id, epoch);
     }
 
     pub fn deinit(self: *Runtime) void {
@@ -8507,29 +8546,16 @@ pub const Runtime = struct {
         };
     }
 
-    fn skillWorkspaceCatalog(
-        context: *const anyopaque,
-        index: usize,
-    ) ?skill_runtime.ScopedCatalog {
-        const self: *const Runtime = @ptrCast(@alignCast(context));
-        const workspace = self.workspace.availableManualBindingAt(index) orelse
-            return null;
-        return self.skill.scopedWorkspaceCatalog(workspace.id, workspace.epoch);
-    }
-
     fn writeSkillManagement(
         self: *Runtime,
         writer: *std.Io.Writer,
         text: *const view_read.Text,
+        scope: ?skill_runtime.ManagementScope,
     ) Error!void {
         self.skill.writeManagementProjection(
             writer,
             skillTextProjection(text),
-            .{
-                .context = self,
-                .slot_count = self.workspace.slotCount(),
-                .get_fn = skillWorkspaceCatalog,
-            },
+            scope,
             .{ .context = self, .available_fn = skillRetryAvailable, .import_blocker_fn = skillImportBlocker },
         ) catch return error.SnapshotTooLarge;
     }
@@ -11098,8 +11124,6 @@ pub const TestSupport = if (builtin.is_test) struct {
             .run_clock = .{ .now_unix_ms_fn = Clock.unixMs },
         });
         errdefer control.deinit();
-        // Install fixture ports before supplying a home: normal init immediately
-        // queues discovery when a canonical home is present.
         control.skill.ports.catalog.query_fn = Clock.catalog;
         control.canonical_user_home = try control.allocator.dupe(u8, root);
         control.skill.canonical_user_home = try control.allocator.dupe(u8, root);
@@ -11213,7 +11237,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         try self.writeLiveContextFields(&writer, true, &text);
         writer.writeAll(",\"skillManagement\":") catch
             return error.SnapshotTooLarge;
-        try self.writeSkillManagement(&writer, &text);
+        try self.writeSkillManagement(&writer, &text, null);
         writer.writeAll(",\"mcp\":") catch return error.SnapshotTooLarge;
         try self.writeMcpProjection(&writer, &text);
         writer.writeAll(",\"workspaces\":") catch return error.SnapshotTooLarge;
@@ -12499,6 +12523,7 @@ test "non-Skill executor completion wakes queued built-in Skill discovery" {
     while (!first.entered.load(.acquire)) std.Thread.yield() catch {};
     try control.executor.enqueue(second.job());
     try std.testing.expect(try control.replaceBuiltinSkillSource(.{ .root = home }));
+    _ = try control.selectSkillScope(.management, .personal);
     try std.testing.expect(control.skill.personalSourceDiscovery().?.checking);
     try std.testing.expectEqual(@as(usize, 0), harness.queries.load(.acquire));
     const wakes = harness.wakes.load(.acquire);
@@ -13886,7 +13911,7 @@ test "Automatic Workspace snapshot exposes unavailable Skill authority with no q
     workspace.object.getPtr("projectEntry").?.* = .{ .bool = false };
     fixture.value.object.getPtr("tasks").?.array.items[0].object.getPtr("projectId").?.* = .null;
     workspace.object.getPtr("recentOrder").?.* = .{ .string = "0" };
-    workspace.object.getPtr("skillCatalog").?.object.getPtr("availability").?.* = .{ .string = "unavailable" };
+    try std.testing.expect(!workspace.object.contains("skillCatalog"));
     const expected = try std.json.Stringify.valueAlloc(std.testing.allocator, fixture.value, .{});
     defer std.testing.allocator.free(expected);
     var storage: [contract_fixture.snapshot.len + 1024]u8 = undefined;
@@ -15870,7 +15895,7 @@ test "Skill recovery phase changes publish without a health change and match the
     try std.testing.expectEqual(before + 1, control.revision);
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try control.writeSkillManagement(&writer, &control.liveViewText());
+    try control.writeSkillManagement(&writer, &control.liveViewText(), .personal);
     var projection = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer projection.deinit();
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, projection.value.object.get("assets").?.array.items[0], .{});
@@ -15921,11 +15946,13 @@ fn installTestCommittedSkillAuthorities(control: *Runtime) !void {
     );
     errdefer workspace_catalog.deinit();
 
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
     );
     personal_catalog = undefined;
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16095,6 +16122,7 @@ test "Workspace Skill enablement uses double revision CAS and leaves pinned cata
             workspace_catalog.projected_bytes,
     );
     defer pinned.deinit();
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16178,6 +16206,7 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
@@ -16198,6 +16227,7 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -16246,19 +16276,10 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
     try std.testing.expect(!testWorkspaceSkillProjection(&control).skills[0].enabled);
 
     var management_storage: [8192]u8 = undefined;
-    var management_writer = std.Io.Writer.fixed(&management_storage);
-    try control.writeSkillManagement(&management_writer, &control.liveViewText());
-    const management_projection = management_writer.buffered();
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        management_projection,
-        "\"enabled\":false,\"enablementState\":\"disabled\",\"canSetEnabled\":true",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        management_projection,
-        "\"enabled\":false,\"enablementState\":\"inherit\",\"canSetEnabled\":true",
-    ) != null);
+    const personal = try control.readSkillScope(.management, .personal, &management_storage);
+    try std.testing.expect(std.mem.indexOf(u8, personal, "\"enabled\":false,\"enablementState\":\"disabled\",\"canSetEnabled\":true") != null);
+    const project = try control.readSkillScope(.management, .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, &management_storage);
+    try std.testing.expect(std.mem.indexOf(u8, project, "\"enabled\":false,\"enablementState\":\"inherit\",\"canSetEnabled\":true") != null);
 }
 
 test "User Skill mutation does not require every Workspace to have committed authority" {
@@ -16303,6 +16324,7 @@ test "User Skill mutation does not require every Workspace to have committed aut
         catalogSnapshotLimits(control.limits),
         control.limits.max_projection_bytes - control.projection_bytes,
     );
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.management)] = .{ .scope = .personal, .security_epoch = control.projectionSecurityEpoch() };
     control.skill.testInstallPersonalSnapshot(
         personal_catalog,
         control.skillProjectionBudget(),
@@ -16367,6 +16389,7 @@ test "credential release permanently scrubs catalog and every Skill history fiel
             control.projection_bytes -
             workspace_catalog.projected_bytes,
     );
+    control.skill_readers[@intFromEnum(Runtime.SkillReader.composer)] = .{ .scope = .{ .project = .{ .workspace_id = 1, .workspace_epoch = 1 } }, .security_epoch = control.projectionSecurityEpoch() };
     try control.skill.testInstallWorkspaceSnapshot(
         1,
         1,
@@ -25626,7 +25649,10 @@ test "Product view cold assembly uses the frozen writer through nested catalogs 
         defer decoded.deinit();
         const root = decoded.value.object;
         try std.testing.expectEqualStrings(@tagName(management), root.get("management").?.object.get("kind").?.string);
-        try std.testing.expect(std.mem.count(u8, snapshot, "builtin.review") >= 3);
+        try std.testing.expect(!root.get("context").?.object.contains("skillCatalog"));
+        try std.testing.expect(!root.get("workspaces").?.array.items[0].object.contains("skillCatalog"));
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "builtin.review") != null);
+        if (management == .skills) try std.testing.expect(!root.get("management").?.object.get("value").?.object.contains("assets"));
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "title ***") != null);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "SECRET-KEY") == null);
     }

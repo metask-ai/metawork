@@ -73,7 +73,6 @@ const PreparedImport = struct {
 };
 pub const TextProjection = view.TextProjection;
 pub const ScopedCatalog = view.ScopedCatalog;
-pub const WorkspaceCatalogs = view.WorkspaceCatalogs;
 pub const ViewError = view.Error;
 
 /// Borrowed verified Application source. The caller keeps its current-version
@@ -370,10 +369,12 @@ pub const Runtime = struct {
         if (!self.sourceGenerationsAvailable()) return error.CatalogRequestGenerationExhausted;
         self.ports.source_roots.builtin_root = source.root;
         self.ports.source_roots.builtin_lifetime = source.lifetime;
-        self.invalidateSourceControl(&self.state.catalog, budget);
-        self.personal_reschedule_pending = true;
+        if (catalogInUse(&self.state.catalog, self.personal_job, self.personal_reschedule_pending)) {
+            self.invalidateSourceControl(&self.state.catalog, budget);
+            self.personal_reschedule_pending = true;
+        }
         for (self.workspaces) |*entry| if (entry.*) |*workspace| {
-            if (!workspace.authorized) continue;
+            if (!workspace.authorized or !catalogInUse(&workspace.control, workspace.job, workspace.reschedule_pending)) continue;
             self.invalidateSourceControl(&workspace.control, budget);
             workspace.reschedule_pending = true;
         };
@@ -435,7 +436,7 @@ pub const Runtime = struct {
             workspace.personal_only = binding.personal_only;
             self.invalidateSourceControl(&workspace.control, budget);
             workspace.control.slot = .uninitialized;
-            workspace.reschedule_pending = binding.catalog_authorized;
+            workspace.reschedule_pending = false;
             return;
         }
         const index = for (self.workspaces, 0..) |entry, index| {
@@ -492,15 +493,58 @@ pub const Runtime = struct {
         const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
         if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
         if (!workspace.authorized) return;
-        if (workspace.control.slot != .uninitialized) return;
-        self.requestWorkspaceReschedule(id, epoch) catch |err| {
-            if (err == error.QueueFull) {
-                workspace.reschedule_pending = true;
-                return;
-            }
-            workspace.reschedule_pending = false;
+        if (workspace.reschedule_pending or workspace.control.slot != .uninitialized) return;
+        if (workspace.job) |job| {
+            workspace.reschedule_pending = job.request_generation != workspace.control.request_generation;
+            return;
+        }
+        _ = self.prepareWorkspaceCatalog(id, epoch) catch {
             self.invalidateControlWithBudget(&workspace.control, budget);
         };
+    }
+
+    pub fn catalogScopeCount(self: *const Runtime) usize {
+        return 1 + self.workspaces.len;
+    }
+
+    /// Sweep only scopes that actually hold a result. Unused directory records
+    /// never need a Task-consumer lookup during ordinary lifecycle sync.
+    pub fn retainedScopeAt(self: *const Runtime, index: usize) ?management.Scope {
+        if (index == 0) return if (hasResult(&self.state.catalog)) .personal else null;
+        const workspace = &(self.workspaces[index - 1] orelse return null);
+        return if (hasResult(&workspace.control)) .{ .project = .{ .workspace_id = workspace.id, .workspace_epoch = workspace.epoch } } else null;
+    }
+
+    fn catalogInUse(control: *const state.CatalogControl, job: ?*CatalogJob, pending: bool) bool {
+        return control.slot != .uninitialized or pending or (job != null and job.?.request_generation == control.request_generation);
+    }
+
+    fn hasResult(control: *const state.CatalogControl) bool {
+        return control.slot.snapshotConst() != null or control.source_checks != null;
+    }
+
+    /// Verification owns its result until the transaction settles. An ordinary
+    /// query already in the executor can drain, but cannot republish this lease.
+    pub fn releaseIdleCatalog(self: *Runtime, scope: management.Scope, budget: ProjectionBudget) void {
+        if (self.state.reconciliation) |txn| if (txn.scope.eql(scope)) return;
+        const control, const job = switch (scope) {
+            .personal => blk: {
+                self.personal_reschedule_pending = false;
+                break :blk .{ &self.state.catalog, self.personal_job };
+            },
+            .project => |project| blk: {
+                const workspace = self.findWorkspace(project.workspace_id) orelse return;
+                if (workspace.epoch != project.workspace_epoch) return;
+                workspace.reschedule_pending = false;
+                break :blk .{ &workspace.control, workspace.job };
+            },
+        };
+        if (job) |pending| if (pending.request_generation == control.request_generation) {
+            control.request_generation = nextGeneration(control.request_generation) orelse control.request_generation;
+        };
+        self.invalidateControlWithBudget(control, budget);
+        control.slot = .uninitialized;
+        control.source_checks = null;
     }
 
     pub fn refreshPersonal(self: *Runtime) Error!void {
@@ -526,9 +570,14 @@ pub const Runtime = struct {
     }
 
     pub fn ensurePersonalCatalog(self: *Runtime, budget: ProjectionBudget) void {
-        if (self.personal_job != null or self.personal_reschedule_pending) return;
+        if (self.personal_reschedule_pending or self.state.catalog.slot != .uninitialized) return;
+        if (self.personal_job) |job| {
+            self.personal_reschedule_pending = job.request_generation != self.state.catalog.request_generation;
+            return;
+        }
         self.refreshPersonal() catch |err| {
             if (err == error.QueueFull) {
+                self.state.catalog.request_generation = nextGeneration(self.state.catalog.request_generation) orelse unreachable;
                 self.personal_reschedule_pending = true;
                 return;
             }
@@ -544,7 +593,7 @@ pub const Runtime = struct {
     /// that Runtime, so its answer is not taken.
     pub fn expireCatalogs(self: *Runtime, budget: ProjectionBudget) void {
         if (self.shutting_down) return;
-        if (self.state.catalog.slot != .uninitialized or self.personal_job != null or self.personal_reschedule_pending) {
+        if (catalogInUse(&self.state.catalog, self.personal_job, self.personal_reschedule_pending)) {
             self.invalidateControlWithBudget(&self.state.catalog, budget);
             if (nextGeneration(self.state.catalog.request_generation)) |generation| {
                 self.state.catalog.request_generation = generation;
@@ -558,7 +607,7 @@ pub const Runtime = struct {
         for (self.workspaces) |*entry| {
             const workspace = &(entry.* orelse continue);
             if (!workspace.authorized) continue;
-            if (workspace.control.slot == .uninitialized and workspace.job == null and !workspace.reschedule_pending) continue;
+            if (!catalogInUse(&workspace.control, workspace.job, workspace.reschedule_pending)) continue;
             self.invalidateControlWithBudget(&workspace.control, budget);
             const generation = nextGeneration(workspace.control.request_generation) orelse continue;
             workspace.control.request_generation = generation;
@@ -589,8 +638,11 @@ pub const Runtime = struct {
         if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
         if (!workspace.authorized)
             return error.CatalogUnavailable;
-        if (workspace.job != null or workspace.reschedule_pending)
+        if (workspace.job) |job| {
+            if (job.request_generation != workspace.control.request_generation) workspace.reschedule_pending = true;
             return workspace.control.request_generation;
+        }
+        if (workspace.reschedule_pending) return workspace.control.request_generation;
         const generation = nextGeneration(workspace.control.request_generation) orelse
             return error.CatalogRequestGenerationExhausted;
         workspace.control.request_generation = generation;
@@ -646,16 +698,6 @@ pub const Runtime = struct {
         workspace.job = job;
         workspace.reschedule_pending = false;
         workspace.control.source_checks = null;
-    }
-
-    fn requestWorkspaceReschedule(self: *Runtime, id: u64, epoch: u64) Error!void {
-        const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
-        if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
-        if (workspace.job != null) {
-            workspace.reschedule_pending = true;
-            return;
-        }
-        return self.refreshWorkspace(id, epoch);
     }
 
     pub fn sync(
@@ -766,7 +808,7 @@ pub const Runtime = struct {
     }
 
     /// Allocation-free authority transition. Revocation invalidates old jobs;
-    /// reauthorization schedules only the latest identity after they drain.
+    /// a reader returning after reauthorization requests the new generation.
     pub fn setWorkspaceCatalogAuthorized(self: *Runtime, id: u64, epoch: u64, authorized: bool, budget: ProjectionBudget) Error!void {
         const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
         if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
@@ -774,7 +816,7 @@ pub const Runtime = struct {
         workspace.authorized = authorized;
         self.invalidateSourceControl(&workspace.control, budget);
         if (authorized) workspace.control.slot = .uninitialized;
-        workspace.reschedule_pending = authorized;
+        workspace.reschedule_pending = false;
     }
 
     /// True when any catalog was rewritten or dropped.
@@ -878,7 +920,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         writer: *std.Io.Writer,
         text: view.TextProjection,
-        workspaces: view.WorkspaceCatalogs,
+        scope: ?management.Scope,
         retry: view.RetryAvailability,
     ) view.Error!void {
         var blocker: ?ImportReason = null;
@@ -890,12 +932,19 @@ pub const Runtime = struct {
             .import_prepared = self.prepared_import != null,
             .import_blocker = blocker,
             .state = &self.state,
-            .workspaces = workspaces,
+            .scope = scope,
+            .workspace_catalog = if (scope) |target| switch (target) {
+                .personal => null,
+                .project => |project| self.scopedWorkspaceCatalog(project.workspace_id, project.workspace_epoch),
+            } else null,
             .retry = retry,
             .owner = .{ .context = self, .resolve_fn = viewOwnerResolve },
             .text = text,
-            .personal_source_discovery = self.personalSourceDiscovery(),
         });
+    }
+
+    pub fn writePersonalSourceDiscovery(self: *const Runtime, writer: *std.Io.Writer) view.Error!void {
+        return view.writeSourceDiscovery(writer, .management, self.personalSourceDiscovery());
     }
 
     pub fn writeWorkspaceSourceDiscovery(self: *const Runtime, writer: *std.Io.Writer, id: u64, epoch: u64) view.Error!void {
@@ -3208,6 +3257,7 @@ test "workspace identity replacement discards stale completion and reschedules" 
         .catalog_authorized = true,
         .canonical_root = try std.testing.allocator.dupe(u8, "/workspace/new"),
     }, harness.budget());
+    try runtime.ensureWorkspaceCatalog(9, 2, harness.budget());
     harness.runQueued();
     try std.testing.expect(runtime.sync(
         harness.budget(),
@@ -3300,6 +3350,7 @@ test "Workspace catalog authorization changes discard old work and coalesce reau
         .canonical_root = try std.testing.allocator.dupe(u8, "/workspace/a"),
     }, harness.budget());
     try std.testing.expectEqual(latest_generation, runtime.findWorkspace(9).?.control.request_generation);
+    try runtime.ensureWorkspaceCatalog(9, 1, harness.budget());
     harness.queue_blocked = true;
     harness.runQueued();
     _ = runtime.sync(harness.budget(), test_snapshot_limits, null);

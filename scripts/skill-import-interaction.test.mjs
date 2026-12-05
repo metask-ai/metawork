@@ -452,7 +452,36 @@ async function fixture(ctx, configure = () => {}) {
     connect: async () => "1",
     disconnect: async () => {},
     ping: async () => {},
-    fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    fetchSnapshot: async (scope) => {
+      const state = structuredClone(snapshot);
+      delete state.skillCatalog;
+      for (const workspace of state.workspaces) delete workspace.skillCatalog;
+      delete state.skillManagement.assets;
+      delete state.skillManagement.personalSourceDiscovery;
+      return productStateFixture(state, scope);
+    },
+    readSkillScope: async (_generation, _epoch, reader, target) => {
+      if (!target) return null;
+      const workspace = snapshot.workspaces.find(
+        (item) => item.id === target.workspaceId,
+      );
+      const assets = snapshot.skillManagement.assets.filter(
+        (asset) =>
+          asset.scope.kind === target.kind &&
+          asset.scope.workspaceId === (target.workspaceId ?? null),
+      );
+      return structuredClone({
+        catalog: workspace?.skillCatalog ?? snapshot.skillCatalog,
+        sourceDiscovery:
+          target.kind === "personal"
+            ? (snapshot.skillManagement.personalSourceDiscovery ?? null)
+            : null,
+        management:
+          reader === "management"
+            ? { ...snapshot.skillManagement, assets }
+            : null,
+      });
+    },
     refreshSkillCatalog: () =>
       new Promise((resolve) => refreshes.push({ args: ["personal"], resolve })),
     refreshWorkspaceSkillCatalog: (...args) =>
@@ -501,6 +530,51 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   );
 });
 
+test("Management switches between personal and directory policies using the displayed revisions", async (ctx) => {
+  const builtin = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  const change = ctx.mock.method(
+    BridgeClient.prototype,
+    "setSkillEnabled",
+    async () => ({ applied: true, selectionRevision: "4", reason: null }),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.workspaces[1].skillCatalog.revision = "project-revision";
+    snapshot.skillManagement.assets = [
+      builtin,
+      {
+        ...builtin,
+        displayName: "Project Skill",
+        scope: { kind: "project", workspaceId: "99" },
+      },
+    ];
+  });
+  const selector = await screen.findByRole("combobox", { name: "Skill scope" });
+  await screen.findByRole("button", { name: /docx/ });
+  fireEvent.change(selector, { target: { value: "99" } });
+  const projectSkill = await screen.findByRole("button", {
+    name: /Project Skill/,
+  });
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  fireEvent.click(projectSkill);
+  const detail = within(
+    await screen.findByRole("dialog", { name: "Project Skill" }),
+  );
+  fireEvent.click(detail.getByRole("button", { name: "Disable" }));
+  await waitFor(() =>
+    assert.deepEqual(change.mock.calls[0].arguments, [
+      { scope: "project", workspaceId: "99", expectedWorkspaceEpoch: "8" },
+      builtin.skillPolicyKey,
+      "disabled",
+      "project-revision",
+      builtin.selectionRevision,
+    ]),
+  );
+});
 test("The standard personal directory still reports a root error after removing compatibility controls", async (ctx) => {
   await fixture(ctx, (snapshot) => {
     snapshot.skillManagement.personalSourceDiscovery = [
@@ -513,7 +587,7 @@ test("The standard personal directory still reports a root error after removing 
   });
   assert.ok(
     screen.getByText(
-      "Could not check the personal Skill directory: unsupported directory entry.",
+      "Could not check the Skill directory: unsupported directory entry.",
     ),
   );
   assert.equal(screen.queryByRole("checkbox", { name: /Claude|Codex/ }), null);

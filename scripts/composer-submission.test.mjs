@@ -1,5 +1,6 @@
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -141,7 +142,6 @@ async function renderSubmissionApp(
     removeEventListener() {},
   });
   globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
-  const { readFile } = await import("node:fs/promises");
   const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const snapshot = JSON.parse(
@@ -209,7 +209,21 @@ async function renderSubmissionApp(
     connect: async () => String(++connectionGeneration),
     disconnect: async () => {},
     ping: async () => {},
-    fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    fetchSnapshot: async (scope) => {
+      const { personalSkills, ...view } = snapshot;
+      return productStateFixture(view, scope);
+    },
+    readSkillScope: async (_generation, _epoch, _reader, target) =>
+      target
+        ? {
+            catalog:
+              target.kind === "personal" && snapshot.personalSkills
+                ? snapshot.personalSkills
+                : task.skillCatalog,
+            sourceDiscovery: null,
+            management: null,
+          }
+        : null,
     createTask: (...args) => {
       creations += 1;
       createRequests.push(args);
@@ -351,7 +365,7 @@ test("App sends a selected Skill and its message from the first unscoped draft",
     maxValues: 1,
     enabled,
   });
-  fixture.snapshot.skillCatalog = {
+  fixture.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
     revision: "personal-catalog",
@@ -565,7 +579,7 @@ async function renderSkillAttachmentApp(ctx) {
     accepted: true,
     reason: null,
   }));
-  f.snapshot.skillCatalog = {
+  f.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
     revision: "personal-catalog",
@@ -1067,6 +1081,65 @@ test("App unknown creation retains identity and never implicitly creates another
   assert.ok(screen.getByText("Unknown first instruction"));
 });
 
+test("Composer shows loading on a cold directory switch, then uses that directory's Skill", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { newTask: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const fresh = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  const pending = Promise.withResolvers();
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _securityEpoch, reader, target) => {
+      if (!target) return null;
+      if (reader === "composer" && target.workspaceId === "2")
+        return pending.promise;
+      return {
+        catalog: f.task.skillCatalog,
+        sourceDiscovery: null,
+        management: null,
+      };
+    },
+  );
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "refreshWorkspaceSkillCatalog",
+    async () => ({ accepted: true, reason: null }),
+  );
+  f.snapshot.workspaces.push({
+    ...structuredClone(f.snapshot.workspaces[0]),
+    id: "2",
+    displayName: "Cold directory",
+    canonicalRoot: "/cold",
+  });
+  await f.publish();
+  const user = userEvent.setup({ document });
+  await user.click(
+    await screen.findByRole("button", {
+      name: "New conversation in “Cold directory”",
+    }),
+  );
+  await user.type(f.textarea, "/");
+  await screen.findByText("Skills are still loading. Text remains available.");
+  await act(async () =>
+    pending.resolve({
+      catalog: fresh,
+      sourceDiscovery: null,
+      management: null,
+    }),
+  );
+  const skill = await screen.findByRole("option", { name: /Review/ });
+  assert.ok(skill);
+  assert.equal(
+    screen.queryByText("Skills are still loading. Text remains available."),
+    null,
+  );
+});
+
 test("App old creation rejection cannot unlock a newer pending creation", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
@@ -1541,7 +1614,6 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   fixture.snapshot.tasks = [fixture.task];
   await fixture.publish();
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  const { readFile } = await import("node:fs/promises");
   const run = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",

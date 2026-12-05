@@ -1,6 +1,6 @@
 //! Stateless Product Workspace projection.
-//! View borrows Registry facts plus callback-scoped Task signals, Skill
-//! catalog and credential-aware text writers. It owns no aggregate state or
+//! View borrows Registry facts plus callback-scoped Task signals and
+//! credential-aware text writers. It owns no aggregate state or
 //! external capability.
 
 const std = @import("std");
@@ -29,8 +29,6 @@ pub const Provider = struct {
     signals_fn: *const fn (*const anyopaque, u64) workspace.Signals,
     contains_sensitive_fn: *const fn (*const anyopaque, []const u8) bool,
     write_json_fn: *const fn (*const anyopaque, *std.Io.Writer, []const u8) Error!void,
-    write_catalog_fn: *const fn (*const anyopaque, *std.Io.Writer, u64, u64) Error!void,
-    write_skill_source_discovery_fn: *const fn (*const anyopaque, *std.Io.Writer, u64, u64) Error!void,
 
     fn signals(self: Provider, workspace_id: u64) workspace.Signals {
         return self.signals_fn(self.context, workspace_id);
@@ -42,20 +40,6 @@ pub const Provider = struct {
 
     fn writeJson(self: Provider, writer: *std.Io.Writer, value: []const u8) Error!void {
         return self.write_json_fn(self.context, writer, value);
-    }
-
-    fn writeCatalog(
-        self: Provider,
-        writer: *std.Io.Writer,
-        workspace_id: u64,
-        workspace_epoch: u64,
-    ) Error!void {
-        return self.write_catalog_fn(
-            self.context,
-            writer,
-            workspace_id,
-            workspace_epoch,
-        );
     }
 };
 
@@ -140,10 +124,6 @@ fn writeObject(
     else
         writer.print("\"{s}\"", .{@tagName(fact.last_removal_failure)}) catch
             return error.SnapshotTooLarge;
-    writer.writeAll(",\"skillCatalog\":") catch return error.SnapshotTooLarge;
-    try provider.writeCatalog(writer, fact.id, fact.epoch);
-    writer.writeAll(",\"skillSourceDiscovery\":") catch return error.SnapshotTooLarge;
-    try provider.write_skill_source_discovery_fn(provider.context, writer, fact.id, fact.epoch);
     writer.print(",\"recentOrder\":\"{d}\",\"signals\":{{\"running\":{},\"attention\":{},\"failedOrInterrupted\":{}}}}}", .{
         fact.recent_order,
         signals.running,

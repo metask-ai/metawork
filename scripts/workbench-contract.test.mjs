@@ -32,6 +32,7 @@ import {
   decodeTaskRestoreResult,
   decodeTaskRunResult,
   decodeTaskCompletionSeenResult,
+  decodeSkillScope,
   decodeSkillDetailResult,
   decodeSkillExportResult,
   decodeSkillImportPreview,
@@ -394,6 +395,17 @@ test("Automatic Workspace root projection and mutation results are strict", () =
   );
 });
 
+function personalSkillView() {
+  return {
+    catalog: clone(fixture.tasks[0].skillCatalog),
+    sourceDiscovery: null,
+    management: { ...fixture.skillManagement, assets: [] },
+  };
+}
+function decodePersonal(value) {
+  return decodeSkillScope(value, { kind: "personal" }, "management");
+}
+
 test("Skill recovery state matches the Host fixture and enforces Retry authority", () => {
   const asset = JSON.parse(
     readFileSync(
@@ -404,29 +416,28 @@ test("Skill recovery state matches the Host fixture and enforces Retry authority
       "utf8",
     ),
   );
-  const candidate = clone(fixture);
-  candidate.skillManagement.assets = [asset];
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
-  candidate.skillManagement.availability = "ready";
+  const candidate = personalSkillView();
+  candidate.management.assets = [asset];
+  assert.deepEqual(decodePersonal(candidate), candidate);
+  candidate.management.availability = "ready";
   asset.canRetry = true;
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodePersonal(candidate), candidate);
   for (const mutate of [
-    (value) => (value.skillManagement.availability = "write_failed"),
-    (value) => (value.skillManagement.assets[0].managementState = "ready"),
-    (value) =>
-      (value.skillManagement.assets[0].managementState = "invented_phase"),
-    (value) => (value.skillManagement.assets[0].installId = null),
-    (value) => (value.skillManagement.assets[0].canReimport = true),
+    (value) => (value.management.availability = "write_failed"),
+    (value) => (value.management.assets[0].managementState = "ready"),
+    (value) => (value.management.assets[0].managementState = "invented_phase"),
+    (value) => (value.management.assets[0].installId = null),
+    (value) => (value.management.assets[0].canReimport = true),
   ]) {
     const invalid = clone(candidate);
     mutate(invalid);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodePersonal(invalid));
   }
 });
 
 test("Built-in Skill provenance does not grant file management", () => {
-  const candidate = clone(fixture);
-  candidate.skillManagement.assets = [
+  const candidate = personalSkillView();
+  candidate.management.assets = [
     JSON.parse(
       readFileSync(
         new URL(
@@ -437,7 +448,7 @@ test("Built-in Skill provenance does not grant file management", () => {
       ),
     ),
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodePersonal(candidate), candidate);
   for (const forbidden of [
     "canExport",
     "canReimport",
@@ -445,20 +456,18 @@ test("Built-in Skill provenance does not grant file management", () => {
     "canRetry",
   ]) {
     const invalid = clone(candidate);
-    invalid.skillManagement.assets[0][forbidden] = true;
+    invalid.management.assets[0][forbidden] = true;
     assert.throws(
-      () => decodeWorkbenchSnapshot(invalid),
+      () => decodePersonal(invalid),
       /built-in skills cannot expose file management/,
     );
   }
 });
 
-test("Skill discovery is scoped root evidence, separate from shared Task catalog", () => {
-  const candidate = clone(fixture);
-  candidate.skillManagement.personalSourceDiscovery = [
-    { sourceId: "agents.user.default", state: "missing", reason: null },
-  ];
-  candidate.workspaces[0].skillSourceDiscovery = [
+test("Skill reads validate source checks and inventory against the requested scope", () => {
+  const project = { kind: "project", workspaceId: "1", workspaceEpoch: "1" };
+  const view = personalSkillView();
+  view.sourceDiscovery = [
     { sourceId: "agents.user.default", state: "checked", reason: null },
     {
       sourceId: "agents.workspace.default",
@@ -466,56 +475,53 @@ test("Skill discovery is scoped root evidence, separate from shared Task catalog
       reason: "unsupported_entry",
     },
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
-  assert.equal(candidate.tasks[0].skillCatalog.sourceDiscovery, undefined);
-  for (const workspaceState of [
-    {
-      kind: "manual",
-      authorization: "reauthorization_required",
-      recentOrder: "1",
-    },
-    { kind: "manual", authorization: "removing", recentOrder: "1" },
-    {
-      kind: "automatic",
-      authorization: "available",
-      recentOrder: "0",
-      projectEntry: false,
-    },
-  ]) {
-    const next = clone(candidate);
-    Object.assign(next.workspaces[0], workspaceState, {
-      skillSourceDiscovery: null,
-    });
-    if (workspaceState.kind === "automatic") next.tasks[0].projectId = null;
-    // These Workspace facts are valid; only publishing discovery is forbidden.
-    assert.deepEqual(decodeWorkbenchSnapshot(next), next);
-    next.workspaces[0].skillSourceDiscovery =
-      candidate.workspaces[0].skillSourceDiscovery;
-    assert.throws(
-      () => decodeWorkbenchSnapshot(next),
-      /source discovery requires an authorized Manual Workspace/,
-    );
-  }
+  const decodeProject = (value) =>
+    decodeSkillScope(value, project, "management");
+  assert.deepEqual(decodeProject(view), view);
+  assert.throws(() => decodePersonal(view));
   for (const mutate of [
     (next) => {
-      next.skillManagement.personalSourceDiscovery.push(
-        next.workspaces[0].skillSourceDiscovery[1],
+      next.sourceDiscovery[0].state = "disabled";
+    },
+    (next) => {
+      next.sourceDiscovery[1].reason = null;
+    },
+    (next) => {
+      next.management.assets.push(
+        JSON.parse(
+          readFileSync(
+            new URL(
+              "../frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+              import.meta.url,
+            ),
+          ),
+        ),
       );
     },
+  ]) {
+    const next = clone(view);
+    mutate(next);
+    assert.throws(() => decodeProject(next));
+  }
+  assert.throws(() => decodeSkillScope(view, project, "composer"));
+  for (const mutate of [
     (next) => {
-      next.workspaces[0].skillSourceDiscovery[0].state = "disabled";
+      next.skillCatalog = view.catalog;
     },
     (next) => {
-      next.workspaces[0].skillSourceDiscovery[1].reason = null;
+      next.workspaces[0].skillSourceDiscovery = view.sourceDiscovery;
     },
     (next) => {
-      next.workspaces[0].authorization = "removing";
+      next.workspaces[0].skillCatalog = view.catalog;
+    },
+    (next) => {
+      next.skillManagement.assets = [];
     },
     (next) => {
       next.tasks[0].skillCatalog.sourceDiscovery = [];
     },
   ]) {
-    const next = clone(candidate);
+    const next = clone(fixture);
     mutate(next);
     assert.throws(() => decodeWorkbenchSnapshot(next));
   }
@@ -1797,9 +1803,6 @@ test("Automatic Workspace current catalog uses the Host authority without projec
   automatic.workspaces[0].projectEntry = false;
   automatic.tasks[0].projectId = null;
   automatic.workspaces[0].recentOrder = "0";
-  automatic.workspaces[0].skillCatalog.availability = "unavailable";
-  assert.deepEqual(decodeWorkbenchSnapshot(automatic), automatic);
-  automatic.workspaces[0].skillCatalog.availability = "loading";
   assert.deepEqual(decodeWorkbenchSnapshot(automatic), automatic);
   automatic.workspaces[0].recentOrder = "1";
   assert.throws(() => decodeWorkbenchSnapshot(automatic), /Task-owned/);
@@ -1849,7 +1852,6 @@ test("Skill catalogs and typed Skill history decode without exposing loader inte
       "utf8",
     ),
   );
-  withSkill.workspaces[0].skillCatalog = catalog;
   withSkill.tasks[0].skillCatalog = clone(catalog);
   withSkill.tasks[0].runs[0].input = {
     kind: "skill",
