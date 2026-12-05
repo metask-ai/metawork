@@ -46,6 +46,7 @@ import { runMemoryGrowthVertical } from "./memory-growth-vertical.mjs";
 import { runExecutionLinkVertical } from "./execution-link-vertical.mjs";
 import { runTaskProjectMembershipVertical } from "./task-project-membership-vertical.mjs";
 import { runTaskArchiveVertical } from "./task-archive-vertical.mjs";
+import { runSavedSessionVertical } from "./saved-session-vertical.mjs";
 import { runModelSwitchVertical } from "./agentcore-model-switch-vertical.mjs";
 import { runModelErrorVertical } from "./agentcore-model-error-vertical.mjs";
 import { runMcpLifecycleVertical } from "./mcp-lifecycle-vertical.mjs";
@@ -512,6 +513,7 @@ const attachmentCapacityOnly =
 const projectMembershipOnly =
   process.env.METAWORK_PROJECT_MEMBERSHIP_ONLY === "1";
 const taskArchiveOnly = process.env.METAWORK_TASK_ARCHIVE_ONLY === "1";
+const savedSessionOnly = process.env.METAWORK_SAVED_SESSION_ONLY === "1";
 const memoryGrowthOnly = process.env.METAWORK_MEMORY_GROWTH_ONLY === "1";
 const executionLinkOnly = process.env.METAWORK_EXECUTION_LINK_ONLY === "1";
 const activeInputOnly = process.env.METAWORK_ACTIVE_INPUT_ONLY === "1";
@@ -738,6 +740,7 @@ desktopVertical: try {
     !builtinOfficeOnly &&
     !approvalOnly &&
     !taskArchiveOnly &&
+    !savedSessionOnly &&
     !projectMembershipOnly &&
     !attachmentCapacityOnly
   ) {
@@ -1165,6 +1168,60 @@ desktopVertical: try {
       hostLog: () => output,
     });
     await stopApplication("notification presentation complete");
+    break desktopVertical;
+  }
+
+  if (savedSessionOnly) {
+    const catalog = await poll(
+      async () => {
+        const scope = (await snapshot()).workspaces.find(
+          (item) => item.id === workspaceId,
+        )?.skillCatalog;
+        return scope?.availability === "ready" ||
+          scope?.availability === "degraded"
+          ? scope
+          : null;
+      },
+      commandTimeoutMs,
+      "Saved session Workspace catalog",
+    );
+    const audit = await runSavedSessionVertical({
+      invoke: invokeBridge,
+      snapshot,
+      poll,
+      provider,
+      textSse,
+      workspaceId,
+      workspaceEpoch: expectedWorkspaceEpoch,
+      workspaceRoot: canonicalWorkspace,
+      catalog,
+      historyPath: join(dataRoot, "workbench", "workbench-history.sqlite"),
+      checkpointRoot: join(dataRoot, "workbench", "checkpoints"),
+      // An automation build's user home is its Workspace, and the window
+      // names the state root below it.
+      stateRoot: join(canonicalWorkspace, ".metacodes"),
+      cli: process.env.METACODES_BIN
+        ? path.resolve(process.env.METACODES_BIN)
+        : null,
+    });
+    await stopApplication("Saved session cold restart");
+    await audit.continueInCli();
+    await rm(automationDir, { recursive: true, force: true });
+    startApplication();
+    await waitForBridge();
+    await audit.verifyRestart();
+    await writeFile(
+      join(root, ".zig-cache/saved-session-vertical-evidence.json"),
+      JSON.stringify(
+        { ...audit.evidence, binary, core: bundle.manifest?.version ?? null },
+        null,
+        2,
+      ),
+    );
+    await stopApplication("Saved session verification complete");
+    process.stdout.write(
+      `Saved session desktop Host vertical passed: ${audit.evidence.cases.join("; ")}.\n`,
+    );
     break desktopVertical;
   }
 
