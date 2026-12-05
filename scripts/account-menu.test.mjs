@@ -200,7 +200,7 @@ function renderAboutSettings(props = {}, locale = "en-US") {
   );
 }
 
-test("authenticated account identity shows a compact person avatar by default and lets users switch icons", async () => {
+test("authenticated account identity shows a compact person avatar without an icon picker", async () => {
   window.localStorage.removeItem("metawork.account.avatar");
   const user = userEvent.setup({ document: dom.window.document });
   const { container } = renderIdentity({});
@@ -221,16 +221,8 @@ test("authenticated account identity shows a compact person avatar by default an
   assert.match(menu.textContent, /Metask User/);
   assert.doesNotMatch(menu.textContent, /Metask connected/);
 
-  const cubeOption = within(menu).getByRole("radio", { name: "Cube" });
-  await user.click(cubeOption);
-  assert.equal(
-    container
-      .querySelector(".account-avatar")
-      ?.getAttribute("data-avatar-icon"),
-    "cube",
-  );
-  assert.equal(window.localStorage.getItem("metawork.account.avatar"), "cube");
-  window.localStorage.removeItem("metawork.account.avatar");
+  assert.equal(within(menu).queryByRole("radiogroup"), null);
+  assert.equal(within(menu).queryByRole("radio"), null);
 });
 
 test("authenticated account without a username uses its email hint", () => {

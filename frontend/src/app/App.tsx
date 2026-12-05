@@ -5510,6 +5510,7 @@ export default function App() {
         </div>
       )}
       <ComposerFooter
+        onOpenConnectors={() => openWorkbenchPage("mcp")}
         contextHeader={
           handoff && (
             <>
@@ -6977,12 +6978,8 @@ export default function App() {
               newTaskDraftActive
                 ? {
                     disabled: composerLocked,
-                    hasDraft:
-                      Boolean(handoff) ||
-                      currentComposerDraft.kind === "skill" ||
-                      currentComposerDraft.text.length > 0 ||
-                      (currentComposerDraft.kind === "multimodal" &&
-                        currentComposerDraft.attachments.length > 0),
+                    contextBlocked:
+                      Boolean(handoff) || currentComposerDraft.kind === "skill",
                     draftScope: composerDraftScope,
                     scheduledTasksAvailable:
                       snapshot.capabilities.scheduledTaskPersistenceHealth !==
@@ -6994,14 +6991,14 @@ export default function App() {
                         composerLocked ||
                         !newTaskDraftActive ||
                         Boolean(handoff) ||
-                        current.kind === "skill" ||
-                        current.text.length > 0 ||
-                        (current.kind === "multimodal" &&
-                          current.attachments.length > 0);
+                        current.kind === "skill";
                       if (blocked) {
                         return false;
                       }
-                      const next = { kind: "text" as const, text: prompt };
+                      const next = {
+                        ...current,
+                        text: prompt,
+                      };
                       composerDraftRef.current = next;
                       updateComposerDraft(next);
                       return true;

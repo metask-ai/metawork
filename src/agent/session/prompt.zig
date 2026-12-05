@@ -1,5 +1,5 @@
-//! The Session prompt profile: fixed MetaWork identity plus host behavior
-//! guidance, and the user's own instructions when the caller supplies them.
+//! The Session prompt profile: MetaWork replaces kernel identity and progress, adds host
+//! guidance, and appends the user's own instructions when supplied.
 //! The ABI applies a profile edit by edit, so composition is concatenation.
 //!
 //! The base profile is a comptime constant: create and restore use it, so
@@ -13,19 +13,18 @@ const identity = @import("identity.zig");
 const guidance = @import("guidance.zig");
 const surface = @import("agent_contract").surface;
 
-const base_sections = blk: {
-    var value: [identity.sections.len + guidance.sections.len]wire.PromptSectionV1 = undefined;
-    for (identity.sections, 0..) |section, index| value[index] = section;
-    for (guidance.sections, 0..) |section, index| value[identity.sections.len + index] = section;
-    break :blk value;
-};
+fn baseSectionsFor(comptime os: std.Target.Os.Tag) []const wire.PromptSectionV1 {
+    return identity.sections ++ guidance.sectionsFor(os);
+}
+
+const base_sections = baseSectionsFor(@import("builtin").target.os.tag);
 
 /// Identity and guidance only. Byte for byte what every Session carries before
 /// the caller installs instructions, and what restore installs.
 pub const base_profile: wire.PromptProfileV1 = blk: {
     var value = std.mem.zeroes(wire.PromptProfileV1);
     value.struct_size = @sizeOf(wire.PromptProfileV1);
-    value.sections = &base_sections;
+    value.sections = base_sections.ptr;
     value.section_count = base_sections.len;
     break :blk value;
 };
@@ -69,11 +68,11 @@ comptime {
         @compileError("an instruction section can exceed the ABI section limit");
     for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
         var total: usize = 2 * max_instruction_section_bytes;
-        for (identity.sections) |section| total += section.text.len;
-        for (guidance.sectionsFor(os)) |section| total += section.text.len;
+        const base = baseSectionsFor(os);
+        for (base) |section| total += section.text.len;
         if (total > wire.MAX_PROMPT_PROFILE_TEXT_BYTES_V1)
             @compileError("a profile with both instruction sections can exceed the ABI profile limit");
-        if (identity.sections.len + guidance.sectionsFor(os).len + 2 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
+        if (base.len + 2 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
             @compileError("a profile with both instruction sections exceeds the ABI section count");
     }
 }
@@ -117,7 +116,7 @@ pub const Assembly = struct {
     pub fn profile(self: *Assembly, keep: Keep) wire.PromptProfileV1 {
         std.debug.assert(!keep.global or self.global != null);
         std.debug.assert(!keep.project or self.project != null);
-        @memcpy(self.sections[0..base_sections.len], &base_sections);
+        @memcpy(self.sections[0..base_sections.len], base_sections);
         var count: usize = base_sections.len;
         if (keep.global) {
             self.sections[count] = addition(global_instructions_id, global_instructions_order, self.global.?);
@@ -195,11 +194,9 @@ pub fn apply(api: sdk.Api, candidate: *wire.SessionHandle) error{ RestoreFailed,
     }
 }
 
-test "the profile keeps identity replacements and host additions as separate edits" {
+test "the base profile replaces identity and progress in place and orders host additions" {
     try std.testing.expectEqual(base_sections.len, base_profile.section_count);
-    try std.testing.expectEqual(identity.sections.len + guidance.sections.len, base_sections.len);
     var replacements: usize = 0;
-    var additions: usize = 0;
     for (base_sections) |section| {
         try std.testing.expectEqual(@as(u32, @sizeOf(wire.PromptSectionV1)), section.struct_size);
         const id = try sdk.borrowedBytes(section.id);
@@ -216,13 +213,11 @@ test "the profile keeps identity replacements and host additions as separate edi
                 // Additions own their placement and never touch a kernel id.
                 try std.testing.expect(std.mem.startsWith(u8, id, "host:"));
                 try std.testing.expect(section.order != 0);
-                additions += 1;
             },
             else => return error.UnexpectedPromptOp,
         }
     }
-    try std.testing.expectEqual(identity.sections.len, replacements);
-    try std.testing.expectEqual(guidance.sections.len, additions);
+    try std.testing.expectEqual(identity.sections.len + 1, replacements);
 }
 
 fn sectionText(section: wire.PromptSectionV1) ![]const u8 {

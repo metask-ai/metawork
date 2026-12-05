@@ -312,7 +312,7 @@ pub const CallbackSignal = struct {
 // its tail and its digest are kept with the head, so equality never misses a
 // change and a test can read both ends of a long section.
 pub const FakePromptProfile = struct {
-    pub const max_sections = 8;
+    pub const max_sections = 9;
     pub const kept_head_bytes = 2048;
     pub const kept_tail_bytes = 512;
 

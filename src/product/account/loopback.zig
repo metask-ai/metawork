@@ -93,7 +93,8 @@ pub const CallbackPolicy = struct {
         const response: Response = switch (callback) {
             .code => .{
                 .status = .ok,
-                .body = "Authorization returned to MetaWork. You may close this window and wait for MetaWork to finish signing in.",
+                .body = @embedFile("authorization-return.html"),
+                .content_type = .html,
                 .complete = true,
             },
             .rejected => .{
@@ -138,6 +139,10 @@ test "callback policy accepts one exact code without socket knowledge" {
     });
     try std.testing.expectEqual(.ok, response.status);
     try std.testing.expect(response.complete);
+    try std.testing.expectEqual(.html, response.content_type);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "href=\"metawork://open\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "authorization-code") == null);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, expected_state) == null);
     var callback = policy.take() orelse return error.TestUnexpectedResult;
     defer callback.deinit();
     try std.testing.expectEqualStrings(
@@ -161,4 +166,31 @@ test "callback policy owns invalid request budget" {
         error.TooManyInvalidRequests,
         request_sink.invalid(),
     );
+}
+
+test "rejected and invalid callbacks never render the authorization confirmation" {
+    const state = "0123456789012345678901234567890123456789012";
+    var rejected = CallbackPolicy.init(std.testing.allocator, state, .{});
+    defer rejected.deinit();
+    const response = try rejected.sink().handle(.{
+        .method = .get,
+        .target = oauth.callback_path ++ "?error=access_denied&state=" ++ state,
+        .has_content_length = false,
+        .has_transfer_encoding = false,
+    });
+    try std.testing.expectEqual(.bad_request, response.status);
+    try std.testing.expectEqual(.plain, response.content_type);
+    try std.testing.expect(response.complete);
+    var invalid = CallbackPolicy.init(std.testing.allocator, state, .{});
+    defer invalid.deinit();
+    const invalid_response = try invalid.sink().handle(.{
+        .method = .get,
+        .target = oauth.callback_path ++ "?code=untrusted&state=wrong",
+        .has_content_length = false,
+        .has_transfer_encoding = false,
+    });
+    try std.testing.expectEqual(.bad_request, invalid_response.status);
+    try std.testing.expectEqual(.plain, invalid_response.content_type);
+    try std.testing.expect(!invalid_response.complete);
+    try std.testing.expect(invalid.take() == null);
 }

@@ -34,9 +34,7 @@ export function RunDiagnostics({
   const modelError = terminal?.modelError;
   const diagnosticAvailable =
     terminal && (terminal.cause === "provider_failure" || modelError);
-  const reportable = onReport !== undefined;
-  if (!terminal || (!diagnosticAvailable && !onPrepareRetry && !reportable))
-    return null;
+  if (!terminal || (!diagnosticAvailable && !onPrepareRetry)) return null;
   return (
     <>
       <Menu.Root>
@@ -64,15 +62,6 @@ export function RunDiagnostics({
                   onClick={() => setExpanded(true)}
                 >
                   {t("run.view_diagnostics")}
-                </Menu.Item>
-              )}
-              {reportable && (
-                <Menu.Item
-                  onClick={() =>
-                    onReport({ kind: "bug", model: run.execution.model })
-                  }
-                >
-                  {t("report.report_problem")}
                 </Menu.Item>
               )}
             </Menu.Popup>

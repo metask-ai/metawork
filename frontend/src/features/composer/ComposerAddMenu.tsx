@@ -18,6 +18,7 @@ export function ComposerAddMenu({
   onReferenceFiles,
   onRefreshSkills,
   onChooseSkill,
+  onOpenConnectors,
 }: {
   triggerRef: RefObject<HTMLButtonElement | null>;
   disabled: boolean;
@@ -27,6 +28,7 @@ export function ComposerAddMenu({
   onChooseAttachments: () => void;
   onReferenceFiles?: () => void;
   onRefreshSkills: () => void;
+  onOpenConnectors?: () => void;
   onChooseSkill: (
     candidate: Extract<SlashCandidate, { kind: "skill" }>,
   ) => void;
@@ -57,7 +59,10 @@ export function ComposerAddMenu({
         }
         aria-label={t("composer.add")}
         title={t("composer.add")}
-        disabled={disabled || (!attachmentsEnabled && skillText === null)}
+        disabled={
+          disabled ||
+          (!attachmentsEnabled && skillText === null && !onOpenConnectors)
+        }
       >
         <Icon name="plus" />
       </Menu.Trigger>
@@ -129,6 +134,12 @@ export function ComposerAddMenu({
                 </Menu.Positioner>
               </Menu.Portal>
             </Menu.SubmenuRoot>
+            {onOpenConnectors && (
+              <Menu.Item onClick={onOpenConnectors}>
+                <Icon name="mcp" />
+                {t("composer.add_connector")}
+              </Menu.Item>
+            )}
           </Menu.Popup>
         </Menu.Positioner>
       </Menu.Portal>

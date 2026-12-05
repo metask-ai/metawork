@@ -59,6 +59,7 @@ export const Menu = {
   Popup: ({ className, ...props }: ComponentProps<typeof BaseMenu.Popup>) => (
     <BaseMenu.Popup
       className={cn(
+        "ui-popup-motion",
         "grid min-w-40 rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-[5px] text-[length:var(--text-label)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}

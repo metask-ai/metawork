@@ -102,6 +102,7 @@ export const Select = {
   Popup: ({ className, ...props }: ComponentProps<typeof BaseSelect.Popup>) => (
     <BaseSelect.Popup
       className={cn(
+        "ui-popup-motion",
         "max-h-[var(--available-height)] min-w-[var(--anchor-width)] overflow-y-auto rounded-[7px] border border-(--ui-border) bg-(--ui-surface-panel) p-1 text-sm text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}
