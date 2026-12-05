@@ -105,4 +105,3 @@ if (isMain) {
     await runNativeTests(repositoryRoot, bundle);
   } else throw new Error("usage: run-tests.mjs [--node | --native]");
 }
-// Automatic CI routing probe.
