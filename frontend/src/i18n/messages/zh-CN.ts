@@ -982,6 +982,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.issue.invalid_resource": "技能资源无效",
   "skills.issue.invalid_invocation_name": "技能调用名无效",
   "task.empty_title": "今天想做点什么？",
+  "task.poke_logo": "戳一下 MetaWork Logo",
   "task.starter.automation.label": "定时自动化",
   "task.starter.automation.summary": "按计划自动执行",
   "task.starter.automation.prompt":

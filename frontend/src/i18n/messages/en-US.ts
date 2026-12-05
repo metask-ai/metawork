@@ -1119,6 +1119,7 @@ export const enUS = {
   "skills.issue.invalid_resource": "Invalid Skill resource",
   "skills.issue.invalid_invocation_name": "Invalid Skill invocation name",
   "task.empty_title": "What would you like to do today?",
+  "task.poke_logo": "Poke the MetaWork logo",
   "task.starter.automation.label": "Scheduled automation",
   "task.starter.automation.summary": "Run on a schedule",
   "task.starter.automation.prompt":

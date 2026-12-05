@@ -1,10 +1,13 @@
 import { useEffect, useId, useRef } from "react";
 import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
+import { useI18n } from "../../i18n/context.ts";
 
-/** A decorative soft body; its stationary box keeps pointer tracking stable. */
+/** The stationary button keeps pointer tracking stable as its body moves. */
 export function InteractiveBrandLogo() {
-  const root = useRef<HTMLSpanElement>(null);
+  const { t } = useI18n();
+  const root = useRef<HTMLButtonElement>(null);
   const graphic = useRef<SVGSVGElement>(null);
+  const pokeBody = useRef<SVGGElement>(null);
   const map = useRef<SVGFEImageElement>(null);
   const displacement = useRef<SVGFEDisplacementMapElement>(null);
   const filterId = `logo-soft-${useId().replace(/:/g, "")}`;
@@ -32,8 +35,17 @@ export function InteractiveBrandLogo() {
       dent = 0,
       vd = 0;
     let lastMap = "";
+    let pokeAnimation: Animation | null = null;
+    let pressed = false;
+    let pressedPointer: number | null = null;
+    let skipPointerClick = false;
 
     const reset = () => {
+      pokeAnimation?.cancel();
+      pokeAnimation = null;
+      pressed = false;
+      pressedPointer = null;
+      skipPointerClick = false;
       cancelAnimationFrame(frame);
       frame = previous = 0;
       pointer = null;
@@ -97,7 +109,7 @@ export function InteractiveBrandLogo() {
       ) {
         frame = requestAnimationFrame(tick);
       } else {
-        if (!near) reset();
+        if (!near && !pressed) reset();
         else frame = previous = 0;
       }
     };
@@ -123,6 +135,105 @@ export function InteractiveBrandLogo() {
       pointer = null;
       start();
     };
+    const poke = (released = false) => {
+      const body = pokeBody.current;
+      if (!body || motion.matches) return;
+      const from = released
+        ? window.getComputedStyle(body).transform
+        : "translateY(0) scale(1) rotate(0deg)";
+      pokeAnimation?.cancel();
+      const animation = body.animate(
+        released
+          ? [
+              { transform: from, offset: 0 },
+              {
+                transform: "translateY(-7px) scale(0.94, 1.1) rotate(-5deg)",
+                offset: 0.3,
+              },
+              {
+                transform: "translateY(1px) scale(1.04, 0.97) rotate(3deg)",
+                offset: 0.6,
+              },
+              {
+                transform: "translateY(-1px) scale(0.99, 1.02) rotate(-1deg)",
+                offset: 0.8,
+              },
+              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 1 },
+            ]
+          : [
+              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 0 },
+              {
+                transform: "translateY(8px) scale(1.22, 0.65) rotate(0deg)",
+                offset: 0.14,
+              },
+              {
+                transform: "translateY(-7px) scale(0.94, 1.1) rotate(-5deg)",
+                offset: 0.38,
+              },
+              {
+                transform: "translateY(1px) scale(1.04, 0.97) rotate(3deg)",
+                offset: 0.62,
+              },
+              {
+                transform: "translateY(-1px) scale(0.99, 1.02) rotate(-1deg)",
+                offset: 0.8,
+              },
+              { transform: "translateY(0) scale(1) rotate(0deg)", offset: 1 },
+            ],
+        {
+          duration: released ? 620 : 720,
+          easing: "cubic-bezier(0.22, 0.8, 0.35, 1)",
+        },
+      );
+      pokeAnimation = animation;
+      animation.onfinish = animation.oncancel = () => {
+        if (pokeAnimation === animation) pokeAnimation = null;
+      };
+    };
+    const press = (event: PointerEvent) => {
+      const body = pokeBody.current;
+      if (
+        !body ||
+        event.button !== 0 ||
+        event.isPrimary === false ||
+        motion.matches
+      )
+        return;
+      const from = window.getComputedStyle(body).transform;
+      pokeAnimation?.cancel();
+      pressed = true;
+      pressedPointer = event.pointerId;
+      skipPointerClick = false;
+      pokeAnimation = body.animate(
+        [
+          { transform: from },
+          { transform: "translateY(8px) scale(1.22, 0.65) rotate(0deg)" },
+        ],
+        { duration: 110, easing: "ease-out", fill: "forwards" },
+      );
+    };
+    const release = (event: PointerEvent) => {
+      if (!pressed || event.pointerId !== pressedPointer) return;
+      pressed = false;
+      pressedPointer = null;
+      skipPointerClick = true;
+      poke(true);
+    };
+    const cancelPress = (event: PointerEvent) => {
+      if (pressed && event.pointerId === pressedPointer) reset();
+    };
+    const click = (event: MouseEvent) => {
+      if (skipPointerClick && event.detail > 0) {
+        skipPointerClick = false;
+        return;
+      }
+      skipPointerClick = false;
+      poke();
+    };
+    element.addEventListener("pointerdown", press);
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", cancelPress);
+    element.addEventListener("click", click);
     window.addEventListener("pointermove", move, { passive: true });
     document.documentElement.addEventListener("pointerleave", leave);
     window.addEventListener("blur", reset);
@@ -130,6 +241,10 @@ export function InteractiveBrandLogo() {
     mouse.addEventListener("change", reset);
     return () => {
       reset();
+      element.removeEventListener("pointerdown", press);
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", cancelPress);
+      element.removeEventListener("click", click);
       window.removeEventListener("pointermove", move);
       document.documentElement.removeEventListener("pointerleave", leave);
       window.removeEventListener("blur", reset);
@@ -139,8 +254,18 @@ export function InteractiveBrandLogo() {
   }, []);
 
   return (
-    <span className="new-task-logo-interaction" ref={root} aria-hidden="true">
-      <svg className="new-task-logo" ref={graphic} viewBox="0 0 56 56">
+    <button
+      type="button"
+      className="new-task-logo-interaction"
+      ref={root}
+      aria-label={t("task.poke_logo")}
+    >
+      <svg
+        className="new-task-logo"
+        ref={graphic}
+        viewBox="0 0 56 56"
+        aria-hidden="true"
+      >
         <defs>
           <filter
             id={filterId}
@@ -169,13 +294,15 @@ export function InteractiveBrandLogo() {
             />
           </filter>
         </defs>
-        <image
-          href={logoMarkUrl}
-          width="56"
-          height="56"
-          filter={`url(#${filterId})`}
-        />
+        <g ref={pokeBody} className="new-task-logo-poke">
+          <image
+            href={logoMarkUrl}
+            width="56"
+            height="56"
+            filter={`url(#${filterId})`}
+          />
+        </g>
       </svg>
-    </span>
+    </button>
   );
 }
