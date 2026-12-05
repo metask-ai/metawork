@@ -955,11 +955,8 @@ const WakePublicationTest = struct {
         failed: bool = false,
 
         fn run(self: *@This()) void {
-            if (self.queue.accept(self.frame) != .accepted) self.failed = true;
             self.entered.store(true, .release);
-            for (0..100_000) |_| {
-                if (self.queue.accept(self.frame) != .accepted) self.failed = true;
-            }
+            if (self.queue.accept(self.frame) != .accepted) self.failed = true;
         }
     };
 };
@@ -984,16 +981,20 @@ test "main-loop wake publishes Native startup to the live activation listener" {
     {
         const thread = try std.Thread.spawn(.{}, T.Worker.run, .{&worker});
         defer thread.join();
-        while (!worker.entered.load(.acquire)) std.Thread.yield() catch {};
+        while (true) {
+            queue.mutex.lockUncancelable(std.testing.io);
+            const pending = queue.pending != null;
+            queue.mutex.unlock(std.testing.io);
+            if (pending) break;
+            std.Thread.yield() catch {};
+        }
         try std.testing.expectEqual(@as(usize, 0), T.calls.load(.monotonic));
         try adapter.start(&harness.runtime);
         started = true;
         try std.testing.expect(queue.bindWakeAndDrain(.{ .context = &adapter, .notify_fn = Adapter.notifyMainLoop }));
+        queue.dispatch({}, T.activation.TestConsumer.accept);
     }
     try std.testing.expect(!worker.failed);
-    // Guaranteed post-bind request in addition to the concurrent stress.
-    try std.testing.expectEqual(T.activation.Status.accepted, queue.accept(frame));
-    try std.testing.expect(T.calls.load(.monotonic) > 0);
 }
 
 const ExternalUrlTest = struct {

@@ -28,6 +28,7 @@ const Platform = switch (builtin.os.tag) {
             _: []const u8,
             _: []const u8,
             _: []u8,
+            _: Deadline,
         ) !usize {
             return error.Unavailable;
         }
@@ -56,6 +57,8 @@ pub const Failure = enum {
     legacy,
     development_occupied,
     after_exit_timeout,
+    interaction_required,
+    invalid_target,
     incompatible,
     primary_unresponsive,
     rejected,
@@ -74,6 +77,8 @@ pub const failure_messages = struct {
 
 pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
     if (chinese) return switch (failure) {
+        .invalid_target => "只能切换到已安装的 MetaWork。请先退出正在运行的版本，再打开此版本。",
+        .interaction_required => "切换版本需要在主窗口中确认。",
         .legacy => "另一个较旧版本的 MetaWork 正在运行。请先从托盘退出它，再打开这个版本。",
         .after_exit_timeout => "旧版本还没有退出。请退出旧版本，再打开 MetaWork。",
         .development_occupied => "请先退出正在运行的 MetaWork，再启动开发版。",
@@ -83,6 +88,8 @@ pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
         .incompatible => "正在运行的 MetaWork 协议不兼容。请先退出该版本。",
     };
     return switch (failure) {
+        .invalid_target => "Only an installed MetaWork can be a switch target. Quit the running app before opening this build.",
+        .interaction_required => "Switching versions requires confirmation in the main window.",
         .legacy => "An older version of MetaWork is running. Quit it from the tray before opening this version.",
         .after_exit_timeout => "The previous version has not exited. Quit it before opening MetaWork again.",
         .development_occupied => "Quit the running MetaWork before starting the development build.",
@@ -92,6 +99,18 @@ pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
         .rejected => failure_messages.rejected,
     };
 }
+
+pub const Deadline = struct {
+    io: std.Io,
+    end: std.Io.Clock.Timestamp,
+
+    pub fn init(io: std.Io) Deadline {
+        return .{ .io = io, .end = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(3000) }) };
+    }
+    pub fn remaining(self: Deadline) u32 {
+        return @intCast(std.math.clamp(self.end.durationFromNow(self.io).raw.toMilliseconds(), 0, 3000));
+    }
+};
 
 pub const Handler = struct {
     state: *anyopaque,
@@ -133,12 +152,14 @@ pub fn tryAcquireLease(io: std.Io, canonical_data_root: []const u8) !LeaseResult
 }
 
 pub const Server = Platform.Server;
+pub const platform = Platform;
 
 pub fn forward(
     allocator: std.mem.Allocator,
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
+    deadline: Deadline,
 ) ForwardError!usize {
     if (request.len == 0 or request.len > max_transport_request_bytes or
         response.len < max_transport_response_bytes)
@@ -148,6 +169,7 @@ pub fn forward(
         canonical_data_root,
         request,
         response[0..max_transport_response_bytes],
+        deadline,
     );
 }
 
@@ -255,6 +277,7 @@ test "local transport forwards one bounded frame to the primary" {
         root,
         request,
         &response,
+        .init(std.testing.io),
     );
     try std.testing.expectEqualStrings(request, response[0..response_len]);
 }

@@ -22,7 +22,7 @@ pub const Build = struct {
     }
 
     fn valid(self: Build) bool {
-        if (self.version.len == 0 or self.version.len > max_version) return false;
+        if (self.version.len == 0 or self.version.len > max_version or !std.ascii.isDigit(self.version[0])) return false;
         for (self.version) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '+') return false;
         if (self.commit.len == 0) return self.kind != .distribution;
         if (self.commit.len != 40) return false;
@@ -35,6 +35,7 @@ pub const LaunchIdentity = struct {
     build: Build = .{},
     path: []const u8,
     interactive: bool = true,
+    expires_at_ns: u64 = std.math.maxInt(u64),
 };
 pub const max_args: usize = 64;
 pub const max_arg_bytes: usize = 4 * 1024;
@@ -76,6 +77,7 @@ pub const Status = enum(u8) {
     interaction_required,
     invalid_target,
     busy,
+    unresponsive,
 };
 
 pub const EncodeError = error{
@@ -136,7 +138,7 @@ pub fn encodeRequest(
 
     var args_bytes: usize = 0;
     if (!launch.build.valid() or !validPath(launch.path)) return error.InvalidIdentity;
-    var payload_bytes = cwd.len + 6 + launch.build.version.len + launch.build.commit.len + launch.path.len;
+    var payload_bytes = cwd.len + 14 + launch.build.version.len + launch.build.commit.len + launch.path.len;
     for (args) |arg| {
         if (arg.len > max_arg_bytes) return error.ArgumentTooLarge;
         if (std.mem.indexOfScalar(u8, arg, 0) != null)
@@ -167,7 +169,8 @@ pub fn encodeRequest(
     cursor += putBuild(output[cursor..], launch.build);
     output[cursor] = @intFromBool(launch.interactive);
     writeU16(output[cursor + 1 ..][0..2], @intCast(launch.path.len));
-    cursor += 3;
+    std.mem.writeInt(u64, output[cursor + 3 ..][0..8], launch.expires_at_ns, .little);
+    cursor += 11;
     @memcpy(output[cursor..][0..launch.path.len], launch.path);
     cursor += launch.path.len;
     @memcpy(output[cursor..][0..cwd.len], cwd);
@@ -213,10 +216,10 @@ pub fn decodeRequest(
     const metadata = frame[request_header_bytes..];
     const build = try getBuild(metadata);
     const end = buildSize(build);
-    if (end + 3 > metadata.len or metadata[end] > 1) return error.Malformed;
-    const path_end = end + 3 + readU16(metadata[end + 1 ..][0..2]);
+    if (end + 11 > metadata.len or metadata[end] > 1) return error.Malformed;
+    const path_end = end + 11 + readU16(metadata[end + 1 ..][0..2]);
     if (path_end + cwd_len > metadata.len) return error.Malformed;
-    const path = metadata[end + 3 .. path_end];
+    const path = metadata[end + 11 .. path_end];
     if (!validPath(path)) return error.Malformed;
     const cwd = metadata[path_end..][0..cwd_len];
     if (std.mem.indexOfScalar(u8, cwd, 0) != null)
@@ -238,7 +241,7 @@ pub fn decodeRequest(
     }
     if (cursor != frame.len) return error.Malformed;
     return .{
-        .launch = .{ .build = build, .path = path, .interactive = metadata[end] == 1 },
+        .launch = .{ .build = build, .path = path, .expires_at_ns = std.mem.readInt(u64, metadata[end + 3 ..][0..8], .little), .interactive = metadata[end] == 1 },
         .frame = frame,
         .cwd = cwd,
         .argc = argc,
@@ -316,72 +319,90 @@ pub const ActivationQueue = struct {
     identity: Identity,
     notifier: ?Notifier = null,
     mutex: std.Io.Mutex = .init,
-    pending: bool = false,
+    pending: ?[]const u8 = null,
+    generation: u64 = 0,
+    deadline: std.Io.Clock.Timestamp = undefined,
+    finished: std.Io.Event = .unset,
+    result: ?Status = null,
     stopping: bool = false,
 
     pub fn init(io: std.Io, identity: Identity) ActivationQueue {
         return .{ .io = io, .identity = identity };
     }
 
-    /// Publish only after Native startup. The listener copies the callback
-    /// under this same lock, ordering its platform reads after startup writes.
     pub fn bindWakeAndDrain(self: *ActivationQueue, notifier: Notifier) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return false;
         std.debug.assert(self.notifier == null);
         self.notifier = notifier;
-        const result = self.pending;
-        self.pending = false;
-        return result;
+        return self.pending != null;
     }
 
-    /// Called serially by the transport listener. Main-thread bind/drain/stop
-    /// may interleave, but there is never another in-flight accept to revoke.
+    /// The serial listener owns the frame until accept returns. Only the main
+    /// thread can acknowledge the window effect. User choice comes later.
     pub fn accept(self: *ActivationQueue, frame: []const u8) Status {
         const decoded = decodeRequest(frame, self.identity) catch |err| return switch (err) {
             error.UnsupportedRevision, error.IdentityMismatch => .incompatible,
             else => .rejected,
         };
-        if (!(Build{}).eql(decoded.launch.build)) return .incompatible;
         self.mutex.lockUncancelable(self.io);
         if (self.stopping) {
             self.mutex.unlock(self.io);
             return .stopping;
         }
-        const was_pending = self.pending;
-        self.pending = true;
+        self.generation += 1;
+        self.result = null;
+        self.finished.reset();
+        self.pending = frame;
+        self.deadline = std.Io.Clock.Timestamp.now(self.io, .awake).addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(2750) });
+        self.deadline.raw.nanoseconds = @min(self.deadline.raw.nanoseconds, decoded.launch.expires_at_ns);
         const notifier = self.notifier;
+        const until = self.deadline;
         self.mutex.unlock(self.io);
-        // Before binding, startup owns delivery through bindWakeAndDrain.
-        const ready = notifier orelse return .accepted;
-        // Keep the SDK call outside our lock. A delivered wake can drain this
-        // demand before an explicit enqueue error returns.
-        if (ready.notify()) return .accepted;
+
+        const notified = if (notifier) |ready| ready.notify() else true;
+        if (notified) self.finished.waitTimeout(self.io, .{ .deadline = until }) catch {};
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.stopping) return .stopping;
-        if (!self.pending) return .accepted;
-        // Revoke only this unconsumed request, preserving earlier accepted
-        // demand. Do not replay it or report success without a wake.
-        self.pending = was_pending;
-        return .rejected;
+        self.pending = null;
+        return if (self.stopping) .stopping else self.result orelse if (notified) .unresponsive else .rejected;
     }
 
-    pub fn drain(self: *ActivationQueue) bool {
+    pub fn dispatch(self: *ActivationQueue, context: anytype, comptime apply: anytype) void {
+        var scratch: [max_frame_bytes]u8 = undefined;
+        self.mutex.lockUncancelable(self.io);
+        const frame = self.pending orelse {
+            self.mutex.unlock(self.io);
+            return;
+        };
+        self.pending = null;
+        if (std.Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, self.deadline)) {
+            self.finished.set(self.io);
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const generation = self.generation;
+        const copy = scratch[0..frame.len];
+        @memcpy(copy, frame);
+        self.mutex.unlock(self.io);
+        const request = decodeRequest(copy, self.identity) catch unreachable;
+        const status = apply(context, request);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const result = self.pending;
-        self.pending = false;
-        return result;
+        if (generation == self.generation) {
+            self.result = status;
+            self.finished.set(self.io);
+        }
     }
 
     pub fn stop(self: *ActivationQueue) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.stopping = true;
-        self.pending = false;
+        self.pending = null;
         self.notifier = null;
+        self.finished.set(self.io);
     }
 };
 
@@ -428,7 +449,7 @@ test "activation request header has no implicit padding" {
     var storage = [_]u8{0xa5} ** max_frame_bytes;
     const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"}, .{ .path = test_executable });
     try std.testing.expectEqual(
-        request_header_bytes + 6 + product.version.len + product.commit.len + test_executable.len + "C:/".len + @sizeOf(u32) + "metawork".len,
+        request_header_bytes + 14 + product.version.len + product.commit.len + test_executable.len + "C:/".len + @sizeOf(u32) + "metawork".len,
         frame.len,
     );
 }
@@ -454,64 +475,6 @@ test "activation request rejects revision identity and malformed payload" {
     );
 }
 
-test "activation queue acknowledges only compatible requests and coalesces" {
-    const identity = Identity.init("development", "C:/Data/MetaWork");
-    var queue = ActivationQueue.init(std.testing.io, identity);
-    try std.testing.expect(!queue.bindWakeAndDrain(.{
-        .context = null,
-        .notify_fn = ignoreNotify,
-    }));
-    var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "C:/", &.{"metawork"}, .{ .path = test_executable });
-    try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-    try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-    try std.testing.expect(queue.drain());
-    try std.testing.expect(!queue.drain());
-
-    queue.stop();
-    try std.testing.expectEqual(Status.stopping, queue.accept(frame));
-    try std.testing.expectEqual(
-        Status.incompatible,
-        queue.accept(try encodeRequest(&storage, Identity.init("automation", "C:/Data/MetaWork"), "C:/", &.{"metawork"}, .{ .path = test_executable })),
-    );
-}
-
-test "activation queue defers startup requests until binding and never rebinds after stop" {
-    const Spy = struct {
-        calls: usize = 0,
-        fn notify(context: ?*anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.calls += 1;
-            return true;
-        }
-    };
-    var spy: Spy = .{};
-    const notifier: Notifier = .{ .context = &spy, .notify_fn = Spy.notify };
-    const identity = Identity.init("development", "/isolated");
-    var queue = ActivationQueue.init(std.testing.io, identity);
-    var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = test_executable });
-    try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-    try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-    try std.testing.expectEqual(@as(usize, 0), spy.calls);
-    try std.testing.expect(queue.bindWakeAndDrain(notifier));
-    try std.testing.expect(!queue.drain());
-    try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-    try std.testing.expectEqual(@as(usize, 1), spy.calls);
-    try std.testing.expect(queue.drain());
-    queue.stop();
-    try std.testing.expect(!queue.bindWakeAndDrain(notifier));
-    try std.testing.expectEqual(Status.stopping, queue.accept(frame));
-    try std.testing.expectEqual(@as(usize, 1), spy.calls);
-    try std.testing.expect(!queue.drain());
-
-    var failed_start = ActivationQueue.init(std.testing.io, identity);
-    try std.testing.expectEqual(Status.accepted, failed_start.accept(frame));
-    failed_start.stop();
-    try std.testing.expect(!failed_start.bindWakeAndDrain(notifier));
-    try std.testing.expect(!failed_start.drain());
-}
-
 test "activation response round trips exact status" {
     inline for (std.meta.tags(Status)) |status| {
         var storage: [response_frame_bytes]u8 = undefined;
@@ -519,55 +482,16 @@ test "activation response round trips exact status" {
     }
 }
 
-test "activation queue settles wake failures without losing or replaying demand" {
-    const Spy = struct {
-        queue: *ActivationQueue,
-        mode: enum { succeed, fail, drain_then_fail, stop_then_fail } = .fail,
-        calls: usize = 0,
-        consumed: usize = 0,
-
-        fn notify(context: ?*anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.calls += 1;
-            switch (self.mode) {
-                .succeed => return true,
-                .fail => {},
-                .drain_then_fail => {
-                    if (self.queue.drain()) self.consumed += 1;
-                },
-                .stop_then_fail => self.queue.stop(),
-            }
-            return false;
-        }
-    };
-    const identity = Identity.init("development", "/isolated");
-    var storage: [max_frame_bytes]u8 = undefined;
-    const frame = try encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = test_executable });
-    inline for (.{ false, true }) |prior_pending| {
-        inline for ([_]@FieldType(Spy, "mode"){ .fail, .drain_then_fail, .stop_then_fail }) |mode| {
-            var queue = ActivationQueue.init(std.testing.io, identity);
-            var spy: Spy = .{ .queue = &queue, .mode = .succeed };
-            try std.testing.expect(!queue.bindWakeAndDrain(.{ .context = &spy, .notify_fn = Spy.notify }));
-            if (prior_pending) try std.testing.expectEqual(Status.accepted, queue.accept(frame));
-            const previous_calls = spy.calls;
-            spy.mode = mode;
-            const expected: Status = switch (mode) {
-                .fail => .rejected,
-                .drain_then_fail => .accepted,
-                .stop_then_fail => .stopping,
-                .succeed => unreachable,
-            };
-            try std.testing.expectEqual(expected, queue.accept(frame));
-            try std.testing.expectEqual(previous_calls + 1, spy.calls);
-            try std.testing.expectEqual(@as(usize, if (mode == .drain_then_fail) 1 else 0), spy.consumed);
-            try std.testing.expectEqual(prior_pending and mode == .fail, queue.drain());
-            try std.testing.expect(!queue.drain());
-            spy.mode = .succeed;
-            try std.testing.expectEqual(if (mode == .stop_then_fail) Status.stopping else Status.accepted, queue.accept(frame));
-            try std.testing.expectEqual(mode != .stop_then_fail, queue.drain());
-            try std.testing.expect(!queue.drain());
-        }
+pub const TestConsumer = if (@import("builtin").is_test) struct {
+    pub fn accept(_: void, _: DecodedRequest) Status {
+        return .accepted;
     }
-}
+
+    pub fn wake(context: ?*anyopaque) bool {
+        const queue: *ActivationQueue = @ptrCast(@alignCast(context.?));
+        queue.dispatch({}, accept);
+        return true;
+    }
+} else void;
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";

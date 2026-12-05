@@ -49,7 +49,6 @@ const sddl_revision_1: DWORD = 1;
 const mb_ok: u32 = 0;
 const mb_iconerror: u32 = 0x10;
 const mb_setforeground: u32 = 0x0001_0000;
-const response_timeout_ms: u64 = 3000;
 const retry_interval_ms: u64 = 20;
 
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
@@ -72,7 +71,6 @@ extern "kernel32" fn SetNamedPipeHandleState(HANDLE, ?*const DWORD, ?*const DWOR
 extern "kernel32" fn GetNamedPipeServerProcessId(HANDLE, *ULONG) callconv(.winapi) BOOL;
 extern "kernel32" fn CancelSynchronousIo(HANDLE) callconv(.winapi) BOOL;
 extern "kernel32" fn Sleep(DWORD) callconv(.winapi) void;
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "user32" fn AllowSetForegroundWindow(DWORD) callconv(.winapi) BOOL;
 extern "user32" fn MessageBoxW(HANDLE, [*:0]const u16, [*:0]const u16, u32) callconv(.winapi) i32;
 
@@ -239,6 +237,7 @@ pub fn forward(
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
+    deadline: contract.Deadline,
 ) !usize {
     var sid = try currentSid(allocator);
     defer sid.deinit();
@@ -268,7 +267,7 @@ pub fn forward(
 
     var mode: DWORD = pipe_readmode_message | pipe_nowait;
     if (SetNamedPipeHandleState(pipe, &mode, null, null) == 0)
-        return error.EndpointUnavailable;
+        return error.TransferFailed;
     var primary_pid: ULONG = 0;
     if (GetNamedPipeServerProcessId(pipe, &primary_pid) != 0)
         _ = AllowSetForegroundWindow(primary_pid);
@@ -278,8 +277,7 @@ pub fn forward(
         written != request.len)
         return error.TransferFailed;
 
-    const response_deadline = GetTickCount64() + response_timeout_ms;
-    while (GetTickCount64() < response_deadline) {
+    while (deadline.remaining() > 0) {
         var read: DWORD = 0;
         if (ReadFile(pipe, response.ptr, @intCast(response.len), &read, null) != 0)
             return read;
@@ -383,4 +381,42 @@ fn pipeName(
     var utf8: [96]u8 = undefined;
     const name = try std.fmt.bufPrint(&utf8, "\\\\.\\pipe\\metawork-{s}", .{hex});
     return std.unicode.utf8ToUtf16LeAllocZ(allocator, name);
+}
+
+extern "advapi32" fn RegGetValueW(isize, [*:0]const u16, [*:0]const u16, DWORD, ?*DWORD, ?*anyopaque, *DWORD) callconv(.winapi) i32;
+extern "kernel32" fn OpenProcess(DWORD, BOOL, DWORD) callconv(.winapi) HANDLE;
+extern "kernel32" fn WaitForSingleObject(HANDLE, DWORD) callconv(.winapi) DWORD;
+
+pub fn installRoot(buffer: []u8) ![]const u8 {
+    var value: [4096]u16 = undefined;
+    var bytes: DWORD = @sizeOf(@TypeOf(value));
+    const key = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1");
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("InstallLocation");
+    // HKEY_CURRENT_USER, 64-bit registry view, REG_SZ only.
+    if (RegGetValueW(-2147483647, key, name, 0x10002, null, &value, &bytes) != 0 or bytes <= 2 or bytes > @sizeOf(@TypeOf(value))) return error.InstallationUnavailable;
+    const units = value[0 .. bytes / 2];
+    if (units[units.len - 1] != 0 or std.mem.indexOfScalar(u16, units[0 .. units.len - 1], 0) != null) return error.InvalidInstallRoot;
+    if (std.unicode.calcWtf8Len(units[0 .. units.len - 1]) > buffer.len) return error.NameTooLong;
+    const n = try std.unicode.utf16LeToUtf8(buffer, units[0 .. units.len - 1]);
+    return std.mem.trimEnd(u8, buffer[0..n], "\\/");
+}
+
+pub fn previousProcess(pid: u32) !HANDLE {
+    return OpenProcess(0x00100000, 0, pid) orelse {
+        if (GetLastError() == 87) return null;
+        return error.CannotObservePreviousProcess;
+    };
+}
+
+pub fn closePrevious(handle: HANDLE) void {
+    if (handle != null) _ = CloseHandle(handle);
+}
+
+pub fn hasExited(handle: HANDLE) !bool {
+    if (handle == null) return true;
+    return switch (WaitForSingleObject(handle, 0)) {
+        0 => true,
+        258 => false,
+        else => error.CannotObservePreviousProcess,
+    };
 }

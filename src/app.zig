@@ -217,6 +217,9 @@ const App = struct {
     window_logged: bool = false,
     exit_logged: bool = false,
     single_instance: ?*app_single_instance.Coordinator = null,
+    switch_target: ?app_single_instance.Target = null,
+    switch_quitting: bool = false,
+    interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
     inbox_transport: ?inbox_http.Adapter = null,
@@ -252,9 +255,121 @@ const App = struct {
         };
     }
 
-    fn instanceHandoff(self: *App) void {
-        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff });
-        self.platform.activateMainWindow();
+    fn handleInstanceRequest(self: *App, request: app_single_instance.Request) app_single_instance.Status {
+        const build = request.launch.build;
+        if (self.switch_quitting) return .stopping;
+        if (build.eql(.{})) {
+            self.instanceHandoff() catch return .rejected;
+            return .accepted;
+        }
+        const status = self.offerSwitch(request);
+        if (logging.sink()) |sink| sink.record(if (status == .switch_prompted) .info else .warn, .@"app.instance_switch", .{
+            .decision = status,
+            .peer_version = log.Version.init(build.version),
+            .peer_commit = log.BuildCommit.init(build.commit),
+            .peer_build_type = build.kind,
+            .origin = @as(?log.Origin, if (status == .switch_prompted) null else .environment),
+        });
+        return status;
+    }
+
+    fn offerSwitch(self: *App, request: app_single_instance.Request) app_single_instance.Status {
+        if (!self.interactive_launch or !request.launch.interactive) return .interaction_required;
+        const target = app_single_instance.Target.init(self.io, request.launch) catch return .invalid_target;
+        if (self.switch_target) |*pending| return if (pending.matches(&target)) .switch_prompted else .busy;
+        const runtime = self.platform.native_runtime orelse return .rejected;
+        if (!self.platform.supportsAsyncDialogs()) return .rejected;
+        if (runtime.pendingDialogCount() != 0) return .busy;
+        runtime.showWindow(app_window.main_window_id) catch return .rejected;
+        runtime.focusWindow(app_window.main_window_id) catch return .rejected;
+        const zh = systemChinese();
+        var buffer: [512]u8 = undefined;
+        const current = product_identity.commit;
+        const args = .{ target.version(), target.commit[0..8], product_identity.version, current[0..@min(8, current.len)] };
+        const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是 {s} ({s})，当前运行的是 {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened {s} ({s}). MetaWork {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
+        self.switch_target = target;
+        self.askSwitch(runtime, message, "switch", zh) catch {
+            self.switch_target = null;
+            return .rejected;
+        };
+        return .switch_prompted;
+    }
+
+    fn askSwitch(self: *App, runtime: *native_sdk.Runtime, message: []const u8, tag: []const u8, zh: bool) !void {
+        _ = try runtime.requestMessageDialog(.{ .title = "MetaWork", .message = message, .style = .warning, .primary_button = if (zh) "立即重启" else "Restart now", .secondary_button = if (zh) "稍后" else "Later" }, app_window.main_window_id, .{ .context = self, .tag = tag, .on_result = switchChoice });
+    }
+
+    fn switchChoice(context: *anyopaque, runtime: *native_sdk.Runtime, tag: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context));
+        const target = if (self.switch_target) |*value| value else return;
+        if (result.outcome == .failed) return self.switchFailed(runtime, error.DialogUnavailable);
+        if (result.outcome != .selected or result.button != .primary) {
+            self.recordSwitch(.later);
+            self.switch_target = null;
+            return;
+        }
+        const count = if (self.control) |control| control.runningTaskCount() else 0;
+        if (count != 0 and std.mem.eql(u8, tag, "switch")) {
+            const zh = systemChinese();
+            var buf: [192]u8 = undefined;
+            const message = if (zh) try std.fmt.bufPrint(&buf, "重启将中断 {d} 个运行中的任务。继续吗？", .{count}) else try std.fmt.bufPrint(&buf, "Restarting will interrupt {d} running tasks. Continue?", .{count});
+            self.askSwitch(runtime, message, "confirm_tasks", zh) catch |err| self.switchFailed(runtime, err);
+            return;
+        }
+        self.restartTo(target) catch |err| self.switchFailed(runtime, err);
+    }
+
+    fn recordSwitch(self: *App, decision: enum { later, confirmed }) void {
+        const target = &(self.switch_target orelse return);
+        logging.record(.@"app.instance_switch", .{ .decision = decision, .peer_version = log.Version.init(target.version()), .peer_commit = log.BuildCommit.init(&target.commit), .peer_build_type = .distribution });
+    }
+
+    fn switchFailed(self: *App, runtime: *native_sdk.Runtime, failure: anyerror) void {
+        if (self.switch_target) |*target| if (logging.sink()) |sink| sink.record(.@"error", .@"app.instance_switch", .{ .decision = .failed, .@"error" = failure, .origin = .environment, .peer_version = log.Version.init(target.version()), .peer_commit = log.BuildCommit.init(&target.commit), .peer_build_type = .distribution });
+        self.switch_target = null;
+        _ = runtime.requestMessageDialog(.{ .title = "MetaWork", .style = .critical, .message = if (systemChinese()) "切换失败。当前版本仍在运行，请稍后重试。" else "Could not switch versions. MetaWork is still running. Try again." }, app_window.main_window_id, .{ .context = self, .on_result = dismissSwitchError }) catch {};
+    }
+
+    fn dismissSwitchError(_: *anyopaque, _: *native_sdk.Runtime, _: []const u8, _: native_sdk.platform.DialogResult) anyerror!void {}
+
+    fn restartTo(self: *App, target: *const app_single_instance.Target) !void {
+        const coordinator = self.single_instance orelse return error.Unavailable;
+        const dir = coordinator.lease.dir;
+        const ticket = try app_single_instance.prepareTicket(self.io, dir);
+        errdefer app_single_instance.clearTicket(self.io, dir);
+        var pid_buf: [16]u8 = undefined;
+        const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}", .{app_single_instance.currentPid()});
+        const token = std.fmt.bytesToHex(ticket, .lower);
+        try target.recheck(self.io);
+        const argv: []const []const u8 = switch (builtin.os.tag) {
+            .windows => &.{ target.path(), "--after-exit", pid_text, "--switch-ticket", &token },
+            .macos => &.{ "/usr/bin/open", "-n", try app_single_instance.Target.bundlePath(target.path()), "--args", "--after-exit", pid_text, "--switch-ticket", &token },
+            else => return error.Unsupported,
+        };
+        // A development primary may carry a Vite URL, HMR and require-primary
+        // in its environment. An installed Host starts with production inputs.
+        var env = try self.env_map.clone(std.heap.c_allocator);
+        defer env.deinit();
+        for ([_][]const u8{ "NATIVE_SDK_FRONTEND_URL", "NATIVE_SDK_HMR", "NATIVE_SDK_MODE", "METAWORK_DEV_REQUIRE_PRIMARY", "METAWORK_LOCAL_ARCHIVE_PYTHON", "METAWORK_LOCAL_ARCHIVE_HELPER" }) |key| _ = env.swapRemove(key);
+        var child = try process_spawn.spawn(self.io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        if (builtin.os.tag == .macos) {
+            const term = try child.wait(self.io);
+            if (term != .exited or term.exited != 0) return error.LaunchFailed;
+        } else if (builtin.os.tag == .windows) {
+            if (child.id) |handle| std.os.windows.CloseHandle(handle);
+            std.os.windows.CloseHandle(child.thread_handle);
+        }
+        self.switch_quitting = true;
+        errdefer self.switch_quitting = false;
+        self.recordSwitch(.confirmed);
+        try quitForUpdate(self);
+    }
+
+    fn instanceHandoff(self: *App) !void {
+        const runtime = self.platform.native_runtime orelse return error.RuntimeUnavailable;
+        try runtime.showWindow(app_window.main_window_id);
+        try runtime.focusWindow(app_window.main_window_id);
+        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(product_identity.version), .peer_commit = log.BuildCommit.init(product_identity.commit), .peer_build_type = product_identity.build_kind });
     }
 
     fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
@@ -270,7 +385,7 @@ const App = struct {
             if (coordinator.bindWakeAndDrain(.{
                 .context = &self.platform,
                 .notify_fn = app_platform.Adapter.notifyMainLoop,
-            })) self.instanceHandoff();
+            })) coordinator.queue.dispatch(self, handleInstanceRequest);
         self.mcp_credential_store = .{
             .io = self.io,
             .runtime = native_runtime,
@@ -565,9 +680,11 @@ const App = struct {
     }
     fn quitForUpdate(context: ?*anyopaque) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context.?));
+        const previous = self.exit_reason;
         self.exit_reason = .user_quit;
-        if (self.single_instance) |coordinator| coordinator.stopIngress();
+        errdefer self.exit_reason = previous;
         try self.platform.requestExplicitQuit();
+        if (self.single_instance) |coordinator| coordinator.stopIngress();
     }
     fn openUpdateWebsite(context: *anyopaque) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -646,6 +763,9 @@ const App = struct {
             if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
             logging.flush(self.log_deadline.?);
         }
+        if (self.switch_quitting) if (self.single_instance) |coordinator| {
+            app_single_instance.commitTicket(self.io, coordinator.lease.dir) catch |err| logging.warn(.@"app.instance_switch", .{ .decision = .failed, .@"error" = err, .origin = .environment });
+        };
         self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
         // now, and it closes last, after the execution process.
@@ -782,7 +902,7 @@ const App = struct {
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
-                    if (coordinator.drain()) self.instanceHandoff();
+                    coordinator.queue.dispatch(self, handleInstanceRequest);
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
                 if (self.models_coordinator) |coordinator|
@@ -1127,6 +1247,12 @@ pub fn run(init: std.process.Init) !void {
     // the Native SDK runner is entered, because a process that reaches the
     // runner has a window, and this one must never have one.
     if (execution_host.requested(init.minimal.args, init.gpa)) runExecutionHalf(init);
+    var log_path: [4096]u8 = undefined;
+    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
+    const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
+    var launch_report: app_single_instance.LaunchReport = .{};
+    var log_arbitration_failure = true;
+    errdefer |err| if (log_arbitration_failure) logSecondary(init.io, launch, &launch_report, err);
     // Closing may leave an Account request running that no cancel reaches.
     // What it uses lives on the heap and is not freed then, and once every
     // other part of closing has run the process ends here: returning would
@@ -1176,12 +1302,17 @@ pub fn run(init: std.process.Init) !void {
     );
     defer paths_state.deinit();
     app.account_path = paths_state.accountDir();
-    var log_path: [4096]u8 = undefined;
-    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
-    const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
-    var launch_report: app_single_instance.LaunchReport = .{};
     const interactive = product_identity.artifact_kind != .automation and
         !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
+    app.interactive_launch = interactive;
+    const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
+        launch_report.stage = .after_exit;
+        launch_report.failure = if (err == error.PreviousInstanceStillRunning) .after_exit_timeout else .startup_failed;
+        log_arbitration_failure = false;
+        logSecondary(init.io, launch, &launch_report, err);
+        if (interactive and err != error.SwitchCancelled) launch_report.showFailure(systemChinese());
+        return @as(anyerror!void, err);
+    };
     var single_instance_state: app_single_instance.Coordinator = undefined;
     const disposition = single_instance_state.init(
         init.io,
@@ -1190,16 +1321,20 @@ pub fn run(init: std.process.Init) !void {
         paths_state.dataDir(),
         product_identity.runnerBundleId(),
         interactive,
-        product_identity.artifact_kind == .development and
-            std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1"),
+        switching or (product_identity.artifact_kind == .development and
+            std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1")),
         &launch_report,
     ) catch |err| {
+        if (switching and err == error.DevelopmentInstanceAlreadyRunning) launch_report.failure = .rejected;
+        log_arbitration_failure = false;
         logSecondary(init.io, launch, &launch_report, err);
         if (interactive) launch_report.showFailure(systemChinese());
-        return err;
+        return @as(anyerror!void, err);
     };
+    log_arbitration_failure = false;
     if (disposition == .secondary) logSecondary(init.io, launch, &launch_report, null);
     if (disposition == .secondary) return;
+    app_single_instance.clearTicket(init.io, single_instance_state.lease.dir);
     app.single_instance = &single_instance_state;
     defer {
         app.single_instance = null;
@@ -2163,7 +2298,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     vtable.fileWritePositional = SlowExit.write;
     logging.testing.installWithIo(.{ .userdata = io.userdata, .vtable = &vtable }, .ui, .{ .directory = path, .session = logging.newSession(io) });
     defer logging.close(logging.deadline(io, 1000));
-    composition.instanceHandoff();
+    try composition.instanceHandoff();
     const callbacks: native_sdk.App = .{ .name = "quit-log", .context = &composition, .event_fn = App.event, .stop_fn = App.stop };
     try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });

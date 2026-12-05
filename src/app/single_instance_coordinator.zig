@@ -4,11 +4,175 @@ const std = @import("std");
 const protocol = @import("single_instance.zig");
 const compat = @import("metawork_app_single_instance_compat");
 
+const builtin = @import("builtin");
+const product = @import("metawork_product_identity");
+
+pub const Request = protocol.DecodedRequest;
+pub const Status = protocol.Status;
+
+pub const Target = struct {
+    path_bytes: [protocol.max_path]u8 = undefined,
+    path_len: usize,
+    version_bytes: [protocol.max_version]u8 = undefined,
+    version_len: usize,
+    commit: [40]u8,
+    stat: std.Io.File.Stat,
+
+    pub fn init(io: std.Io, launch: protocol.LaunchIdentity) !Target {
+        if (launch.build.kind != .distribution or launch.build.commit.len != 40 or
+            launch.path.len > protocol.max_path or launch.build.version.len > protocol.max_version) return error.InvalidTarget;
+        var target = Target{ .path_len = launch.path.len, .version_len = launch.build.version.len, .commit = launch.build.commit[0..40].*, .stat = try inspect(io, launch.path) };
+        @memcpy(target.path_bytes[0..target.path_len], launch.path);
+        @memcpy(target.version_bytes[0..target.version_len], launch.build.version);
+        return target;
+    }
+
+    pub fn path(self: *const Target) []const u8 {
+        return self.path_bytes[0..self.path_len];
+    }
+    pub fn version(self: *const Target) []const u8 {
+        return self.version_bytes[0..self.version_len];
+    }
+
+    pub fn matches(self: *const Target, other: *const Target) bool {
+        return std.mem.eql(u8, self.path(), other.path()) and std.mem.eql(u8, &self.commit, &other.commit) and
+            std.mem.eql(u8, self.version(), other.version()) and sameFile(self.stat, other.stat);
+    }
+
+    pub fn recheck(self: *const Target, io: std.Io) !void {
+        if (!sameFile(self.stat, try inspect(io, self.path()))) return error.TargetReplaced;
+    }
+
+    fn sameFile(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
+        return a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+    }
+
+    pub fn bundlePath(pathname: []const u8) ![]const u8 {
+        const suffix = "/Contents/MacOS/metawork";
+        if (!std.mem.startsWith(u8, pathname, "/Applications/") or !std.mem.endsWith(u8, pathname, suffix)) return error.InvalidTarget;
+        const bundle = pathname[0 .. pathname.len - suffix.len];
+        if (!std.mem.endsWith(u8, bundle, ".app")) return error.InvalidTarget;
+        return bundle;
+    }
+
+    fn inspect(io: std.Io, pathname: []const u8) !std.Io.File.Stat {
+        const file = try std.Io.Dir.openFileAbsolute(io, pathname, .{ .follow_symlinks = false });
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.InvalidTarget;
+        var buffer: [protocol.max_path]u8 = undefined;
+        const final = buffer[0..try file.realPath(io, &buffer)];
+        switch (builtin.os.tag) {
+            .macos => {
+                if (stat.permissions.toMode() & 0o111 == 0) return error.InvalidTarget;
+                if (!std.mem.eql(u8, final, pathname)) return error.InvalidTarget;
+                if (!compat.platform.bundleMatches(try bundlePath(final), product.bundle_id, "metawork")) return error.InvalidTarget;
+            },
+            .windows => {
+                var root_buf: [protocol.max_path]u8 = undefined;
+                const root = try compat.platform.installRoot(&root_buf);
+                var storage: [protocol.max_path]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&storage, "{s}\\bin\\metawork.exe", .{root});
+                if (!std.ascii.eqlIgnoreCase(final, expected) or !std.ascii.eqlIgnoreCase(pathname, expected)) return error.InvalidTarget;
+            },
+            else => return error.Unsupported,
+        }
+        return stat;
+    }
+};
+
+pub fn currentPid() u32 {
+    return if (builtin.os.tag == .windows) std.os.windows.GetCurrentProcessId() else @intCast(std.c.getpid());
+}
+
+// One bounded slot in the data root. Only its lease owner writes it. The
+// nonce binds a waiting launch to the particular quit the user confirmed.
+pub const SwitchTicket = [16]u8;
+const ticket_name = ".metawork-instance.switch";
+
+pub fn prepareTicket(io: std.Io, dir: std.Io.Dir) !SwitchTicket {
+    var ticket: SwitchTicket = undefined;
+    io.random(&ticket);
+    var file = try dir.createFileAtomic(io, ticket_name, .{ .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600), .replace = true });
+    defer file.deinit(io);
+    try file.file.writePositionalAll(io, &ticket, 0);
+    try file.replace(io);
+    return ticket;
+}
+
+pub fn clearTicket(io: std.Io, dir: std.Io.Dir) void {
+    dir.deleteFile(io, ticket_name) catch {};
+}
+
+pub fn commitTicket(io: std.Io, dir: std.Io.Dir) !void {
+    const file = try dir.openFile(io, ticket_name, .{ .mode = .write_only, .follow_symlinks = false });
+    defer file.close(io);
+    try file.writePositionalAll(io, "1", 16);
+}
+
+fn checkTicket(io: std.Io, dir: std.Io.Dir, ticket: SwitchTicket, committed: bool) !void {
+    const file = dir.openFile(io, ticket_name, .{ .follow_symlinks = false }) catch return error.SwitchCancelled;
+    defer file.close(io);
+    var bytes: [17]u8 = undefined;
+    const n = try file.readPositionalAll(io, &bytes, 0);
+    if (n < 16 or !std.mem.eql(u8, bytes[0..16], &ticket)) return error.SwitchCancelled;
+    if (committed and (n != 17 or bytes[16] != '1')) return error.QuitNotCommitted;
+}
+
+const AfterExit = struct { pid: u32, ticket: ?SwitchTicket = null };
+
+fn parseAfterExit(args: std.process.Args, allocator: std.mem.Allocator) !?AfterExit {
+    var it = try args.iterateAllocator(allocator);
+    defer it.deinit();
+    _ = it.next();
+    var previous: ?AfterExit = null;
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--after-exit")) {
+            if (previous != null) return error.InvalidPreviousPid;
+            const pid = try std.fmt.parseUnsigned(u32, it.next() orelse return error.InvalidPreviousPid, 10);
+            if (pid == 0 or pid == currentPid() or pid > std.math.maxInt(i32)) return error.InvalidPreviousPid;
+            previous = .{ .pid = pid };
+        } else if (std.mem.eql(u8, arg, "--switch-ticket")) {
+            if (previous == null or previous.?.ticket != null) return error.InvalidSwitchTicket;
+            var ticket: SwitchTicket = undefined;
+            const hex = it.next() orelse return error.InvalidSwitchTicket;
+            if (hex.len != 2 * ticket.len) return error.InvalidSwitchTicket;
+            _ = try std.fmt.hexToBytes(&ticket, hex);
+            previous.?.ticket = ticket;
+        }
+    }
+    return previous;
+}
+
+pub fn awaitPrevious(io: std.Io, allocator: std.mem.Allocator, args: std.process.Args, root: []const u8) !bool {
+    const previous = try parseAfterExit(args, allocator) orelse return false;
+    const dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const end = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(15) });
+    const handle = if (builtin.os.tag == .windows) try compat.platform.previousProcess(previous.pid) else {};
+    defer if (builtin.os.tag == .windows) compat.platform.closePrevious(handle);
+    while (true) {
+        if (previous.ticket) |ticket| try checkTicket(io, dir, ticket, false);
+        const gone = if (builtin.os.tag == .windows) try compat.platform.hasExited(handle) else gone: {
+            std.posix.kill(@intCast(previous.pid), @enumFromInt(0)) catch |err| switch (err) {
+                error.ProcessNotFound => break :gone true,
+                else => return error.CannotObservePreviousProcess,
+            };
+            break :gone false;
+        };
+        if (gone) break;
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) return error.PreviousInstanceStillRunning;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    if (previous.ticket) |ticket| try checkTicket(io, dir, ticket, true);
+    return true;
+}
+
 const handoff_attempts = 60;
 const handoff_retry_interval_ms = 50;
 
 pub const LaunchReport = struct {
-    stage: enum { lease, encode, connect, reply, after_exit } = .lease,
+    stage: enum { startup, lease, encode, connect, reply, after_exit } = .startup,
     result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
     attempts: usize = 0,
     failure: ?compat.Failure = null,
@@ -62,6 +226,7 @@ pub const Coordinator = struct {
         require_primary: bool,
         report: *LaunchReport,
     ) CoordinateError!Disposition {
+        report.stage = .lease;
         const identity = protocol.Identity.init(artifact_identity, canonical_data_root);
         var lease = switch (compat.tryAcquireLease(io, canonical_data_root) catch {
             return report.fail(.startup_failed);
@@ -109,11 +274,6 @@ pub const Coordinator = struct {
     pub fn bindWakeAndDrain(self: *Coordinator, notifier: protocol.Notifier) bool {
         if (!self.started) return false;
         return self.queue.bindWakeAndDrain(notifier);
-    }
-
-    pub fn drain(self: *Coordinator) bool {
-        if (!self.started) return false;
-        return self.queue.drain();
     }
 
     pub fn stopIngress(self: *Coordinator) void {
@@ -174,7 +334,7 @@ fn forwardOrFail(
         identity,
         cwd_storage[0..cwd_len],
         argument_storage[0..argument_count],
-        .{ .path = exe_storage[0..exe_len], .interactive = interactive },
+        .{ .path = exe_storage[0..exe_len], .interactive = interactive, .expires_at_ns = @intCast(compat.Deadline.init(io).end.raw.nanoseconds) },
     );
     return competeForOwnership(
         io,
@@ -192,10 +352,11 @@ fn competeForOwnership(
     request: []const u8,
     report: *LaunchReport,
 ) CoordinateError!ExistingResult {
-    const end = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(3000), .clock = .awake });
+    const deadline = compat.Deadline.init(io);
     competition: for (0..handoff_attempts) |attempt| {
-        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) break :competition;
+        if (deadline.remaining() == 0) break :competition;
         report.stage = .connect;
+        report.reply_len = 0;
         report.attempts += 1;
         switch (compat.tryAcquireLease(io, canonical_data_root) catch {
             return report.fail(.startup_failed);
@@ -209,6 +370,7 @@ fn competeForOwnership(
             canonical_data_root,
             request,
             &report.reply_storage,
+            deadline,
         ) catch |err| switch (err) {
             error.EndpointUnavailable => {
                 if (attempt + 1 == handoff_attempts) break :competition;
@@ -216,6 +378,7 @@ fn competeForOwnership(
                     return report.fail(.primary_unresponsive);
                 continue :competition;
             },
+            error.InvalidFrame => return report.fail(.incompatible),
             else => return report.fail(.primary_unresponsive),
         };
         report.stage = .reply;
@@ -227,8 +390,11 @@ fn competeForOwnership(
                 report.result = if (status.status == .accepted) .activated else .switch_prompted;
                 return .secondary;
             },
+            .unresponsive => return report.fail(.primary_unresponsive),
             .incompatible => return report.fail(.incompatible),
-            .interaction_required, .invalid_target, .busy, .rejected => return report.fail(.rejected),
+            .interaction_required => return report.fail(.interaction_required),
+            .invalid_target => return report.fail(.invalid_target),
+            .busy, .rejected => return report.fail(.rejected),
             .stopping => {
                 if (attempt + 1 == handoff_attempts) break :competition;
                 io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake) catch
@@ -345,8 +511,8 @@ test "single-instance coordinator forwards after a cold-start endpoint appears" 
     const identity = protocol.Identity.init("development", root);
     var queue = protocol.ActivationQueue.init(std.testing.io, identity);
     try std.testing.expect(!queue.bindWakeAndDrain(.{
-        .context = null,
-        .notify_fn = ignoreNotify,
+        .context = &queue,
+        .notify_fn = protocol.TestConsumer.wake,
     }));
     var delayed = DelayedEndpoint{
         .io = std.testing.io,
@@ -420,7 +586,7 @@ const WakeTransportTest = struct {
         // A previous response can arrive before the listener has rearmed its
         // next accept. Connected transport or protocol failures are final.
         for (0..handoff_attempts) |attempt| {
-            const length = compat.forward(std.heap.c_allocator, root, request, &response) catch |err| {
+            const length = compat.forward(std.heap.c_allocator, root, request, &response, .init(std.testing.io)) catch |err| {
                 if (err != error.EndpointUnavailable or attempt + 1 == handoff_attempts) return err;
                 try std.testing.io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake);
                 continue;
@@ -473,18 +639,23 @@ test "single-instance coordinator reports SDK wake failure over real transport a
     const identity = protocol.Identity.init("wake-test", root);
     var storage: [protocol.max_frame_bytes]u8 = undefined;
     const request = try protocol.encodeRequest(&storage, identity, root, &.{"metawork"}, .{ .path = test_executable });
-    try std.testing.expectEqual(protocol.Status.accepted, try T.forward(root, request));
+    var cold: T.Forward = .{ .root = root, .request = request };
+    const cold_thread = try std.Thread.spawn(.{}, T.Forward.run, .{&cold});
+    while (true) {
+        coordinator.queue.mutex.lockUncancelable(std.testing.io);
+        const pending = coordinator.queue.pending != null;
+        coordinator.queue.mutex.unlock(std.testing.io);
+        if (pending) break;
+        std.Thread.yield() catch {};
+    }
     try std.testing.expectEqual(@as(usize, 0), T.calls.load(.monotonic));
     try adapter.start(&harness.runtime);
     try std.testing.expect(coordinator.bindWakeAndDrain(.{ .context = &adapter, .notify_fn = platform.Adapter.notifyMainLoop }));
-    try std.testing.expect(!coordinator.drain());
+    coordinator.queue.dispatch({}, protocol.TestConsumer.accept);
+    cold_thread.join();
+    try std.testing.expectEqual(protocol.Status.accepted, try cold.result);
     try std.testing.expectEqual(protocol.Status.rejected, try T.forward(root, request));
     try std.testing.expectEqual(@as(usize, 1), T.calls.load(.monotonic));
-    try std.testing.expect(!coordinator.drain());
-    T.fail.store(false, .release);
-    try std.testing.expectEqual(protocol.Status.accepted, try T.forward(root, request));
-    try std.testing.expect(coordinator.drain());
-    try std.testing.expect(!coordinator.drain());
 
     T.fail.store(true, .release);
     T.hold.store(true, .release);
@@ -519,7 +690,7 @@ test "single-instance coordinator reports SDK wake failure over real transport a
     }
     // stopIngress has joined the callback; the transport response is now fixed.
     try std.testing.expectEqual(protocol.Status.stopping, try forward.result);
-    try std.testing.expect(!coordinator.drain());
+    try std.testing.expect(coordinator.queue.pending == null);
 }
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";
