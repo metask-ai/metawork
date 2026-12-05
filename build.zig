@@ -163,6 +163,8 @@ pub fn build(b: *std.Build) void {
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
     office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
+    office_pipeline_options.addOption([]const u8, "neutral_skill", b.pathFromRoot("tests/fixtures/skills/qa-resource-context"));
+    office_pipeline_options.addOption([]const u8, "office_builtin_root", b.pathFromRoot("src/product/skill/builtin"));
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
@@ -179,7 +181,8 @@ pub fn build(b: *std.Build) void {
         .root_module = office_pipeline_cases,
         .filters = &.{"Skill resource context"},
     }));
-    b.step("test-skill-resource-context", "Verify managed Skill resource reads through both canonical Core inputs").dependOn(&skill_resource_tests.step);
+    skill_resource_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    b.step("test-skill-resource-context", "Verify managed and built-in Skill resource reads through canonical Core").dependOn(&skill_resource_tests.step);
     artifacts.tests.step.dependOn(&office_pipeline_tests.step);
     const instructions_options = b.addOptions();
     instructions_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the instructions provider fixture"));

@@ -363,7 +363,7 @@ Office 各平台、模型和发行产物的实测结果按原始版本登记在[
 
 ## 受管 Skill 资源定位验证
 
-受管内容变换以[产品需求](requirements.md)的 Skill 导入/导出合同为准。`zig build test-product-skill-runtime` 验证源摘要确认、规范化候选的有效摘要及导出后再导入；候选定义的字节保留、幂等和容量边界由 package 单测负责。`zig build test-skill-resource-context` 复用正式 Native module graph 和当前 canonical Core，从真实受管导入分别经过普通 `Skill` 工具与 typed `runSkill`，按本次上下文中的目录调用真实 `Read` 取得标记；Provider fixture 不得从预知安装根生成路径或直接读取标记。该回归也纳入 `test-office-pipeline` 与正式 Native graph。
+受管内容变换以[产品需求](requirements.md)的 Skill 导入/导出合同为准。`zig build test-product-skill-runtime` 验证源摘要确认、规范化候选的有效摘要及导出后再导入；候选定义的字节保留、幂等和容量边界由 package 单测负责。`zig build test-skill-resource-context` 复用正式 Native module graph 和当前 canonical Core，从真实受管导入分别经过普通 `Skill` 工具与 typed `runSkill`，按本次上下文中的目录调用真实 `Read` 取得标记；Provider fixture 不得从预知安装根生成路径或直接读取标记。通用生命周期用例使用中性测试资源，只有验证旧环境入口的用例才展开 Office 归档。同一入口还从指定的内置目录加载 `office`，分别验证三种格式只读取本次请求的参考文件。这些回归也纳入 `test-office-pipeline` 与正式 Native graph。
 
 真实模型及共享目录读取方的观测范围见 [E-MAC-SKILL-RESOURCE-20261030](#e-mac-skill-resource-20261030)。
 

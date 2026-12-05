@@ -9,13 +9,14 @@ const [tracePath, mode, archive] = process.argv.slice(2);
 const workspace = dirname(tracePath);
 const resources = join(workspace, "resources");
 const skillResources = mode.startsWith("skill-resource-");
-mkdirSync(resources);
-const unpack = spawnSync(
-  process.platform === "win32" ? "tar.exe" : "/usr/bin/tar",
-  ["-xf", archive, "-C", resources],
-);
-if (unpack.status !== 0)
-  throw Error("Office fixture resource extraction failed");
+if (mode === "missing-environment" || mode === "unreachable-preparation") {
+  mkdirSync(resources);
+  const unpack = spawnSync(
+    process.platform === "win32" ? "tar.exe" : "/usr/bin/tar",
+    ["-xf", archive, "-C", resources],
+  );
+  if (unpack.status !== 0) throw Error("Office fixture resource extraction failed");
+}
 const trace = (value) =>
   appendFileSync(tracePath, JSON.stringify(value) + "\n");
 let requests = 0;
@@ -111,33 +112,38 @@ function strings(value) {
     return Object.values(value).flatMap(strings);
   return [];
 }
+const officeReferences = {
+  "skill-resource-docx": ["references/docx.md", "# Word paragraphs and tables"],
+  "skill-resource-pptx": ["references/pptx.md", "# PowerPoint layouts and shapes"],
+  "skill-resource-xlsx": ["references/xlsx.md", "# Excel formulas and cell types"],
+};
+let referenceReadId;
 function skillResponse(payload, results) {
-  const marker = "QA028_DIRECTORY_REFERENCE_7429";
-  if (
-    results.some(
-      (r) => !r.is_error && strings(r.content).join("\n").includes(marker),
-    )
-  ) {
-    trace({ kind: "skill-resource-read", success: true });
-    return protocolTextSse("anthropic", "QA_SKILL_OK_7429 " + marker);
+  const office = officeReferences[mode];
+  const [reference, marker] = office ?? ["qa-reference.txt", "QA028_DIRECTORY_REFERENCE_7429"];
+  const returnedReference = results.find((r) => r.tool_use_id === referenceReadId && !r.is_error);
+  if (returnedReference && strings(returnedReference.content).join("\n").includes(marker)) {
+    trace({ kind: "skill-resource-read", success: true, reference });
+    return protocolTextSse("anthropic", office ? marker : "QA_SKILL_OK_7429 " + marker);
   }
   const content = strings(payload.messages).join("\n");
   const directory = content.match(/Skill resource directory: ([^\r\n]+)/)?.[1];
   let name, input;
-  if (!directory && mode === "skill-resource-tool" && requests === 1) {
+  if (!directory && mode !== "skill-resource-typed" && requests === 1) {
     name = "Skill";
-    input = { name: "qa-resource-context" };
+    input = { name: office ? "office" : "qa-resource-context" };
   } else {
-    if (
-      !directory ||
-      !directory.includes("activation-") ||
-      directory.includes("${")
-    )
-      throw Error("Skill did not supply its materialized directory");
-    if (requests > 3) throw Error("Skill resource read did not complete");
+    if (!directory || directory.includes("${") || !content.includes(reference))
+      throw Error("Missing Skill resource directory or reference in context");
+    if (!office && !directory.includes("activation-"))
+      throw Error("Managed Skill did not supply its materialized directory");
+    if (office && Object.values(officeReferences).some(([, heading]) => content.includes(heading)))
+      throw Error("Format reference was inlined before Read");
+    if (referenceReadId || requests > 3) throw Error("Skill resource read did not complete");
+    referenceReadId = "resource-" + requests;
     name = "Read";
-    input = { file_path: join(directory, "qa-reference.txt") };
-    trace({ kind: "skill-resource-path", supplied_by_context: true });
+    input = { file_path: join(directory, reference) };
+    trace({ kind: "skill-resource-path", supplied_by_context: true, reference });
   }
   return [
     ...start(),
