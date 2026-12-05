@@ -63,7 +63,7 @@ const CoreProbe = struct {
         var copy = config.?.*;
         var host = copy.host.?.*;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 16);
+            std.debug.assert(host.allowed_tool_count == 17);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
             var previous_rules = host.permission_rules.?.*;
             previous_rules.allow_count = if (active.legacy_host_count == 6) 2 else 1;

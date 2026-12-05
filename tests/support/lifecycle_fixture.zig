@@ -4,6 +4,11 @@
 /// a state Product never produces.
 const test_task_id: u64 = 1;
 const test_binding_epoch: u64 = 1;
+pub const session_tool_names = [_][]const u8{
+    "Read",          "Write",       "Edit",             "Glob",          "Grep",      "Bash",       "BashOutput",             "KillShell", "WebSearch", "WebFetch",
+    "GenerateImage", "DeliverFile", "InstallMcpServer", "GenerateVideo", "ViewImage", "ReadOffice", "LoadOfficeDependencies",
+};
+const RecordedToolNames = [session_tool_names.len][32]u8;
 pub const std = @import("std");
 pub const lifecycle = @import("metawork_agent");
 pub const product_control = @import("metawork_product_control");
@@ -536,9 +541,9 @@ pub const FakeCore = struct {
     delivery_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
-    last_allowed_tool_names: [16][32]u8 = [_][32]u8{.{0} ** 32} ** 16,
+    last_allowed_tool_names: RecordedToolNames = @splat(@splat(0)),
     last_restored_allowed_tool_count: usize = 0,
-    last_restored_allowed_tool_names: [16][32]u8 = [_][32]u8{.{0} ** 32} ** 16,
+    last_restored_allowed_tool_names: RecordedToolNames = @splat(@splat(0)),
     workspace_home_seen: bool = false,
     workspace_epoch_seen: bool = false,
     skill_session_bound: bool = false,
@@ -1109,7 +1114,7 @@ pub fn diagnostic(out: ?*wire.OwnedBytesV1) void {
 fn recordAllowedTools(
     host: *const wire.SessionHostConfigV1,
     count: *usize,
-    names: *[16][32]u8,
+    names: *RecordedToolNames,
 ) void {
     const allowed_count: usize = @intCast(host.allowed_tool_count);
     count.* = allowed_count;
@@ -1308,12 +1313,10 @@ pub fn sessionCreate(
             fake_core.next_plan = .immediate;
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
-            fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 16 and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "DeliverFile") and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "InstallMcpServer") and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[13]) catch "", "GenerateVideo");
+            fake_core.product_allowlist_seen = host.allowed_tools != null and host.allowed_tool_count == session_tool_names.len;
+            if (fake_core.product_allowlist_seen) for (session_tool_names, host.allowed_tools.?[0..session_tool_names.len]) |expected, actual| {
+                if (!std.mem.eql(u8, expected, sdk.borrowedBytes(actual) catch "")) fake_core.product_allowlist_seen = false;
+            };
             recordAllowedTools(
                 host,
                 &fake_core.last_allowed_tool_count,
