@@ -12,6 +12,8 @@ const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "http://localhost/",
 });
 if (!dom.window.PointerEvent) dom.window.PointerEvent = dom.window.MouseEvent;
+// This suite exercises the app shell; the logo's canvas has its own tests.
+dom.window.HTMLCanvasElement.prototype.getContext = () => null;
 
 Object.assign(globalThis, {
   window: dom.window,
@@ -1399,8 +1401,9 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
   assert.ok(sidebar.getByRole("button", shortcut));
   await user.click(sidebar.getByRole("button", { name: "Plugins" }));
   assert.equal(titlebar.queryByRole("button", shortcut), null);
-  await user.click(
-    titlebar.getByRole("button", { name: "Toggle navigation rail" }),
+  assert.equal(
+    titlebar.getByRole("button", { name: "Toggle task sidebar" }).disabled,
+    true,
   );
   assert.equal(titlebar.queryByRole("button", shortcut), null);
   fireEvent.keyDown(window, { key: "n", ctrlKey: true });
