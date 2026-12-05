@@ -1719,9 +1719,6 @@ const RunExchange = memo(function RunExchange({
   for (const segment of run.process.segments) {
     if (segment.running) runningTool = segment.running;
   }
-  const hasNarration =
-    run.output.commentary.some((text) => text.trim().length > 0) ||
-    run.output.provisional.trim().length > 0;
   const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
@@ -1736,7 +1733,6 @@ const RunExchange = memo(function RunExchange({
           synchronized={synchronized}
           requestingStop={requestingStop}
           reviewingPermission={reviewingPermission}
-          hasNarration={hasNarration}
           runningTool={runningTool}
         />
       )}
@@ -1872,12 +1868,23 @@ const RunExchange = memo(function RunExchange({
     }
     if (entry.kind === "group") {
       const { segment } = entry;
-      if (presentation.active && !segment.failed) return null;
+      // While the Run works its groups stay in the flow and open on request.
+      // Once it ends they keep their summaries, failure reasons and review
+      // links only.
+      const live = presentation.active;
       return (
         <RunProcess
           key={entry.identity}
           segment={segment}
-          terminal={!presentation.active}
+          terminal={!live}
+          expanded={
+            live &&
+            (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
+              false)
+          }
+          onExpandedChange={
+            live ? (open) => toggle(entry.identity, open) : undefined
+          }
           toolSource={{
             loader: loadRunTools,
             cache: toolsCache,
