@@ -1609,6 +1609,8 @@ pub const Runtime = struct {
         if (task.read_only_history != null) return error.TaskClosing;
         const revision = try self.approvalChangeRevision(task, expected_binding_epoch, expected_revision, target, effects.authority(projectionAuthorityQuery(task)));
         if (revision == task.durable.approval_revision) return revision;
+        const previous_approval_order = task.pendingApprovalOrder(task.runtime.active_run_id);
+        defer notePendingApprovalGroupChange(task, previous_approval_order);
         self.applyMutationImpact(task_id, .{ .approval_mode = .{
             .profile_changes = task.durable.permission_profile != target.profile(),
         } });
@@ -4302,6 +4304,8 @@ pub const Runtime = struct {
         if (task.runtime.permission_review.identity) |identity| {
             if (identity.request_id == observation.request_id) return null;
         }
+        const previous_approval_order = task.pendingApprovalOrder(run.id);
+        defer notePendingApprovalGroupChange(task, previous_approval_order);
         if (task.runtime.permission_review.sequence_run_id != run.id) {
             task.runtime.permission_review.sequence_run_id = run.id;
             task.runtime.permission_review.consecutive_denials = 0;
@@ -4432,7 +4436,9 @@ pub const Runtime = struct {
         const task = self.find(identity.task_id) orelse return false;
         if (!task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
+        const previous_approval_order = task.pendingApprovalOrder(identity.run_id);
         task.runtime.permission_review.settle(identity.request_id, explanation);
+        notePendingApprovalGroupChange(task, previous_approval_order);
         self.recordReview(identity.task_id, identity.run_id, observation, .{
             .outcome = switch (explanation.cause) {
                 .reviewer_concern => .needs_user,
@@ -12230,6 +12236,12 @@ fn ensureCancellationHistory(allocator: std.mem.Allocator, task: *task_state.Tas
     _ = try growHistory(allocator, task_state.UiRecord, &task.durable.ui_history);
 }
 
+fn notePendingApprovalGroupChange(task: *task_state.Task, previous_order: ?u64) void {
+    const run_id = task.runtime.active_run_id;
+    if (task.pendingApprovalOrder(run_id) == previous_order) return;
+    if (task_state.findRun(task.durable.runs, run_id)) |run| run.noteProcessGroupChange();
+}
+
 fn pushUiRecord(
     task: *task_state.Task,
     record: task_state.UiRecord,
@@ -12264,10 +12276,14 @@ fn pushUiRecord(
     if (task.runtime.pending_ui_request_id == stored.request_id and
         task.runtime.pending_ui_order != 0)
     {
+        const was_boundary = task.pendingApprovalOrder(stored.run_id) != null;
         stored.order = task.runtime.pending_ui_order;
         stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
+        if (stored.isUserDenial() != was_boundary) {
+            if (task_state.findRun(task.durable.runs, stored.run_id)) |run| run.noteProcessGroupChange();
+        }
     } else {
         const run_record = task_state.findRun(
             task.durable.runs,
