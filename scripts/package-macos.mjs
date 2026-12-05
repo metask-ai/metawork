@@ -1,3 +1,4 @@
+import { requireReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -1085,6 +1086,7 @@ export function parseMacosPackageArguments(arguments_) {
 
 async function packageMacos(selection, signing) {
   requireMacos();
+  if (signing === "required") requireReleaseComponents();
   const distributions = macosPackageTargetIds(selection).map(
     macosDistributionForAgentCoreTarget,
   );

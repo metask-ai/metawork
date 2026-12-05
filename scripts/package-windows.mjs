@@ -1,3 +1,4 @@
+import { requireReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -616,6 +617,7 @@ async function packageWindows() {
   const options = parseWindowsPackageArguments(process.argv.slice(2));
   const distribution = windowsDistributionForArchitecture(options.architecture);
   const signing = windowsSigningConfiguration(options);
+  if (signing) requireReleaseComponents();
   const compiler = resolveInnoSetupCompiler();
   const compilerMajor = verifyInnoSetupCompiler(compiler);
 

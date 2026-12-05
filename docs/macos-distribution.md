@@ -158,3 +158,5 @@ Office 能力由[产品需求](requirements.md#53-task)拥有，跨平台准备�
 macOS 的固定 Python 来源为 Astral `python-build-standalone` 的标准 GIL `install_only` 发行包，Node 来源为官方 Darwin archive；arm64 与 x64 分别锁定输入和原生 wheel，不查询 latest、不安装 uv、不消费系统解释器或 Homebrew fallback。固定发行摘要在解包和执行前完整核验；发行归档接受检查须覆盖相对链接、执行位、可搬移性及系统基线，系统 tar 可保留受信任固定发行所需内部链接。这不降低用户附件的有界归档规则。解释器、原生扩展和其动态依赖的最低系统不能高于应用从 canonical Core 派生的基线。
 
 固定 Shell 入口只使用基线系统已有的绝对工具路径；缺少工具明确失败，不静默切换来源或能力。包管理器保留既有用户网络配置，私有安装目标、哈希和禁用安装脚本等参数固定，不修改全局 PATH、用户配置或系统安装位置。Apple Development 的开发执行不能替代 Developer ID 应用/DMG 的运行验收；正式产物须实际验证私有解释器和 wheel 扩展可执行，不删除 quarantine、关闭校验或临时重签第三方 artifact 取得通过。两个架构、最低系统、当前系统与正式分发证据分别记录于[验证规范](validation.md#office-skill-与私有环境验证)；尚缺证据的目标不得报告正式分发通过。
+
+Office Python 组件由下载主机按应用版本和架构另行分发。打包时嵌入经发布者核对的四目标清单。[组件构建与发布](release.md#office-python-组件)

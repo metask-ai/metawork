@@ -62,3 +62,30 @@ node scripts/sign-macos-update.mjs zig-out/package/metawork-0.3.2-macos-x64.zip 
 将标准输出的 `{ payload, signature }` 分别原样填入 `installers.macos.arm64` 和 `installers.macos.x64`，与同版本的 Windows 条目、`downloads` 和 `version` 一次发布。每项 envelope 不超过 32 KiB，整个 manifest 不超过 64 KiB。签名后 ZIP 不得再改变。签名核验与安装授权边界见 [Product 更新合同](product-architecture.md#应用内安装macos)。
 
 只有产品更新公钥进入安装包。CI 私钥存放在 metawork 仓库 `release` Environment 的 `METAWORK_UPDATE_SIGNING_KEY` 加密 Secret 中（32 字节 seed 的 base64），本机备份按发布负责人要求保留；不得把私钥放进普通 Variables、Git、产物或日志。当前 release workflow 不消费该 Secret：正式 Apple 签名与公证仍在证书机执行，不能把未签名 CI 产物作为正式 ZIP 发布。
+
+## Office Python 组件
+
+发布负责人在应用版本标签上，分别使用 macOS arm64、macOS x64、Windows arm64、Windows x64 原生机器构建并验收。下面以 macOS arm64 为例，其他机器将目标替换为 `macos-x86_64`、`windows-aarch64` 或 `windows-x86_64`。构建命令核对下载的 CPython 与 wheel 的长度及 SHA-256。验收命令从归档解包，用其中的解释器加载 lxml 与 Pillow 扩展，新建、修改并重新打开 DOCX、PPTX、XLSX。保存成功运行的日志、归档和同名目标记录。[构建锁](../build_support/office-python.lock.json)
+
+```sh
+python scripts/office-component/build.py --target macos-aarch64 --cache cache --output ci
+python scripts/office-component/test_package.py ci/macos-aarch64.json
+```
+
+通过原生验收的两个 Windows 包可直接进入发布目录。macOS 发布负责人在与目标架构相同的签名机器上，对通过原生验收的归档执行以下命令。将示例中的 identity、keychain profile 和路径替换为本次发布的值。
+
+```sh
+python3 scripts/office-component/qualify_macos.py ci/macos-aarch64.json \
+  --output qualified --identity "Developer ID Application: …" --notary-profile PROFILE
+```
+
+签名程序先验证 CI 包并运行文档库，再用同一个 Developer ID 对解释器、dylib、扩展及外层应用签名，启用 hardened runtime。Apple 接受公证后 staple ticket。对最终封装重新解包，设置下载隔离属性，依次执行严格验签、ticket 校验、Gatekeeper 执行评估和原生扩展加载测试。任一项失败时保留失败记录，只将通过的产物纳入发布。
+
+将两个 Windows 包及记录与两个已验证的 macOS 包及记录放入 `qualified/`。运行以下命令生成四目标清单，给正式打包进程传入其绝对路径。清单中的摘要和字节数以最终包为准。
+
+```sh
+python3 scripts/office-component/manifest.py qualified qualified/office-python.json --release
+export METAWORK_OFFICE_COMPONENT_MANIFEST="$PWD/qualified/office-python.json"
+```
+
+发布负责人把四个组件上传到同一应用版本的 `https://downloads.metask-ai.com/metawork/v<version>/`，从每个清单地址读回并核对长度与摘要，再发布桌面应用。发布后的同名对象保持不可变，组件更换随新应用版本发布。主包只嵌入这份清单。仓库中的开发清单供无签名构建和集成测试使用。
