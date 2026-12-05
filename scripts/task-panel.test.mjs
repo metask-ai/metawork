@@ -930,33 +930,57 @@ test("Task only renders a permission card when the current request needs a user"
   }
 });
 
-test("permission records appear in order with reasons collapsed", () => {
+test("automatic review history is hidden while manual decisions remain visible", () => {
   const waiting = run({ phase: "running", terminal: null });
-  const records = ["allowed_once", "allowed_once", "denied"].map(
-    (state, index) => ({
-      requestId: `request-history-${index}`,
-      runId: waiting.id,
-      order: String(index + 1),
-      kind: "permission",
-      state,
+  const records = [
+    {
+      state: "allowed_once",
       answeredBy: "reviewer",
-      review: null,
-      reviewReason:
-        state === "denied"
-          ? "Outside the requested scope."
-          : `Approved operation ${index}.`,
-      agentRequestId: `agent-request-${index}`,
-      permission: index === 0 ? { toolName: "Bash" } : null,
-      detail: '{"command":"permission-arguments-must-not-be-replayed"}',
-      itemCount: 1,
-      detailTruncated: false,
-      redacted: false,
-    }),
-  );
+      reviewReason: "Approved by reviewer.",
+    },
+    {
+      state: "denied",
+      answeredBy: "reviewer",
+      reviewReason: "Denied by reviewer.",
+    },
+    {
+      state: "cancelled",
+      answeredBy: null,
+      review: { outcome: "failed", cause: "timeout", reason: null },
+    },
+    {
+      state: "allowed_once",
+      answeredBy: "user",
+      review: {
+        outcome: "needs_user",
+        cause: "reviewer_concern",
+        reason: "Confirm this operation.",
+      },
+    },
+    { state: "cancelled", answeredBy: null },
+  ].map((record, index) => ({
+    requestId: `request-history-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-request-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"permission-arguments-must-not-be-replayed"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
   for (const locale of ["en-US", "zh-CN"]) {
     const view = render(
       taskContentElement(
-        task({ runs: [waiting], uiHistory: records }),
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
         "1",
         {},
         locale,
@@ -965,18 +989,25 @@ test("permission records appear in order with reasons collapsed", () => {
     const items = [
       ...view.container.querySelectorAll("details.projection-note"),
     ];
-    assert.equal(items.length, 3);
-    assert.equal(
-      items[0].querySelector("summary").textContent,
-      locale === "zh-CN"
-        ? "自动评审 · Bash · 已允许一次"
-        : "Automatic review · Bash · Allowed once",
-    );
+    assert.equal(items.length, 2);
     assert.deepEqual(
-      items.map((item) => item.querySelector("p").textContent),
-      records.map((record) => record.reviewReason),
+      items.map((item) => item.querySelector("summary").textContent),
+      locale === "zh-CN"
+        ? ["人工审批记录 · Bash · 已允许一次", "审批记录 · Bash · 已取消"]
+        : [
+            "Manual approval record · Bash · Allowed once",
+            "Approval record · Bash · Cancelled",
+          ],
+    );
+    assert.equal(
+      items[0].querySelector("p").textContent,
+      "Confirm this operation.",
     );
     assert.ok(items.every((item) => !item.open));
+    assert.doesNotMatch(
+      view.container.textContent,
+      /自动评审 ·|自动审核记录 ·|Automatic review(?: record)? ·|(?:Approved|Denied) by reviewer\./,
+    );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",

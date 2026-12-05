@@ -343,7 +343,11 @@ export function deriveTaskReadingPlan(
     (input) => input.anchor.anchorRunId ?? task.runs[0]?.id ?? null,
   );
   const reviewsByRun = groupAtRun(
-    task.uiHistory ?? [],
+    (task.uiHistory ?? []).filter(
+      (record) =>
+        record.answeredBy === "user" ||
+        (record.answeredBy === null && record.review === null),
+    ),
     (record) => record.runId,
   );
   const runs = task.runs.map((run) => {

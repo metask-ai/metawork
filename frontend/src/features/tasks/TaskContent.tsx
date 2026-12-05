@@ -516,20 +516,15 @@ function PermissionReviewRecord({ record }: { record: UiRecord }) {
     <details className="projection-note">
       <summary>
         {t(
-          record.answeredBy === "reviewer"
-            ? "approval.answered_by_reviewer"
-            : record.answeredBy === "user"
-              ? "approval.manual_history"
-              : record.review
-                ? "approval.review_history"
-                : "approval.history",
+          record.answeredBy === "user"
+            ? "approval.manual_history"
+            : "approval.history",
         )}
         {record.permission?.toolName && <> · {record.permission.toolName}</>} ·{" "}
         {t(`ui.state.${record.state}`)}
       </summary>
       <p>
         {record.review?.reason ??
-          record.reviewReason ??
           (record.review?.cause
             ? t(`approval.handoff.${record.review.cause}`)
             : null)}
