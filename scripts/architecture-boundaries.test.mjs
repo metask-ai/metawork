@@ -3613,14 +3613,27 @@ test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   assert.doesNotMatch(zigCommands + rendererCommands, /metawork\.sessions\./);
 });
 
+const standardLog = /(?:\bstd|@import\s*\(\s*"std"\s*\))\s*\.\s*log\b/;
+
 test("product logging uses registered events", () => {
-  const scoped = /\bscoped\s*\(\s*\.\s*metawork\s*\)/;
-  for (const path of zigFiles("src/")) {
-    assert.ok(
-      !scoped.test(read(path)),
-      `${path} uses the retired metawork log scope`,
-    );
-  }
+  for (const file of zigFiles("src/"))
+    assert.doesNotMatch(read(file), standardLog, file);
+});
+
+test("the logging guard rejects standard logging including aliases and other scopes", () => {
+  for (const source of [
+    'std.log.warn("x", .{});',
+    'const L = std.log; L.info("x", .{});',
+    "std.log.scoped(.updates)",
+    '@import("std").log',
+  ])
+    assert.match(source, standardLog);
+  for (const source of [
+    "logging.warn(event, fields);",
+    "rule.info();",
+    "std.log2(x)",
+  ])
+    assert.doesNotMatch(source, standardLog);
 });
 
 test("only the typed logging contract submits fields to the sink", () => {
@@ -4200,7 +4213,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
     "app.previous_exit_unclean": "fault report_bytes origin",
-    "app.fault_capture_unavailable": "error origin",
+    "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
   };
   const seen = new Set();

@@ -71,6 +71,7 @@ fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     return log.Fields.init(.{
         .product_version = log.literal(identity.version),
         .build_type = identity.artifact_kind,
+        .optimize = builtin.mode,
         .os = builtin.os.tag,
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
