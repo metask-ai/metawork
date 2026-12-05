@@ -936,19 +936,19 @@ test("new Task places the Composer after the outcome prompt", () => {
   assert.ok(prompt >= 0 && composer > prompt);
   assert.match(
     markup,
-    /class="sr-only">What would you like to do today\?<\/h2>/,
+    /class="new-task-greeting">What would you like to do today\?<\/h2>/,
   );
-  assert.match(markup, /class="new-task-infinity"/);
+  assert.doesNotMatch(markup, /new-task-infinity|<canvas|METAWORK/);
   assert.doesNotMatch(markup, /task-examples|task-example/);
 });
 
-test("new Task renders capability starter cards above the Composer and gates scheduled automation", () => {
+test("new Task renders compact capability starters above the Composer and gates scheduled automation", () => {
   const full = renderNewTaskView(
     createElement("footer", { "data-test": "draft-composer" }, "Composer"),
     {
       starterConfig: {
         disabled: false,
-        hasDraft: false,
+        contextBlocked: false,
         scheduledTasksAvailable: true,
         targetTextareaRef: { current: null },
         onApplyPrompt() {
@@ -963,13 +963,17 @@ test("new Task renders capability starter cards above the Composer and gates sch
   const composer = full.indexOf('data-test="draft-composer"');
   assert.ok(automation >= 0 && plugins > automation && workspace > plugins);
   assert.ok(composer > workspace);
+  assert.match(full, /Run on a schedule/);
+  assert.match(full, /Use skills and connectors/);
+  assert.match(full, /Analyze and edit files/);
+  assert.doesNotMatch(full, /capability-card-arrow/);
 
   const withoutSchedule = renderNewTaskView(
     createElement("footer", { "data-test": "draft-composer" }, "Composer"),
     {
       starterConfig: {
         disabled: false,
-        hasDraft: true,
+        contextBlocked: true,
         scheduledTasksAvailable: false,
         targetTextareaRef: { current: null },
         onApplyPrompt() {
@@ -1517,7 +1521,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
     projects.indexOf('data-workspace-id="alpha"'),
     projects.indexOf('data-workspace-id="empty"'),
   );
-  assert.match(markup, />5 tasks</);
+  assert.doesNotMatch(markup, />5 tasks</);
   assert.equal((markup.match(/data-task-id="1"/g) ?? []).length, 1);
   for (const id of ["2", "3", "4", "6"])
     assert.equal(

@@ -346,8 +346,13 @@ fn respond(
         },
         .keep_alive = false,
         .extra_headers = &.{
-            .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+            .{ .name = "Content-Type", .value = switch (response.content_type) {
+                .plain => "text/plain; charset=utf-8",
+                .html => "text/html; charset=utf-8",
+            } },
             .{ .name = "Cache-Control", .value = "no-store" },
+            .{ .name = "Content-Security-Policy", .value = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" },
+            .{ .name = "Referrer-Policy", .value = "no-referrer" },
             .{ .name = "Pragma", .value = "no-cache" },
             .{ .name = "X-Content-Type-Options", .value = "nosniff" },
         },

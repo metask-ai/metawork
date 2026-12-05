@@ -2,11 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { productVersion } from "../../app/product-identity.ts";
 import type { AccountView, UpdateView } from "../../bridge/contracts.ts";
-import {
-  ACCOUNT_AVATAR_OPTIONS,
-  AccountAvatarIcon,
-  useAccountAvatarIcon,
-} from "../../components/AccountAvatarIcon.tsx";
+import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -55,7 +51,6 @@ export function AccountIdentity({
   const [open, setOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
-  const [avatarIcon, setAvatarIcon] = useAccountAvatarIcon();
   const aboutReturnFocus = useRef<HTMLButtonElement | null>(null);
   const manualUpdate = useUpdateActions(updates, updateControls);
   const authenticated = account.state === "authenticated";
@@ -103,39 +98,6 @@ export function AccountIdentity({
                         {identityStatus ?? identityName}
                       </strong>
                     </div>
-                    {authenticated && (
-                      <div className="account-avatar-section">
-                        <span className="account-avatar-section-label">
-                          {t("account.avatar.title")}
-                        </span>
-                        <div
-                          className="account-avatar-grid"
-                          role="radiogroup"
-                          aria-label={t("account.avatar.title")}
-                        >
-                          {ACCOUNT_AVATAR_OPTIONS.map((option) => (
-                            <button
-                              key={option.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={avatarIcon === option.id}
-                              aria-label={t(option.labelId)}
-                              title={t(option.labelId)}
-                              className="account-avatar-option focus-ring"
-                              data-selected={avatarIcon === option.id}
-                              onClick={() => setAvatarIcon(option.id)}
-                            >
-                              <span
-                                className="account-avatar-option-glyph"
-                                aria-hidden="true"
-                              >
-                                <AccountAvatarIcon icon={option.id} />
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                     <Menu.Separator />
                   </>
                 )}
@@ -255,10 +217,10 @@ export function AccountIdentity({
             {authenticated ? (
               <span
                 className="account-avatar"
-                data-avatar-icon={avatarIcon}
+                data-avatar-icon="person"
                 aria-hidden="true"
               >
-                <AccountAvatarIcon icon={avatarIcon} />
+                <AccountAvatarIcon />
               </span>
             ) : pending ? (
               <Icon name="account" />

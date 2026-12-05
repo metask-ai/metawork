@@ -30,6 +30,7 @@ export const Popover = {
   }: ComponentProps<typeof BasePopover.Popup>) => (
     <BasePopover.Popup
       className={cn(
+        "ui-popup-motion",
         "rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-4 text-sm text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}

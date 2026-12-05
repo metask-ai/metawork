@@ -3,7 +3,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
-import { createElement } from "react";
+import { createElement, StrictMode } from "react";
 import { createServer } from "vite";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -40,7 +40,7 @@ if (!HTMLElement.prototype.setPointerCapture)
 if (!HTMLElement.prototype.releasePointerCapture)
   HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-const { cleanup, render, screen, waitFor } =
+const { cleanup, render, screen, waitFor, fireEvent, act } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 
@@ -561,7 +561,7 @@ test("the open conversation reads what changed whenever its row's revision grows
   await waitFor(() => assert.ok(screen.getByText("Select a member")));
 });
 
-test("an unreadable message shows one fixed line, and New stays until the conversation is left", async () => {
+test("unreadable messages show fixed lines and unseen rows keep their New marks", async () => {
   const user = userEvent.setup({ document });
   const client = fakeClient({
     pages: {
@@ -583,7 +583,7 @@ test("an unreadable message shows one fixed line, and New stays until the conver
   assert.equal(document.querySelectorAll(".inbox-new-badge").length, 2);
   await user.click(screen.getByRole("button", { name: "Bob" }));
   await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
-  // Opened again: still unread, so New again; it is about this visit.
+  // No rows entered the viewport, so opening again still shows unread marks.
   await waitFor(() =>
     assert.equal(document.querySelectorAll(".inbox-new-badge").length, 2),
   );
@@ -604,13 +604,11 @@ test("a row whose newest message cannot be shown says so", async () => {
   assert.ok(screen.getByText("1 message can’t be shown"));
 });
 
-test("a mirror kept only for this run, a full disk and a missing store each say so", async () => {
+test("temporary message storage stays quiet while storage failures are explained", async () => {
   const { rerender } = render(
     element(fakeClient(), view({ storage: "temporary" })),
   );
-  assert.ok(
-    screen.getByText("Messages from this run won’t be kept on this device"),
-  );
+  assert.equal(document.querySelector("[data-storage]"), null);
   rerender(element(fakeClient(), view({ storage: "full" })));
   assert.ok(
     screen.getByText("This device’s disk is full; messages stopped syncing"),
@@ -950,7 +948,54 @@ for (const clicked of ["1", "2"]) {
   );
 }
 
-test("a reply is sent once, shown at once, and retried under the same request key", async () => {
+test("a reply is sent once, shown at once, and retried under the same request key", async (context) => {
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.classList.contains("inbox-bubble"))
+      return {
+        left: 600,
+        top: 300,
+        right: 760,
+        bottom: 344,
+        width: 160,
+        height: 44,
+        x: 600,
+        y: 300,
+      };
+    if (this.tagName === "TEXTAREA")
+      return {
+        left: 100,
+        top: 500,
+        right: 800,
+        bottom: 580,
+        width: 700,
+        height: 80,
+        x: 100,
+        y: 500,
+      };
+    return measure.call(this);
+  };
+  context.after(() => {
+    HTMLElement.prototype.getBoundingClientRect = measure;
+  });
+  const originalAnimate = HTMLElement.prototype.animate;
+  const motions = [];
+  HTMLElement.prototype.animate = function (frames, options) {
+    const motion = {
+      onfinish: null,
+      oncancel: null,
+      cancelled: false,
+      cancel() {
+        this.cancelled = true;
+      },
+    };
+    motions.push({ element: this, frames, options, motion });
+    return motion;
+  };
+  context.after(() => {
+    if (originalAnimate) HTMLElement.prototype.animate = originalAnimate;
+    else delete HTMLElement.prototype.animate;
+  });
   const user = userEvent.setup({ document });
   let release;
   const gate = new Promise((resolve) => (release = resolve));
@@ -964,12 +1009,17 @@ test("a reply is sent once, shown at once, and retried under the same request ke
   });
   const initial = view();
   initial.conversations[0] = { ...initial.conversations[0], latest: null };
-  render(element(client, initial));
+  render(createElement(StrictMode, null, element(client, initial)));
   await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
   await waitFor(() =>
     assert.equal(document.querySelectorAll(".inbox-bubble").length, 1),
   );
+  assert.equal(document.querySelector(".inbox-bubble[data-send-enter]"), null);
+  const initialReadCount = client.calls.filter(
+    ([kind]) => kind === "read",
+  ).length;
   const box = screen.getByRole("textbox", { name: "Message Ann" });
+  box.style.padding = "0px";
   const sendButton = screen.getByRole("button", { name: "Send" });
   assert.equal(sendButton.disabled, true);
   // Shift+Enter is a new line; Enter sends.
@@ -1002,15 +1052,46 @@ test("a reply is sent once, shown at once, and retried under the same request ke
   assert.equal(box.value, "Looking now");
 
   await user.click(screen.getByRole("button", { name: "Retry" }));
-  await waitFor(() => assert.ok(screen.getByText("Looking now")));
+  await waitFor(() => assert.equal(box.value, ""));
   const sends = client.calls.filter(([kind]) => kind === "send");
   assert.equal(sends.length, 2);
   assert.equal(sends[1][4], first[4]);
   // Sent: the box empties and the message shows before the sync brings
   // it; nothing is read for it.
   assert.equal(box.value, "");
-  assert.equal(client.calls.filter(([kind]) => kind === "read").length, 1);
+  assert.equal(
+    client.calls.filter(([kind]) => kind === "read").length,
+    initialReadCount,
+  );
   assert.equal(document.querySelector(".inbox-composer-failure"), null);
+  const bubble = document.querySelector(
+    '.inbox-transcript .inbox-message[data-direction="outgoing"] .inbox-bubble',
+  );
+  const flight = document.querySelector(".inbox-send-flight");
+  assert.ok(flight);
+  assert.equal(flight.getAttribute("aria-hidden"), "true");
+  const activeMotion = motions.find((entry) => entry.element === flight);
+  assert.ok(activeMotion);
+  assert.deepEqual(activeMotion.frames[0], {
+    offset: 0,
+    transform: "translate3d(-500px, 200px, 0)",
+  });
+  assert.deepEqual(activeMotion.frames.at(-1), {
+    offset: 1,
+    transform: "translate3d(0px, 0px, 0)",
+  });
+  assert.equal(activeMotion.options.duration, 400);
+  assert.ok(
+    activeMotion.frames.every((frame) => !frame.transform.includes("scale")),
+  );
+  assert.equal(bubble.getAttribute("data-send-enter"), "true");
+  const transcript = document.querySelector(".inbox-transcript-scroll");
+  transcript.scrollTop = 100;
+  fireEvent.scroll(transcript);
+  assert.equal(document.querySelector(".inbox-send-flight"), flight);
+  act(() => activeMotion.motion.onfinish());
+  assert.equal(document.querySelector(".inbox-send-flight"), null);
+  assert.equal(bubble.hasAttribute("data-send-enter"), false);
 });
 
 test("a refused reply is not retried as is; a changed message gets a new request key", async () => {
@@ -1520,16 +1601,56 @@ test("what is seen is marked read a moment later, through the latest row seen, a
   await waitFor(() =>
     assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "11"]),
   );
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-new-badge").length, 1),
+  );
+  assert.ok(
+    screen
+      .getByText("Third")
+      .closest(".inbox-message")
+      .querySelector(".inbox-new-badge"),
+  );
   // Scrolling down shows the third: the mark moves on.
   layout({ 11: { top: 0, bottom: 100 }, 12: { top: 100, bottom: 200 } });
   await waitFor(() =>
     assert.deepEqual(marks(client).at(-1), ["mark", "1", "ann", "12"]),
+  );
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-new-badge").length, 0),
   );
   const count = marks(client).length;
   // Scrolling back up never moves it back.
   layout({ 10: { top: 0, bottom: 100 } });
   await new Promise((resolve) => setTimeout(resolve, 700));
   assert.equal(marks(client).length, count);
+});
+
+test("New remains while the read receipt is pending, then clears automatically on acceptance", async () => {
+  const user = userEvent.setup({ document });
+  const client = fakeClient({
+    pages: {
+      "ann:latest:null": {
+        messages: [{ ...unavailable("10"), unread: true }],
+      },
+    },
+  });
+  let acknowledge;
+  client.markInboxRead = (binding, peerId, upToId) => {
+    client.calls.push(["mark", binding, peerId, upToId]);
+    return new Promise((resolve) => {
+      acknowledge = resolve;
+    });
+  };
+  render(element(client, view()));
+  await user.click(screen.getByRole("button", { name: "Ann, 2 unread" }));
+  await screen.findByText("1 message can’t be shown");
+  layout({ 10: { top: 0, bottom: 100 } });
+  await waitFor(() => assert.equal(marks(client).length, 1));
+  assert.equal(document.querySelectorAll(".inbox-new-badge").length, 1);
+  await act(async () => {
+    acknowledge({ outcome: "accepted" });
+  });
+  assert.equal(document.querySelectorAll(".inbox-new-badge").length, 0);
 });
 
 test("nothing is marked unless the page shows in front and the row is in view", async () => {
@@ -1599,9 +1720,13 @@ test("a mark the Host did not take goes again when the page next shows; one that
   layout({ 10: { top: 0, bottom: 100 } });
   await waitFor(() => assert.equal(marks(client).length, 1));
   await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(document.querySelectorAll(".inbox-new-badge").length, 1);
   rerender(element(client, view({ foreground: false })));
   rerender(element(client, view()));
   await waitFor(() => assert.equal(marks(client).length, 2));
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".inbox-new-badge").length, 0),
+  );
   // MetaTeam no longer counts it: nothing goes again.
   rerender(
     element(

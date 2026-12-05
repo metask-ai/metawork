@@ -228,7 +228,6 @@ export function AppShell({
   const { t } = useI18n();
   const [leftOpen, setLeftOpen] = useState(initialLeftPanel);
   const [conversationListOpen, setConversationListOpen] = useState(true);
-  const [navigationOnlyOpen, setNavigationOnlyOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(initialLeftWidth);
   const [rightShare, setRightShare] = useState(initialRightShare);
   const [resizingLeft, setResizingLeft] = useState(false);
@@ -243,9 +242,7 @@ export function AppShell({
   const leftToggleAvailable =
     leftAvailable || (!wideWorkbench && navigation !== undefined);
   const sidebarToggleAvailable = leftAvailable || navigation !== undefined;
-  const navigationVisible =
-    navigation !== undefined &&
-    (leftAvailable || !wideWorkbench || navigationOnlyOpen);
+  const navigationVisible = navigation !== undefined;
   const showingConversations = leftPanelKind === "conversations";
   const effectiveLeftOpen =
     leftToggleAvailable &&
@@ -256,11 +253,9 @@ export function AppShell({
   const sidebarToggleLabel = t(
     !wideWorkbench
       ? "app.toggle_navigation"
-      : !leftAvailable
-        ? "app.toggle_icon_navigation"
-        : showingConversations
-          ? "inbox.toggle_conversations"
-          : "app.toggle_sidebar",
+      : showingConversations
+        ? "inbox.toggle_conversations"
+        : "app.toggle_sidebar",
   );
   const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
   const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
@@ -390,10 +385,7 @@ export function AppShell({
   }, [overlay]);
 
   function toggleLeft() {
-    if (wideWorkbench && !leftAvailable) {
-      setNavigationOnlyOpen((open) => !open);
-      return;
-    }
+    if (!leftToggleAvailable) return;
     if (wideWorkbench && showingConversations) {
       setConversationListOpen((open) => !open);
       return;
@@ -519,18 +511,23 @@ export function AppShell({
               <button
                 ref={sidebarToggle}
                 className="icon-button focus-ring"
+                disabled={!leftToggleAvailable}
                 aria-controls={
-                  wideWorkbench && leftAvailable
-                    ? "workspace-task-list"
-                    : "workspace-sidebar"
+                  leftToggleAvailable
+                    ? wideWorkbench && leftAvailable
+                      ? "workspace-task-list"
+                      : "workspace-sidebar"
+                    : undefined
                 }
                 aria-expanded={
-                  wideWorkbench && !leftAvailable
-                    ? navigationOnlyOpen
-                    : effectiveLeftOpen
+                  leftToggleAvailable ? effectiveLeftOpen : undefined
                 }
                 aria-label={sidebarToggleLabel}
-                title={sidebarToggleLabel}
+                title={
+                  leftToggleAvailable
+                    ? sidebarToggleLabel
+                    : t("app.sidebar_unavailable")
+                }
                 onClick={toggleLeft}
               >
                 <Icon name="sidebar" />

@@ -184,6 +184,7 @@ export function ApprovalPanel({
           }
         >
           {t(detailsOpen ? "approval.hide_request" : "approval.full_request")}
+          <Icon name="chevron" aria-hidden="true" />
         </button>
         <div className="ai-intervention-actions">
           {choices.has("deny_once") && (
@@ -254,17 +255,17 @@ export function ApprovalPanel({
                             {denySessionLabel}
                           </Menu.Item>
                         )}
-                        <div className="approval-choice-note">
-                          <p>
-                            {fileCandidate
-                              ? t("approval.scope_file_session", {
-                                  tool: pending.tool,
-                                })
-                              : t("approval.scope_session_available")}
-                          </p>
-                          {fileCandidate && <p>{fileCandidate.target}</p>}
-                          <p>{t("approval.session_expiry")}</p>
-                        </div>
+                        {fileCandidate && (
+                          <div className="approval-choice-note">
+                            <p>
+                              {t("approval.scope_file_session", {
+                                tool: pending.tool,
+                              })}
+                            </p>
+                            <p>{fileCandidate.target}</p>
+                            <p>{t("approval.session_expiry")}</p>
+                          </div>
+                        )}
                       </Menu.Popup>
                     </Menu.Positioner>
                   </Menu.Portal>

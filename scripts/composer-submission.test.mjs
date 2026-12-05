@@ -2374,7 +2374,12 @@ for (const kind of ["manual", "automatic"])
     await screen.findByRole("menuitem", { name: "Add files" });
     assert.deepEqual(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
-      ["Add files", "Reference conversation files", "Add Skill"],
+      [
+        "Add files",
+        "Reference conversation files",
+        "Add Skill",
+        "Add Connector",
+      ],
     );
   });
 
@@ -3856,6 +3861,10 @@ test("App capability starter card applies its preset prompt after the morph anim
   const clock = setupControlledStarterAnimation(ctx, fixture.textarea);
   const user = userEvent.setup({ document });
   const card = screen.getByRole("button", { name: /Local workspace/i });
+  const starterCount = document.querySelectorAll(
+    ".capability-card:not(:disabled)",
+  ).length;
+  assert.ok(starterCount >= 2);
 
   await user.click(card);
   await act(async () => {
@@ -3866,12 +3875,47 @@ test("App capability starter card applies its preset prompt after the morph anim
   });
 
   assert.match(fixture.textarea.value, /Review the latest changes/);
+  const firstPrompt = fixture.textarea.value;
+  await user.click(
+    screen.getByRole("button", { name: /Plugin collaboration/i }),
+  );
+  assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 1);
+  await act(async () => {
+    clock.advanceTo(750);
+    clock.advanceTo(950);
+    clock.advanceTo(1150);
+    clock.advanceTo(1200);
+  });
+  assert.notEqual(fixture.textarea.value, firstPrompt);
+  assert.doesNotMatch(fixture.textarea.value, /Review the latest changes/);
+  assert.match(fixture.textarea.value, /plugins/i);
+  const previousDraft = fixture.textarea.value;
+  await user.click(screen.getByRole("button", { name: /Local workspace/i }));
+  await act(async () => clock.advanceTo(1300));
+  await user.click(
+    screen.getByRole("button", { name: /Plugin collaboration/i }),
+  );
+  assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 1);
+  await act(async () => {
+    clock.advanceTo(1500);
+    clock.advanceTo(1850);
+    clock.advanceTo(1900);
+  });
+  assert.equal(fixture.textarea.value, previousDraft);
+  assert.equal(
+    fixture.textarea.value.split("Review the latest changes").length,
+    1,
+  );
+  assert.equal(
+    document.querySelectorAll(".capability-card:not(:disabled)").length,
+    starterCount,
+  );
   assert.equal(document.querySelectorAll(".capability-morph-ghost").length, 0);
   assert.equal(document.querySelectorAll(".capability-morph-reveal").length, 0);
   assert.equal(
     document
       .querySelector(".capability-starters-slot")
       ?.getAttribute("data-hidden"),
-    "true",
+    "false",
   );
 });

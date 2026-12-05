@@ -1,3 +1,4 @@
+import { Icon } from "../../components/ui/Icon.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import {
   useFileMenuTrigger,
@@ -32,11 +33,18 @@ export function FileCard({
   const label = [name, ...detail].join(t("file_card.separator"));
   const body = (
     <>
-      <FileTypeIcon name={name} />
+      <span className="file-card-icon" aria-hidden="true">
+        <FileTypeIcon name={name} />
+      </span>
       <span className="file-card-text">
         <span className="file-card-name">{name}</span>
         <span className="file-card-detail">{detail.join(" · ")}</span>
       </span>
+      {onOpen && (
+        <span className="file-card-open-hint" aria-hidden="true">
+          <Icon name="chevron-right" />
+        </span>
+      )}
     </>
   );
   return onOpen ? (

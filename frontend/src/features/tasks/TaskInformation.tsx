@@ -88,7 +88,9 @@ export function TaskInformation({
       <Popover.Portal>
         <Popover.Positioner align="end">
           <Popover.Popup className="task-information">
-            <Popover.Title>{t("task.information")}</Popover.Title>
+            <Popover.Title className="text-[13px] font-medium">
+              {t("task.information")}
+            </Popover.Title>
             {diagnostics}
             {workspaceDiagnostic && (
               <DiagnosticDisclosure label={t("workspace.diagnostics")}>

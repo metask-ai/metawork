@@ -54,7 +54,7 @@ function easeOutQuart(t: number) {
 
 export type CapabilityStarterProps = {
   disabled: boolean;
-  hasDraft: boolean;
+  contextBlocked: boolean;
   draftScope?: string;
   scheduledTasksAvailable: boolean;
   targetTextareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -63,7 +63,7 @@ export type CapabilityStarterProps = {
 
 export function CapabilityStarterCards({
   disabled,
-  hasDraft,
+  contextBlocked,
   draftScope = "",
   scheduledTasksAvailable,
   targetTextareaRef,
@@ -80,8 +80,8 @@ export function CapabilityStarterCards({
   const focusRafRef = useRef<number>(0);
   const pulseTimerRef = useRef<number>(0);
   const pulseTargetRef = useRef<Element | null>(null);
-  const hasDraftRef = useRef(hasDraft);
-  hasDraftRef.current = hasDraft;
+  const contextBlockedRef = useRef(contextBlocked);
+  contextBlockedRef.current = contextBlocked;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const draftScopeRef = useRef(draftScope);
@@ -112,7 +112,7 @@ export function CapabilityStarterCards({
 
   useEffect(() => {
     const active = activeRunRef.current;
-    if (active && (hasDraft || disabled || active.scope !== draftScope)) {
+    if (active && (contextBlocked || disabled || active.scope !== draftScope)) {
       const scopeChanged = active.scope !== draftScope;
       active.cleanup();
       activeRunRef.current = null;
@@ -121,30 +121,26 @@ export function CapabilityStarterCards({
       }
       return;
     }
-    if (!hasDraft && !activeRunRef.current) {
+    if (!contextBlocked && !activeRunRef.current) {
       setPickedId(null);
     }
-  }, [disabled, draftScope, hasDraft]);
+  }, [disabled, draftScope, contextBlocked]);
 
   const items = scheduledTasksAvailable
     ? CAPABILITY_STARTERS
     : CAPABILITY_STARTERS.filter((item) => item.id !== "automation");
 
-  const hidden = hasDraft || pickedId !== null;
+  const hidden = contextBlocked;
 
   function handleSelect(
     item: CapabilityStarterItem,
     cardElement: HTMLButtonElement,
   ) {
     const textarea = targetTextareaRef.current;
-    if (
-      disabled ||
-      hasDraft ||
-      activeRunRef.current ||
-      (textarea && textarea.value.length > 0)
-    ) {
-      return;
-    }
+    if (disabled || contextBlocked) return;
+    activeRunRef.current?.cleanup();
+    setPickedId(null);
+    const initialText = textarea?.value ?? "";
     const prompt = t(item.promptId);
     const label = t(item.labelId);
     const reducedMotion =
@@ -242,16 +238,14 @@ export function CapabilityStarterCards({
 
     const shouldAbort = () =>
       cleaned ||
-      hasDraftRef.current ||
+      contextBlockedRef.current ||
       disabledRef.current ||
       draftScopeRef.current !== runScope ||
-      textarea.value.length > 0;
+      textarea.value !== initialText;
 
     function abortOnUserEdit() {
       cleanup();
-      if (textarea && textarea.value.length === 0) {
-        setPickedId(null);
-      }
+      setPickedId(null);
     }
 
     textarea.addEventListener("input", abortOnUserEdit);
@@ -261,11 +255,8 @@ export function CapabilityStarterCards({
 
     const frame = (now: number) => {
       if (shouldAbort()) {
-        const scopeChanged = draftScopeRef.current !== runScope;
         cleanup();
-        if (scopeChanged) {
-          setPickedId(null);
-        }
+        setPickedId(null);
         return;
       }
       const ms = now - startTime;
@@ -315,9 +306,10 @@ export function CapabilityStarterCards({
 
       if (ms >= textEndMs) {
         cleanup();
+        setPickedId(null);
         const applied = onApplyPromptRef.current(prompt);
         if (!applied) {
-          if (!hasDraftRef.current) {
+          if (!contextBlockedRef.current) {
             setPickedId(null);
           }
           return;
@@ -358,21 +350,15 @@ export function CapabilityStarterCards({
             type="button"
             className="capability-card focus-ring"
             data-picked={pickedId === item.id}
-            data-receding={pickedId !== null && pickedId !== item.id}
             disabled={disabled || hidden}
             tabIndex={hidden ? -1 : undefined}
             onClick={(event) => handleSelect(item, event.currentTarget)}
           >
-            <span className="capability-card-top">
-              <span className="capability-card-heading">
-                <span className="capability-card-icon">
-                  <Icon name={item.icon} />
-                </span>
-                <span className="capability-card-label">{t(item.labelId)}</span>
+            <span className="capability-card-heading">
+              <span className="capability-card-icon">
+                <Icon name={item.icon} />
               </span>
-              <span className="capability-card-arrow">
-                <Icon name="arrow-right" />
-              </span>
+              <span className="capability-card-label">{t(item.labelId)}</span>
             </span>
             <span className="capability-card-summary">{t(item.summaryId)}</span>
           </button>

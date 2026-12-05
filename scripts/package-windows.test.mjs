@@ -168,7 +168,9 @@ test("Windows uninstall takes away the notification identity key without ever wr
   );
   const entries = installer
     .split(/\r?\n/u)
-    .filter((line) => line.startsWith("Root: "));
+    .filter(
+      (line) => line.startsWith("Root: ") && line.includes("AppUserModelId"),
+    );
   assert.equal(entries.length, 1);
   const [identity] = entries;
   assert.match(
@@ -486,4 +488,29 @@ test("standalone installer gate requires a nontrivial PE artifact", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Windows installs the browser activation protocol per user and removes it on uninstall", () => {
+  const installer = readFileSync(
+    new URL("../packaging/windows/metawork.iss", import.meta.url),
+    "utf8",
+  );
+  const entries = installer
+    .split(/\r?\n/u)
+    .filter(
+      (line) => line.startsWith("Root: ") && line.includes("Classes\\metawork"),
+    );
+  assert.equal(entries.length, 3);
+  assert.ok(entries.every((line) => line.startsWith("Root: HKCU;")));
+  assert.ok(entries.some((line) => line.includes("Flags: uninsdeletekey")));
+  assert.ok(entries.some((line) => line.includes('ValueName: "URL Protocol"')));
+  assert.ok(
+    entries.some(
+      (line) =>
+        line.includes("shell\\open\\command") &&
+        line.includes('{#AppExecutableName}.exe"" ""%1""'),
+    ),
+  );
+  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
+  assert.match(manifest, /\.scheme = "metawork"/u);
 });

@@ -18,10 +18,7 @@ import {
   createContextMenuAnchor,
   type ContextMenuAnchor,
 } from "../../components/ui/context-menu-anchor.ts";
-import {
-  taskActionBlockerMessageId,
-  taskCountMessageId,
-} from "../../i18n/formatters.ts";
+import { taskActionBlockerMessageId } from "../../i18n/formatters.ts";
 import { useI18n } from "../../i18n/context.ts";
 import {
   readLocalPreference,
@@ -83,7 +80,7 @@ export function TaskList({
   synchronized?: boolean;
   retainedTaskCount?: number;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const projectListId = useId();
   const recentListId = useId();
   const [projectsCollapsed, setProjectsCollapsed] = useState(
@@ -409,11 +406,6 @@ export function TaskList({
         onDrop={(event) => dropProject(event, null)}
       >
         <p className="section-label">{t("task.recent")}</p>
-        <span>
-          {t(taskCountMessageId(locale, visibleTaskCount), {
-            count: visibleTaskCount,
-          })}
-        </span>
         <button
           type="button"
           className="icon-button focus-ring"

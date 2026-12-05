@@ -67,6 +67,10 @@ Name: "{autoprograms}\{#AppDisplayName}"; Filename: "{app}\bin\{#AppExecutableNa
 Name: "{autodesktop}\{#AppDisplayName}"; Filename: "{app}\bin\{#AppExecutableName}.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app-icon.ico"; Tasks: desktopicon
 
 [Registry]
+; Activation only: credentials continue to use the validated loopback callback.
+Root: HKCU; Subkey: "Software\Classes\metawork"; ValueType: string; ValueData: "URL:MetaWork"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\metawork"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\metawork\shell\open\command"; ValueType: string; ValueData: """{app}\bin\{#AppExecutableName}.exe"" ""%1"""
 ; The app's notification identity (the display name, icon and toast activator
 ; Windows reads to attribute a toast) lives under this key. The Native SDK
 ; runtime writes it on the first notification and owns every value in it, so

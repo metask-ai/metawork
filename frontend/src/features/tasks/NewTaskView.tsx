@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
+import { InteractiveBrandLogo } from "./InteractiveBrandLogo.tsx";
 
 import { useI18n } from "../../i18n/context.ts";
 import {
   CapabilityStarterCards,
   type CapabilityStarterProps,
 } from "./CapabilityStarterCards.tsx";
-import { GoldenInfinityMark } from "./GoldenInfinityMark.tsx";
 
 export function TaskWorkspace({
   newTask,
@@ -27,9 +27,9 @@ export function TaskWorkspace({
         <div className={newTask ? "new-task-content" : "task-workspace"}>
           {newTask ? (
             <div className="new-task-upper">
-              <h2 className="sr-only">{t("task.empty_title")}</h2>
               <div className="new-task-hero">
-                <GoldenInfinityMark />
+                <InteractiveBrandLogo />
+                <h2 className="new-task-greeting">{t("task.empty_title")}</h2>
               </div>
               {starterConfig && <CapabilityStarterCards {...starterConfig} />}
             </div>
