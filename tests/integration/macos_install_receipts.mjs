@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -25,7 +26,7 @@ for (const { mode, replace } of [
   try {
     writeFileSync(receipt, content, { flag: "wx" });
     chmodSync(sdk, mode);
-    for (let launch = 1; launch <= 2; launch++) {
+    for (let launch = 0; launch <= 2; launch++) {
       // Exclusive creation proves the SDK consumed the first receipt.
       if (launch === 2 && replace)
         writeFileSync(receipt, content, { flag: "wx" });
@@ -35,6 +36,8 @@ for (const { mode, replace } of [
           ...process.env,
           METAWORK_RECEIPT_TEST_BUNDLE: basename(sdk),
           METAWORK_RECEIPT_TEST_DATA: data,
+          METAWORK_RECEIPT_TEST_VERSION: launch === 0 ? "0.2.7" : "0.2.8",
+          METAWORK_RECEIPT_TEST_KIND: launch === 0 ? "development" : "release",
         },
       });
       assert.ifError(run.error);
@@ -46,8 +49,11 @@ for (const { mode, replace } of [
       console.log(
         `mode=${mode.toString(8)} replace=${replace} launch=${launch} pid=${run.pid} install/installed=${count} receipt_present=${present}`,
       );
-      assert.equal(present, mode === 0o500);
-      assert.equal(count, launch === 1 || replace ? 1 : 0);
+      assert.equal(present, launch === 0 || mode === 0o500);
+      if (present) assert.equal(readFileSync(receipt, "utf8"), content);
+      assert.equal(count, launch === 1 || (launch === 2 && replace) ? 1 : 0);
+      if (launch === 0)
+        assert.equal(existsSync(join(data, "last-install-receipt")), false);
     }
   } finally {
     chmodSync(sdk, 0o700);

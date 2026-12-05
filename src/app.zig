@@ -480,6 +480,7 @@ const App = struct {
                 .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
                 .receipt_directory = std.fs.path.dirname(self.installer_directory),
+                .running_release = if (product_identity.artifact_kind == .release) product_identity.version else null,
                 .macos = if (builtin.os.tag == .macos) native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version) else null,
             };
             self.updates.?.start(product_identity.automatic_update_checks);
