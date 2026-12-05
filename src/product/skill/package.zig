@@ -536,10 +536,15 @@ const CentralRecord = struct {
     local_offset: u32,
 };
 
+fn filenameFlags(path: []const u8) u16 {
+    for (path) |byte| if (!std.ascii.isAscii(byte)) return utf8_flag;
+    return 0;
+}
+
 fn writeLocalHeader(writer: *std.Io.Writer, path: []const u8, size: u32, crc: u32) Error!void {
     writer.writeAll(&std.zip.local_file_header_sig) catch return error.WriteFailed;
     writer.writeInt(u16, 20, .little) catch return error.WriteFailed;
-    writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
+    writer.writeInt(u16, filenameFlags(path), .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
@@ -555,7 +560,7 @@ fn writeCentralHeader(writer: *std.Io.Writer, record: CentralRecord) Error!void 
     writer.writeAll(&std.zip.central_file_header_sig) catch return error.WriteFailed;
     writer.writeInt(u16, (3 << 8) | 20, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 20, .little) catch return error.WriteFailed;
-    writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
+    writer.writeInt(u16, filenameFlags(record.path), .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
@@ -777,11 +782,11 @@ test "directory inspection is stable and excludes platform metadata" {
     try std.testing.expectEqual(@as(u64, 11), manifest.total_bytes);
 }
 
-test "canonical archive round trips through bounded preflight" {
+test "canonical archive marks UTF-8 names in both headers and round trips the resource tree" {
     var source = std.testing.tmpDir(.{ .iterate = true });
     defer source.cleanup();
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "# Demo" });
-    try source.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "notes" });
+    try source.dir.writeFile(std.testing.io, .{ .sub_path = "中文.txt", .data = "notes" });
     var manifest = try inspectDirectory(std.testing.io, std.testing.allocator, source.dir, .{});
     defer manifest.deinit();
     var output = std.testing.tmpDir(.{});
@@ -789,11 +794,28 @@ test "canonical archive round trips through bounded preflight" {
     const archive = try output.dir.createFile(std.testing.io, "demo.skill", .{ .read = true });
     defer archive.close(std.testing.io);
     try exportArchive(std.testing.io, source.dir, archive, &manifest);
+    var buffer: [4096]u8 = undefined;
+    var reader = archive.reader(std.testing.io, &buffer);
+    var entries = try std.zip.Iterator.init(&reader);
+    for (manifest.files) |file| {
+        const entry = (try entries.next()).?;
+        const expected: u16 = if (std.mem.eql(u8, file.path, "中文.txt")) 1 << 11 else 0;
+        try std.testing.expectEqual(expected, @as(u16, @bitCast(entry.flags)));
+        try reader.seekTo(entry.file_offset);
+        const local = try reader.interface.takeStruct(std.zip.LocalFileHeader, .little);
+        try std.testing.expectEqual(expected, @as(u16, @bitCast(local.flags)));
+    }
     var inspection = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
     defer inspection.deinit();
     try std.testing.expectEqual(@as(usize, 2), inspection.file_count);
     try std.testing.expectEqual(@as(u64, 11), inspection.total_bytes);
     try std.testing.expectEqual(@as(?[]const u8, null), inspection.wrapperName());
+    var extracted = std.testing.tmpDir(.{ .iterate = true });
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    var reimported = try inspectDirectory(std.testing.io, std.testing.allocator, extracted.dir, .{});
+    defer reimported.deinit();
+    try std.testing.expectEqual(manifest.content_hash, reimported.content_hash);
 }
 
 test "selected directories unwrap one exact root and reject ambiguous definitions" {

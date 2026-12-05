@@ -790,4 +790,4 @@ ZIP 条目名带 UTF-8 标记时必须是合法 UTF-8；无标记时优先按 UT
 
 目录与归档从候选中排除 `.git`、`__MACOSX`、`.DS_Store`、`Thumbs.db` 和 AppleDouble `._*` metadata。排除不豁免原始归档的路径、entry 类型、重复路径、压缩方式和输入/展开容量校验，不授予 metadata 中的链接或特殊文件任何访问能力。
 
-export 服从同一文件、定义唯一性和路径边界，使用稳定相对路径顺序，不包含绝对路径、provenance store、credential 或上述 metadata。成功导出的 `.skill` 必须能通过同一 importer 的机械检查，输出大小包含 ZIP header 和目录开销，超过压缩输入上限明确失败，不能只按展开总量判断。具体 ZIP library、staging 目录、hash 实现和文件事务 helper 由代码与测试拥有；上述 envelope、拒绝规则和容量属于稳定 artifact 合同。
+export 服从同一文件、定义唯一性和路径边界，使用稳定相对路径顺序，不包含绝对路径、provenance store、credential 或上述 metadata。非 ASCII 条目名使用 UTF-8，并在 ZIP local header 和 central header 中设置 bit 11。成功导出的 `.skill` 必须能通过同一 importer 的机械检查，输出大小包含 ZIP header 和目录开销，超过压缩输入上限明确失败，不能只按展开总量判断。具体 ZIP library、staging 目录、hash 实现和文件事务 helper 由代码与测试拥有；上述 envelope、拒绝规则和容量属于稳定 artifact 合同。
