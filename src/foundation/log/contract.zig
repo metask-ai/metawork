@@ -28,6 +28,7 @@ pub const Event = enum {
     @"update.download_checked",
     @"update.handed_off",
     @"update.install_finished",
+    @"update.receipt_version_mismatch",
     @"app.previous_exit_unclean",
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",

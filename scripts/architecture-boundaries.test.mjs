@@ -4233,6 +4233,8 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "update.download_checked": "result http_status http_request origin",
     "update.handed_off": "version outcome origin",
     "update.install_finished": "stage result version origin http_status",
+    "update.receipt_version_mismatch":
+      "from_version to_version running_version",
     "feedback.upload_finished":
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
@@ -4262,10 +4264,16 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
           args,
           /\.client_request_key = if \(self\.work == \.send\) self\.work\.send\.log_id else null,/u,
         );
-      const checked = args.replaceAll(
-        /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
-        "",
-      );
+      const checked = args
+        .replaceAll(
+          /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
+          "",
+        )
+        .replace(
+          ".from_version = log.Version.init(from_version.text.slice())",
+          "",
+        )
+        .replace(".running_version = log.Version.init(running)", "");
       assert.doesNotMatch(
         checked,
         /\.slice\(|\b(?:literal|RendererText|Version|RequestId|InboxRequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|request_key|authorization|url|report_json)\b/u,

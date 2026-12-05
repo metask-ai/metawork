@@ -256,9 +256,8 @@ pub const Coordinator = struct {
         var current = backend.take_last_update(backend.context, &buffers[i]);
         while (current) |receipt| {
             const separator = std.mem.indexOfScalar(u8, receipt, ' ') orelse return;
-            _ = update.Version.parse(receipt[0..separator]) catch return;
+            const from_version = update.Version.parse(receipt[0..separator]) catch return;
             const version = update.Version.parse(receipt[separator + 1 ..]) catch return;
-            if (!std.mem.eql(u8, running, version.text.slice())) return;
 
             // take_last_update also returns a value when the SDK's unlink failed.
             // Confirm consumption now, while no new install can be started by this app.
@@ -273,13 +272,23 @@ pub const Coordinator = struct {
                 mark.writePositionalAll(self.io, value, 0) catch return;
                 mark.sync(self.io) catch return;
             }
-            if (!confirmed) sink.record(.info, .@"update.install_finished", .{
-                .stage = .install,
-                .result = .installed,
-                .version = log.Version.init(version.text.slice()),
-                .origin = @as(?log.Origin, null),
-                .http_status = @as(?u16, null),
-            });
+            if (!confirmed) {
+                if (std.mem.eql(u8, running, version.text.slice())) {
+                    sink.record(.info, .@"update.install_finished", .{
+                        .stage = .install,
+                        .result = .installed,
+                        .version = log.Version.init(version.text.slice()),
+                        .origin = @as(?log.Origin, null),
+                        .http_status = @as(?u16, null),
+                    });
+                } else {
+                    sink.record(.info, .@"update.receipt_version_mismatch", .{
+                        .from_version = log.Version.init(from_version.text.slice()),
+                        .to_version = log.Version.init(version.text.slice()),
+                        .running_version = log.Version.init(running),
+                    });
+                }
+            }
             if (retained) return;
             previous = saved[0..0];
             // A different value returned by the confirming read is itself a receipt.
@@ -1128,7 +1137,7 @@ test "updates macOS only restarts the confirmed staged version once and retains 
     try std.testing.expect(backend.staged);
 }
 
-pub fn testInstallReceiptStartup(backend: macos_update.Backend, directory: []const u8, running: ?[]const u8) !usize {
+pub fn testInstallReceiptStartup(backend: macos_update.Backend, directory: []const u8, running: ?[]const u8) !log.testing.Records {
     var host = try TestMacos.validHost();
     var records: log.testing.Records = .{};
     var coordinator = host.coordinator();
@@ -1140,13 +1149,7 @@ pub fn testInstallReceiptStartup(backend: macos_update.Backend, directory: []con
     // This fixture exercises startup only. Discarding a staged bundle is a separate SDK effect.
     coordinator.macos = null;
     defer coordinator.shutdown();
-    for (0..records.count) |i| try records.expect(i, .@"update.install_finished", .info, .{
-        .stage = "install",
-        .result = "installed",
-        .version = "0.2.8",
-        .origin = null,
-    });
-    return records.count;
+    return records;
 }
 
 test "updates macOS records the SDK install receipt once across launches" {
@@ -1181,13 +1184,28 @@ test "updates macOS leaves an empty startup free of receipt files and skips deve
     const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(directory);
     var backend: TestMacos = .{};
-    try std.testing.expectEqual(0, try testInstallReceiptStartup(backend.backend(), directory, "0.2.8"));
+    try std.testing.expectEqual(0, (try testInstallReceiptStartup(backend.backend(), directory, "0.2.8")).count);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "last-install-receipt", .{}));
     backend.receipt = "0.2.7 0.2.8";
-    try std.testing.expectEqual(0, try testInstallReceiptStartup(backend.backend(), directory, null));
+    try std.testing.expectEqual(0, (try testInstallReceiptStartup(backend.backend(), directory, null)).count);
     try std.testing.expectEqual(1, backend.receipt_reads);
     try std.testing.expectEqualStrings("0.2.7 0.2.8", backend.receipt.?);
-    try std.testing.expectEqual(1, try testInstallReceiptStartup(backend.backend(), directory, "0.2.8"));
+    try std.testing.expectEqual(1, (try testInstallReceiptStartup(backend.backend(), directory, "0.2.8")).count);
+}
+
+test "updates macOS records a mismatched receipt once at info without reporting an install" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    for ([_]bool{ false, true }) |retained| {
+        var backend: TestMacos = .{ .receipt = "0.2.7 0.2.8", .keep_receipt = retained };
+        const first = try testInstallReceiptStartup(backend.backend(), directory, "0.2.9");
+        try std.testing.expectEqual(1, first.count);
+        try first.expect(0, .@"update.receipt_version_mismatch", .info, .{ .from_version = "0.2.7", .to_version = "0.2.8", .running_version = "0.2.9" });
+        const second = try testInstallReceiptStartup(backend.backend(), directory, "0.2.9");
+        try std.testing.expectEqual(0, second.count);
+    }
 }
 
 test "updates macOS ignores malformed SDK receipts" {
@@ -1195,7 +1213,7 @@ test "updates macOS ignores malformed SDK receipts" {
     defer tmp.cleanup();
     const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(directory);
-    for ([_][]const u8{ "0.2.8", "private-log-sentinel 0.2.8", "0.2.7 0.2.8 extra", "0.2.7 0.2.9" }) |receipt| {
+    for ([_][]const u8{ "0.2.8", "private-log-sentinel 0.2.8", "0.2.7 0.2.8 extra" }) |receipt| {
         var host = try TestMacos.validHost();
         var backend: TestMacos = .{ .receipt = receipt };
         var records: log.testing.Records = .{};
