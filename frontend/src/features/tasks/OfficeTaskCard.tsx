@@ -1,51 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { BridgeClient } from "../../bridge/client.ts";
-import type { OfficeTaskAction } from "../../bridge/office-component.ts";
+import type {
+  OfficeTaskAction,
+  OfficeTaskRequest,
+} from "../../bridge/office-component.ts";
 import { useI18n } from "../../i18n/context.ts";
 
-type Client = Pick<BridgeClient, "describeOfficeTask" | "changeOfficeTask">;
-type Card = Awaited<ReturnType<Client["describeOfficeTask"]>>;
+type Client = Pick<BridgeClient, "changeOfficeTask">;
 export function OfficeTaskCard({
   client,
   taskId,
   generation,
-  runId,
-  running,
+  card,
 }: {
   client: Client;
   taskId: string;
   generation: string;
-  runId: string | null;
-  running: boolean;
+  card: OfficeTaskRequest;
 }) {
   const { t, locale } = useI18n();
-  const [card, setCard] = useState<Card>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [refresh, setRefresh] = useState(0);
   const inFlight = useRef(false);
-  useEffect(() => {
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function read() {
-      try {
-        const next = await client.describeOfficeTask(taskId);
-        if (!live) return;
-        setCard(next);
-        setFailed(false);
-        if (running || next) timer = setTimeout(read, 400);
-      } catch {
-        if (live) setFailed(true);
-      }
-    }
-    void read();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [client, taskId, generation, runId, running, refresh]);
-
-  if (!card) return null;
   const view = card.component;
   const busy = ["downloading", "verifying", "installing"].includes(view.phase);
   const action: OfficeTaskAction = busy
@@ -56,9 +32,11 @@ export function OfficeTaskCard({
         ? "repair"
         : "install";
   async function choose(action: OfficeTaskAction) {
-    if (!card || inFlight.current) return;
+    if (inFlight.current) return;
     inFlight.current = true;
     setPending(true);
+    let consumed = false;
+    setFailed(false);
     try {
       const accepted = await client.changeOfficeTask(
         generation,
@@ -67,14 +45,13 @@ export function OfficeTaskCard({
         view.revision,
         action,
       );
-      if (accepted && (action === "continue" || action === "decline"))
-        setCard(null);
-      setRefresh((n) => n + 1);
+      consumed = accepted && (action === "continue" || action === "decline");
+      setFailed(!accepted);
     } catch {
       setFailed(true);
     } finally {
-      inFlight.current = false;
-      setPending(false);
+      inFlight.current = consumed;
+      setPending(consumed);
     }
   }
   return (

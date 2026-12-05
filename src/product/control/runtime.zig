@@ -494,6 +494,7 @@ pub const Configuration = struct {
     builtin_skill_root: ?[]const u8 = null,
     custom_providers: CustomProviderCapabilities = .{},
     mcp: McpStartupConfiguration = .{},
+    office_host: ?office_component.Host = null,
     file_readers: ?@import("file_readers.zig").Effects = null,
     completion_factory: CompletionFactory = .{},
 };
@@ -1532,6 +1533,7 @@ pub const Runtime = struct {
     custom_providers: models_aggregate.Runtime,
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
+    office_host: ?office_component.Host,
     file_readers: ?@import("file_readers.zig").Effects,
     office_cursor_secret: [32]u8,
     completion_factory: CompletionFactory,
@@ -1829,6 +1831,7 @@ pub const Runtime = struct {
             .custom_providers = custom_providers,
             .canonical_user_home = canonical_user_home,
             .custom_provider_capabilities = configuration.custom_providers,
+            .office_host = configuration.office_host,
             .file_readers = configuration.file_readers,
             .office_cursor_secret = undefined,
             .completion_factory = configuration.completion_factory,
@@ -5431,6 +5434,33 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn writeOfficeRequest(self: *Runtime, writer: *std.Io.Writer, task: u64) error{SnapshotTooLarge}!void {
+        if (!self.shutting_down) if (self.office_host) |host| {
+            if (host.card_fn(host.context, task)) |card| {
+                if (self.task_runtime.officeRequestCurrent(task, card.run, false)) {
+                    std.json.Stringify.value(.{
+                        .requestId = @as([]const u8, &card.ticket),
+                        .component = card.component,
+                        .canContinue = card.component.phase == .ready and self.task_runtime.officeRequestCurrent(task, card.run, true),
+                    }, .{}, writer) catch return error.SnapshotTooLarge;
+                    return;
+                }
+            }
+        };
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
+
+    fn writeOfficePageRequest(ctx: *anyopaque, writer: *std.Io.Writer, task: u64) error{SnapshotTooLarge}!void {
+        return controlOwner(ctx).writeOfficeRequest(writer, task);
+    }
+
+    pub fn syncOfficeRequest(self: *Runtime) void {
+        const host = self.office_host orelse return;
+        if (!host.take_changed_fn(host.context)) return;
+        self.encoded_views.invalidate(.taskPage);
+        self.markSnapshotChanged();
+    }
+
     pub fn actOnOfficeRequest(self: *Runtime, host: office_component.Host, task: u64, id: []const u8, revision: u32, action: office_component.TaskAction) Error!bool {
         const card = host.card_fn(host.context, task) orelse return false;
         const continuation = action == .@"continue";
@@ -7623,6 +7653,7 @@ pub const Runtime = struct {
         self.cancelSnapshot();
         errdefer self.cancelSnapshot();
         try request_input.validate();
+        self.syncOfficeRequest();
         if (self.projection_security_epoch == 0 or self.projection_history_epoch == 0 or self.task_runtime.searchRevision() == 0) return error.InvalidViewRequest;
         const storage = self.snapshotStorage();
         const request = try self.snapshot.begin(self.allocator, request_input, self.projection_security_epoch);
@@ -8491,6 +8522,7 @@ pub const Runtime = struct {
             .max_pending_inputs_per_task = self.limits.max_pending_inputs_per_task,
             .context = self,
             .authority_fn = taskProjectionAuthority,
+            .office_request_fn = writeOfficePageRequest,
             .text = text.task(),
             .output_path_validator = if (self.file_delivery_preparation) |preparation| preparation.validate_path_fn else null,
             .file_open = if (self.file_effects) |effects| .{ .context = effects.context, .kind_fn = effects.open_kind_fn } else null,
@@ -10976,6 +11008,10 @@ pub const Runtime = struct {
 
     fn bumpRevision(self: *Runtime) void {
         self.encoded_views.invalidateAll();
+        self.markSnapshotChanged();
+    }
+
+    fn markSnapshotChanged(self: *Runtime) void {
         self.snapshot.markChanged();
         if (self.revision != std.math.maxInt(u64)) self.revision += 1;
     }

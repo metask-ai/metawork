@@ -7,6 +7,8 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const options = @import("office_pipeline_options");
+const component_model = @import("component_model");
+const component_fixture = @import("component_fixture");
 const builtin = @import("builtin");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
@@ -616,7 +618,7 @@ test "canonical saturated stream and slow history return to the main loop for St
 }
 
 test "Office dependency card waits for explicit Continue in default automatic approval" {
-    const host = @import("component_fixture");
+    const host = component_fixture;
     const io = std.testing.io;
     const a = std.testing.allocator;
     const archive = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_COMPONENT_ARCHIVE") catch |err| switch (err) {
@@ -639,6 +641,7 @@ test "Office dependency card waits for explicit Continue in default automatic ap
         runtime.deinit();
     }
     var config = f.productControlConfiguration();
+    config.office_host = component.host();
     config.file_readers = .{
         .transport = f.fakeCompletionTransport(),
         .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
@@ -659,6 +662,10 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     defer control.stopCustomProviders();
     try configureProvider(&control, provider.endpoint);
     const task = try control.createTask(.{ .workspace_root = root, .trust = .explicitly_trusted, .approval_mode = .auto_review }, try control_api.TestSupport.fixtureModelSelection(&control));
+    const snapshot_buffer = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(snapshot_buffer);
+    const empty = try control.writeViewFixture(snapshot_buffer, .{ .task_id = task });
+    try std.testing.expect(std.mem.indexOf(u8, empty, "\"officeRequest\":null") != null);
     const run = try f.runPreparedTask(&control, task, .{ .text = "Create an Office document." });
     try awaitOfficeReply(&control, task, run, "awaiting_confirmation");
     try std.testing.expectEqual(@as(usize, 0), local.calls.load(.acquire));
@@ -666,7 +673,7 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     try std.testing.expectEqual(run, card.run);
     try std.testing.expect(control.task_runtime.officeRequestCurrent(task, run, true));
     try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, card.component.revision, .@"continue")));
-    try std.testing.expect((try control.actOnOfficeRequest(component.host(), task, &card.ticket, card.component.revision, .install)));
+    try restoreOfficeCard(&control, &component, &local, temp.dir, root, snapshot_buffer, task, card, .install);
     try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, card.component.revision, .install)));
     for (0..30000) |_| {
         const phase = component.snapshot().phase;
@@ -676,21 +683,88 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     } else return error.InstallTimeout;
     try control.drainAgentEvents();
     const ready = component.taskCard(task).?;
+    try std.testing.expectEqualStrings(&card.ticket, &ready.ticket);
     try std.testing.expectEqual(@as(usize, 1), local.calls.load(.acquire));
     const record = control.testTask(task).?;
     try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
-    try std.testing.expect((try control.actOnOfficeRequest(component.host(), task, &card.ticket, ready.component.revision, .@"continue")));
+    try restoreOfficeCard(&control, &component, &local, temp.dir, root, snapshot_buffer, task, ready, .@"continue");
     try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, ready.component.revision, .@"continue")));
     for (0..10000) |_| {
         try control.drainAgentEvents();
         if (record.durable.next_run_generation == 2) break;
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.NoContinuation;
-    for (record.durable.runs) |slot| if (slot) |r| {
-        if (r.id != run) try awaitOfficeReply(&control, task, r.id, "ready");
+    const continuation_run = for (record.durable.runs) |slot| {
+        if (slot) |r| if (r.id != run) break r.id;
+    } else return error.NoContinuation;
+    try awaitOfficeReply(&control, task, continuation_run, "ready");
+    // Draining Core events replaces Run projections. Inspect the settled
+    // records after the drain, without retaining a borrowed Run across it.
+    const settled = control.testTask(task).?;
+    var subsequent_inputs: usize = 0;
+    for (settled.durable.runs) |slot| if (slot) |r| {
+        if (r.id != run) {
+            const submission = r.submission orelse return error.MissingContinuationInput;
+            try std.testing.expectEqualStrings(&card.ticket, submission.operationId());
+            subsequent_inputs += 1;
+        }
+        for (r.additional_inputs) |input| try std.testing.expect(input == null);
     };
-    try std.testing.expectEqual(@as(u64, 2), record.durable.next_run_generation);
+    try std.testing.expectEqual(@as(usize, 1), subsequent_inputs);
+    try std.testing.expectEqual(@as(u64, 2), settled.durable.next_run_generation);
     try std.testing.expect(component.taskCard(task) == null);
+    const cleared = try control.writeViewFixture(snapshot_buffer, .{ .task_id = task });
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "\"officeRequest\":null") != null);
+    try std.testing.expectEqual(@as(usize, 1), local.calls.load(.acquire));
+}
+
+// Render twice against independently captured snapshots, then dispatch the
+// action actually returned by the mounted button through Product admission.
+fn restoreOfficeCard(
+    control: *control_api.Runtime,
+    component: *component_fixture.component.Coordinator,
+    local: *component_fixture.component.TestDownload,
+    dir: std.Io.Dir,
+    root: []const u8,
+    buffer: []u8,
+    task: u64,
+    card: component_model.TaskCard,
+    action: component_model.TaskAction,
+) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const transfers: usize = if (action == .install) 0 else 1;
+    const record = control.testTask(task).?;
+    for ([_][]const u8{ "mounted.json", "remounted.json" }) |file| {
+        const bytes = try control.writeViewFixture(buffer, .{ .task_id = task });
+        try dir.writeFile(io, .{ .sub_path = file, .data = bytes });
+        try std.testing.expectEqual(transfers, local.calls.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
+    }
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ options.node_path, "--test-name-pattern=Office request recovers", options.renderer_test, root, @tagName(action) },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(90), .clock = .awake } },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("Office Renderer regression: {s}\n{s}\n", .{ result.stdout, result.stderr });
+        return error.OfficeRendererFailure;
+    }
+    try std.testing.expectEqual(transfers, local.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
+    const output = try dir.readFileAlloc(io, "office-action.json", a, .limited(1024));
+    defer a.free(output);
+    const command = try std.json.parseFromSlice(struct { taskId: []const u8, requestId: []const u8, revision: u32, action: component_model.TaskAction }, a, output, .{});
+    defer command.deinit();
+    const req = command.value;
+    try std.testing.expectEqual(task, try std.fmt.parseInt(u64, req.taskId, 10));
+    try std.testing.expectEqualStrings(&card.ticket, req.requestId);
+    try std.testing.expectEqual(action, req.action);
+    try std.testing.expectEqual(card.component.revision, req.revision);
+    try std.testing.expect(try control.actOnOfficeRequest(component.host(), task, req.requestId, req.revision, req.action));
 }
 
 fn awaitOfficeReply(control: *control_api.Runtime, task: u64, run: u64, answer: []const u8) !void {

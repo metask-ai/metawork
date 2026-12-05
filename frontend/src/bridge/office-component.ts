@@ -73,3 +73,6 @@ export function decodeOfficeTaskCard(raw: unknown) {
     canContinue: booleanValue(item.canContinue, "$.canContinue"),
   };
 }
+export type OfficeTaskRequest = NonNullable<
+  ReturnType<typeof decodeOfficeTaskCard>
+>;

@@ -26,6 +26,9 @@ pub const Coordinator = struct {
     thread: ?std.Thread = null,
     unchecked: ?Gen = null,
     verified: ?Gen = null,
+    task_view_changed: std.atomic.Value(bool) = .init(false),
+    wake_context: ?*anyopaque = null,
+    wake_fn: ?*const fn (?*anyopaque) bool = null,
     tickets: std.AutoHashMapUnmanaged(u64, model.Ticket) = .empty,
     observe_owner: bool = false,
     started: ?Io.Timestamp = null,
@@ -117,7 +120,7 @@ pub const Coordinator = struct {
             const path = try std.fs.path.join(a, &.{ self.root_path, &gen, self.spec.executable });
             defer a.free(path);
             if (std.Io.Dir.cwd().access(self.io, path, .{})) |_| {
-                _ = self.tickets.remove(task);
+                if (self.tickets.remove(task)) self.taskViewChanged();
                 return std.json.Stringify.valueAlloc(a, .{ .status = "ready", .version = self.spec.version, .python = path }, .{});
             } else |_| self.transition(.repair_required, .checksum);
         }
@@ -126,6 +129,7 @@ pub const Coordinator = struct {
             var random: [16]u8 = undefined;
             try self.io.randomSecure(&random);
             try self.tickets.put(self.arena.child_allocator, task, .{ .id = std.fmt.bytesToHex(random, .lower), .run = run_id });
+            self.taskViewChanged();
         }
         const ticket = self.tickets.get(task).?;
         const status: []const u8 = switch (ticket.decision) {
@@ -140,8 +144,13 @@ pub const Coordinator = struct {
         return std.json.Stringify.valueAlloc(a, .{ .status = @as([]const u8, status), .requestId = @as([]const u8, &ticket.id), .reason = self.view.reason }, .{});
     }
 
+    fn taskViewChanged(self: *Coordinator) void {
+        self.task_view_changed.store(true, .release);
+        if (self.wake_fn) |wake| _ = wake(self.wake_context);
+    }
+
     pub fn host(self: *Coordinator) model.Host {
-        return .{ .context = self, .describe_fn = Port.describe, .change_fn = Port.change, .card_fn = Port.card, .action_fn = Port.act, .restore_fn = Port.restore };
+        return .{ .context = self, .describe_fn = Port.describe, .change_fn = Port.change, .card_fn = Port.card, .take_changed_fn = Port.takeChanged, .action_fn = Port.act, .restore_fn = Port.restore };
     }
     const Port = struct {
         fn coordinator(ctx: *anyopaque) *Coordinator {
@@ -152,6 +161,9 @@ pub const Coordinator = struct {
         }
         fn change(ctx: *anyopaque, rev: u32, action: model.Action) bool {
             return coordinator(ctx).request(rev, action);
+        }
+        fn takeChanged(ctx: *anyopaque) bool {
+            return coordinator(ctx).task_view_changed.swap(false, .acq_rel);
         }
         fn card(ctx: *anyopaque, task: u64) ?model.TaskCard {
             return coordinator(ctx).taskCard(task);
@@ -176,7 +188,6 @@ pub const Coordinator = struct {
     }
 
     pub fn taskCard(self: *Coordinator, task: u64) ?model.TaskCard {
-        _ = self.snapshot();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const ticket = self.tickets.get(task) orelse return null;
@@ -204,6 +215,7 @@ pub const Coordinator = struct {
                 ticket.decision = .consumed;
             },
         }
+        self.taskViewChanged();
         return true;
     }
 
@@ -211,7 +223,10 @@ pub const Coordinator = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const ticket = self.tickets.getPtr(task) orelse return;
-        if (std.mem.eql(u8, id, &ticket.id) and ticket.decision == .consumed) ticket.decision = .waiting;
+        if (std.mem.eql(u8, id, &ticket.id) and ticket.decision == .consumed) {
+            ticket.decision = .waiting;
+            self.taskViewChanged();
+        }
     }
 
     fn markVerified(self: *Coordinator, gen: Gen) !void {
@@ -225,6 +240,7 @@ pub const Coordinator = struct {
     fn transition(self: *Coordinator, phase: model.Phase, reason: ?model.Failure) void {
         self.view.phase = phase;
         self.view.reason = reason;
+        if (self.tickets.count() != 0) self.taskViewChanged();
         if (self.log_sink) |sink| sink.record(if (reason != null) .warn else .info, .@"component.state_changed", .{
             .component = log.literal("office-python"),
             .target = log.literal(model.target),
@@ -581,7 +597,12 @@ const Download = struct {
         try self.file.writePositionalAll(self.owner.io, data, self.count);
         self.sha.update(data);
         self.count += data.len;
-        self.owner.received.store(self.count, .release);
+        const previous = self.owner.received.swap(self.count, .acq_rel);
+        if (previous >> 20 != self.count >> 20) {
+            self.owner.mutex.lockUncancelable(self.owner.io);
+            defer self.owner.mutex.unlock(self.owner.io);
+            if (self.owner.tickets.count() != 0) self.owner.taskViewChanged();
+        }
     }
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *Download = @alignCast(@fieldParentPtr("interface", w));

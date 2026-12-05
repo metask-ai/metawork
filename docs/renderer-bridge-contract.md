@@ -706,4 +706,4 @@ inbox 的 command 都要求绑定窗口与主线程；格式错误、多余字�
 
 当前管理窗口通过 `metawork.components.describe` 读取本机的组件状态、原因、版本、精确下载和展开字节，以及已接收字节和 revision。此读取不发起下载。用户点击时，`metawork.components.change` 只接受当前连接 generation、所见 revision 和 `install | repair | reinstall | cancel`。过期或状态不适用的动作返回 `accepted: false`，调用方重新读取状态。窗口打开或重连后从 Host 取回当前进度。
 
-任务卡通过 `metawork.components.taskCard` 查询当前任务的待处理请求，`metawork.components.taskAction` 携带连接代次、Task ID、请求标识、组件修订和用户动作。Host 校验受信窗口与任务归属。Renderer 只接收组件状态、请求标识和继续按钮可用性。解释器路径仅通过绑定 Run 的 Host 工具返回。
+当前 Task 的 Product snapshot 在 `taskPage.officeRequest` 投影待处理请求，空值表示无卡片。Renderer 首次挂载和重挂载均从该快照恢复。请求建立、组件状态或进度变化、请求消费会使任务页重新发布。`metawork.components.taskAction` 携带连接代次、Task ID、请求标识、组件修订和用户动作。Host 校验受信窗口与任务归属。Renderer 只接收组件状态、请求标识和继续按钮可用性。解释器路径仅通过绑定 Run 的 Host 工具返回。

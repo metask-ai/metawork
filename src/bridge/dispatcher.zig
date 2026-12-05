@@ -1215,16 +1215,9 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(struct { taskId: []const u8 }, invocation.request.payload);
         defer parsed.deinit();
         const task = try handlers.parseWireId(parsed.value.taskId);
-        const host = self.component_host orelse return "null";
-        const card = host.card_fn(host.context, task) orelse return "null";
         const control = try self.requireProductControl();
-        if (!control.task_runtime.officeRequestCurrent(task, card.run, false)) return "null";
         var w = std.Io.Writer.fixed(output);
-        try std.json.Stringify.value(.{
-            .requestId = @as([]const u8, &card.ticket),
-            .component = card.component,
-            .canContinue = card.component.phase == .ready and control.task_runtime.officeRequestCurrent(task, card.run, true),
-        }, .{}, &w);
+        try control.writeOfficeRequest(&w, task);
         return w.buffered();
     }
 

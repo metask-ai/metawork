@@ -86,6 +86,7 @@ pub const TaskCard = struct {
 pub const Host = struct {
     context: *anyopaque,
     describe_fn: *const fn (*anyopaque) Snapshot,
+    take_changed_fn: *const fn (*anyopaque) bool,
     card_fn: *const fn (*anyopaque, u64) ?TaskCard,
     action_fn: *const fn (*anyopaque, u64, []const u8, u32, TaskAction) bool,
     restore_fn: *const fn (*anyopaque, u64, []const u8) void,

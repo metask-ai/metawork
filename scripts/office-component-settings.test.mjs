@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { componentHost } from "../tests/fixtures/office_component_host.mjs";
 import test from "node:test";
@@ -184,107 +190,94 @@ test(
   },
 );
 
-test(
-  "task card needs two distinct user gestures with the managed development component",
-  {
-    skip:
-      !process.env.METAWORK_OFFICE_TASK_TEST_HOST ||
-      !process.env.METAWORK_OFFICE_COMPONENT_ARCHIVE,
-  },
-  async () => {
-    const { OfficeTaskCard } = await vite.ssrLoadModule(
-      "/src/features/tasks/OfficeTaskCard.tsx",
-    );
-    const { decodeOfficeTaskCard } = await vite.ssrLoadModule(
-      "/src/bridge/office-component.ts",
-    );
-    const data = mkdtempSync(join(tmpdir(), "office-card-"));
-    const host = componentHost(
-      process.env.METAWORK_OFFICE_TASK_TEST_HOST,
-      data,
-      process.env.METAWORK_OFFICE_COMPONENT_ARCHIVE,
-    );
+test("Office request recovers from the Product snapshot at Renderer remount", async () => {
+  const { OfficeTaskCard } = await vite.ssrLoadModule(
+    "/src/features/tasks/OfficeTaskCard.tsx",
+  );
+  const { decodeWorkbenchSnapshot } = await vite.ssrLoadModule(
+    "/src/bridge/decode-contracts.ts",
+  );
+  // The native pipeline passes two independently captured Product snapshots.
+  // Node-only CI uses the same decoder and UI with the canonical wire fixture.
+  const [directory, stage] = process.argv.slice(2);
+  for (const phase of directory ? [stage] : ["install", "continue"]) {
+    const ready = phase === "continue";
+    const buttonName = ready ? "Continue" : "Download and continue";
     const actions = [];
-    const task = 7;
-    try {
-      const requested = await host.request({ command: "query", task });
-      assert.equal(requested.status, "awaiting_confirmation");
-      assert.equal(requested.python, undefined);
-      const client = {
-        async describeOfficeTask(taskId) {
-          return decodeOfficeTaskCard(
-            await host.request({ command: "card", task: Number(taskId) }),
-          );
-        },
-        async changeOfficeTask(generation, taskId, ticket, revision, action) {
-          assert.equal(generation, "9");
-          assert.equal(ticket, requested.requestId);
-          actions.push(action);
-          return host.request({
-            command: "act",
-            task: Number(taskId),
-            ticket,
-            revision,
-            action,
-          });
-        },
-      };
-      const locale = "en-US";
-      render(
+    let queries = 0;
+    const client = {
+      async describeOfficeTask() {
+        queries++;
+        throw new Error("Unexpected metawork.components.taskCard query");
+      },
+      async changeOfficeTask(_generation, taskId, requestId, revision, action) {
+        actions.push({ taskId, requestId, revision, action });
+        return true;
+      },
+    };
+    let requestId;
+    for (const file of ["mounted.json", "remounted.json"]) {
+      const wire = JSON.parse(
+        readFileSync(
+          directory
+            ? join(directory, file)
+            : "frontend/src/bridge/__fixtures__/product-view.fixture",
+          "utf8",
+        ),
+      );
+      if (!directory)
+        wire.taskPage.officeRequest = {
+          requestId: "0123456789abcdef0123456789abcdef",
+          canContinue: ready,
+          component: { ...initial, phase: ready ? "ready" : "not_installed" },
+        };
+      const page = decodeWorkbenchSnapshot(wire).taskPage;
+      assert.ok(page.officeRequest);
+      requestId ??= page.officeRequest.requestId;
+      assert.equal(page.officeRequest.requestId, requestId);
+      assert.equal(
+        page.officeRequest.component.phase,
+        ready ? "ready" : "not_installed",
+      );
+      const ui = render(
         createElement(
           I18nContext.Provider,
           {
             value: {
-              locale,
+              locale: "en-US",
               setLocale() {},
-              t: (id, values) => translate(locale, id, values),
+              t: (id, values) => translate("en-US", id, values),
             },
           },
           createElement(OfficeTaskCard, {
             client,
-            taskId: String(task),
+            taskId: page.task.id,
             generation: "9",
-            runId: "1",
-            running: false,
+            card: page.officeRequest,
           }),
         ),
       );
-      const install = await screen.findByRole("button", {
-        name: "Download and continue",
-      });
-      assert.equal(await host.request({ command: "calls", task }), 0);
-      fireEvent.click(install);
-      const resume = await screen.findByRole(
-        "button",
-        { name: "Continue" },
-        { timeout: 120000 },
-      );
-      assert.equal(await host.request({ command: "calls", task }), 1);
-      assert.deepEqual(actions, ["install"]);
-      assert.equal(
-        (await host.request({ command: "query", task })).status,
-        "awaiting_continue",
-      );
-      fireEvent.click(resume);
-      fireEvent.click(resume);
-      await waitFor(() =>
-        assert.ok(
-          !screen.queryByRole("button", { name: "Continue" }),
-          "request is consumed",
-        ),
-      );
-      assert.deepEqual(actions, ["install", "continue"]);
-      assert.equal(
-        (await host.request({ command: "query", task, run: 2 })).status,
-        "ready",
-      );
-    } finally {
-      cleanup();
-      try {
-        await host.close();
-      } finally {
-        rmSync(data, { recursive: true, force: true });
+      const button = screen.getByRole("button", { name: buttonName });
+      assert.equal(button.disabled, false);
+      assert.deepEqual(actions, []);
+      if (file === "remounted.json") {
+        fireEvent.click(button);
+        if (ready) fireEvent.click(button);
+        await waitFor(() => assert.equal(actions.length, 1));
+        assert.deepEqual(actions[0], {
+          taskId: page.task.id,
+          requestId,
+          revision: page.officeRequest.component.revision,
+          action: phase,
+        });
       }
+      ui.unmount();
     }
-  },
-);
+    assert.equal(queries, 0);
+    if (directory)
+      writeFileSync(
+        join(directory, "office-action.json"),
+        JSON.stringify(actions[0]),
+      );
+  }
+});

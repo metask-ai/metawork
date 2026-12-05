@@ -1,3 +1,4 @@
+import { decodeOfficeTaskCard } from "./office-component.ts";
 import type { SearchCursor, TaskProjectResult } from "./contracts.ts";
 import {
   skillMutationReasons,
@@ -6760,6 +6761,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
   let taskPage: WorkbenchSnapshot["taskPage"] = null;
   if (view.taskPage !== null) {
     const page = object(view.taskPage, "$.taskPage", [
+      "officeRequest",
       "beforeRunId",
       "nextBeforeRunId",
       "runManifest",
@@ -6807,7 +6809,13 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
         !runManifest.some((run) => BigInt(run.id) < BigInt(nextBeforeRunId)))
     )
       fail("$.taskPage", "invalid next cursor");
-    taskPage = { beforeRunId, nextBeforeRunId, runManifest, task };
+    taskPage = {
+      beforeRunId,
+      nextBeforeRunId,
+      runManifest,
+      task,
+      officeRequest: decodeOfficeTaskCard(page.officeRequest),
+    };
   }
   if (scope.taskId === null && taskPage !== null)
     fail("$.taskPage", "unsolicited Task page");

@@ -5425,15 +5425,20 @@ export default function App() {
         activeTask &&
         !bridgeUnavailable &&
         !activeTask.archived &&
-        activeTask.lifecycle === "open" && (
+        activeTask.lifecycle === "open" &&
+        snapshot.taskPage?.task.id === activeTask.id &&
+        snapshot.taskPage.officeRequest && (
           <OfficeTaskCard
-            key={activeTask.id + ":" + bridgeGeneration}
+            key={
+              bridgeGeneration +
+              ":" +
+              activeTask.id +
+              ":" +
+              snapshot.taskPage.officeRequest.requestId
+            }
             taskId={activeTask.id}
             generation={bridgeGeneration}
-            runId={activeTask.currentRunId}
-            running={["queued", "running", "waiting_ui", "stopping"].includes(
-              activeTask.currentRunPhase ?? "",
-            )}
+            card={snapshot.taskPage.officeRequest}
             client={client}
           />
         )}

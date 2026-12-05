@@ -473,7 +473,12 @@ const App = struct {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                 break :unavailable null;
             };
-            if (self.office_python) |*coordinator| self.dispatcher.?.component_host = coordinator.host();
+            if (self.office_python) |*coordinator| {
+                coordinator.wake_context = configuration.change_notifier.context;
+                coordinator.wake_fn = configuration.change_notifier.wake;
+                configuration.office_host = coordinator.host();
+                self.dispatcher.?.component_host = configuration.office_host;
+            }
         }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
@@ -1065,6 +1070,7 @@ const App = struct {
     fn drainAgentEvents(self: *@This()) void {
         const control = self.control orelse return;
         self.agent_events.drain(control.agentEventConsumer());
+        control.syncOfficeRequest();
         if (self.office_python) |*c| c.discardDeletedTasks(&control.task_runtime);
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.

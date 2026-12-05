@@ -1342,6 +1342,7 @@ pub const RecoveryAdmissionEffects = struct {
 };
 
 pub const ProjectionEffects = struct {
+    office_request_fn: ?*const fn (*anyopaque, *std.Io.Writer, u64) error{SnapshotTooLarge}!void = null,
     now_ms: ?u64 = null,
     checkpoint_health: checkpoint_store.Health = .unavailable,
     max_pending_inputs_per_task: usize = 64,
@@ -7663,6 +7664,8 @@ pub const Runtime = struct {
         if (bounds.next_before_run_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"runManifest\":") catch return error.SnapshotTooLarge;
         try task_view.writeRunManifest(writer, effects.text, task);
+        writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
+        if (effects.office_request_fn) |write| try write(effects.context, writer, task_id) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"task\":") catch return error.SnapshotTooLarge;
         try task_view.writeProjection(writer, .{
             .task = task,

@@ -176,6 +176,7 @@ pub fn build(b: *std.Build) void {
     const office_host = b.addExecutable(.{ .name = "office-component-test-host", .root_module = office_host_module });
     b.step("build-office-component-test-host", "Build the isolated component acceptance host").dependOn(&b.addInstallArtifact(office_host, .{}).step);
     const office_pipeline_options = b.addOptions();
+    office_pipeline_options.addOption([]const u8, "renderer_test", b.pathFromRoot("scripts/office-component-settings.test.mjs"));
     office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
@@ -188,6 +189,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
         .link_libc = bundle.link_libc,
     });
+    office_pipeline_cases.addImport("component_model", existingImport(test_modules.app, "metawork_product_office_component"));
     office_pipeline_cases.addImport("component_fixture", office_host_module);
     office_pipeline_cases.addImport("office_reader", existingImport(test_modules.app, "office_reader"));
     office_pipeline_cases.addImport("app_output_file", test_modules.output_file);
