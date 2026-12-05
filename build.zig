@@ -2963,7 +2963,7 @@ fn wireAgentCore(
     const expat = b.dependency("expat", .{});
     office_reader.addIncludePath(b.path("build_support/expat"));
     office_reader.addCSourceFiles(.{
-        .root = expat.path("expat/lib"),
+        .root = expat.path("lib"),
         .files = &.{ "xmlparse.c", "xmlrole.c", "xmltok.c", "xcs.c", if (target.result.os.tag == .windows) "random_rand_s.c" else "random_arc4random_buf.c" },
         .flags = &.{ "-std=c99", "-DXML_STATIC" },
     });
