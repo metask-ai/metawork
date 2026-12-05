@@ -1232,8 +1232,12 @@ export default function App() {
     });
   }
   const loadRunTools = useCallback(
-    (taskId: string, runId: string, afterOrder: string) =>
-      client.readRunProcess(taskId, runId, afterOrder),
+    (
+      taskId: string,
+      runId: string,
+      afterOrder: string,
+      throughOrder?: string,
+    ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
     [client],
   );
   function openFilePreview(

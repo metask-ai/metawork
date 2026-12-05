@@ -702,13 +702,15 @@ export class BridgeClient {
     }
   }
   /**
-   * One page of a Run's Tool records after `afterOrder`. The response must
-   * answer this connection and request; the caller compares its security epoch.
+   * One page of a Run's Tool records after `afterOrder`, ending at
+   * `throughOrder` when given. The response must answer this connection and
+   * request; the caller compares its security epoch.
    */
   async readRunProcess(
     taskId: string,
     runId: string,
     afterOrder: string,
+    throughOrder?: string,
   ): Promise<RunProcessPage> {
     const connection = this.attachmentConnection;
     if (!connection) throw new Error("Host connection is unavailable");
@@ -724,6 +726,7 @@ export class BridgeClient {
         taskId,
         runId,
         afterOrder,
+        ...(throughOrder === undefined ? {} : { throughOrder }),
       }),
       afterOrder,
     );
