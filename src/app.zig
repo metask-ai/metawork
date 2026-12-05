@@ -1513,7 +1513,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
-        .vision = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource },
+        .file_readers = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{

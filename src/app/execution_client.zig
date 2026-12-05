@@ -1286,6 +1286,16 @@ fn performCallback(
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});
         },
+        .office_read => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
+                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            defer loan.giveBack();
+            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            if (!request.args.valid()) return rpc.encodeOk(method, allocator, .{ .failed = .invalid_arguments });
+            const result = input.read_fn(input.context, allocator, request.args, &callback.cancelled);
+            defer if (result == .page) allocator.free(result.page);
+            return rpc.encodeOk(method, allocator, result);
+        },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
@@ -2524,6 +2534,7 @@ fn sessionPrepareRun(context: ?*anyopaque, input: surface.RunInput) Allocating!u
 
 /// A Run's effects that stay with the Host, by what Product prepared.
 const RunEffects = struct {
+    office: ?contract.read_office.Input = null,
     vision: ?contract.view_image.Input = null,
     image: ?surface.ImageGenerationRunInput,
     video: ?contract.VideoGenerationRunInput,
@@ -2546,6 +2557,7 @@ fn sessionPrepareRunWithTools(
     mcp: ?contract.McpInstallationInput,
     video: ?contract.VideoGenerationRunInput,
     vision: ?contract.view_image.Input,
+    office: ?contract.read_office.Input,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
@@ -2554,7 +2566,7 @@ fn sessionPrepareRunWithTools(
         defer owner.mutex.unlock(owner.io);
         remote.installation = installation;
     }
-    const has_effects = image != null or video != null or delivery != null or vision != null;
+    const has_effects = image != null or video != null or delivery != null or vision != null or office != null;
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
@@ -2572,12 +2584,13 @@ fn sessionPrepareRunWithTools(
         } else null,
         .video = if (video) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
         .delivery = delivery != null,
+        .office = office != null,
         .vision = if (vision) |v| .{ .target = v.target, .can_disable_reasoning = v.can_disable_reasoning } else null,
     });
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
-        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .video = video, .delivery = delivery } });
+        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .video = video, .delivery = delivery } });
     }
     return run_id;
 }

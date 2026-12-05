@@ -310,12 +310,13 @@ const FakeRuntime = struct {
         mcp: ?agent.McpInstallationInput,
         video: ?agent.VideoGenerationRunInput,
         vision: ?agent.view_image.Input,
+        office: ?agent.read_office.Input,
     ) (agent.Error || std.mem.Allocator.Error)!u64 {
         stashed_image = image;
         stashed_delivery = delivery;
         stashed_video = video;
         stashed_vision = vision;
-        return original_prepare(context, input, image, delivery, mcp, video, vision);
+        return original_prepare(context, input, image, delivery, mcp, video, vision, office);
     }
 
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {

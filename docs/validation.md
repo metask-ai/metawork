@@ -335,6 +335,8 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 
 ## Office Skill 与私有环境验证
 
+`zig build test-read-office` 通过 Product 附件暂存、真实 AgentCore 和本地 Provider 检查 DOCX、XLSX、PPTX 的分页内容、位置和末页游标。读取不依赖 Office Skill、解释器、在线模型或 Office 应用。
+
 完整资源一致性由 `node --test scripts/office-resources.test.mjs` 和 `node scripts/build-office-skills.mjs --check` 验证；有界附件 ZIP helper 的行为回归继续使用 `python scripts/check-office-archives.py`。发布单测覆盖无解释器发布及损坏来源拒绝，应用层另验发布失败不阻止启动。
 
 资源生成器写入产物时使用 `build_support/office-environment.json` 锁定的 Node/zlib，缺少该工具链明确失败；gzip 使用固定的未知 OS 标记。`--check` 使用项目支持的 Node 版本，无须匹配生成器的 Node/zlib 精确版本；将现有 gzip 完整解压后与源码生成的完整 tar 逐字节比较，覆盖内容、顺序、header 与 padding，压缩编码差异不影响结果，损坏压缩包仍须失败。该 manifest 是四目标发行输入、布局与下载量的唯一机器真源，requirements 按目标锁定 wheel；Windows x64 身份由迁移前固定向量验证。当前主机检查不替代 Windows/macOS 使用锁定工具链的同输入产物字节比对。
