@@ -232,13 +232,7 @@ try {
         (candidate) => candidate.id === workspaceId,
       );
       const catalog = (
-        await readProbeSkillScope(
-          invokeBridge,
-          "1",
-          current,
-          workspaceId,
-          "composer",
-        )
+        await readProbeSkillScope(invokeBridge, "1", current, workspaceId)
       )?.catalog;
       return item?.authorization === "available" &&
         (catalog?.availability === "ready" ||
