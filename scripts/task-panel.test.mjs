@@ -260,9 +260,6 @@ function RunProcess(props) {
         onToolExpandedChange() {},
         ...props,
         terminal: !presentation.active,
-        onExpandedChange: presentation.active
-          ? props.onExpandedChange
-          : undefined,
       }),
     presentation.active &&
       createElement(RunStage, {
@@ -2399,8 +2396,7 @@ test("Markdown file links follow Workspace availability without remounting outpu
   ]);
 });
 
-test("a running group reads its records only while it is open, at the throttled rate", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
+test("a running group shows its failed call and refreshes it at the throttled rate", async () => {
   const activeRun = (progress) =>
     run({
       phase: "running",
@@ -2416,7 +2412,9 @@ test("a running group reads its records only while it is open, at the throttled 
       },
       tools: [
         technicalTool({
-          presentation: { kind: "read", target: "package.json" },
+          state: "failed",
+          isError: true,
+          errorDetail: "Could not read package.json",
         }),
         technicalTool({
           id: "tool-2",
@@ -2430,9 +2428,9 @@ test("a running group reads its records only while it is open, at the throttled 
       ],
     });
   let current = activeRun("");
-  const reads = [];
+  let reads = 0;
   const loadRunTools = async (...request) => {
-    reads.push(request);
+    reads += 1;
     return runToolsLoaderFor([current])(...request);
   };
   const runToolsCache = runToolsCacheFor(null);
@@ -2443,51 +2441,29 @@ test("a running group reads its records only while it is open, at the throttled 
       { runToolsCache, loadRunTools },
     );
   const view = render(element("1"));
-  await act(async () => {});
-  const header = screen.getByRole("button", { name: "2 calls · 1 running" });
-  assert.equal(header.getAttribute("aria-expanded"), "false");
+  const group = document.querySelector(".run-process-group");
+  assert.equal(
+    group.querySelector(".run-process-heading").textContent,
+    "Running npm test",
+  );
   assert.equal(
     document.querySelector(".run-stage").textContent,
     "Running npm test",
   );
-  assert.equal(reads.length, 0);
+  // Only the failed call is listed, without opening anything.
+  assert.ok(await within(group).findByText("Could not read package.json"));
+  assert.equal(group.querySelectorAll(".run-process-tools > li").length, 1);
+  assert.equal(reads, 1);
 
-  // Opening the group reads its calls, the running one by action and object.
-  await user.click(header);
-  assert.equal(header.getAttribute("aria-expanded"), "true");
-  const group = document.querySelector(".run-process-group");
-  const rows = await waitFor(() => {
-    const items = group.querySelectorAll(".run-process-tools > li");
-    assert.equal(items.length, 2);
-    return items;
-  });
-  assert.ok(within(rows[0]).getByText("package.json"));
-  assert.equal(rows[1].dataset.state, "running");
-  assert.ok(within(rows[1]).getByText("Running"));
-  assert.ok(within(rows[1]).getByText("npm test"));
-  assert.equal(reads.length, 1);
-
-  // A newer revision waits out the refresh interval, keeping the rows.
+  // A newer revision waits out the refresh interval and keeps the row.
   current = activeRun("12 tests passed so far");
   view.rerender(element("2"));
   await act(async () => {});
-  assert.equal(reads.length, 1);
-  assert.equal(group.querySelectorAll(".run-process-tools > li").length, 2);
-  await waitFor(() => assert.equal(reads.length, 2), {
+  assert.equal(reads, 1);
+  assert.ok(within(group).getByText("Could not read package.json"));
+  await waitFor(() => assert.equal(reads, 2), {
     timeout: processGroupRefreshMs * 4,
   });
-
-  // A closed group stops reading.
-  await user.click(header);
-  assert.equal(header.getAttribute("aria-expanded"), "false");
-  assert.ok(!group.querySelector(".run-process-tools"));
-  current = activeRun("24 tests passed so far");
-  view.rerender(element("3"));
-  await act(
-    () =>
-      new Promise((resolve) => setTimeout(resolve, processGroupRefreshMs * 2)),
-  );
-  assert.equal(reads.length, 2);
 });
 
 test("discarded provisional output disappears on the next Snapshot revision", () => {
@@ -3685,13 +3661,8 @@ test("a failed tool keeps its exact inline troubleshooting details", async () =>
     ],
   });
   render(taskContentElement(value));
-  // The running group stays closed and still shows why its call failed.
-  assert.equal(
-    screen
-      .getByRole("button", { name: "1 call · 1 failed" })
-      .getAttribute("aria-expanded"),
-    "false",
-  );
+  // The running group stays in the flow and shows why its call failed.
+  assert.ok(screen.getByText("1 call · 1 failed"));
   assert.ok(screen.getByText("Operation failed"));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Bash" }),
@@ -9387,7 +9358,9 @@ test("conversation file links preview directly without expanding tools and retur
   });
   await selectRecentTask(/First task/);
   assert.equal(
-    document.querySelector(".run-process-header").getAttribute("aria-expanded"),
+    document
+      .querySelector(".run-process-fold > .run-process-header")
+      .getAttribute("aria-expanded"),
     "false",
   );
   assert.equal(document.querySelector(".run-process-files"), null);
@@ -11981,7 +11954,7 @@ test("a tool started after final remains visible after the answer without an ear
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
 });
-test("running groups keep their summaries while the last active tool is the current action", () => {
+test("running groups name their running calls and the action line follows the last one", () => {
   const groups = [1, 21].map((n) => ({
     ...thoughtGroup,
     firstOrder: String(n),
@@ -12005,18 +11978,18 @@ test("running groups keep their summaries while the last active tool is the curr
   const view = render(
     taskContentElement(task({ currentRunId: r.id, runs: [r] })),
   );
-  const shown = view.container.querySelectorAll(".run-process-group");
-  assert.equal(shown.length, 2);
-  for (const group of shown) {
-    const header = within(group).getByRole("button", {
-      name: "20 calls · 1 running",
-    });
-    assert.equal(header.getAttribute("aria-expanded"), "false");
+  const shown = [...view.container.querySelectorAll(".run-process-group")];
+  assert.deepEqual(
+    shown.map(
+      (group) => group.querySelector(".run-process-heading").textContent,
+    ),
+    ["Reading active-1", "Reading active-21"],
+  );
+  for (const group of shown)
     assert.ok(!group.querySelector(".run-process-tools"));
-  }
-  assert.equal(view.container.querySelectorAll(".run-stage").length, 1);
-  assert.ok(screen.getByText("Reading active-21"));
-  assert.equal(screen.queryByText("Reading active-1"), null);
+  const stages = view.container.querySelectorAll(".run-stage");
+  assert.equal(stages.length, 1);
+  assert.equal(stages[0].textContent, "Reading active-21");
   const quiet = runWithProcess([thoughtGroup], {
     phase: "running",
     terminal: null,
@@ -12107,18 +12080,14 @@ test("a long tool run after commentary keeps its group and action line, then fol
   };
 
   // Minutes of tool progress after the commentary: every revision shows the
-  // commentary, the group's summary row and, below them, the current action.
+  // commentary, the group's row and, below them, the current action.
   const view = render(element(working(1), "1"));
   for (let minute = 1; minute <= 4; minute += 1) {
     if (minute > 1) view.rerender(element(working(minute), String(minute)));
     const said = screen.getByText(commentary);
     const group = view.container.querySelector(".run-process-group");
     assert.ok(group);
-    assert.equal(group.textContent, "2 calls · 1 running");
-    assert.equal(
-      within(group).getByRole("button").getAttribute("aria-expanded"),
-      "false",
-    );
+    assert.equal(group.textContent, "Running npm test");
     const stage = view.container.querySelector(".run-stage");
     assert.ok(stage);
     assert.equal(stage.textContent, "Running npm test");
