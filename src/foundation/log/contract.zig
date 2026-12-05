@@ -90,6 +90,9 @@ pub const Event = enum {
     @"app.timer_gap",
     @"host_tool.failed",
     @"http.request_failed",
+    @"http.stats",
+    @"http.connections_retired",
+    @"http.ca_rescan_failed",
 
     pub fn producer(self: Event, writer: Process) Process {
         return switch (self) {
@@ -354,6 +357,25 @@ pub const HttpSummary = struct {
     }
 };
 
+pub const HttpLatency = struct {
+    le_50ms: u64,
+    le_100ms: u64,
+    le_250ms: u64,
+    le_500ms: u64,
+    le_1000ms: u64,
+    le_2000ms: u64,
+    le_5000ms: u64,
+    over_5000ms: u64,
+};
+
+pub const HttpProbeCounts = struct {
+    idle: u64,
+    fin: u64,
+    rst: u64,
+    extra_data: u64,
+    unknown: u64,
+};
+
 /// Immutable encoded fields, copied into the queue before caller storage expires.
 /// Reserve room for the bounded envelope (including the largest sequence number).
 pub const Fields = struct {
@@ -427,7 +449,7 @@ pub const Fields = struct {
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
                 if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
-                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == Model) {
+                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model) {
                     try stream.beginObject();
                     inline for (@typeInfo(T).@"struct".fields) |field| {
                         try stream.objectField(field.name);

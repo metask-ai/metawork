@@ -1,6 +1,7 @@
 const std = @import("std");
 const http = @import("transport.zig");
 const contract = @import("metawork_http_contract");
+const log = @import("metawork_log_contract");
 const Io = std.Io;
 
 const Reply = struct { status: u16, length: usize };
@@ -557,9 +558,12 @@ test "HTTP no capacity and preexisting controls refuse work without sending" {
         const result = engine.run(control, fetch, .{ "http://127.0.0.1:1/post", "body", &output });
         if (result.outcome == .completed) try std.testing.expectError(error.ResourceLimit, result.outcome.completed) else try std.testing.expectEqual(error.ResourceLimit, result.outcome.failed);
         try std.testing.expectEqual(contract.Send.not_sent, result.send);
+        var records: log.testing.Records = .{ .only = .@"http.request_failed" };
+        engine.log_sink = records.sink();
         state.store(1, .release);
         const cancelled = engine.run(control, fetch, .{ "http://127.0.0.1:1/post", "body", &output });
         try std.testing.expectEqual(error.Cancelled, cancelled.outcome.failed);
+        try std.testing.expectEqual(0, records.count);
         try std.testing.expectEqual(contract.Send.not_sent, cancelled.send);
     }
 }
@@ -931,6 +935,46 @@ fn runMethod(engine: *http.Engine, url: []const u8, method: std.http.Method) htt
     return engine.run(.{ .consumer = .mcp, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, methodFetch, .{ url, method, &output });
 }
 
+fn expectFailureRecord(records: *const log.testing.Records, result: http.Result(http.Error!Reply), consumer: http.Consumer, phase: contract.Phase, cause: contract.Cause, origin: log.Origin) !void {
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"http.request_failed", .info, .{
+        .http_request = result.http_request,
+        .summary = .{ .consumer = @tagName(consumer), .phase = @tagName(phase), .status = null, .cause = @tagName(cause), .retried = false, .reused = false },
+        .send = @tagName(result.send),
+        .elapsed_ms = result.diagnostic.?.elapsed_ms,
+        .addresses = 1,
+        .attempted = 1,
+        .tls = 0,
+        .connect = @intFromBool(cause == .connect_failed),
+        .capped = 0,
+        .origin = @tagName(origin),
+    });
+}
+
+test "HTTP refused connection and malformed response each emit one failure" {
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var records: log.testing.Records = .{ .only = .@"http.request_failed" };
+    engine.log_sink = records.sink();
+    const refused = runMethod(&engine, "http://127.0.0.1:0/private-log-sentinel", .GET);
+    try std.testing.expectError(error.ConnectFailed, refused.outcome.completed);
+    try expectFailureRecord(&records, refused, .mcp, .connect, .connect_failed, .environment);
+
+    records.count = 0;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var answer: OneAnswer = .{ .listener = try address.listen(std.testing.io, .{}), .head = "NOT-HTTP private-log-sentinel\r\n\r\n", .pieces = &.{} };
+    defer answer.listener.deinit(std.testing.io);
+    var buffer: [96]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/private-log-sentinel", .{answer.listener.socket.address.getPort()});
+    const thread = try std.Thread.spawn(.{}, OneAnswer.run, .{&answer});
+    const malformed = runMethod(&engine, url, .GET);
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, null), answer.failure);
+    try std.testing.expectError(error.InvalidResponse, malformed.outcome.completed);
+    try expectFailureRecord(&records, malformed, .mcp, .head, .invalid_response, .external_service);
+}
+
 /// The pooled connection fails on its second request; later ones respond.
 fn dropSecond(connection: usize, request: usize) Pool.Action {
     return if (connection == 0 and request == 1) .drop else .respond;
@@ -1152,19 +1196,23 @@ test "HTTP keeps no connection for a one second Keep-Alive and none past its lif
 test "HTTP statistics count reuse per consumer and summaries carry no request data" {
     const pool = try Pool.create(.{ .connections = 3, .action = dropSecond });
     defer pool.destroy();
-    var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, std.testing.io);
-    defer engine.deinit();
     var url_buffer: [64]u8 = undefined;
     const url = pool.url(&url_buffer);
-    // New, then pooled but dropped and retried, then pooled again.
-    _ = try runMethod(&engine, url, .GET).outcome.completed;
-    _ = try runMethod(&engine, url, .GET).outcome.completed;
-    _ = try runMethod(&engine, url, .GET).outcome.completed;
-    // Another owner on the same origin, then retire it.
-    try std.testing.expect(!try runScoped(&engine, url, "secret-principal"));
-    engine.retire(.of(.mcp_server, "secret-principal"));
-    const stats = engine.stats();
+    var records: log.testing.Records = .{};
+    const stats = stats: {
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, std.testing.io);
+        defer engine.deinit();
+        engine.log_sink = records.sink();
+        // New, then pooled but dropped and retried, then pooled again.
+        _ = try runMethod(&engine, url, .GET).outcome.completed;
+        _ = try runMethod(&engine, url, .GET).outcome.completed;
+        _ = try runMethod(&engine, url, .GET).outcome.completed;
+        // Another owner on the same origin, then retire it.
+        try std.testing.expect(!try runScoped(&engine, url, "secret-principal"));
+        engine.retire(.of(.mcp_server, "secret-principal"));
+        break :stats engine.stats();
+    };
     const mcp = stats.consumers.get(.mcp);
     try std.testing.expectEqual(@as(u64, 4), mcp.requests);
     try std.testing.expectEqual(@as(u64, 2), mcp.reused);
@@ -1178,18 +1226,79 @@ test "HTTP statistics count reuse per consumer and summaries carry no request da
     try std.testing.expectEqual(@as(u64, 1), stats.retired);
     try std.testing.expectEqual(@as(u64, 0), stats.consumers.get(.metask).requests);
 
-    var buffer: [2048]u8 = undefined;
-    var writer: Io.Writer = .fixed(&buffer);
-    try http.writeSummary(&writer, &stats);
-    const summary = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(u8, summary, "http stats consumer=mcp requests=4 reused=2 retried=1 reuse_failed=1 new_connections=3 "));
-    try std.testing.expect(std.mem.indexOf(u8, summary, "probe_idle=2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, summary, "\nhttp stats retired=1\n") != null);
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"http.stats", .info, .{
+        .consumer = "mcp",
+        .requests = 4,
+        .reused = 2,
+        .reuse_failed = 1,
+        .retried = 1,
+        .new_connections = 3,
+        .expired = 0,
+        .evicted = 0,
+        .probe = .{ .idle = 2, .fin = 0, .rst = 0, .extra_data = 0, .unknown = 0 },
+        .connect_ms = expectedBuckets(mcp.connect_ms),
+        .head_ms_new = expectedBuckets(mcp.head_ms_new),
+        .head_ms_reused = expectedBuckets(mcp.head_ms_reused),
+    });
+    try records.expect(1, .@"http.connections_retired", .info, .{ .retired = 1 });
     var port: [8]u8 = undefined;
-    for ([_][]const u8{ url, "127.0.0.1", "/fixture", "secret-principal", try std.fmt.bufPrint(&port, ":{d}", .{pool.listener.socket.address.getPort()}) }) |forbidden|
-        try std.testing.expect(std.mem.indexOf(u8, summary, forbidden) == null);
-    // Only the active consumer gets a line.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, summary, "\n"));
+    for (records.entries[0..records.count]) |*entry| {
+        for ([_][]const u8{ url, "127.0.0.1", "/fixture", "secret-principal", try std.fmt.bufPrint(&port, ":{d}", .{pool.listener.socket.address.getPort()}) }) |forbidden|
+            try std.testing.expect(std.mem.indexOf(u8, entry.fields.json(), forbidden) == null);
+    }
+}
+
+fn expectedBuckets(histogram: http.Histogram) log.HttpLatency {
+    const b = histogram.buckets;
+    return .{ .le_50ms = b[0], .le_100ms = b[1], .le_250ms = b[2], .le_500ms = b[3], .le_1000ms = b[4], .le_2000ms = b[5], .le_5000ms = b[6], .over_5000ms = b[7] };
+}
+
+test "HTTP hourly reports include only new activity, with no repeated final report" {
+    const pool = try Pool.create(.{ .connections = 2 });
+    defer pool.destroy();
+    var records: log.testing.Records = .{};
+    {
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, std.testing.io);
+        defer engine.deinit();
+        engine.log_sink = records.sink();
+        var url_buffer: [64]u8 = undefined;
+        const url = pool.url(&url_buffer);
+        _ = try runMethod(&engine, url, .GET).outcome.completed;
+        try std.testing.expectEqual(0, records.count);
+        engine.retire(.public);
+        for (0..2) |index| {
+            engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = .awake });
+            _ = try runMethod(&engine, url, .GET).outcome.completed;
+            const cumulative = engine.stats().consumers.get(.mcp);
+            try std.testing.expectEqual(2 + index, cumulative.requests);
+            const first_period = index == 0;
+            const record_index: usize = if (first_period) 0 else 2;
+            try std.testing.expectEqual(index + 2, records.count);
+            const reused = @intFromBool(!first_period);
+            try records.expect(record_index, .@"http.stats", .info, .{
+                .consumer = "mcp",
+                .requests = @as(u64, if (first_period) 2 else 1),
+                .reused = reused,
+                .new_connections = @as(u64, if (first_period) 2 else 0),
+                .reuse_failed = 0,
+                .retried = 0,
+                .expired = 0,
+                .evicted = 0,
+                .probe = .{ .idle = reused, .fin = 0, .rst = 0, .extra_data = 0, .unknown = 0 },
+                .connect_ms = expectedBuckets(if (first_period) cumulative.connect_ms else .{}),
+                .head_ms_new = expectedBuckets(if (first_period) cumulative.head_ms_new else .{}),
+                .head_ms_reused = expectedBuckets(cumulative.head_ms_reused),
+            });
+            if (first_period) try records.expect(1, .@"http.connections_retired", .info, .{ .retired = 1 });
+            const fields = try std.json.parseFromSlice(struct { period_s: i64 }, std.testing.allocator, records.entries[record_index].fields.json(), .{ .ignore_unknown_fields = true });
+            defer fields.deinit();
+            try std.testing.expect(fields.value.period_s >= 3600);
+        }
+        engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = .awake });
+    }
+    try std.testing.expectEqual(3, records.count);
 }
 
 /// Backing allocator that records every release and whether any released
@@ -1390,12 +1499,15 @@ test "HTTP phased budget bounds the answer from its send, not from admission" {
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, std.testing.io);
     defer engine.deinit();
+    var records: log.testing.Records = .{ .only = .@"http.request_failed" };
+    engine.log_sink = records.sink();
     var url_buffer: [64]u8 = undefined;
     var output: [8]u8 = undefined;
     // The pause before the send is longer than the answer's whole budget.
     const result = phasedPost(&engine, pool.url(&url_buffer), .fromMilliseconds(200), .fromMilliseconds(300), &output);
     try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
     try std.testing.expectEqual(contract.Send.may_have_been_sent, result.send);
+    try expectFailureRecord(&records, result, .metask, .head, .deadline_exceeded, .unknown);
 }
 
 const HeldCall = struct {

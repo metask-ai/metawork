@@ -228,27 +228,59 @@ pub const Stats = struct {
     retired: u64 = 0,
 };
 
-/// One line per active consumer, then the retire count. Histogram buckets are
-/// written as `upper_bound_ms:count`, `inf` for the overflow bucket.
-pub fn writeSummary(writer: *Io.Writer, stats: *const Stats) Io.Writer.Error!void {
-    for (std.enums.values(Consumer)) |consumer| {
-        const value = stats.consumers.getPtrConst(consumer);
-        if (value.requests == 0) continue;
-        try writer.print("http stats consumer={s} requests={d} reused={d} retried={d} reuse_failed={d} new_connections={d} expired={d} evicted={d}", .{
-            @tagName(consumer), value.requests, value.reused, value.retried, value.reuse_failed, value.new_connections, value.expired, value.evicted,
-        });
-        for (std.enums.values(ProbeOutcome)) |outcome| try writer.print(" probe_{s}={d}", .{ @tagName(outcome), value.probe.get(outcome) });
-        inline for (.{ "connect_ms", "head_ms_new", "head_ms_reused" }) |name| {
-            try writer.print(" {s}=", .{name});
-            const histogram = @field(value, name);
-            for (histogram.buckets, 0..) |bucket, index| {
-                if (index != 0) try writer.writeByte(',');
-                if (index < Histogram.bounds_ms.len) try writer.print("{d}:{d}", .{ Histogram.bounds_ms[index], bucket }) else try writer.print("inf:{d}", .{bucket});
-            }
-        }
-        try writer.writeByte('\n');
+fn latencyBucketName(comptime index: usize) []const u8 {
+    const bounds = Histogram.bounds_ms;
+    return if (index < bounds.len) std.fmt.comptimePrint("le_{d}ms", .{bounds[index]}) else std.fmt.comptimePrint("over_{d}ms", .{bounds[bounds.len - 1]});
+}
+
+comptime {
+    const buckets = Histogram.bounds_ms.len + 1;
+    if (std.meta.fields(log.HttpLatency).len != buckets) @compileError("HTTP log latency bucket count changed");
+    for (std.meta.fields(log.HttpLatency), 0..) |field, i| {
+        if (!std.mem.eql(u8, field.name, latencyBucketName(i))) @compileError("HTTP log latency bounds changed");
     }
-    try writer.print("http stats retired={d}\n", .{stats.retired});
+    if (std.meta.fields(log.HttpProbeCounts).len != std.meta.fields(ProbeOutcome).len) @compileError("HTTP log probe count changed");
+    for (std.enums.values(ProbeOutcome)) |outcome| {
+        if (!@hasField(log.HttpProbeCounts, @tagName(outcome))) @compileError("missing HTTP log probe outcome");
+    }
+}
+
+fn latencyDelta(current: Histogram, previous: Histogram) log.HttpLatency {
+    var counts: log.HttpLatency = undefined;
+    inline for (0..current.buckets.len) |i|
+        @field(counts, latencyBucketName(i)) = current.buckets[i] - previous.buckets[i];
+    return counts;
+}
+
+fn recordConsumerStats(sink: log.Sink, consumer: Consumer, period_s: i64, current: *const ConsumerStats, previous: *const ConsumerStats) void {
+    if (std.meta.eql(current.*, previous.*)) return;
+    var probes: log.HttpProbeCounts = undefined;
+    inline for (std.enums.values(ProbeOutcome)) |outcome|
+        @field(probes, @tagName(outcome)) = current.probe.get(outcome) - previous.probe.get(outcome);
+
+    sink.record(.info, .@"http.stats", .{
+        .consumer = consumer,
+        .period_s = period_s,
+        .requests = current.requests - previous.requests,
+        .reused = current.reused - previous.reused,
+        .new_connections = current.new_connections - previous.new_connections,
+        .reuse_failed = current.reuse_failed - previous.reuse_failed,
+        .retried = current.retried - previous.retried,
+        .expired = current.expired - previous.expired,
+        .evicted = current.evicted - previous.evicted,
+        .probe = probes,
+        .connect_ms = latencyDelta(current.connect_ms, previous.connect_ms),
+        .head_ms_new = latencyDelta(current.head_ms_new, previous.head_ms_new),
+        .head_ms_reused = latencyDelta(current.head_ms_reused, previous.head_ms_reused),
+    });
+}
+
+fn recordCaRescanFailure(sink: log.Sink, consumer: Consumer, err: std.crypto.Certificate.Bundle.RescanError) void {
+    sink.record(.warn, .@"http.ca_rescan_failed", .{
+        .consumer = consumer,
+        .@"error" = err,
+        .origin = if (err == error.OutOfMemory) log.Origin.internal else log.Origin.environment,
+    });
 }
 
 /// Fixed capacity, with no waiting request queue. Each held MCP parent can admit
@@ -293,6 +325,7 @@ pub const Engine = struct {
     slots: [slot_count]Slot = undefined,
     log_sink: ?log.Sink = null,
     statistics: Stats = .{},
+    reported_stats: Stats = .{},
     reported: Io.Clock.Timestamp = undefined,
     unreported: bool = false,
 
@@ -498,20 +531,24 @@ pub const Engine = struct {
     }
 
     fn report(self: *Engine, final: bool) void {
-        const snapshot = snapshot: {
+        const sink = self.log_sink orelse return;
+        const previous, const current, const period_s = snapshot: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (!self.unreported) return;
-            if (!final and self.reported.untilNow(self.io).raw.toSeconds() < summary_seconds) return;
-            self.reported = .now(self.io, .awake);
+            const now: Io.Clock.Timestamp = .now(self.io, .awake);
+            const elapsed = self.reported.durationTo(now).raw.toSeconds();
+            if (!final and elapsed < summary_seconds) return;
+            const previous = self.reported_stats;
+            self.reported_stats = self.statistics;
+            self.reported = now;
             self.unreported = false;
-            break :snapshot self.statistics;
+            break :snapshot .{ previous, self.statistics, elapsed };
         };
-        var buffer: [4096]u8 = undefined;
-        var writer: Io.Writer = .fixed(&buffer);
-        writeSummary(&writer, &snapshot) catch {};
-        var lines = std.mem.tokenizeScalar(u8, writer.buffered(), '\n');
-        while (lines.next()) |line| std.log.scoped(.metawork).info("{s}", .{line});
+        for (std.enums.values(Consumer)) |consumer|
+            recordConsumerStats(sink, consumer, period_s, current.consumers.getPtrConst(consumer), previous.consumers.getPtrConst(consumer));
+        if (current.retired > previous.retired)
+            sink.record(.info, .@"http.connections_retired", .{ .period_s = period_s, .retired = current.retired - previous.retired });
     }
 
     /// Closes idle connections of this isolation now; one in use closes when
@@ -826,7 +863,7 @@ pub const Operation = struct {
             } else |err| {
                 if (err == error.Canceled) return self.fail(error.Cancelled);
                 if (slot.ca_scanned == null) return self.fail(error.TlsFailed);
-                std.log.scoped(.metawork).warn("http consumer={s} root certificate rescan failed; keeping the previous bundle", .{@tagName(self.control.consumer)});
+                if (self.engine.log_sink) |sink| recordCaRescanFailure(sink, self.control.consumer, err);
             }
         }
         client.now = now;
@@ -1335,6 +1372,37 @@ test "HTTP Keep-Alive timeout parsing keeps a one second margin under the defaul
         const head = try Client.Response.Head.parse(bytes);
         try std.testing.expectEqual(@as(i96, case.seconds * std.time.ns_per_s), idleLimit(&head).nanoseconds);
     }
+}
+
+test "HTTP failure origin covers every cause and timeout phase" {
+    const expected = std.EnumArray(contract.Cause, ?log.Origin).init(.{
+        .dns_failed = .environment,
+        .connect_failed = .environment,
+        .tls_failed = .environment,
+        .invalid_response = .external_service,
+        .response_too_large = .unknown,
+        .write_failed = .unknown,
+        .read_failed = .unknown,
+        .invalid_request = .internal,
+        .out_of_memory = .internal,
+        .resource_limit = .internal,
+        .cancelled = null,
+        .deadline_exceeded = .unknown,
+    });
+    for (std.enums.values(contract.Cause)) |cause| {
+        for (std.enums.values(contract.Phase)) |phase| {
+            const origin = if (cause == .deadline_exceeded and (phase == .connect or phase == .resolve)) log.Origin.environment else expected.get(cause);
+            try std.testing.expectEqual(origin, failureOrigin(cause, phase));
+        }
+    }
+}
+
+test "HTTP CA fallback logs only typed consumer, error and origin" {
+    var records: log.testing.Records = .{};
+    recordCaRescanFailure(records.sink(), .feedback, error.OutOfMemory);
+    recordCaRescanFailure(records.sink(), .update, error.AccessDenied);
+    try records.expect(0, .@"http.ca_rescan_failed", .warn, .{ .consumer = "feedback", .@"error" = "OutOfMemory", .origin = "internal" });
+    try records.expect(1, .@"http.ca_rescan_failed", .warn, .{ .consumer = "update", .@"error" = "AccessDenied", .origin = "environment" });
 }
 
 test {
