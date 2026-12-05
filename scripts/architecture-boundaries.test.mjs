@@ -4218,18 +4218,18 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
         (m) => m[1],
       );
       assert.deepEqual(names.sort(), fields[event].split(" ").sort(), event);
-      const checked = args
-        .replaceAll(
-          /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
-          "",
-        )
-        .replaceAll(
-          "log.OpaqueId.inboxRequest(self.work.send.request_key.slice())",
-          "",
+      if (event === "inbox.request_rejected")
+        assert.match(
+          args,
+          /\.client_request_key = if \(self\.work == \.send\) self\.work\.send\.log_id else null,/u,
         );
+      const checked = args.replaceAll(
+        /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
+        "",
+      );
       assert.doesNotMatch(
         checked,
-        /\.slice\(|\b(?:literal|RendererText|Version|RequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|authorization|url|report_json)\b/u,
+        /\.slice\(|\b(?:literal|RendererText|Version|RequestId|InboxRequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|request_key|authorization|url|report_json)\b/u,
         event,
       );
     }

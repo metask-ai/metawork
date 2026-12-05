@@ -276,6 +276,7 @@ const SendWork = struct {
     /// The JSON body, owned by the work.
     body: []u8,
     request_key: RequestKey,
+    log_id: log.InboxRequestId,
 };
 
 const PeopleWork = struct {
@@ -553,7 +554,7 @@ const Job = struct {
             .http_request = if (response) |r| r.http_request else null,
             .retry_after_s = if (response) |r| r.retry_after_s else null,
             .body_bytes = body_bytes,
-            .client_request_key = if (self.work == .send) log.OpaqueId.inboxRequest(self.work.send.request_key.slice()) else null,
+            .client_request_key = if (self.work == .send) self.work.send.log_id else null,
             .origin = @as(log.Origin, if (reason == .transport) .environment else .external_service),
         });
     }
@@ -1622,7 +1623,12 @@ pub const Coordinator = struct {
             respondSendState(target, .failed);
             return true;
         };
-        self.send = self.startJob(.{ .send = .{ .reply = target, .body = owned, .request_key = request_key } }) catch {
+        self.send = self.startJob(.{ .send = .{
+            .reply = target,
+            .body = owned,
+            .request_key = request_key,
+            .log_id = .generate(self.io),
+        } }) catch {
             self.allocator.free(owned);
             respondSendState(target, .failed);
             return true;
@@ -2886,6 +2892,7 @@ const TestTransport = struct {
     hold_first: std.atomic.Value(bool) = .init(false),
     send_status: ?u16 = 200,
     sends: usize = 0,
+    last_send_key: ?RequestKey = null,
     send_body: [256]u8 = undefined,
     send_body_len: usize = 0,
     /// The body of the last `POST /read`.
@@ -2932,6 +2939,7 @@ const TestTransport = struct {
             },
             .send => |post| send: {
                 self.sends += 1;
+                self.last_send_key = RequestKey.init(post.request_key orelse "");
                 self.send_body_len = @min(post.body.len, self.send_body.len);
                 @memcpy(self.send_body[0..self.send_body_len], post.body[0..self.send_body_len]);
                 break :send "{\"data\":{\"message\":{\"id\":\"s1\",\"at\":1795428969000,\"direction\":\"out\",\"from\":{\"id\":\"u-me\",\"name\":\"Me\"},\"text\":\"hi\",\"recipients\":[{\"id\":\"ann\",\"readAt\":null}]}}}";
@@ -3325,6 +3333,36 @@ test "inbox coordinator: a refused key stops everything until the user retries; 
     const finds = fixture.source.finds;
     _ = fixture.coordinator.retry(fixture.binding());
     try testing.expectEqual(finds + 1, fixture.source.finds);
+}
+
+test "inbox send 403 keeps the caller key on the wire and out of every log field" {
+    const caller_key = "11111111-2222-4333-8444-555555555555";
+    var records: log.testing.Records = .{};
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    fixture.init();
+    defer fixture.deinit();
+    fixture.coordinator.start(true);
+    fixture.settle();
+    fixture.coordinator.log_sink = records.sink();
+    fixture.management.runtime.log_sink = records.sink();
+    fixture.transport.send_status = 403;
+
+    var first_id: [36]u8 = undefined;
+    for (0..2) |i| {
+        try testing.expect(fixture.coordinator.sendMessage(fixture.capture.responder(), "s", .{ .binding = fixture.binding(), .request_id = i + 1, .peer = "ann", .text = "hi", .request_key = caller_key }));
+        fixture.settle();
+        try testing.expectEqualStrings(caller_key, fixture.transport.last_send_key.?.slice());
+        try testing.expect(std.mem.indexOf(u8, fixture.capture.last(), "\"state\":\"forbidden\"") != null);
+        try testing.expectEqual(i + 1, records.count);
+        const fields = records.entries[i].fields.json();
+        try testing.expect(std.mem.indexOf(u8, fields, caller_key) == null);
+        const parsed = try std.json.parseFromSlice(struct { client_request_key: []const u8 }, testing.allocator, fields, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const id = parsed.value.client_request_key;
+        try testing.expectEqual(36, id.len);
+        try records.expect(i, .@"inbox.request_rejected", .@"error", .{ .request = "send", .reason = "http_status", .http_status = 403, .origin = "external_service", .client_request_key = id });
+        if (i == 0) @memcpy(&first_id, id) else try testing.expect(!std.mem.eql(u8, &first_id, id));
+    }
 }
 
 test "inbox coordinator sends to the member id, shows the message at once, keeps it out of the mirror and syncs forward" {

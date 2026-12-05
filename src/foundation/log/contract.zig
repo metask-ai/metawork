@@ -233,19 +233,27 @@ fn lowerHex(value: []const u8) bool {
     return true;
 }
 
+/// A send attempt's diagnostic identity. Generate it independently of the
+/// caller's idempotency key, which is only for the service.
+pub const InboxRequestId = struct {
+    uuid: [16]u8,
+
+    pub fn generate(io: std.Io) InboxRequestId {
+        var id: InboxRequestId = undefined;
+        io.random(&id.uuid);
+        id.uuid[6] = (id.uuid[6] & 0x0f) | 0x40;
+        id.uuid[8] = (id.uuid[8] & 0x3f) | 0x80;
+        return id;
+    }
+
+    fn text(self: InboxRequestId) [36]u8 {
+        const hex = std.fmt.bytesToHex(self.uuid, .lower);
+        return (hex[0..8] ++ "-" ++ hex[8..12] ++ "-" ++ hex[12..16] ++ "-" ++ hex[16..20] ++ "-" ++ hex[20..32]).*;
+    }
+};
+
 pub const OpaqueId = struct {
     value: CheckedText,
-
-    pub fn inboxRequest(key: []const u8) ?OpaqueId {
-        // Renderer generates lowercase UUIDv4. The wire also accepts arbitrary
-        // idempotency keys, which are unsuitable for the support log.
-        if (key.len != 36 or key[14] != '4' or std.mem.indexOfScalar(u8, "89ab", key[19]) == null) return null;
-        for (key, 0..) |ch, i| switch (i) {
-            8, 13, 18, 23 => if (ch != '-') return null,
-            else => if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return null,
-        };
-        return .{ .value = .init(key) };
-    }
 
     pub fn mcpServer(id: []const u8) ?OpaqueId {
         const prefix = "mcp-";
@@ -456,6 +464,7 @@ pub const Fields = struct {
                     truncated.* = truncated.* or value.truncated;
                     return writeText(stream, value.value.bytes(), cap);
                 }
+                if (T == InboxRequestId) return writeText(stream, &value.text(), cap);
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
                 if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
@@ -695,11 +704,16 @@ test "failure origin is a closed set of JSON enum names" {
     try std.testing.expect(std.meta.stringToEnum(Origin, "other") == null);
 }
 
-test "inbox request IDs admit only the generated lowercase UUIDv4 shape" {
-    const key = "0b6f7c2e-7d1a-4c55-9f0e-2a4b6c8d0e1f";
-    try std.testing.expectEqualStrings(key, OpaqueId.inboxRequest(key).?.value.bytes());
-    for ([_][]const u8{ "private-log-sentinel", "sk-private", key[1..], key ++ "x", "0b6f7c2e-7d1a-1c55-9f0e-2a4b6c8d0e1f" }) |bad|
-        try std.testing.expect(OpaqueId.inboxRequest(bad) == null);
+test "generated inbox log IDs serialize as lowercase UUIDv4" {
+    const id = InboxRequestId.generate(std.testing.io);
+    const text = id.text();
+    for (text, 0..) |c, i| switch (i) {
+        8, 13, 18, 23 => try std.testing.expectEqual('-', c),
+        14 => try std.testing.expectEqual('4', c),
+        19 => try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", c) != null),
+        else => try std.testing.expect(lowerHex(&.{c})),
+    };
+    try std.testing.expectEqualStrings("{\"id\":\"" ++ text ++ "\"}", Fields.init(.{ .id = id }).json());
 }
 
 test "MCP server IDs require the owner prefix and twenty lowercase hex digits" {
