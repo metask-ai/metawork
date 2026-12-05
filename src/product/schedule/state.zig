@@ -194,7 +194,9 @@ pub const Deferral = struct {
 
     reason: Reason,
     since: u64,
-    warned: bool,
+    // A hold seen before its due point starts at that point and has no
+    // reported level until an attempt is actually deferred.
+    reported_level: ?log.Level = null,
 };
 
 pub const OccurrenceSource = enum {

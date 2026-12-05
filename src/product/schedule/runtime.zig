@@ -1400,15 +1400,14 @@ pub const Runtime = struct {
 
     fn recordDeferral(self: *Runtime, item: *state.Item, reason: state.Deferral.Reason, now_s: u64) void {
         const sink = self.log_sink orelse return;
-        const since = if (item.deferral) |previous| previous.since else now_s;
+        const previous = item.deferral orelse state.Deferral{ .reason = reason, .since = now_s };
+        // A manual attempt can be deferred before the pending timer point.
+        const since = if (previous.reported_level == null) @min(previous.since, now_s) else previous.since;
         const duration = now_s -| since;
-        const already_warned = if (item.deferral) |previous| previous.warned else false;
-        const warn = already_warned or duration > std.time.s_per_hour;
-        if (item.deferral) |previous| {
-            if (previous.reason == reason and previous.warned == warn) return;
-        }
-        item.deferral = .{ .reason = reason, .since = since, .warned = warn };
-        sink.record(if (warn) .warn else .info, .@"schedule.deferred", .{ .schedule_id = item.id, .admission = reason, .deferred_s = duration });
+        const level: log.Level = if (previous.reported_level == .warn or duration > std.time.s_per_hour) .warn else .info;
+        if (previous.reason == reason and previous.reported_level == level) return;
+        item.deferral = .{ .reason = reason, .since = since, .reported_level = level };
+        sink.record(level, .@"schedule.deferred", .{ .schedule_id = item.id, .admission = reason, .deferred_s = duration });
     }
 
     // Held definitions have no timer of their own. On an existing wake,
@@ -1417,13 +1416,23 @@ pub const Runtime = struct {
         if (self.log_sink == null) return;
         if (admission == .hold) {
             const now_s = self.timer.now() orelse return;
-            if (now_s < item.next_run_at_unix_seconds.?) return;
-            self.recordDeferral(item, admission.deferredReason().?, now_s);
+            const due = item.next_run_at_unix_seconds.?;
+            const reason = admission.deferredReason().?;
+            if (now_s < due) {
+                if (item.deferral == null or item.deferral.?.reported_level == null)
+                    item.deferral = .{ .reason = reason, .since = due };
+                return;
+            }
+            self.recordDeferral(item, reason, now_s);
             return;
         }
         const previous = item.deferral orelse return;
         if (previous.reason != .signed_out and previous.reason != .other_account) return;
         const now_s = self.timer.now() orelse return;
+        if (previous.reported_level == null and now_s <= previous.since) {
+            item.deferral = null;
+            return;
+        }
         if (admission.deferredReason()) |reason| {
             self.recordDeferral(item, reason, now_s);
         } else {
@@ -2059,6 +2068,71 @@ test "a hold that clears before the first due point is not a deferral" {
     try std.testing.expectEqual(2, records.count);
     try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .task_id = 42, .late_s = 0, .missed_points = 0 });
     try records.expect(1, .@"schedule.completed", .info, .{ .schedule_id = id });
+}
+
+test "a hold observed before the due point warns on the first overdue observation past one hour" {
+    var records: log.testing.Records = .{};
+    var effects: TestEffects = .{ .now = 100 };
+    var tasks: TestTasks = .{};
+    var admission: TestAdmission = .{ .value = .{ .hold = .signed_out } };
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const binding = admission.binding();
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), binding, redaction);
+    records.count = 0;
+    _ = runtime.setBackgroundAvailable(true, binding, redaction);
+    try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
+    try std.testing.expectEqual(0, records.count);
+
+    effects.now = 4000; // The plan was due at t=200 and is still signed out.
+    _ = runtime.reconcileNoFail(binding, redaction, tasks.effects());
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "signed_out", .deferred_s = 3800 });
+    effects.now = 4060;
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try std.testing.expectEqual(1, records.count);
+
+    effects.now = 4100;
+    admission.value = .{ .run = 1 };
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
+    try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
+    runtime.onTimer(binding, redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
+
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(1, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .task_id = 42, .late_s = 3900, .missed_points = 0 });
+    try records.expect(2, .@"schedule.completed", .info, .{ .schedule_id = id });
+}
+
+test "a new hold after a pre-due release starts at its own observation" {
+    var records: log.testing.Records = .{ .only = .@"schedule.deferred" };
+    var effects: TestEffects = .{ .now = 100 };
+    var admission: TestAdmission = .{ .value = .{ .hold = .signed_out } };
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .log_sink = records.sink(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const binding = admission.binding();
+    const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), binding, redaction);
+    _ = runtime.setBackgroundAvailable(true, binding, redaction);
+    effects.now = 150;
+    admission.value = .{ .run = 1 };
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try std.testing.expectEqual(0, records.count);
+    effects.now = 4000;
+    admission.value = .{ .hold = .signed_out };
+    _ = runtime.refreshAdmissionNoFail(binding, redaction);
+    try records.expect(0, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "signed_out", .deferred_s = 0 });
+    try std.testing.expectEqual(1, records.count);
 }
 
 test "capacity rejection has an occurrence and an attention event" {
