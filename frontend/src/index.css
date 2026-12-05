@@ -3123,15 +3123,6 @@ button.run-process-header:hover {
   animation: ai-activity-pulse 1.5s ease-in-out infinite;
 }
 
-.run-process-group[data-active="true"] .run-process-mark {
-  width: 10px;
-  height: 10px;
-  background: transparent;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  animation: task-signal-spin 1s linear infinite;
-}
-
 .run-process-heading {
   display: flex;
   min-width: 0;
@@ -3161,22 +3152,6 @@ button.run-process-header:hover {
   font-size: var(--text-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.run-process-chevron {
-  display: inline-flex;
-  color: var(--ui-content-muted);
-}
-
-.run-process-chevron svg {
-  transition: transform 140ms ease;
-}
-
-.run-process[data-expanded="true"]
-  > .run-process-header
-  .run-process-chevron
-  svg {
-  transform: rotate(180deg);
 }
 
 .run-process-body {
@@ -3308,6 +3283,12 @@ button.run-process-tool:hover {
   gap: 8px;
   font-size: var(--text-micro);
   white-space: nowrap;
+}
+
+.run-process-tool-failure {
+  max-width: min(36ch, 30vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .run-process-tool-chevron {
@@ -7908,12 +7889,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 @media (prefers-reduced-motion: reduce) {
   .ai-activity-mark,
-  .run-process-group[data-active="true"] .run-process-mark,
   .run-process-mark {
     animation: none;
   }
 
-  .run-process-chevron svg,
   .task-panel-change-chevron svg {
     transition: none;
   }

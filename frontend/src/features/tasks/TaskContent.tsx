@@ -1745,13 +1745,13 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
-  const segments = run.process.segments;
-  let current: RunView["process"]["segments"][number] | undefined;
-  let lastToolGroup: typeof current;
-  for (const segment of segments) {
-    if (segment.runningCount) current = segment;
-    if (segment.firstTool) lastToolGroup = segment;
+  let runningTool: RunView["process"]["segments"][number]["running"] = null;
+  for (const segment of run.process.segments) {
+    if (segment.running) runningTool = segment.running;
   }
+  const hasNarration =
+    run.output.commentary.some((text) => text.trim().length > 0) ||
+    run.output.provisional.trim().length > 0;
   const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
@@ -1760,12 +1760,14 @@ const RunExchange = memo(function RunExchange({
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
-      {presentation.active && (!current || !synchronized || requestingStop) && (
+      {presentation.active && (
         <RunStage
           presentation={presentation}
           synchronized={synchronized}
           requestingStop={requestingStop}
           reviewingPermission={reviewingPermission}
+          hasNarration={hasNarration}
+          runningTool={runningTool}
         />
       )}
       {!responseInfoAt && outputsEntry}
@@ -1904,19 +1906,11 @@ const RunExchange = memo(function RunExchange({
     }
     if (entry.kind === "group") {
       const { segment } = entry;
-      const groupKey =
-        stopped && segment === lastToolGroup
-          ? entry.identity + ":terminal"
-          : entry.identity;
-      const open =
-        processDisclosure.get(disclosureKey + ":" + groupKey) ??
-        (stopped && segment === lastToolGroup);
+      if (presentation.active && !segment.failed) return null;
       return (
         <RunProcess
           key={entry.identity}
           segment={segment}
-          current={current === segment}
-          synchronized={synchronized}
           terminal={!presentation.active}
           toolSource={{
             loader: loadRunTools,
@@ -1926,8 +1920,6 @@ const RunExchange = memo(function RunExchange({
             securityEpoch,
             revision: run.process.revision,
           }}
-          expanded={open}
-          onExpandedChange={(value) => toggle(groupKey, value)}
           fileChanges={fileChangesEnabled ? run.fileChanges : null}
           expandedToolIds={expandedToolIds}
           onToolExpandedChange={setToolExpanded}
