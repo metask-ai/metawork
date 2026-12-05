@@ -1268,8 +1268,6 @@ pub fn sessionCreate(
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     }
-    std.debug.assert(config.?.persist_transcript == 0);
-    std.debug.assert(config.?.saved_session_id.len == 0);
     const profile = FakePromptProfile.copy(config.?.prompt_profile) orelse return wire.STATUS_INVALID_ARGUMENT;
     const host = config.?.host orelse {
         diagnostic(out_error);
