@@ -34,7 +34,6 @@ const Parts = struct {
     index: std.StringHashMapUnmanaged(std.zip.Iterator.Entry) = .empty,
     compressed_left: u64 = 100_000_000,
     bytes_left: u64 = 64 * 1024 * 1024,
-    xml_budget: usize = 300_000,
 
     fn indexDirectory(p: *Parts) !void {
         var iter = p.directory;
@@ -54,7 +53,7 @@ const Parts = struct {
             slot.value_ptr.* = entry;
         }
     }
-    fn bytes(p: *Parts, name: []const u8) ![]const u8 {
+    fn open(p: *Parts, name: []const u8) !std.zip.Iterator.Entry {
         if (p.cancel.load(.acquire)) return error.Cancelled;
         const entry = p.index.get(try std.ascii.allocLowerString(p.a, name)) orelse return error.InvalidDocument;
         const limit = 16 * 1024 * 1024;
@@ -62,12 +61,58 @@ const Parts = struct {
         p.compressed_left -= entry.compressed_size;
         p.bytes_left -= entry.uncompressed_size;
         try p.reader.seekTo(try output.officeEntryData(p.reader, entry, name, p.directory.cd_zip_offset));
-        const data = try output.readOfficeXml(p.a, &p.reader.interface, entry);
-        if (data.len != entry.uncompressed_size or std.hash.Crc32.hash(data) != entry.crc32) return error.InvalidDocument;
-        return data;
+        return entry;
     }
-    fn nodes(p: *Parts, path: []const u8) ![]xml.Node {
-        return xml.parse(p.a, try p.bytes(path), &p.xml_budget, p.cancel);
+
+    fn stream(p: *Parts, name: []const u8, sink: anytype) !void {
+        const entry = try p.open(name);
+        var limited_buf: [4096]u8 = undefined;
+        var source = p.reader.interface.limited(.limited64(entry.compressed_size), &limited_buf);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var decoder: std.compress.flate.Decompress = .init(&source.interface, .raw, &window);
+        const input = switch (entry.compression_method) {
+            .store => &source.interface,
+            .deflate => &decoder.reader,
+            else => return error.InvalidDocument,
+        };
+        var remaining = entry.uncompressed_size;
+        var crc = std.hash.Crc32.init();
+        var buf: [16384]u8 = undefined;
+        // Even after the visitor has its page, verify the ZIP member's length
+        // and CRC. Only decompression continues, no more XML callbacks run.
+        while (remaining > 0) {
+            if (p.cancel.load(.acquire)) return error.Cancelled;
+            const chunk = buf[0..@min(buf.len, remaining)];
+            try input.readSliceAll(chunk);
+            remaining -= chunk.len;
+            crc.update(chunk);
+            try sink.feed(chunk, false);
+        }
+        _ = input.takeByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                if (crc.final() != entry.crc32) return error.InvalidDocument;
+                return sink.feed("", true);
+            },
+            else => return err,
+        };
+        return error.InvalidDocument;
+    }
+    fn bytes(p: *Parts, name: []const u8) ![]const u8 {
+        const Collector = struct {
+            a: Allocator,
+            data: std.ArrayList(u8) = .empty,
+            fn feed(c: *@This(), chunk: []const u8, _: bool) !void {
+                try c.data.appendSlice(c.a, chunk);
+            }
+        };
+        var c: Collector = .{ .a = p.a };
+        try p.stream(name, &c);
+        return c.data.items;
+    }
+    fn visit(p: *Parts, path: []const u8, ns: xml.Ns, root: []const u8, visitor: anytype) !void {
+        var parser = try xml.Stream(@TypeOf(visitor.*)).init(visitor, .{ .ns = ns, .local = root });
+        defer parser.deinit();
+        try p.stream(path, &parser);
     }
 };
 fn packagePath(path: []const u8) !void {
@@ -97,152 +142,45 @@ fn resolvePart(a: Allocator, source: []const u8, target: []const u8) ![]const u8
 }
 const Relation = struct { kind: []const u8, target: []const u8 };
 const Relations = std.StringHashMapUnmanaged(Relation);
-fn relations(p: *Parts, source: []const u8) !Relations {
-    const start = if (std.mem.lastIndexOfScalar(u8, source, '/')) |i| i + 1 else 0;
-    const path = try std.fmt.allocPrint(p.a, "{s}_rels/{s}.rels", .{ source[0..start], source[start..] });
-    const nodes = try p.nodes(path);
-    if (!nodes[0].is(.package_rel, "Relationships")) return error.InvalidDocument;
-    var rels: Relations = .empty;
-    for (nodes) |n| {
-        if (n.parent != 0 or !n.is(.package_rel, "Relationship")) continue;
-        const kind = n.attr(.none, "Type") orelse return error.InvalidDocument;
+const RelationReader = struct {
+    a: Allocator,
+    source: []const u8,
+    rels: Relations = .empty,
+
+    pub fn start(self: *@This(), el: xml.Element, depth: usize) !void {
+        if (depth != 2 or !el.name.is(.package_rel, "Relationship")) return;
+        const kind = el.attr(.none, "Type") orelse return error.InvalidDocument;
         const local = for ([_][]const u8{
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
             "http://purl.oclc.org/ooxml/officeDocument/relationships/",
         }) |prefix| {
             if (std.mem.startsWith(u8, kind, prefix)) break kind[prefix.len..];
-        } else continue;
-        if (!eq(u8, n.attr(.none, "TargetMode") orelse "Internal", "Internal")) continue;
-        if (!eq(u8, local, "worksheet") and !eq(u8, local, "chartsheet") and !eq(u8, local, "slide") and !eq(u8, local, "sharedStrings")) continue;
-        const slot = try rels.getOrPut(p.a, n.attr(.none, "Id") orelse return error.InvalidDocument);
-        if (slot.found_existing) return error.InvalidDocument;
-        slot.value_ptr.* = .{ .kind = local, .target = try resolvePart(p.a, source, n.attr(.none, "Target") orelse return error.InvalidDocument) };
+        } else return;
+        if (!eq(u8, el.attr(.none, "TargetMode") orelse "Internal", "Internal")) return;
+        if (!eq(u8, local, "worksheet") and !eq(u8, local, "chartsheet") and !eq(u8, local, "slide") and !eq(u8, local, "sharedStrings")) return;
+        const key = el.attr(.none, "Id") orelse return error.InvalidDocument;
+        if (self.rels.contains(key)) return error.InvalidDocument;
+        try self.rels.put(self.a, try self.a.dupe(u8, key), .{ .kind = try self.a.dupe(u8, local), .target = try resolvePart(self.a, self.source, el.attr(.none, "Target") orelse return error.InvalidDocument) });
     }
-    return rels;
-}
-fn targetOf(rels: Relations, node: xml.Node, kind: []const u8) ![]const u8 {
-    const r = rels.get(node.attr(.rel, "id") orelse return error.InvalidDocument) orelse return error.InvalidDocument;
-    if (!eq(u8, r.kind, kind)) return error.InvalidDocument;
-    return r.target;
-}
-fn textOf(a: Allocator, nodes: []const xml.Node, index: usize, ns: xml.Ns) ![]const u8 {
-    var value: std.ArrayList(u8) = .empty;
-    var i = index + 1;
-    while (i < nodes[index].end) : (i += 1) {
-        const n = nodes[i];
-        // Phonetic runs annotate the cell's display string.
-        if (n.is(.sheet, "rPh") or n.is(.word, "del") or n.is(ns, "p") or n.is(.sheet, "c") or n.is(.sheet, "si")) {
-            i = n.end - 1;
-            continue;
-        }
-        if (n.is(ns, "t")) try value.appendSlice(a, n.text.items) else if (n.is(ns, "tab")) try value.append(a, '\t') else if (n.is(ns, "br") or n.is(ns, "cr")) try value.append(a, '\n');
+};
+
+const Listing = struct {
+    a: Allocator,
+    slides: bool,
+    rels: Relations,
+    parts: std.ArrayList(struct { path: []const u8, name: []const u8 }) = .empty,
+
+    pub fn start(self: *@This(), el: xml.Element, _: usize) !void {
+        if (!(if (self.slides) el.name.is(.presentation, "sldId") else el.name.is(.sheet, "sheet"))) return;
+        const rel = self.rels.get(el.attr(.rel, "id") orelse return error.InvalidDocument) orelse return error.InvalidDocument;
+        if (!self.slides and eq(u8, rel.kind, "chartsheet")) return;
+        if (!eq(u8, rel.kind, if (self.slides) "slide" else "worksheet")) return error.InvalidDocument;
+        const name = if (self.slides) "" else el.attr(.none, "name") orelse return error.InvalidDocument;
+        if (name.len > 256) return error.InvalidDocument;
+        try self.parts.append(self.a, .{ .path = rel.target, .name = try self.a.dupe(u8, name) });
     }
-    return value.items;
-}
-fn paragraphs(p: *Parts, nodes: []const xml.Node, slide: ?usize, page: *Page) !void {
-    const ns: xml.Ns = if (slide != null) .drawing else .word;
-    // Each nested table keeps its own row and column position.
-    const Table = struct { id: usize, end: usize, row: usize = 0, column: usize = 0, cell_end: usize = 0 };
-    var tables: [64]Table = undefined;
-    var depth: usize = 0;
-    var table_count: usize = 0;
-    var shape: usize = 0;
-    var paragraph: usize = 0;
-    for (nodes, 0..) |n, i| {
-        if (page.next != null) return;
-        if (p.cancel.load(.acquire)) return error.Cancelled;
-        while (depth > 0 and tables[depth - 1].end <= i) depth -= 1;
-        if (n.is(.presentation, "sp") or n.is(.presentation, "graphicFrame")) shape += 1;
-        if (n.is(ns, "tbl")) {
-            table_count += 1;
-            if (depth == tables.len) return error.SizeLimit;
-            tables[depth] = .{ .id = table_count, .end = n.end };
-            depth += 1;
-        }
-        const table = if (depth > 0) &tables[depth - 1] else null;
-        if (table) |t| {
-            if (n.is(ns, "tr")) {
-                t.row += 1;
-                t.column = 0;
-            }
-            if (n.is(ns, "tc")) {
-                t.column += 1;
-                t.cell_end = n.end;
-            }
-        }
-        if (!n.is(ns, "p")) continue;
-        paragraph += 1;
-        const cell = table != null and i < table.?.cell_end;
-        try page.add(.{
-            .kind = if (cell) .table_paragraph else if (slide != null) .slide_paragraph else .paragraph,
-            .text = try textOf(p.a, nodes, i, ns),
-            .paragraph = paragraph,
-            .table = if (cell) table.?.id else null,
-            .row = if (cell) table.?.row else null,
-            .column = if (cell) table.?.column else null,
-            .slide = slide,
-            .shape = if (slide != null) shape else null,
-        });
-    }
-}
-fn worksheet(p: *Parts, nodes: []const xml.Node, sheet: []const u8, strings: []const []const u8, page: *Page) !void {
-    if (!nodes[0].is(.sheet, "worksheet")) return error.InvalidDocument;
-    var row: u32 = 0;
-    var column: u32 = 0;
-    for (nodes, 0..) |n, i| {
-        if (page.next != null) return;
-        if (p.cancel.load(.acquire)) return error.Cancelled;
-        const parent = nodes[n.parent orelse continue];
-        if (n.is(.sheet, "row") and parent.is(.sheet, "sheetData")) {
-            row = if (n.attr(.none, "r")) |r| try std.fmt.parseUnsigned(u32, r, 10) else row + 1;
-            if (row == 0 or row > 1048576) return error.InvalidDocument;
-            column = 0;
-        }
-        if (!n.is(.sheet, "c") or !parent.is(.sheet, "row")) continue;
-        // Both row and cell references are optional in SpreadsheetML.
-        const address = if (n.attr(.none, "r")) |address| explicit: {
-            if (address.len > 10) return error.InvalidDocument;
-            column = 0;
-            var i_letter: usize = 0;
-            while (i_letter < address.len and std.ascii.isUpper(address[i_letter])) : (i_letter += 1) {
-                column = column * 26 + address[i_letter] - 'A' + 1;
-                if (column > 16384) return error.InvalidDocument;
-            }
-            if (column == 0 or try std.fmt.parseUnsigned(u32, address[i_letter..], 10) != row) return error.InvalidDocument;
-            break :explicit address;
-        } else implicit: {
-            column += 1;
-            if (column > 16384 or row == 0) return error.InvalidDocument;
-            var letters: [3]u8 = undefined;
-            var pos = letters.len;
-            var c = column;
-            while (c != 0) {
-                pos -= 1;
-                letters[pos] = 'A' + @as(u8, @intCast((c - 1) % 26));
-                c = (c - 1) / 26;
-            }
-            break :implicit try std.fmt.allocPrint(p.a, "{s}{d}", .{ letters[pos..], row });
-        };
-        const t = n.attr(.none, "t") orelse "n";
-        if (t.len > 32) return error.InvalidDocument;
-        var formula: ?[]const u8 = null;
-        var value: ?[]const u8 = null;
-        for (nodes[i + 1 .. n.end]) |child| {
-            if (child.parent != i) continue;
-            if (child.is(.sheet, "f")) formula = child.text.items;
-            if (child.is(.sheet, "v")) value = child.text.items;
-        }
-        if (eq(u8, t, "inlineStr")) value = try textOf(p.a, nodes, i, .sheet);
-        if (eq(u8, t, "s")) {
-            const id = try std.fmt.parseUnsigned(usize, value orelse return error.InvalidDocument, 10);
-            if (id >= strings.len) return error.InvalidDocument;
-            value = strings[id];
-        }
-        if (formula != null and value != null and value.?.len == 0 and !eq(u8, t, "str")) value = null;
-        if (formula) |f| try page.add(.{ .kind = .formula, .sheet = sheet, .address = address, .text = f, .hasCachedValue = value != null });
-        if (value != null or formula == null) try page.add(.{ .kind = if (formula != null) .cached_value else .cell, .sheet = sheet, .address = address, .text = value orelse "", .valueType = t });
-    }
-}
+};
+
 fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) ![]u8 {
     if (!args.valid()) return error.InvalidArguments;
     if (cancel.load(.acquire)) return error.Cancelled;
@@ -262,41 +200,35 @@ fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Argum
     const main = try output.officeMainPart(try parts.bytes("_rels/.rels"));
     const content_type = try output.officeContentType(try parts.bytes("[Content_Types].xml"), main);
     if (!eq(u8, content_type, kind.contentType())) return error.UnsupportedFormat;
-    const nodes = try parts.nodes(main);
+    const paras = @import("paragraphs.zig");
+    const sheets = @import("worksheet.zig");
     switch (kind) {
         .word => {
-            if (!nodes[0].is(.word, "document")) return error.InvalidDocument;
-            try paragraphs(&parts, nodes, null, &page);
+            var body = paras.Paragraphs.init(a, &page, null);
+            try parts.visit(main, .word, "document", &body);
         },
         .powerpoint, .excel => {
             const slides = kind == .powerpoint;
-            if (!(if (slides) nodes[0].is(.presentation, "presentation") else nodes[0].is(.sheet, "workbook"))) return error.InvalidDocument;
-            const rels = try relations(&parts, main);
-            var strings: std.ArrayList([]const u8) = .empty;
+            const start = if (std.mem.lastIndexOfScalar(u8, main, '/')) |i| i + 1 else 0;
+            var rels: RelationReader = .{ .a = a, .source = main };
+            try parts.visit(try std.fmt.allocPrint(a, "{s}_rels/{s}.rels", .{ main[0..start], main[start..] }), .package_rel, "Relationships", &rels);
+            var listing: Listing = .{ .a = a, .slides = slides, .rels = rels.rels };
+            try parts.visit(main, if (slides) .presentation else .sheet, if (slides) "presentation" else "workbook", &listing);
+            var strings: sheets.Strings = .{ .a = a };
             if (!slides) {
-                var it = rels.valueIterator();
+                var it = rels.rels.valueIterator();
                 while (it.next()) |r| if (eq(u8, r.kind, "sharedStrings")) {
-                    const shared = try parts.nodes(r.target);
-                    if (!shared[0].is(.sheet, "sst")) return error.InvalidDocument;
-                    for (shared, 0..) |n, i| if (n.is(.sheet, "si")) try strings.append(a, try textOf(a, shared, i, .sheet));
+                    try parts.visit(r.target, .sheet, "sst", &strings);
                 };
             }
-            var slide: usize = 0;
-            for (nodes) |n| {
+            for (listing.parts.items, 0..) |part, i| {
                 if (page.next != null) break;
-                if (slides and n.is(.presentation, "sldId")) {
-                    slide += 1;
-                    const content = try parts.nodes(try targetOf(rels, n, "slide"));
-                    if (!content[0].is(.presentation, "sld")) return error.InvalidDocument;
-                    try paragraphs(&parts, content, slide, &page);
-                }
-                if (!slides and n.is(.sheet, "sheet")) {
-                    const name = n.attr(.none, "name") orelse return error.InvalidDocument;
-                    if (name.len > 256) return error.InvalidDocument;
-                    const r = rels.get(n.attr(.rel, "id") orelse return error.InvalidDocument) orelse return error.InvalidDocument;
-                    if (eq(u8, r.kind, "chartsheet")) continue;
-                    if (!eq(u8, r.kind, "worksheet")) return error.InvalidDocument;
-                    try worksheet(&parts, try parts.nodes(r.target), name, strings.items, &page);
+                if (slides) {
+                    var body = paras.Paragraphs.init(a, &page, i + 1);
+                    try parts.visit(part.path, .presentation, "sld", &body);
+                } else {
+                    var sheet: sheets.Worksheet = .{ .a = a, .page = &page, .sheet = part.name, .strings = &strings };
+                    try parts.visit(part.path, .sheet, "worksheet", &sheet);
                 }
             }
         },
@@ -315,4 +247,64 @@ fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Argum
     const response = try std.fmt.allocPrint(allocator, "{{\"status\":\"ok\",\"format\":\"{s}\",\"items\":{s},\"nextCursor\":{s},\"warnings\":[\"Text and stored values only; images and embedded objects are omitted.\"]}}", .{ format, items, if (next) |token| try std.json.Stringify.valueAlloc(a, @as([]const u8, &token), .{}) else "null" });
     std.debug.assert(response.len <= 32768);
     return response;
+}
+
+fn fixtures() !std.Io.Dir {
+    const path = try std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_READ_OFFICE_FIXTURES");
+    defer std.testing.allocator.free(path);
+    return std.Io.Dir.openDirAbsolute(std.testing.io, path, .{});
+}
+
+const TestPage = struct {
+    items: []const struct { address: []const u8, text: []const u8 },
+    nextCursor: ?[]const u8,
+};
+
+fn expectCells(a: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cells: []const [2][]const u8) !?[]const u8 {
+    const result = read(std.testing.io, a, file, args, key, &.init(false));
+    try std.testing.expect(result == .page);
+    const page = try std.json.parseFromSliceLeaky(TestPage, a, result.page, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(cells.len, page.items.len);
+    for (cells, page.items) |expected, item| {
+        try std.testing.expectEqualStrings(expected[0], item.address);
+        try std.testing.expectEqualStrings(expected[1], item.text);
+    }
+    return page.nextCursor;
+}
+
+test "ReadOffice reads a dense 5000 by 20 worksheet before and after the cursor" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var dir = try fixtures();
+    defer dir.close(io);
+    const file = try dir.openFile(io, "dense.xlsx", .{});
+    defer file.close(io);
+    const key: [32]u8 = @splat(19);
+    var args: tool.Arguments = .{ .path = "dense.xlsx", .limit = 2 };
+    try std.testing.expect(try expectCells(arena.allocator(), file, args, key, &.{
+        .{ "A1", "text-A1" }, .{ "B1", "102" },
+    }) != null);
+    // Seed the penultimate page to keep this regression linear in sheet size.
+    // The actual reader issues the cursor used to reach the last page.
+    const near_end = pages.Cursor.init(key, args.path, try file.stat(io)).encode(.{ .item = 99996 });
+    args.cursor = &near_end;
+    args.cursor = (try expectCells(arena.allocator(), file, args, key, &.{
+        .{ "Q5000", "text-Q5000" }, .{ "R5000", "500018" },
+    })) orelse return error.MissingCursor;
+    try std.testing.expect(try expectCells(arena.allocator(), file, args, key, &.{
+        .{ "S5000", "text-S5000" }, .{ "T5000", "500020" },
+    }) == null);
+}
+
+test "ReadOffice enforces per-part and aggregate decompressed byte limits" {
+    const io = std.testing.io;
+    var dir = try fixtures();
+    defer dir.close(io);
+    for ([_][]const u8{ "over-part-limit.xlsx", "over-total-limit.xlsx" }) |name| {
+        const file = try dir.openFile(io, name, .{});
+        defer file.close(io);
+        const result = read(io, std.testing.allocator, file, .{ .path = name }, @splat(17), &.init(false));
+        try std.testing.expectEqual(tool.Failure.size_limit, result.failed);
+    }
 }

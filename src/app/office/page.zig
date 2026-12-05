@@ -65,13 +65,17 @@ pub const Page = struct {
     pub fn add(p: *Page, item: Item) !void {
         const id = p.ordinal;
         p.ordinal += 1;
-        if (id < p.start.item or p.next != null) return;
+        try p.addAt(id, item);
+    }
+    pub fn addAt(p: *Page, id: u32, item: Item) !void {
+        if (id < p.start.item) return;
+        if (p.next != null) return error.PageFull;
         var offset: usize = if (id == p.start.item) p.start.offset else 0;
         if (offset > item.text.len) return error.InvalidCursor;
         while (true) {
             if (p.items.items.len >= p.limit) {
                 p.next = .{ .item = id, .offset = @intCast(offset) };
-                return;
+                return error.PageFull;
             }
             // Even control characters escaped to six bytes fit in one page.
             var end = @min(item.text.len, offset + 4096);
@@ -84,9 +88,12 @@ pub const Page = struct {
             if (p.bytes + size.len + 1 > 31 * 1024) {
                 if (p.items.items.len == 0) return error.SizeLimit;
                 p.next = .{ .item = id, .offset = @intCast(offset) };
-                return;
+                return error.PageFull;
             }
             p.bytes += size.len + 1;
+            part.text = try p.allocator.dupe(u8, part.text);
+            if (part.address) |v| part.address = try p.allocator.dupe(u8, v);
+            if (part.valueType) |v| part.valueType = try p.allocator.dupe(u8, v);
             try p.items.append(p.allocator, part);
             if (end == item.text.len) return;
             offset = end;

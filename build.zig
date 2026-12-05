@@ -1564,7 +1564,15 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const tests = b.addTest(.{ .name = "metawork-generate-image", .root_module = cases });
     const run = b.addRunArtifact(tests);
     b.step("test-generate-image", "Run canonical Core image tool and real HTTP lifecycle tests").dependOn(&run.step);
-    b.step("test-read-office", "Read three paginated OOXML attachments through Product and canonical Core").dependOn(&b.addRunArtifact(b.addTest(.{
+    const read_step = b.step("test-read-office", "Verify native Office extraction and paginated attachment reads");
+    const reader_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-office-reader",
+        .root_module = existingImport(modules.app, "office_reader"),
+    }));
+    reader_tests.setEnvironmentVariable("METAWORK_READ_OFFICE_FIXTURES", b.pathFromRoot("tests/fixtures/office/read"));
+    read_step.dependOn(&reader_tests.step);
+    run.step.dependOn(&reader_tests.step);
+    read_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-read-office",
         .root_module = cases,
         .filters = &.{"ReadOffice"},
