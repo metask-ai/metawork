@@ -141,6 +141,7 @@ test("Recovery-required details skip moving files and keep exact Retry and keybo
     true,
   );
   snapshot.revision = "51";
+  snapshot.capabilities.managementSkillVersion = "51";
   await act(async () =>
     retries[0].resolve({
       accepted: false,
@@ -265,6 +266,7 @@ test("Skill details keep enablement and uninstall in the footer and move file ac
     "setSkillEnabled",
     async () => {
       snapshot.revision = "50";
+      snapshot.capabilities.managementSkillVersion = "50";
       snapshot.skillManagement.assets = [
         {
           ...asset,
@@ -690,6 +692,7 @@ test("Import uses the personal scope, retains busy confirmation and shows Host v
   );
   assert.deepEqual(commits[1].args, commits[0].args);
   snapshot.revision = "50";
+  snapshot.capabilities.managementSkillVersion = "50";
   snapshot.skillManagement.importOperation = importOperation(
     prepared,
     "pending_verification",

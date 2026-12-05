@@ -26,7 +26,7 @@ export function useSkillScope(
   reader: SkillReader,
   generation: string,
   securityEpoch: string,
-  revision: string,
+  scopeVersion: string,
   active: boolean,
   workspace?: WorkspaceView,
 ) {
@@ -48,6 +48,7 @@ export function useSkillScope(
   const [result, setResult] = useState<{
     audience: typeof audience;
     view: SkillScopeView | null;
+    error: string | null;
   } | null>(null);
   // Re-read redacted fields on a security epoch change while the surface
   // continues to consume the same catalog and its revision pair.
@@ -75,10 +76,22 @@ export function useSkillScope(
       while (attached && dirty) {
         dirty = false;
         readEpoch.current = securityEpoch;
-        const view = await client
-          .readSkillScope(generation, securityEpoch, reader, target)
-          .catch(() => null);
-        if (attached) setResult({ audience, view });
+        try {
+          const view = await client.readSkillScope(
+            generation,
+            securityEpoch,
+            reader,
+            target,
+          );
+          if (attached) setResult({ audience, view, error: null });
+        } catch (cause) {
+          if (attached)
+            setResult({
+              audience,
+              view: null,
+              error: cause instanceof Error ? cause.message : String(cause),
+            });
+        }
       }
       reading = false;
     }
@@ -92,10 +105,12 @@ export function useSkillScope(
   }, [client, reader, audience]);
   useEffect(() => {
     refresh.current?.();
-  }, [client, reader, audience, revision]);
+  }, [client, reader, audience, scopeVersion]);
   const current = result?.audience === audience ? result : null;
   return {
     target,
+    error: current?.error,
+    retry: () => refresh.current?.(),
     view: current?.view ?? null,
     catalog:
       current?.view?.catalog ??

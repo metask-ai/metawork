@@ -12,8 +12,11 @@ export const zhCN: Record<MessageId, string> = {
   "task.change_project": "更改项目",
   "task.project_change_failed": "未能更改所属项目，请刷新后重试。",
   "task.draft_preserved": "原项目的草稿已保留，当前显示目标项目的草稿。",
+  "workspace.search": "搜索工作目录",
+  "workspace.show_all": "展开全部目录",
+  "workspace.no_matches": "没有匹配的目录",
   "workspace.directory_capacity":
-    "已达到工作目录数量上限。请选择已登记的目录。",
+    "添加此目录会超出目录列表的字节上限。请选择已登记的目录。",
   "run.input_history_loading": "正在读取输入历史…",
   "run.input_history_failed": "未能读取输入历史，按 ↑ 重试。",
   "mutation.reason.schedule_persistence_unavailable":
@@ -850,6 +853,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.reimport": "重新导入",
   "skills.export": "导出",
   "skills.uninstall": "卸载",
+  "skills.read_failed": "读取 Skill 失败。",
   "skills.retry": "重试",
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",

@@ -15,8 +15,11 @@ export const enUS = {
     "Could not change the project. Refresh and try again.",
   "task.draft_preserved":
     "Your original draft was kept. You are viewing the destination project’s draft.",
+  "workspace.search": "Search directories",
+  "workspace.show_all": "Show all directories",
+  "workspace.no_matches": "No matching directories",
   "workspace.directory_capacity":
-    "The working directory limit is reached. Choose a previously registered directory.",
+    "Adding this directory would exceed the directory list size limit. Choose a previously registered directory.",
   "mutation.reason.schedule_persistence_unavailable":
     "Schedule storage is unavailable. Open Scheduled tasks to recover it before trying again.",
   "mutation.reason.handoff_changed":
@@ -971,6 +974,7 @@ export const enUS = {
   "skills.reimport": "Reimport",
   "skills.export": "Export",
   "skills.uninstall": "Uninstall",
+  "skills.read_failed": "Could not read Skills.",
   "skills.retry": "Retry",
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",

@@ -365,6 +365,7 @@ test("App sends a selected Skill and its message from the first unscoped draft",
     maxValues: 1,
     enabled,
   });
+  fixture.snapshot.capabilities.composerSkillVersion = "1";
   fixture.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
@@ -579,6 +580,7 @@ async function renderSkillAttachmentApp(ctx) {
     accepted: true,
     reason: null,
   }));
+  f.snapshot.capabilities.composerSkillVersion = "1";
   f.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
@@ -1138,6 +1140,79 @@ test("Composer shows loading on a cold directory switch, then uses that director
     screen.queryByText("Skills are still loading. Text remains available."),
     null,
   );
+});
+
+test("streaming task revisions keep the Skill reader quiet and failed scoped reads can be retried", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  let reads = 0;
+  let fail = true;
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, target) => {
+      if (!target || reader !== "composer") return null;
+      reads++;
+      if (fail) throw new Error("Catalog read timed out");
+      return {
+        catalog: f.task.skillCatalog,
+        sourceDiscovery: null,
+        management: null,
+      };
+    },
+  );
+  for (let i = 0; i < 12; i++) {
+    f.task.runs[0].output.response += " stream";
+    await f.publish();
+  }
+  assert.equal(reads, 0);
+  f.snapshot.capabilities.composerSkillVersion = "42";
+  await f.publish();
+  await screen.findByText(/Catalog read timed out/);
+  assert.equal(reads, 1);
+  fail = false;
+  await userEvent
+    .setup({ document })
+    .click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() =>
+    assert.equal(screen.queryByText(/Catalog read timed out/), null),
+  );
+  assert.equal(reads, 2);
+});
+
+test("directory picker expands recent registrations and searches the full path", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { newTask: true });
+  for (let id = 2; id <= 14; id++)
+    f.snapshot.workspaces.push({
+      ...f.snapshot.workspaces[0],
+      id: String(id),
+      recentOrder: String(id),
+      displayName: "Directory " + id,
+      canonicalRoot: "/projects/path-" + id,
+      projectEntry: false,
+    });
+  await f.publish();
+  const user = userEvent.setup({ document });
+  const picker = screen.getByRole("combobox", {
+    name: "Choose working directory",
+  });
+  await user.click(picker);
+  assert.ok(await screen.findByRole("option", { name: "Directory 14" }));
+  assert.ok(
+    !screen.queryByRole("option", { name: "Directory 2", exact: true }),
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Show all directories" }),
+  );
+  assert.ok(
+    await screen.findByRole("option", { name: "Directory 2", exact: true }),
+  );
+  await user.type(screen.getByLabelText("Search directories"), "path-2");
+  assert.ok(!screen.queryByRole("option", { name: "Directory 14" }));
+  await user.click(
+    screen.getByRole("option", { name: "Directory 2", exact: true }),
+  );
+  assert.equal(picker.textContent, "Directory 2");
 });
 
 test("App old creation rejection cannot unlock a newer pending creation", async (ctx) => {
@@ -1923,7 +1998,7 @@ test("App explains Workspace selection failures below the Composer and preserves
   await user.type(fixture.textarea, "Keep my draft");
   await chooseFolder();
   const capacity = await screen.findByText(
-    /The working directory limit is reached/,
+    /Adding this directory would exceed the directory list size limit/,
     { selector: ".composer-workspace-notice > p" },
   );
   assert.ok(capacity.closest(".composer-workspace-notice"));
@@ -3152,10 +3227,7 @@ test("a working directory opened outside the project list becomes a project only
   assert.equal(picker.title, directory.canonicalRoot);
   await user.click(picker);
   await screen.findByRole("option", { name: project.displayName, exact: true });
-  assert.equal(
-    screen.queryByRole("option", { name: directory.displayName }),
-    null,
-  );
+  assert.ok(screen.getByRole("option", { name: directory.displayName }));
   await user.keyboard("{Escape}");
   assert.equal(fixture.textarea.value, "Work for P in C");
   assert.equal(screen.queryByRole("combobox", { name: "Project" }), null);
