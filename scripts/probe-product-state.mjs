@@ -1,3 +1,4 @@
+import { decodeSkillScope } from "../frontend/src/bridge/decode-contracts.ts";
 // Verification-only aggregation over the current scoped data plane. This is not
 // a Renderer state or atomic Product snapshot; command authority remains Host-owned.
 import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
@@ -69,6 +70,36 @@ async function readRunProcess(
     return tools;
   }
   throw retryable("Probe Tool records changed during paged collection");
+}
+
+export async function readProbeSkillScope(
+  invoke,
+  generation,
+  view,
+  workspaceId,
+  reader,
+) {
+  const workspace =
+    workspaceId == null
+      ? null
+      : view.workspaces.find((item) => item.id === workspaceId);
+  if (workspaceId != null && !workspace) return null;
+  const scope = workspace
+    ? {
+        kind: "project",
+        workspaceId: workspace.id,
+        workspaceEpoch: workspace.epoch,
+      }
+    : { kind: "personal" };
+  const result = await invoke("metawork.skills.readScope", {
+    generation,
+    securityEpoch: view.securityEpoch,
+    reader,
+    scope: workspace ? "workspace" : "personal",
+    workspaceId: workspace?.id ?? null,
+    expectedWorkspaceEpoch: workspace?.epoch ?? null,
+  });
+  return decodeSkillScope(result, scope, reader);
 }
 
 export async function readProbeProductState(

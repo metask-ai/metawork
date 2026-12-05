@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 export async function runAutomaticFirstSkillVertical({
+  readSkills,
   invoke,
   snapshot,
   poll,
@@ -23,23 +24,22 @@ export async function runAutomaticFirstSkillVertical({
   const before = await poll(
     async () => {
       const state = await snapshot();
-      return state.skillCatalog.skills.some(
-        (skill) => skill.invocationName === name,
-      )
-        ? state
+      const { catalog } = await readSkills(null, "management", state);
+      return catalog.skills.some((skill) => skill.invocationName === name)
+        ? { state, catalog }
         : null;
     },
     20_000,
     "personal Skill before creating a Task",
   );
-  assert.equal(before.tasks.length, 0);
-  assert.equal(before.workspaces.length, 0);
+  assert.equal(before.state.tasks.length, 0);
+  assert.equal(before.state.workspaces.length, 0);
   assert.ok(
-    before.skillCatalog.skills.some(
+    before.catalog.skills.some(
       (skill) => skill.invocationName === "docx" && skill.enabled,
     ),
   );
-  const catalog = before.skillCatalog;
+  const catalog = before.catalog;
   const skill = catalog.skills.find(
     (candidate) => candidate.invocationName === name,
   );
@@ -47,7 +47,7 @@ export async function runAutomaticFirstSkillVertical({
   const request = {
     projectId: null,
     workspace: { kind: "automatic" },
-    modelSelection: fixtureModelSelection(before),
+    modelSelection: fixtureModelSelection(before.state),
     expectedSkillCatalogRevision: catalog.revision,
     expectedSkillSelectionRevision: catalog.selectionRevision,
     approvalMode: "manual",
@@ -126,6 +126,7 @@ export async function runAutomaticFirstSkillVertical({
 // Real Desktop → Bridge → Product → canonical AgentCore; only model replies
 // are scripted. Every message is sent once, including while a Run is active.
 export async function runSkillAutoRefreshVertical({
+  readSkills,
   invoke,
   snapshot,
   poll,
@@ -149,9 +150,7 @@ export async function runSkillAutoRefreshVertical({
   });
   const readTask = async (id) =>
     (await snapshot()).tasks.find((task) => task.id === id);
-  const scope = async () =>
-    (await snapshot()).workspaces.find((w) => w.id === workspaceId)
-      .skillCatalog;
+  const scope = async () => (await readSkills(workspaceId)).catalog;
   const skillInput = (view, values = ["fixture.txt"]) => ({
     kind: "skill",
     skillId: view.skills.find(

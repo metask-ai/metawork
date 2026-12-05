@@ -37,17 +37,14 @@ async function taskFactory() {
   const chosen = await invoke(commands.chooseWorkspace, {});
   check(chosen?.selected, "The automation Workspace choice failed");
   const { workspaceId } = chosen;
-  const snapshot = await waitFor(
-    "fixture model and Workspace Skill catalog",
-    async () => {
-      const view = await fetchWorkbenchSnapshot(invoke);
-      const workspace = view.workspaces.find((item) => item.id === workspaceId);
-      return view.models.customProviders[0]?.models.length &&
-        ["ready", "degraded"].includes(workspace?.skillCatalog.availability)
-        ? { workspace, model: view.models.customProviders[0] }
-        : null;
-    },
-  );
+  const snapshot = await waitFor("fixture model and Workspace", async () => {
+    const view = await fetchWorkbenchSnapshot(invoke);
+    const workspace = view.workspaces.find((item) => item.id === workspaceId);
+    return view.models.customProviders[0]?.models.length &&
+      workspace?.authorization === "available"
+      ? { workspace, model: view.models.customProviders[0] }
+      : null;
+  });
   const { workspace, model } = snapshot;
   return async () => {
     const created = await invoke(commands.createTask, {
@@ -62,8 +59,8 @@ async function taskFactory() {
         expectedSourceGeneration: model.sourceGeneration,
         expectedCatalogGeneration: model.catalogGeneration,
       },
-      expectedSkillCatalogRevision: workspace.skillCatalog.revision,
-      expectedSkillSelectionRevision: workspace.skillCatalog.selectionRevision,
+      expectedSkillCatalogRevision: null,
+      expectedSkillSelectionRevision: null,
       approvalMode: "manual",
     });
     check(created?.accepted, `Task create failed: ${JSON.stringify(created)}`);

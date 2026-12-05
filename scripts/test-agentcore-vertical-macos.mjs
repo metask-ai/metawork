@@ -1,5 +1,8 @@
 import { fixtureModelSelection } from "./test-support/fixture-model-selection.mjs";
-import { readProbeProductState } from "./probe-product-state.mjs";
+import {
+  readProbeSkillScope,
+  readProbeProductState,
+} from "./probe-product-state.mjs";
 import { readFixtureCheckpoint } from "./test-support/checkpoint-history.mjs";
 import { execFile, spawn } from "node:child_process";
 import assert from "node:assert/strict";
@@ -721,6 +724,7 @@ desktopVertical: try {
   }
   if (skillAutoRefreshOnly) {
     await runAutomaticFirstSkillVertical({
+      readSkills,
       invoke: invokeBridge,
       snapshot,
       poll,
@@ -788,11 +792,9 @@ desktopVertical: try {
   if (process.env.METAWORK_RUN_LOG_EVIDENCE) {
     const catalog = await poll(
       async () => {
-        const workspace = (await snapshot()).workspaces.find(
-          (w) => w.id === workspaceId,
-        );
-        return workspace?.skillCatalog?.availability === "ready"
-          ? workspace.skillCatalog
+        const workspace = await readSkills(workspaceId);
+        return workspace?.catalog.availability === "ready"
+          ? workspace.catalog
           : null;
       },
       commandTimeoutMs,
@@ -1017,6 +1019,7 @@ desktopVertical: try {
   }
   if (projectMembershipOnly) {
     const verifyRestart = await runTaskProjectMembershipVertical({
+      readSkills,
       invoke: invokeBridge,
       snapshot,
       poll,
@@ -1040,9 +1043,7 @@ desktopVertical: try {
   if (memoryGrowthOnly) {
     const catalog = await poll(
       async () => {
-        const current = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const current = (await readSkills(workspaceId))?.catalog;
         return current?.availability === "ready" ||
           current?.availability === "degraded"
           ? current
@@ -1114,9 +1115,7 @@ desktopVertical: try {
   if (attachmentCapacityOnly) {
     const catalog = await poll(
       async () => {
-        const current = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const current = (await readSkills(workspaceId))?.catalog;
         return current?.availability === "ready" ||
           current?.availability === "degraded"
           ? current
@@ -1154,9 +1153,7 @@ desktopVertical: try {
   if (notificationOnly) {
     const catalog = await poll(
       async () => {
-        const scope = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const scope = (await readSkills(workspaceId))?.catalog;
         return scope?.availability === "ready" ||
           scope?.availability === "degraded"
           ? scope
@@ -1186,9 +1183,7 @@ desktopVertical: try {
   if (taskArchiveOnly) {
     const catalog = await poll(
       async () => {
-        const scope = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const scope = (await readSkills(workspaceId))?.catalog;
         return scope?.availability === "ready" ||
           scope?.availability === "degraded"
           ? scope
@@ -1267,11 +1262,9 @@ desktopVertical: try {
     const outputNativeMode = process.env.METAWORK_OUTPUT_NATIVE;
     const catalog = await poll(
       async () => {
-        const selected = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        );
-        return selected?.skillCatalog.availability === "ready"
-          ? selected.skillCatalog
+        const selected = await readSkills(workspaceId);
+        return selected?.catalog.availability === "ready"
+          ? selected.catalog
           : null;
       },
       commandTimeoutMs,
@@ -1431,9 +1424,7 @@ desktopVertical: try {
   if (boundaryOnly) {
     const catalog = await poll(
       async () => {
-        const current = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const current = (await readSkills(workspaceId))?.catalog;
         return current?.availability === "ready" &&
           current.skills.some(
             (skill) => skill.invocationName === "boundary-fork",
@@ -1478,9 +1469,7 @@ desktopVertical: try {
   // root failure evidence instead of accepting the linked directory.
   const lastGoodCatalog = await poll(
     async () => {
-      const catalog = (await snapshot()).workspaces.find(
-        (item) => item.id === workspaceId,
-      )?.skillCatalog;
+      const catalog = (await readSkills(workspaceId))?.catalog;
       return catalog?.availability === "ready" ? catalog : null;
     },
     commandTimeoutMs,
@@ -1507,15 +1496,13 @@ desktopVertical: try {
       );
       await poll(
         async () => {
-          const selected = (await snapshot()).workspaces.find(
-            (item) => item.id === workspaceId,
-          );
-          const check = selected?.skillSourceDiscovery?.find(
+          const selected = await readSkills(workspaceId);
+          const check = selected?.sourceDiscovery?.find(
             (entry) => entry.sourceId === "agents.workspace.default",
           );
           if (check?.state !== "error") return null;
           assert.equal(check.reason, "unsupported_entry");
-          assert.deepEqual(selected.skillCatalog, lastGoodCatalog);
+          assert.deepEqual(selected.catalog, lastGoodCatalog);
           return true;
         },
         commandTimeoutMs,
@@ -1536,14 +1523,12 @@ desktopVertical: try {
     );
     await poll(
       async () => {
-        const selected = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        );
-        const check = selected?.skillSourceDiscovery?.find(
+        const selected = await readSkills(workspaceId);
+        const check = selected?.sourceDiscovery?.find(
           (entry) => entry.sourceId === "agents.workspace.default",
         );
         return check?.state === "checked" &&
-          selected.skillCatalog.availability === "ready"
+          selected.catalog.availability === "ready"
           ? true
           : null;
       },
@@ -1555,10 +1540,8 @@ desktopVertical: try {
     poll(
       async () => {
         const current = await snapshot();
-        const selected = current.workspaces.find(
-          (item) => item.id === workspaceId,
-        );
-        const catalog = selected?.skillCatalog;
+        const catalog = (await readSkills(workspaceId, "composer", current))
+          ?.catalog;
         if (
           (catalog?.availability !== "ready" &&
             catalog?.availability !== "degraded") ||
@@ -1605,8 +1588,9 @@ desktopVertical: try {
       poll(
         async () => {
           const current = await snapshot();
-          if (current.skillCatalog.availability !== "ready") return null;
-          const personal = current.skillManagement.assets.filter(
+          const view = await readSkills(null, "management", current);
+          if (view.catalog.availability !== "ready") return null;
+          const personal = view.management.assets.filter(
             (asset) => asset.scope.kind === "personal",
           );
           assert.deepEqual(
@@ -1768,6 +1752,7 @@ desktopVertical: try {
     );
   if (skillAutoRefreshOnly) {
     await runSkillAutoRefreshVertical({
+      readSkills,
       invoke: invokeBridge,
       snapshot,
       poll,
@@ -2344,9 +2329,7 @@ desktopVertical: try {
     );
     await poll(
       async () => {
-        const catalog = (await snapshot()).workspaces.find(
-          (item) => item.id === workspaceId,
-        )?.skillCatalog;
+        const catalog = (await readSkills(workspaceId))?.catalog;
         return (
           catalog?.availability === "ready" &&
           catalog.skills.some((item) => item.invocationName === "review") ===
@@ -2426,51 +2409,42 @@ desktopVertical: try {
     ).accepted,
     true,
   );
-  await poll(
-    async () => {
-      const current = await snapshot();
-      const project = current.workspaces.find(
-        (item) => item.id === workspaceId,
-      );
-      if (
-        current.skillCatalog.availability !== "ready" ||
-        project?.skillCatalog.availability !== "ready"
-      )
-        return null;
-      const expected = [
-        ...builtinSkillNames,
-        "standard-proof",
-        "review",
-      ].sort();
-      assert.deepEqual(
-        current.skillCatalog.skills.map((skill) => skill.invocationName).sort(),
-        expected,
-      );
-      assert.deepEqual(
-        project.skillCatalog.skills.map((skill) => skill.invocationName).sort(),
-        expected,
-      );
-      for (const asset of current.skillManagement.assets) {
-        if (builtinSkillNames.includes(asset.invocationName)) {
-          assert.equal(asset.origin, null);
-          assert.equal(asset.sourceKind, "builtin");
-          assert.equal(asset.managementState, "externally_managed");
-        } else {
+  for (const scopeId of [null, workspaceId])
+    await poll(
+      async () => {
+        const current = await snapshot();
+        const view = await readSkills(scopeId, "management", current);
+        if (view?.catalog.availability !== "ready") return null;
+        const expected = [
+          ...builtinSkillNames,
+          "standard-proof",
+          "review",
+        ].sort();
+        assert.deepEqual(
+          view.catalog.skills.map((skill) => skill.invocationName).sort(),
+          expected,
+        );
+        for (const asset of view.management.assets) {
+          if (builtinSkillNames.includes(asset.invocationName)) {
+            assert.equal(asset.origin, null);
+            assert.equal(asset.sourceKind, "builtin");
+            assert.equal(asset.managementState, "externally_managed");
+          } else {
+            assert.equal(
+              asset.origin.scope,
+              asset.scope.kind === "personal" ? "personal" : "project",
+            );
+          }
           assert.equal(
-            asset.origin.scope,
-            asset.scope.kind === "personal" ? "personal" : "project",
+            asset.canExport || asset.canReimport || asset.canUninstall,
+            false,
           );
         }
-        assert.equal(
-          asset.canExport || asset.canReimport || asset.canUninstall,
-          false,
-        );
-      }
-      return true;
-    },
-    commandTimeoutMs,
-    "standard Skill roots and source scopes",
-  );
+        return true;
+      },
+      commandTimeoutMs,
+      "standard Skill roots and source scopes",
+    );
 
   const attachmentChoice = await invokeBridge(
     "metawork.attachments.choose",
@@ -3792,6 +3766,24 @@ async function snapshot(options) {
         );
     }
   }
+}
+
+async function readSkills(
+  workspaceId,
+  reader = workspaceId ? "composer" : "management",
+  state,
+) {
+  const view = await readProbeSkillScope(
+    invokeBridge,
+    rendererConnectionGeneration,
+    state ?? (await snapshot()),
+    workspaceId,
+    reader,
+  );
+  assert.ok(
+    !JSON.stringify(view).includes("metawork-agentcore-vertical-fixture-key"),
+  );
+  return view;
 }
 
 async function readSnapshot(options) {
