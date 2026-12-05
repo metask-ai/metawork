@@ -1158,6 +1158,7 @@ pub fn run(init: std.process.Init) !void {
         if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
     }
     http_engine.init(std.heap.c_allocator, init.io);
+    http_engine.log_sink = logging.sink();
     defer if (!account_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 

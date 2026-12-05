@@ -89,6 +89,7 @@ pub const Event = enum {
     @"agent.runtime_shutdown_failed",
     @"app.timer_gap",
     @"host_tool.failed",
+    @"http.request_failed",
 
     pub fn producer(self: Event, writer: Process) Process {
         return switch (self) {

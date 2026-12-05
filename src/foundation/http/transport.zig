@@ -1,6 +1,7 @@
 //! Foundation-owned HTTP execution. Business owners retain retry, response and
 //! shutdown policy. A returned result always means all borrowed inputs are idle.
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const memory = @import("metawork_http_memory");
 const contract = @import("metawork_http_contract");
 const idle_probe = @import("idle_probe.zig");
@@ -39,6 +40,20 @@ pub fn causeOf(err: Error) contract.Cause {
         error.ResourceLimit => .resource_limit,
         error.Cancelled => .cancelled,
         error.DeadlineExceeded => .deadline_exceeded,
+    };
+}
+
+fn failureOrigin(cause: contract.Cause, phase: contract.Phase) ?log.Origin {
+    return switch (cause) {
+        .dns_failed, .connect_failed, .tls_failed => .environment,
+        .deadline_exceeded => switch (phase) {
+            .resolve, .connect => .environment,
+            .admission, .send, .head, .body, .complete => .unknown,
+        },
+        .invalid_response => .external_service,
+        .response_too_large, .write_failed, .read_failed => .unknown,
+        .invalid_request, .out_of_memory, .resource_limit => .internal,
+        .cancelled => null,
     };
 }
 
@@ -276,6 +291,7 @@ pub const Engine = struct {
     resolving: usize = 0,
     next_id: u64 = 1,
     slots: [slot_count]Slot = undefined,
+    log_sink: ?log.Sink = null,
     statistics: Stats = .{},
     reported: Io.Clock.Timestamp = undefined,
     unreported: bool = false,
@@ -353,25 +369,15 @@ pub const Engine = struct {
         const id = self.next_id;
         self.next_id +%= 1;
         self.mutex.unlock(self.io);
-        defer if (operation.failure) |err| if (err != error.Cancelled) {
-            // Only typed facts. No endpoint, headers, payload or backend message.
-            // Connection attempts are counts only: never addresses or hosts.
-            const attempts = &operation.attempts;
-            std.log.scoped(.metawork).warn("http id={d} consumer={s} phase={s} cause={s} send={s} reused={} retried={} elapsed_ms={d} addresses={d} attempted={d} tls={d} connect={d} capped={d}", .{
-                id,                            @tagName(control.consumer),        @tagName(operation.phase),                      @errorName(err),    @tagName(operation.sendFact()),
-                operation.reused,              operation.retried,                 started.untilNow(self.io).raw.toMilliseconds(), attempts.addresses, attempts.attempted.load(.monotonic),
-                attempts.tls.load(.monotonic), attempts.connect.load(.monotonic), attempts.capped.load(.monotonic),
-            });
-        };
-        operation.check() catch |err| return .{ .http_request = id, .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.diagnose(err) };
+        operation.check() catch |err| return .{ .http_request = id, .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.recordFailure(id, err) };
         // A continuation answers a held stream; it is never itself one.
         if (control.continuation and control.standing)
-            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.diagnose(error.InvalidRequest) };
+            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.recordFailure(id, error.InvalidRequest) };
         const lane: usize = if (control.standing) 2 else @intFromBool(control.continuation);
         self.mutex.lockUncancelable(self.io);
         if (self.active[lane] == lane_limits[lane]) {
             self.mutex.unlock(self.io);
-            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.ResourceLimit) }, .send = .not_sent, .diagnostic = operation.diagnose(error.ResourceLimit) };
+            return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.ResourceLimit) }, .send = .not_sent, .diagnostic = operation.recordFailure(id, error.ResourceLimit) };
         }
         self.active[lane] += 1;
         self.mutex.unlock(self.io);
@@ -438,10 +444,8 @@ pub const Engine = struct {
             },
         };
         if (result.outcome == .failed) operation.failure = result.outcome.failed;
-        // The same condition the log line uses, so the returned facts and the
-        // logged ones can never disagree. A failure the caller's function
-        // returned is recorded here too, not only a selected terminal one.
-        if (operation.failure) |err| result.diagnostic = operation.diagnose(err);
+        // The caller's function can also return a failure inside outcome.completed.
+        if (operation.failure) |err| result.diagnostic = operation.recordFailure(id, err);
         return result;
     }
 
@@ -615,12 +619,27 @@ pub const Operation = struct {
     }
 
     /// Read after the workers join: phase is no longer written concurrently.
-    fn diagnose(self: *const Operation, err: Error) contract.Diagnostic {
-        return .{
+    fn recordFailure(self: *const Operation, id: u64, err: Error) contract.Diagnostic {
+        const diagnostic: contract.Diagnostic = .{
             .phase = self.phase,
             .cause = causeOf(err),
             .elapsed_ms = elapsedMilliseconds(self.started.untilNow(self.engine.io).raw.toMilliseconds()),
         };
+        const sink = self.engine.log_sink orelse return diagnostic;
+        const origin = failureOrigin(diagnostic.cause, diagnostic.phase) orelse return diagnostic;
+        sink.record(.info, .@"http.request_failed", .{
+            .http_request = id,
+            .summary = log.HttpSummary.init(self.control.consumer, diagnostic.phase, null, diagnostic.cause, self.retried, self.reused),
+            .send = self.sendFact(),
+            .elapsed_ms = diagnostic.elapsed_ms,
+            .addresses = self.attempts.addresses,
+            .attempted = self.attempts.attempted.load(.monotonic),
+            .tls = self.attempts.tls.load(.monotonic),
+            .connect = self.attempts.connect.load(.monotonic),
+            .capped = self.attempts.capped.load(.monotonic),
+            .origin = origin,
+        });
+        return diagnostic;
     }
 
     fn stop(self: *Operation) void {

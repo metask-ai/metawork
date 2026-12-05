@@ -2141,6 +2141,7 @@ fn wireAgentCore(
     });
     metawork_http_transport.addImport("metawork_http_memory", metawork_http_memory);
     metawork_http_transport.addImport("metawork_http_contract", metawork_http_contract);
+    metawork_http_transport.addImport("metawork_log_contract", metawork_log_contract);
     const metawork_http_sse = b.createModule(.{
         .root_source_file = b.path("src/foundation/http/sse.zig"),
         .target = target,
