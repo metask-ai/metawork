@@ -208,6 +208,7 @@ pub const Coordinator = struct {
     install: ?*Job = null,
     stopped: bool = true,
     installer_directory: []const u8,
+    receipt_directory: ?[]const u8 = null,
     macos: ?macos_update.Backend = null,
     restarting: bool = false,
 
@@ -231,12 +232,34 @@ pub const Coordinator = struct {
     fn recordLastInstall(self: *Coordinator) void {
         const sink = self.log_sink orelse return;
         const backend = self.macos orelse return;
-        var buffer: [2 * update.Limits.version_bytes + 1]u8 = undefined;
-        const receipt = backend.take_last_update(backend.context, &buffer) orelse return;
-        // The SDK consumes one successful switch, formatted as "<from> <to>".
+        // The SDK can return the same receipt again when it cannot unlink it.
+        // Claim it in the app's own data directory before emitting the event.
+        const directory_path = self.receipt_directory orelse return;
+        var directory = std.Io.Dir.openDirAbsolute(self.io, directory_path, .{}) catch return;
+        defer directory.close(self.io);
+        const mark = directory.createFile(self.io, "last-install-receipt", .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .resolve_beneath = true,
+        }) catch return;
+        defer mark.close(self.io);
+        var prior: [2 * update.Limits.version_bytes + 1]u8 = undefined;
+        const len = mark.readPositionalAll(self.io, &prior, 0) catch return;
+        var buffer: [prior.len]u8 = undefined;
+        const receipt = backend.take_last_update(backend.context, &buffer) orelse {
+            // A later install may legitimately repeat the same version switch.
+            if (len > 0) mark.setLength(self.io, 0) catch {};
+            return;
+        };
+        if (std.mem.eql(u8, prior[0..len], receipt)) return;
         const separator = std.mem.indexOfScalar(u8, receipt, ' ') orelse return;
         _ = update.Version.parse(receipt[0..separator]) catch return;
         const version = update.Version.parse(receipt[separator + 1 ..]) catch return;
+        mark.writePositionalAll(self.io, receipt, 0) catch return;
+        mark.setLength(self.io, receipt.len) catch return;
+        mark.sync(self.io) catch return;
         sink.record(.info, .@"update.install_finished", .{
             .stage = .install,
             .result = .installed,
@@ -940,6 +963,7 @@ const TestMacos = struct {
     restart_fails: bool = false,
     receipt: ?[]const u8 = null,
     receipt_reads: usize = 0,
+    keep_receipt: bool = false,
     block: bool = false,
     entered: std.atomic.Value(bool) = .init(false),
 
@@ -958,7 +982,7 @@ const TestMacos = struct {
         const self = get(context);
         self.receipt_reads += 1;
         const receipt = self.receipt orelse return null;
-        self.receipt = null;
+        if (!self.keep_receipt) self.receipt = null;
         if (receipt.len > output.len) return null;
         @memcpy(output[0..receipt.len], receipt);
         return output[0..receipt.len];
@@ -1066,27 +1090,42 @@ test "updates macOS only restarts the confirmed staged version once and retains 
 }
 
 test "updates macOS records the SDK install receipt once across launches" {
-    var backend: TestMacos = .{ .receipt = "0.2.7 0.2.8" };
-    var records: log.testing.Records = .{};
-    for (0..2) |i| {
-        var host = try TestMacos.validHost();
-        var coordinator = host.coordinator();
-        coordinator.macos = backend.backend();
-        coordinator.log_sink = records.sink();
-        coordinator.start(false);
-        defer coordinator.shutdown();
-        try std.testing.expectEqual(i + 1, backend.receipt_reads);
-        try std.testing.expectEqual(1, records.count);
-        try records.expect(0, .@"update.install_finished", .info, .{ .stage = "install", .result = "installed", .version = "0.2.8", .origin = null, .http_status = null });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    for ([_]bool{ false, true }) |retained| {
+        var backend: TestMacos = .{ .receipt = "0.2.7 0.2.8", .keep_receipt = retained };
+        var records: log.testing.Records = .{};
+        for (0..4) |i| {
+            if (i == 2) backend.receipt = null;
+            if (i == 3) backend.receipt = "0.2.7 0.2.8";
+            var host = try TestMacos.validHost();
+            var coordinator = host.coordinator();
+            coordinator.receipt_directory = directory;
+            coordinator.macos = backend.backend();
+            coordinator.log_sink = records.sink();
+            coordinator.start(false);
+            defer coordinator.shutdown();
+            try std.testing.expectEqual(i + 1, backend.receipt_reads);
+            try std.testing.expectEqual(@as(usize, if (i == 3) 2 else 1), records.count);
+            try records.expect(0, .@"update.install_finished", .info, .{ .stage = "install", .result = "installed", .version = "0.2.8", .origin = null, .http_status = null });
+        }
+        try tmp.dir.deleteFile(std.testing.io, "last-install-receipt");
     }
 }
 
 test "updates macOS ignores malformed SDK receipts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
     for ([_][]const u8{ "0.2.8", "private-log-sentinel 0.2.8", "0.2.7 0.2.8 extra" }) |receipt| {
         var host = try TestMacos.validHost();
         var backend: TestMacos = .{ .receipt = receipt };
         var records: log.testing.Records = .{};
         var coordinator = host.coordinator();
+        coordinator.receipt_directory = directory;
         coordinator.macos = backend.backend();
         coordinator.log_sink = records.sink();
         coordinator.start(false);
