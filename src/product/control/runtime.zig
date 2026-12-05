@@ -3772,7 +3772,7 @@ pub const Runtime = struct {
         errdefer if (preparation.isActive())
             self.workspace.rollbackOpen(&preparation, self.workspaceStorage());
         const workspace = self.workspace.preparedFacts(&preparation);
-        if (try self.workspaceListBytes() > self.limits.max_workspace_list_bytes)
+        if (try product_workspace.registrationBytes(&self.workspace) > self.limits.max_workspace_list_bytes)
             return error.WorkspaceDirectoryCapacity;
         self.commitTaskStateBestEffort() catch |err| {
             self.workspace.rollbackOpen(&preparation, self.workspaceStorage());
@@ -9630,7 +9630,7 @@ pub const Runtime = struct {
             );
         };
         const workspace = self.workspace.preparedAutomaticFacts(&preparation);
-        if (try self.workspaceListBytes() > self.limits.max_workspace_list_bytes) return error.WorkspaceDirectoryCapacity;
+        if (try product_workspace.registrationBytes(&self.workspace) > self.limits.max_workspace_list_bytes) return error.WorkspaceDirectoryCapacity;
         try self.bindSkillWorkspace(workspace.id);
         return .{ .workspace = preparation };
     }
@@ -13520,7 +13520,7 @@ test "Workspace registry owns empty selection recent use authorization and capac
         error.WorkspaceCapacity,
         control.copyWorkspaceProjections(&no_space),
     );
-    control.limits.max_workspace_list_bytes = try control.workspaceListBytes();
+    control.limits.max_workspace_list_bytes = try product_workspace.registrationBytes(&control.workspace);
     try std.testing.expectError(
         error.WorkspaceDirectoryCapacity,
         control.openWorkspace(.{
@@ -27558,7 +27558,7 @@ test "revoking a project directory releases directory quota without projecting i
     const project = try control.openWorkspace(.{ .workspace_root = project_root, .trust = .explicitly_trusted });
     try control.setTaskProject(3, project);
     const other_input: TaskCreateInput = .{ .workspace_root = other_root, .intent = .directory, .trust = .explicitly_trusted };
-    control.limits.max_workspace_list_bytes = try control.workspaceListBytes() + 1;
+    control.limits.max_workspace_list_bytes = try product_workspace.registrationBytes(&control.workspace) + 1;
     try std.testing.expectError(error.WorkspaceDirectoryCapacity, control.openWorkspace(other_input));
     try control.removeWorkspaceAtEpoch(project, control.workspace.facts(project).?.epoch);
     const other = try control.openWorkspace(other_input);
@@ -27571,4 +27571,166 @@ test "revoking a project directory releases directory quota without projecting i
     for (visible) |entry| try std.testing.expect(entry.id != project);
     try std.testing.expect(!control.workspace.facts(other).?.project_entry);
     try std.testing.expectError(error.WorkspaceDirectoryCapacity, control.openWorkspace(.{ .workspace_root = project_root, .intent = .directory, .trust = .explicitly_trusted }));
+}
+
+test "workspace byte boundary audit covers mutable wire widths and escaped text" {
+    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{}, .{});
+    defer control.deinit();
+    try control.workspace.restore(.{
+        .id = 7,
+        .kind = .manual,
+        .epoch = 1,
+        .recent_order = 9,
+        .visible = true,
+        .project_entry = true,
+        .canonical_root = "missing/masked",
+        .display_name = "line\n\t\"masked\"\\",
+    }, control.workspaceStorage());
+    const charge = try product_workspace.registrationBytes(&control.workspace);
+    try std.testing.expect(try control.workspaceListBytes() < charge);
+
+    // Exercise the widest normal wire values without creating billions of Tasks.
+    const row = &control.workspace.records[0].?;
+    row.epoch = std.math.maxInt(u64);
+    row.recent_order = std.math.maxInt(u64);
+    row.project_entry = false;
+    row.last_removal_failure = .task_close_failed;
+    try std.testing.expectEqual(WorkspaceAuthorization.reauthorization_required, row.authorization);
+    const text = control.liveViewText();
+    const context: Runtime.WorkspaceViewContext = .{ .runtime = &control, .text = &text };
+    var provider = Runtime.workspaceViewProvider(&context);
+    provider.signals_fn = struct {
+        fn signals(_: *const anyopaque, _: u64) WorkspaceSignals {
+            const max = std.math.maxInt(u32);
+            return .{ .running = max, .attention = max, .failed_or_interrupted = max };
+        }
+    }.signals;
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try product_workspace.writeProjectionList(&writer, &control.workspace, provider);
+    try std.testing.expectEqual(charge, writer.buffered().len);
+    try std.testing.expectEqual(charge, try product_workspace.registrationBytes(&control.workspace));
+
+    control.learnProjectionCredential("masked");
+    writer = .fixed(&buffer);
+    try product_workspace.writeProjectionList(&writer, &control.workspace, provider);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "masked") == null);
+    try std.testing.expect(writer.buffered().len <= try product_workspace.registrationBytes(&control.workspace));
+    try std.testing.expect(try product_workspace.registrationBytes(&control.workspace) <= charge);
+}
+
+test "workspace byte boundary audit keeps admitted directories usable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var control = try Runtime.init(a, io, test_agent_port, .{}, .{});
+    defer control.deinit();
+
+    const Helpers = struct {
+        fn path(dir: std.Io.Dir, relative: []const u8) ![:0]u8 {
+            try dir.createDirPath(std.testing.io, relative);
+            return dir.realPathFileAlloc(std.testing.io, relative, std.testing.allocator);
+        }
+
+        fn verifySnapshot(runtime: *Runtime, scratch: []u8, count: usize, project_entry: bool) !usize {
+            defer runtime.cancelSnapshot();
+            const bytes = try runtime.writeViewFixture(scratch, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const rows = parsed.value.object.get("workspaces").?.array.items;
+            try std.testing.expectEqual(count, rows.len);
+            const first = rows[0].object;
+            try std.testing.expectEqualStrings("first-project", first.get("displayName").?.string);
+            try std.testing.expectEqual(project_entry, first.get("projectEntry").?.bool);
+            try std.testing.expectEqualStrings("available", first.get("authorization").?.string);
+            return bytes.len;
+        }
+
+        fn candidateBytes(runtime: *Runtime, root: []const u8) !usize {
+            var candidate = try runtime.workspace.prepareOpen(root, .explicitly_trusted, "", runtime.workspaceStorage(), .{
+                .context = runtime,
+                .automatic_contains_fn = automaticWorkspaceContains,
+                .reusable_fn = hiddenWorkspaceReusable,
+                .intent = .directory,
+            });
+            defer runtime.workspace.rollbackOpen(&candidate, runtime.workspaceStorage());
+            return product_workspace.registrationBytes(&runtime.workspace);
+        }
+    };
+
+    const project_path = try Helpers.path(temp.dir, "first-project");
+    defer a.free(project_path);
+    const project = try control.openWorkspace(.{ .workspace_root = project_path, .intent = .project, .trust = .explicitly_trusted });
+    const project_epoch = try control.workspaceEpoch(project);
+    const capacity = view_cache.blockByteLimit(.workspaces);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), capacity);
+    const short = try Helpers.path(temp.dir, "a/a/a/a/fit");
+    defer a.free(short);
+    const short_row = try Helpers.candidateBytes(&control, short) - try product_workspace.registrationBytes(&control.workspace);
+    const parent = [_]u8{'a'} ** 100;
+    const stem = [_]u8{'w'} ** 92;
+    var count: usize = 1;
+    const max_id_digits = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    while (true) {
+        var relative: [350]u8 = undefined;
+        const entry = try std.fmt.bufPrint(&relative, "{s}/{s}/{s}{d:0>5}", .{ &parent, &parent, &stem, count });
+        const path = try Helpers.path(temp.dir, entry);
+        defer a.free(path);
+        // Leave room for the adjustable final row, including its wider ID.
+        if (try Helpers.candidateBytes(&control, path) + short_row + max_id_digits > capacity) break;
+        _ = try control.openWorkspace(.{ .workspace_root = path, .intent = .directory, .trust = .explicitly_trusted });
+        count += 1;
+    }
+
+    // An ASCII byte in the basename appears in both name and root. A byte in
+    // a parent appears only in the root. This fits the last row on either OS.
+    var extra = capacity - try Helpers.candidateBytes(&control, short);
+    const leaf_extra: usize = @min(extra / 2, 200);
+    extra -= 2 * leaf_extra;
+    var relative: [1024]u8 = undefined;
+    var fitted = std.Io.Writer.fixed(&relative);
+    for (0..4) |_| {
+        const padding = @min(extra, 200);
+        try fitted.splatByteAll('a', 1 + padding);
+        try fitted.writeByte('/');
+        extra -= padding;
+    }
+    try std.testing.expectEqual(@as(usize, 0), extra);
+    try fitted.writeAll("fit");
+    try fitted.splatByteAll('w', leaf_extra);
+    const final_root = try Helpers.path(temp.dir, fitted.buffered());
+    defer a.free(final_root);
+    _ = try control.openWorkspace(.{ .workspace_root = final_root, .intent = .directory, .trust = .explicitly_trusted });
+    count += 1;
+    try std.testing.expectEqual(capacity, try product_workspace.registrationBytes(&control.workspace));
+
+    const scratch = try a.alloc(u8, 2 * capacity);
+    defer a.free(scratch);
+    const before = try control.workspaceListBytes();
+    const initial_snapshot = try Helpers.verifySnapshot(&control, scratch, count, true);
+    const revision = control.currentRevision();
+    const excess = try Helpers.path(temp.dir, "rejected");
+    defer a.free(excess);
+    try std.testing.expectError(error.WorkspaceDirectoryCapacity, control.openWorkspace(.{ .workspace_root = excess, .intent = .directory, .trust = .explicitly_trusted }));
+    try std.testing.expectEqual(count, control.workspace.historyCount());
+    try std.testing.expectEqual(revision, control.currentRevision());
+    try std.testing.expectEqual(before, try control.workspaceListBytes());
+    try std.testing.expectEqual(initial_snapshot, try Helpers.verifySnapshot(&control, scratch, count, true));
+
+    try control.removeProjectAtEpoch(project, project_epoch);
+    const removed = try control.workspaceListBytes();
+    try std.testing.expectEqual(before + 1, removed);
+    const removed_snapshot = try Helpers.verifySnapshot(&control, scratch, count, false);
+    const selected = try control.openWorkspace(.{ .workspace_root = project_path, .intent = .directory, .trust = .explicitly_trusted });
+    try std.testing.expectEqual(project, selected);
+    try std.testing.expectEqual(project_epoch, try control.workspaceEpoch(selected));
+    const reselected = try control.workspaceListBytes();
+    try std.testing.expect(reselected > removed); // recentOrder advanced from one digit.
+    try std.testing.expect(reselected <= capacity);
+    try std.testing.expectEqual(capacity, try product_workspace.registrationBytes(&control.workspace));
+    const reselected_snapshot = try Helpers.verifySnapshot(&control, scratch, count, false);
+    std.debug.print("boundary directories={d} admitted={d} workspaces={d}/{d}/{d} snapshots={d}/{d}/{d}\n", .{
+        count, capacity, before, removed, reselected, initial_snapshot, removed_snapshot, reselected_snapshot,
+    });
 }
