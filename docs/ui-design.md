@@ -614,6 +614,8 @@ AgentCore typed CoreEvent
 
 #### Output projection 与可见迁移
 
+`commentary`、`provisional` 和 `final/partial` 共用正文的字号和行高。在主阅读流中使用正文色，完成后位于过程折叠内的 `commentary` 展开时使用次级文字色。
+
 Renderer 每次只读取当前完整 `RunOutput`，不在本地累积 text chunk：
 
 | Host output 状态                                    | Renderer 行为                                                  |

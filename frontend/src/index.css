@@ -3073,13 +3073,13 @@ summary::-webkit-details-marker {
 .run-process-fold[data-expanded="false"] > button > svg {
   transform: rotate(-90deg);
 }
+.run-process-fold [data-output-disposition="commentary"] {
+  color: var(--ui-content-muted);
+}
 .run-deliverables {
   display: grid;
   gap: 8px;
   min-width: 0;
-}
-.run-commentary-item {
-  color: var(--ui-content-muted);
 }
 .run-process-header {
   display: grid;
