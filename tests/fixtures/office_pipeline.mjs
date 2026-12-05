@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { windowsPowerShell } from "../../scripts/test-support/windows-powershell.mjs";
 import { protocolTextSse } from "./provider_protocol.mjs";
 
-const [tracePath, mode, archive] = process.argv.slice(2);
+const [tracePath, mode, archive, componentHost] = process.argv.slice(2);
 const workspace = dirname(tracePath);
 const resources = join(workspace, "resources");
 const skillResources = mode.startsWith("skill-resource-");
@@ -45,7 +45,10 @@ function start() {
     },
   ];
 }
+const managed = mode === "managed-interpreter" ?
+  await (await import("./office_component_restart.mjs")).prepareRestart(componentHost, workspace) : null;
 function command() {
+  if (managed) return managed.command;
   if (mode === "bash-search") return "rg -n needle existing.txt";
   if (mode === "bash-write")
     return "echo updated > existing.txt; echo created > created.txt";
@@ -273,9 +276,10 @@ const server = createServer(async (request, response) => {
       const result = results.at(-1);
       if (mode === "deny") {
         if (!result.is_error) throw Error("denied operation was not refused");
-      } else if (mode === "bash-background") {
+      } else if (mode === "bash-background" || managed) {
         if (result.is_error || JSON.parse(result.content).status !== "started")
           throw Error("background Bash command did not start");
+        if (managed) await managed.verify();
       } else {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.
@@ -341,8 +345,8 @@ const server = createServer(async (request, response) => {
           type: "input_json_delta",
           partial_json: JSON.stringify({
             command: command(),
-            timeout: 10000,
-            ...(mode === "bash-background" && { run_in_background: true }),
+            timeout: managed ? 90000 : 10000,
+            ...((mode === "bash-background" || managed) && { run_in_background: true }),
           }),
         },
       },

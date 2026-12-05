@@ -36,13 +36,20 @@ import {
 export type SettingsFocusTarget = "title" | "account" | "models" | "archived";
 
 type SettingsSection =
-  "general" | "account" | "models" | "instructions" | "archived" | "about";
+  | "components"
+  | "general"
+  | "account"
+  | "models"
+  | "instructions"
+  | "archived"
+  | "about";
 type AutomaticWorkspaceRootAction = "choose" | "reset" | "retry";
 type AutomaticWorkspaceRootMutationOutcome = "applied" | "cancelled" | false;
 export function SettingsPage({
   archiveManagement,
   globalInstructions,
   aboutContent,
+  componentsContent,
   account,
   metaskStopTargets,
   accountFeedback,
@@ -77,6 +84,7 @@ export function SettingsPage({
   archiveManagement?: ArchivedTasksProps;
   globalInstructions?: GlobalInstructionsActions;
   aboutContent: ReactNode;
+  componentsContent?: ReactNode;
   account: AccountView;
   metaskStopTargets: number;
   accountFeedback?: ReactNode;
@@ -359,6 +367,24 @@ export function SettingsPage({
             </span>
             <span>{t("settings.archived_tasks")}</span>
           </a>
+          {componentsContent && (
+            <a
+              className="focus-ring"
+              href="#settings-components"
+              aria-current={
+                activeSection === "components" ? "location" : undefined
+              }
+              onClick={(event) => {
+                event.preventDefault();
+                setActiveSection("components");
+              }}
+            >
+              <span className="settings-nav-icon" aria-hidden="true">
+                <Icon name="archive" />
+              </span>
+              <span>{t("components.title")}</span>
+            </a>
+          )}
           <a
             className="focus-ring"
             href="#settings-about"
@@ -401,6 +427,7 @@ export function SettingsPage({
           {activeSection === "archived" && archiveManagement && (
             <ArchivedTasks {...archiveManagement} />
           )}
+          {activeSection === "components" && componentsContent}
           {activeSection === "about" && (
             <section
               id="settings-about"
