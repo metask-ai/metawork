@@ -85,3 +85,4 @@ function RelaunchAfterUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
+; Automatic CI routing probe.
