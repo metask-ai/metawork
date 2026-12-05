@@ -575,6 +575,8 @@ export const zhCN: Record<MessageId, string> = {
   "workspace.remove_close_failed": "上次关闭任务未完成，目录访问权限已保留。",
   "workspace.removing_short": "正在移除",
   "task.list": "任务",
+  "task.expand_projects": "展开项目",
+  "task.collapse_projects": "收起项目",
   "task.expand_recent": "展开最近会话",
   "task.collapse_recent": "收起最近会话",
   "task.recent": "最近",

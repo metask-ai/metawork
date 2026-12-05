@@ -1,4 +1,4 @@
-import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
+import logoMarkUrl from "../../../../assets/brand/logo-ui-mark.svg?url";
 import logoWordmarkUrl from "../../../../assets/brand/logo-wordmark.svg?url";
 
 export function BrandLogo({

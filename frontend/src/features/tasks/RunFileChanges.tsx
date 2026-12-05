@@ -47,14 +47,14 @@ export function RunFileChangesSummary({
       type="button"
       variant="ghost"
       size="lg"
-      className="h-11 w-full justify-start gap-2 px-2 text-left"
+      className="run-file-changes-summary justify-start gap-2 text-left"
       onClick={(event) => onReview(event.currentTarget)}
     >
-      <span className="text-base text-(--ui-content-muted)" aria-hidden="true">
+      <span className="text-sm text-(--ui-content-muted)" aria-hidden="true">
         <Icon name="file-diff" />
       </span>
-      <span className="min-w-0 flex flex-1 items-center gap-1.5 text-sm">
-        <span className="font-medium text-(--ui-content-primary)">
+      <span className="min-w-0 flex items-center gap-1.5 text-xs">
+        <span className="font-normal text-(--ui-content-muted)">
           {t("file_changes.title")}
         </span>
         <span className="text-(--ui-content-muted)" aria-hidden="true">
@@ -72,11 +72,9 @@ export function RunFileChangesSummary({
           </span>
         )}
       </span>
-      <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-(--ui-content-primary)">
-        {t("file_changes.review")}
-        <span aria-hidden="true">
-          <Icon name="chevron-right" />
-        </span>
+      <span className="sr-only">{t("file_changes.review")}</span>
+      <span aria-hidden="true">
+        <Icon name="chevron-right" />
       </span>
     </Button>
   );

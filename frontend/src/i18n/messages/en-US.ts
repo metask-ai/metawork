@@ -660,6 +660,8 @@ export const enUS = {
     "Some tasks could not be closed. Folder access has been retained.",
   "workspace.removing_short": "Removing",
   "task.list": "Tasks",
+  "task.expand_projects": "Expand projects",
+  "task.collapse_projects": "Collapse projects",
   "task.expand_recent": "Expand recent conversations",
   "task.collapse_recent": "Collapse recent conversations",
   "task.recent": "Recent",
