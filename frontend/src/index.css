@@ -3054,16 +3054,6 @@ summary::-webkit-details-marker {
   color: var(--ui-content-muted);
 }
 
-.run-thinking-text {
-  max-height: 9rem;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 4px 0;
-  font: inherit;
-  color: var(--ui-content-muted);
-}
-.run-live-thinking,
 .run-terminal-heading {
   font-size: var(--text-control);
   color: var(--ui-content-muted);
@@ -3198,11 +3188,6 @@ button.run-process-header:hover {
   padding: 0;
   border-top: 1px solid var(--ui-border);
   list-style: none;
-}
-
-.run-process-tools .run-process-thought-toggle {
-  display: flex;
-  align-items: center;
 }
 
 .run-process-tools-status {

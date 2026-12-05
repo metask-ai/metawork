@@ -56,7 +56,7 @@ test("approval keeps its own output slot when commentary follows before the next
     [],
     [],
     [],
-    [{ firstOrder: "2", afterOutputCount: 2 }],
+    [{ firstOrder: "2", afterOutputCount: 2, firstTool: { kind: "bash" } }],
     [{ requestId: "1", order: "1", afterOutputCount: 1 }],
   );
   assert.deepEqual(

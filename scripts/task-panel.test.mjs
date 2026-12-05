@@ -11507,23 +11507,66 @@ for (const afterOutputCount of [undefined, 1]) {
     }
   });
 }
-test("thinking after text in the same final segment folds before the answer", () => {
-  const r = runWithProcess([thoughtGroup]);
-  const view = render(taskContentElement(task({ runs: [r] })));
-  const fold = view.container.querySelector(".run-process-fold button");
-  assert.equal(fold.getAttribute("aria-expanded"), "false");
-  assert.equal(screen.queryByText("Thought for less than 1 second"), null);
-  assert.ok(screen.getByText("Release is ready"));
-  fireEvent.click(fold);
-  assert.ok(
-    within(fold.parentElement).getByText("Thought for less than 1 second"),
+test("a completed thinking-only run keeps commentary and the answer without a process fold", () => {
+  const r = runWithProcess([thoughtGroup], {
+    output: { ...run().output, commentary: ["I will check the release."] },
+  });
+  const view = render(
+    taskContentElement(task({ approvalMode: "auto_review", runs: [r] })),
   );
-  assert.ok(
-    fold.compareDocumentPosition(screen.getByText("Release is ready")) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+  assert.equal(view.container.querySelector(".run-process-group"), null);
+  assert.ok(screen.getByText("I will check the release."));
+  assert.ok(screen.getByText("Release is ready"));
+});
+test("expanded tool groups omit thinking text and duration from the process page", async () => {
+  const r = runWithProcess([
+    {
+      ...thoughtGroup,
+      lastOrder: "2",
+      tools: { read: 1 },
+      firstTool: { kind: "read", target: "release.md" },
+      thinkingElapsedMs: "5000",
+    },
+  ]);
+  const view = render(
+    taskContentElement(task({ approvalMode: "auto_review", runs: [r] }), "1", {
+      loadRunTools: async () => ({
+        generation: "1",
+        requestId: "1",
+        state: "ready",
+        securityEpoch: "1",
+        revision: r.process.revision,
+        total: "2",
+        entries: [
+          {
+            kind: "thinking",
+            order: "1",
+            afterOutputCount: 0,
+            text: "Compare release options privately",
+            truncated: false,
+            redacted: false,
+            elapsedMs: "5000",
+          },
+          technicalTool({ order: "2", input: '{"path":"release.md"}' }),
+        ],
+        nextAfterOrder: null,
+      }),
+    }),
+  );
+  fireEvent.click(view.container.querySelector(".run-process-fold button"));
+  const group = view.container.querySelector(".run-process-group");
+  fireEvent.click(
+    within(group).getByRole("button", { name: "Read release.md" }),
+  );
+  assert.ok(await within(group).findByText("Read", { exact: true }));
+  assert.equal(group.querySelector(".run-process-tools").children.length, 1);
+  assert.doesNotMatch(
+    group.textContent,
+    /Thought for|5 seconds|Compare release options privately/,
   );
 });
-test("a tool started after final remains visible after the answer when the process folds", () => {
+test("a tool started after final remains visible after the answer without an earlier thinking fold", () => {
   const late = {
     ...thoughtGroup,
     afterOutputCount: 1,
@@ -11535,15 +11578,14 @@ test("a tool started after final remains visible after the answer when the proce
   };
   const r = runWithProcess([thoughtGroup, late]);
   const view = render(taskContentElement(task({ runs: [r] })));
-  const fold = view.container.querySelector(".run-process-fold");
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
   const tool = screen.getByRole("button", { name: "Read late.md" });
-  assert.equal(fold.contains(tool), false);
   assert.ok(
     screen.getByText("Release is ready").compareDocumentPosition(tool) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
 });
-test("parallel groups expose the last active group and quiet thinking never displays a clock", () => {
+test("active tools take precedence and quiet thinking shows only a stage label", () => {
   const groups = [1, 21].map((n) => ({
     ...thoughtGroup,
     firstOrder: String(n),
@@ -11559,7 +11601,11 @@ test("parallel groups expose the last active group and quiet thinking never disp
       startedAtMs: null,
     },
   }));
-  const r = runWithProcess(groups, { phase: "running", terminal: null });
+  const r = runWithProcess(groups, {
+    phase: "running",
+    terminal: null,
+    activity: { kind: "executing_tools", inFlight: "2" },
+  });
   const view = render(
     taskContentElement(task({ currentRunId: r.id, runs: [r] })),
   );
@@ -11570,9 +11616,17 @@ test("parallel groups expose the last active group and quiet thinking never disp
   );
   assert.ok(screen.getByText("Reading active-21"));
   assert.equal(screen.queryByText("Reading active-1"), null);
+  assert.equal(view.container.querySelector(".run-stage"), null);
   const quiet = runWithProcess([thoughtGroup], {
     phase: "running",
     terminal: null,
+    activity: { kind: "thinking" },
+    output: {
+      ...run().output,
+      commentary: ["I will compare the options."],
+      response: "",
+      responseKind: null,
+    },
   });
   quiet.process.thinkingLive = {
     order: "1",
@@ -11580,12 +11634,24 @@ test("parallel groups expose the last active group and quiet thinking never disp
     startedAtMs: "1000",
   };
   view.rerender(
-    taskContentElement(task({ currentRunId: quiet.id, runs: [quiet] }), "2"),
+    taskContentElement(
+      task({
+        approvalMode: "auto_review",
+        currentRunId: quiet.id,
+        runs: [quiet],
+      }),
+      "2",
+      {},
+      "zh-CN",
+    ),
   );
-  const block = view.container.querySelector(".run-live-thinking");
-  assert.ok(within(block).getByText("Thinking"));
-  assert.ok(within(block).getByText("Considering both options"));
-  assert.doesNotMatch(block.textContent, /second|[0-9]/);
+  assert.equal(
+    view.container.querySelector(".run-stage").textContent,
+    "正在思考",
+  );
+  assert.equal(view.container.querySelector(".run-process-group"), null);
+  assert.ok(screen.getByText("I will compare the options."));
+  assert.equal(screen.queryByText("Considering both options"), null);
 });
 test("stopped, interrupted and failed runs show the last tool group expanded", () => {
   for (const phase of ["stopped", "interrupted", "failed"]) {

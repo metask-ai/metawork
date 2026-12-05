@@ -151,7 +151,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 `process = { revision, segments, thinkingLive? }` 描述工具和思考的顺序。`revision` 与[过程明细命令](#process-page-command)同源。过程明细、运行状态或分组边界变化时推进版本，包括用户插话和审批卡改变分组。块已截断后，单纯丢弃后续 chunk 保持当前版本。
 
-每个 segment 是可独立折叠的一组。说明、用户插话、审批卡片和生成媒体划分段落。每组累计到第 20 个工具调用时结束，下一个条目另起一组。思考块不占调用名额。
+每个 segment 是一个过程分组。说明、用户插话、审批卡片和生成媒体划分段落。每组累计到第 20 个工具调用时结束，下一个条目另起一组。思考块不占调用名额。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -167,7 +167,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | mcp | other`。
 
-当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。界面展开显示「思考中」及末尾文字，开放期间不显示秒数，也不以静默时间推断关闭。关闭后按首末 chunk 的采样下限显示时长，不足一秒写「不到 1 秒」。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。
+当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
 taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { media, links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`media` 是该 Run 全部 Host 生图与生视频引用，从不截断；`links` 是其余带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接与成果锚点只从 `fileReferences` 解析，不等待 Tool 页。
 

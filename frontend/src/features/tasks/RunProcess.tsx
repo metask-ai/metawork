@@ -1,11 +1,9 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import type {
   RunActivity,
   RunFileChanges,
   ProcessToolKind,
-  RunProcess as ProcessView,
-  ThinkingView,
   ToolView,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -417,10 +415,6 @@ function targetLabel(kind: ProcessToolKind, target: string | null) {
     return target?.replace(/^mcp__/, "").replaceAll("__", " · ");
   return target;
 }
-function thoughtLabel(ms: string | null, t: I18nValue["t"]) {
-  if (ms === null) return t("process.thought_unknown");
-  return t("process.thought", { time: durationLabel(BigInt(ms), t) });
-}
 function durationLabel(ms: bigint, t: I18nValue["t"]) {
   const n = ms / 1000n;
   if (n === 0n) return t("process.less_second");
@@ -451,7 +445,6 @@ function RunningToolTime({
 function groupTitle(s: ProcessSegment, current: boolean, t: I18nValue["t"]) {
   const kinds = Object.keys(s.tools) as ProcessToolKind[];
   const count = Object.values(s.tools).reduce((a, b) => a + b, 0);
-  if (!count) return thoughtLabel(s.thinkingElapsedMs, t);
   if (current && s.running)
     return [
       t(keyFor(s.running.kind, "running")),
@@ -483,33 +476,6 @@ function groupTitle(s: ProcessSegment, current: boolean, t: I18nValue["t"]) {
       }),
     )
     .join(" · ");
-}
-function ThinkingText({ entry }: { entry: ThinkingView }) {
-  const { t } = useI18n();
-  return (
-    <>
-      <pre className="run-thinking-text">{entry.text}</pre>
-      {(entry.truncated || entry.transportTruncated) && (
-        <small>{t("process.truncated")}</small>
-      )}
-    </>
-  );
-}
-function LiveThinking({ tail }: { tail: string }) {
-  const { t } = useI18n();
-  const ref = useRef<HTMLPreElement>(null);
-  useEffect(() => {
-    const node = ref.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }, [tail]);
-  return (
-    <div className="run-live-thinking">
-      <strong>{t("process.thinking")}</strong>
-      <pre className="run-thinking-text" ref={ref}>
-        {tail}
-      </pre>
-    </div>
-  );
 }
 export function RunStage({
   presentation,
@@ -560,7 +526,6 @@ export function RunProcess({
   current = false,
   synchronized = true,
   terminal = false,
-  live,
   expanded,
   onExpandedChange,
   expandedToolIds,
@@ -573,7 +538,6 @@ export function RunProcess({
   current?: boolean;
   synchronized?: boolean;
   terminal?: boolean;
-  live?: ProcessView["thinkingLive"];
   expanded: boolean;
   onExpandedChange: (open: boolean) => void;
   expandedToolIds: ReadonlySet<string>;
@@ -583,13 +547,7 @@ export function RunProcess({
 }) {
   const { t } = useI18n();
   const bodyId = useId();
-  const onlyLive = !!live && !segment.firstTool && segment.thinking === 1;
-  const { page, retry } = useProcessGroup(
-    toolSource,
-    segment,
-    expanded && !onlyLive,
-  );
-  if (onlyLive) return <LiveThinking tail={live.tail} />;
+  const { page, retry } = useProcessGroup(toolSource, segment, expanded);
   return (
     <section
       className="run-process run-process-group"
@@ -640,40 +598,12 @@ export function RunProcess({
                     }
                     onReviewFileChanges={onReviewFileChanges}
                   />
-                ) : entry.order === live?.order ? null : (
-                  <li key={entry.order}>
-                    {segment.thinking === 1 && !segment.firstTool ? (
-                      <ThinkingText entry={entry} />
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="run-process-tool run-process-thought-toggle focus-ring"
-                          aria-expanded={expandedToolIds.has(
-                            "thought:" + entry.order,
-                          )}
-                          onClick={() =>
-                            onToolExpandedChange(
-                              "thought:" + entry.order,
-                              !expandedToolIds.has("thought:" + entry.order),
-                            )
-                          }
-                        >
-                          {thoughtLabel(entry.elapsedMs, t)}
-                        </button>
-                        {expandedToolIds.has("thought:" + entry.order) && (
-                          <ThinkingText entry={entry} />
-                        )}
-                      </>
-                    )}
-                  </li>
-                ),
+                ) : null,
               )}
             </ul>
           )}
         </div>
       )}
-      {live && <LiveThinking tail={live.tail} />}
     </section>
   );
 }

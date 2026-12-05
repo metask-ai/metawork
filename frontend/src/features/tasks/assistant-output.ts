@@ -173,7 +173,11 @@ export function foldProcessEntries(
   entries: RunReadingEntry[],
   run: RunView,
 ): (RunReadingEntry | ProcessFold)[] {
-  if (run.phase !== "completed" || !run.process.segments.length) return entries;
+  if (
+    run.phase !== "completed" ||
+    !entries.some((entry) => entry.kind === "group")
+  )
+    return entries;
   const flow: (RunReadingEntry | ProcessFold)[] = [];
   let fold: ProcessFold | undefined;
   let lastFold: ProcessFold | undefined;
@@ -418,6 +422,7 @@ export function deriveRunReadingFlow(
   pendingOrder: string | null = null,
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
+  const toolSegments = segments.filter((segment) => segment.firstTool);
   const entries: RunReadingEntry[] = [];
   let start = 0,
     prefixMax = 0;
@@ -432,7 +437,7 @@ export function deriveRunReadingFlow(
       redacted: false,
     };
     if (
-      segments.length &&
+      toolSegments.length &&
       lastAssistant.parts.length > 1 &&
       lastAssistant.parts.at(-1)?.disposition !== "commentary"
     ) {
@@ -456,7 +461,7 @@ export function deriveRunReadingFlow(
     entry: RunReadingEntry;
   };
   const messages: Positioned[] = [
-    ...segments.map((segment, index) => ({
+    ...toolSegments.map((segment, index) => ({
       anchor: segment.afterOutputCount,
       order: BigInt(segment.firstOrder),
       localSequence: 0,

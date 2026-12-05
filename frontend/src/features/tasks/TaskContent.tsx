@@ -1752,7 +1752,6 @@ const RunExchange = memo(function RunExchange({
     if (segment.runningCount) current = segment;
     if (segment.firstTool) lastToolGroup = segment;
   }
-  const live = run.process.thinkingLive;
   const stopped = !presentation.active && run.phase !== "completed";
   const supplement = (
     <>
@@ -1761,15 +1760,14 @@ const RunExchange = memo(function RunExchange({
         runId: run.id,
         disabled: !synchronized || requestingStop,
       })}
-      {presentation.active &&
-        ((!current && !live) || !synchronized || requestingStop) && (
-          <RunStage
-            presentation={presentation}
-            synchronized={synchronized}
-            requestingStop={requestingStop}
-            reviewingPermission={reviewingPermission}
-          />
-        )}
+      {presentation.active && (!current || !synchronized || requestingStop) && (
+        <RunStage
+          presentation={presentation}
+          synchronized={synchronized}
+          requestingStop={requestingStop}
+          reviewingPermission={reviewingPermission}
+        />
+      )}
       {!responseInfoAt && outputsEntry}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
@@ -1920,13 +1918,6 @@ const RunExchange = memo(function RunExchange({
           current={current === segment}
           synchronized={synchronized}
           terminal={!presentation.active}
-          live={
-            live &&
-            BigInt(live.order) >= BigInt(segment.firstOrder) &&
-            BigInt(live.order) <= BigInt(segment.lastOrder)
-              ? live
-              : undefined
-          }
           toolSource={{
             loader: loadRunTools,
             cache: toolsCache,
