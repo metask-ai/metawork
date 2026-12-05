@@ -537,6 +537,7 @@ call ABI
 | `tool_loop`                   | stopped / Product cause `tool_failure`                                                                        |
 | `checkpoint_budget_exhausted` | stopped / resource_limit                                                                       |
 | `checkpoint_resource_limit`   | stopped / resource_limit                                                                       |
+| `budget`、`backgrounded`      | failed / dependency_contract_failure（Host 未设置 Run 预算，也未请求转入后台）                 |
 
 Run admission 使用 SDK 的 `MAX_TURNS_V1`，不另设产品回合阈值；它是依赖执行边界，不是用户对话次数额度。受控停止后 Task 可等待新的用户意图，但 Run 保持 stopped，不因此产生同步 `waiting_ui` 请求。
 

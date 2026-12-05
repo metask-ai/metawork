@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- AgentCore 升级至 `0.18.0-fork.2`，适配 ABI revision 30 扩充后的必需接口。
+
 ## [0.3.2] - 2026-12-03
 
 ### Added
