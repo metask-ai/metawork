@@ -14,6 +14,13 @@ const sqlite = @import("metawork_storage_sqlite");
 
 pub const migrations = [_]sql.Migration{
     .{ .version = 1, .name = "message_cache", .sql = inbox.cache_schema },
+    .{ .version = 2, .name = "rebuild_receipt_keys", .sql =
+    \\DELETE FROM conversation_messages;
+    \\DELETE FROM conversations;
+    \\DELETE FROM messages;
+    \\UPDATE sync_state SET head_id = NULL, head_at_ms = NULL, tail_id = NULL, tail_at_ms = NULL, history_complete = 0,
+    \\  revision = revision + 1, reset_revision = revision + 1;
+    },
 };
 
 /// The account scope as Product publishes it: hex of the service and member.
@@ -206,10 +213,12 @@ pub const Stored = struct {
     revision: u64,
     unread: bool,
     parser_version: u32,
-    content: union(enum) {
+    content: Content,
+
+    const Content = union(enum) {
         message: inbox.Message,
         unusable: inbox.UnusableReason,
-    },
+    };
 };
 
 pub const PageRequest = union(enum) {
@@ -264,7 +273,8 @@ fn integer(value: sql.Value) u64 {
 // An empty object means read at an unknown time. An absent key means unread.
 fn encodeReceipts(a: std.mem.Allocator, recipients: []const inbox.Recipient) ![]const u8 {
     var receipts: std.json.Value = .{ .object = .empty };
-    for (recipients) |recipient| {
+    // The object borrows these ID slices until it is serialized below.
+    for (recipients) |*recipient| {
         if (!recipient.read) continue;
         var receipt: std.json.Value = .{ .object = .empty };
         if (recipient.read_at_ms) |at| try receipt.object.put(a, "at", .{ .integer = @intCast(at) });
@@ -910,34 +920,41 @@ pub const Store = struct {
         fn append(rows: *PageRows, row: sql.Row) !void {
             const id: inbox.Id = try .init(optionalText(row.value(0)) orelse return error.InvalidRow);
             const order: Order = .{ .at_ms = integer(row.value(1)), .seq = integer(row.value(2)) };
-            const usable = integer(row.value(5)) != 0;
-            var stored: Stored = .{
+            try rows.items.append(rows.a, .{
                 .id = id,
                 .order = order,
                 .revision = integer(row.value(3)),
                 .unread = integer(row.value(4)) != 0,
                 .parser_version = @intCast(@min(integer(row.value(7)), std.math.maxInt(u32))),
-                .content = .{ .unusable = if (optionalText(row.value(6))) |reason| std.meta.stringToEnum(inbox.UnusableReason, reason) orelse .invalid else .invalid },
-            };
-            if (usable) {
-                const direction = std.meta.stringToEnum(inbox.Direction, optionalText(row.value(8)) orelse return error.InvalidRow) orelse return error.InvalidRow;
-                const from = try std.json.parseFromSliceLeaky(inbox.Peer, rows.a, optionalText(row.value(9)) orelse return error.InvalidRow, .{});
-                const recipients = try decodeRecipients(rows.a, optionalText(row.value(13)) orelse "[]", optionalText(row.value(14)) orelse "{}");
-                stored.content = .{ .message = .{
-                    .id = id,
-                    .sent_at_ms = order.at_ms,
-                    .direction = direction,
-                    .from = from,
-                    .recipients = recipients,
-                    .text = try rows.a.dupe(u8, optionalText(row.value(10)) orelse ""),
-                    .truncated = integer(row.value(11)) != 0,
-                    .task_ids = try std.json.parseFromSliceLeaky([]inbox.Id, rows.a, optionalText(row.value(15)) orelse "[]", .{}),
-                    .read_state = if (integer(row.value(4)) != 0) .unread else .read,
-                    .from_agent = if (optionalText(row.value(12))) |agent| inbox.Name.truncated(inbox.utf8Whole(agent)) else null,
-                    .conversations = &.{},
-                } };
+                .content = decodeContent(rows.a, row, id, order.at_ms) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => .{ .unusable = .invalid },
+                },
+            });
+        }
+
+        fn decodeContent(a: std.mem.Allocator, row: sql.Row, id: inbox.Id, sent_at_ms: u64) !Stored.Content {
+            if (integer(row.value(5)) == 0) {
+                const reason = optionalText(row.value(6)) orelse return error.InvalidRow;
+                return .{ .unusable = std.meta.stringToEnum(inbox.UnusableReason, reason) orelse .invalid };
             }
-            try rows.items.append(rows.a, stored);
+            const direction = std.meta.stringToEnum(inbox.Direction, optionalText(row.value(8)) orelse return error.InvalidRow) orelse return error.InvalidRow;
+            const from = try std.json.parseFromSliceLeaky(inbox.Peer, a, optionalText(row.value(9)) orelse return error.InvalidRow, .{});
+            const recipients = try decodeRecipients(a, optionalText(row.value(13)) orelse return error.InvalidRow, optionalText(row.value(14)) orelse return error.InvalidRow);
+            const task_ids = try std.json.parseFromSliceLeaky([]inbox.Id, a, optionalText(row.value(15)) orelse return error.InvalidRow, .{});
+            return .{ .message = .{
+                .id = id,
+                .sent_at_ms = sent_at_ms,
+                .direction = direction,
+                .from = from,
+                .recipients = recipients,
+                .text = try a.dupe(u8, optionalText(row.value(10)) orelse ""),
+                .truncated = integer(row.value(11)) != 0,
+                .task_ids = task_ids,
+                .read_state = if (integer(row.value(4)) != 0) .unread else .read,
+                .from_agent = if (optionalText(row.value(12))) |agent| inbox.Name.truncated(inbox.utf8Whole(agent)) else null,
+                .conversations = &.{},
+            } };
         }
     };
 };
@@ -1140,6 +1157,59 @@ test "inbox cache: read receipts only grow" {
     try testing.expectEqual(@as(?u64, 15), recipient.read_at_ms);
 }
 
+const first_uuid = "b59384c0-77e2-4d8d-8cd3-524fcf082209";
+const second_uuid = "316fdbb9-39c6-45cc-bb32-997ecae0e3a1";
+
+fn recipientWithReceipt(id: []const u8, at: ?u64) inbox.Recipient {
+    return .{ .peer = Fixture.peer(id), .read = at != null, .read_at_ms = at };
+}
+
+fn groupMessage(arena: std.mem.Allocator, recipients: []const inbox.Recipient) !inbox.Entry {
+    const from = Fixture.peer("me-id");
+    return .{ .message = .{
+        .id = try .init("group"),
+        .sent_at_ms = 10,
+        .direction = .out,
+        .from = from,
+        .recipients = recipients,
+        .text = "hi both",
+        .task_ids = &.{},
+        .conversations = try inbox.conversationPeers(arena, .out, from, recipients),
+    } };
+}
+
+fn expectGroupReceipts(page: Page, expected: []const inbox.Recipient) !void {
+    try testing.expectEqual(1, page.messages.len);
+    try testing.expect(page.messages[0].content == .message);
+    const actual = page.messages[0].content.message.recipients;
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |*want, *got| {
+        try testing.expectEqualStrings(want.peer.id.slice(), got.peer.id.slice());
+        try testing.expectEqual(want.read, got.read);
+        try testing.expectEqual(want.read_at_ms, got.read_at_ms);
+    }
+}
+
+fn checkGroupReceipts(recipients: []const inbox.Recipient) !void {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const sent = try groupMessage(f.a(), recipients);
+    _ = try f.commit(.forward, 0, &.{sent});
+    try expectGroupReceipts(try f.latest(recipients[0].peer.id.slice()), recipients);
+}
+
+test "inbox cache: two UUID recipients keep their own read times" {
+    try checkGroupReceipts(&.{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, 23) });
+}
+
+test "inbox cache: a single read receipt belongs to the UUID recipient who read" {
+    try checkGroupReceipts(&.{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, null) });
+}
+
+test "inbox cache: a read receipt survives different recipient ID lengths" {
+    try checkGroupReceipts(&.{ recipientWithReceipt("ann", 15), recipientWithReceipt(second_uuid, null) });
+}
+
 test "inbox cache: a member page writes nothing newer than head and registers every entry under the member" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -1258,6 +1328,39 @@ test "inbox cache: a read event marks what the user received read and gives a me
     try testing.expectEqual(@as(?u64, 35), (try f.latest("ann")).messages[2].content.message.recipients[0].read_at_ms);
 }
 
+test "inbox cache: undecodable message content only invalidates its own row" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const result = try f.commit(.forward, 0, &.{
+        f.message("first", 10, .in, "ann", "before", .read),
+        f.message("sender", 20, .in, "ann", "bad sender", .unread),
+        f.message("recipients", 30, .in, "ann", "bad recipients", .unread),
+        f.message("read_receipts", 40, .in, "ann", "bad receipts", .unread),
+        f.message("related_ids", 50, .in, "ann", "bad task IDs", .unread),
+        f.message("last", 60, .in, "ann", "after", .read),
+    });
+    const columns = .{ "sender", "recipients", "read_receipts", "related_ids" };
+    const bad_json = "{\"ann\":{},\"ann\":{}}";
+    inline for (columns) |column| {
+        try testing.expect(f.store.db.mutate(&.{.{ .statement = .{
+            .sql = "UPDATE messages SET " ++ column ++ " = ? WHERE message_id = ?",
+            .params = &.{ .{ .text = bad_json }, .{ .text = column } },
+        }, .expected_changes = .{ .exactly = 1 } }}) == .committed);
+    }
+    const messages = (try f.latest("ann")).messages;
+    try testing.expectEqual(6, messages.len);
+    try testing.expectEqualStrings("before", messages[0].content.message.text);
+    inline for (columns, 1..) |column, index| {
+        const stored = messages[index];
+        try testing.expectEqualStrings(column, stored.id.slice());
+        try testing.expectEqual(inbox.UnusableReason.invalid, stored.content.unusable);
+        try testing.expectEqual((index + 1) * 10, stored.order.at_ms);
+        try testing.expectEqual(result.committed.revision, stored.revision);
+        try testing.expect(stored.unread);
+    }
+    try testing.expectEqualStrings("after", messages[5].content.message.text);
+}
+
 test "inbox cache: a page keeps to its size and text budget; changes go on from whole revisions" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -1304,6 +1407,54 @@ test "inbox cache: a page keeps to its size and text budget; changes go on from 
     }
     try testing.expectEqual(@as(usize, 60), seen);
     try testing.expect(reads >= 2);
+}
+
+test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection owner" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try temp.dir.realPathFileAlloc(testing.io, ".", a);
+    const path = try std.fs.path.join(a, &.{ dir, inbox.cache_database_name });
+    const scopes = [_]Scope{ @splat('a'), @splat('b') };
+    const recipients = [_]inbox.Recipient{ recipientWithReceipt(first_uuid, 15), recipientWithReceipt(second_uuid, 23) };
+    const sent = try groupMessage(a, &recipients);
+    const me = sent.message.from.id;
+    var revisions: [scopes.len]u64 = undefined;
+    {
+        const v1 = try sqlite.Database.create(testing.io, testing.allocator, .{ .file = path }, migrations[0..1]);
+        defer v1.destroy() catch unreachable;
+        const store: Store = .{ .db = v1.capability() };
+        try store.rememberOwner("connection", me);
+        for (&scopes, &revisions) |*scope, *revision| {
+            const result = try store.commit(a, scope, .{ .r0 = 0, .me = me, .source = .forward, .entries = &.{sent}, .history_complete = true });
+            revision.* = result.committed.revision;
+        }
+        const duplicate_receipts = "{\"" ++ second_uuid ++ "\":{\"at\":15},\"" ++ second_uuid ++ "\":{\"at\":23}}";
+        try testing.expect(store.db.mutate(&.{.{ .statement = .{
+            .sql = "UPDATE messages SET read_receipts = ?",
+            .params = &.{.{ .text = duplicate_receipts }},
+        }, .expected_changes = .{ .exactly = scopes.len } }}) == .committed);
+    }
+
+    const opened = open(testing.io, testing.allocator, dir, null).?;
+    defer opened.database.destroy() catch unreachable;
+    try testing.expectEqual(Storage.persistent, opened.storage);
+    try testing.expectEqual(migrations.len, opened.database.schemaVersion());
+    const store: Store = .{ .db = opened.database.capability() };
+    try testing.expectEqualStrings(me.slice(), (try store.knownOwner("connection")).?.slice());
+    for (&scopes, revisions) |*scope, previous| {
+        const sync = (try store.readState(scope)).?;
+        try testing.expect(sync.head == null and sync.tail == null and !sync.history_complete);
+        try testing.expectEqual(previous + 1, sync.revision);
+        try testing.expectEqual(sync.revision, sync.reset_revision);
+        inline for (.{ "conversation_messages", "conversations", "messages" }) |table| {
+            try testing.expectEqual(0, try store.count(scope, "SELECT count(*) FROM " ++ table ++ " WHERE scope = ?1", &.{}));
+        }
+        _ = try store.commit(a, scope, .{ .r0 = sync.revision, .me = me, .source = .forward, .entries = &.{sent} });
+        try expectGroupReceipts(try store.page(a, scope, first_uuid, .latest), &recipients);
+    }
 }
 
 test "inbox cache: a damaged file is set aside with its write-ahead files; a newer client's file is left alone" {
@@ -1355,7 +1506,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
 
     // A file written by a newer client: kept as it is; this run is in memory.
     try temp.dir.deleteFile(testing.io, inbox.cache_database_name);
-    const newer = migrations ++ [_]sql.Migration{.{ .version = 2, .name = "future", .sql = "CREATE TABLE future (x INTEGER) STRICT;" }};
+    const newer = migrations ++ [_]sql.Migration{.{ .version = migrations.len + 1, .name = "future", .sql = "CREATE TABLE future (x INTEGER) STRICT;" }};
     (try sqlite.Database.create(testing.io, testing.allocator, .{ .file = path }, &newer)).destroy() catch unreachable;
     const before = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});
     {
