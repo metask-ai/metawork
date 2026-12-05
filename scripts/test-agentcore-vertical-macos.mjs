@@ -2834,7 +2834,8 @@ desktopVertical: try {
   const transport = await automate("snapshot");
   assertTransport(transport.stdout);
   await stopApplication("checkpoint restart stop");
-  await rm(compactCheckpoint.blobPath, { force: true });
+  if (compactCheckpoint.blobPath !== null)
+    await rm(compactCheckpoint.blobPath, { force: true });
   await rm(automationDir, { recursive: true, force: true });
   startApplication();
   await waitForBridge();
@@ -2867,17 +2868,26 @@ desktopVertical: try {
     taskId,
   );
   await assertRetainedOriginals(retainedAttachmentPaths);
-  await poll(
-    async () => {
-      const health = await readCheckpointHealth(taskId);
-      return health?.checkpoint === null &&
-        health.checkpointAnchor === "blob_missing"
-        ? health
-        : null;
-    },
-    commandTimeoutMs,
-    "missing checkpoint startup reconciliation",
-  );
+  if (compactCheckpoint.blobPath !== null) {
+    await poll(
+      async () => {
+        const health = await readCheckpointHealth(taskId);
+        return health?.checkpoint === null &&
+          health.checkpointAnchor === "blob_missing"
+          ? health
+          : null;
+      },
+      commandTimeoutMs,
+      "missing checkpoint startup reconciliation",
+    );
+  } else {
+    // Startup has no blob to reconcile for a saved session: the record
+    // stands, and AgentCore still holds the session it names.
+    const health = await readCheckpointHealth(taskId);
+    assert.equal(health.checkpointAnchor, "available");
+    assert.equal(health.checkpoint.blob, null);
+    assert.ok(await readSavedSession(health.savedSessionId));
+  }
   await invokeBridge("metawork.tasks.archive", {
     taskId,
     archived: true,
@@ -3428,12 +3438,34 @@ async function readCheckpointEvidence(
   const blobDescriptor = descriptor.blob;
   const terminal = descriptor.anchor?.terminal;
   if (
-    !blobDescriptor ||
     !descriptor.session ||
     !descriptor.anchor ||
     terminal?.kind !== terminalKind ||
     String(terminal.id) !== terminalId ||
-    String(descriptor.anchor.binding_epoch) !== bindingEpoch ||
+    String(descriptor.anchor.binding_epoch) !== bindingEpoch
+  )
+    throw new Error(
+      `checkpoint descriptor is malformed: ${JSON.stringify(descriptor)}`,
+    );
+  // A Task that keeps an AgentCore saved session has no blob: its evidence
+  // is the saved session the record names, which AgentCore wrote itself.
+  if (blobDescriptor === null) {
+    if (descriptor.session.logical_session_id !== task.savedSessionId)
+      throw new Error(
+        `saved session record names another session: ${JSON.stringify(descriptor)}`,
+      );
+    const saved = await readSavedSession(task.savedSessionId);
+    if (saved === null) return null;
+    return {
+      blobPath: null,
+      byteSize: String(saved.bytes),
+      generation: null,
+      historyMainByteSize: (await stat(historyPath)).size,
+      sessionId: task.savedSessionId,
+      savedSessionPath: saved.path,
+    };
+  }
+  if (
     BigInt(blobDescriptor.byte_size) <= 0n ||
     !/^[0-9a-f]{64}$/.test(blobDescriptor.digest)
   )
@@ -3469,7 +3501,31 @@ async function readCheckpointEvidence(
   };
 }
 
+// An automation build's user home is its Workspace, and the window names the
+// AgentCore state root below it.
+async function readSavedSession(sessionId) {
+  const projects = join(canonicalWorkspace, ".metacodes", "projects");
+  let entries;
+  try {
+    entries = await readdir(projects);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  for (const project of entries) {
+    const file = join(projects, project, sessionId, "transcript.jsonl");
+    try {
+      return { path: file, bytes: (await stat(file)).size };
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  return null;
+}
+
+// A saved-session Task has no blob path; nothing of it can be left behind.
 async function expectMissing(filePath) {
+  if (filePath === null) return;
   try {
     await readFile(filePath);
   } catch (error) {

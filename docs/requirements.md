@@ -264,7 +264,7 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
 - 新建 Task 的 Conversation 保存为 AgentCore 已保存会话，与 MetaCodes CLI 保存的会话是同一种记录、位于同一 state root：CLI 在同一 Workspace 目录可以用 `metacodes --resume <id>` 接着该 Task 对话，MetaWork 再次打开该 Task 后模型能看到 CLI 追加的内容。此前创建的 Task 没有会话 id，继续按 checkpoint 恢复和运行，数据留在原处，不迁移。已保存会话同样不恢复未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
 - 已保存会话的 state root 由 AgentCore 按 MetaCodes CLI 的规则解析（`METACODES_HOME`，否则用户目录下的 `.metacodes`）。安装时另行指定了 state root 的 CLI 需要用 `--state-dir` 指向同一位置才能与 MetaWork 互通；
-- 已保存会话的已知限制：同一会话只在同一 AgentCore Runtime 内防止重复打开，MetaCodes CLI 与 MetaWork 同时打开同一会话不会被拒绝，各自追加会使记录交错；CLI 追加的内容进入模型上下文，但 Task 界面不显示；
+- 已保存会话的已知限制：同一会话只在同一 AgentCore Runtime 内防止重复打开，MetaCodes CLI 与 MetaWork 同时打开同一会话不会被拒绝，各自追加会使记录交错；CLI 追加的内容进入模型上下文，但 Task 界面不显示；删除 Task 只删除 MetaWork 的产品历史，AgentCore 没有提供删除已保存会话的入口，会话记录留在 state root，MetaCodes CLI 仍可列出并续写；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 
