@@ -11,7 +11,12 @@ const Allocator = std.mem.Allocator;
 const Office = agent.read_office;
 const OfficeReader = *const fn (std.Io, Allocator, std.Io.File, Office.Arguments, [32]u8, *const std.atomic.Value(bool)) Office.Outcome;
 const Open = *const fn (std.Io, []const u8, []const u8) anyerror!std.Io.File;
+pub const Dependencies = struct {
+    context: *anyopaque,
+    query_fn: *const fn (*anyopaque, Allocator, u64, u64, bool) ?[]u8,
+};
 pub const Effects = struct {
+    dependencies: ?Dependencies = null,
     transport: agent.CompletionTransport,
     decoder: attachment.ImagePreparation,
     office_reader: OfficeReader,
@@ -19,6 +24,10 @@ pub const Effects = struct {
 };
 
 const Files = struct {
+    task_id: u64 = 0,
+    interactive: bool = false,
+    dependencies: ?Dependencies = null,
+
     office_reader: OfficeReader,
     open_file: Open,
     arena: std.heap.ArenaAllocator,
@@ -31,6 +40,12 @@ const Files = struct {
     credential: ?*Preparation.Credential,
     cursor_key: [32]u8,
 
+    fn queryDependencies(ctx: *anyopaque, allocator: Allocator, run_id: u64, cancel: *const std.atomic.Value(bool)) ?[]u8 {
+        const self: *Files = @ptrCast(@alignCast(ctx));
+        const deps = self.dependencies orelse return null;
+        if (cancel.load(.acquire)) return null;
+        return deps.query_fn(deps.context, allocator, self.task_id, run_id, self.interactive);
+    }
     fn destroy(ctx: *anyopaque) void {
         const self: *Files = @ptrCast(@alignCast(ctx));
         const allocator = self.arena.child_allocator;
@@ -160,7 +175,7 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
     const effects = control.file_readers orelse return null;
     const self = try control.allocator.create(Files);
     errdefer control.allocator.destroy(self);
-    self.* = .{ .arena = .init(control.allocator), .io = control.io, .workspace = undefined, .store = null, .limit = control.attachments.limits.max_file_bytes, .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(control.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
+    self.* = .{ .task_id = record.durable.id, .interactive = record.durable.permission_interaction == .interactive, .dependencies = effects.dependencies, .arena = .init(control.allocator), .io = control.io, .workspace = undefined, .store = null, .limit = control.attachments.limits.max_file_bytes, .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(control.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
     errdefer if (self.credential) |credential| credential.release();
     errdefer self.arena.deinit();
     const a = self.arena.allocator();
@@ -183,7 +198,7 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
         try self.add(&control.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
     };
     return .{
-        .office = .{ .context = self, .read_fn = Files.readOffice },
+        .office = .{ .context = self, .read_fn = Files.readOffice, .dependencies_fn = Files.queryDependencies },
         .release_fn = Files.destroy,
         .original_name_fn = Files.originalName,
         .vision = if (route) |selected| .{

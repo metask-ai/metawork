@@ -50,8 +50,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 6);
-            var tools = copy.host_tools.?[0..6].*;
+            std.debug.assert(copy.host_tool_count == 7);
+            var tools = copy.host_tools.?[0..7].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -66,9 +66,9 @@ const CoreProbe = struct {
             std.debug.assert(host.allowed_tool_count == 16);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
             var previous_rules = host.permission_rules.?.*;
-            previous_rules.allow_count = 1;
-            host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
-            host.allowed_tool_count -= 6 - active.legacy_host_count;
+            previous_rules.allow_count = if (active.legacy_host_count == 6) 2 else 1;
+            host.permission_rules = if (active.legacy_host_count >= 5) &previous_rules else null;
+            host.allowed_tool_count -= 7 - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -405,7 +405,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 6) {
+    if (old_host_count < 7) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -462,7 +462,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 6 and grant;
+    const changed = old_host_count < 7 and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -494,8 +494,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(6, true, .current);
-    try checkpointTools(6, true, .changed_image_schema);
+    try checkpointTools(7, true, .current);
+    try checkpointTools(7, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -1347,6 +1347,7 @@ test "ViewImage first restore invalidates a legacy Write grant, matching policy 
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);
     try checkpointTools(6, true, .current);
+    try checkpointTools(7, true, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {

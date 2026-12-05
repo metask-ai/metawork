@@ -70,3 +70,24 @@ pub const Snapshot = struct {
         };
     }
 };
+
+pub const TaskAction = enum { install, repair, cancel, decline, @"continue" };
+pub const Ticket = struct {
+    run: u64,
+    id: [32]u8,
+    decision: enum { waiting, declined, consumed } = .waiting,
+};
+pub const TaskCard = struct {
+    run: u64,
+    ticket: [32]u8,
+    component: Snapshot,
+};
+
+pub const Host = struct {
+    context: *anyopaque,
+    describe_fn: *const fn (*anyopaque) Snapshot,
+    card_fn: *const fn (*anyopaque, u64) ?TaskCard,
+    action_fn: *const fn (*anyopaque, u64, []const u8, u32, TaskAction) bool,
+    restore_fn: *const fn (*anyopaque, u64, []const u8) void,
+    change_fn: *const fn (*anyopaque, u32, Action) bool,
+};

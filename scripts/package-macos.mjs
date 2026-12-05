@@ -1,3 +1,4 @@
+import { stageOfficeSkill } from "./office-skill-assets.mjs";
 import { withReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -979,6 +980,10 @@ async function buildPackagedMacosApp(
     "--signing",
     "none",
   ]);
+  stageOfficeSkill(
+    path.join(repositoryRoot, "zig-out", "Resources"),
+    path.join(packagedAppPath, "Contents", "Resources"),
+  );
   stageMacosAppIcon(appIconArtifact, packagedAppPath);
   stageMacosMinimumSystemVersion(packagedAppPath);
   stageMacosTrayIcon();

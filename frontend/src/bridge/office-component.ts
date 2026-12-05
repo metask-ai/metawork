@@ -61,3 +61,15 @@ export type OfficeComponentView = ReturnType<typeof decodeOfficeComponent>;
 export function decodeComponentChange(raw: unknown) {
   return booleanValue(object(raw, "$", ["accepted"]).accepted, "$.accepted");
 }
+
+export type OfficeTaskAction =
+  Exclude<ComponentAction, "reinstall"> | "decline" | "continue";
+export function decodeOfficeTaskCard(raw: unknown) {
+  if (raw === null) return null;
+  const item = object(raw, "$", ["requestId", "component", "canContinue"]);
+  return {
+    requestId: stringValue(item.requestId, "$.requestId"),
+    component: decodeOfficeComponent(item.component),
+    canContinue: booleanValue(item.canContinue, "$.canContinue"),
+  };
+}

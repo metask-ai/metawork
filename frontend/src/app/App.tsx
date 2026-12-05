@@ -1,3 +1,4 @@
+import { OfficeTaskCard } from "../features/tasks/OfficeTaskCard.tsx";
 import { OfficeComponentSettings } from "../features/settings/OfficeComponentSettings.tsx";
 import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
@@ -5420,6 +5421,22 @@ export default function App() {
   );
   const composerFooter = (
     <>
+      {!newTaskDraftActive &&
+        activeTask &&
+        !bridgeUnavailable &&
+        !activeTask.archived &&
+        activeTask.lifecycle === "open" && (
+          <OfficeTaskCard
+            key={activeTask.id + ":" + bridgeGeneration}
+            taskId={activeTask.id}
+            generation={bridgeGeneration}
+            runId={activeTask.currentRunId}
+            running={["queued", "running", "waiting_ui", "stopping"].includes(
+              activeTask.currentRunPhase ?? "",
+            )}
+            client={client}
+          />
+        )}
       {activeTask?.sessionCloseRetryAvailable && (
         <div>
           <p className="projection-note" role="status">

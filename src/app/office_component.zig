@@ -25,6 +25,8 @@ pub const Coordinator = struct {
     view: model.Snapshot,
     thread: ?std.Thread = null,
     unchecked: ?Gen = null,
+    verified: ?Gen = null,
+    tickets: std.AutoHashMapUnmanaged(u64, model.Ticket) = .empty,
     observe_owner: bool = false,
     started: ?Io.Timestamp = null,
 
@@ -49,6 +51,7 @@ pub const Coordinator = struct {
     pub fn deinit(self: *Coordinator) void {
         self.cancellation.cancel();
         if (self.thread) |t| t.join();
+        self.tickets.deinit(self.arena.child_allocator);
         self.root.close(self.io);
         self.arena.deinit();
     }
@@ -73,6 +76,10 @@ pub const Coordinator = struct {
     pub fn request(self: *Coordinator, revision: u32, action: model.Action) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        return self.requestLocked(revision, action);
+    }
+
+    fn requestLocked(self: *Coordinator, revision: u32, action: model.Action) bool {
         if (revision != self.view.revision or !self.view.allows(action)) return false;
         if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
             .component = log.literal("office-python"),
@@ -96,6 +103,123 @@ pub const Coordinator = struct {
             return false;
         };
         return true;
+    }
+
+    pub fn dependencies(self: *Coordinator, a: Allocator, task: u64, run_id: u64, interactive: bool) ![]u8 {
+        _ = self.snapshot(); // starts only local startup verification
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const previous = self.tickets.get(task);
+        if (previous) |ticket| if (ticket.run > run_id) return error.StaleRequest;
+        const same = if (previous) |ticket| ticket.run == run_id else false;
+        if (self.view.phase == .ready and !same) {
+            const gen = self.verified orelse return error.Unavailable;
+            const path = try std.fs.path.join(a, &.{ self.root_path, &gen, self.spec.executable });
+            defer a.free(path);
+            if (std.Io.Dir.cwd().access(self.io, path, .{})) |_| {
+                _ = self.tickets.remove(task);
+                return std.json.Stringify.valueAlloc(a, .{ .status = "ready", .version = self.spec.version, .python = path }, .{});
+            } else |_| self.transition(.repair_required, .checksum);
+        }
+        if (!interactive) return std.json.Stringify.valueAlloc(a, .{ .status = "settings_required", .phase = self.view.phase }, .{});
+        if (!same) {
+            var random: [16]u8 = undefined;
+            try self.io.randomSecure(&random);
+            try self.tickets.put(self.arena.child_allocator, task, .{ .id = std.fmt.bytesToHex(random, .lower), .run = run_id });
+        }
+        const ticket = self.tickets.get(task).?;
+        const status: []const u8 = switch (ticket.decision) {
+            .declined => "declined",
+            .consumed => "continued",
+            .waiting => switch (self.view.phase) {
+                .not_installed => "awaiting_confirmation",
+                .ready => "awaiting_continue",
+                else => @tagName(self.view.phase),
+            },
+        };
+        return std.json.Stringify.valueAlloc(a, .{ .status = @as([]const u8, status), .requestId = @as([]const u8, &ticket.id), .reason = self.view.reason }, .{});
+    }
+
+    pub fn host(self: *Coordinator) model.Host {
+        return .{ .context = self, .describe_fn = Port.describe, .change_fn = Port.change, .card_fn = Port.card, .action_fn = Port.act, .restore_fn = Port.restore };
+    }
+    const Port = struct {
+        fn coordinator(ctx: *anyopaque) *Coordinator {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn describe(ctx: *anyopaque) model.Snapshot {
+            return coordinator(ctx).snapshot();
+        }
+        fn change(ctx: *anyopaque, rev: u32, action: model.Action) bool {
+            return coordinator(ctx).request(rev, action);
+        }
+        fn card(ctx: *anyopaque, task: u64) ?model.TaskCard {
+            return coordinator(ctx).taskCard(task);
+        }
+        fn act(ctx: *anyopaque, task: u64, id: []const u8, rev: u32, action: model.TaskAction) bool {
+            return coordinator(ctx).taskAction(task, id, rev, action);
+        }
+        fn restore(ctx: *anyopaque, task: u64, id: []const u8) void {
+            coordinator(ctx).restoreContinuation(task, id);
+        }
+    };
+
+    // Requests only belong to live Task records. The main thread owns this
+    // lookup and never waits for an installation to perform housekeeping.
+    pub fn discardDeletedTasks(self: *Coordinator, tasks: anytype) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        var keys = self.tickets.keyIterator();
+        while (keys.next()) |key| if (!tasks.taskExists(key.*)) {
+            _ = self.tickets.remove(key.*);
+        };
+    }
+
+    pub fn taskCard(self: *Coordinator, task: u64) ?model.TaskCard {
+        _ = self.snapshot();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ticket = self.tickets.get(task) orelse return null;
+        if (ticket.decision != .waiting) return null;
+        var view = self.view;
+        view.received = self.received.load(.acquire);
+        return .{ .run = ticket.run, .ticket = ticket.id, .component = view };
+    }
+
+    pub fn taskAction(self: *Coordinator, task: u64, id: []const u8, revision: u32, action: model.TaskAction) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ticket = self.tickets.getPtr(task) orelse return false;
+        if (revision != self.view.revision or ticket.decision != .waiting or !std.mem.eql(u8, id, &ticket.id)) return false;
+        switch (action) {
+            .install => return self.requestLocked(revision, .install),
+            .repair => return self.requestLocked(revision, .repair),
+            .cancel => return self.requestLocked(revision, .cancel),
+            .decline => {
+                if (self.view.busy()) return false;
+                ticket.decision = .declined;
+            },
+            .@"continue" => {
+                if (self.view.phase != .ready) return false;
+                ticket.decision = .consumed;
+            },
+        }
+        return true;
+    }
+
+    pub fn restoreContinuation(self: *Coordinator, task: u64, id: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ticket = self.tickets.getPtr(task) orelse return;
+        if (std.mem.eql(u8, id, &ticket.id) and ticket.decision == .consumed) ticket.decision = .waiting;
+    }
+
+    fn markVerified(self: *Coordinator, gen: Gen) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.checkCancel();
+        self.verified = gen;
+        self.transition(.ready, null);
     }
 
     fn transition(self: *Coordinator, phase: model.Phase, reason: ?model.Failure) void {
@@ -274,7 +398,7 @@ pub const Coordinator = struct {
         self.mutex.unlock(self.io);
         const gen = current orelse return;
         try self.verifyGeneration(&gen);
-        try self.stage(.ready);
+        try self.markVerified(gen);
     }
     fn verifyGeneration(self: *Coordinator, gen: []const u8) !void {
         const a = self.arena.child_allocator;
@@ -354,7 +478,7 @@ pub const Coordinator = struct {
             if (self.root.readFile(self.io, "current", &buf)) |pointer| {
                 if (generation(pointer)) |gen| {
                     if (self.verifyGeneration(&gen)) |_| {
-                        try self.stage(.ready);
+                        try self.markVerified(gen);
                         return;
                     } else |err| if (err == error.Cancelled) return err;
                 }
@@ -402,6 +526,7 @@ pub const Coordinator = struct {
         try pointer.file.writeStreamingAll(self.io, &gen);
         try pointer.file.sync(self.io);
         try pointer.replace(self.io);
+        self.verified = gen;
         self.transition(.ready, null);
     }
 
@@ -482,7 +607,7 @@ pub const TestDownload = struct {
     reject: bool = false,
     pause: bool = false,
     full: bool = false,
-    calls: usize = 0,
+    calls: std.atomic.Value(usize) = .init(0),
 
     pub fn transport(self: *TestDownload) http.Transport {
         return .{ .context = self, .download_fn = download, .perform_fn = unused };
@@ -492,7 +617,7 @@ pub const TestDownload = struct {
     }
     fn download(ctx: *anyopaque, _: updates.Url, sink: *Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
         const self: *TestDownload = @ptrCast(@alignCast(ctx));
-        self.calls += 1;
+        _ = self.calls.fetchAdd(1, .release);
         if (self.pause) {
             while (cancel.state.load(.acquire) == 0) Io.sleep(cancel.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
@@ -527,6 +652,35 @@ fn awaitTest(self: *Coordinator) !void {
     return error.InstallTimeout;
 }
 
+test "task requests fence superseded runs, other tasks and declined downloads" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var local: TestDownload = .{};
+    var c = try Coordinator.init(a, std.testing.io, path, @embedFile("office_component_manifest"), @import("metawork_product_identity").version, local.transport(), null);
+    defer c.deinit();
+
+    const background = try c.dependencies(a, 1, 1, false);
+    defer a.free(background);
+    try std.testing.expect(std.mem.indexOf(u8, background, "settings_required") != null);
+    try std.testing.expect(c.taskCard(1) == null);
+    a.free(try c.dependencies(a, 1, 2, true));
+    const old = c.taskCard(1).?;
+    a.free(try c.dependencies(a, 1, 3, true));
+    const current = c.taskCard(1).?;
+    try std.testing.expect(!c.taskAction(1, &old.ticket, old.component.revision, .install));
+    try std.testing.expect(!c.taskAction(2, &current.ticket, current.component.revision, .install));
+    try std.testing.expectError(error.StaleRequest, c.dependencies(a, 1, 2, true));
+    try std.testing.expect(c.taskAction(1, &current.ticket, current.component.revision, .decline));
+    try std.testing.expect(!c.taskAction(1, &current.ticket, current.component.revision, .install));
+    const declined = try c.dependencies(a, 1, 3, true);
+    defer a.free(declined);
+    try std.testing.expect(std.mem.indexOf(u8, declined, "declined") != null);
+    try std.testing.expectEqual(@as(usize, 0), local.calls.load(.acquire));
+}
+
 test "Office component Settings consent, cancellation, bad digest, storage failure and crash cleanup" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -539,7 +693,7 @@ test "Office component Settings consent, cancellation, bad digest, storage failu
     var c = try Coordinator.init(a, io, path, @embedFile("office_component_manifest"), @import("metawork_product_identity").version, download.transport(), null);
     defer c.deinit();
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
-    try std.testing.expectEqual(0, download.calls);
+    try std.testing.expectEqual(0, download.calls.load(.acquire));
     try std.testing.expectError(error.FileNotFound, c.root.access(io, "staging", .{}));
     const revision = c.snapshot().revision;
     try std.testing.expect(c.request(revision, .install));
@@ -587,7 +741,7 @@ test "Office component installs and repairs the real pinned runtime and collects
         try awaitTest(&other);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
         try std.testing.expectEqual(model.Phase.ready, other.snapshot().phase);
-        try std.testing.expectEqual(@as(usize, 1), download.calls + other_download.calls);
+        try std.testing.expectEqual(@as(usize, 1), download.calls.load(.acquire) + other_download.calls.load(.acquire));
         var buf: [128]u8 = undefined;
         old = Coordinator.generation(try c.root.readFile(io, "current", &buf)).?;
         const name = try std.fs.path.join(a, &.{ &old, c.spec.executable });

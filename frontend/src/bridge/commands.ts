@@ -11,6 +11,8 @@ export const commands = {
   windowChromeDisconnect: "metawork.host.windowChrome.disconnect",
   openExternalLink: "metawork.host.links.openExternal",
   registerNotificationText: "metawork.host.notifications.registerText",
+  componentsTaskCard: "metawork.components.taskCard",
+  componentsTaskAction: "metawork.components.taskAction",
   componentsDescribe: "metawork.components.describe",
   componentsChange: "metawork.components.change",
   updatesCheck: "metawork.updates.check",

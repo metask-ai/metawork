@@ -1,5 +1,7 @@
 import {
   decodeOfficeComponent,
+  decodeOfficeTaskCard,
+  type OfficeTaskAction,
   decodeComponentChange,
   type ComponentAction,
 } from "./office-component.ts";
@@ -339,6 +341,28 @@ export class BridgeClient {
       (command, payload) => this.invoke(command, payload),
       scope,
       this.viewCache,
+    );
+  }
+  async describeOfficeTask(taskId: string) {
+    return decodeOfficeTaskCard(
+      await this.invoke(commands.componentsTaskCard, { taskId }),
+    );
+  }
+  async changeOfficeTask(
+    generation: string,
+    taskId: string,
+    requestId: string,
+    revision: number,
+    action: OfficeTaskAction,
+  ) {
+    return decodeComponentChange(
+      await this.invoke(commands.componentsTaskAction, {
+        generation,
+        taskId,
+        requestId,
+        revision,
+        action,
+      }),
     );
   }
   async describeOfficeComponent() {

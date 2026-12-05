@@ -1,3 +1,4 @@
+import { cpSync } from "node:fs";
 import assert from "node:assert/strict";
 import {
   mkdirSync,
@@ -404,6 +405,10 @@ test("Windows runtime gate requires the Native release package and GUI executabl
       guiExecutableBytes(512, 0x8664),
     );
     writeFileSync(path.join(root, "app-icon.ico"), "icon");
+    const skills = path.join(root, "resources", "skills");
+    cpSync(new URL("../src/product/skill/builtin/", import.meta.url), skills, {
+      recursive: true,
+    });
     stageWindowsTrayIcon(root);
     stageWindowsWindowIcon(root);
     writeFileSync(

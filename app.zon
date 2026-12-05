@@ -19,6 +19,8 @@
     },
     .bridge = .{
         .commands = .{
+            .{ .name = "metawork.components.taskCard", .origins = .{"zero://app"} },
+            .{ .name = "metawork.components.taskAction", .origins = .{"zero://app"} },
             .{ .name = "metawork.components.describe", .origins = .{"zero://app"} },
             .{ .name = "metawork.components.change", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.check", .origins = .{"zero://app"} },

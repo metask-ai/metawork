@@ -16,7 +16,13 @@ pub const Arguments = struct {
 };
 pub const Failure = enum { invalid_arguments, path_denied, unsupported_format, encrypted, invalid_document, size_limit, invalid_cursor, source_changed, cancelled, unavailable, capacity, read_failed };
 pub const Outcome = union(enum) { page: []const u8, failed: Failure };
+pub const dependencies = struct {
+    pub const name = "LoadOfficeDependencies";
+    pub const description = "Get the product-managed Python for Office creation and editing. This query never starts a download. Only ready returns an executable. Otherwise report the status and stop; the user continues from the product card.";
+    pub const schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}";
+};
 pub const Input = struct {
+    dependencies_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64, *const std.atomic.Value(bool)) ?[]u8 = null,
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, std.mem.Allocator, Arguments, *const std.atomic.Value(bool)) Outcome,
 };

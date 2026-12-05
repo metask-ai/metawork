@@ -72,7 +72,7 @@ const McpRefreshLease = struct {
     registry_generation: ?u64,
 };
 
-const read_allow = [_]wire.BytesViewV1{ sdk.bytesView(vision_tool.name), sdk.bytesView(contract.read_office.name) };
+const read_allow = [_]wire.BytesViewV1{ sdk.bytesView(vision_tool.name), sdk.bytesView(contract.read_office.name), sdk.bytesView(contract.read_office.dependencies.name) };
 const host_rules = blk: {
     var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
     rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
@@ -256,7 +256,12 @@ pub const Runtime = struct {
         office_descriptor.description = sdk.bytesView(contract.read_office.description);
         office_descriptor.input_schema_json = sdk.bytesView(contract.read_office.schema);
         office_descriptor.execute = Session.executeOffice;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor };
+        var deps_descriptor = office_descriptor;
+        deps_descriptor.name = sdk.bytesView(contract.read_office.dependencies.name);
+        deps_descriptor.description = sdk.bytesView(contract.read_office.dependencies.description);
+        deps_descriptor.input_schema_json = sdk.bytesView(contract.read_office.dependencies.schema);
+        deps_descriptor.execute = Session.executeOfficeDependencies;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, deps_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -315,7 +320,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name, contract.read_office.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.read_office.dependencies.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));

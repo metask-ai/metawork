@@ -1286,6 +1286,15 @@ fn performCallback(
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});
         },
+        .office_dependencies => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse return rpc.encodeOk(method, allocator, null);
+            defer loan.giveBack();
+            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, null);
+            const query = input.dependencies_fn orelse return rpc.encodeOk(method, allocator, null);
+            const result = query(input.context, allocator, request.run_id, &callback.cancelled);
+            defer if (result) |value| allocator.free(value);
+            return rpc.encodeOk(method, allocator, result);
+        },
         .office_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
                 return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });

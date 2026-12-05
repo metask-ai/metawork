@@ -4891,6 +4891,17 @@ pub const Runtime = struct {
         return count;
     }
 
+    pub fn officeRequestCurrent(self: *const Runtime, task_id: u64, run_id: u64, continuation: bool) bool {
+        const task = self.findConst(task_id) orelse return false;
+        if (!modelIntentEditable(task) or task_policy.taskLifecycle(task) != .open or task_policy.runHistoryHighWater(task) != run_id) return false;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return false;
+        if (task_state.productTerminalFacts(run)) |terminal| {
+            if (terminal.outcome != .completed) return false;
+        } else if (continuation) return false;
+        for (task.input_submissions.items) |input| if (input.state == .waiting) return false;
+        return !continuation or task.runtime.active_operation == .none;
+    }
+
     pub fn taskBindingEpoch(self: *const Runtime, task_id: u64) ?u64 {
         const task = self.findConst(task_id) orelse return null;
         return task.durable.binding_epoch;

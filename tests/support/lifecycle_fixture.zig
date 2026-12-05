@@ -1140,10 +1140,10 @@ pub fn runtimeCreate(
     fake_core.lock();
     defer fake_core.unlock();
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 6 and
+        config.?.host_tool_count == 7 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1168,7 +1168,7 @@ pub fn runtimeCreate(
 
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
-    return rules.allow_count == 2 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
+    return rules.allow_count == 3 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[2]) catch "", "LoadOfficeDependencies") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
 }
 
 pub fn runtimeDestroy(
@@ -2886,7 +2886,7 @@ fn fakeCompletionPerform(
     };
 }
 
-fn fakeCompletionTransport() lifecycle.CompletionTransport {
+pub fn fakeCompletionTransport() lifecycle.CompletionTransport {
     return .{
         .context = &fake_core,
         .perform_fn = fakeCompletionPerform,

@@ -449,6 +449,14 @@ export const enUS = {
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
+  "components.task.title":
+    "Office Python is required to create or edit documents",
+  "components.task.install": "Download and continue",
+  "components.task.retry": "Retry download",
+  "components.task.decline": "Not now",
+  "components.task.continue": "Continue",
+  "components.task.waiting":
+    "Office Python is ready. Continue to resume this task.",
   "components.title": "Components",
   "components.unavailable": "Component status is unavailable.",
   "components.loading": "Reading component status…",

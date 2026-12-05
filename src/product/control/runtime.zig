@@ -3,6 +3,7 @@ const product_log = @import("metawork_log_contract");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
+const office_component = @import("metawork_product_office_component");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
@@ -5428,6 +5429,20 @@ pub const Runtime = struct {
                 try self.task_runtime.submitInput(task_id, binding_epoch, id, input.text, self.taskRuntimeOperationEffects());
             },
         }
+    }
+
+    pub fn actOnOfficeRequest(self: *Runtime, host: office_component.Host, task: u64, id: []const u8, revision: u32, action: office_component.TaskAction) Error!bool {
+        const card = host.card_fn(host.context, task) orelse return false;
+        const continuation = action == .@"continue";
+        if (!self.task_runtime.officeRequestCurrent(task, card.run, continuation) or !host.action_fn(host.context, task, id, revision, action)) return false;
+        if (!continuation) return true;
+        // Claim the ticket before admitting the one fixed input. Restore it only
+        // when admission fails, never after the input has been accepted.
+        errdefer host.restore_fn(host.context, task, id);
+        const result = try self.sendInput(id, task, .{ .text = "Continue the Office task. The user confirmed and the managed Office Python component is ready." });
+        if (result.outcome == .accepted) return true;
+        host.restore_fn(host.context, task, id);
+        return false;
     }
 
     pub fn taskBindingEpoch(self: *const Runtime, task_id: u64) Error!u64 {

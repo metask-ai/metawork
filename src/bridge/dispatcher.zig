@@ -181,11 +181,7 @@ pub const McpSecretSlot = union(enum) {
 };
 
 /// Application-owned Models effects that cannot run inside Product Control.
-pub const ComponentHost = struct {
-    context: *anyopaque,
-    describe_fn: *const fn (*anyopaque) component.Snapshot,
-    change_fn: *const fn (*anyopaque, u32, component.Action) bool,
-};
+pub const ComponentHost = component.Host;
 
 pub const UpdatesHost = struct {
     context: *anyopaque,
@@ -539,6 +535,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
+            .{ .name = commands.components_task_card, .function = describeComponentCard },
+            .{ .name = commands.components_task_action, .function = actOnComponentCard },
             .{ .name = commands.components_describe, .function = describeComponent },
             .{ .name = commands.components_change, .function = changeComponent },
             .{ .name = commands.updates_check, .function = checkUpdates },
@@ -1207,6 +1205,44 @@ pub const Dispatcher = struct {
         var w = std.Io.Writer.fixed(output);
         try std.json.Stringify.value(host.describe_fn(host.context), .{}, &w);
         return w.buffered();
+    }
+
+    fn describeComponentCard(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(struct { taskId: []const u8 }, invocation.request.payload);
+        defer parsed.deinit();
+        const task = try handlers.parseWireId(parsed.value.taskId);
+        const host = self.component_host orelse return "null";
+        const card = host.card_fn(host.context, task) orelse return "null";
+        const control = try self.requireProductControl();
+        if (!control.task_runtime.officeRequestCurrent(task, card.run, false)) return "null";
+        var w = std.Io.Writer.fixed(output);
+        try std.json.Stringify.value(.{
+            .requestId = @as([]const u8, &card.ticket),
+            .component = card.component,
+            .canContinue = card.component.phase == .ready and control.task_runtime.officeRequestCurrent(task, card.run, true),
+        }, .{}, &w);
+        return w.buffered();
+    }
+
+    fn actOnComponentCard(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        _ = output;
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(struct { generation: []const u8, taskId: []const u8, requestId: []const u8, revision: u32, action: component.TaskAction }, invocation.request.payload);
+        defer parsed.deinit();
+        const req = parsed.value;
+        try self.delivery.validateConnection(try handlers.parseWireId(req.generation), invocation.source.window_id);
+        const task = try handlers.parseWireId(req.taskId);
+        const rejected = "{\"accepted\":false}";
+        const host = self.component_host orelse return rejected;
+        const control = try self.requireProductControl();
+        return if (try control.actOnOfficeRequest(host, task, req.requestId, req.revision, req.action)) "{\"accepted\":true}" else rejected;
     }
 
     fn changeComponent(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

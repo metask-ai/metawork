@@ -183,3 +183,108 @@ test(
     }
   },
 );
+
+test(
+  "task card needs two distinct user gestures with the managed development component",
+  {
+    skip:
+      !process.env.METAWORK_OFFICE_TASK_TEST_HOST ||
+      !process.env.METAWORK_OFFICE_COMPONENT_ARCHIVE,
+  },
+  async () => {
+    const { OfficeTaskCard } = await vite.ssrLoadModule(
+      "/src/features/tasks/OfficeTaskCard.tsx",
+    );
+    const { decodeOfficeTaskCard } = await vite.ssrLoadModule(
+      "/src/bridge/office-component.ts",
+    );
+    const data = mkdtempSync(join(tmpdir(), "office-card-"));
+    const host = componentHost(
+      process.env.METAWORK_OFFICE_TASK_TEST_HOST,
+      data,
+      process.env.METAWORK_OFFICE_COMPONENT_ARCHIVE,
+    );
+    const actions = [];
+    const task = 7;
+    try {
+      const requested = await host.request({ command: "query", task });
+      assert.equal(requested.status, "awaiting_confirmation");
+      assert.equal(requested.python, undefined);
+      const client = {
+        async describeOfficeTask(taskId) {
+          return decodeOfficeTaskCard(
+            await host.request({ command: "card", task: Number(taskId) }),
+          );
+        },
+        async changeOfficeTask(generation, taskId, ticket, revision, action) {
+          assert.equal(generation, "9");
+          assert.equal(ticket, requested.requestId);
+          actions.push(action);
+          return host.request({
+            command: "act",
+            task: Number(taskId),
+            ticket,
+            revision,
+            action,
+          });
+        },
+      };
+      const locale = "en-US";
+      render(
+        createElement(
+          I18nContext.Provider,
+          {
+            value: {
+              locale,
+              setLocale() {},
+              t: (id, values) => translate(locale, id, values),
+            },
+          },
+          createElement(OfficeTaskCard, {
+            client,
+            taskId: String(task),
+            generation: "9",
+            runId: "1",
+            running: false,
+          }),
+        ),
+      );
+      const install = await screen.findByRole("button", {
+        name: "Download and continue",
+      });
+      assert.equal(await host.request({ command: "calls", task }), 0);
+      fireEvent.click(install);
+      const resume = await screen.findByRole(
+        "button",
+        { name: "Continue" },
+        { timeout: 120000 },
+      );
+      assert.equal(await host.request({ command: "calls", task }), 1);
+      assert.deepEqual(actions, ["install"]);
+      assert.equal(
+        (await host.request({ command: "query", task })).status,
+        "awaiting_continue",
+      );
+      fireEvent.click(resume);
+      fireEvent.click(resume);
+      await waitFor(() =>
+        assert.ok(
+          !screen.queryByRole("button", { name: "Continue" }),
+          "request is consumed",
+        ),
+      );
+      assert.deepEqual(actions, ["install", "continue"]);
+      assert.equal(
+        (await host.request({ command: "query", task, run: 2 })).status,
+        "ready",
+      );
+    } finally {
+      cleanup();
+      try {
+        await host.close();
+      } finally {
+        rmSync(data, { recursive: true, force: true });
+      }
+    }
+  },
+);
