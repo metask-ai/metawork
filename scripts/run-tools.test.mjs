@@ -137,9 +137,11 @@ test("expanding a group reads only its range across pages, including thinking", 
   const cache = new RunToolsCache(),
     calls = [];
   const thought = { kind: "thinking", order: "22", text: "reason" };
+  const bounds = [];
   await cache.read(
-    async (t, r, cursor) => {
+    async (t, r, cursor, through) => {
       calls.push(cursor);
+      bounds.push(through);
       return cursor === "20"
         ? page([tool(21), thought], { nextAfterOrder: "22" })
         : page([tool(40), tool(41)]);
@@ -151,6 +153,8 @@ test("expanding a group reads only its range across pages, including thinking", 
     "4",
   );
   assert.deepEqual(calls, ["20", "22"]);
+  // Every read asks the Host to stop at the group's last order.
+  assert.deepEqual(bounds, ["40", "40"]);
   assert.deepEqual(
     cache.get(groupKey).entries.map((x) => x.order),
     ["21", "22", "40"],

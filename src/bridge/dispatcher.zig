@@ -1813,11 +1813,13 @@ pub const Dispatcher = struct {
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         const run_id = try handlers.parseWireId(parsed.value.runId);
         const after_order = try handlers.parseWireId(parsed.value.afterOrder);
+        const through_order: ?u64 = if (parsed.value.throughOrder) |raw| try handlers.parseWireId(raw) else null;
         if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
+        if (through_order) |end| if (end <= after_order) return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
         const page_buffer = try self.allocator.alloc(u8, run_process_page_bytes);
         defer self.allocator.free(page_buffer);
-        const page = try control.writeProcessPage(page_buffer, task_id, run_id, after_order);
+        const page = try control.writeProcessPage(page_buffer, task_id, run_id, after_order, through_order);
         const result = try self.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
         defer self.allocator.free(result);
         var writer = std.Io.Writer.fixed(result);

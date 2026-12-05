@@ -5,6 +5,8 @@ export type RunToolsLoader = (
   taskId: string,
   runId: string,
   afterOrder: string,
+  /** The group's last order: the Host sends nothing after it. */
+  throughOrder?: string,
 ) => Promise<RunProcessPage>;
 export type ProcessRange = { firstOrder: string; lastOrder: string };
 type GroupPage = {
@@ -118,7 +120,12 @@ export class RunToolsCache {
     let pageRevision: string | undefined;
     try {
       for (;;) {
-        const page = await loader(taskId, runId, String(cursor));
+        const page = await loader(
+          taskId,
+          runId,
+          String(cursor),
+          range.lastOrder,
+        );
         if (this.get(key) !== pending) return;
         if (epoch !== undefined && page.securityEpoch !== epoch)
           throw new Error("Process page identity changed");

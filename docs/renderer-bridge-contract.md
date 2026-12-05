@@ -259,11 +259,11 @@ Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason 
 
 ### Process page command
 
-`metawork.tasks.process` 是 revision 1 command catalog 中的异步 command，按 Run 活动序号混排读取工具与思考块。request 精确为 `{ generation, requestId, taskId, runId, afterOrder }`，五个字段都是 canonical decimal `u64` string。`requestId` 非零，只用于让响应对应请求：读取是幂等的，共用一个连接的调用方各自计数，Host 不比较它们；`afterOrder = "0"` 表示从头读，否则只读 activity order 大于它的记录。Task 与 Run 必须是当前连接可投影的 Task 及其可投影 Run。
+`metawork.tasks.process` 是 revision 1 command catalog 中的异步 command，按 Run 活动序号混排读取工具与思考块。request 精确为 `{ generation, requestId, taskId, runId, afterOrder, throughOrder? }`，各字段都是 canonical decimal `u64` string。`requestId` 非零，只用于让响应对应请求：读取是幂等的，共用一个连接的调用方各自计数，Host 不比较它们；`afterOrder = "0"` 表示从头读，否则只读 activity order 大于它的记录。可选的 `throughOrder` 必须大于 `afterOrder`，表示只读到该 order 为止，Host 不读取也不发送它之后的记录；读取过程分组时传入该组的 lastOrder。Task 与 Run 必须是当前连接可投影的 Task 及其可投影 Run。
 
 响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。1 MiB 上限包含文本缓冲区的预留容量。共享历史预算不足时，Host 将可选思考内容标为 truncated，继续记录 Run。最终正文以 continued 续写时，思考锚点排在待合并文字之前。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
 
-单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
+单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
 
 ## 定时任务
 

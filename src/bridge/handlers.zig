@@ -763,6 +763,8 @@ pub const RunProcessRequest = struct {
     taskId: []const u8,
     runId: []const u8,
     afterOrder: []const u8,
+    /// Optional end of the requested range, after `afterOrder`.
+    throughOrder: ?[]const u8 = null,
 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {

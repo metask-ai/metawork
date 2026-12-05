@@ -10968,7 +10968,7 @@ pub const Runtime = struct {
 
     /// One page of a Run's Tool records for the Renderer, sanitized with the
     /// live credential set. Main-thread only; the output is borrowed.
-    pub fn writeProcessPage(self: *Runtime, output: []u8, task_id: u64, run_id: u64, after_order: u64) (Error || error{InvalidViewRequest})!ProcessPage {
+    pub fn writeProcessPage(self: *Runtime, output: []u8, task_id: u64, run_id: u64, after_order: u64, through_order: ?u64) (Error || error{InvalidViewRequest})!ProcessPage {
         // Like the other reads: nothing while shutting down, and nothing
         // before the projection has a security epoch to answer with.
         if (self.shutting_down) return error.ExecutorShuttingDown;
@@ -10979,7 +10979,7 @@ pub const Runtime = struct {
         try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
         try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
         const text = credentials.text(self.allocator);
-        return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, tool_page_source_bytes) catch |err| return @errorCast(err);
+        return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
     }
 };
 
@@ -17918,7 +17918,7 @@ test "process segments anchor tools after commentary and match parallel Core ids
     try std.testing.expectEqualStrings("pwd", segments[1].object.get("running").?.object.get("target").?.string);
     try std.testing.expectEqualStrings("4", segments[1].object.get("running").?.object.get("order").?.string);
     try std.testing.expectEqual(1, segments[1].object.get("thinking").?.integer);
-    const page = try control.writeProcessPage(&storage, 3, 7, 1);
+    const page = try control.writeProcessPage(&storage, 3, 7, 1, null);
     const details = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
     defer details.deinit();
     const entries = details.value.array.items;
@@ -18185,14 +18185,14 @@ test "withdrawn thinking removes all original bytes across redacted and truncate
     try std.testing.expect(run.thinking.items[2].truncated);
     try std.testing.expectEqual(task_test_state.thinking_block_limit, run.thinking.items[2].visible().len);
     var tiny: [240]u8 = undefined;
-    const cut = try control.writeProcessPage(&tiny, 3, 7, 2);
+    const cut = try control.writeProcessPage(&tiny, 3, 7, 2, null);
     try std.testing.expect(std.mem.indexOf(u8, cut.json, "\"transportTruncated\":true") != null);
     try applyProcessFixture(&control, "{\"output_segment_end\":{\"index\":3,\"turn\":1,\"group\":1,\"disposition\":\"discarded\",\"bytes\":1}}");
     const discarded = try std.fmt.allocPrint(std.testing.allocator, "{{\"thinking_discarded\":{{\"index\":3,\"turn\":1,\"group\":1,\"bytes\":{d}}}}}", .{9 * 32768 + "use fixture-token here".len});
     defer std.testing.allocator.free(discarded);
     try applyProcessFixture(&control, discarded);
     try std.testing.expect(run.event_projection_failure == null);
-    const page = try control.writeProcessPage(&storage, 3, 7, 0);
+    const page = try control.writeProcessPage(&storage, 3, 7, 0, null);
     try std.testing.expectEqual(1, page.total);
     try std.testing.expect(std.mem.indexOf(u8, page.json, "\"text\":\"keep\"") != null);
     for (0..5) |_| {
@@ -20739,7 +20739,7 @@ test "Bash presentation interprets only bounded known evidence and sanitizes dec
         tool.input_truncated = case.input_truncated;
         tool.content_truncated = case.content_truncated;
         var storage: [96 * 1024]u8 = undefined;
-        const page = try control.writeProcessPage(&storage, 3, 7, 0);
+        const page = try control.writeProcessPage(&storage, 3, 7, 0, null);
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
         defer parsed.deinit();
         const projected = parsed.value.array.items[0];
@@ -20793,7 +20793,7 @@ test "built-in Tool presentation projects readable parameters and failures" {
     }
 
     var storage: [128 * 1024]u8 = undefined;
-    const page = try control.writeProcessPage(&storage, 3, 7, 0);
+    const page = try control.writeProcessPage(&storage, 3, 7, 0, null);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
     defer parsed.deinit();
     const tools = parsed.value.array.items;
@@ -20833,7 +20833,7 @@ test "Runtime projects tools and full-width usage without parsing protocol in Re
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"toolLog\":{\"count\":\"1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"input\":\"18446744073709551615\"") != null);
     var page_storage: [16 * 1024]u8 = undefined;
-    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0)).json;
+    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).json;
     try std.testing.expect(std.mem.indexOf(u8, page, "\"name\":\"Bash\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "stdout\\nexit 0") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\"elapsedMs\":\"18446744073709551615\"") != null);
@@ -20952,7 +20952,7 @@ fn testToolPageOrders(control: *Runtime, output: []u8, source_budget: usize, ord
     var after: u64 = 0;
     var pages: u64 = 0;
     while (true) {
-        const page = try control.task_runtime.writeProcessPage(std.testing.allocator, output, text.task(), 3, 7, after, source_budget);
+        const page = try control.task_runtime.writeProcessPage(std.testing.allocator, output, text.task(), 3, 7, after, null, source_budget);
         try std.testing.expectEqual(ProcessPageState.ready, page.state);
         pages += 1;
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
@@ -20989,7 +20989,7 @@ test "Tool pages continue in activity order and repair a displaced slot order" {
     std.mem.swap(?task_test_state.ToolView, &run.tools[0], &run.tools[3]);
 
     const text = control.liveViewText();
-    const tail = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 5, tool_page_source_bytes);
+    const tail = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 5, null, tool_page_source_bytes);
     try std.testing.expectEqualStrings("[]", tail.json);
     try std.testing.expectEqual(@as(u64, 5), tail.total);
     try std.testing.expectEqual(run.tool_revision, tail.revision);
@@ -20998,8 +20998,33 @@ test "Tool pages continue in activity order and repair a displaced slot order" {
     try applyTestToolResult(&control, "f", "ok");
     try std.testing.expect(run.tool_revision > revision);
 
-    try std.testing.expectEqual(ProcessPageState.missing, (try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 4, 7, 0, tool_page_source_bytes)).state);
-    try std.testing.expectEqual(ProcessPageState.missing, (try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 8, 0, tool_page_source_bytes)).state);
+    try std.testing.expectEqual(ProcessPageState.missing, (try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 4, 7, 0, null, tool_page_source_bytes)).state);
+    try std.testing.expectEqual(ProcessPageState.missing, (try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 8, 0, null, tool_page_source_bytes)).state);
+}
+
+test "a bounded process page stops at its range and leaves nothing to continue" {
+    var control = try testRuntime();
+    defer control.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |id| try applyTestToolResult(&control, id, "ok");
+    var output: [16 * 1024]u8 = undefined;
+    const text = control.liveViewText();
+
+    const range = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 1, 3, tool_page_source_bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, range.json, .{});
+    defer parsed.deinit();
+    var orders: std.ArrayList(u64) = .empty;
+    defer orders.deinit(std.testing.allocator);
+    for (parsed.value.array.items) |entry| try orders.append(std.testing.allocator, try std.fmt.parseInt(u64, entry.object.get("order").?.string, 10));
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, orders.items);
+    try std.testing.expect(range.next_after_order == null);
+    try std.testing.expectEqual(@as(usize, 5), range.total);
+
+    // A small budget still pages inside the range, and the last page ends at it.
+    const first = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 0, 2, 1);
+    try std.testing.expectEqual(@as(?u64, 1), first.next_after_order);
+    const last = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 1, 2, 1);
+    try std.testing.expect(last.next_after_order == null);
+    try std.testing.expect(std.mem.indexOf(u8, last.json, "\"order\":\"3\"") == null);
 }
 
 test "a Tool record too large for one page is sent without its text and marked" {
@@ -21010,7 +21035,7 @@ test "a Tool record too large for one page is sent without its text and marked" 
     // Holds one cut entry but not a second one.
     var output: [512]u8 = undefined;
     const text = control.liveViewText();
-    const first = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 0, tool_page_source_bytes);
+    const first = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 0, null, tool_page_source_bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first.json, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
@@ -21021,7 +21046,7 @@ test "a Tool record too large for one page is sent without its text and marked" 
     try std.testing.expectEqual(@as(?u64, 1), first.next_after_order);
     // The record itself is unchanged; only this response left text out.
     try std.testing.expectEqual(@as(usize, 4096), control.testTaskSlots()[0].?.durable.runs[0].?.tools[0].?.content.len);
-    const second = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 1, tool_page_source_bytes);
+    const second = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 1, null, tool_page_source_bytes);
     try std.testing.expect(std.mem.indexOf(u8, second.json, "transportTruncated") == null);
     try std.testing.expect(second.next_after_order == null);
 }
@@ -21044,7 +21069,7 @@ test "a Tool record whose references or name cannot fit is still sent, so later 
     var after: u64 = 0;
     var entries: [3]std.json.Parsed(std.json.Value) = undefined;
     for (&entries) |*slot| {
-        const page = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, after, tool_page_source_bytes);
+        const page = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, after, null, tool_page_source_bytes);
         slot.* = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
         try std.testing.expectEqual(@as(usize, 1), slot.value.array.items.len);
         after = page.next_after_order orelse 0;
@@ -21077,7 +21102,7 @@ test "Tool pages hide credentials learned after the record was kept" {
     control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
     var output: [16 * 1024]u8 = undefined;
     const text = control.liveViewText();
-    const page = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 0, tool_page_source_bytes);
+    const page = try control.task_runtime.writeProcessPage(std.testing.allocator, &output, text.task(), 3, 7, 0, null, tool_page_source_bytes);
     try std.testing.expect(std.mem.indexOf(u8, page.json, "page-account-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, page.json, "***") != null);
 }
@@ -21087,14 +21112,14 @@ test "Tool pages are refused while shutting down or without a security epoch" {
     defer control.deinit();
     try applyTestToolResult(&control, "kept", "ok");
     var output: [16 * 1024]u8 = undefined;
-    try std.testing.expectEqual(ProcessPageState.ready, (try control.writeProcessPage(&output, 3, 7, 0)).state);
+    try std.testing.expectEqual(ProcessPageState.ready, (try control.writeProcessPage(&output, 3, 7, 0, null)).state);
     const epoch = control.projection_security_epoch;
     control.projection_security_epoch = 0;
-    try std.testing.expectError(error.InvalidViewRequest, control.writeProcessPage(&output, 3, 7, 0));
+    try std.testing.expectError(error.InvalidViewRequest, control.writeProcessPage(&output, 3, 7, 0, null));
     control.projection_security_epoch = epoch;
     control.shutting_down = true;
     defer control.shutting_down = false;
-    try std.testing.expectError(error.ExecutorShuttingDown, control.writeProcessPage(&output, 3, 7, 0));
+    try std.testing.expectError(error.ExecutorShuttingDown, control.writeProcessPage(&output, 3, 7, 0, null));
 }
 
 test "Tool file references are allocated only for the references a result carries" {
@@ -21124,7 +21149,7 @@ test "Runtime projects typed AgentCore file references into bounded tool entries
     try std.testing.expectEqual(@as(usize, 1), control.testTaskSlots()[0].?.durable.runs[0].?.tools[0].?.file_refs.?.len);
 
     var page_storage: [16 * 1024]u8 = undefined;
-    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0)).json;
+    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).json;
     try std.testing.expect(std.mem.indexOf(u8, page, "\"fileRefs\":[{\"id\":\"file-3-1-1-1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\"displayPath\":\"src/main.zig\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\"kind\":\"read\"") == null);
@@ -23031,7 +23056,7 @@ test "known Host credentials are removed from assistant, tool, and UI projection
     // The running record's name reaches the page through the Tool summary.
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"runningName\"") == null);
     var page_storage: [16 * 1024]u8 = undefined;
-    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0)).json;
+    const page = (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).json;
     try std.testing.expect(std.mem.indexOf(u8, page, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\"id\":\"tool-1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\"name\":\"Bash ***\"") != null);
@@ -23291,7 +23316,7 @@ fn readTestToolRecords(control: *Runtime, task_id: u64, run_id: u64) !TestToolRe
     defer std.testing.allocator.free(output);
     var after: u64 = 0;
     while (true) {
-        const page = try control.writeProcessPage(output, task_id, run_id, after);
+        const page = try control.writeProcessPage(output, task_id, run_id, after, null);
         try std.testing.expectEqual(ProcessPageState.ready, page.state);
         records.total = page.total;
         records.pages += 1;
@@ -23671,7 +23696,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
     defer third.deinit();
     try control.applyEvent(&third);
     var page_storage: [16 * 1024]u8 = undefined;
-    try std.testing.expectEqual(@as(u64, 3), (try control.writeProcessPage(&page_storage, 3, 7, 0)).total);
+    try std.testing.expectEqual(@as(u64, 3), (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).total);
     // Only an exhausted global budget leaves a record out.
     const budget = control.limits.max_projection_bytes;
     control.limits.max_projection_bytes = control.projection_bytes;
@@ -23684,7 +23709,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
     try std.testing.expectError(error.ProjectionCapacity, control.applyEvent(&overflow));
     control.limits.max_projection_bytes = budget;
     control.recordEventProjectionFailure(3, 7);
-    try std.testing.expectEqual(@as(u64, 3), (try control.writeProcessPage(&page_storage, 3, 7, 0)).total);
+    try std.testing.expectEqual(@as(u64, 3), (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).total);
     finalizeTestTerminalEvents(&control);
 
     // Agent completion remains immutable; only Runtime product facts report
@@ -25606,7 +25631,7 @@ test "Product view cold assembly uses the frozen writer through nested catalogs 
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "SECRET-KEY") == null);
     }
     // Tool progress is read in pages, with the same credential set.
-    const page = (try control.writeProcessPage(&output, 3, 7, 0)).json;
+    const page = (try control.writeProcessPage(&output, 3, 7, 0, null)).json;
     try std.testing.expect(std.mem.indexOf(u8, page, "progress ***") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "SECRET-KEY") == null);
 }
@@ -25898,7 +25923,7 @@ test "Account token protects Task views and revokes reads only where it was show
     }
     try std.testing.expect(std.mem.indexOf(u8, output[0..read.bytes], "account-image-token") == null);
     var page_storage: [16 * 1024]u8 = undefined;
-    const page = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, (try control.writeProcessPage(&page_storage, 3, 7, 0)).json, .{});
+    const page = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, (try control.writeProcessPage(&page_storage, 3, 7, 0, null)).json, .{});
     defer page.deinit();
     try std.testing.expectEqualStrings("echo ***", page.value.array.items[0].object.get("bash").?.object.get("command").?.string);
     const duplicate = try control.allocator.dupe(u8, account.token);

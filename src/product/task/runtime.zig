@@ -7527,6 +7527,8 @@ pub const Runtime = struct {
         task_id: u64,
         run_id: u64,
         after_order: u64,
+        /// The last activity order the caller wants; the page ends there.
+        through_order: ?u64,
         source_budget: usize,
     ) task_view.Error!ProcessPage {
         const task = self.findConst(task_id) orelse return .{ .state = .missing };
@@ -7544,6 +7546,8 @@ pub const Runtime = struct {
         var previous_order = after_order;
         for (entries.items) |entry| {
             if (entry.order() <= after_order) continue;
+            // A bounded read stops at its range: nothing after it is read or sent.
+            if (through_order) |end| if (entry.order() > end) break;
             if (written != 0 and source_bytes >= source_budget) {
                 next_after_order = previous_order;
                 break;
