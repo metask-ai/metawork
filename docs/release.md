@@ -81,11 +81,11 @@ python3 scripts/office-component/qualify_macos.py ci/macos-aarch64.json \
 
 签名程序先验证 CI 包并运行文档库，再用同一个 Developer ID 对解释器、dylib、扩展及外层应用签名，启用 hardened runtime。Apple 接受公证后 staple ticket。对最终封装重新解包，设置下载隔离属性，依次执行严格验签、ticket 校验、Gatekeeper 执行评估和原生扩展加载测试。任一项失败时保留失败记录，只将通过的产物纳入发布。
 
-将两个 Windows 包及记录与两个已验证的 macOS 包及记录放入 `qualified/`。运行以下命令生成四目标清单，给正式打包进程传入其绝对路径。清单中的摘要和字节数以最终包为准。
+将两个 Windows 包及记录与两个已验证的 macOS 包及记录放入 `qualified/`。先将这四个最终包上传到记录中同版本的 HTTPS 地址。以下命令逐个 GET，核对实际收到的字节数和 SHA-256，全部匹配后才原子写入正式清单。
 
 ```sh
 python3 scripts/office-component/manifest.py qualified qualified/office-python.json --release
 export METAWORK_OFFICE_COMPONENT_MANIFEST="$PWD/qualified/office-python.json"
 ```
 
-发布负责人把四个组件上传到同一应用版本的 `https://downloads.metask-ai.com/metawork/v<version>/`，从每个清单地址读回并核对长度与摘要，再发布桌面应用。发布后的同名对象保持不可变，组件更换随新应用版本发布。主包只嵌入这份清单。仓库中的开发清单供无签名构建和集成测试使用。
+签名桌面打包入口再次回读四个地址并校验，将经过校验的清单快照交给编译器。发布后的同名对象保持不可变，组件更换随新应用版本发布。主包只嵌入这份清单。仓库中的开发清单供无签名构建和集成测试使用。

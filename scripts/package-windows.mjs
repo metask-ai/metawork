@@ -1,4 +1,4 @@
-import { requireReleaseComponents } from "./office-component/release-manifest.mjs";
+import { withReleaseComponents } from "./office-component/release-manifest.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -617,7 +617,14 @@ async function packageWindows() {
   const options = parseWindowsPackageArguments(process.argv.slice(2));
   const distribution = windowsDistributionForArchitecture(options.architecture);
   const signing = windowsSigningConfiguration(options);
-  if (signing) requireReleaseComponents();
+  if (signing)
+    return withReleaseComponents((env) =>
+      buildWindowsInstaller(distribution, signing, env),
+    );
+  return buildWindowsInstaller(distribution, signing);
+}
+
+async function buildWindowsInstaller(distribution, signing, env) {
   const compiler = resolveInnoSetupCompiler();
   const compilerMajor = verifyInnoSetupCompiler(compiler);
 
@@ -638,6 +645,7 @@ async function packageWindows() {
     ],
     {
       cwd: repositoryRoot,
+      env,
       label: "Isolated Windows ReleaseSafe build",
       timeoutMs: null,
     },

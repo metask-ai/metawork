@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 
 TARGETS = ("macos-aarch64", "macos-x86_64", "windows-aarch64", "windows-x86_64")
@@ -29,4 +31,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
-    args.output.write_text(json.dumps(combine(args.directory, args.release), indent=2) + "\n")
+    candidate = (json.dumps(combine(args.directory, args.release), indent=2) + "\n").encode()
+    if args.release:
+        verifier = Path(__file__).with_name("release-manifest.mjs")
+        subprocess.run(["node", str(verifier)], input=candidate, check=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        staged = Path(tmp) / "manifest.json"
+        staged.write_bytes(candidate)
+        staged.replace(args.output)
