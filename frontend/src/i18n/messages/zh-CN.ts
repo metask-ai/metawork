@@ -1468,12 +1468,8 @@ export const zhCN: Record<MessageId, string> = {
   "file_changes.title": "本次改动",
   "file_changes.file_count.one": "{fileCount} 个文件",
   "file_changes.file_count.other": "{fileCount} 个文件",
-  "file_changes.incomplete_label": "记录可能不完整",
-  "file_changes.incomplete_empty": "未能完整确认本轮的文件修改情况",
   "file_changes.review": "审查更改",
   "file_changes.review_file": "审查 {path} 的更改",
-  "file_changes.incomplete_notice":
-    "部分文件修改记录可能缺失，以下已记录内容仍可审查。",
   "file_changes.load_diff": "加载已记录差异",
   "file_changes.kind.created": "新增",
   "file_changes.kind.modified": "已修改",

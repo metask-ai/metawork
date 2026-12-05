@@ -4143,7 +4143,7 @@ test("payment guidance offers settings only for a Metask account without claimin
                 provisionalRedacted: false,
               },
               tools: [technicalTool({ state: "failed", isError: true })],
-              fileChanges: { observation: "complete", changes: [] },
+              fileChanges: { observation: "incomplete", changes: [] },
               terminal: {
                 ...terminal("failed", "provider_failure"),
                 modelError: {
@@ -4201,10 +4201,8 @@ test("payment guidance offers settings only for a Metask account without claimin
           /登录|sign-in|balance|余额|operations completed|操作完成/i,
         );
         assert.equal(
-          view.container.textContent.includes(
-            translate(locale, "file_changes.incomplete_empty"),
-          ),
-          false,
+          view.container.querySelector('[data-change-details="true"]'),
+          null,
         );
         if (source === "metask") {
           const settings = screen.getByRole("button", {
@@ -5144,13 +5142,13 @@ test("conversation references stay in their owning Run and become plain text whe
   assert.equal(document.querySelector(".run-process-files"), null);
 });
 
-test("Run File Changes summary is capability-gated and preserves incomplete zero-record truth", () => {
+test("Run File Changes summary is capability-gated and only shows recorded changes", () => {
   const recorded = task({
     runs: [
       run({
         tools: [technicalTool()],
         fileChanges: {
-          observation: "complete",
+          observation: "incomplete",
           changes: [
             {
               id: "change-1",
@@ -5181,12 +5179,14 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
     1,
   );
   assert.equal(view.container.querySelector(".run-change-details"), null);
+  assert.doesNotMatch(view.container.textContent, /Record may be incomplete/);
   assert.equal(
     screen.queryByRole("button", { name: /Changes this turn.*Review changes/ }),
     null,
   );
   expandChangeDetails();
   const visible = view.container.innerHTML;
+  assert.doesNotMatch(visible, /Record may be incomplete/);
   assert.match(visible, />Changes this turn</);
   assert.match(visible, />1 file</);
   assert.doesNotMatch(visible, /1 changes/);
@@ -5219,13 +5219,14 @@ test("Run File Changes summary is capability-gated and preserves incomplete zero
   view.rerender(
     taskContentElement(incomplete, "1", { fileChangesEnabled: true }),
   );
-  expandChangeDetails();
-  const incompleteMarkup = view.container.innerHTML;
-  assert.match(
-    incompleteMarkup,
-    /File changes for this run could not be fully verified/,
+  assert.equal(
+    view.container.querySelector('[data-change-details="true"]'),
+    null,
   );
-  assert.doesNotMatch(incompleteMarkup, />Review changes</);
+  assert.doesNotMatch(
+    view.container.textContent,
+    /Changes this turn|Review changes|File changes for this run could not be fully verified/,
+  );
 });
 
 function StatefulFileChangesView(props) {
@@ -5277,7 +5278,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   const view = render(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "incomplete",
         changes,
         diffs: {
           "change-1": {
@@ -5301,11 +5301,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   assert.equal(screen.queryByRole("navigation"), null);
   assert.equal(screen.queryByRole("heading", { name: "Review changes" }), null);
   assert.equal(screen.queryByText("Recorded changes"), null);
-  assert.ok(screen.getByRole("status"));
-  assert.match(
-    document.body.textContent,
-    /Some file change records may be missing/,
-  );
   assert.doesNotMatch(document.body.textContent, /Change 1|Change 2/);
   assert.equal(
     document.querySelectorAll(".task-panel-change-section").length,
@@ -5347,7 +5342,6 @@ test("Task Panel review groups repeated records into one continuous file diff", 
   view.rerender(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "incomplete",
         changes,
         diffs: {
           "change-1": {
@@ -5410,7 +5404,6 @@ test("file headers independently collapse their diff with pointer and keyboard",
   render(
     localizedView(
       createElement(StatefulFileChangesView, {
-        observation: "complete",
         changes,
         diffs: {
           "change-a": {
@@ -5487,7 +5480,6 @@ test("Task Panel review locally positions and focuses an audited file", () => {
     fileChange({ id: "change-b", order: "2", displayPath: "src/b.ts" }),
   ];
   const props = {
-    observation: "complete",
     changes,
     diffs: {
       "change-a": { phase: "idle", diff: null },
@@ -5619,7 +5611,6 @@ test("continuous Review requests an idle record when its section nears the viewp
     render(
       localizedView(
         createElement(StatefulFileChangesView, {
-          observation: "complete",
           changes: [
             {
               id: "lazy-change",
@@ -5676,7 +5667,6 @@ test("recorded diff failures expose only valid retry actions", () => {
     renderToStaticMarkup(
       localizedView(
         createElement(StatefulFileChangesView, {
-          observation: "complete",
           changes: [change],
           diffs: { [change.id]: { phase, diff } },
           onLoad() {},
@@ -8803,6 +8793,15 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
     }),
   );
   assert.ok(panel().getByText("+first a"));
+  snapshot.tasks[0].runs[0].fileChanges.observation = "incomplete";
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+  assert.ok(panel().getByText("+first a"));
+  assert.doesNotMatch(
+    panel().getByRole("region", { name: "Review changes" }).textContent,
+    /Some file change records may be missing/,
+  );
+  assert.equal(diffs.length, 2);
   fireEvent.click(
     within(document.querySelector('[data-change-id="change-b"]')).getByRole(
       "button",

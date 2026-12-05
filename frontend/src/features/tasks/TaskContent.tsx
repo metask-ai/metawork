@@ -1627,7 +1627,7 @@ const RunExchange = memo(function RunExchange({
     : -1;
   const visibleChanges =
     fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
-      ? run.fileChanges
+      ? run.fileChanges.changes
       : null;
   const changeFoldId =
     plan.flow.find((entry) => entry.kind === "fold" && entry.last)?.identity ??
@@ -1638,7 +1638,7 @@ const RunExchange = memo(function RunExchange({
   );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
-      fileChanges={visibleChanges}
+      changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
@@ -1899,12 +1899,6 @@ const RunExchange = memo(function RunExchange({
                 })}
               </small>
             )}
-            {entry.identity === changeFoldId &&
-              visibleChanges?.observation === "incomplete" && (
-                <small className="text-(--ui-content-warning)">
-                  {t("file_changes.incomplete_label")}
-                </small>
-              )}
           </button>
           {open && (
             <div className="run-process-body">

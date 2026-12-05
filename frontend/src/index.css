@@ -10430,22 +10430,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-family: var(--font-mono);
 }
 
-.task-panel-review-warning {
-  margin: 0;
-  padding: 9px 16px;
-  border-bottom: 1px solid var(--ui-border);
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
-  line-height: 1.5;
-}
-
-.task-panel-review-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  color: var(--ui-content-warning);
-}
-
 .task-panel-resource-body {
   display: flex;
   min-height: 0;

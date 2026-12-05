@@ -103,10 +103,7 @@ function maxOrder(current: bigint, value: string | null | undefined) {
 export function hasVisibleFileChanges(
   changes: RunFileChanges | null | undefined,
 ): changes is RunFileChanges {
-  return (
-    !!changes &&
-    (changes.changes.length > 0 || changes.observation === "incomplete")
-  );
+  return (changes?.changes.length ?? 0) > 0;
 }
 
 function runPlan(

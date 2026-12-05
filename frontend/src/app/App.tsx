@@ -258,7 +258,6 @@ import type {
   FileTarget,
   FileChangeDiffResult,
   FileChangeView,
-  RunFileChanges,
   ApprovalMode,
   WorkbenchSnapshot,
   UiResponsePayload,
@@ -359,7 +358,6 @@ type FileChangeDiffUiState =
 type FileChangesIdentity = {
   taskId: string;
   runId: string;
-  observation: RunFileChanges["observation"];
   changes: FileChangeView[];
   sessionGeneration: number;
   diffs: Record<string, FileChangeDiffUiState>;
@@ -1442,7 +1440,6 @@ export default function App() {
       kind: "open",
       taskId,
       runId,
-      observation: recorded.observation,
       changes,
       sessionGeneration,
       focus,
@@ -1520,7 +1517,6 @@ export default function App() {
       );
       return {
         ...current,
-        observation: recorded.observation,
         changes,
         diffs,
       };
@@ -6472,7 +6468,6 @@ export default function App() {
             ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
               <FileChangesView
                 key={`${fileChanges.taskId}:${fileChanges.runId}`}
-                observation={fileChanges.observation}
                 changes={fileChanges.changes}
                 diffs={fileChanges.diffs}
                 expandedFiles={activePanelView?.expandedFiles ?? {}}
