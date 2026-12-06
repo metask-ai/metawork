@@ -2598,10 +2598,12 @@ pub fn sessionRunInput(
                                 else
                                     false,
                                 .allow_once, .deny_once => permission.rule_id == null,
+                                .allow_tool, .deny_tool => false,
                             };
                         if (valid and plan == .ui_wait_twice) switch (permission.permission) {
                             .allow_session, .deny_session => session.permission_session_granted = true,
                             .allow_once, .deny_once => {},
+                            .allow_tool, .deny_tool => unreachable, // Rejected above.
                         };
                         // Official Core emits provenance after every answered
                         // permission callback. Exercise the same Agent event
@@ -2915,6 +2917,10 @@ fn unopenedProcessSpawnLock() callconv(.c) void {
 
 fn unopenedSessionJsonRequest(_: ?*wire.SessionHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     @panic("MetaWork called an unused AgentCore entry: SessionJsonRequest");
+}
+
+fn unopenedSessionOperation(_: ?*wire.SessionHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore Session operation");
 }
 
 fn unopenedAppendInput(_: ?*wire.SessionHandle, _: ?*const wire.RunInputV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3258,7 +3264,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_reasoning_effort = unopenedSessionJsonRequest,
     .set_route = unopenedSessionJsonRequest,
     .set_additional_directories = unopenedSessionJsonRequest,
-    .poll_events = unopenedSessionJson,
+    .poll_events = unopenedSessionOperation,
     .append_input = unopenedAppendInput,
 };
 
@@ -3348,7 +3354,7 @@ const fake_jobs_api = wire.JobsApiV1{
     .cancel = unopenedSessionJsonRequest,
     .take_due = unopenedSessionJsonRequest,
     .list_tasks = unopenedSessionJsonRequest,
-    .stop_all = unopenedSessionJson,
+    .stop_all = unopenedSessionOperation,
 };
 
 const fake_kg_api = wire.KgApiV1{

@@ -2268,6 +2268,7 @@ test "malformed compact result poisons Session and queued compact can be cancell
         try std.testing.expectEqual(lifecycle.SessionDisposition.poisoned, terminal.session_disposition_at_completion);
         try std.testing.expectEqual(lifecycle.SessionState.poisoned, session.snapshot().state);
         try closeSession(session, .session_close);
+        try runtime.releaseClosedSession(session);
     }
 }
 
