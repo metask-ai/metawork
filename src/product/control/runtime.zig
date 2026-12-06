@@ -10885,7 +10885,7 @@ pub const Runtime = struct {
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
+        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .engine_install_fn = updateEngineInstall, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
     }
 
     fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
@@ -10932,6 +10932,13 @@ pub const Runtime = struct {
         self.updates.cancelDownload();
         self.updateChanged();
     }
+    fn updateEngineInstall(context: *anyopaque, status: update.EngineInstall) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return;
+        self.updates.engineInstall(status);
+        self.updateChanged();
+    }
+
     fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;

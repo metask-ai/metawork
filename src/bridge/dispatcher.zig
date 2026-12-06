@@ -188,6 +188,7 @@ pub const UpdatesHost = struct {
     cancel_fn: *const fn (*anyopaque) void,
     install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
     restart_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
+    cancel_install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
 };
 
 /// Application-owned MetaTeam inbox effects. The coordinator answers the
@@ -535,6 +536,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.updates_open_download, .function = openUpdateDownload },
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
             .{ .name = commands.updates_prepare_install, .function = prepareUpdateInstall },
+            .{ .name = commands.updates_cancel_install, .function = cancelUpdateInstall },
             .{ .name = commands.updates_restart_to_install, .function = restartToInstallUpdate },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
@@ -1218,12 +1220,17 @@ pub const Dispatcher = struct {
         return self.installCommand(invocation, output, .prepare);
     }
 
+    fn cancelUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.installCommand(invocation, output, .cancel);
+    }
+
     fn restartToInstallUpdate(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         return self.installCommand(invocation, output, .restart);
     }
 
-    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, restart }) anyerror![]const u8 {
+    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, cancel, restart }) anyerror![]const u8 {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireManagementAuthority(invocation.source.window_id);
@@ -1232,6 +1239,7 @@ pub const Dispatcher = struct {
         _ = try update.Version.parse(parsed.value.expectedVersion);
         const result: update.CommandOutcome = if (self.updates_host) |host| switch (step) {
             .prepare => host.install_fn(host.context, parsed.value.expectedVersion),
+            .cancel => host.cancel_install_fn(host.context, parsed.value.expectedVersion),
             .restart => host.restart_fn(host.context, parsed.value.expectedVersion),
         } else .unavailable;
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
@@ -9121,7 +9129,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .refresh_catalog_fn = Harness.refreshModels,
         .reset_store_fn = Harness.resetModels,
     });
-    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
+    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
