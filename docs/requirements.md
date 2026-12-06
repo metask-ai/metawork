@@ -166,6 +166,12 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - Renderer 按 Workspace intent 隔离并恢复 New task 草稿。通用新建任务入口预选当前打开的 Task 所属的可用项目。可用项目是仍显示在项目列表、已授权且未脱敏的 Manual Workspace。没有这样的项目时选择默认的 Automatic intent，首次发送时才由 Host 创建 Automatic Workspace。发送前用户可以改选工作目录，首次发送使用届时选定的 Workspace intent。只有 Product Control 发布 ready execution admission 后才能发送；
 - New task 首次发送复用一个真实 Task 创建请求；创建期间可以继续编辑和发送，有界保留明确点击的提交。取得 Task identity 后按点击顺序交付，不等待上条发送回执。创建失败或未知逐条展示，不自动创建或补发；Task 已创建则保留对象，执行失败不伪造未接收或 Running；
 - 用户可以在 Workspace 中创建、切换、继续、归档和删除 Task；不存在独立的 Task `closed` 产品终态；
+- New task 可以从一段已经存在的对话开始，入口在 New task 页面，作用于当前选中的项目文件夹；已保存会话按目录保存，没有选中项目文件夹时两个入口不可用并说明原因：
+  - **打开 CLI 会话**：列出该目录下的已保存会话，即 MetaCodes CLI 在那里保存的、此前导入的，以及 MetaWork 自己的 Task 的会话，选中一个即新建 Task 接着聊；
+  - **导入会话**：选择来源（Claude Code、Codex、WorkBuddy/CodeBuddy Code、DSH）后由 Host 原生文件选择器选取会话文件，AgentCore 把它转成该目录下一份新的已保存会话，随即新建 Task 接着聊。原文件只读不改；文件路径只在 Host 内，Renderer 只提交来源并取回会话身份。文件不是所选来源的会话、为空或超出 AgentCore 上限时明确拒绝，不产生会话也不产生 Task；
+  - 一段已保存会话至多对应一个 Task：会话已经有 Task 时（包括 MetaWork 自己创建的 Task 的会话），列表标明并直接打开该 Task，不再新建；
+  - 这样创建的 Task 使用 New task 当前选择的模型与审批模式，以会话标题命名，没有自己的 Run；会话里已有的内容进入模型上下文，并按下一条在 Task 中显示；
+- Conversation 保存为已保存会话的 Task，其界面历史以会话记录为准：没有对应 Run 的消息（打开或导入时会话里已有的历史、MetaCodes CLI 在该会话上追加的轮次）从已保存会话读出，按它们在对话中的位置显示在相邻 Run 之间，只读，不提供 Run 的复制、编辑、重试等动作。由 Task 自己的 Run 产生的消息只按 Run 显示一次。用户与助手文字完整显示（过长时截断并注明），工具调用与结果折叠为可展开的活动行，图片只显示占位，模型思考与 Host 注入的文字不显示。未获确认进入已保存会话的 Run 不占据会话位置：它仍按 Run 显示并标明不在恢复上下文，若 AgentCore 其实已写入其内容，该内容同时会从会话读出；
 - 多个 Task 可以同时存在；
 - 后台 Task 的运行状态不能因 UI 切换而丢失；
 - 每条事件、审批和工具结果必须路由到正确 Task/Run；
@@ -216,7 +222,7 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - 用户可以取消 active compact；Run 或 compact 的取消都必须等待 AgentCore 给出真实终止结果，不能只在 UI 中停止渲染。
 - Application 重启后，点击左栏 Task 只负责导航和阅读历史，不得隐式恢复 Session、启动 Run 或重放任何输入；当用户发送下一条消息时，Renderer 可以先请求 Host 重建 attachment，必须等 canonical Snapshot 确认可继续后才能提交新 Run；
 - 每个 Run/compact 历史必须发布它是否包含在恢复后的 Conversation 上下文中。被排除的记录仍完整可见，Task 主阅读流必须说明“部分历史不在恢复上下文”，但不得因此禁用已成功重建的 Composer；
-- Conversation 恢复按 Task 的保存方式重建 Agent Session attachment：Conversation 保存为 AgentCore 已保存会话的 Task，由 AgentCore 按会话 id 读回；其余 Task 从最新已提交 checkpoint 恢复。两种 Task 不互相转换。仅当没有恢复点记录、没有 included/pending 历史时，才允许在原 Task 上 fresh attach 空 Conversation，已保存会话 Task 此时取得新的会话 id。恢复完成前禁止新 Run 和其他 Session mutation；已有 included 历史但 checkpoint 或已保存会话缺失、损坏或不精确时继续 fail closed。失败必须保留历史、给出稳定原因并仅在 Host 再次证明资格后允许用户重试。
+- Conversation 恢复按 Task 的保存方式重建 Agent Session attachment：Conversation 保存为 AgentCore 已保存会话的 Task，由 AgentCore 按会话 id 读回；其余 Task 从最新已提交 checkpoint 恢复。两种 Task 不互相转换。仅当没有恢复点记录、没有 included/pending 历史时，才允许在原 Task 上不凭恢复点 attach：已保存会话 Task 此时仍按会话 id 打开，会话存在即沿用其内容（打开或导入而来的 Task 尚无 Run 时即如此），AgentCore 确认该会话不存在时才取得新的空会话与新的会话 id；其余 Task fresh attach 空 Conversation。恢复完成前禁止新 Run 和其他 Session mutation；已有 included 历史但 checkpoint 或已保存会话缺失、损坏或不精确时继续 fail closed。失败必须保留历史、给出稳定原因并仅在 Host 再次证明资格后允许用户重试。
 
 ### 5.5 审批与输入
 
@@ -264,7 +270,7 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
 - 新建 Task 的 Conversation 保存为 AgentCore 已保存会话，与 MetaCodes CLI 保存的会话是同一种记录、位于同一 state root：CLI 在同一 Workspace 目录可以用 `metacodes --resume <id>` 接着该 Task 对话，MetaWork 再次打开该 Task 后模型能看到 CLI 追加的内容。此前创建的 Task 没有会话 id，继续按 checkpoint 恢复和运行，数据留在原处，不迁移。已保存会话同样不恢复未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
 - 已保存会话的 state root 由 AgentCore 按 MetaCodes CLI 的规则解析（`METACODES_HOME`，否则用户目录下的 `.metacodes`）。安装时另行指定了 state root 的 CLI 需要用 `--state-dir` 指向同一位置才能与 MetaWork 互通；
-- 已保存会话的已知限制：同一会话只在同一 AgentCore Runtime 内防止重复打开，MetaCodes CLI 与 MetaWork 同时打开同一会话不会被拒绝，各自追加会使记录交错；CLI 追加的内容进入模型上下文，但 Task 界面不显示；删除 Task 只删除 MetaWork 的产品历史，AgentCore 没有提供删除已保存会话的入口，会话记录留在 state root，MetaCodes CLI 仍可列出并续写；
+- 已保存会话的已知限制：同一会话只在同一 AgentCore Runtime 内防止重复打开，MetaCodes CLI 与 MetaWork 同时打开同一会话不会被拒绝，各自追加会使记录交错；Task 打开期间 MetaCodes CLI 追加的轮次，在窗口重新获得焦点或重新打开该 Task 时读出；MetaCodes CLI 在该会话上回退或压缩掉 Task 的 Run 曾占据的位置后，界面按 Run 记录的位置显示，可能与会话的当前内容不一致；删除 Task 只删除 MetaWork 的产品历史，AgentCore 没有提供删除已保存会话的入口，会话记录留在 state root，MetaCodes CLI 仍可列出并续写；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 

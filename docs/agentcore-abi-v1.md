@@ -6,7 +6,7 @@ Metask AgentCore 是外部依赖，官方 bundle 的 header、typed SDK 和 mani
 
 MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/zig` 和静态库。支持 macOS 与 Windows MSVC 的 arm64、x64 目标。仓库根 `package.json` 指定 SDK 精确版本，`package-lock.json` 固定各平台包的版本和完整性。
 
-MetaWork 接受 ABI v1 revision 30。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。Host 使用的 surface 包括 `SessionCreateConfigV1.persist_transcript`、`saved_session_id` 与 `transcript` 表的 `read_messages`；`RuntimeSettingsV1` 只在需要指定 state root 时传入。revision 30 的其余新增表不属于 MetaWork 的产品消费。
+MetaWork 接受 ABI v1 revision 30。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。Host 使用的 surface 包括 `SessionCreateConfigV1.persist_transcript`、`saved_session_id` 与 `transcript` 表的 `list_sessions`、`read_messages`、`import_session`；`RuntimeSettingsV1` 只在需要指定 state root 时传入。revision 30 的其余新增表不属于 MetaWork 的产品消费。
 
 ### 1.1 官方发布来源与手动更新
 
