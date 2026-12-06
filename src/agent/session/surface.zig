@@ -315,6 +315,104 @@ pub const SavedSessionState = struct {
     }
 };
 
+/// The agents whose saved session files AgentCore converts into a saved
+/// session of its own. The names are AgentCore's.
+pub const SavedSessionSource = enum {
+    claude_code,
+    codex,
+    workbuddy,
+    dsh,
+
+    pub fn name(self: SavedSessionSource) []const u8 {
+        return switch (self) {
+            .claude_code => "claude-code",
+            .codex => "codex",
+            .workbuddy => "workbuddy",
+            .dsh => "dsh",
+        };
+    }
+
+    pub fn named(text: []const u8) ?SavedSessionSource {
+        for (std.enums.values(SavedSessionSource)) |source| if (std.mem.eql(u8, source.name(), text)) return source;
+        return null;
+    }
+};
+
+/// One saved session of a Workspace as AgentCore lists it, whoever saved it:
+/// MetaWork, the MetaCodes CLI, or an import.
+pub const SavedSessionEntry = struct {
+    session_id: SavedSessionId,
+    /// AgentCore's title for it; may be empty.
+    title: []const u8,
+    message_count: u64,
+    /// When it was last written, in milliseconds since the Unix epoch.
+    modified_unix_ms: u64,
+};
+
+/// The most sessions one listing carries; the newest are kept.
+pub const max_saved_session_entries: usize = 200;
+/// The most bytes of a listed title that are kept.
+pub const max_saved_session_title_bytes: usize = 256;
+
+pub const SavedSessionList = struct {
+    /// Newest first.
+    sessions: []const SavedSessionEntry,
+    /// The Workspace has more sessions than `sessions` holds.
+    truncated: bool,
+};
+
+/// The most messages one read returns.
+pub const max_saved_page_messages: u32 = 32;
+/// The most blocks of one message that are kept.
+pub const max_saved_message_blocks: usize = 64;
+/// The most bytes of a text block that are kept. Messages are read to be
+/// shown, so a block is cut rather than a page growing without bound.
+pub const max_saved_text_bytes: usize = 16 * 1024;
+/// The most bytes kept of a tool call's input and of its result.
+pub const max_saved_tool_bytes: usize = 2 * 1024;
+
+pub const SavedMessageRole = enum { user, assistant };
+
+pub const SavedBlockKind = enum { text, tool_use, tool_result, image };
+
+/// One block of a saved message, reduced to what a reader is shown. An
+/// image's bytes and a model's thinking stay in AgentCore.
+pub const SavedBlock = struct {
+    kind: SavedBlockKind,
+    /// The text; a tool call's input; a tool result's content. Empty for an
+    /// image.
+    text: []const u8 = "",
+    /// The tool a `tool_use` calls. Empty otherwise.
+    name: []const u8 = "",
+    /// Whether a `tool_result` reports a failure.
+    is_error: bool = false,
+    /// `text` was cut to this read's bound.
+    truncated: bool = false,
+};
+
+pub const SavedMessage = struct {
+    /// The message's place in the Conversation, counted from zero. Position
+    /// `index + 1` is what `rewind_to_user_message` and
+    /// `ConversationBounds.message_count` count.
+    index: u64,
+    role: SavedMessageRole,
+    /// Without the text AgentCore marks as added by a Host or the harness,
+    /// so a message may have none.
+    blocks: []const SavedBlock,
+    /// The message has more blocks than `blocks` holds.
+    truncated: bool = false,
+};
+
+/// Messages `[offset, offset + messages.len)` of a saved session.
+pub const SavedSessionPage = struct {
+    /// Messages in the saved session; a compaction does not lower it.
+    total: u64,
+    /// Messages below this index were summarized away for the model. They
+    /// are still read.
+    compact_boundary: u64,
+    messages: []const SavedMessage,
+};
+
 pub const SessionOpenOptions = struct {
     /// Which Task this Session belongs to, and at which binding epoch.
     ///
@@ -437,6 +535,13 @@ pub const Error = error{
     /// The Session keeps no saved session, or what AgentCore reported of it
     /// could not be read. The Session stays as it was.
     SavedSessionStateUnavailable,
+    /// What the file holds is not a session AgentCore can save: retrying with
+    /// the same file cannot succeed.
+    SavedSessionSourceRejected,
+    /// AgentCore could not read the file a session was to be saved from.
+    SavedSessionSourceUnreadable,
+    /// AgentCore answered a saved-session call with nothing MetaWork can use.
+    SavedSessionCallFailed,
     /// A caller's instruction document broke `validateInstructions`.
     InvalidInstructions,
     /// No instruction profile could be installed; the previous one stays and

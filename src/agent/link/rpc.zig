@@ -90,6 +90,9 @@ pub const Method = enum(u16) {
     skill_policy_matches = 42,
     set_instructions = 43,
     saved_session_state = 44,
+    list_saved_sessions = 45,
+    import_saved_session = 46,
+    read_saved_session = 47,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -105,6 +108,9 @@ pub const Method = enum(u16) {
             .probe_mcp,
             .query_skill_catalog,
             .release_skill_catalog,
+            .list_saved_sessions,
+            .import_saved_session,
+            .read_saved_session,
             => false,
             else => true,
         };
@@ -478,6 +484,9 @@ fn MethodRequest(comptime method: Method) type {
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
+        .list_saved_sessions => struct { workspace_root: []const u8 },
+        .import_saved_session => struct { workspace_root: []const u8, source: surface.SavedSessionSource, path: []const u8 },
+        .read_saved_session => struct { workspace_root: []const u8, session_id: surface.SavedSessionId, offset: u64, limit: u32 },
     };
 }
 
@@ -525,6 +534,9 @@ fn MethodResponse(comptime method: Method) type {
         .query_skill_catalog => SkillAcquisition,
         .release_skill_catalog, .refresh_skill_catalog => void,
         .skill_policy_matches => bool,
+        .list_saved_sessions => surface.SavedSessionList,
+        .import_saved_session => surface.SavedSessionEntry,
+        .read_saved_session => surface.SavedSessionPage,
     };
 }
 

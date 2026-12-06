@@ -555,7 +555,16 @@ pub const FakeCore = struct {
     /// How many coming writes of a saved session fail, silently.
     saved_session_write_failures: std.atomic.Value(usize) = .init(0),
     saved_session_opens: usize = 0,
-    saved_session_page: [256]u8 = @splat(0),
+    /// Answers of the transcript table. A caller reads its answer after the
+    /// call returned, so each call writes a buffer of its own, in turn.
+    saved_session_pages: [8][16 * 1024]u8 = @splat(@splat(0)),
+    saved_session_page_next: usize = 0,
+    /// Sessions saved by something other than a Session of this fake: the
+    /// MetaCodes CLI, or an import.
+    external_saved_sessions: usize = 0,
+    /// How many messages the next `import_session` saves.
+    import_message_count: usize = 4,
+    saved_session_imports: usize = 0,
     session_destroyed: usize = 0,
     run_calls: usize = 0,
     abort_calls: usize = 0,
@@ -704,10 +713,57 @@ pub const FakeCore = struct {
     pub fn restartProcess(self: *FakeCore) void {
         const saved_sessions = self.saved_sessions;
         const session_created = self.session_created;
+        const external_saved_sessions = self.external_saved_sessions;
         self.* = .{};
         self.saved_sessions = saved_sessions;
         self.session_created = session_created;
+        self.external_saved_sessions = external_saved_sessions;
         for (&self.saved_sessions) |*entry| entry.held = false;
+    }
+
+    /// Saves a session the way the MetaCodes CLI does: no Session of this
+    /// fake is involved, and `message_count` messages alternate from a user's.
+    pub fn saveExternalSession(self: *FakeCore, message_count: usize) [lifecycle.SavedSessionId.length]u8 {
+        self.lock();
+        defer self.unlock();
+        return self.saveExternalSessionLocked(message_count).?;
+    }
+
+    fn saveExternalSessionLocked(self: *FakeCore, message_count: usize) ?[lifecycle.SavedSessionId.length]u8 {
+        std.debug.assert(message_count <= max_conversation_messages);
+        const created = for (&self.saved_sessions) |*entry| {
+            if (!entry.in_use) break entry;
+        } else return null;
+        self.external_saved_sessions += 1;
+        created.* = .{ .in_use = true, .written = true, .message_count = message_count };
+        _ = std.fmt.bufPrint(&created.id, "c{d:0>23}", .{self.external_saved_sessions}) catch unreachable;
+        for (created.conversation[0..message_count], 0..) |*role, index| role.* = if (index % 2 == 0) .user else .assistant;
+        return created.id;
+    }
+
+    /// Continues a saved session the way `metacodes --resume` does while no
+    /// Session of this fake holds it: one user message and one reply per turn.
+    pub fn appendExternalTurns(self: *FakeCore, id: []const u8, turns: usize) void {
+        self.lock();
+        defer self.unlock();
+        for (&self.saved_sessions) |*entry| {
+            if (!entry.in_use or !std.mem.eql(u8, &entry.id, id)) continue;
+            std.debug.assert(!entry.held and entry.written);
+            std.debug.assert(entry.message_count + turns * 2 <= max_conversation_messages);
+            for (0..turns) |_| {
+                entry.conversation[entry.message_count] = .user;
+                entry.conversation[entry.message_count + 1] = .assistant;
+                entry.message_count += 2;
+            }
+            return;
+        }
+        unreachable;
+    }
+
+    fn nextSavedSessionPageLocked(self: *FakeCore) []u8 {
+        const page = &self.saved_session_pages[self.saved_session_page_next];
+        self.saved_session_page_next = (self.saved_session_page_next + 1) % self.saved_session_pages.len;
+        return page;
     }
 
     pub fn setNextPlan(self: *FakeCore, plan: Plan) void {
@@ -3175,8 +3231,8 @@ const fake_team_api = wire.TeamApiV1{
     .read_inbox = unopenedSessionJsonRequest,
 };
 
-/// Answers with the page header alone: MetaWork reads the total, and the
-/// fixture has no message text to list.
+/// Lists the messages a saved session holds. The fixture keeps roles, not
+/// text, so each message says which one it is: `message <index>`.
 fn transcriptReadMessages(
     _: ?*wire.RuntimeHandle,
     request_json: wire.BytesViewV1,
@@ -3195,20 +3251,117 @@ fn transcriptReadMessages(
         return wire.STATUS_INVALID_ARGUMENT;
     fake_core.lock();
     defer fake_core.unlock();
-    const page = &fake_core.saved_session_page;
     for (&fake_core.saved_sessions) |*entry| {
         if (!entry.in_use or !entry.written or !std.mem.eql(u8, &entry.id, request.session_id)) continue;
-        const text = std.fmt.bufPrint(
-            page,
-            "{{\"session_id\":\"{s}\",\"total\":{d},\"offset\":{d},\"next_offset\":null,\"compact_boundary\":{d},\"compact_summary\":null,\"messages\":[]}}",
-            .{ entry.id, entry.message_count, request.offset, entry.compact_boundary },
-        ) catch return wire.STATUS_OUT_OF_MEMORY;
+        var writer = std.Io.Writer.fixed(fake_core.nextSavedSessionPageLocked());
+        const start: usize = @intCast(@min(request.offset, entry.message_count));
+        const end: usize = @intCast(@min(start + request.limit, entry.message_count));
+        writer.print("{{\"session_id\":\"{s}\",\"total\":{d},\"offset\":{d},\"next_offset\":", .{ entry.id, entry.message_count, start }) catch return wire.STATUS_OUT_OF_MEMORY;
+        if (end < entry.message_count)
+            writer.print("{d}", .{end}) catch return wire.STATUS_OUT_OF_MEMORY
+        else
+            writer.writeAll("null") catch return wire.STATUS_OUT_OF_MEMORY;
+        writer.print(",\"compact_boundary\":{d},\"compact_summary\":null,\"messages\":[", .{entry.compact_boundary}) catch return wire.STATUS_OUT_OF_MEMORY;
+        for (entry.conversation[start..end], start..) |role, index| {
+            if (index != start) writer.writeByte(',') catch return wire.STATUS_OUT_OF_MEMORY;
+            writer.print(
+                "{{\"index\":{d},\"role\":\"{s}\",\"origin\":\"participant\",\"blocks\":[{{\"type\":\"text\",\"text\":\"message {d}\",\"host_injected\":false}}]}}",
+                .{ index, @tagName(role), index },
+            ) catch return wire.STATUS_OUT_OF_MEMORY;
+        }
+        writer.writeAll("]}") catch return wire.STATUS_OUT_OF_MEMORY;
+        const text = writer.buffered();
         out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
         return wire.STATUS_OK;
     }
     const refusal = "{\"error\":\"session_not_found\",\"session_id\":null}";
     out.* = .{ .ptr = @constCast(refusal.ptr), .len = refusal.len };
     return wire.STATUS_INVALID_ARGUMENT;
+}
+
+/// Lists every written session, newest first. The fixture keeps no
+/// directories, so every Workspace sees the same sessions.
+fn transcriptListSessions(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
+    out.* = .{ .ptr = null, .len = 0 };
+    const Request = struct { cwd: []const u8 };
+    const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
+    var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
+    defer parsed.deinit();
+    if (!std.fs.path.isAbsolute(parsed.value.cwd)) return wire.STATUS_INVALID_ARGUMENT;
+    fake_core.lock();
+    defer fake_core.unlock();
+    var writer = std.Io.Writer.fixed(fake_core.nextSavedSessionPageLocked());
+    writer.writeAll("{\"project_dir\":\"/fixture\",\"sessions\":[") catch return wire.STATUS_OUT_OF_MEMORY;
+    var listed: usize = 0;
+    var index = fake_core.saved_sessions.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = &fake_core.saved_sessions[index];
+        if (!entry.in_use or !entry.written) continue;
+        if (listed != 0) writer.writeByte(',') catch return wire.STATUS_OUT_OF_MEMORY;
+        listed += 1;
+        writer.print(
+            "{{\"session_id\":\"{s}\",\"title\":\"session {s}\",\"model\":\"fixture\",\"last_modified_ns\":{d},\"message_count\":{d}}}",
+            .{ entry.id, entry.id[20..], (index + 1) * std.time.ns_per_s, entry.message_count },
+        ) catch return wire.STATUS_OUT_OF_MEMORY;
+    }
+    writer.writeAll("]}") catch return wire.STATUS_OUT_OF_MEMORY;
+    const text = writer.buffered();
+    out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
+    return wire.STATUS_OK;
+}
+
+/// Saves `import_message_count` messages as a new session without reading the
+/// file. A path ending in `.rejected` is a file that holds no session, and
+/// one ending in `.missing` a file that cannot be read.
+fn transcriptImportSession(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
+    out.* = .{ .ptr = null, .len = 0 };
+    const Request = struct { cwd: []const u8, source: []const u8, path: []const u8 };
+    const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
+    var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
+    defer parsed.deinit();
+    const request = parsed.value;
+    const refusal: ?[]const u8 = if (!std.fs.path.isAbsolute(request.cwd))
+        "{\"error\":\"invalid_cwd\"}"
+    else if (lifecycle.SavedSessionSource.named(request.source) == null)
+        "{\"error\":\"invalid_source\"}"
+    else if (!std.fs.path.isAbsolute(request.path))
+        "{\"error\":\"invalid_path\"}"
+    else if (std.mem.endsWith(u8, request.path, ".missing"))
+        "{\"error\":\"file_not_readable\"}"
+    else if (std.mem.endsWith(u8, request.path, ".rejected"))
+        "{\"error\":\"not_a_session\"}"
+    else
+        null;
+    if (refusal) |text| {
+        out.* = .{ .ptr = @constCast(text.ptr), .len = text.len };
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    fake_core.lock();
+    defer fake_core.unlock();
+    const id = fake_core.saveExternalSessionLocked(fake_core.import_message_count) orelse return wire.STATUS_OUT_OF_MEMORY;
+    fake_core.saved_session_imports += 1;
+    const text = std.fmt.bufPrint(
+        fake_core.nextSavedSessionPageLocked(),
+        "{{\"session_id\":\"{s}\",\"title\":\"imported from {s}\",\"model\":\"imported:{s}\",\"last_modified_ns\":1000000000,\"message_count\":{d}}}",
+        .{ id, request.source, request.source, fake_core.import_message_count },
+    ) catch return wire.STATUS_OUT_OF_MEMORY;
+    out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
+    return wire.STATUS_OK;
 }
 
 fn sessionSetPromptProfile(handle: ?*wire.SessionHandle, profile: ?*const wire.PromptProfileV1, out_diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3439,10 +3592,10 @@ const fake_agents_api = wire.AgentsApiV1{
 const fake_transcript_api = wire.TranscriptApiV1{
     .struct_size = @sizeOf(wire.TranscriptApiV1),
     .reserved0 = 0,
-    .list_sessions = unopenedJsonRequest,
+    .list_sessions = transcriptListSessions,
     .read_messages = transcriptReadMessages,
     .resolve_session_id = unopenedJsonRequest,
-    .import_session = unopenedJsonRequest,
+    .import_session = transcriptImportSession,
 };
 
 const fake_jobs_api = wire.JobsApiV1{

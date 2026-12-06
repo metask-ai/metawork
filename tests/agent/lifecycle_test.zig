@@ -6665,3 +6665,54 @@ test "restore installs the base profile whatever instructions the checkpoint fro
     // a checkpoint froze outlives the restore.
     try std.testing.expect(std.meta.eql(base, rawSession(restored.session).prompt_profile));
 }
+
+test "saved sessions are listed, imported and read through the Runtime without a Session" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = if (std.fs.path.sep == '\\') "C:\\tmp\\metawork-gate2" else "/tmp/metawork-gate2";
+
+    try std.testing.expectEqual(@as(usize, 0), (try runtime.listSavedSessions(arena, root)).sessions.len);
+
+    // What the MetaCodes CLI saved is listed beside what an import saves.
+    const cli_id = fake_core.saveExternalSession(6);
+    fake_core.import_message_count = 4;
+    const source_path = if (std.fs.path.sep == '\\') "C:\\tmp\\rollout.jsonl" else "/tmp/rollout.jsonl";
+    const imported = try runtime.importSavedSession(arena, root, .codex, source_path);
+    try std.testing.expectEqual(@as(u64, 4), imported.message_count);
+    try std.testing.expectEqualStrings("imported from codex", imported.title);
+    const listed = try runtime.listSavedSessions(arena, root);
+    try std.testing.expectEqual(@as(usize, 2), listed.sessions.len);
+    try std.testing.expect(!listed.truncated);
+    try std.testing.expect(listed.sessions[0].session_id.eql(imported.session_id));
+    try std.testing.expectEqualStrings(&cli_id, listed.sessions[1].session_id.slice());
+    try std.testing.expectEqual(@as(u64, 6), listed.sessions[1].message_count);
+    try std.testing.expectEqual(@as(u64, 1000), listed.sessions[1].modified_unix_ms);
+
+    // A read is a window of the session, named by index.
+    const id = lifecycle.SavedSessionId.parse(&cli_id).?;
+    const page = try runtime.readSavedSession(arena, root, id, 2, 3);
+    try std.testing.expectEqual(@as(u64, 6), page.total);
+    try std.testing.expectEqual(@as(usize, 3), page.messages.len);
+    try std.testing.expectEqual(@as(u64, 2), page.messages[0].index);
+    try std.testing.expectEqual(lifecycle.SavedMessageRole.user, page.messages[0].role);
+    try std.testing.expectEqual(lifecycle.SavedMessageRole.assistant, page.messages[1].role);
+    try std.testing.expectEqualStrings("message 3", page.messages[1].blocks[0].text);
+    try std.testing.expectEqual(@as(usize, 0), (try runtime.readSavedSession(arena, root, id, 6, 3)).messages.len);
+
+    // Each refusal keeps its meaning.
+    try std.testing.expectError(error.SavedSessionNotFound, runtime.readSavedSession(arena, root, lifecycle.SavedSessionId.parse("ffffffffffffffffffffffff").?, 0, 1));
+    try std.testing.expectError(error.SavedSessionCallFailed, runtime.readSavedSession(arena, root, id, 0, 0));
+    try std.testing.expectError(error.SavedSessionCallFailed, runtime.readSavedSession(arena, root, id, 0, lifecycle.max_saved_page_messages + 1));
+    const rejected_path = if (std.fs.path.sep == '\\') "C:\\tmp\\notes.rejected" else "/tmp/notes.rejected";
+    try std.testing.expectError(error.SavedSessionSourceRejected, runtime.importSavedSession(arena, root, .claude_code, rejected_path));
+    const missing_path = if (std.fs.path.sep == '\\') "C:\\tmp\\gone.missing" else "/tmp/gone.missing";
+    try std.testing.expectError(error.SavedSessionSourceUnreadable, runtime.importSavedSession(arena, root, .dsh, missing_path));
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_imports);
+}
