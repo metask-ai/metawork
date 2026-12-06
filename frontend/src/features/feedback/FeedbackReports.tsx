@@ -9,6 +9,7 @@ import {
   type FeedbackRequest,
   type FeedbackReport,
   type FeedbackResult,
+  type FeedbackSession,
 } from "../../bridge/feedback.ts";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -126,9 +127,18 @@ export function useFeedbackReports(client: BridgeClient, connected: boolean) {
 
 type Preview = {
   report: FeedbackReport;
-  files: { name: string; bytes: string }[];
+  files: { name: string; bytes: string; maskedLines?: string }[];
+  /**
+   * What the user reads before confirming: the projected transcript, or
+   * the start of the one AgentCore exported.
+   */
   transcript: string | null;
+  /** The files are AgentCore's export of the Task's saved session. */
+  exported: boolean;
+  truncated: boolean;
 };
+
+type SessionFailure = Exclude<FeedbackSession["state"], "ready" | "none">;
 
 type Step =
   | { kind: "compose" }
@@ -136,7 +146,7 @@ type Step =
   | { kind: "preview"; preview: Preview }
   | { kind: "sending"; preview: Preview }
   | { kind: "done"; preview: Preview; result: FeedbackResult }
-  | { kind: "failed"; preview: Preview | null };
+  | { kind: "failed"; preview: Preview | null; session?: SessionFailure };
 
 const titles: Record<FeedbackKind, MessageId> = {
   suggestion: "report.title.suggestion",
@@ -153,6 +163,12 @@ const resultMessages: Record<FeedbackResult["state"], MessageId> = {
   saved: "report.result.saved",
   cancelled: "report.result.cancelled",
   failed: "report.result.failed",
+};
+
+const sessionMessages: Record<SessionFailure, MessageId> = {
+  missing: "report.session.missing",
+  too_large: "report.session.too_large",
+  unavailable: "report.session.unavailable",
 };
 
 const utf8 = new TextEncoder();
@@ -178,8 +194,20 @@ function FeedbackDialog({
   async function prepare() {
     setStep({ kind: "preparing" });
     try {
-      const transcript =
+      // A Task whose conversation is an AgentCore saved session attaches
+      // what AgentCore exports of it; any other attaches the transcript
+      // projected from what MetaWork shows.
+      const session =
         attachSession && request.task
+          ? await client.exportFeedbackSession(key.current, request.task.id)
+          : null;
+      if (session && session.state !== "ready" && session.state !== "none") {
+        setStep({ kind: "failed", preview: null, session: session.state });
+        return;
+      }
+      const exported = session?.state === "ready" ? session.files : null;
+      const projected =
+        session?.state === "none" && request.task
           ? await buildTranscript(
               request.task.id,
               (scope) => client.fetchSnapshot(scope),
@@ -187,24 +215,29 @@ function FeedbackDialog({
                 client.readRunProcess(taskId, runId, after),
             )
           : null;
+      const start = exported
+        ? await client.previewFeedbackSession(key.current, "transcript.jsonl")
+        : null;
       const report: FeedbackReport = {
         kind: request.kind,
         description,
         key: key.current,
         model: request.model ?? request.task?.binding.model,
         diagnostics: request.diagnostics,
-        transcript: transcript ?? undefined,
+        transcript: projected ?? undefined,
+        session: exported !== null,
         crash: request.crash,
       };
       const crashBytes = request.crash
         ? (await client.describeFeedback()).crashBytes
         : null;
       const files = [
-        ...(transcript !== null
+        ...(exported ?? []),
+        ...(projected !== null
           ? [
               {
                 name: "transcript.jsonl",
-                bytes: String(utf8.encode(transcript).length),
+                bytes: String(utf8.encode(projected).length),
               },
             ]
           : []),
@@ -212,8 +245,14 @@ function FeedbackDialog({
           ? [{ name: "crash.txt", bytes: crashBytes }]
           : []),
       ];
-      const preview = { report, files, transcript };
-      if (transcript === null) await send(preview, "upload");
+      const preview: Preview = {
+        report,
+        files,
+        transcript: start?.text ?? projected,
+        exported: exported !== null,
+        truncated: start?.truncated ?? false,
+      };
+      if (preview.transcript === null) await send(preview, "upload");
       else setStep({ kind: "preview", preview });
     } catch {
       setStep({ kind: "failed", preview: null });
@@ -311,7 +350,11 @@ function FeedbackDialog({
             (step.kind === "preview" || step.kind === "sending") && (
               <>
                 <Dialog.Description>
-                  {t("report.preview_description")}
+                  {t(
+                    preview.exported
+                      ? "report.preview_session_description"
+                      : "report.preview_description",
+                  )}
                 </Dialog.Description>
                 <ul className="feedback-files">
                   {preview.files.map((file) => (
@@ -320,15 +363,31 @@ function FeedbackDialog({
                       {file.bytes && (
                         <span>{formatFileSize(locale, file.bytes)}</span>
                       )}
+                      {file.maskedLines && file.maskedLines !== "0" && (
+                        <span>
+                          {t("report.preview_masked", {
+                            count: file.maskedLines,
+                          })}
+                        </span>
+                      )}
                     </li>
                   ))}
                 </ul>
                 {preview.transcript !== null && (
                   <details>
-                    <summary>{t("report.preview_transcript")}</summary>
+                    <summary>
+                      {t(
+                        preview.exported
+                          ? "report.preview_session"
+                          : "report.preview_transcript",
+                      )}
+                    </summary>
                     <pre className="feedback-transcript">
                       {preview.transcript.slice(0, 200_000)}
                     </pre>
+                    {preview.truncated && (
+                      <p>{t("report.preview_truncated")}</p>
+                    )}
                   </details>
                 )}
                 <div className="flex justify-end gap-2">
@@ -363,12 +422,21 @@ function FeedbackDialog({
           {step.kind === "failed" && (
             <>
               <Dialog.Description>
-                {t("report.result.failed")}
+                {t(
+                  step.session
+                    ? sessionMessages[step.session]
+                    : "report.result.failed",
+                )}
               </Dialog.Description>
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" onClick={onClose}>
                   {t("common.close")}
                 </Button>
+                {step.session && (
+                  <Button onClick={() => setStep({ kind: "compose" })}>
+                    {t("report.back")}
+                  </Button>
+                )}
                 {step.preview && (
                   <>
                     <Button

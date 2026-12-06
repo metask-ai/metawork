@@ -1,8 +1,13 @@
 //! Feedback lifecycle coordinator. On the main thread it frames the report,
-//! copies the transcript the Renderer staged and moves one Account lease into
-//! the request; a worker uploads or writes the archive, and the main thread
-//! answers the Renderer. Jobs never hold Product state.
+//! copies the session staged for it and moves one Account lease into the
+//! request; a worker uploads or writes the archive, and the main thread
+//! answers the Renderer. A session is staged by the Renderer, as the
+//! transcript it projects, or here, as the files AgentCore exports of a saved
+//! session: a worker has them written and reads them, and the main thread
+//! masks the credentials Product knows before anything can leave. Jobs never
+//! hold Product state.
 const std = @import("std");
+const agent = @import("metawork_agent");
 const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const feedback = @import("metawork_product_feedback");
@@ -14,8 +19,9 @@ pub const timer_id: u64 = 0x4d574642;
 const busy_timer_ms = 100;
 const max_jobs = 4;
 const max_bridge_id_bytes = 128;
-/// Transcripts staged at once: the report being prepared and one before it.
+/// Sessions staged at once: the report being prepared and one before it.
 const max_staged = 2;
+const max_exports = max_staged;
 
 pub const Host = struct {
     context: ?*anyopaque,
@@ -27,14 +33,44 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-/// A transcript the Renderer sends in bounded parts, keyed by its report.
+/// Has AgentCore write the saved session `id` of the Workspace at
+/// `workspace_root` into the empty directory `dest_dir`, masked for leaving
+/// the device. Called on a worker; blocks on the execution process.
+pub const SessionSource = struct {
+    context: ?*anyopaque,
+    export_fn: *const fn (?*anyopaque, workspace_root: []const u8, id: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport,
+};
+
+/// Masks in place the credentials Product knows, on the main thread. False
+/// when it could not, and the bytes must then not leave.
+pub const Mask = struct {
+    context: ?*anyopaque,
+    mask_fn: *const fn (?*anyopaque, []u8) bool,
+};
+
+/// The session a report may attach, keyed by its report: the transcript the
+/// Renderer sends in bounded parts, or the files of an AgentCore export.
 const Staged = struct {
     key: [feedback.Limits.key_max_bytes]u8,
     key_len: usize,
     bytes: std.ArrayList(u8) = .empty,
+    files: std.ArrayList(OwnedFile) = .empty,
+    session_id: ?agent.SavedSessionId = null,
 
     fn named(self: *const Staged, key: []const u8) bool {
         return std.mem.eql(u8, self.key[0..self.key_len], key);
+    }
+
+    fn clearFiles(self: *Staged, allocator: std.mem.Allocator) void {
+        for (self.files.items) |file| allocator.free(file.bytes);
+        self.files.clearRetainingCapacity();
+        self.session_id = null;
+    }
+
+    fn deinit(self: *Staged, allocator: std.mem.Allocator) void {
+        self.clearFiles(allocator);
+        self.files.deinit(allocator);
+        self.bytes.deinit(allocator);
     }
 };
 
@@ -98,9 +134,115 @@ const Reply = struct {
             std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"state\":\"{s}\",\"reportId\":null}}", .{ self.request_id, @tagName(state) });
         self.responder.success(self.bridge_id[0..self.bridge_id_len], json catch unreachable) catch {};
     }
+
+    fn sendSession(self: *const Reply, state: SessionState, files: []const OwnedFile) void {
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        writer.print("{{\"requestId\":\"{d}\",\"state\":\"{s}\",\"files\":[", .{ self.request_id, @tagName(state) }) catch unreachable;
+        for (files, 0..) |file, index|
+            writer.print("{s}{{\"name\":\"{s}\",\"bytes\":\"{d}\",\"maskedLines\":\"{d}\"}}", .{ if (index == 0) "" else ",", file.name, file.bytes.len, file.masked_lines }) catch unreachable;
+        writer.writeAll("]}") catch unreachable;
+        self.responder.success(self.bridge_id[0..self.bridge_id_len], writer.buffered()) catch {};
+    }
 };
 
-const OwnedFile = struct { name: []const u8, bytes: []u8 };
+const OwnedFile = struct {
+    name: []const u8,
+    bytes: []u8,
+    /// Lines in which AgentCore masked a secret, for an exported file.
+    masked_lines: u64 = 0,
+};
+
+/// What became of a saved session's export. `none` is a Task that has no
+/// saved session, whose transcript the Renderer projects instead; `missing`
+/// is a saved session AgentCore holds nothing of yet.
+pub const SessionState = enum { ready, none, missing, too_large, unavailable };
+
+pub const SessionRequest = struct {
+    request_id: u64,
+    key: []const u8,
+    session: ?struct {
+        workspace_root: []const u8,
+        id: agent.SavedSessionId,
+    },
+};
+
+/// The start of one staged file, borrowed until the staging changes.
+pub const Preview = struct {
+    text: []const u8,
+    truncated: bool,
+};
+
+/// One export: AgentCore writes the session into a directory of its own,
+/// the worker reads the files into memory, and the directory is removed
+/// whatever happened.
+const Export = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: SessionSource,
+    reply: Reply,
+    key: []u8,
+    workspace_root: []u8,
+    session_id: agent.SavedSessionId,
+    directory: []u8,
+    files: std.ArrayList(OwnedFile) = .empty,
+    wake_context: ?*anyopaque,
+    wake_fn: *const fn (?*anyopaque) anyerror!void,
+    finished: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    state: SessionState = .unavailable,
+
+    fn spawn(self: *Export) std.Thread.SpawnError!std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *Export) void {
+        defer {
+            self.finished.store(true, .release);
+            self.wake_fn(self.wake_context) catch {};
+        }
+        self.state = self.collect();
+    }
+
+    fn collect(self: *Export) SessionState {
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(self.io, self.directory) catch return .unavailable;
+        defer cwd.deleteTree(self.io, self.directory) catch {};
+        const exported = self.source.export_fn(self.source.context, self.workspace_root, self.session_id, self.directory) catch |err| return switch (err) {
+            error.SavedSessionNotFound => .missing,
+            else => .unavailable,
+        };
+        var directory = cwd.openDir(self.io, self.directory, .{}) catch return .unavailable;
+        defer directory.close(self.io);
+        var total: usize = 0;
+        for (std.enums.values(agent.SavedSessionExport.Kind)) |kind| {
+            const reported = exported.file(kind) orelse continue;
+            const room = feedback.Limits.transcript_bytes - total;
+            if (reported.bytes > room) return .too_large;
+            const bytes = directory.readFileAlloc(self.io, kind.name(), self.allocator, .limited(room + 1)) catch |err| return switch (err) {
+                error.StreamTooLong => .too_large,
+                else => .unavailable,
+            };
+            self.files.append(self.allocator, .{ .name = kind.name(), .bytes = bytes, .masked_lines = reported.masked_lines }) catch {
+                self.allocator.free(bytes);
+                return .unavailable;
+            };
+            if (!std.unicode.utf8ValidateSlice(bytes)) return .unavailable;
+            total += bytes.len;
+        }
+        return if (total == 0) .unavailable else .ready;
+    }
+
+    fn destroy(self: *Export) void {
+        std.debug.assert(self.thread == null);
+        for (self.files.items) |file| self.allocator.free(file.bytes);
+        self.files.deinit(self.allocator);
+        self.allocator.free(self.directory);
+        self.allocator.free(self.workspace_root);
+        self.allocator.free(self.key);
+        self.allocator.destroy(self);
+    }
+};
 
 const Job = struct {
     allocator: std.mem.Allocator,
@@ -233,13 +375,20 @@ pub const Coordinator = struct {
     host: Host,
     /// The previous launch's crash summary, offered once to this launch.
     crash: ?[]u8 = null,
+    /// AgentCore's saved sessions; without it no session is exported.
+    sessions: ?SessionSource = null,
+    mask: ?Mask = null,
+    /// The absolute directory exports are written under and removed from.
+    export_root: []const u8 = "",
     jobs: [max_jobs]?*Job = @splat(null),
+    exports: [max_exports]?*Export = @splat(null),
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
     dialog_completion: control_ports.NativeDialog.Completion = undefined,
     next_dialog: u64 = 1,
     stopped: bool = false,
     spawn_worker: *const fn (*Job) std.Thread.SpawnError!std.Thread = Job.spawn,
+    spawn_export: *const fn (*Export) std.Thread.SpawnError!std.Thread = Export.spawn,
 
     fn assertMain(self: *const Coordinator) void {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
@@ -273,7 +422,7 @@ pub const Coordinator = struct {
         for (&self.staged) |*slot| if (slot.*) |*staged| if (staged.named(key)) return staged;
         const slot = &self.staged[self.next_staged];
         self.next_staged = (self.next_staged + 1) % max_staged;
-        if (slot.*) |*old| old.bytes.deinit(self.allocator);
+        if (slot.*) |*old| old.deinit(self.allocator);
         slot.* = .{ .key = undefined, .key_len = key.len };
         @memcpy(slot.*.?.key[0..key.len], key);
         return &slot.*.?;
@@ -288,13 +437,124 @@ pub const Coordinator = struct {
         return null;
     }
 
+    fn stagedSession(self: *Coordinator, key: []const u8) ?*const Staged {
+        for (&self.staged) |*slot| if (slot.*) |*staged| if (staged.named(key)) {
+            return if (staged.files.items.len == 0) null else staged;
+        };
+        return null;
+    }
+
+    /// Removes what an earlier launch left of an export it did not finish.
+    pub fn discardLeftoverExports(self: *Coordinator) void {
+        if (self.export_root.len != 0) std.Io.Dir.cwd().deleteTree(self.io, self.export_root) catch {};
+    }
+
+    /// Stages AgentCore's export of a saved session under the report's key
+    /// and answers with its files. False means the request was not taken.
+    pub fn exportSession(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: SessionRequest) bool {
+        self.assertMain();
+        if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return false;
+        var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
+        @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
+        const session = request.session orelse {
+            reply.sendSession(.none, &.{});
+            return true;
+        };
+        const source = self.sessions orelse return self.sessionUnavailable(reply);
+        if (self.stopped or self.export_root.len == 0) return self.sessionUnavailable(reply);
+        const slot = for (&self.exports) |*slot| {
+            if (slot.* == null) break slot;
+        } else return self.sessionUnavailable(reply);
+        const work = self.prepareExport(reply, source, request.key, session.workspace_root, session.id) catch return self.sessionUnavailable(reply);
+        work.thread = self.spawn_export(work) catch {
+            work.destroy();
+            return self.sessionUnavailable(reply);
+        };
+        slot.* = work;
+        self.reconcileTimer();
+        return true;
+    }
+
+    fn sessionUnavailable(_: *Coordinator, reply: Reply) bool {
+        reply.sendSession(.unavailable, &.{});
+        return true;
+    }
+
+    fn prepareExport(self: *Coordinator, reply: Reply, source: SessionSource, key: []const u8, workspace_root: []const u8, id: agent.SavedSessionId) !*Export {
+        var name_bytes: [8]u8 = undefined;
+        self.io.random(&name_bytes);
+        var name: [16]u8 = undefined;
+        const directory = try std.fs.path.join(self.allocator, &.{ self.export_root, std.fmt.bufPrint(&name, "{x}", .{&name_bytes}) catch unreachable });
+        errdefer self.allocator.free(directory);
+        const owned_root = try self.allocator.dupe(u8, workspace_root);
+        errdefer self.allocator.free(owned_root);
+        const owned_key = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned_key);
+        const work = try self.allocator.create(Export);
+        work.* = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .source = source,
+            .reply = reply,
+            .key = owned_key,
+            .workspace_root = owned_root,
+            .session_id = id,
+            .directory = directory,
+            .wake_context = self.host.context,
+            .wake_fn = self.host.wake_fn,
+        };
+        return work;
+    }
+
+    /// Moves a finished export into its report's staging, once every
+    /// credential Product knows is masked in it.
+    fn finishExport(self: *Coordinator, slot: *?*Export, answer: bool) void {
+        const work = slot.* orelse return;
+        slot.* = null;
+        defer work.destroy();
+        if (!answer) return;
+        var state = work.state;
+        if (state == .ready) state = self.stageExport(work);
+        if (state != .ready) return work.reply.sendSession(state, &.{});
+        work.reply.sendSession(.ready, self.stagedSession(work.key).?.files.items);
+    }
+
+    fn stageExport(self: *Coordinator, work: *Export) SessionState {
+        const mask = self.mask orelse return .unavailable;
+        for (work.files.items) |file| if (!mask.mask_fn(mask.context, file.bytes)) return .unavailable;
+        const staged = self.staging(work.key) orelse return .unavailable;
+        staged.clearFiles(self.allocator);
+        staged.files.ensureTotalCapacity(self.allocator, work.files.items.len) catch return .unavailable;
+        staged.files.appendSliceAssumeCapacity(work.files.items);
+        work.files.clearRetainingCapacity();
+        staged.session_id = work.session_id;
+        return .ready;
+    }
+
+    /// The start of one file of the export staged under `key`, cut where a
+    /// character ends. Null when nothing of that name is staged.
+    pub fn previewSession(self: *Coordinator, key: []const u8, name: []const u8) ?Preview {
+        self.assertMain();
+        const staged = self.stagedSession(key) orelse return null;
+        for (staged.files.items) |file| {
+            if (!std.mem.eql(u8, file.name, name)) continue;
+            if (file.bytes.len <= feedback.Limits.preview_bytes) return .{ .text = file.bytes, .truncated = false };
+            var end: usize = feedback.Limits.preview_bytes;
+            while (end > 0 and file.bytes[end] & 0xc0 == 0x80) end -= 1;
+            return .{ .text = file.bytes[0..end], .truncated = true };
+        }
+        return null;
+    }
+
     /// Returns true once this owner has answered or taken responsibility for the reply.
     pub fn submit(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: feedback.Submission) bool {
         self.assertMain();
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
+        if (request.session and request.transcript_bytes != null) return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
+        const session = if (request.session) self.stagedSession(request.key) orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
@@ -306,11 +566,12 @@ pub const Coordinator = struct {
             .environment = self.environment,
             .model = request.model,
             .diagnostics = if (crash != null) .{ .source = .crash } else request.diagnostics,
+            .session_id = if (session) |staged| staged.session_id.?.slice() else null,
         }) catch |err| return switch (err) {
             error.OutOfMemory => self.failNow(reply, request.delivery, .encoding),
             error.InvalidReport => self.reject(responder, bridge_id, request.delivery),
         };
-        const job = self.prepare(reply, request, report_json, transcript, crash) catch {
+        const job = self.prepare(reply, request, report_json, transcript, session, crash) catch {
             self.allocator.free(report_json);
             return self.failNow(reply, request.delivery, .preparation);
         };
@@ -347,7 +608,7 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report_json: []u8, transcript: ?[]const u8, crash: ?[]const u8) !*Job {
+    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report_json: []u8, transcript: ?[]const u8, session: ?*const Staged, crash: ?[]const u8) !*Job {
         const key = try self.allocator.dupe(u8, request.key);
         const job = self.allocator.create(Job) catch |err| {
             self.allocator.free(key);
@@ -366,6 +627,7 @@ pub const Coordinator = struct {
         };
         errdefer job.release();
         if (transcript) |text| try self.attach(job, feedback.transcript_name, text);
+        if (session) |staged| for (staged.files.items) |file| try self.attach(job, file.name, file.bytes);
         if (crash) |text| try self.attach(job, feedback.crash_name, text);
         if (request.delivery == .upload) if (self.credentials) |source| if (try source.take()) |taken| {
             var lease = taken;
@@ -435,6 +697,13 @@ pub const Coordinator = struct {
             job.thread = null;
             self.finish(slot, job.result, true);
         }
+        for (&self.exports) |*slot| {
+            const work = slot.* orelse continue;
+            if (!work.finished.load(.acquire)) continue;
+            work.thread.?.join();
+            work.thread = null;
+            self.finishExport(slot, true);
+        }
         self.reconcileTimer();
     }
 
@@ -444,11 +713,16 @@ pub const Coordinator = struct {
 
     fn reconcileTimer(self: *Coordinator) void {
         if (self.stopped) return;
-        for (self.jobs) |slot| if (slot) |job| if (job.thread != null) {
-            self.host.start_timer_fn(self.host.context, timer_id, busy_timer_ms * std.time.ns_per_ms, false) catch {};
-            return;
-        };
-        self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
+        if (self.working())
+            self.host.start_timer_fn(self.host.context, timer_id, busy_timer_ms * std.time.ns_per_ms, false) catch {}
+        else
+            self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
+    }
+
+    fn working(self: *const Coordinator) bool {
+        for (self.exports) |slot| if (slot != null) return true;
+        for (self.jobs) |slot| if (slot) |job| if (job.thread != null) return true;
+        return false;
     }
 
     pub fn shutdown(self: *Coordinator) void {
@@ -465,10 +739,15 @@ pub const Coordinator = struct {
             job.thread = null;
             self.finish(slot, if (job.dialog != null) .{ .state = .cancelled, .reason = .stopped, .origin = .internal } else job.result, false);
         };
+        for (&self.exports) |*slot| if (slot.*) |work| {
+            work.thread.?.join();
+            work.thread = null;
+            self.finishExport(slot, false);
+        };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
-            staged.bytes.deinit(self.allocator);
+            staged.deinit(self.allocator);
             slot.* = null;
         };
     }
@@ -491,6 +770,11 @@ const TestHarness = struct {
     completion: ?*const control_ports.NativeDialog.Completion = null,
     responses: usize = 0,
     cancel_immediately: bool = false,
+    export_error: ?anyerror = null,
+    export_reported_bytes: ?u64 = null,
+    export_directory: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    export_directory_len: usize = 0,
+    mask_refuses: bool = false,
 
     fn responder(self: *TestHarness) native_sdk.bridge.AsyncResponder {
         return .{ .context = self, .source = .{}, .respond_fn = respond };
@@ -521,6 +805,42 @@ const TestHarness = struct {
         const answer = "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}";
         @memcpy(output[0..answer.len], answer);
         return .{ .status = self.upload_status, .body_len = answer.len };
+    }
+
+    const session_transcript = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"key known-secret\"}]}\n";
+    const session_meta = "{\"model\":\"glm-5.3\"}";
+
+    fn sessions(self: *TestHarness) SessionSource {
+        return .{ .context = self, .export_fn = exportSession };
+    }
+
+    fn exportSession(context: ?*anyopaque, _: []const u8, _: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport {
+        const self: *TestHarness = @ptrCast(@alignCast(context.?));
+        @memcpy(self.export_directory[0..dest_dir.len], dest_dir);
+        self.export_directory_len = dest_dir.len;
+        if (self.export_error) |err| return err;
+        var directory = try std.Io.Dir.cwd().openDir(std.testing.io, dest_dir, .{});
+        defer directory.close(std.testing.io);
+        try directory.writeFile(std.testing.io, .{ .sub_path = "transcript.jsonl", .data = session_transcript });
+        try directory.writeFile(std.testing.io, .{ .sub_path = "meta.json", .data = session_meta });
+        return .{
+            .transcript = .{ .bytes = self.export_reported_bytes orelse session_transcript.len, .masked_lines = 2 },
+            .meta = .{ .bytes = session_meta.len, .masked_lines = 0 },
+        };
+    }
+
+    fn mask(self: *TestHarness) Mask {
+        return .{ .context = self, .mask_fn = maskKnown };
+    }
+
+    fn maskKnown(context: ?*anyopaque, bytes: []u8) bool {
+        const self: *TestHarness = @ptrCast(@alignCast(context.?));
+        if (self.mask_refuses) return false;
+        const secret = "known-secret";
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, start, secret)) |position| : (start = position + secret.len)
+            @memset(bytes[position..][0..secret.len], '*');
+        return true;
     }
 
     fn wake(_: ?*anyopaque) anyerror!void {}
@@ -560,7 +880,109 @@ fn settle(self: *Coordinator) void {
     for (self.jobs) |slot| if (slot) |job| {
         while (!job.finished.load(.acquire)) std.Thread.yield() catch {};
     };
+    for (self.exports) |slot| if (slot) |work| {
+        while (!work.finished.load(.acquire)) std.Thread.yield() catch {};
+    };
     self.drain();
+}
+
+const test_session: agent.SavedSessionId = .{ .bytes = "000001a2431a8119c7b05378".* };
+
+fn sessionRequest(key: []const u8) SessionRequest {
+    return .{ .request_id = 5, .key = key, .session = .{ .workspace_root = "/workspace", .id = test_session } };
+}
+
+test "feedback stages a saved session's export masked, previews it and sends every file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const export_root = try std.fs.path.join(std.testing.allocator, &.{ root, "feedback-exports" });
+    defer std.testing.allocator.free(export_root);
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.sessions = harness.sessions();
+    coordinator.mask = harness.mask();
+    coordinator.export_root = export_root;
+    defer coordinator.shutdown();
+    const key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
+
+    var request: feedback.Submission = .{ .delivery = .upload, .request_id = 8, .kind = .bug, .description = "edited the wrong file", .key = key, .session = true };
+    // Nothing is staged under the key yet.
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
+
+    try std.testing.expect(coordinator.exportSession(harness.responder(), "bridge", sessionRequest(key)));
+    settle(&coordinator);
+    const masked = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"key ************\"}]}\n";
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "{\"requestId\":\"5\",\"state\":\"ready\",\"files\":[" ++
+        std.fmt.comptimePrint("{{\"name\":\"transcript.jsonl\",\"bytes\":\"{d}\",\"maskedLines\":\"2\"}},{{\"name\":\"meta.json\",\"bytes\":\"{d}\",\"maskedLines\":\"0\"}}]}}", .{ TestHarness.session_transcript.len, TestHarness.session_meta.len })) != null);
+    // The directory AgentCore wrote into is gone once its files are read.
+    const directory = harness.export_directory[0..harness.export_directory_len];
+    try std.testing.expect(std.mem.startsWith(u8, directory, export_root));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, directory, .{}));
+
+    try std.testing.expectEqualStrings(masked, coordinator.previewSession(key, "transcript.jsonl").?.text);
+    try std.testing.expect(!coordinator.previewSession(key, "transcript.jsonl").?.truncated);
+    try std.testing.expect(coordinator.previewSession(key, "spans.jsonl") == null);
+    try std.testing.expect(coordinator.previewSession("4f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", "transcript.jsonl") == null);
+
+    // A report names one session, staged one way.
+    request.transcript_bytes = 1;
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
+    request.transcript_bytes = null;
+    // The staged export serves the upload and a later archive or retry alike.
+    for (0..2) |_| {
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+        settle(&coordinator);
+        const body = harness.body[0..harness.body_len];
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "Content-Disposition: form-data;"));
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"session_id\":\"000001a2431a8119c7b05378\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "filename=\"transcript.jsonl\"\r\nContent-Type: application/octet-stream\r\n\r\n" ++ masked) != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "filename=\"meta.json\"\r\nContent-Type: application/octet-stream\r\n\r\n" ++ TestHarness.session_meta) != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "known-secret") == null);
+        try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+    }
+}
+
+test "feedback answers what became of a session export and stages nothing that is not ready" {
+    const Case = struct { state: SessionState, err: ?anyerror = null, reported: ?u64 = null, mask_refuses: bool = false, no_session: bool = false, no_source: bool = false };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    for ([_]Case{
+        .{ .state = .none, .no_session = true },
+        .{ .state = .missing, .err = error.SavedSessionNotFound },
+        .{ .state = .unavailable, .err = error.SavedSessionExportFailed },
+        .{ .state = .unavailable, .err = error.DependencyUnreachable },
+        .{ .state = .too_large, .reported = feedback.Limits.transcript_bytes + 1 },
+        .{ .state = .unavailable, .mask_refuses = true },
+        .{ .state = .unavailable, .no_source = true },
+    }) |case| {
+        var harness: TestHarness = .{ .export_error = case.err, .export_reported_bytes = case.reported, .mask_refuses = case.mask_refuses };
+        var coordinator = harness.coordinator();
+        if (!case.no_source) coordinator.sessions = harness.sessions();
+        coordinator.mask = harness.mask();
+        coordinator.export_root = root;
+        defer coordinator.shutdown();
+        const key = "5f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
+        var request = sessionRequest(key);
+        if (case.no_session) request.session = null;
+        try std.testing.expect(coordinator.exportSession(harness.responder(), "bridge", request));
+        settle(&coordinator);
+        var expected: [96]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], try std.fmt.bufPrint(&expected, "{{\"requestId\":\"5\",\"state\":\"{s}\",\"files\":[]}}", .{@tagName(case.state)})) != null);
+        try std.testing.expectEqual(1, harness.responses);
+        try std.testing.expect(coordinator.previewSession(key, "transcript.jsonl") == null);
+        if (harness.export_directory_len != 0)
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, harness.export_directory[0..harness.export_directory_len], .{}));
+    }
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    defer coordinator.shutdown();
+    try std.testing.expect(!coordinator.exportSession(harness.responder(), "bridge", sessionRequest("short")));
 }
 
 test "feedback upload sends the closed report under the caller's key and answers with the report id" {

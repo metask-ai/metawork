@@ -11399,7 +11399,110 @@ pub const Runtime = struct {
         const text = credentials.text(self.allocator);
         return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
     }
+
+    /// The AgentCore saved session `task_id`'s Conversation is, and the
+    /// Workspace root AgentCore keeps it under. Null when the Task has none,
+    /// or its Workspace is no longer the one the Task is bound to. Main-thread
+    /// only; the root is borrowed.
+    pub fn taskSavedSession(self: *const Runtime, task_id: u64) ?SavedSession {
+        const id = self.task_runtime.taskSavedSessionId(task_id) orelse return null;
+        const workspace = self.workspace.binding(self.task_runtime.taskWorkspaceId(task_id).?) orelse return null;
+        if (workspace.epoch != self.task_runtime.taskWorkspaceEpoch(task_id).?) return null;
+        return .{ .workspace_root = workspace.canonical_root, .id = id };
+    }
+
+    /// Masks in `bytes` every credential a snapshot read would redact, so a
+    /// session AgentCore exported leaves the device under the same rule as
+    /// what is on screen. AgentCore masks what looks like a secret; this
+    /// masks what MetaWork knows to be one. Main-thread only.
+    pub fn maskKnownCredentials(self: *Runtime, bytes: []u8) MaskError!void {
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
+        try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
+        for (credentials.values.items) |credential| try maskCredential(self.allocator, bytes, credential);
+    }
 };
+
+pub const SavedSession = struct {
+    workspace_root: []const u8,
+    id: lifecycle.SavedSessionId,
+};
+
+pub const MaskError = std.mem.Allocator.Error || error{CredentialUnmaskable};
+
+/// Overwrites every occurrence of `credential` in exported session JSON,
+/// keeping the length so each line stays the JSON it was. A session file
+/// holds text as a JSON string and a tool's input as JSON inside one, so the
+/// credential is also looked for escaped once and twice. A credential whose
+/// escaped form is not the same in every JSON writer cannot be found
+/// reliably, and is refused rather than missed.
+fn maskCredential(allocator: std.mem.Allocator, bytes: []u8, credential: []const u8) MaskError!void {
+    var forms: [3]?[]u8 = @splat(null);
+    defer for (forms) |form| if (form) |text| {
+        std.crypto.secureZero(u8, text);
+        allocator.free(text);
+    };
+    var form: []const u8 = credential;
+    for (&forms) |*next| {
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, start, form)) |position| {
+            @memset(bytes[position..][0..form.len], '*');
+            start = position + form.len;
+        }
+        next.* = try jsonEscaped(allocator, form) orelse return;
+        form = next.*.?;
+    }
+}
+
+/// `text` as the inside of a JSON string, or null when that is `text` itself.
+fn jsonEscaped(allocator: std.mem.Allocator, text: []const u8) MaskError!?[]u8 {
+    var extra: usize = 0;
+    for (text) |byte| switch (byte) {
+        '"', '\\', '\n', '\r', '\t' => extra += 1,
+        0...8, 11, 12, 14...0x1f, 0x7f => return error.CredentialUnmaskable,
+        else => {},
+    };
+    if (extra == 0) return null;
+    const escaped = try allocator.alloc(u8, text.len + extra);
+    var index: usize = 0;
+    for (text) |byte| {
+        const plain: u8 = switch (byte) {
+            '"', '\\' => byte,
+            '\n' => 'n',
+            '\r' => 'r',
+            '\t' => 't',
+            else => {
+                escaped[index] = byte;
+                index += 1;
+                continue;
+            },
+        };
+        escaped[index..][0..2].* = .{ '\\', plain };
+        index += 2;
+    }
+    return escaped;
+}
+
+test "an exported session masks a known credential raw and inside nested JSON strings" {
+    const allocator = std.testing.allocator;
+    const plain = "sk-live";
+    const quoted = "pa\"ss\\";
+    const line = try allocator.dupe(u8,
+        \\{"role":"user","blocks":[{"type":"text","text":"key sk-live and pa\"ss\\"},{"type":"tool_use","input":"{\"token\":\"pa\\\"ss\\\\\"}"}]}
+    );
+    defer allocator.free(line);
+    const length = line.len;
+    try maskCredential(allocator, line, plain);
+    try maskCredential(allocator, line, quoted);
+    try std.testing.expectEqualStrings(
+        \\{"role":"user","blocks":[{"type":"text","text":"key ******* and ********"},{"type":"tool_use","input":"{\"token\":\"************\"}"}]}
+    , line);
+    try std.testing.expectEqual(length, line.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    parsed.deinit();
+    try std.testing.expectError(error.CredentialUnmaskable, maskCredential(allocator, line, "a\x01\"b"));
+}
 
 test "updates Control publishes committed facts through the canonical live context" {
     var control = try testRuntime();

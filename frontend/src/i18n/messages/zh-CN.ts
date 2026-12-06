@@ -375,6 +375,16 @@ export const zhCN: Record<MessageId, string> = {
   "report.preview_description":
     "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，凭据已隐藏；不会发送原始会话检查点。发送前请检查。",
   "report.preview_transcript": "查看对话内容",
+  "report.preview_session_description":
+    "以下文件将上传到 support.metask-ai.com。它们是 AgentCore 保存的完整会话记录，比 MetaWork 中显示的多：包括模型的思考过程、工具的完整输入输出和每次请求的明细。看起来像密钥的内容和 MetaWork 已知的凭据已遮盖；不会发送原始会话检查点。发送前请检查。",
+  "report.preview_session": "查看会话记录",
+  "report.preview_truncated": "这里只显示开头部分，上传的是完整文件。",
+  "report.preview_masked": "已遮盖 {count} 行",
+  "report.session.missing":
+    "这个任务还没有保存下来的会话，暂时不能附上。可以返回，不附会话发送。",
+  "report.session.too_large":
+    "这个任务的会话超过 32 MB，不能附上。可以返回，不附会话发送。",
+  "report.session.unavailable": "会话没能导出。可以返回重试，或不附会话发送。",
   "report.back": "返回",
   "report.upload_session": "上传",
   "report.confirm_title": "确认上传这段会话？",

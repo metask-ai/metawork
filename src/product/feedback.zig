@@ -15,8 +15,11 @@ pub const Limits = struct {
     pub const response_bytes = 4096;
     pub const report_id_bytes = 64;
     pub const crash_bytes = 8 * 1024;
-    /// A staged transcript; larger sessions are exported, not uploaded.
+    /// A staged session, whether one transcript or every file of an export;
+    /// a larger session is not attached.
     pub const transcript_bytes = 32 * 1024 * 1024;
+    /// The start of a staged file shown before the user confirms.
+    pub const preview_bytes = 128 * 1024;
 };
 
 pub const Kind = enum { suggestion, @"error", bug };
@@ -50,12 +53,16 @@ pub const Report = struct {
     environment: Environment,
     model: ?[]const u8 = null,
     diagnostics: ?Diagnostics = null,
+    /// The AgentCore saved session whose export the report carries.
+    session_id: ?[]const u8 = null,
 };
 
 /// One Renderer request: upload the report, or save it as a local archive
-/// when the service cannot take it. `transcript_bytes` names the session the
-/// user chose to attach, staged under the same key beforehand; only that
-/// projected and redacted transcript leaves the device, never a checkpoint.
+/// when the service cannot take it. The session the user chose to attach was
+/// staged under the same key beforehand, one of two ways: `session` names the
+/// export AgentCore wrote of the Task's saved session, `transcript_bytes` the
+/// projected and redacted transcript of a Task that has none. Nothing else of
+/// a session leaves the device, and never a checkpoint.
 pub const Delivery = enum { upload, archive };
 
 pub const Submission = struct {
@@ -67,6 +74,7 @@ pub const Submission = struct {
     diagnostics: ?Diagnostics = null,
     key: []const u8,
     transcript_bytes: ?u64 = null,
+    session: bool = false,
     crash: bool = false,
 };
 
@@ -105,6 +113,7 @@ pub fn validate(report: Report) ValidationError!void {
         return error.InvalidReport;
     if (report.kind != .@"error" and std.mem.trim(u8, report.description, " \t\r\n").len == 0) return error.InvalidReport;
     if (report.model) |model| if (!validToken(model, Limits.token_bytes)) return error.InvalidReport;
+    if (report.session_id) |id| if (!validToken(id, Limits.token_bytes)) return error.InvalidReport;
     const diagnostics = report.diagnostics orelse return;
     if (report.kind == .suggestion) return error.InvalidReport;
     for ([_]?[]const u8{ diagnostics.category, diagnostics.code }) |value|
@@ -154,6 +163,10 @@ fn writeReport(writer: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
             }
         }
         try json.endObject();
+    }
+    if (report.session_id) |id| {
+        try json.objectField("session_id");
+        try json.write(id);
     }
     try json.endObject();
 }
@@ -300,6 +313,13 @@ test "feedback report carries environment and closed diagnostics only" {
     try testing.expectEqualStrings(
         \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64","agentcore_version":"0.18.0","abi_revision":30,"model":"glm-5.3"},"diagnostics":{"source":"run","category":"rate_limited","code":"rate_limit","http_status":429,"request_id":"req-1","attempts":3}}
     , json);
+}
+
+test "feedback report names the saved session whose export it carries" {
+    const json = try encodeReport(testing.allocator, .{ .kind = .bug, .description = "wrong file", .environment = test_environment, .session_id = "000001a2431a8119c7b05378" });
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.endsWith(u8, json, ",\"session_id\":\"000001a2431a8119c7b05378\"}"));
+    try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, .{ .kind = .bug, .description = "wrong file", .environment = test_environment, .session_id = "a b" }));
 }
 
 test "feedback report rejects free text in diagnostics and empty user reports" {

@@ -80,6 +80,7 @@ pub const FileTarget = runtime_impl.FileTarget;
 pub const max_file_target_path_bytes = runtime_impl.max_file_target_path_bytes;
 pub const ProcessPage = runtime_impl.ProcessPage;
 pub const ProcessPageState = runtime_impl.ProcessPageState;
+pub const SavedSession = runtime_impl.SavedSession;
 pub const tool_page_source_bytes = runtime_impl.tool_page_source_bytes;
 pub const FilePreviewResult = runtime_impl.FilePreviewResult;
 pub const FilePreviewMedia = runtime_impl.FilePreviewMedia;

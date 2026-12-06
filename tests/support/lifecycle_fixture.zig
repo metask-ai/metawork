@@ -492,6 +492,16 @@ pub const FakeSavedSession = struct {
     conversation: [max_conversation_messages]ConversationRole = @splat(.user),
     message_count: usize = 0,
     compact_boundary: usize = 0,
+    /// The Workspace root the Session that created it was given. The real
+    /// Core keeps a session under its Workspace, so another root does not
+    /// find it; a session a test seeds directly has none and is found from
+    /// any root.
+    workspace_root: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    workspace_root_len: usize = 0,
+
+    fn savedUnder(self: *const FakeSavedSession, root: []const u8) bool {
+        return self.workspace_root_len == 0 or std.mem.eql(u8, self.workspace_root[0..self.workspace_root_len], root);
+    }
 };
 
 pub const max_saved_sessions = 16;
@@ -1437,6 +1447,11 @@ pub fn sessionCreate(
                 };
                 created.* = .{ .in_use = true };
                 @memcpy(&created.id, id);
+                const workspace_root = sdk.borrowedBytes(host.workspace_root) catch "";
+                if (workspace_root.len <= created.workspace_root.len) {
+                    @memcpy(created.workspace_root[0..workspace_root.len], workspace_root);
+                    created.workspace_root_len = workspace_root.len;
+                }
                 saved = created;
             }
             session.* = .{
@@ -3354,7 +3369,7 @@ fn transcriptExportSession(
     if (!std.fs.path.isAbsolute(request.cwd))
         return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_cwd\"}}", .{});
     const entry = for (&fake_core.saved_sessions) |*entry| {
-        if (entry.in_use and entry.written and std.mem.eql(u8, &entry.id, request.session_id)) break entry;
+        if (entry.in_use and entry.written and std.mem.eql(u8, &entry.id, request.session_id) and entry.savedUnder(request.cwd)) break entry;
     } else return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"session_not_found\",\"session_id\":null}}", .{});
     if (!std.fs.path.isAbsolute(request.dest_dir))
         return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_dest_dir\"}}", .{});

@@ -426,6 +426,18 @@ export const enUS = {
   "report.preview_description":
     "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with credentials hidden; the raw session checkpoint is not sent. Check it before you send it.",
   "report.preview_transcript": "Show conversation",
+  "report.preview_session_description":
+    "These files will be uploaded to support.metask-ai.com. They are the full session record AgentCore keeps, which holds more than MetaWork shows: the model's reasoning, complete tool input and output, and the details of each request. Text that looks like a secret and the credentials MetaWork knows are masked; the raw session checkpoint is not sent. Check it before you send it.",
+  "report.preview_session": "Show session record",
+  "report.preview_truncated":
+    "Only the start is shown here. The whole file is uploaded.",
+  "report.preview_masked": "{count} lines masked",
+  "report.session.missing":
+    "This Task has no saved session yet, so it cannot be attached. Go back to send the report without it.",
+  "report.session.too_large":
+    "This Task's session is larger than 32 MB and cannot be attached. Go back to send the report without it.",
+  "report.session.unavailable":
+    "The session could not be exported. Go back to try again or to send the report without it.",
   "report.back": "Back",
   "report.upload_session": "Upload",
   "report.confirm_title": "Upload this conversation?",

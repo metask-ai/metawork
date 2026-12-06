@@ -4351,6 +4351,30 @@ test "a saved-session Task covers its Run without a checkpoint and reopens its s
     try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
 }
 
+test "a saved-session Task names its session under the Workspace root AgentCore saved it in" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const task_id = try scenario.control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&scenario.control));
+    try std.testing.expectEqual(@as(u64, 1), try runPreparedTask(&scenario.control, task_id, .{ .text = "kept in the saved session" }));
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+
+    const saved = scenario.control.taskSavedSession(task_id).?;
+    try std.testing.expectEqualStrings("000000000000000000000001", saved.id.slice());
+    try std.testing.expect(scenario.control.taskSavedSession(task_id + 1) == null);
+
+    // AgentCore finds the session from that root and from no other.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dest = storage[0..try tmp.dir.realPath(std.testing.io, &storage)];
+    const port = scenario.runtime.runtimePort();
+    try std.testing.expectError(error.SavedSessionNotFound, port.exportSavedSession(dest, saved.id, dest));
+    const exported = try port.exportSavedSession(saved.workspace_root, saved.id, dest);
+    try std.testing.expectEqual(@as(u64, 2), std.mem.count(u8, try tmp.dir.readFile(std.testing.io, "transcript.jsonl", &storage), "\n"));
+    try std.testing.expect(exported.transcript != null);
+}
+
 test "a saved session that falls behind leaves its Run pending until a later one is confirmed" {
     var scenario: SavedSessionScenario = undefined;
     try scenario.init();

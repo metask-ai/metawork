@@ -1,5 +1,7 @@
 import type { RunView, TaskView } from "./contracts.ts";
 import {
+  arrayValue,
+  booleanValue,
   enumValue,
   fail,
   object,
@@ -28,6 +30,8 @@ export type FeedbackReport = {
   diagnostics?: FeedbackDiagnostics;
   /** The redacted conversation the user chose to attach. */
   transcript?: string;
+  /** Attach the session export the Host staged under `key`. */
+  session?: boolean;
   crash?: boolean;
 };
 
@@ -76,6 +80,74 @@ export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
       item.crashBytes === null
         ? null
         : u64WireInteger(item.crashBytes, "$.crashBytes"),
+  };
+}
+
+/** The files AgentCore writes of a saved session. */
+export const feedbackSessionFiles = [
+  "transcript.jsonl",
+  "meta.json",
+  "spans.jsonl",
+] as const;
+
+/**
+ * What became of exporting a Task's saved session. `none` is a Task that
+ * has no saved session, whose transcript is projected instead; `missing` is
+ * a saved session that holds nothing yet.
+ */
+export const feedbackSessionStates = [
+  "ready",
+  "none",
+  "missing",
+  "too_large",
+  "unavailable",
+] as const;
+
+export type FeedbackSessionFile = {
+  name: (typeof feedbackSessionFiles)[number];
+  bytes: string;
+  /** Lines in which AgentCore masked what looked like a secret. */
+  maskedLines: string;
+};
+
+export type FeedbackSession = {
+  requestId: string;
+  state: (typeof feedbackSessionStates)[number];
+  files: FeedbackSessionFile[];
+};
+
+export function decodeFeedbackSession(value: unknown): FeedbackSession {
+  const item = object(value, "$", ["requestId", "state", "files"]);
+  const state = enumValue(item.state, "$.state", feedbackSessionStates);
+  const files = arrayValue(item.files, "$.files", (entry, path) => {
+    const file = object(entry, path, ["name", "bytes", "maskedLines"]);
+    return {
+      name: enumValue(file.name, `${path}.name`, feedbackSessionFiles),
+      bytes: u64WireInteger(file.bytes, `${path}.bytes`),
+      maskedLines: u64WireInteger(file.maskedLines, `${path}.maskedLines`),
+    };
+  });
+  if ((state === "ready") !== files.length > 0)
+    fail("$.files", "only a ready session names its files");
+  if (new Set(files.map((file) => file.name)).size !== files.length)
+    fail("$.files", "duplicate session file");
+  return {
+    requestId: stringValue(item.requestId, "$.requestId"),
+    state,
+    files,
+  };
+}
+
+/** The start of one staged session file, as it will be uploaded. */
+export type FeedbackSessionPreview = { text: string; truncated: boolean };
+
+export function decodeFeedbackSessionPreview(
+  value: unknown,
+): FeedbackSessionPreview {
+  const item = object(value, "$", ["text", "truncated"]);
+  return {
+    text: stringValue(item.text, "$.text"),
+    truncated: booleanValue(item.truncated, "$.truncated"),
   };
 }
 

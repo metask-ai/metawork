@@ -25,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 32;
+const async_product_handler_count = 33;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -220,8 +220,18 @@ pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
     stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// Stages the export of a saved session under the report's key and
+    /// answers the request itself; a null session is a Task that has none.
+    export_session_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, request_id: u64, key: []const u8, session: ?product_control.SavedSession) bool,
+    /// The start of one file of the export staged under a key, borrowed.
+    preview_session_fn: *const fn (*anyopaque, key: []const u8, name: []const u8) ?FeedbackPreview,
     /// The size of the previous launch's crash summary, when there is one.
     crash_fn: *const fn (*anyopaque) ?usize,
+};
+
+pub const FeedbackPreview = struct {
+    text: []const u8,
+    truncated: bool,
 };
 
 pub const ModelsHost = struct {
@@ -542,6 +552,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.report_renderer_error, .function = reportRendererError },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.feedback_stage, .function = stageFeedback },
+            .{ .name = commands.feedback_preview_session, .function = previewFeedbackSession },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -699,6 +710,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[29] = self.asyncHandler(commands.read_task_transcript, beginTaskTranscript, "Saved session messages are unavailable");
         self.registered_async_handlers[30] = self.asyncHandler(commands.list_saved_sessions, beginSavedSessionList, "Saved sessions are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.import_saved_session, beginSavedSessionImport, "Session import is unavailable");
+        self.registered_async_handlers[32] = self.asyncHandler(commands.feedback_export_session, beginFeedbackSessionExport, "The session was not prepared");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1159,7 +1171,7 @@ pub const Dispatcher = struct {
         } else {
             try self.requireBootstrapWindow(invocation.source.window_id);
             if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
-            if (value.transcriptBytes != null) return error.InvalidBridgePayload;
+            if (value.transcriptBytes != null or value.session) return error.InvalidBridgePayload;
         }
         const request_id = try handlers.parseWireId(value.requestId);
         if (request_id == 0) return error.InvalidBridgePayload;
@@ -1181,6 +1193,7 @@ pub const Dispatcher = struct {
             .diagnostics = diagnostics,
             .key = value.key,
             .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
+            .session = value.session,
             .crash = value.crash,
         };
         if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
@@ -1213,6 +1226,41 @@ pub const Dispatcher = struct {
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
         return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
+    }
+
+    /// The Task's saved session is resolved here, on the main thread, so the
+    /// export never reads Product state.
+    fn beginFeedbackSessionExport(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FeedbackSessionExport, invocation.request.payload);
+        defer parsed.deinit();
+        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+        const request_id = try handlers.parseWireId(parsed.value.requestId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (request_id == 0 or task_id == 0) return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        if (!host.export_session_fn(host.context, responder, invocation.request.id, request_id, parsed.value.key, control.taskSavedSession(task_id)))
+            return error.InvalidBridgePayload;
+    }
+
+    fn previewFeedbackSession(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FeedbackSessionPreview, invocation.request.payload);
+        defer parsed.deinit();
+        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        const preview = host.preview_session_fn(host.context, parsed.value.key, parsed.value.name) orelse return error.InvalidBridgePayload;
+        var writer = std.Io.Writer.fixed(output);
+        try writer.writeAll("{\"text\":");
+        try std.json.Stringify.value(preview.text, .{}, &writer);
+        try writer.print(",\"truncated\":{}}}", .{preview.truncated});
+        return writer.buffered();
     }
 
     fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -9313,6 +9361,15 @@ test "Dispatcher validates authority before domain calls and preserves committed
         fn feedbackCrash(_: *anyopaque) ?usize {
             return null;
         }
+        fn exportFeedbackSession(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, key: []const u8, session: ?product_control.SavedSession) bool {
+            if (request_id != 6 or !std.mem.eql(u8, key, "11111111-2222-4333-8444-555555555555")) return false;
+            responder.success(id, if (session == null) "{\"answered\":true,\"session\":false}" else "{\"answered\":true,\"session\":true}") catch {};
+            return true;
+        }
+        fn previewFeedbackSession(_: *anyopaque, key: []const u8, name: []const u8) ?FeedbackPreview {
+            if (!std.mem.eql(u8, key, "11111111-2222-4333-8444-555555555555") or !std.mem.eql(u8, name, "transcript.jsonl")) return null;
+            return .{ .text = "{\"role\":\"user\"}\n", .truncated = true };
+        }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
@@ -9550,7 +9607,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
-    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash, .export_session_fn = Harness.exportFeedbackSession, .preview_session_fn = Harness.previewFeedbackSession });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -9924,6 +9981,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"archive\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, true },
             .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 3, false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcript\":\"raw\"}", 3, false },
+            .{ "{\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"session\":true}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"session\":true}", 3, true },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);
@@ -9937,6 +9996,31 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null}") != null);
+        // A session is exported and previewed on the current connection only,
+        // and a Task without a saved session is answered as one.
+        const export_session = native_dispatcher.async_registry.find(commands.feedback_export_session).?;
+        for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"77\"}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"77\"}", 4, false },
+            .{ "{\"generation\":\"999\",\"requestId\":\"6\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"77\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"0\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"0\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"77\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"77\",\"workspaceRoot\":\"/\"}", 3, false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try export_session.invoke_fn(export_session.context, .{ .request = .{ .id = "feedback-session", .command = commands.feedback_export_session, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = case[1] } }, responder);
+            try std.testing.expectEqual(case[2], std.mem.indexOf(u8, capture.response.?, "{\"answered\":true,\"session\":false}") != null);
+        }
+        for ([_]struct { []const u8, []const u8, bool }{
+            .{ generation, "transcript.jsonl", true },
+            .{ "999", "transcript.jsonl", false },
+            .{ generation, "meta.json", false },
+        }) |case| {
+            const preview_request = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":\"preview\",\"command\":\"metawork.feedback.previewSession\",\"payload\":{{\"generation\":\"{s}\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"name\":\"{s}\"}}}}", .{ case[0], case[1] });
+            defer std.testing.allocator.free(preview_request);
+            try std.testing.expectEqual(case[2], std.mem.indexOf(u8, native_dispatcher.dispatch(preview_request, source, &response), "{\"text\":\"{\\\"role\\\":\\\"user\\\"}\\n\",\"truncated\":true}") != null);
+        }
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

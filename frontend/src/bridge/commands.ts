@@ -28,6 +28,8 @@ export const commands = {
   feedbackSubmit: "metawork.feedback.submit",
   feedbackDescribe: "metawork.feedback.describe",
   feedbackStage: "metawork.feedback.stage",
+  feedbackExportSession: "metawork.feedback.exportSession",
+  feedbackPreviewSession: "metawork.feedback.previewSession",
   addProject: "metawork.workspaces.addProject",
   chooseWorkspace: "metawork.workspaces.choose",
   openWorkspace: "metawork.workspaces.open",

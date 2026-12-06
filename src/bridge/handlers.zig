@@ -301,9 +301,11 @@ pub const InboxSend = struct {
 };
 
 /// One feedback report. `diagnostics` carries closed identifiers and
-/// numbers only; `transcriptBytes` names the session staged under `key`.
-/// Without `generation` it comes from the startup window before any
-/// Workbench connection, and then carries no session.
+/// numbers only. The session staged under `key` is named one of two ways:
+/// `session` for the export of the Task's saved session, `transcriptBytes`
+/// for the transcript the Renderer projected. Without `generation` it comes
+/// from the startup window before any Workbench connection, and then carries
+/// no session.
 pub const FeedbackSubmit = struct {
     generation: ?[]const u8 = null,
     requestId: []const u8,
@@ -314,7 +316,23 @@ pub const FeedbackSubmit = struct {
     model: ?[]const u8 = null,
     diagnostics: ?FeedbackDiagnostics = null,
     transcriptBytes: ?[]const u8 = null,
+    session: bool = false,
     crash: bool = false,
+};
+
+/// Stages the export of a Task's saved session under a report's `key`.
+pub const FeedbackSessionExport = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    key: []const u8,
+    taskId: []const u8,
+};
+
+/// Reads the start of one file of the export staged under `key`.
+pub const FeedbackSessionPreview = struct {
+    generation: []const u8,
+    key: []const u8,
+    name: []const u8,
 };
 
 /// One part of a report's transcript, appended where the staged bytes end.

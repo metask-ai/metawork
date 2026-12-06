@@ -198,3 +198,114 @@ test("a report the service refused as too large is exported with the same key an
     ],
   );
 });
+
+test("a saved session is exported by the Host and submitted by name, never staged from the Renderer", async () => {
+  const calls = [];
+  let exported = {
+    state: "ready",
+    files: [
+      { name: "transcript.jsonl", bytes: "120", maskedLines: "1" },
+      { name: "meta.json", bytes: "19", maskedLines: "0" },
+    ],
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      if (command === "metawork.events.connect") return connected;
+      calls.push({ command, payload });
+      if (command === "metawork.feedback.exportSession")
+        return { requestId: payload.requestId, ...exported };
+      if (command === "metawork.feedback.previewSession")
+        return { text: '{"role":"user"}\n', truncated: true };
+      return { requestId: payload.requestId, state: "sent", reportId: "FB-1" };
+    }),
+  });
+  await assert.rejects(
+    client.exportFeedbackSession(key, "9"),
+    /Host connection is unavailable/,
+  );
+  await assert.rejects(
+    client.submitFeedback({
+      kind: "bug",
+      description: "x",
+      key,
+      session: true,
+    }),
+    /Host connection is unavailable/,
+  );
+  assert.equal(calls.length, 0);
+  await client.connect();
+
+  const session = await client.exportFeedbackSession(key, "9");
+  assert.equal(session.state, "ready");
+  assert.deepEqual(
+    session.files.map((file) => file.name),
+    ["transcript.jsonl", "meta.json"],
+  );
+  assert.deepEqual(
+    { ...calls[0].payload, requestId: "" },
+    {
+      generation: "3",
+      requestId: "",
+      key,
+      taskId: "9",
+    },
+  );
+  assert.deepEqual(
+    await client.previewFeedbackSession(key, "transcript.jsonl"),
+    {
+      text: '{"role":"user"}\n',
+      truncated: true,
+    },
+  );
+  assert.deepEqual(calls[1].payload, {
+    generation: "3",
+    key,
+    name: "transcript.jsonl",
+  });
+
+  const result = await client.submitFeedback({
+    kind: "bug",
+    description: "x",
+    key,
+    session: true,
+  });
+  assert.equal(result.state, "sent");
+  assert.deepEqual(
+    calls.map((call) => call.command),
+    [
+      "metawork.feedback.exportSession",
+      "metawork.feedback.previewSession",
+      "metawork.feedback.submit",
+    ],
+  );
+  assert.equal(calls[2].payload.session, true);
+  assert.equal("transcriptBytes" in calls[2].payload, false);
+
+  // Only a ready session names files, each a file AgentCore writes, once.
+  for (const invalid of [
+    { state: "ready", files: [] },
+    {
+      state: "none",
+      files: [{ name: "transcript.jsonl", bytes: "1", maskedLines: "0" }],
+    },
+    {
+      state: "ready",
+      files: [{ name: "checkpoint.bin", bytes: "1", maskedLines: "0" }],
+    },
+    {
+      state: "ready",
+      files: [
+        { name: "meta.json", bytes: "1", maskedLines: "0" },
+        { name: "meta.json", bytes: "1", maskedLines: "0" },
+      ],
+    },
+    { state: "exported", files: [] },
+  ]) {
+    exported = invalid;
+    await assert.rejects(client.exportFeedbackSession(key, "9"));
+  }
+  for (const state of ["none", "missing", "too_large", "unavailable"]) {
+    exported = { state, files: [] };
+    assert.equal((await client.exportFeedbackSession(key, "9")).state, state);
+  }
+});

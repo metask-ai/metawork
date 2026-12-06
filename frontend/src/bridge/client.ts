@@ -12,11 +12,15 @@ import { object } from "./wire-codec.ts";
 import {
   decodeFeedbackDescription,
   decodeFeedbackResult,
+  decodeFeedbackSession,
+  decodeFeedbackSessionPreview,
   decodeFeedbackStage,
   utf8Parts,
   type FeedbackDescription,
   type FeedbackReport,
   type FeedbackResult,
+  type FeedbackSession,
+  type FeedbackSessionPreview,
 } from "./feedback.ts";
 import {
   decodeSkillScope,
@@ -499,9 +503,10 @@ export class BridgeClient {
   /**
    * Uploads one report, or with `archive` asks where to save it as a zip.
    * An attached transcript is staged on the Host in bounded parts first, so
-   * its size is limited by the Host, not by one Bridge message. A report
-   * without a transcript also works before any Workbench connection, which
-   * is how a failed connection is reported.
+   * its size is limited by the Host, not by one Bridge message; an exported
+   * session is already staged there. A report without a session also works
+   * before any Workbench connection, which is how a failed connection is
+   * reported.
    */
   async submitFeedback(
     report: FeedbackReport,
@@ -526,6 +531,10 @@ export class BridgeClient {
         report.key,
         report.transcript,
       );
+    }
+    if (report.session) {
+      if (!generation) throw new Error("Host connection is unavailable");
+      payload.session = true;
     }
     if (report.crash) payload.crash = true;
     const result = decodeFeedbackResult(
@@ -561,6 +570,46 @@ export class BridgeClient {
         );
     }
     return String(offset);
+  }
+  /**
+   * Has the Host stage, under the report's key, the files AgentCore exports
+   * of the Task's saved session, and names them.
+   */
+  async exportFeedbackSession(
+    key: string,
+    taskId: string,
+  ): Promise<FeedbackSession> {
+    const generation = this.attachmentConnection?.generation;
+    if (!generation) throw new Error("Host connection is unavailable");
+    const requestId = String(this.nextFeedbackRequest++);
+    const result = decodeFeedbackSession(
+      await this.invoke(
+        commands.feedbackExportSession,
+        { generation, requestId, key, taskId },
+        120000,
+      ),
+    );
+    if (result.requestId !== requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Feedback identity mismatch",
+      );
+    return result;
+  }
+  /** The start of one file of the session export staged under `key`. */
+  async previewFeedbackSession(
+    key: string,
+    name: string,
+  ): Promise<FeedbackSessionPreview> {
+    const generation = this.attachmentConnection?.generation;
+    if (!generation) throw new Error("Host connection is unavailable");
+    return decodeFeedbackSessionPreview(
+      await this.invoke(commands.feedbackPreviewSession, {
+        generation,
+        key,
+        name,
+      }),
+    );
   }
   /** The size of the previous launch's crash record, when there is one. */
   async describeFeedback(): Promise<FeedbackDescription> {

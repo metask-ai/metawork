@@ -230,6 +230,8 @@ const App = struct {
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
+    /// Where a saved session is exported before feedback reads it.
+    feedback_export_directory: []const u8 = "",
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     os_version: [96]u8 = undefined,
@@ -635,9 +637,13 @@ const App = struct {
                 },
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .sessions = .{ .context = self, .export_fn = exportSavedSession },
+                .mask = .{ .context = self, .mask_fn = maskFeedbackSession },
+                .export_root = self.feedback_export_directory,
             };
             self.feedback.?.setCrash(self.crash_summary);
-            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
+            self.feedback.?.discardLeftoverExports();
+            self.dispatcher.?.setFeedbackHost(feedbackHost(self));
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
             self.startInbox(control_storage, native_runtime.app_active);
@@ -753,6 +759,36 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         const coordinator = if (self.feedback) |*value| value else return null;
         return if (coordinator.crashSummary()) |summary| summary.len else null;
+    }
+    fn feedbackHost(self: *App) bridge_api.FeedbackHost {
+        return .{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash, .export_session_fn = exportFeedbackSession, .preview_session_fn = previewFeedbackSession };
+    }
+    fn exportFeedbackSession(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, key: []const u8, session: ?product_control.SavedSession) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const coordinator = if (self.feedback) |*value| value else return false;
+        return coordinator.exportSession(responder, bridge_id, .{
+            .request_id = request_id,
+            .key = key,
+            .session = if (session) |saved| .{ .workspace_root = saved.workspace_root, .id = saved.id } else null,
+        });
+    }
+    fn previewFeedbackSession(context: *anyopaque, key: []const u8, name: []const u8) ?bridge_api.FeedbackPreview {
+        const self: *App = @ptrCast(@alignCast(context));
+        const coordinator = if (self.feedback) |*value| value else return null;
+        const preview = coordinator.previewSession(key, name) orelse return null;
+        return .{ .text = preview.text, .truncated = preview.truncated };
+    }
+    /// AgentCore's saved sessions for feedback: the execution process's.
+    fn exportSavedSession(context: ?*anyopaque, workspace_root: []const u8, id: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const execution = self.execution orelse return error.DependencyUnreachable;
+        return execution.runtimePort().exportSavedSession(workspace_root, id, dest_dir);
+    }
+    fn maskFeedbackSession(context: ?*anyopaque, bytes: []u8) bool {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const control = self.control orelse return false;
+        control.maskKnownCredentials(bytes) catch return false;
+        return true;
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1450,6 +1486,9 @@ pub fn run(init: std.process.Init) !void {
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
     app.installer_directory = installer_directory;
+    const feedback_export_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "feedback-exports" });
+    defer std.heap.c_allocator.free(feedback_export_directory);
+    app.feedback_export_directory = feedback_export_directory;
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2569,7 +2608,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
             .log_sink = records.sink(),
             .host = .{ .context = port.context, .wake_fn = port.wake_fn, .start_timer_fn = port.start_timer_fn, .cancel_timer_fn = port.cancel_timer_fn, .request_dialog_fn = port.request_dialog_fn, .cancel_dialog_fn = port.cancel_dialog_fn, .on_main_thread_fn = port.on_main_thread_fn },
         };
-        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .crash_fn = App.feedbackCrash });
+        dispatcher.setFeedbackHost(app.feedbackHost());
         defer dispatcher.setFeedbackHost(null);
         const prefix = "{\"generation\":\"2\",\"requestId\":\"1\",\"kind\":\"bug\",\"description\":\"x\",\"delivery\":\"";
         const key = "11111111-2222-4333-8444-555555555555";

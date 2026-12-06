@@ -4925,6 +4925,13 @@ pub const Runtime = struct {
         return task.durable.workspace_epoch;
     }
 
+    /// The AgentCore saved session a Task's Conversation is. Null for a Task
+    /// restored from checkpoints.
+    pub fn taskSavedSessionId(self: *const Runtime, task_id: u64) ?agent.SavedSessionId {
+        const task = self.findConst(task_id) orelse return null;
+        return task.durable.saved_session_id;
+    }
+
     /// Preparation tickets borrow current authority until admission completes.
     /// A Task's installed catalog owns its own lease independently.
     pub fn needsCurrentSkillCatalog(self: *const Runtime, workspace_id: ?u64) bool {
