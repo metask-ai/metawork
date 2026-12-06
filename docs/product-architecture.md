@@ -454,7 +454,7 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。Application 在 macOS 分发构建驱动 SDK 更新引擎。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
 
-Windows 及本地开发构建读取的浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
+浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
 
 后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。浏览器清单请求本身失败才有传输证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。浏览器清单请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
 
@@ -468,7 +468,7 @@ Windows 分发构建从浏览器清单选择当前架构的下载地址。即使
 
 #### 应用内安装（macOS）
 
-主实例取得 lease 后，SDK runner 从 macOS 分发配置初始化一次 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。应用位置不可写或需要授权时只提供浏览器下载。
+主实例取得 lease 后，SDK runner 从 macOS 分发配置初始化一次 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
 
 SDK 回调复制有界状态并唤醒主线程。Application 在主线程完成 Product 检查、排期和安装投影。发现更高版本后后台下载，取消后可手动重试。下载就绪后提示重启会中断运行中的任务。用户选择重启时，SDK 准备 helper，Application 收到退出请求后走正常关闭路径，helper 安装并重开；用户稍后正常退出时，runner 的 `finish` 交接就绪包并保持应用关闭。Application 在释放宿主资源前取消在途下载并 `join`。
 

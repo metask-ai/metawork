@@ -268,7 +268,7 @@ pub const Coordinator = struct {
     installer_directory: []const u8,
     sdk_updates: bool = false,
     channel: ?[]const u8 = null,
-    engine_check: ?u64 = null,
+    engine_check: ?update.CheckPreparation = null,
     engine_check_start: u64 = 0,
     engine_download_pending: bool = false,
     engine_status: macos_update.Status = .{},
@@ -290,8 +290,7 @@ pub const Coordinator = struct {
             if (self.channel) |name| {
                 if (std.meta.stringToEnum(macos_update.Channel, name)) |selected| {
                     if (!macos_update.selectChannel(selected)) {
-                        _ = macos_update.request("discard", "");
-                        self.management.stop_fn(self.management.context);
+                        self.useBrowserManifest();
                         return;
                     }
                 }
@@ -336,7 +335,7 @@ pub const Coordinator = struct {
             if (self.engine_status.state == .unsupported) return .unavailable;
             if (self.engine_status.state == .downloading) return .accepted;
             const input = self.management.begin_check_fn(self.management.context) orelse return .unavailable;
-            self.engine_check = input.id;
+            self.engine_check = input;
             self.engine_check_start = self.now();
             if (self.engine_status.state == .ready) {
                 self.finishEngineCheck(self.engine_status);
@@ -350,6 +349,10 @@ pub const Coordinator = struct {
             return .accepted;
         }
         const input = self.management.begin_check_fn(self.management.context) orelse return .unavailable;
+        return self.startManifestCheck(input);
+    }
+
+    fn startManifestCheck(self: *Coordinator, input: update.CheckPreparation) Outcome {
         self.check = self.startJob(.{ .check = input }) catch {
             const failure: update.CheckCompletion = .{ .failed = .{ .kind = .unavailable } };
             self.management.complete_check_fn(self.management.context, self.now(), input.id, failure);
@@ -509,33 +512,54 @@ pub const Coordinator = struct {
     }
 
     fn finishEngineCheck(self: *Coordinator, status: macos_update.Status) void {
-        const id = self.engine_check orelse return;
+        const input = self.engine_check orelse return;
         self.engine_check = null;
         const version = status.version orelse status.installed;
         const completion: update.CheckCompletion = if (status.state == .failed or version == null)
             .{ .failed = .{ .kind = if (status.failure == .network) .network else .invalid_manifest } }
         else
             .{ .release = .{ .version = version.?, .download = null } };
-        self.management.complete_check_fn(self.management.context, self.now(), id, completion);
+        self.management.complete_check_fn(self.management.context, self.now(), input.id, completion);
         self.recordCheck(completion, if (completion == .failed) .external_service else null, null, null, self.now() -| self.engine_check_start);
+    }
+
+    fn useBrowserManifest(self: *Coordinator) void {
+        const was_active = self.engine_status.state != .unsupported;
+        self.sdk_updates = false;
+        macos_update.close();
+        _ = macos_update.request("discard", "");
+        self.engine_status = .{};
+        self.engine_download_pending = false;
+        self.management.engine_install_fn(self.management.context, .{});
+
+        if (self.engine_check) |input| {
+            // Complete the check Product already admitted, using the manifest transport.
+            self.engine_check = null;
+            _ = self.startManifestCheck(input);
+        } else if (was_active) {
+            _ = self.requestCheck();
+        } else {
+            // At startup the manifest follows the ordinary automatic/manual schedule.
+            self.reconcileTimer();
+        }
     }
 
     fn drainEngine(self: *Coordinator) void {
         const status = macos_update.take() orelse return;
+        if (status.state == .unsupported) {
+            self.useBrowserManifest();
+            return;
+        }
         const previous = self.engine_status;
         // The mailbox may coalesce the downloading snapshot with its final result.
         const was_downloading = self.engine_download_pending or previous.state == .downloading;
         self.engine_status = status;
         self.engine_download_pending = false;
-        if (status.state == .unsupported) {
-            self.management.stop_fn(self.management.context);
-            return;
-        }
         if (status.state == .checking) return;
         const checked = self.engine_check != null;
         // The runner can restore a verified staged bundle before App.start.
         if (!checked and previous.state == .unsupported and status.state == .ready) {
-            if (self.management.begin_check_fn(self.management.context)) |input| self.engine_check = input.id;
+            if (self.management.begin_check_fn(self.management.context)) |input| self.engine_check = input;
             self.engine_check_start = self.now();
         }
         if (self.engine_check != null) self.finishEngineCheck(status);
@@ -1119,6 +1143,7 @@ test "updates remove an installer left by an earlier update when they start" {
 }
 
 const TestMacos = struct {
+    unsupported: ?engine.Unsupported = null,
     staged: bool = false,
     envelope: []const u8 = "",
     on_exit: usize = 0,
@@ -1135,8 +1160,8 @@ const TestMacos = struct {
     fn get(context: *anyopaque) *TestMacos {
         return @ptrCast(@alignCast(context));
     }
-    fn eligibility(_: *anyopaque) ?@import("native_sdk").updater.engine.Unsupported {
-        return null;
+    fn eligibility(context: *anyopaque) ?engine.Unsupported {
+        return get(context).unsupported;
     }
     fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
         if (!get(context).staged) return null;
@@ -1320,6 +1345,74 @@ test "updates macOS engine checks a signed release, cancels automatic staging, r
         try std.testing.expectEqual(@intFromBool(restart), backend.restarts);
         try std.testing.expectEqual(@intFromBool(!restart), backend.on_exit);
         try std.testing.expectEqual(2, backend.stages);
+    }
+}
+
+test "updates macOS falls back to the current architecture DMG on channel selection or an unsupported SDK callback" {
+    const arm_dmg = "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-macos-arm64.dmg";
+    const intel_dmg = "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-macos-x64.dmg";
+    const manifest = "{\"version\":\"0.2.13\",\"downloads\":{\"macos\":{\"arm64\":\"" ++ arm_dmg ++ "\",\"x64\":\"" ++ intel_dmg ++ "\"}}}";
+    const authorization = "state ready\ninstalled 0.2.7\nversion 0.2.8\nauthorization required\n";
+    const unsupported = "state unsupported\nreason read_only\n";
+    for ([_]enum { channel, initial_status, during_check, after_ready }{ .channel, .initial_status, .during_check, .after_ready }) |scenario| {
+        var backend: TestMacos = .{
+            .unsupported = if (scenario == .channel or scenario == .initial_status) .read_only else null,
+            .staged = scenario == .after_ready,
+        };
+        engine.configure(.{
+            .feed_url = "https://example.com/{channel}/{target}",
+            .channels = &.{ "stable", "beta" },
+            .public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+            .bundle_id = "dev.test",
+            .version = "0.2.7",
+            .target = "macos-aarch64",
+            .backend = backend.backend(),
+        });
+        defer engine.configure(.{});
+        var host = try TestHost.init();
+        host.body = manifest;
+        if (scenario == .initial_status) host.state.target.arch = .x64;
+        var coordinator = host.coordinator();
+        coordinator.sdk_updates = true;
+        if (scenario == .channel) coordinator.channel = "beta";
+        coordinator.start(true);
+        defer coordinator.shutdown();
+        switch (scenario) {
+            .channel, .initial_status => {
+                try std.testing.expectEqual(update.CheckState.unchecked, host.state.view().checkState);
+                host.now_ms = update.Limits.initial_delay_ms;
+                coordinator.onTimer();
+            },
+            .during_check => {
+                try std.testing.expectEqual(Outcome.accepted, coordinator.requestCheck());
+                engine.join();
+                const id = host.state.check_id.?;
+                try std.testing.expectEqual(engine.Posted.delivered, macos_update.testPostStatus(unsupported));
+                coordinator.drain();
+                try std.testing.expectEqual(id, host.state.sequence);
+            },
+            .after_ready => {
+                try std.testing.expect(host.state.view().installAvailable);
+                try std.testing.expectEqual(engine.Posted.delivered, macos_update.testPostStatus(authorization));
+                coordinator.drain();
+                try std.testing.expect(!backend.staged);
+            },
+        }
+        try std.testing.expectEqual(engine.Posted.closed, macos_update.testPostStatus(unsupported));
+        coordinator.drain();
+        try TestHost.settle(&coordinator);
+        try std.testing.expectEqual(engine.Posted.closed, macos_update.testPostStatus(authorization));
+        coordinator.onTimer();
+        try std.testing.expectEqual(1, host.requests.load(.acquire));
+        const view = host.state.view();
+        try std.testing.expect(view.updateAvailable and view.downloadAvailable and !view.installAvailable);
+        try std.testing.expectEqualStrings("0.2.13", view.latestVersion.?);
+        try std.testing.expectEqual(Outcome.rejected, coordinator.requestInstall("0.2.13"));
+        try std.testing.expectEqual(Outcome.accepted, coordinator.requestDownload("0.2.13"));
+        try TestHost.settle(&coordinator);
+        try std.testing.expectEqual(2, host.requests.load(.acquire));
+        try std.testing.expectEqual(1, host.opened);
+        try std.testing.expectEqualStrings(if (host.state.target.arch == .arm64) arm_dmg else intel_dmg, host.last_url[0..host.last_url_len]);
     }
 }
 

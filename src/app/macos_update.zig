@@ -34,6 +34,10 @@ const Mailbox = struct {
 
 var mailbox: Mailbox = .{};
 
+pub fn testPostStatus(record: []const u8) engine.Posted {
+    return Mailbox.post(&mailbox, record);
+}
+
 pub fn attach(context: ?*anyopaque, wake: *const fn (?*anyopaque) anyerror!void) !void {
     mailbox.lock();
     mailbox.context = context;
