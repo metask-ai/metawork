@@ -83,7 +83,7 @@ pub const Isolation = struct {
     digest: [32]u8,
 
     /// Distinct owners never share a connection even for equal identities.
-    pub const Namespace = enum(u8) { public, metask_account, mcp_server, mcp_draft, completion_source, inbox };
+    pub const Namespace = enum(u8) { public, metask_account, mcp_server, mcp_draft, completion_source, inbox, feedback_admin };
 
     /// Credential-free endpoints owned by Application, such as updates.
     pub const public: Isolation = .{ .namespace = .public, .digest = @splat(0) };

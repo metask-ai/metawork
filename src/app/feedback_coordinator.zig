@@ -4,8 +4,10 @@
 //! answers the Renderer. A session is staged by the Renderer, as the
 //! transcript it projects, or here, as the files AgentCore exports of a saved
 //! session: a worker has them written and reads them, and the main thread
-//! masks the credentials Product knows before anything can leave. Jobs never
-//! hold Product state.
+//! masks the credentials Product knows before anything can leave. A report
+//! is reproduced the other way round: a worker downloads its bundle with the
+//! service's admin token, unpacks the session files in memory and has
+//! AgentCore save them as a new session. Jobs never hold Product state.
 const std = @import("std");
 const agent = @import("metawork_agent");
 const log = @import("metawork_log_contract");
@@ -33,12 +35,16 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-/// Has AgentCore write the saved session `id` of the Workspace at
-/// `workspace_root` into the empty directory `dest_dir`, masked for leaving
-/// the device. Called on a worker; blocks on the execution process.
+/// AgentCore's saved sessions. Both calls are made on a worker and block on
+/// the execution process.
 pub const SessionSource = struct {
     context: ?*anyopaque,
+    /// Writes the saved session `id` of the Workspace at `workspace_root`
+    /// into the empty directory `dest_dir`, masked for leaving the device.
     export_fn: *const fn (?*anyopaque, workspace_root: []const u8, id: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport,
+    /// Saves the reported session whose transcript is at `transcript_path`
+    /// as a new session of the Workspace at `workspace_root`.
+    import_fn: *const fn (?*anyopaque, workspace_root: []const u8, transcript_path: []const u8, report_id: []const u8) anyerror!agent.SavedSessionImport,
 };
 
 /// Masks in place the credentials Product knows, on the main thread. False
@@ -144,6 +150,13 @@ const Reply = struct {
         writer.writeAll("]}") catch unreachable;
         self.responder.success(self.bridge_id[0..self.bridge_id_len], writer.buffered()) catch {};
     }
+
+    /// The answer of a reproduction that saved no session.
+    fn sendUnreproduced(self: *const Reply, state: ReproductionState) void {
+        var buffer: [256]u8 = undefined;
+        const json = std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"state\":\"{s}\",\"sessionId\":null,\"messageCount\":null,\"report\":null}}", .{ self.request_id, @tagName(state) }) catch unreachable;
+        self.responder.success(self.bridge_id[0..self.bridge_id_len], json) catch {};
+    }
 };
 
 const OwnedFile = struct {
@@ -240,6 +253,158 @@ const Export = struct {
         self.allocator.free(self.directory);
         self.allocator.free(self.workspace_root);
         self.allocator.free(self.key);
+        self.allocator.destroy(self);
+    }
+};
+
+/// What became of reproducing a report. `no_session` is a report that
+/// attached none; `invalid` is a bundle or a session that is not one, which
+/// the same report will be again.
+pub const ReproductionState = enum { imported, token_refused, not_found, no_session, invalid, too_large, unavailable };
+
+pub const ReproductionRequest = struct {
+    request_id: u64,
+    report_id: []const u8,
+    /// The service's admin token, borrowed for the call.
+    token: []const u8,
+    workspace_root: []const u8,
+};
+
+/// The bundle as it arrives, held in memory up to the size a bundle may have.
+const BundleSink = struct {
+    interface: std.Io.Writer,
+    allocator: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    oversized: bool = false,
+
+    fn consume(self: *BundleSink, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len > feedback.Limits.bundle_bytes - self.bytes.items.len) {
+            self.oversized = true;
+            return error.WriteFailed;
+        }
+        self.bytes.appendSlice(self.allocator, bytes) catch return error.WriteFailed;
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BundleSink = @alignCast(@fieldParentPtr("interface", writer));
+        try self.consume(writer.buffered());
+        writer.end = 0;
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.consume(bytes);
+            total += bytes.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.consume(last);
+            total += last.len;
+        }
+        return total;
+    }
+};
+
+/// One reproduction: the bundle is downloaded and unpacked in memory, its
+/// session files are written under fixed names into a directory of this
+/// job's own, AgentCore saves them as a new session, and the directory is
+/// removed whatever happened.
+const Reproduction = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    transport: http.Transport,
+    source: SessionSource,
+    reply: Reply,
+    report_id: []u8,
+    authorization: []u8,
+    workspace_root: []u8,
+    directory: []u8,
+    cancellation: std.atomic.Value(u32) = .init(0),
+    wake_context: ?*anyopaque,
+    wake_fn: *const fn (?*anyopaque) anyerror!void,
+    finished: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    state: ReproductionState = .unavailable,
+    imported: ?agent.SavedSessionImport = null,
+    origin: ?feedback.Origin = null,
+
+    fn spawn(self: *Reproduction) std.Thread.SpawnError!std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *Reproduction) void {
+        defer {
+            self.finished.store(true, .release);
+            self.wake_fn(self.wake_context) catch {};
+        }
+        self.state = self.reproduce();
+    }
+
+    fn reproduce(self: *Reproduction) ReproductionState {
+        var buffer: [16 * 1024]u8 = undefined;
+        var sink: BundleSink = .{ .interface = .{ .vtable = &.{ .drain = BundleSink.drain }, .buffer = &buffer }, .allocator = self.allocator };
+        defer sink.bytes.deinit(self.allocator);
+        const status = self.transport.download_fn(self.transport.context, .{ .report_id = self.report_id, .authorization = self.authorization }, &sink.interface, &self.cancellation) catch
+            return if (sink.oversized) .too_large else .unavailable;
+        switch (status) {
+            200 => {},
+            401, 403 => return .token_refused,
+            404 => return .not_found,
+            else => return .unavailable,
+        }
+        sink.interface.flush() catch return if (sink.oversized) .too_large else .unavailable;
+
+        var bundle = feedback.readBundle(self.allocator, sink.bytes.items) catch |err| return switch (err) {
+            error.InvalidBundle => .invalid,
+            error.BundleTooLarge => .too_large,
+            error.OutOfMemory => .unavailable,
+        };
+        defer bundle.deinit(self.allocator);
+        self.origin = feedback.readOrigin(self.allocator, bundle.report_json, self.report_id) catch |err| return switch (err) {
+            error.InvalidBundle => .invalid,
+            error.OutOfMemory => .unavailable,
+        };
+        const transcript = bundle.transcript orelse return .no_session;
+
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(self.io, self.directory) catch return .unavailable;
+        defer cwd.deleteTree(self.io, self.directory) catch {};
+        var directory = cwd.openDir(self.io, self.directory, .{}) catch return .unavailable;
+        defer directory.close(self.io);
+        directory.writeFile(self.io, .{ .sub_path = feedback.transcript_name, .data = transcript }) catch return .unavailable;
+        if (bundle.meta) |meta| directory.writeFile(self.io, .{ .sub_path = feedback.meta_name, .data = meta }) catch return .unavailable;
+        const path = std.fs.path.join(self.allocator, &.{ self.directory, feedback.transcript_name }) catch return .unavailable;
+        defer self.allocator.free(path);
+        self.imported = self.source.import_fn(self.source.context, self.workspace_root, path, self.report_id) catch |err| return switch (err) {
+            error.SavedSessionSourceRejected => .invalid,
+            else => .unavailable,
+        };
+        return .imported;
+    }
+
+    /// Answers with the session AgentCore saved and what the report says of
+    /// where it came from; anything but `imported` carries neither.
+    fn answer(self: *const Reproduction) void {
+        if (self.state != .imported) return self.reply.sendUnreproduced(self.state);
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        defer output.deinit();
+        self.write(&output.writer) catch return self.reply.sendUnreproduced(.unavailable);
+        self.reply.responder.success(self.reply.bridge_id[0..self.reply.bridge_id_len], output.written()) catch {};
+    }
+
+    fn write(self: *const Reproduction, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const imported = self.imported.?;
+        try writer.print("{{\"requestId\":\"{d}\",\"state\":\"imported\",\"sessionId\":\"{s}\",\"messageCount\":\"{d}\",\"report\":", .{ self.reply.request_id, imported.session_id.slice(), imported.message_count });
+        try self.origin.?.writeJson(writer);
+        try writer.writeByte('}');
+    }
+
+    fn destroy(self: *Reproduction) void {
+        std.debug.assert(self.thread == null);
+        if (self.origin) |*origin| origin.deinit();
+        std.crypto.secureZero(u8, self.authorization);
+        self.allocator.free(self.authorization);
+        self.allocator.free(self.directory);
+        self.allocator.free(self.workspace_root);
+        self.allocator.free(self.report_id);
         self.allocator.destroy(self);
     }
 };
@@ -378,10 +543,13 @@ pub const Coordinator = struct {
     /// AgentCore's saved sessions; without it no session is exported.
     sessions: ?SessionSource = null,
     mask: ?Mask = null,
-    /// The absolute directory exports are written under and removed from.
-    export_root: []const u8 = "",
+    /// The absolute directory session files are written under on their way
+    /// out or in, each job in a directory of its own that it removes.
+    session_root: []const u8 = "",
     jobs: [max_jobs]?*Job = @splat(null),
     exports: [max_exports]?*Export = @splat(null),
+    /// One report is reproduced at a time.
+    reproduction: ?*Reproduction = null,
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
     dialog_completion: control_ports.NativeDialog.Completion = undefined,
@@ -389,6 +557,7 @@ pub const Coordinator = struct {
     stopped: bool = false,
     spawn_worker: *const fn (*Job) std.Thread.SpawnError!std.Thread = Job.spawn,
     spawn_export: *const fn (*Export) std.Thread.SpawnError!std.Thread = Export.spawn,
+    spawn_reproduction: *const fn (*Reproduction) std.Thread.SpawnError!std.Thread = Reproduction.spawn,
 
     fn assertMain(self: *const Coordinator) void {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
@@ -444,9 +613,85 @@ pub const Coordinator = struct {
         return null;
     }
 
-    /// Removes what an earlier launch left of an export it did not finish.
-    pub fn discardLeftoverExports(self: *Coordinator) void {
-        if (self.export_root.len != 0) std.Io.Dir.cwd().deleteTree(self.io, self.export_root) catch {};
+    /// Removes the session files an earlier launch left of a job it did not
+    /// finish.
+    pub fn discardLeftoverSessions(self: *Coordinator) void {
+        if (self.session_root.len != 0) std.Io.Dir.cwd().deleteTree(self.io, self.session_root) catch {};
+    }
+
+    /// A directory of its own for one job, under the session root.
+    fn sessionDirectory(self: *Coordinator) ![]u8 {
+        var name_bytes: [8]u8 = undefined;
+        self.io.random(&name_bytes);
+        var name: [16]u8 = undefined;
+        return std.fs.path.join(self.allocator, &.{ self.session_root, std.fmt.bufPrint(&name, "{x}", .{&name_bytes}) catch unreachable });
+    }
+
+    /// Downloads a report's bundle and has AgentCore save the session it
+    /// carries as a new session of the Workspace at `workspace_root`. False
+    /// means the request was not taken.
+    pub fn reproduce(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: ReproductionRequest) bool {
+        self.assertMain();
+        if (bridge_id.len > max_bridge_id_bytes or !feedback.validReportId(request.report_id) or request.token.len == 0 or
+            !std.fs.path.isAbsolute(request.workspace_root)) return false;
+        var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
+        @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
+        const source = self.sessions orelse {
+            reply.sendUnreproduced(.unavailable);
+            return true;
+        };
+        if (self.stopped or self.session_root.len == 0 or self.reproduction != null) {
+            reply.sendUnreproduced(.unavailable);
+            return true;
+        }
+        const work = self.prepareReproduction(reply, source, request) catch {
+            reply.sendUnreproduced(.unavailable);
+            return true;
+        };
+        work.thread = self.spawn_reproduction(work) catch {
+            work.destroy();
+            reply.sendUnreproduced(.unavailable);
+            return true;
+        };
+        self.reproduction = work;
+        self.reconcileTimer();
+        return true;
+    }
+
+    fn prepareReproduction(self: *Coordinator, reply: Reply, source: SessionSource, request: ReproductionRequest) !*Reproduction {
+        const directory = try self.sessionDirectory();
+        errdefer self.allocator.free(directory);
+        const workspace_root = try self.allocator.dupe(u8, request.workspace_root);
+        errdefer self.allocator.free(workspace_root);
+        const report_id = try self.allocator.dupe(u8, request.report_id);
+        errdefer self.allocator.free(report_id);
+        const authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{request.token});
+        errdefer {
+            std.crypto.secureZero(u8, authorization);
+            self.allocator.free(authorization);
+        }
+        const work = try self.allocator.create(Reproduction);
+        work.* = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .transport = self.transport,
+            .source = source,
+            .reply = reply,
+            .report_id = report_id,
+            .authorization = authorization,
+            .workspace_root = workspace_root,
+            .directory = directory,
+            .wake_context = self.host.context,
+            .wake_fn = self.host.wake_fn,
+        };
+        return work;
+    }
+
+    fn finishReproduction(self: *Coordinator, answer: bool) void {
+        const work = self.reproduction orelse return;
+        self.reproduction = null;
+        defer work.destroy();
+        if (answer) work.answer();
     }
 
     /// Stages AgentCore's export of a saved session under the report's key
@@ -461,7 +706,7 @@ pub const Coordinator = struct {
             return true;
         };
         const source = self.sessions orelse return self.sessionUnavailable(reply);
-        if (self.stopped or self.export_root.len == 0) return self.sessionUnavailable(reply);
+        if (self.stopped or self.session_root.len == 0) return self.sessionUnavailable(reply);
         const slot = for (&self.exports) |*slot| {
             if (slot.* == null) break slot;
         } else return self.sessionUnavailable(reply);
@@ -481,10 +726,7 @@ pub const Coordinator = struct {
     }
 
     fn prepareExport(self: *Coordinator, reply: Reply, source: SessionSource, key: []const u8, workspace_root: []const u8, id: agent.SavedSessionId) !*Export {
-        var name_bytes: [8]u8 = undefined;
-        self.io.random(&name_bytes);
-        var name: [16]u8 = undefined;
-        const directory = try std.fs.path.join(self.allocator, &.{ self.export_root, std.fmt.bufPrint(&name, "{x}", .{&name_bytes}) catch unreachable });
+        const directory = try self.sessionDirectory();
         errdefer self.allocator.free(directory);
         const owned_root = try self.allocator.dupe(u8, workspace_root);
         errdefer self.allocator.free(owned_root);
@@ -704,6 +946,11 @@ pub const Coordinator = struct {
             work.thread = null;
             self.finishExport(slot, true);
         }
+        if (self.reproduction) |work| if (work.finished.load(.acquire)) {
+            work.thread.?.join();
+            work.thread = null;
+            self.finishReproduction(true);
+        };
         self.reconcileTimer();
     }
 
@@ -720,6 +967,7 @@ pub const Coordinator = struct {
     }
 
     fn working(self: *const Coordinator) bool {
+        if (self.reproduction != null) return true;
         for (self.exports) |slot| if (slot != null) return true;
         for (self.jobs) |slot| if (slot) |job| if (job.thread != null) return true;
         return false;
@@ -744,6 +992,12 @@ pub const Coordinator = struct {
             work.thread = null;
             self.finishExport(slot, false);
         };
+        if (self.reproduction) |work| {
+            work.cancellation.store(1, .release);
+            work.thread.?.join();
+            work.thread = null;
+            self.finishReproduction(false);
+        }
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
@@ -775,6 +1029,18 @@ const TestHarness = struct {
     export_directory: [std.Io.Dir.max_path_bytes]u8 = undefined,
     export_directory_len: usize = 0,
     mask_refuses: bool = false,
+    bundle: []const u8 = "",
+    bundle_repeats: usize = 1,
+    download_status: u16 = 200,
+    download_error: ?http.Error = null,
+    download_authorization: [64]u8 = undefined,
+    download_authorization_len: usize = 0,
+    import_error: ?anyerror = null,
+    imported_transcript: [256]u8 = undefined,
+    imported_transcript_len: usize = 0,
+    imported_meta: bool = false,
+    imported_root: [64]u8 = undefined,
+    imported_root_len: usize = 0,
 
     fn responder(self: *TestHarness) native_sdk.bridge.AsyncResponder {
         return .{ .context = self, .source = .{}, .respond_fn = respond };
@@ -788,7 +1054,35 @@ const TestHarness = struct {
     }
 
     fn transport(self: *TestHarness) http.Transport {
-        return .{ .context = self, .perform_fn = perform };
+        return .{ .context = self, .perform_fn = perform, .download_fn = download };
+    }
+
+    fn download(context: *anyopaque, request: http.Download, sink: *std.Io.Writer, _: *const std.atomic.Value(u32)) http.Error!u16 {
+        const self: *TestHarness = @ptrCast(@alignCast(context));
+        @memcpy(self.download_authorization[0..request.authorization.len], request.authorization);
+        self.download_authorization_len = request.authorization.len;
+        if (self.download_error) |err| return err;
+        if (self.download_status != 200) return self.download_status;
+        for (0..self.bundle_repeats) |_| sink.writeAll(self.bundle) catch return error.InvalidResponse;
+        sink.flush() catch return error.InvalidResponse;
+        return 200;
+    }
+
+    /// Reads what it was given the way AgentCore would, while the files are
+    /// still there.
+    fn importSession(context: ?*anyopaque, workspace_root: []const u8, transcript_path: []const u8, _: []const u8) anyerror!agent.SavedSessionImport {
+        const self: *TestHarness = @ptrCast(@alignCast(context.?));
+        const directory = std.fs.path.dirname(transcript_path).?;
+        @memcpy(self.export_directory[0..directory.len], directory);
+        self.export_directory_len = directory.len;
+        @memcpy(self.imported_root[0..workspace_root.len], workspace_root);
+        self.imported_root_len = workspace_root.len;
+        var opened = try std.Io.Dir.cwd().openDir(std.testing.io, directory, .{});
+        defer opened.close(std.testing.io);
+        self.imported_transcript_len = (try opened.readFile(std.testing.io, std.fs.path.basename(transcript_path), &self.imported_transcript)).len;
+        self.imported_meta = if (opened.access(std.testing.io, "meta.json", .{})) |_| true else |_| false;
+        if (self.import_error) |err| return err;
+        return .{ .session_id = .{ .bytes = "000001a2431a8119c7b05379".* }, .message_count = 2 };
     }
 
     fn perform(context: *anyopaque, upload: http.Upload, output: []u8, _: *const std.atomic.Value(u32), http_request: *?u64) http.Error!http.Response {
@@ -811,7 +1105,7 @@ const TestHarness = struct {
     const session_meta = "{\"model\":\"glm-5.3\"}";
 
     fn sessions(self: *TestHarness) SessionSource {
-        return .{ .context = self, .export_fn = exportSession };
+        return .{ .context = self, .export_fn = exportSession, .import_fn = importSession };
     }
 
     fn exportSession(context: ?*anyopaque, _: []const u8, _: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport {
@@ -883,6 +1177,9 @@ fn settle(self: *Coordinator) void {
     for (self.exports) |slot| if (slot) |work| {
         while (!work.finished.load(.acquire)) std.Thread.yield() catch {};
     };
+    if (self.reproduction) |work| {
+        while (!work.finished.load(.acquire)) std.Thread.yield() catch {};
+    }
     self.drain();
 }
 
@@ -903,7 +1200,7 @@ test "feedback stages a saved session's export masked, previews it and sends eve
     var coordinator = harness.coordinator();
     coordinator.sessions = harness.sessions();
     coordinator.mask = harness.mask();
-    coordinator.export_root = export_root;
+    coordinator.session_root = export_root;
     defer coordinator.shutdown();
     const key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
 
@@ -965,7 +1262,7 @@ test "feedback answers what became of a session export and stages nothing that i
         var coordinator = harness.coordinator();
         if (!case.no_source) coordinator.sessions = harness.sessions();
         coordinator.mask = harness.mask();
-        coordinator.export_root = root;
+        coordinator.session_root = root;
         defer coordinator.shutdown();
         const key = "5f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
         var request = sessionRequest(key);
@@ -1302,4 +1599,133 @@ test "feedback worker launch failure records one result and releases its slot" {
             .origin = "internal",
         });
     }
+}
+
+const reported_id = "FB-20261206-TESTTEST";
+const reported_report = "{\"id\":\"" ++ reported_id ++ "\",\"created_at\":\"2026-12-06T05:00:00Z\",\"kind\":\"bug\",\"client\":{\"product\":\"metawork\",\"version\":\"0.3.4\",\"model\":\"glm-5.3\"},\"diagnostics\":{\"http_status\":429}}";
+const reported_transcript = "{\"role\":\"user\",\"blocks\":[]}\n{\"role\":\"assistant\",\"blocks\":[]}\n";
+
+fn reproduction(workspace_root: []const u8) ReproductionRequest {
+    return .{ .request_id = 4, .report_id = reported_id, .token = "admin-token", .workspace_root = workspace_root };
+}
+
+test "feedback reproduces a report from its bundle and leaves no session file behind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const bundle = try feedback.archive(std.testing.allocator, reported_report, &.{
+        .{ .name = feedback.transcript_name, .bytes = reported_transcript },
+        .{ .name = feedback.meta_name, .bytes = "{\"model\":\"glm-5.3\"}" },
+        .{ .name = feedback.crash_name, .bytes = "ignored" },
+    });
+    defer std.testing.allocator.free(bundle);
+    var harness: TestHarness = .{ .bundle = bundle };
+    var coordinator = harness.coordinator();
+    coordinator.sessions = harness.sessions();
+    coordinator.session_root = root;
+    defer coordinator.shutdown();
+
+    try std.testing.expect(coordinator.reproduce(harness.responder(), "bridge", reproduction("/workspace")));
+    settle(&coordinator);
+    try std.testing.expectEqualStrings("Bearer admin-token", harness.download_authorization[0..harness.download_authorization_len]);
+    // AgentCore was given the session files as the report carried them, in
+    // the Workspace that was asked for.
+    try std.testing.expectEqualStrings(reported_transcript, harness.imported_transcript[0..harness.imported_transcript_len]);
+    try std.testing.expect(harness.imported_meta);
+    try std.testing.expectEqualStrings("/workspace", harness.imported_root[0..harness.imported_root_len]);
+    const directory = harness.export_directory[0..harness.export_directory_len];
+    try std.testing.expect(std.mem.startsWith(u8, directory, root));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, directory, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "{\"requestId\":\"4\",\"state\":\"imported\",\"sessionId\":\"000001a2431a8119c7b05379\",\"messageCount\":\"2\"," ++
+        "\"report\":{\"reportId\":\"" ++ reported_id ++ "\",\"kind\":\"bug\",\"createdAt\":\"2026-12-06T05:00:00Z\",\"version\":\"0.3.4\",\"model\":\"glm-5.3\"," ++
+        "\"client\":[{\"name\":\"product\",\"value\":\"metawork\"},{\"name\":\"version\",\"value\":\"0.3.4\"},{\"name\":\"model\",\"value\":\"glm-5.3\"}]," ++
+        "\"diagnostics\":[{\"name\":\"http_status\",\"value\":\"429\"}]}}") != null);
+    try std.testing.expectEqual(1, harness.responses);
+
+    // A request that names no report, no token or no Workspace is not taken.
+    var request = reproduction("/workspace");
+    request.report_id = "FB-2026/../x";
+    try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", request));
+    request = reproduction("/workspace");
+    request.token = "";
+    try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", request));
+    try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", reproduction("workspace")));
+    try std.testing.expectEqual(1, harness.responses);
+}
+
+test "feedback answers why a report was not reproduced and saves nothing then" {
+    const Case = struct {
+        state: ReproductionState,
+        status: u16 = 200,
+        download_error: ?http.Error = null,
+        import_error: ?anyerror = null,
+        bundle: enum { whole, no_session, other_report, garbage, oversized } = .whole,
+        imports: bool = false,
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const whole = try feedback.archive(std.testing.allocator, reported_report, &.{.{ .name = feedback.transcript_name, .bytes = reported_transcript }});
+    defer std.testing.allocator.free(whole);
+    const no_session = try feedback.archive(std.testing.allocator, reported_report, &.{.{ .name = feedback.crash_name, .bytes = "x" }});
+    defer std.testing.allocator.free(no_session);
+    const other_report = try feedback.archive(std.testing.allocator, "{\"id\":\"FB-20261206-OTHERONE\",\"kind\":\"bug\",\"client\":{\"version\":\"1\"}}", &.{.{ .name = feedback.transcript_name, .bytes = reported_transcript }});
+    defer std.testing.allocator.free(other_report);
+    const megabyte = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(megabyte);
+    @memset(megabyte, 0);
+    for ([_]Case{
+        .{ .state = .token_refused, .status = 401 },
+        .{ .state = .token_refused, .status = 403 },
+        .{ .state = .not_found, .status = 404 },
+        .{ .state = .unavailable, .status = 302 },
+        .{ .state = .unavailable, .status = 500 },
+        .{ .state = .unavailable, .download_error = error.Network },
+        .{ .state = .unavailable, .download_error = error.Timeout },
+        .{ .state = .no_session, .bundle = .no_session },
+        .{ .state = .invalid, .bundle = .other_report },
+        .{ .state = .invalid, .bundle = .garbage },
+        .{ .state = .too_large, .bundle = .oversized },
+        .{ .state = .invalid, .import_error = error.SavedSessionSourceRejected, .imports = true },
+        .{ .state = .unavailable, .import_error = error.SavedSessionImportFailed, .imports = true },
+        .{ .state = .unavailable, .import_error = error.DependencyUnreachable, .imports = true },
+    }) |case| {
+        var harness: TestHarness = .{
+            .download_status = case.status,
+            .download_error = case.download_error,
+            .import_error = case.import_error,
+            .bundle = switch (case.bundle) {
+                .whole => whole,
+                .no_session => no_session,
+                .other_report => other_report,
+                .garbage => "not a zip, long enough to hold an end record",
+                .oversized => megabyte,
+            },
+            .bundle_repeats = if (case.bundle == .oversized) feedback.Limits.bundle_bytes / megabyte.len + 1 else 1,
+        };
+        var coordinator = harness.coordinator();
+        coordinator.sessions = harness.sessions();
+        coordinator.session_root = root;
+        defer coordinator.shutdown();
+        try std.testing.expect(coordinator.reproduce(harness.responder(), "bridge", reproduction("/workspace")));
+        settle(&coordinator);
+        var expected: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], try std.fmt.bufPrint(&expected, "{{\"requestId\":\"4\",\"state\":\"{s}\",\"sessionId\":null,\"messageCount\":null,\"report\":null}}", .{@tagName(case.state)})) != null);
+        try std.testing.expectEqual(1, harness.responses);
+        // AgentCore is asked only once a whole session was unpacked, and the
+        // files it was given are gone afterwards either way.
+        try std.testing.expectEqual(case.imports, harness.imported_transcript_len != 0);
+        if (harness.export_directory_len != 0)
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, harness.export_directory[0..harness.export_directory_len], .{}));
+    }
+    // Without AgentCore's saved sessions there is nothing to save into.
+    var harness: TestHarness = .{ .bundle = whole };
+    var coordinator = harness.coordinator();
+    coordinator.session_root = root;
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.reproduce(harness.responder(), "bridge", reproduction("/workspace")));
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"unavailable\"") != null);
+    try std.testing.expectEqual(0, harness.download_authorization_len);
 }

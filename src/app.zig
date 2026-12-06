@@ -230,8 +230,8 @@ const App = struct {
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
-    /// Where a saved session is exported before feedback reads it.
-    feedback_export_directory: []const u8 = "",
+    /// Where feedback writes session files on their way out or in.
+    feedback_session_directory: []const u8 = "",
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     os_version: [96]u8 = undefined,
@@ -637,12 +637,12 @@ const App = struct {
                 },
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
-                .sessions = .{ .context = self, .export_fn = exportSavedSession },
+                .sessions = .{ .context = self, .export_fn = exportSavedSession, .import_fn = importReportedSession },
                 .mask = .{ .context = self, .mask_fn = maskFeedbackSession },
-                .export_root = self.feedback_export_directory,
+                .session_root = self.feedback_session_directory,
             };
             self.feedback.?.setCrash(self.crash_summary);
-            self.feedback.?.discardLeftoverExports();
+            self.feedback.?.discardLeftoverSessions();
             self.dispatcher.?.setFeedbackHost(feedbackHost(self));
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
@@ -783,6 +783,11 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context.?));
         const execution = self.execution orelse return error.DependencyUnreachable;
         return execution.runtimePort().exportSavedSession(workspace_root, id, dest_dir);
+    }
+    fn importReportedSession(context: ?*anyopaque, workspace_root: []const u8, transcript_path: []const u8, report_id: []const u8) anyerror!agent.SavedSessionImport {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const execution = self.execution orelse return error.DependencyUnreachable;
+        return execution.runtimePort().importReportedSession(workspace_root, transcript_path, report_id);
     }
     fn maskFeedbackSession(context: ?*anyopaque, bytes: []u8) bool {
         const self: *App = @ptrCast(@alignCast(context.?));
@@ -1486,9 +1491,9 @@ pub fn run(init: std.process.Init) !void {
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
     app.installer_directory = installer_directory;
-    const feedback_export_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "feedback-exports" });
-    defer std.heap.c_allocator.free(feedback_export_directory);
-    app.feedback_export_directory = feedback_export_directory;
+    const feedback_session_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "feedback-sessions" });
+    defer std.heap.c_allocator.free(feedback_session_directory);
+    app.feedback_session_directory = feedback_session_directory;
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
