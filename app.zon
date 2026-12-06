@@ -23,6 +23,7 @@
             .{ .name = "metawork.updates.openDownload", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.openWebsite", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.prepareInstall", .origins = .{"zero://app"} },
+            .{ .name = "metawork.updates.cancelInstall", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.restartToInstall", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.retry", .origins = .{"zero://app"} },
             .{ .name = "metawork.inbox.markRead", .origins = .{"zero://app"} },

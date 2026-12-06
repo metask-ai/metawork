@@ -1,3 +1,4 @@
+import { UpdateButtons } from "./UpdateButtons.tsx";
 import type { RefObject } from "react";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
@@ -17,7 +18,7 @@ export function CheckForUpdatesDialog({
   returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
   const { t } = useI18n();
-  const { lastAction, checking, commandError, busy, act } = actions;
+  const { lastAction, checking, commandError, act } = actions;
   const checkFailed =
     updates.checkState === "failed" ||
     updates.checkState === "unavailable" ||
@@ -29,10 +30,6 @@ export function CheckForUpdatesDialog({
     updates.updateAvailable
       ? updates.latestVersion
       : null;
-  const website =
-    !updates.downloadAvailable ||
-    (lastAction !== "check" && updates.downloadState === "failed");
-
   function message() {
     if (checking) return t("updates.checking");
     const error =
@@ -43,6 +40,8 @@ export function CheckForUpdatesDialog({
         ? actions.errorMessage
         : commandError;
     if (error) return error;
+    if (updates.checkState === "unavailable")
+      return t("updates.install_unavailable");
     if (checkFailed) return t("updates.check_failed");
     if (updates.installState === "downloading")
       return t("updates.installing_download");
@@ -82,9 +81,13 @@ export function CheckForUpdatesDialog({
           <Dialog.Title>{t("updates.check")}</Dialog.Title>
           <Dialog.Description role="status">
             {message()}
-            {version && !updates.downloadAvailable && (
-              <span className="mt-1 block">{t("updates.package_missing")}</span>
-            )}
+            {version &&
+              !updates.installAvailable &&
+              !updates.downloadAvailable && (
+                <span className="mt-1 block">
+                  {t("updates.package_missing")}
+                </span>
+              )}
           </Dialog.Description>
           {!checking &&
             updates.checkState === "failed" &&
@@ -113,30 +116,7 @@ export function CheckForUpdatesDialog({
                 {t("updates.retry")}
               </Button>
             )}
-            {version && updates.installAvailable && (
-              <Button
-                disabled={busy}
-                onClick={() =>
-                  void act(
-                    updates.installState === "ready" ? "restart" : "install",
-                  )
-                }
-              >
-                {t(
-                  updates.installState === "ready"
-                    ? "updates.restart_to_install"
-                    : "updates.install",
-                )}
-              </Button>
-            )}
-            {version && !updates.installAvailable && (
-              <Button
-                disabled={busy}
-                onClick={() => void act(website ? "website" : "download")}
-              >
-                {t(website ? "updates.website" : "updates.download")}
-              </Button>
-            )}
+            <UpdateButtons updates={updates} actions={actions} />
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

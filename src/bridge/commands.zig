@@ -19,6 +19,7 @@ pub const updates_check = "metawork.updates.check";
 pub const updates_open_download = "metawork.updates.openDownload";
 pub const updates_open_website = "metawork.updates.openWebsite";
 pub const updates_prepare_install = "metawork.updates.prepareInstall";
+pub const updates_cancel_install = "metawork.updates.cancelInstall";
 pub const updates_restart_to_install = "metawork.updates.restartToInstall";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
@@ -161,6 +162,7 @@ pub const product = [_][]const u8{
     updates_open_download,
     updates_open_website,
     updates_prepare_install,
+    updates_cancel_install,
     updates_restart_to_install,
     inbox_retry,
     inbox_load_earlier,

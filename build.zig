@@ -1675,6 +1675,18 @@ fn wireAgentCore(
     root_module.resolved_target = target;
 
     const runner = existingImport(root_module, "runner");
+    // The SDK runner configures the engine before App.start. Only the macOS
+    // distribution gets installation authority, including when a test feed is selected.
+    if (target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
+        const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
+        const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
+        const updates = b.fmt(
+            ".updates = .{{ .mode = \"app\", .channels = .{{ \"stable\", \"beta\" }}, .feed_url = \"https://metawork.metask-ai.com/updates/{{channel}}/{{target}}/native-update.json\", .public_key = \"{s}\" }},",
+            .{public_key},
+        );
+        const manifest = b.addWriteFiles().add("macos-app.zon", b.fmt(".{{{s}{s}", .{ updates, fields }));
+        runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+    }
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);

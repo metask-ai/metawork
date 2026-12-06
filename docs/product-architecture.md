@@ -452,11 +452,11 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 ### 2.8 版本提醒与下载交接
 
-Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。Application 只执行注入的 HTTP、timer、独立有界 worker 与系统 handler effect。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
+Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。Application 在 macOS 分发构建驱动 SDK 更新引擎。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
 
-官方 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
+浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
 
-后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。请求本身失败才有证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
+后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。浏览器清单请求本身失败才有传输证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。浏览器清单请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
 
 下载命令必须绑定用户看到的版本；Host 重新校验当前 release/目标/URL，不能改投较新版本。用户点击授权一次有界 HEAD 预检及随后系统浏览器交接：2xx 可交接，404/410 为明确失效，405/501 仅表示 HEAD 不支持、仍可按原授权交接；其他 HTTP、网络与超时保留暂时不可用的真实原因。预检不读取安装包正文，也不证明随后 GET 成功。已被答复但判定为失效或网络原因的预检，同样以 typed 事实（状态码、判定结果）留下一条日志记录，不含下载地址。打开前再次校验版本和 URL，预检结果只能消费一次。系统 handler 受理不等于下载完成或安装；失败只提示显式官网动作，绝不自动换目标、跳官网或重放 effect。
 
@@ -464,19 +464,13 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 #### 应用内安装（Windows）
 
-manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`；为空时不提供应用内安装，只保留浏览器下载。当前该文件为空：Windows 与 macOS 的应用内安装都已关闭，只保留浏览器下载，后续基于 Native SDK 的更新器重新设计。
-
-`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 先清空数据目录下的 `updates`，再把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。
-
-`restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。
+Windows 分发构建从浏览器清单选择当前架构的下载地址。即使旧清单带有有效的 `installers.windows` 条目，运行时也只接受浏览器交接。macOS 的 feed 公钥不启用 Inno 安装。两端始终提供独立的「在浏览器下载」，没有可交接的目标或预检失败时，由用户点击打开固定下载网站。
 
 #### 应用内安装（macOS）
 
-manifest 可选的 `installers.macos.<arm64|x64>` 使用 Native SDK 原生的 `{ payload, signature }` 签名 envelope，每项不超过 32 KiB；`payload` 是标准 base64 编码的 SDK Release JSON，`signature` 是对解码后的 payload 的 Ed25519 签名。公钥与 Windows 共用唯一产品输入。Application worker 先通过 SDK 核验签名，再核对 Bundle ID、当前构建架构、用户确认的精确版本、官方 HTTPS 下载地址和安装包大小上限，任何一项不符都不得下载或暂存。没有本目标条目时保留浏览器下载。
+主实例取得 lease 后，SDK runner 从 macOS 分发配置初始化一次 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
 
-macOS Application 直接消费 SDK 公开 updater backend 的 stage、discard 与 prepare_restart 能力，不配置另一套自动检查或 SDK 退出安装策略。SDK 负责下载 ZIP、核对大小与 SHA-256、检查候选应用的 Bundle ID、版本和签名团队，并将 `.app` 暂存在当前应用旁。不可写目录、App Translocation 或非 `.app` 运行明确返回不可用，不提权、不换安装位置。worker 只有完成 SDK 校验且未取消才向 Product 报告 ready；SDK 下载取消与 worker join 纳入同一个 shutdown。
-
-两平台共用版本绑定和用户两次确认：先显式准备，再确认重启。macOS 重启前还须核对 SDK 当前暂存版本；SDK helper 启动失败不关闭应用。helper 成功启动后，Application 按正常退出路径停止执行进程，再由 SDK 等当前进程退出、替换应用并重新打开；替换或启动失败由 SDK 恢复旧应用。普通退出不启动 helper，并在 worker 结束后丢弃暂存包；启动时也清理上次未消费的暂存包。没有用户确认不得因普通退出安装更新。
+SDK 回调复制有界状态并唤醒主线程。Application 在主线程完成 Product 检查、排期和安装投影。发现更高版本后后台下载，取消后可手动重试。下载就绪后提示重启会中断运行中的任务。用户选择重启时，SDK 准备 helper，Application 收到退出请求后走正常关闭路径，helper 安装并重开；用户稍后正常退出时，runner 的 `finish` 交接就绪包并保持应用关闭。Application 在释放宿主资源前取消在途下载并 `join`。
 
 ### 2.9 用户指令
 

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  writeFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -980,6 +981,14 @@ async function buildPackagedMacosApp(
   stageMacosAppIcon(appIconArtifact, packagedAppPath);
   stageMacosMinimumSystemVersion(packagedAppPath);
   stageMacosTrayIcon();
+  // The SDK re-verifies the signed envelope against this bundled key at install.
+  writeFileSync(
+    path.join(packagedAppPath, "Contents", "Resources", "native-update.keys"),
+    readFileSync(
+      path.join(repositoryRoot, "src/product/update_public_key.txt"),
+      "utf8",
+    ).trim(),
+  );
   const executableDirectory = path.join(packagedAppPath, "Contents", "MacOS");
   const runtimeAssetOptions = {
     licenseDirectory: path.join(
