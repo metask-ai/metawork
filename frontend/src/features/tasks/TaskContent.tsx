@@ -93,6 +93,10 @@ import {
 } from "./assistant-output.ts";
 import { formatRunTimestamp } from "./run-presentation.ts";
 import {
+  TranscriptSegmentView,
+  type TranscriptRead,
+} from "./TranscriptSegment.tsx";
+import {
   copyCodeText,
   copyResponseMarkdown,
   latestCopyableResponseId,
@@ -533,6 +537,11 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /**
+   * Reads the messages of the Task's saved session that no Run produced.
+   * Without it the Task's transcript segments are not shown.
+   */
+  transcript?: { read: TranscriptRead };
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
@@ -643,6 +652,7 @@ export function TaskContent({
   onRespond,
   renderPendingUi,
   localSubmissions,
+  transcript,
   history,
   runManifest = emptyManifest,
   memory,
@@ -749,7 +759,7 @@ export function TaskContent({
           run.additionalInputs.length > 0 || !plan?.transferred.has(run.id),
       )
       .at(-1)?.id ?? null;
-  const renderRunInput = useCallback(
+  const renderOwnRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
       if (!taskId) return null;
       const readingId = runMessageReadingId(run);
@@ -834,6 +844,38 @@ export function TaskContent({
       loadAttachmentThumbnail,
       onOpenSentAttachment,
     ],
+  );
+
+  // A Run's input is the one message of a Run with a fixed place in the
+  // Conversation, wherever the reading plan shows it. What the saved session
+  // holds right before it, from another agent or the MetaCodes CLI, is shown
+  // right before it.
+  const transcriptSegments = task?.transcriptSegments;
+  const renderRunInput = useCallback(
+    (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
+      const input = renderOwnRunInput(run, anchoredOperationId);
+      const before =
+        taskId && transcript
+          ? transcriptSegments?.filter(
+              (segment) => segment.beforeRunId === run.id,
+            )
+          : undefined;
+      if (!taskId || !transcript || !before?.length) return input;
+      return (
+        <Fragment key={anchoredOperationId ?? `input:${run.id}`}>
+          {before.map((segment) => (
+            <TranscriptSegmentView
+              key={`transcript:${taskId}:${segment.fromIndex}`}
+              taskId={taskId}
+              segment={segment}
+              read={transcript.read}
+            />
+          ))}
+          {input}
+        </Fragment>
+      );
+    },
+    [renderOwnRunInput, taskId, transcript, transcriptSegments],
   );
 
   const renderSubmission = useCallback(
@@ -1267,6 +1309,25 @@ export function TaskContent({
     observer.observe(content);
     return () => observer.disconnect();
   }, [task?.id, reading]);
+  // A Task with nothing of its own to show says so, unless its saved session
+  // holds a conversation, which is then what the page shows.
+  const emptyTask =
+    task &&
+    task.runs.length === 0 &&
+    (plan?.before.length ?? 0) === 0 &&
+    (plan?.after.length ?? 0) === 0 &&
+    !localSubmissions?.length ? (
+      <div className="ai-conversation-empty">
+        <h2>{t("task.empty_title")}</h2>
+        <p>{t("task.created_empty_body")}</p>
+      </div>
+    ) : null;
+  // What the session holds after the Task's last Run: everything, for a
+  // Task with no Run yet.
+  const openTranscript =
+    task && transcript
+      ? task.transcriptSegments?.find((segment) => segment.beforeRunId === null)
+      : undefined;
   return (
     <Conversation
       aria-label={task?.title}
@@ -1416,16 +1477,17 @@ export function TaskContent({
             />
           );
         })}
-      {task &&
-        task.runs.length === 0 &&
-        (plan?.before.length ?? 0) === 0 &&
-        (plan?.after.length ?? 0) === 0 &&
-        !localSubmissions?.length && (
-          <div className="ai-conversation-empty">
-            <h2>{t("task.empty_title")}</h2>
-            <p>{t("task.created_empty_body")}</p>
-          </div>
-        )}
+      {task && transcript && openTranscript ? (
+        <TranscriptSegmentView
+          key={`transcript:${task.id}:${openTranscript.fromIndex}`}
+          taskId={task.id}
+          segment={openTranscript}
+          read={transcript.read}
+          whenEmpty={emptyTask}
+        />
+      ) : (
+        emptyTask
+      )}
       {plan?.after.map(renderOutside)}
       {!task &&
         localSubmissions?.map((entry) => (

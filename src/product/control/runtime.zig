@@ -22,6 +22,7 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const saved_sessions = @import("saved_sessions.zig");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
 const file_change_io = @import("product_control_file_change_io");
@@ -660,6 +661,25 @@ const TaskLifecycle = if (builtin.is_test) task_test_state.TaskLifecycle else vo
 const ContinuationUnavailableReason = if (builtin.is_test) task_test_state.ContinuationUnavailableReason else void;
 const CloseCompletion = if (builtin.is_test) task_test_state.CloseCompletion else void;
 
+const task_title_scratch_bytes = 1024;
+
+/// A saved session's title as a Task title: one line, within the Task title
+/// bound, cut on a character. Null when nothing usable is left.
+fn savedSessionTaskTitle(buffer: *[task_title_scratch_bytes]u8, title: []const u8, max_bytes: usize) ?[]const u8 {
+    if (!std.unicode.utf8ValidateSlice(title)) return null;
+    var len: usize = 0;
+    for (title) |byte| {
+        if (len == buffer.len) break;
+        buffer[len] = if (byte < 0x20) ' ' else byte;
+        len += 1;
+    }
+    var end = @min(len, max_bytes);
+    // `len` may have stopped inside a character, and so may the bound.
+    while (end > 0 and end < title.len and (title[end] & 0xC0) == 0x80) end -= 1;
+    const trimmed = std.mem.trim(u8, buffer[0..end], " ");
+    return if (trimmed.len == 0) null else trimmed;
+}
+
 pub const ChangeNotifier = struct {
     context: ?*anyopaque = null,
     wake: *const fn (?*anyopaque) bool = noChangeNotification,
@@ -1272,6 +1292,49 @@ pub const FilePreviewResult = struct {
     redacted: bool,
 };
 
+/// The most bytes one saved-session answer may take, below what one Bridge
+/// result carries.
+pub const saved_session_result_bytes: usize = 768 * 1024;
+/// The most message text one transcript page carries before it stops at an
+/// earlier message; the page's cursor says where it stopped.
+pub const transcript_page_source_bytes: usize = 256 * 1024;
+
+pub const SavedSessionId = lifecycle.SavedSessionId;
+pub const SavedSessionSource = lifecycle.SavedSessionSource;
+
+pub const SavedSessionState = enum {
+    ready,
+    /// The lane is full; the same request can be made again.
+    busy,
+    workspace_unavailable,
+    /// No such Task, or its Conversation is not this saved session.
+    task_unavailable,
+    not_found,
+    store_unavailable,
+    source_rejected,
+    source_unreadable,
+    /// No execution process answered, or the application is shutting down.
+    unavailable,
+    failed,
+};
+
+pub const SavedSessionAdmission = union(enum) {
+    queued,
+    immediate: SavedSessionState,
+};
+
+pub const SavedSessionResult = struct {
+    completion_id: u64,
+    state: SavedSessionState,
+    /// One JSON object when `state` is `ready`, borrowed for the call.
+    json: []const u8,
+};
+
+pub const SavedSessionSink = struct {
+    context: *anyopaque,
+    complete_fn: *const fn (*anyopaque, SavedSessionResult) void,
+};
+
 pub const FilePreviewSink = struct {
     context: *anyopaque,
     complete_fn: *const fn (*anyopaque, FilePreviewResult) void,
@@ -1502,6 +1565,8 @@ pub const Runtime = struct {
     attachment_lane: *attachment_staging.Lane,
     preview_executor: *executor_impl.Executor,
     preview_lane: *file_preview.Lane,
+    saved_session_executor: *executor_impl.Executor,
+    saved_session_lane: *saved_sessions.Lane,
     preview_media: [file_preview.max_media_slots]?struct {
         taken: file_preview.Taken,
         security_epoch: u64,
@@ -1520,6 +1585,7 @@ pub const Runtime = struct {
     executor_shutdown: bool = false,
     attachment_executor_shutdown: bool = false,
     preview_executor_shutdown: bool = false,
+    saved_session_executor_shutdown: bool = false,
     file_change_executor_shutdown: bool = false,
     projection_bytes: usize = 0,
     catalog_projection_bytes: usize = 0,
@@ -1695,6 +1761,26 @@ pub const Runtime = struct {
         };
         var preview_executor_owned = true;
         errdefer if (preview_executor_owned) preview_executor.deinit();
+        const saved_session_executor = executor_impl.Executor.create(io, allocator, .{
+            .worker_count = saved_sessions.worker_count,
+            .queue_capacity = saved_sessions.max_in_flight,
+        }) catch |err| switch (err) {
+            error.InvalidLimits => unreachable,
+            else => return err,
+        };
+        var saved_session_lane_owned = true;
+        errdefer if (saved_session_lane_owned) saved_session_executor.deinit();
+        const saved_session_lane = try saved_sessions.Lane.create(allocator, io, agent_runtime, saved_session_executor, .{
+            .context = configuration.change_notifier.context,
+            .wake_fn = configuration.change_notifier.wake,
+        });
+        // Joined first on unwind, like every lane that hands jobs to its own
+        // executor.
+        errdefer if (saved_session_lane_owned) {
+            saved_session_lane.stopAdmission();
+            saved_session_executor.shutdown();
+            saved_session_lane.deinit();
+        };
         const attachment_executor = executor_impl.Executor.create(io, allocator, .{
             .worker_count = attachment_staging.worker_count,
             .queue_capacity = attachment_staging.max_in_flight,
@@ -1820,6 +1906,8 @@ pub const Runtime = struct {
             .attachment_lane = attachment_lane,
             .preview_executor = preview_executor,
             .preview_lane = preview_lane,
+            .saved_session_executor = saved_session_executor,
+            .saved_session_lane = saved_session_lane,
             .file_change_store = configuration.file_change_store.file_store,
             .file_change_executor = file_change_executor_value,
             .file_change_lane = file_change_lane_value,
@@ -1887,6 +1975,7 @@ pub const Runtime = struct {
             control.rearmMcpRefreshTimerNoFail();
         }
         preview_lane_owned = false;
+        saved_session_lane_owned = false;
         file_change_lane_owned = false;
         mcp_executor_owned = false;
         return control;
@@ -4478,7 +4567,7 @@ pub const Runtime = struct {
             .noninteractive => null,
         };
         const previous_default_mode = self.default_approval_mode;
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, null);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -4496,6 +4585,65 @@ pub const Runtime = struct {
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
         return task_id;
+    }
+
+    pub const SavedSessionTask = struct { id: u64, existing: bool };
+
+    /// Creates a Task that continues an existing AgentCore saved session of a
+    /// Manual Workspace: one the MetaCodes CLI saved there, one imported
+    /// there, or one saved there from a report. The Task's Conversation
+    /// starts as what the session holds, and the Task has no Run of its own
+    /// yet; what the session holds is shown from the session.
+    ///
+    /// A saved session is one Conversation, so at most one Task continues it:
+    /// asked again for the same session, this answers with that Task.
+    /// `title` names the Task when it is usable as a title; otherwise the
+    /// first Run names it, as for any Task.
+    pub fn createSavedSessionTask(
+        self: *Runtime,
+        session_id: lifecycle.SavedSessionId,
+        title: []const u8,
+        workspace: TaskWorkspaceRequest,
+        project_id: ?u64,
+        model_selection: NewTaskModelSelectionInput,
+        expected_skill_catalog_revision: ?[]const u8,
+        expected_skill_selection_revision: ?u64,
+        approval: ?ApprovalMode,
+    ) Error!SavedSessionTask {
+        errdefer |err| self.recordCreateRejected(err, .ordinary, std.meta.activeTag(workspace), model_selection);
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        if (self.task_runtime.taskForSavedSession(session_id)) |task| return .{ .id = task.id, .existing = true };
+        // Sessions are saved per directory, and only a Manual Workspace is a
+        // directory that exists before its Task does.
+        if (workspace != .manual) return error.InvalidWorkspace;
+        if (self.new_task_conversation != .saved_session) return error.SavedSessionStoreUnavailable;
+        try self.validateProject(project_id);
+        const manual = workspace.manual;
+        const permission: TaskPermissionRequest = .{ .interactive = approval };
+        const previous_default_mode = self.default_approval_mode;
+        var prepared = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, session_id);
+        errdefer prepared.rollback(self);
+        const created_project = manual.ensure_project_entry and try self.workspace.ensureProjectEntry(manual.workspace_id, manual.expected_epoch);
+        errdefer if (created_project) {
+            _ = self.workspace.setProjectEntry(manual.workspace_id, manual.expected_epoch, false) catch unreachable;
+        };
+        _ = self.task_runtime.setProject(prepared.id(), if (manual.ensure_project_entry) manual.workspace_id else project_id) catch unreachable;
+        var title_buffer: [task_title_scratch_bytes]u8 = undefined;
+        if (savedSessionTaskTitle(&title_buffer, title, self.limits.max_task_title_bytes)) |usable|
+            self.task_runtime.renameTask(prepared.id(), usable, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The session's own name is a convenience: without it the
+                // Task is named the way any Task is.
+                else => {},
+            };
+        self.default_approval_mode = approval orelse self.default_approval_mode;
+        errdefer self.default_approval_mode = previous_default_mode;
+        try self.commitTaskStateBestEffort();
+        const task_id = prepared.complete(self);
+        self.rememberTaskModelPreference(task_id);
+        self.bumpRevision();
+        return .{ .id = task_id, .existing = false };
     }
 
     fn handoffReady(self: *Runtime) Error!void {
@@ -4559,7 +4707,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, null);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4608,6 +4756,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
+        existing_saved_session: ?lifecycle.SavedSessionId,
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4698,6 +4847,7 @@ pub const Runtime = struct {
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
             .conversation = self.new_task_conversation,
+            .existing_saved_session = existing_saved_session,
             .agent_runtime = self.agent_runtime.*,
             .execution = execution_input,
             .protocol = execution_input.target.protocol,
@@ -4817,7 +4967,7 @@ pub const Runtime = struct {
         // The catalog generation the due-time judgment admitted, under the
         // Task's own admission.
         const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskProfileFromSchedule(input.permission_profile) }, true);
+        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskProfileFromSchedule(input.permission_profile) }, true, null);
         var task_live = true;
         errdefer if (task_live) task.rollback(self);
         self.workspace.setAutomaticOwner(workspace.id, task.id());
@@ -8216,6 +8366,9 @@ pub const Runtime = struct {
         while (self.preview_lane.take()) |taken| self.preview_lane.release(taken);
         self.preview_lane.deinit();
         self.preview_executor.deinit();
+        self.shutdownSavedSessionExecutor();
+        self.saved_session_lane.deinit();
+        self.saved_session_executor.deinit();
         self.attachment_lane.deinit();
         self.attachment_executor.deinit();
         if (self.file_change_lane) |lane| lane.deinit();
@@ -8232,6 +8385,14 @@ pub const Runtime = struct {
         self.preview_lane.stopAdmission();
         self.preview_executor.shutdown();
         self.preview_executor_shutdown = true;
+    }
+
+    /// Joins the workers before the Agent Runtime they call is shut down.
+    pub fn shutdownSavedSessionExecutor(self: *Runtime) void {
+        if (self.saved_session_executor_shutdown) return;
+        self.saved_session_lane.stopAdmission();
+        self.saved_session_executor.shutdown();
+        self.saved_session_executor_shutdown = true;
     }
 
     pub fn shutdownAttachmentStagingExecutor(self: *Runtime) void {
@@ -8254,6 +8415,7 @@ pub const Runtime = struct {
         self.shutdownPermissionReviews();
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
+        self.shutdownSavedSessionExecutor();
         self.shutdownFileChangeExecutor();
         self.shutdownFileActions();
         self.drainFileChangeCompletions(.{
@@ -11014,6 +11176,212 @@ pub const Runtime = struct {
 
     pub fn projectionSecurityEpoch(self: *const Runtime) u64 {
         return self.projection_security_epoch;
+    }
+
+    /// Lists the saved sessions AgentCore keeps for a Manual Workspace: what
+    /// the MetaCodes CLI saved in that directory, what was imported there,
+    /// and the sessions of this application's own Tasks. Authority is checked
+    /// here; the read happens on the lane.
+    pub fn beginSavedSessionList(self: *Runtime, completion_id: u64, workspace_id: u64, expected_epoch: u64) SavedSessionAdmission {
+        const root = self.savedSessionWorkspaceRoot(workspace_id, expected_epoch) orelse
+            return .{ .immediate = .workspace_unavailable };
+        return self.queueSavedSession(completion_id, .{ .list = .{
+            .workspace_id = workspace_id,
+            .workspace_epoch = expected_epoch,
+            .workspace_root = root,
+        } });
+    }
+
+    /// Has AgentCore save another agent's session file as a new saved session
+    /// of a Manual Workspace. `path` is an absolute path the Host obtained
+    /// from the user; it is read, never written. The answer names the new
+    /// session, which `createSavedSessionTask` then opens.
+    pub fn beginSavedSessionImport(
+        self: *Runtime,
+        completion_id: u64,
+        workspace_id: u64,
+        expected_epoch: u64,
+        source: lifecycle.SavedSessionSource,
+        path: []const u8,
+    ) SavedSessionAdmission {
+        if (!std.fs.path.isAbsolute(path)) return .{ .immediate = .source_unreadable };
+        const root = self.savedSessionWorkspaceRoot(workspace_id, expected_epoch) orelse
+            return .{ .immediate = .workspace_unavailable };
+        return self.queueSavedSession(completion_id, .{ .import = .{
+            .workspace_id = workspace_id,
+            .workspace_epoch = expected_epoch,
+            .workspace_root = root,
+            .source = source,
+            .path = path,
+        } });
+    }
+
+    /// Reads messages of a Task's saved session that no Run of the Task
+    /// produced: the newest of the indexes `[from, to)` below `before`, at
+    /// most `limit`. The range is the reader's claim about a transcript
+    /// segment it was shown; what is answered is judged against the segments
+    /// as they are when the read returns.
+    pub fn beginTranscriptRead(
+        self: *Runtime,
+        completion_id: u64,
+        task_id: u64,
+        from: u64,
+        to: ?u64,
+        before: ?u64,
+        limit: u32,
+    ) SavedSessionAdmission {
+        if (limit == 0) return .{ .immediate = .failed };
+        if (to) |end| if (end <= from) return .{ .immediate = .failed };
+        if (before) |end| if (end <= from) return .{ .immediate = .failed };
+        const session = self.task_runtime.savedSession(task_id) orelse return .{ .immediate = .task_unavailable };
+        const session_id = session.id;
+        const facts = self.workspace.facts(session.workspace_id) orelse return .{ .immediate = .workspace_unavailable };
+        if (facts.authorization != .available) return .{ .immediate = .workspace_unavailable };
+        return self.queueSavedSession(completion_id, .{ .read = .{
+            .task_id = task_id,
+            .workspace_root = facts.canonical_root,
+            .session_id = session_id,
+            .from = from,
+            .to = to,
+            .before = before,
+            .limit = limit,
+        } });
+    }
+
+    /// Where `source` keeps its session files below the user's home, for a
+    /// file dialog to start in: the files sit in directories a dialog does
+    /// not show by default. Null without a known home.
+    pub fn savedSessionSourceDirectory(self: *const Runtime, buffer: []u8, source: lifecycle.SavedSessionSource) ?[]const u8 {
+        const home = self.canonical_user_home orelse return null;
+        const below: []const []const u8 = switch (source) {
+            .claude_code => &.{ ".claude", "projects" },
+            .codex => &.{ ".codex", "sessions" },
+            .workbuddy => &.{ ".workbuddy", "projects" },
+            .dsh => &.{ ".dsh", "sessions" },
+        };
+        var writer = std.Io.Writer.fixed(buffer);
+        writer.writeAll(home) catch return null;
+        for (below) |name| writer.print("{c}{s}", .{ std.fs.path.sep, name }) catch return null;
+        return writer.buffered();
+    }
+
+    /// Whether a Manual Workspace can have its saved sessions listed and a
+    /// session imported into it right now.
+    pub fn savedSessionWorkspaceAvailable(self: *const Runtime, workspace_id: u64, expected_epoch: u64) bool {
+        return self.savedSessionWorkspaceRoot(workspace_id, expected_epoch) != null;
+    }
+
+    /// Sessions are saved per directory, and only a Manual Workspace is a
+    /// directory the user chose.
+    fn savedSessionWorkspaceRoot(self: *const Runtime, workspace_id: u64, expected_epoch: u64) ?[]const u8 {
+        const authority = self.workspace.taskCreateAuthority(workspace_id, expected_epoch, false) catch return null;
+        if (authority.kind != .manual) return null;
+        return authority.canonical_root;
+    }
+
+    fn queueSavedSession(self: *Runtime, completion_id: u64, request: saved_sessions.Request) SavedSessionAdmission {
+        if (self.shutting_down or self.saved_session_executor_shutdown) return .{ .immediate = .unavailable };
+        self.saved_session_lane.begin(completion_id, request) catch |err| return .{ .immediate = switch (err) {
+            error.Capacity => .busy,
+            error.OutOfMemory => .failed,
+            error.ExecutorShuttingDown => .unavailable,
+        } };
+        return .queued;
+    }
+
+    /// Answers every finished saved-session request on the main loop. The
+    /// sink sees only text that passed the projection's credential check.
+    pub fn drainSavedSessionCompletions(self: *Runtime, sink: SavedSessionSink) void {
+        var output: ?[]u8 = null;
+        defer if (output) |buffer| self.allocator.free(buffer);
+        while (self.saved_session_lane.take()) |completion| {
+            defer self.saved_session_lane.release(completion);
+            if (output == null) output = self.allocator.alloc(u8, saved_session_result_bytes) catch null;
+            const buffer = output orelse {
+                sink.complete_fn(sink.context, .{ .completion_id = completion.completion_id, .state = .failed, .json = "" });
+                continue;
+            };
+            var writer = std.Io.Writer.fixed(buffer);
+            const state = self.writeSavedSessionResult(&writer, completion);
+            sink.complete_fn(sink.context, .{
+                .completion_id = completion.completion_id,
+                .state = state,
+                .json = if (state == .ready) writer.buffered() else "",
+            });
+        }
+    }
+
+    pub fn hasActiveSavedSessionRequests(self: *Runtime) bool {
+        return self.saved_session_lane.hasActive();
+    }
+
+    fn writeSavedSessionResult(self: *Runtime, writer: *std.Io.Writer, completion: *const saved_sessions.Completion) SavedSessionState {
+        if (self.shutting_down or self.projection_security_epoch == 0) return .unavailable;
+        const outcome = switch (completion.outcome) {
+            .failure => |failure| return switch (failure) {
+                .not_found => .not_found,
+                .store_unavailable => .store_unavailable,
+                .source_rejected => .source_rejected,
+                .source_unreadable => .source_unreadable,
+                .unavailable => .unavailable,
+                .failed => .failed,
+            },
+            else => |value| value,
+        };
+        // The same credential set a snapshot read collects at begin.
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit) catch return .failed;
+        self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit) catch return .failed;
+        const text = credentials.text(self.allocator).task();
+        const written = switch (outcome) {
+            .list => |list| written: {
+                // The directory answered for may no longer be this Workspace.
+                const request = completion.request.list;
+                const facts = self.workspace.facts(request.workspace_id) orelse return .workspace_unavailable;
+                if (facts.epoch != request.workspace_epoch) return .workspace_unavailable;
+                break :written self.writeSavedSessionList(writer, text, list);
+            },
+            .import => |entry| written: {
+                writer.writeAll("{\"session\":") catch break :written error.SnapshotTooLarge;
+                self.writeSavedSessionEntry(writer, text, entry) catch |err| break :written err;
+                writer.writeByte('}') catch break :written error.SnapshotTooLarge;
+            },
+            .read => |window| written: {
+                const request = completion.request.read;
+                const found = self.task_runtime.writeTranscriptPage(self.allocator, writer, text, request.task_id, request.session_id, request.from, window.offset, window.page, transcript_page_source_bytes) catch |err| break :written err;
+                if (!found) return .task_unavailable;
+            },
+            .failure => unreachable,
+        };
+        written catch return .failed;
+        return .ready;
+    }
+
+    fn writeSavedSessionList(self: *const Runtime, writer: *std.Io.Writer, text: product_task.ProjectionText, list: lifecycle.SavedSessionList) product_task.ProjectionError!void {
+        writer.writeAll("{\"sessions\":[") catch return error.SnapshotTooLarge;
+        for (list.sessions, 0..) |entry, index| {
+            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+            try self.writeSavedSessionEntry(writer, text, entry);
+        }
+        writer.print("],\"truncated\":{}}}", .{list.truncated}) catch return error.SnapshotTooLarge;
+    }
+
+    /// `taskId` is the Task that already continues the session, so the reader
+    /// opens that Task instead of asking for a second one. Such a session is
+    /// listed under the Task's title, which is how the user knows it:
+    /// AgentCore names a session after its first message, and a Task's first
+    /// message begins with what the Host put in front of it.
+    fn writeSavedSessionEntry(self: *const Runtime, writer: *std.Io.Writer, text: product_task.ProjectionText, entry: lifecycle.SavedSessionEntry) product_task.ProjectionError!void {
+        const task = self.task_runtime.taskForSavedSession(entry.session_id);
+        const title = if (task) |continuing| if (continuing.title.len != 0) continuing.title else entry.title else entry.title;
+        writer.print("{{\"sessionId\":\"{s}\",\"title\":", .{entry.session_id.slice()}) catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, title);
+        writer.print(",\"messageCount\":\"{d}\",\"modifiedAtUnixMs\":\"{d}\",\"taskId\":", .{ entry.message_count, entry.modified_unix_ms }) catch return error.SnapshotTooLarge;
+        if (task) |continuing|
+            writer.print("\"{d}\"}}", .{continuing.id}) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null}") catch return error.SnapshotTooLarge;
     }
 
     /// One page of a Run's Tool records for the Renderer, sanitized with the

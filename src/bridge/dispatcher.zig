@@ -25,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 29;
+const async_product_handler_count = 32;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -33,6 +33,7 @@ const sync_product_handler_count = product_handler_count - async_product_handler
 /// The identity fields and the success envelope fit in the remainder.
 const run_process_page_bytes: usize = native_sdk.bridge.max_result_bytes - 4 * 1024;
 const max_preview_in_flight: usize = 8;
+const max_saved_session_in_flight: usize = 8;
 const max_diff_in_flight: usize = 8;
 const max_attachment_in_flight: usize = 4;
 pub const attachment_chunk_bytes = 128 * 1024;
@@ -261,6 +262,13 @@ const DialogContinuation = union(enum) {
     skill_export: skill_management.InstallId,
     attachments,
     mcp_approval: struct { generation: u64, server: []u8 },
+    /// The file of another agent's session, to be imported into a Workspace.
+    session_import: struct {
+        request: u64,
+        workspace_id: u64,
+        workspace_epoch: u64,
+        source: product_control.SavedSessionSource,
+    },
 };
 const PendingDialog = struct {
     active: bool = false,
@@ -313,6 +321,18 @@ pub const Dispatcher = struct {
         cancelled: bool = false,
         release_waiter: ?PreviewRelease = null,
         completion_id: u64 = 0,
+        responder: native_sdk.bridge.AsyncResponder = undefined,
+        request_id_storage: [native_sdk.bridge.max_id_bytes]u8 = undefined,
+        request_id_len: usize = 0,
+    };
+    /// One saved-session request that Product Control answers later.
+    const SavedSessionInFlight = struct {
+        active: bool = false,
+        completion_id: u64 = 0,
+        generation: u64 = 0,
+        /// The Renderer's own number for the request, echoed with the answer.
+        request: u64 = 0,
+        window_id: native_sdk.platform.WindowId = 0,
         responder: native_sdk.bridge.AsyncResponder = undefined,
         request_id_storage: [native_sdk.bridge.max_id_bytes]u8 = undefined,
         request_id_len: usize = 0,
@@ -400,6 +420,8 @@ pub const Dispatcher = struct {
     registered_async_handlers: [async_product_handler_count]native_sdk.bridge.AsyncHandler = undefined,
     preview_in_flight: [max_preview_in_flight]PreviewInFlight = @splat(.{}),
     next_preview_completion_id: u64 = 1,
+    saved_session_in_flight: [max_saved_session_in_flight]SavedSessionInFlight = @splat(.{}),
+    next_saved_session_completion_id: u64 = 1,
     log_sink: ?log.Sink = null,
     renderer_error_window: renderer_errors.Window = .{},
     renderer_locale: ?notification_text.Locale = null,
@@ -674,6 +696,9 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[25] = self.asyncHandler(commands.inbox_send, beginInboxSend, "Inbox message was not sent");
         self.registered_async_handlers[11] = self.asyncHandler(commands.inbox_list_people, beginInboxPeople, "Inbox members are unavailable");
         self.registered_async_handlers[28] = self.asyncHandler(commands.feedback_submit, beginFeedback, "Feedback was not sent");
+        self.registered_async_handlers[29] = self.asyncHandler(commands.read_task_transcript, beginTaskTranscript, "Saved session messages are unavailable");
+        self.registered_async_handlers[30] = self.asyncHandler(commands.list_saved_sessions, beginSavedSessionList, "Saved sessions are unavailable");
+        self.registered_async_handlers[31] = self.asyncHandler(commands.import_saved_session, beginSavedSessionImport, "Session import is unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1841,6 +1866,157 @@ pub const Dispatcher = struct {
         else
             try writer.writeAll(",\"nextAfterOrder\":null}");
         try responder.success(invocation.request.id, writer.buffered());
+    }
+
+    /// The identity every saved-session request carries: the connection it
+    /// was made on, and the Renderer's own number for it.
+    fn requireSavedSessionKey(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, generation_text: []const u8, request_text: []const u8) !struct { generation: u64, request: u64 } {
+        try self.requireWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        const generation = try handlers.parseWireId(generation_text);
+        const request = try handlers.parseWireId(request_text);
+        // The number only pairs an answer with its request.
+        if (request == 0) return error.InvalidBridgePayload;
+        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        return .{ .generation = generation, .request = request };
+    }
+
+    fn beginTaskTranscript(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.TaskTranscriptRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const key = try self.requireSavedSessionKey(invocation, parsed.value.generation, parsed.value.requestId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const from = try handlers.parseWireId(parsed.value.fromIndex);
+        const to: ?u64 = if (parsed.value.toIndex) |raw| try handlers.parseWireId(raw) else null;
+        const before: ?u64 = if (parsed.value.before) |raw| try handlers.parseWireId(raw) else null;
+        if (parsed.value.limit == 0) return error.InvalidBridgePayload;
+        if (to) |end| if (end <= from) return error.InvalidBridgePayload;
+        if (before) |end| if (end <= from) return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const id = self.reserveSavedSession(responder, invocation.request.id, key.generation, key.request, invocation.source.window_id) orelse
+            return self.respondSavedSession(responder, invocation.request.id, key.generation, key.request, "busy", "");
+        self.admitSavedSession(id, control.beginTranscriptRead(id, task_id, from, to, before, parsed.value.limit));
+    }
+
+    fn beginSavedSessionList(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.SavedSessionListRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const key = try self.requireSavedSessionKey(invocation, parsed.value.generation, parsed.value.requestId);
+        const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
+        const workspace_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
+        if (workspace_id == 0 or workspace_epoch == 0) return error.InvalidBridgeId;
+        const control = try self.requireProductControl();
+        const id = self.reserveSavedSession(responder, invocation.request.id, key.generation, key.request, invocation.source.window_id) orelse
+            return self.respondSavedSession(responder, invocation.request.id, key.generation, key.request, "busy", "");
+        self.admitSavedSession(id, control.beginSavedSessionList(id, workspace_id, workspace_epoch));
+    }
+
+    /// Asks the user for the file, then has it imported. The path stays in
+    /// the Host: the Renderer names a source and gets a saved session back.
+    fn beginSavedSessionImport(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var parsed = try handlers.parsePayload(handlers.SavedSessionImportRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const key = try self.requireSavedSessionKey(invocation, parsed.value.generation, parsed.value.requestId);
+        const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
+        const workspace_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
+        if (workspace_id == 0 or workspace_epoch == 0) return error.InvalidBridgeId;
+        const source = product_control.SavedSessionSource.named(parsed.value.source) orelse return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        // Refused before the dialog, not after the user has chosen a file.
+        if (!control.savedSessionWorkspaceAvailable(workspace_id, workspace_epoch))
+            return self.respondSavedSession(responder, invocation.request.id, key.generation, key.request, "workspace_unavailable", "");
+        var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try self.beginDialog(invocation, responder, .{ .session_import = .{
+            .request = key.request,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .source = source,
+        } }, .{ .open = .{
+            .title = "Choose a session file",
+            .default_path = control.savedSessionSourceDirectory(&directory, source) orelse "",
+        } });
+    }
+
+    fn reserveSavedSession(self: *Dispatcher, responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, generation: u64, request: u64, window_id: native_sdk.platform.WindowId) ?u64 {
+        if (self.next_saved_session_completion_id == std.math.maxInt(u64)) return null;
+        for (&self.saved_session_in_flight) |*slot| {
+            if (slot.active) continue;
+            const id = self.next_saved_session_completion_id;
+            self.next_saved_session_completion_id += 1;
+            slot.* = .{ .active = true, .completion_id = id, .generation = generation, .request = request, .window_id = window_id, .responder = responder, .request_id_len = request_id.len };
+            @memcpy(slot.request_id_storage[0..request_id.len], request_id);
+            return id;
+        }
+        return null;
+    }
+
+    fn admitSavedSession(self: *Dispatcher, id: u64, admission: product_control.SavedSessionAdmission) void {
+        switch (admission) {
+            .queued => {},
+            .immediate => |state| self.completeSavedSession(.{ .completion_id = id, .state = state, .json = "" }),
+        }
+    }
+
+    pub fn savedSessionSink(self: *Dispatcher) product_control.SavedSessionSink {
+        return .{ .context = self, .complete_fn = completeSavedSessionFromSink };
+    }
+
+    fn completeSavedSessionFromSink(context: *anyopaque, result: product_control.SavedSessionResult) void {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        self.completeSavedSession(result);
+    }
+
+    fn completeSavedSession(self: *Dispatcher, result: product_control.SavedSessionResult) void {
+        for (&self.saved_session_in_flight) |*slot| {
+            if (!slot.active or slot.completion_id != result.completion_id) continue;
+            const pending = slot.*;
+            slot.* = .{};
+            // An answer for a connection that is gone has no reader.
+            const connected = if (self.delivery.validateConnection(pending.generation, pending.window_id)) |_| true else |_| false;
+            const state = if (connected) result.state else .failed;
+            self.respondSavedSession(pending.responder, pending.request_id_storage[0..pending.request_id_len], pending.generation, pending.request, @tagName(state), if (state == .ready) result.json else "");
+            return;
+        }
+    }
+
+    pub fn settleSavedSessionsForShutdown(self: *Dispatcher) void {
+        for (&self.saved_session_in_flight) |*slot| {
+            if (!slot.active) continue;
+            const pending = slot.*;
+            slot.* = .{};
+            self.respondSavedSession(pending.responder, pending.request_id_storage[0..pending.request_id_len], pending.generation, pending.request, "failed", "");
+        }
+    }
+
+    /// One request, one answer: `result` is Product's JSON object when the
+    /// state is `ready`, and null otherwise.
+    fn respondSavedSession(self: *Dispatcher, responder: native_sdk.bridge.AsyncResponder, id: []const u8, generation: u64, request: u64, state: []const u8, result: []const u8) void {
+        var head: [160]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&head, "{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"{s}\",\"result\":", .{ generation, request, state }) catch unreachable;
+        if (result.len == 0) {
+            var buffer: [176]u8 = undefined;
+            const response = std.fmt.bufPrint(&buffer, "{s}null}}", .{prefix}) catch unreachable;
+            responder.success(id, response) catch {};
+            return;
+        }
+        // Product bounds its JSON below one Bridge result; the envelope fits
+        // in what is left.
+        const buffer = self.allocator.alloc(u8, prefix.len + result.len + 1) catch {
+            var failed: [176]u8 = undefined;
+            const response = std.fmt.bufPrint(&failed, "{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"failed\",\"result\":null}}", .{ generation, request }) catch unreachable;
+            responder.success(id, response) catch {};
+            return;
+        };
+        defer self.allocator.free(buffer);
+        @memcpy(buffer[0..prefix.len], prefix);
+        @memcpy(buffer[prefix.len..][0..result.len], result);
+        buffer[buffer.len - 1] = '}';
+        responder.success(id, buffer) catch {};
     }
 
     fn previewFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -3859,7 +4035,9 @@ pub const Dispatcher = struct {
         const entry = try self.reserveDialog(invocation, responder, continuation);
         errdefer entry.active = false;
         self.dialog_completion = .{ .context = self, .result_fn = dialogResult };
-        if (self.automation.active() and (continuation == .workspace or continuation == .attachments)) {
+        // Automation has no dialog to answer; the file a session is imported
+        // from is the one it would attach.
+        if (self.automation.active() and (continuation == .workspace or continuation == .attachments or continuation == .session_import)) {
             const path = if (continuation == .workspace) self.automation.workspaceRoot() orelse return error.AutomationWorkspaceUnavailable else self.automation.attachmentPaths() orelse return error.AutomationAttachmentUnavailable;
             const count = if (continuation == .workspace) 1 else countAutomationAttachmentPaths(path) orelse return error.InvalidBridgePayload;
             dialogResult(self, entry.id, .{ .files = .{ .paths = path, .count = count } });
@@ -3977,6 +4155,22 @@ pub const Dispatcher = struct {
                 break :skill try encodeSkillExportResult(&output, true, exported.fileName(), null);
             },
             .mcp_approval => return error.InvalidDialogResult,
+            .session_import => |import| {
+                entry.active = false;
+                const request_id = owned.request[0..owned.request_len];
+                if (cancelled) {
+                    self.respondSavedSession(owned.responder, request_id, owned.generation, import.request, "cancelled", "");
+                    return;
+                }
+                if (selected.count != 1) return error.InvalidBridgePayload;
+                const control = try self.requireProductControl();
+                const completion = self.reserveSavedSession(owned.responder, request_id, owned.generation, import.request, owned.window) orelse {
+                    self.respondSavedSession(owned.responder, request_id, owned.generation, import.request, "busy", "");
+                    return;
+                };
+                self.admitSavedSession(completion, control.beginSavedSessionImport(completion, import.workspace_id, import.workspace_epoch, import.source, selected.paths));
+                return;
+            },
             .attachments => {
                 entry.active = false;
                 if (cancelled) {
@@ -4324,8 +4518,14 @@ pub const Dispatcher = struct {
         if (project_id == 0) return error.InvalidBridgeId;
         if (parsed.value.workspace.ensureProjectEntry and project_id != null)
             return error.InvalidBridgePayload;
+        if (parsed.value.savedSession != null and parsed.value.handoff != null) return error.InvalidBridgePayload;
         var existing = false;
-        const creation = if (parsed.value.handoff) |request| block: {
+        const creation = if (parsed.value.savedSession) |saved| block: {
+            const session_id = product_control.SavedSessionId.parse(saved.sessionId) orelse return error.InvalidBridgePayload;
+            const result = workbench.createSavedSessionTask(session_id, saved.title, workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, approval_mode) catch |err| break :block @as(product_control.Error!u64, err);
+            existing = result.existing;
+            break :block @as(product_control.Error!u64, result.id);
+        } else if (parsed.value.handoff) |request| block: {
             try handlers.validateInputOperationId(request.operationId.value);
             const result = workbench.createHandoffTask(request.source.source(), request.storeId.value, request.operationId.value, workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, approval_mode) catch |err| break :block @as(product_control.Error!u64, err);
             existing = result.existing;
@@ -6681,6 +6881,10 @@ fn taskCreateRejection(err: anyerror) ?[]const u8 {
         error.StaleCatalog => "stale_catalog",
         error.TaskCapacity, error.ProjectionCapacity => "capacity_reached",
         error.ExecutorShuttingDown => "shutting_down",
+        error.SavedSessionNotFound => "saved_session_not_found",
+        // Another live Session holds it, which only a Task being closed does.
+        error.LogicalSessionConflict => "saved_session_in_use",
+        error.SavedSessionStoreUnavailable => "saved_session_unavailable",
         else => null,
     };
 }
@@ -8790,6 +8994,230 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     const reset_view = workbench.automaticWorkspaceRootConfiguration();
     try std.testing.expectEqualStrings(default_root, reset_view.canonical_root.?);
     try std.testing.expectEqual(product_control.AutomaticWorkspaceRootConfigurationMode.system_default, reset_view.mode.?);
+}
+
+test "saved sessions cross the Bridge as a listing, an import dialog and a transcript page" {
+    const fixture = @import("lifecycle_fixture");
+    const Harness = struct {
+        selected_path: []const u8,
+        expected_default_path: []const u8,
+        cancel_next: bool = false,
+        workbench: ?*product_control.Runtime = null,
+        dispatcher: ?*Dispatcher = null,
+        completion: ?*const Dialog.Completion = null,
+        token: u64 = 0,
+        dialogs: usize = 0,
+
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn startTimer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancelTimer(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn request(context: ?*anyopaque, token: u64, _: u64, options: Dialog.Options, completion: *const Dialog.Completion) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            // One file, and the dialog starts where the source keeps them.
+            try std.testing.expect(!options.open.allow_directories);
+            try std.testing.expect(!options.open.allow_multiple);
+            try std.testing.expectEqualStrings(self.expected_default_path, options.open.default_path);
+            self.completion = completion;
+            self.token = token;
+            self.dialogs += 1;
+            return token;
+        }
+        /// Answers the dialog a request opened, then lets Product answer.
+        fn finish(self: *@This()) void {
+            if (self.completion) |completion| {
+                self.completion = null;
+                const cancelled = self.cancel_next;
+                self.cancel_next = false;
+                completion.result_fn(completion.context, self.token, if (cancelled) .cancelled else .{ .files = .{ .paths = self.selected_path, .count = 1 } });
+            }
+            const workbench = self.workbench orelse return;
+            for (0..10_000) |_| {
+                workbench.drainSavedSessionCompletions(self.dispatcher.?.savedSessionSink());
+                if (!workbench.hasActiveSavedSessionRequests()) return;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+        fn canonicalizeDirectory(_: ?*anyopaque, path: []const u8, output: []u8) anyerror![]const u8 {
+            @memcpy(output[0..path.len], path);
+            return output[0..path.len];
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn onMainThread(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try home_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const codex_sessions = try std.fs.path.join(std.testing.allocator, &.{ home, ".codex", "sessions" });
+    defer std.testing.allocator.free(codex_sessions);
+    const session_file = try std.fs.path.join(std.testing.allocator, &.{ codex_sessions, "rollout.jsonl" });
+    defer std.testing.allocator.free(session_file);
+
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+    var configuration = fixture.productControlConfiguration();
+    configuration.new_task_conversation = .saved_session;
+    configuration.directories.canonical_user_home = home;
+    var workbench = try product_control.Runtime.init(
+        std.testing.allocator,
+        std.testing.io,
+        runtime.runtimePort(),
+        .{ .max_tasks = 1, .max_runs_per_task = 1 },
+        configuration,
+    );
+    try fixture.installProductControlExecution(&workbench);
+    var harness: Harness = .{ .selected_path = session_file, .expected_default_path = codex_sessions };
+    var dispatcher = try Dispatcher.init(
+        std.testing.allocator,
+        &workbench,
+        undefined,
+        undefined,
+        .{
+            .context = &harness,
+            .wake_fn = Harness.wake,
+            .emit_fn = Harness.emit,
+            .start_timer_fn = Harness.startTimer,
+            .cancel_timer_fn = Harness.cancelTimer,
+            .request_dialog_fn = Harness.request,
+            .canonicalize_directory_fn = Harness.canonicalizeDirectory,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+            .now_fn = Harness.now,
+            .on_main_thread_fn = Harness.onMainThread,
+        },
+        .{},
+        3,
+    );
+    harness.workbench = &workbench;
+    harness.dispatcher = &dispatcher;
+    defer {
+        dispatcher.deinit();
+        workbench.shutdownExecutor();
+        runtime.shutdown() catch unreachable;
+        workbench.deinit();
+        runtime.deinit();
+    }
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    const output = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(output);
+    const connected = try DialogTestDispatch.run(
+        &harness,
+        native,
+        "{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}",
+        source,
+        output,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, connected, "\"generation\":\"1\"") != null);
+    const workspace = try workbench.openWorkspace(fixture.productControlTaskInput());
+    const epoch = workbench.workspace.facts(workspace).?.epoch;
+    var request_storage: [1024]u8 = undefined;
+
+    // A request names its connection and its own number, and nothing else.
+    for ([_][]const u8{
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.savedSessions\",\"payload\":{\"generation\":\"1\",\"requestId\":\"0\",\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\"}}",
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.savedSessions\",\"payload\":{\"generation\":\"9\",\"requestId\":\"1\",\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\"}}",
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.importSession\",\"payload\":{\"generation\":\"1\",\"requestId\":\"1\",\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\",\"source\":\"cursor\"}}",
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.importSession\",\"payload\":{\"generation\":\"1\",\"requestId\":\"1\",\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"1\",\"source\":\"codex\",\"path\":\"/tmp/leak\"}}",
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.transcript\",\"payload\":{\"generation\":\"1\",\"requestId\":\"1\",\"taskId\":\"1\",\"fromIndex\":\"4\",\"toIndex\":\"4\",\"before\":null,\"limit\":8}}",
+        "{\"id\":\"bad\",\"command\":\"metawork.tasks.transcript\",\"payload\":{\"generation\":\"1\",\"requestId\":\"1\",\"taskId\":\"1\",\"fromIndex\":\"0\",\"toIndex\":null,\"before\":null,\"limit\":0}}",
+    }) |request| {
+        const response = try DialogTestDispatch.run(&harness, native, request, source, output);
+        try std.testing.expect(std.mem.indexOf(u8, response, "handler_failed") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), harness.dialogs);
+
+    // A Workspace that changed is refused before any dialog opens.
+    const stale = try DialogTestDispatch.run(&harness, native, try std.fmt.bufPrint(
+        &request_storage,
+        "{{\"id\":\"stale\",\"command\":\"metawork.tasks.importSession\",\"payload\":{{\"generation\":\"1\",\"requestId\":\"2\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"source\":\"codex\"}}}}",
+        .{ workspace, epoch + 1 },
+    ), source, output);
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"requestId\":\"2\",\"state\":\"workspace_unavailable\",\"result\":null}", std.mem.trim(u8, resultOf(stale), " "));
+    try std.testing.expectEqual(@as(usize, 0), harness.dialogs);
+
+    // Closing the dialog imports nothing.
+    const import_request = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"id\":\"import\",\"command\":\"metawork.tasks.importSession\",\"payload\":{{\"generation\":\"1\",\"requestId\":\"3\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"source\":\"codex\"}}}}",
+        .{ workspace, epoch },
+    );
+    defer std.testing.allocator.free(import_request);
+    harness.cancel_next = true;
+    const cancelled = try DialogTestDispatch.run(&harness, native, import_request, source, output);
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"requestId\":\"3\",\"state\":\"cancelled\",\"result\":null}", resultOf(cancelled));
+    try std.testing.expectEqual(@as(usize, 0), fixture.fake_core.saved_session_imports);
+
+    // The chosen file becomes a saved session; its path never comes back.
+    const imported = try DialogTestDispatch.run(&harness, native, import_request, source, output);
+    try std.testing.expectEqualStrings(
+        "{\"generation\":\"1\",\"requestId\":\"3\",\"state\":\"ready\",\"result\":{\"session\":{\"sessionId\":\"c00000000000000000000001\",\"title\":\"imported from codex\",\"messageCount\":\"4\",\"modifiedAtUnixMs\":\"1000\",\"taskId\":null}}}",
+        resultOf(imported),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, imported, "rollout") == null);
+    try std.testing.expectEqual(@as(usize, 2), harness.dialogs);
+
+    // The Task that continues it is created by the session's id.
+    const selection = try product_control.TestSupport.fixtureModelSelection(&workbench);
+    const create_request = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"id\":\"create\",\"command\":\"metawork.tasks.create\",\"payload\":{{\"savedSession\":{{\"sessionId\":\"{s}\",\"title\":\"imported from codex\"}},\"projectId\":null,\"workspace\":{{\"kind\":\"manual\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"ensureProjectEntry\":true}},\"modelSelection\":{{\"targetModelRef\":{{\"sourceId\":\"{s}\",\"modelId\":\"{s}\"}},\"expectedSourceGeneration\":\"{d}\",\"expectedCatalogGeneration\":\"{d}\"}},\"expectedSkillCatalogRevision\":null,\"expectedSkillSelectionRevision\":null,\"approvalMode\":\"manual\"}}}}",
+        .{ "c00000000000000000000001", workspace, epoch, selection.target.source_id, selection.target.model_id, selection.expected_source_generation, selection.expected_catalog_generation },
+    );
+    defer std.testing.allocator.free(create_request);
+    const created = try DialogTestDispatch.run(&harness, native, create_request, source, output);
+    try std.testing.expect(std.mem.indexOf(u8, created, "\"accepted\":true,\"taskId\":\"1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, created, "\"existing\"") == null);
+    const again = try DialogTestDispatch.run(&harness, native, create_request, source, output);
+    try std.testing.expect(std.mem.indexOf(u8, again, "\"accepted\":true,\"taskId\":\"1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, again, "\"existing\":true") != null);
+    const malformed_request = try std.mem.replaceOwned(u8, std.testing.allocator, create_request, "c00000000000000000000001", "../../etc/passwd");
+    defer std.testing.allocator.free(malformed_request);
+    try std.testing.expect(std.mem.indexOf(u8, try DialogTestDispatch.run(&harness, native, malformed_request, source, output), "handler_failed") != null);
+
+    // The listing names the Task, and the transcript is read by index.
+    const listed = try DialogTestDispatch.run(&harness, native, try std.fmt.bufPrint(
+        &request_storage,
+        "{{\"id\":\"list\",\"command\":\"metawork.tasks.savedSessions\",\"payload\":{{\"generation\":\"1\",\"requestId\":\"4\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\"}}}}",
+        .{ workspace, workbench.workspace.facts(workspace).?.epoch },
+    ), source, output);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"requestId\":\"4\",\"state\":\"ready\",\"result\":{\"sessions\":[{\"sessionId\":\"c00000000000000000000001\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"taskId\":\"1\"}],\"truncated\":false}}") != null);
+    const page = try DialogTestDispatch.run(
+        &harness,
+        native,
+        "{\"id\":\"page\",\"command\":\"metawork.tasks.transcript\",\"payload\":{\"generation\":\"1\",\"requestId\":\"5\",\"taskId\":\"1\",\"fromIndex\":\"0\",\"toIndex\":null,\"before\":null,\"limit\":2}}",
+        source,
+        output,
+    );
+    try std.testing.expectEqualStrings(
+        "{\"generation\":\"1\",\"requestId\":\"5\",\"state\":\"ready\",\"result\":{\"total\":\"4\",\"compactBoundary\":\"0\",\"previousBefore\":\"2\",\"messages\":[" ++
+            "{\"index\":\"2\",\"role\":\"user\",\"truncated\":false,\"blocks\":[{\"kind\":\"text\",\"isError\":false,\"truncated\":false,\"name\":\"\",\"text\":\"message 2\"}]}," ++
+            "{\"index\":\"3\",\"role\":\"assistant\",\"truncated\":false,\"blocks\":[{\"kind\":\"text\",\"isError\":false,\"truncated\":false,\"name\":\"\",\"text\":\"message 3\"}]}]}}",
+        resultOf(page),
+    );
+    const unknown = try DialogTestDispatch.run(
+        &harness,
+        native,
+        "{\"id\":\"unknown\",\"command\":\"metawork.tasks.transcript\",\"payload\":{\"generation\":\"1\",\"requestId\":\"6\",\"taskId\":\"9\",\"fromIndex\":\"0\",\"toIndex\":null,\"before\":null,\"limit\":2}}",
+        source,
+        output,
+    );
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"requestId\":\"6\",\"state\":\"task_unavailable\",\"result\":null}", resultOf(unknown));
+}
+
+/// The `result` object of a successful Bridge response envelope.
+fn resultOf(response: []const u8) []const u8 {
+    const marker = "\"result\":";
+    const start = (std.mem.indexOf(u8, response, marker) orelse return response) + marker.len;
+    return response[start .. response.len - 1];
 }
 
 test "Dispatcher validates authority before domain calls and preserves committed state on response loss" {

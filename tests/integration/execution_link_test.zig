@@ -1382,6 +1382,48 @@ fn suspendProcess(id: std.process.Child.Id) !void {
     }
 }
 
+test "saved sessions are listed, imported and read by the execution process, into the caller's arena" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const source_path = try std.fs.path.join(allocator, &.{ root, "session.jsonl" });
+    defer allocator.free(source_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // No process runs yet: the first call starts one.
+    try std.testing.expect(owner.currentProcess() == null);
+    try std.testing.expectEqual(@as(usize, 0), (try port.listSavedSessions(arena, root)).sessions.len);
+    try std.testing.expect(owner.currentProcess() != null);
+
+    const imported = try port.importSavedSession(arena, root, .claude_code, source_path);
+    try std.testing.expectEqualStrings("imported from claude-code", imported.title);
+    const listed = try port.listSavedSessions(arena, root);
+    try std.testing.expectEqual(@as(usize, 1), listed.sessions.len);
+    try std.testing.expect(listed.sessions[0].session_id.eql(imported.session_id));
+    try std.testing.expectEqualStrings("session 0001", listed.sessions[0].title);
+
+    const page = try port.readSavedSession(arena, root, imported.session_id, 1, 2);
+    try std.testing.expectEqual(imported.message_count, page.total);
+    try std.testing.expectEqual(@as(usize, 2), page.messages.len);
+    try std.testing.expectEqual(agent.SavedMessageRole.assistant, page.messages[0].role);
+    try std.testing.expectEqualStrings("message 2", page.messages[1].blocks[0].text);
+
+    // A refusal comes back as the contract's own error.
+    const unknown = agent.SavedSessionId.parse("0123456789abcdef01234567").?;
+    try std.testing.expectError(error.SavedSessionNotFound, port.readSavedSession(arena, root, unknown, 0, 1));
+}
+
 test "a responsive execution process survives a two-hour jump before its next heartbeat" {
     const Clock = struct {
         var resumed: std.atomic.Value(bool) = .init(false);

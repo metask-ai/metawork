@@ -22,6 +22,7 @@ const session_wire = contract.wire;
 const model_binding = @import("agent_model_binding");
 const capabilities = contract.capabilities;
 const session_binding = @import("binding.zig");
+const session_saved = @import("saved.zig");
 const image = contract.image_generation;
 const image_tool = contract.generate_image;
 const video_tool = contract.generate_video;
@@ -115,6 +116,8 @@ pub const Runtime = struct {
     active_catalog_calls: usize = 0,
     active_catalog_leases: usize = 0,
     active_restore_calls: usize = 0,
+    /// Calls on AgentCore's saved-session store that are still inside it.
+    active_saved_calls: usize = 0,
     mcp_operation: mcp_runtime.OperationState = .{},
     mcp_registry_generation: ?u64,
     mcp_owner_id: u64,
@@ -415,6 +418,68 @@ pub const Runtime = struct {
         self.sessions_mutex.lockUncancelable(self.io);
         std.debug.assert(self.active_catalog_calls > 0);
         self.active_catalog_calls -= 1;
+        self.shutdown_condition.broadcast(self.io);
+        self.sessions_mutex.unlock(self.io);
+    }
+
+    /// The saved sessions AgentCore keeps for the Workspace at
+    /// `workspace_root`; see `SavedSessionList`. Like the two calls below it
+    /// is one synchronous AgentCore call that reads files: the caller decides
+    /// where it blocks.
+    pub fn listSavedSessions(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+    ) (Error || std.mem.Allocator.Error)!root.SavedSessionList {
+        const raw_runtime = try self.beginSavedCall();
+        defer self.finishSavedCall();
+        return session_saved.list(arena, self.api, raw_runtime, workspace_root);
+    }
+
+    /// Has AgentCore save another agent's session file as a new saved session
+    /// of the Workspace at `workspace_root`, which `SavedSession.open` then
+    /// opens. `path` is absolute; the file is only read.
+    pub fn importSavedSession(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+        source: root.SavedSessionSource,
+        path: []const u8,
+    ) (Error || std.mem.Allocator.Error)!root.SavedSessionEntry {
+        const raw_runtime = try self.beginSavedCall();
+        defer self.finishSavedCall();
+        return session_saved.importFrom(arena, self.api, raw_runtime, workspace_root, source, path);
+    }
+
+    /// Reads messages of a saved session; see `SavedSessionPage`. No Session
+    /// of this Runtime has to hold the saved session, and one may: what is
+    /// read is what AgentCore last wrote.
+    pub fn readSavedSession(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+        id: root.SavedSessionId,
+        offset: u64,
+        limit: u32,
+    ) (Error || std.mem.Allocator.Error)!root.SavedSessionPage {
+        const raw_runtime = try self.beginSavedCall();
+        defer self.finishSavedCall();
+        return session_saved.read(arena, self.api, raw_runtime, workspace_root, id, offset, limit);
+    }
+
+    fn beginSavedCall(self: *Runtime) Error!*wire.RuntimeHandle {
+        self.sessions_mutex.lockUncancelable(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        if (self.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
+        const raw_runtime = self.runtime orelse return error.RuntimeShuttingDown;
+        self.active_saved_calls += 1;
+        return raw_runtime;
+    }
+
+    fn finishSavedCall(self: *Runtime) void {
+        self.sessions_mutex.lockUncancelable(self.io);
+        std.debug.assert(self.active_saved_calls > 0);
+        self.active_saved_calls -= 1;
         self.shutdown_condition.broadcast(self.io);
         self.sessions_mutex.unlock(self.io);
     }
@@ -1499,7 +1564,7 @@ pub const Runtime = struct {
         self.last_shutdown_error = null;
         self.shutting_down.store(true, .release);
         while (self.active_catalog_calls != 0 or self.mcp_operation.busy() or
-            self.active_restore_calls != 0)
+            self.active_restore_calls != 0 or self.active_saved_calls != 0)
             self.shutdown_condition.waitUncancelable(
                 self.io,
                 &self.sessions_mutex,
@@ -1631,6 +1696,7 @@ pub const Runtime = struct {
         std.debug.assert(self.active_catalog_leases == 0);
         std.debug.assert(!self.mcp_operation.busy());
         std.debug.assert(self.active_restore_calls == 0);
+        std.debug.assert(self.active_saved_calls == 0);
         for (self.session_reservations) |reserved| std.debug.assert(!reserved);
         for (self.sessions) |entry| {
             if (entry) |session| {

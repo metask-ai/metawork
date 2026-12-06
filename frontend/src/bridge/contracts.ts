@@ -9,6 +9,7 @@ import {
   type InboxSendResultWire,
   type InboxPeopleWire,
 } from "./generated-wire.ts";
+import type { TranscriptSegment } from "./saved-sessions.ts";
 export type UpdateView = UpdateViewWire;
 /** The MetaTeam inbox: connection state, unread facts and conversations. */
 export type InboxView = InboxViewWire;
@@ -1495,6 +1496,11 @@ export const modelInputBlockers = [
 
 export type TaskView = {
   conversationOutputs?: (DeliveredOutputView & { runId: string })[];
+  /**
+   * Present exactly on a Task whose Conversation is an AgentCore saved
+   * session: where the session holds messages no Run of the Task produced.
+   */
+  transcriptSegments?: TranscriptSegment[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
@@ -2352,6 +2358,9 @@ export type HandoffSessions = {
 };
 
 export type TaskCreateReason =
+  | "saved_session_not_found"
+  | "saved_session_in_use"
+  | "saved_session_unavailable"
   | "handoff_changed"
   | "history_unavailable"
   | "project_unavailable"

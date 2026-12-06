@@ -49,7 +49,10 @@ import { runMemoryGrowthVertical } from "./memory-growth-vertical.mjs";
 import { runExecutionLinkVertical } from "./execution-link-vertical.mjs";
 import { runTaskProjectMembershipVertical } from "./task-project-membership-vertical.mjs";
 import { runTaskArchiveVertical } from "./task-archive-vertical.mjs";
-import { runSavedSessionVertical } from "./saved-session-vertical.mjs";
+import {
+  runSavedSessionVertical,
+  writeImportedSessionFiles,
+} from "./saved-session-vertical.mjs";
 import { runModelSwitchVertical } from "./agentcore-model-switch-vertical.mjs";
 import { runModelErrorVertical } from "./agentcore-model-error-vertical.mjs";
 import { runMcpLifecycleVertical } from "./mcp-lifecycle-vertical.mjs";
@@ -517,6 +520,12 @@ const projectMembershipOnly =
   process.env.METAWORK_PROJECT_MEMBERSHIP_ONLY === "1";
 const taskArchiveOnly = process.env.METAWORK_TASK_ARCHIVE_ONLY === "1";
 const savedSessionOnly = process.env.METAWORK_SAVED_SESSION_ONLY === "1";
+// The saved-session scope imports a session file: the file dialog of an
+// automation build then answers with that one file, not the attachments.
+const importedSessionFiles = savedSessionOnly
+  ? await writeImportedSessionFiles(fixtureRoot)
+  : null;
+let importedSessionFile = importedSessionFiles?.claudeCode ?? null;
 const memoryGrowthOnly = process.env.METAWORK_MEMORY_GROWTH_ONLY === "1";
 const executionLinkOnly = process.env.METAWORK_EXECUTION_LINK_ONLY === "1";
 const activeInputOnly = process.env.METAWORK_ACTIVE_INPUT_ONLY === "1";
@@ -1214,12 +1223,18 @@ desktopVertical: try {
         ? path.resolve(process.env.METACODES_BIN)
         : null,
     });
+    // The file dialog of this launch answers with the Claude Code session.
+    await audit.importSession("claude-code");
     await stopApplication("Saved session cold restart");
     await audit.continueInCli();
     await rm(automationDir, { recursive: true, force: true });
+    // And the dialog of the next launch with the Codex one.
+    importedSessionFile = importedSessionFiles.codex;
     startApplication();
     await waitForBridge();
     await audit.verifyRestart();
+    await audit.importSession("codex");
+    await audit.openCliSession();
     await writeFile(
       join(root, ".zig-cache/saved-session-vertical-evidence.json"),
       JSON.stringify(
@@ -1228,6 +1243,41 @@ desktopVertical: try {
         2,
       ),
     );
+    if (process.env.METAWORK_SAVED_SESSION_UI_HOLD === "1") {
+      const releaseFile = join(root, ".zig-cache/saved-session-ui-release");
+      await rm(releaseFile, { force: true });
+      await writeFile(
+        join(root, ".zig-cache/saved-session-vertical-session.json"),
+        JSON.stringify(
+          {
+            pid: app.pid,
+            binary,
+            appCwd,
+            automationDir,
+            workspaceRoot: canonicalWorkspace,
+            workspaceId,
+            tasks: audit.evidence.tasks,
+          },
+          null,
+          2,
+        ),
+      );
+      process.stdout.write(
+        "Saved session host vertical passed; isolated App awaits UI verification.\n",
+      );
+      await poll(
+        async () => {
+          try {
+            await readFile(releaseFile);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        1_800_000,
+        "Saved session UI verification release",
+      );
+    }
     await stopApplication("Saved session verification complete");
     process.stdout.write(
       `Saved session desktop Host vertical passed: ${audit.evidence.cases.join("; ")}.\n`,
@@ -2929,6 +2979,9 @@ function startApplication({ installProvider = true } = {}) {
         attachmentJpegPath,
         attachmentLogPath,
       ].join("\n"),
+      ...(importedSessionFile === null
+        ? {}
+        : { METAWORK_AUTOMATION_ATTACHMENTS: importedSessionFile }),
       METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: installProvider
         ? baseUrl
         : undefined,

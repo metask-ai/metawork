@@ -2586,5 +2586,51 @@ export const enUS = {
   "notification.run.completed": "Task finished",
   "notification.run.failed": "Task failed",
   "notification.run.needs_approval": "Task is waiting for your approval",
+  "mutation.reason.saved_session_not_found":
+    "That conversation is no longer saved in this project folder. Refresh the list and choose again.",
+  "mutation.reason.saved_session_in_use":
+    "That conversation is still being closed by another task. Please retry shortly.",
+  "mutation.reason.saved_session_unavailable":
+    "Saved conversations are unavailable right now. Restart MetaWork and try again.",
+  "saved_session.continue_from": "Continue from",
+  "saved_session.open_cli": "A CLI conversation",
+  "saved_session.open_cli_body":
+    "Conversations MetaCodes CLI saved in “{project}”. Opening one creates a task that continues it.",
+  "saved_session.import": "Import a conversation",
+  "saved_session.importing": "Importing…",
+  "saved_session.needs_project":
+    "Choose a project folder first: conversations are saved per folder.",
+  "saved_session.none":
+    "No saved conversations in this project folder yet. Conversations from MetaCodes CLI appear here after their first reply.",
+  "saved_session.untitled": "Untitled conversation",
+  "saved_session.message_count": "{count} messages",
+  "saved_session.already_task": "Already a task",
+  "saved_session.list_truncated":
+    "Only the most recent conversations are listed.",
+  "saved_session.source.claude_code": "From Claude Code…",
+  "saved_session.source.codex": "From Codex…",
+  "saved_session.source.workbuddy": "From WorkBuddy / CodeBuddy Code…",
+  "saved_session.source.dsh": "From DSH…",
+  "saved_session.failure.source_rejected":
+    "That file does not hold a conversation from the chosen app, or it is too large to import.",
+  "saved_session.failure.source_unreadable":
+    "MetaWork could not read that file.",
+  "saved_session.failure.workspace_unavailable":
+    "That project folder is no longer available. Choose it again and retry.",
+  "saved_session.failure.busy":
+    "MetaWork is busy with other conversations. Please retry shortly.",
+  "saved_session.failure.unavailable":
+    "Saved conversations are unavailable right now. Please retry.",
+  "transcript.caption":
+    "From the saved conversation: imported history, or turns made in MetaCodes CLI",
+  "transcript.load_earlier": "Show earlier messages",
+  "transcript.unavailable": "These messages could not be loaded.",
+  "transcript.retry": "Retry",
+  "transcript.truncated": "Shortened: the full content is too long to show.",
+  "transcript.image": "Image",
+  "transcript.tool": "a tool",
+  "transcript.tool_call": "Called {name}",
+  "transcript.tool_result": "Tool result",
+  "transcript.tool_result_failed": "Tool result (failed)",
 } as const;
 export type MessageId = keyof typeof enUS;

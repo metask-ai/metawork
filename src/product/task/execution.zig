@@ -935,7 +935,7 @@ fn confirmSavedSession(
         return true;
     }
     const started = std.Io.Timestamp.now(resources.io, .awake);
-    access.confirmSavedSession(saved_session_id) catch |err| {
+    const message_count = access.confirmSavedSession(saved_session_id) catch |err| {
         postprocess.session_disposition = switch (access.sessionState()) {
             .poisoned => .poisoned,
             .closing, .closed => .closing,
@@ -964,6 +964,7 @@ fn confirmSavedSession(
             },
             .binding_epoch = context.binding_epoch,
         },
+        message_count,
     ) catch {
         publishCheckpointFailure(postprocess, .resource_limit);
         return true;

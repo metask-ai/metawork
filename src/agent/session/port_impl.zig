@@ -426,6 +426,21 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             return runtimeOf(context).releaseSkillCatalog(lease);
         }
     }.call,
+    .list_saved_sessions = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, workspace_root: []const u8) (surface.Error || std.mem.Allocator.Error)!surface.SavedSessionList {
+            return runtimeOf(context).listSavedSessions(arena, workspace_root);
+        }
+    }.call,
+    .import_saved_session = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, workspace_root: []const u8, source: surface.SavedSessionSource, path: []const u8) (surface.Error || std.mem.Allocator.Error)!surface.SavedSessionEntry {
+            return runtimeOf(context).importSavedSession(arena, workspace_root, source, path);
+        }
+    }.call,
+    .read_saved_session = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, workspace_root: []const u8, id: surface.SavedSessionId, offset: u64, limit: u32) (surface.Error || std.mem.Allocator.Error)!surface.SavedSessionPage {
+            return runtimeOf(context).readSavedSession(arena, workspace_root, id, offset, limit);
+        }
+    }.call,
     .narrow_skill_restore_inputs = struct {
         fn call(
             context: ?*anyopaque,

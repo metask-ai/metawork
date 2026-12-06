@@ -2267,4 +2267,45 @@ export const zhCN: Record<MessageId, string> = {
   "notification.run.completed": "任务已完成",
   "notification.run.failed": "任务失败",
   "notification.run.needs_approval": "任务正在等待你的确认",
+  "mutation.reason.saved_session_not_found":
+    "这个项目文件夹里已经没有这段会话，请刷新列表后重新选择。",
+  "mutation.reason.saved_session_in_use":
+    "另一个任务还在关闭这段会话，请稍后重试。",
+  "mutation.reason.saved_session_unavailable":
+    "暂时无法使用已保存的会话，请重启 MetaWork 后重试。",
+  "saved_session.continue_from": "从已有会话继续",
+  "saved_session.open_cli": "打开 CLI 会话",
+  "saved_session.open_cli_body":
+    "MetaCodes CLI 在“{project}”里保存的会话。打开后会新建一个任务接着聊。",
+  "saved_session.import": "导入会话",
+  "saved_session.importing": "正在导入…",
+  "saved_session.needs_project": "请先选择项目文件夹：会话按文件夹保存。",
+  "saved_session.none":
+    "这个项目文件夹里还没有已保存的会话。在 MetaCodes CLI 里聊过并收到第一次回复后，会话会出现在这里。",
+  "saved_session.untitled": "未命名会话",
+  "saved_session.message_count": "{count} 条消息",
+  "saved_session.already_task": "已有任务",
+  "saved_session.list_truncated": "只列出最近的会话。",
+  "saved_session.source.claude_code": "来自 Claude Code…",
+  "saved_session.source.codex": "来自 Codex…",
+  "saved_session.source.workbuddy": "来自 WorkBuddy / CodeBuddy Code…",
+  "saved_session.source.dsh": "来自 DSH…",
+  "saved_session.failure.source_rejected":
+    "这个文件不是所选应用的会话，或者太大，无法导入。",
+  "saved_session.failure.source_unreadable": "MetaWork 无法读取这个文件。",
+  "saved_session.failure.workspace_unavailable":
+    "这个项目文件夹已不可用，请重新选择后重试。",
+  "saved_session.failure.busy": "MetaWork 正在处理其他会话，请稍后重试。",
+  "saved_session.failure.unavailable": "暂时无法读取已保存的会话，请重试。",
+  "transcript.caption":
+    "来自已保存的会话：导入的历史，或在 MetaCodes CLI 里的对话",
+  "transcript.load_earlier": "显示更早的消息",
+  "transcript.unavailable": "这些消息没有加载出来。",
+  "transcript.retry": "重试",
+  "transcript.truncated": "内容过长，仅显示一部分。",
+  "transcript.image": "图片",
+  "transcript.tool": "工具",
+  "transcript.tool_call": "调用了 {name}",
+  "transcript.tool_result": "工具结果",
+  "transcript.tool_result_failed": "工具结果（失败）",
 };

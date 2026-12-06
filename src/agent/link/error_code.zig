@@ -109,6 +109,9 @@ pub const entries = [_]Entry{
     .{ .name = "SavedSessionNotFound", .code = 76 },
     .{ .name = "SavedSessionStoreUnavailable", .code = 77 },
     .{ .name = "SavedSessionStateUnavailable", .code = 78 },
+    .{ .name = "SavedSessionSourceRejected", .code = 79 },
+    .{ .name = "SavedSessionSourceUnreadable", .code = 80 },
+    .{ .name = "SavedSessionCallFailed", .code = 81 },
 };
 
 /// The error set every link call can produce: the contract set plus the

@@ -45,6 +45,15 @@ pub const ConversationBounds = surface.ConversationBounds;
 pub const SavedSession = surface.SavedSession;
 pub const SavedSessionId = surface.SavedSessionId;
 pub const SavedSessionState = surface.SavedSessionState;
+pub const SavedSessionSource = surface.SavedSessionSource;
+pub const SavedSessionEntry = surface.SavedSessionEntry;
+pub const SavedSessionList = surface.SavedSessionList;
+pub const SavedSessionPage = surface.SavedSessionPage;
+pub const SavedMessage = surface.SavedMessage;
+pub const SavedBlock = surface.SavedBlock;
+pub const SavedBlockKind = surface.SavedBlockKind;
+pub const SavedMessageRole = surface.SavedMessageRole;
+pub const max_saved_page_messages = surface.max_saved_page_messages;
 pub const RewindRefusal = surface.RewindRefusal;
 pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
@@ -4429,6 +4438,7 @@ test {
     _ = session_binding;
     _ = session_runtime;
     _ = session_prompt;
+    _ = session_saved;
     _ = session_guidance;
 }
 

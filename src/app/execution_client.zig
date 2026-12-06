@@ -1933,6 +1933,93 @@ fn runtimeRestoreAdmission(context: ?*anyopaque, releasing_route_id: ?u64) port.
     };
 }
 
+// Saved sessions are files of the state root every process of this user
+// shares, so nothing of them is held here: each call is answered by whichever
+// execution process there is, starting one when there is none. A reply's
+// bytes live only for the call, so what it names is copied into the caller's
+// arena.
+
+fn runtimeListSavedSessions(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+) Allocating!surface.SavedSessionList {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .list_saved_sessions, 0, .{ .workspace_root = workspace_root }) orelse
+        return error.DependencyUnreachable;
+    defer reply.deinit();
+    const listed = switch (reply.answer) {
+        .err => |err| return narrow(Allocating, err),
+        .ok => |value| value,
+    };
+    const sessions = try arena.alloc(surface.SavedSessionEntry, listed.sessions.len);
+    for (listed.sessions, sessions) |entry, *target| target.* = try ownSavedSessionEntry(arena, entry);
+    return .{ .sessions = sessions, .truncated = listed.truncated };
+}
+
+fn runtimeImportSavedSession(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+    source: surface.SavedSessionSource,
+    path: []const u8,
+) Allocating!surface.SavedSessionEntry {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .import_saved_session, 0, .{
+        .workspace_root = workspace_root,
+        .source = source,
+        .path = path,
+    }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    return switch (reply.answer) {
+        .err => |err| narrow(Allocating, err),
+        .ok => |value| ownSavedSessionEntry(arena, value),
+    };
+}
+
+fn runtimeReadSavedSession(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+    id: surface.SavedSessionId,
+    offset: u64,
+    limit: u32,
+) Allocating!surface.SavedSessionPage {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .read_saved_session, 0, .{
+        .workspace_root = workspace_root,
+        .session_id = id,
+        .offset = offset,
+        .limit = limit,
+    }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    const page = switch (reply.answer) {
+        .err => |err| return narrow(Allocating, err),
+        .ok => |value| value,
+    };
+    const messages = try arena.alloc(surface.SavedMessage, page.messages.len);
+    for (page.messages, messages) |message, *target| {
+        const blocks = try arena.alloc(surface.SavedBlock, message.blocks.len);
+        for (message.blocks, blocks) |block, *owned| {
+            owned.* = block;
+            owned.text = try arena.dupe(u8, block.text);
+            owned.name = try arena.dupe(u8, block.name);
+        }
+        target.* = message;
+        target.blocks = blocks;
+    }
+    return .{ .total = page.total, .compact_boundary = page.compact_boundary, .messages = messages };
+}
+
+fn ownSavedSessionEntry(arena: std.mem.Allocator, entry: surface.SavedSessionEntry) std.mem.Allocator.Error!surface.SavedSessionEntry {
+    var owned = entry;
+    owned.title = try arena.dupe(u8, entry.title);
+    return owned;
+}
+
 // ---------------------------------------------------------------------------
 // MCP
 // ---------------------------------------------------------------------------
@@ -2355,6 +2442,9 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .probe_mcp = runtimeProbeMcp,
     .query_skill_catalog = runtimeQuerySkillCatalog,
     .release_skill_catalog = runtimeReleaseSkillCatalog,
+    .list_saved_sessions = runtimeListSavedSessions,
+    .import_saved_session = runtimeImportSavedSession,
+    .read_saved_session = runtimeReadSavedSession,
     .narrow_skill_restore_inputs = runtimeNarrowSkillRestoreInputs,
     .clone_skill_restore_inputs = runtimeCloneSkillRestoreInputs,
     .borrow_skill_restore_inputs = runtimeBorrowSkillRestoreInputs,

@@ -9,6 +9,8 @@
 ### Added
 
 - 新建 Task 的对话保存为 AgentCore 已保存会话，与 MetaCodes CLI 的会话是同一种记录：CLI 在同一目录可以用 `metacodes --resume <id>` 接着聊，MetaWork 重启后从这份会话恢复，不再导出 checkpoint。此前创建的 Task 继续按 checkpoint 恢复，不迁移。历史库迁移 19 给 Task 记录会话 id，并允许恢复点记录不带 checkpoint 文件。
+- New task 页面可以从已有会话继续：「打开 CLI 会话」列出所选项目文件夹下已保存的会话并打开为 Task；「导入会话」把 Claude Code、Codex、WorkBuddy/CodeBuddy Code 或 DSH 的会话文件导入该文件夹后打开为 Task。一段会话只对应一个 Task。
+- 保存为已保存会话的 Task 显示会话里不由自己的 Run 产生的消息：导入或打开时已有的历史，以及 MetaCodes CLI 用 `--resume` 追加的轮次，按它们在对话中的位置只读显示。历史库迁移 20 给 Run 记录它在对话中占据的末尾位置。
 
 ## [0.3.4] - 2026-12-06
 

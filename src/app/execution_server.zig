@@ -752,6 +752,9 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             const outcome = runtime.probeMcp(&input) catch |err| return replyError(self, err);
             return replyActivation(self, method, outcome, arena);
         },
+        .list_saved_sessions => return reply(self, method, runtime.listSavedSessions(arena, request.workspace_root)),
+        .import_saved_session => return reply(self, method, runtime.importSavedSession(arena, request.workspace_root, request.source, request.path)),
+        .read_saved_session => return reply(self, method, runtime.readSavedSession(arena, request.workspace_root, request.session_id, request.offset, request.limit)),
         else => comptime unreachable,
     }
 }
@@ -1015,6 +1018,9 @@ fn answerSession(
         .probe_mcp,
         .query_skill_catalog,
         .release_skill_catalog,
+        .list_saved_sessions,
+        .import_saved_session,
+        .read_saved_session,
         => comptime unreachable,
     };
 }

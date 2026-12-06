@@ -805,6 +805,7 @@ const App = struct {
                 control.drainFileChangeCompletions(dispatcher.fileChangeDiffSink());
                 dispatcher.settleAttachmentStagingForShutdown();
                 dispatcher.settleFilePreviewsForShutdown();
+                dispatcher.settleSavedSessionsForShutdown();
                 dispatcher.settleFileActionsForShutdown();
                 dispatcher.settleFileChangeDiffsForShutdown();
             }
@@ -940,6 +941,9 @@ const App = struct {
                         );
                         control.drainFileChangeCompletions(
                             dispatcher.fileChangeDiffSink(),
+                        );
+                        control.drainSavedSessionCompletions(
+                            dispatcher.savedSessionSink(),
                         );
                     };
                 if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null) {

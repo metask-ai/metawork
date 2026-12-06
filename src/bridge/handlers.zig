@@ -512,6 +512,9 @@ pub const HandoffReference = struct {
 
 pub const TaskCreate = struct {
     handoff: ?struct { source: HandoffReference, operationId: WireText, storeId: WireText } = null,
+    /// The existing AgentCore saved session the Task continues, and the name
+    /// the Renderer was shown for it.
+    savedSession: ?struct { sessionId: []const u8, title: []const u8 } = null,
     projectId: ?[]const u8,
     workspace: TaskWorkspaceIntent,
     modelSelection: NewTaskModelSelection,
@@ -765,6 +768,31 @@ pub const RunProcessRequest = struct {
     afterOrder: []const u8,
     /// Optional end of the requested range, after `afterOrder`.
     throughOrder: ?[]const u8 = null,
+};
+/// Messages of a Task's saved session in the indexes `[fromIndex, toIndex)`
+/// below `before`, newest first; `toIndex` null is the session's end.
+pub const TaskTranscriptRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    taskId: []const u8,
+    fromIndex: []const u8,
+    toIndex: ?[]const u8,
+    before: ?[]const u8,
+    limit: u32,
+};
+pub const SavedSessionListRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    workspaceId: []const u8,
+    expectedWorkspaceEpoch: []const u8,
+};
+pub const SavedSessionImportRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    workspaceId: []const u8,
+    expectedWorkspaceEpoch: []const u8,
+    /// `claude-code`, `codex`, `workbuddy` or `dsh`.
+    source: []const u8,
 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {

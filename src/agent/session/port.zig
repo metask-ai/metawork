@@ -563,6 +563,9 @@ pub const RuntimePort = struct {
         probe_mcp: *const fn (?*anyopaque, *mcp_runtime.Input) Allocating!surface.McpActivationOutcome,
         query_skill_catalog: *const fn (?*anyopaque, catalog.Query) Allocating!catalog.Acquisition,
         release_skill_catalog: *const fn (?*anyopaque, *catalog.Lease) Error!void,
+        list_saved_sessions: *const fn (?*anyopaque, std.mem.Allocator, []const u8) Allocating!surface.SavedSessionList,
+        import_saved_session: *const fn (?*anyopaque, std.mem.Allocator, []const u8, surface.SavedSessionSource, []const u8) Allocating!surface.SavedSessionEntry,
+        read_saved_session: *const fn (?*anyopaque, std.mem.Allocator, []const u8, surface.SavedSessionId, u64, u32) Allocating!surface.SavedSessionPage,
         /// Narrows a captured restore capability; the result is a new handle
         /// the caller owns.
         narrow_skill_restore_inputs: *const fn (?*anyopaque, *SkillRestoreInputs, surface.SkillPolicyInput) Allocating!*SkillRestoreInputs,
@@ -688,6 +691,21 @@ pub const RuntimePort = struct {
                 @panic("Agent call on a Runtime port that has no Agent");
             }
         }.call,
+        .list_saved_sessions = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) Allocating!surface.SavedSessionList {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .import_saved_session = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: surface.SavedSessionSource, _: []const u8) Allocating!surface.SavedSessionEntry {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .read_saved_session = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: surface.SavedSessionId, _: u64, _: u32) Allocating!surface.SavedSessionPage {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
         .narrow_skill_restore_inputs = struct {
             fn call(_: ?*anyopaque, _: *SkillRestoreInputs, _: surface.SkillPolicyInput) Allocating!*SkillRestoreInputs {
                 @panic("Agent call on a Runtime port that has no Agent");
@@ -804,6 +822,44 @@ pub const RuntimePort = struct {
 
     pub fn releaseSkillCatalog(self: RuntimePort, lease: *catalog.Lease) Error!void {
         return self.vtable.release_skill_catalog(self.context, lease);
+    }
+
+    /// The saved sessions AgentCore keeps for the Workspace at
+    /// `workspace_root`, newest first, whoever saved them. Everything the
+    /// result points at is allocated in `arena`. Blocks on file I/O.
+    pub fn listSavedSessions(
+        self: RuntimePort,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+    ) Allocating!surface.SavedSessionList {
+        return self.vtable.list_saved_sessions(self.context, arena, workspace_root);
+    }
+
+    /// Has AgentCore save another agent's session file at the absolute
+    /// `path` as a new saved session of the Workspace at `workspace_root`.
+    /// The entry's title is allocated in `arena`. Blocks on file I/O.
+    pub fn importSavedSession(
+        self: RuntimePort,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+        source: surface.SavedSessionSource,
+        path: []const u8,
+    ) Allocating!surface.SavedSessionEntry {
+        return self.vtable.import_saved_session(self.context, arena, workspace_root, source, path);
+    }
+
+    /// Up to `limit` messages of a saved session from `offset` on, reduced
+    /// to what a reader is shown and allocated in `arena`. No Session has to
+    /// hold the saved session, and one may. Blocks on file I/O.
+    pub fn readSavedSession(
+        self: RuntimePort,
+        arena: std.mem.Allocator,
+        workspace_root: []const u8,
+        id: surface.SavedSessionId,
+        offset: u64,
+        limit: u32,
+    ) Allocating!surface.SavedSessionPage {
+        return self.vtable.read_saved_session(self.context, arena, workspace_root, id, offset, limit);
     }
 
     pub fn narrowSkillRestoreInputs(

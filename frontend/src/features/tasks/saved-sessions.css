@@ -1,0 +1,227 @@
+/* Starting a new Task from a conversation that already exists, and showing
+   the messages of a saved session that no Run of the Task produced. */
+
+.saved-session-actions {
+  display: flex;
+  margin-top: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+.saved-session-actions-label {
+  margin-right: 2px;
+}
+
+.saved-session-actions-hint,
+.saved-session-actions-notice {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--text-micro);
+}
+
+.saved-session-actions-notice {
+  color: var(--ui-content-error);
+}
+
+.saved-session-dialog {
+  width: min(36rem, calc(100vw - 2rem));
+}
+
+.saved-session-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.saved-session-status {
+  display: grid;
+  margin: 0;
+  padding: 18px 4px;
+  justify-items: start;
+  gap: 10px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+.saved-session-status p {
+  margin: 0;
+}
+
+.saved-session-list {
+  display: grid;
+  max-height: min(52vh, 420px);
+  margin: 0;
+  padding: 0;
+  gap: 2px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.saved-session-row {
+  display: flex;
+  width: 100%;
+  padding: 8px 10px;
+  align-items: center;
+  gap: 12px;
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+
+.saved-session-row:hover:not(:disabled) {
+  background: var(--ui-action-hover-surface);
+}
+
+.saved-session-row:disabled {
+  opacity: 0.55;
+}
+
+.saved-session-row-text {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.saved-session-row-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-session-row-text strong {
+  font-size: var(--text-control);
+  font-weight: 500;
+}
+
+.saved-session-row-text small,
+.saved-session-row-badge {
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+}
+
+.saved-session-row-badge {
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid var(--ui-border);
+  border-radius: 999px;
+}
+
+.saved-session-row svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--ui-content-muted);
+}
+
+.transcript-segment {
+  display: grid;
+  min-width: 0;
+  margin: 0 0 20px;
+  gap: 14px;
+}
+
+.transcript-segment-caption {
+  display: flex;
+  margin: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+}
+
+.transcript-segment-caption svg,
+.transcript-tool svg,
+.transcript-image svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.transcript-segment-notice {
+  margin: 0 0 20px;
+}
+
+.transcript-segment .transcript-segment-notice {
+  margin: 0;
+}
+
+.transcript-load-earlier {
+  justify-self: start;
+  color: var(--ui-content-muted);
+}
+
+.transcript-inline-action {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+}
+
+.transcript-activity {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.transcript-tool,
+.transcript-image {
+  display: flex;
+  min-width: 0;
+  margin: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+details.transcript-tool {
+  display: block;
+}
+
+.transcript-tool summary {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 4px;
+  align-items: center;
+  gap: 6px;
+  border-radius: 5px;
+  list-style: none;
+}
+
+.transcript-tool summary::-webkit-details-marker {
+  display: none;
+}
+
+.transcript-tool summary:hover {
+  background: var(--ui-action-hover-surface);
+}
+
+.transcript-tool[data-error] summary,
+p.transcript-tool[data-error] {
+  color: var(--ui-content-error);
+}
+
+.transcript-tool pre {
+  max-height: 260px;
+  margin: 4px 0 2px 4px;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: 7px;
+  background: var(--ui-surface-panel-2);
+  font-size: var(--text-micro);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.saved-session-actions button:disabled {
+  opacity: 0.5;
+}

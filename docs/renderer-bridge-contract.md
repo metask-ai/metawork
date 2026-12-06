@@ -181,6 +181,18 @@ Tool 另必填 `presentation` 与 `errorDetail`。`presentation` 为 null，或�
 
 非空时 Task 投影追加 `conversationOutputs`。每项为 `{ id, displayPath, sizeBytes, redacted, runId }` 加上同样可选的 `open`，由首个可见登记的 Run 提供 action scope，覆盖未加载正文的历史轮次。
 
+### 已保存会话
+
+Conversation 保存为 AgentCore 已保存会话的 Task，其投影追加 `transcriptSegments`；其余 Task 没有这个键。它是有序数组，每项 `{ beforeRunId, fromIndex, toIndex }` 表示会话中一段不由该 Task 任何 Run 产生的消息：`fromIndex`、`toIndex` 是从零计的消息下标（canonical decimal `u64` string），区间为 `[fromIndex, toIndex)`。`beforeRunId` 是其用户输入紧随该段之后的 Run，Renderer 把该段显示在这条输入之前；延伸到会话末尾的一段 `beforeRunId` 与 `toIndex` 同为 null，且只能是最后一项，其余各项二者都非 null。各段互不重叠并按下标递增。存在尚未确认进入会话的 Run 时，Host 只投影该 Run 输入之前的段，不投影末尾段，以免 Run 自己的消息被再读一次。段的内容不在 Snapshot 中，经 `metawork.tasks.transcript` 按需读取。
+
+`metawork.tasks.create` 可选 `savedSession = { sessionId, title }`，与 `handoff` 互斥：Host 以 Manual Workspace intent 创建一个续写该已保存会话的 Task。`sessionId` 是 24 位小写十六进制，其他形态按非法 payload 拒绝；`title` 是 Renderer 所见的会话标题，可用时成为 Task 标题。该会话已有 Task 时回执沿用成功形态并带 `existing: true`，不新建。预期拒绝新增 reason：`saved_session_not_found`（该目录下没有这个会话）、`saved_session_in_use`（仍被正在关闭的 Session 持有）、`saved_session_unavailable`（AgentCore 没有可用的 state root）；Automatic intent 按 `workspace_unavailable` 拒绝。
+
+已保存会话的三个读取都是异步 command。request 都带 `{ generation, requestId }`（canonical decimal `u64` string，`requestId` 非零且只用于配对响应），响应统一为 `{ generation, requestId, state, result }`：`state` 为 `ready` 时 `result` 是下述对象，否则为 null。`state` 的其余取值为 `busy`（Host 的读取通道已满，可原样重试）、`workspace_unavailable`、`task_unavailable`、`not_found`、`store_unavailable`、`source_rejected`、`source_unreadable`、`unavailable`（执行进程不可达或正在关闭）、`failed`；`metawork.tasks.importSession` 另有 `cancelled`。响应到达时发起请求的连接已不存在的，Host 以 `failed` 作答。Renderer 必须核对 `generation` 与 `requestId`，并按请求的范围校验结果。
+
+- `metawork.tasks.savedSessions`：request 追加 `{ workspaceId, expectedWorkspaceEpoch }`，只接受可用的 Manual Workspace。result 为 `{ sessions, truncated }`，`sessions` 按最近修改排序，每项 `{ sessionId, title, messageCount, modifiedAtUnixMs, taskId }`，两个数值为 decimal string，`taskId` 是已经续写该会话的 Task 或 null；有 Task 时 `title` 是该 Task 的标题。Host 最多列出 200 项，超出时 `truncated` 为 true；
+- `metawork.tasks.importSession`：request 追加 `{ workspaceId, expectedWorkspaceEpoch, source }`，`source` 为 `claude-code`、`codex`、`workbuddy` 或 `dsh`。Host 先核对 Workspace，再打开原生文件选择器；request 不接受路径，响应也不含路径。取消选择以 `cancelled` 作答。result 为 `{ session }`，形态同上且 `taskId` 为 null。该 command 的时长由用户决定，不适用 Renderer 的 command 超时；
+- `metawork.tasks.transcript`：request 追加 `{ taskId, fromIndex, toIndex, before, limit }`，读取下标在 `[fromIndex, toIndex)` 内且小于 `before` 的最新若干条消息；`toIndex` 为 null 表示读到会话末尾，`before` 为 null 表示从该范围的末端开始，`limit` 非零。result 为 `{ total, compactBoundary, previousBefore, messages }`：`messages` 按下标递增，每项 `{ index, role, truncated, blocks }`，`role` 为 `user` 或 `assistant`，`blocks` 非空，每块 `{ kind, isError, truncated, name, text }`，`kind` 为 `text`、`tool_use`、`tool_result` 或 `image`；`previousBefore` 是下一次向更早读取时的 `before`，已读到 `fromIndex` 时为 null。Host 只返回落在该 Task 当前 `transcriptSegments` 内的消息，与请求范围无关；模型思考、Host 注入的文字和图片字节不离开 Host，文字按块有界截断并以 `truncated` 标明。所有文字经与 Snapshot 相同的 credential 清洗。单页源文本预算为 256 KiB，至少发送最新一条。
+
 ### 输入、停止与上下文整理
 
 Renderer 的 Slash Resolver 只在 Composer 首 token 处理 `/` 手势。单一 Command registry 当前只由 `App` action controller 复用既有 New task 动作；Command 原文在 Renderer 消费，不产生 Run。Skill 候选来自当前 Workspace catalog projection，未选工作目录的新任务草稿使用顶层 personal catalog projection。选择后形成带稳定 identity、pinned revision 与 positional arguments 的 tagged draft，经 `tasks.sendInput` 提交。Command/Skill 同名时裸名称归 Command，Skill 使用 `/skill:name`；Renderer 不读取 Skill body、物理路径或 policy。

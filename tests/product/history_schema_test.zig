@@ -69,6 +69,7 @@ const added_columns = [_]struct { column: []const u8, version: usize }{
     .{ .column = "handoff_json", .version = 15 },
     .{ .column = "creation_receipt", .version = 15 },
     .{ .column = "saved_session_id", .version = 19 },
+    .{ .column = "conversation_end", .version = 20 },
 };
 
 /// Writes today's rows into a store migrated only through `version`, which is

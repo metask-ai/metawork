@@ -183,6 +183,8 @@ import {
 import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
+import { SavedSessionActions } from "../features/tasks/SavedSessionActions.tsx";
+import type { SavedSessionEntry } from "../bridge/saved-sessions.ts";
 import {
   TaskContent,
   createTaskReadingMemory,
@@ -642,6 +644,22 @@ export default function App() {
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
     bridgeReady,
+  );
+  // Stable for the life of the client, so a transcript segment is read once
+  // for each stretch it shows.
+  const taskTranscript = useMemo(
+    () => ({
+      read: (
+        taskId: string,
+        range: {
+          fromIndex: string;
+          toIndex: string | null;
+          before: string | null;
+        },
+        limit: number,
+      ) => client.readTaskTranscript(taskId, range, limit),
+    }),
+    [client],
   );
   // Stable for the life of the client, so the editor loads once per visit.
   const globalInstructions = useMemo(
@@ -3466,6 +3484,46 @@ export default function App() {
     pendingTaskSelection.current = null;
     setRoute("workbench");
     dispatchWorkbench({ type: "task.selected", taskId });
+  }
+  /**
+   * Opens the Task that continues a saved session, creating it in the new
+   * Task's project folder with the new Task's model and approval mode when
+   * none does yet. Resolves to why it could not.
+   */
+  async function openSavedSession(
+    session: SavedSessionEntry,
+  ): Promise<MessageId | null> {
+    if (session.taskId !== null) {
+      openTask(session.taskId);
+      return null;
+    }
+    if (!composerWorkspace || !newTaskModelState.intent)
+      return "saved_session.failure.unavailable";
+    const generation = bridgeGenerationRef.current;
+    const created = await client.createTask(
+      {
+        kind: "manual",
+        workspaceId: composerWorkspace.id,
+        expectedWorkspaceEpoch: composerWorkspace.epoch,
+        ensureProjectEntry: true,
+      },
+      newTaskModelState.intent,
+      null,
+      null,
+      newTaskApprovalMode,
+      null,
+      undefined,
+      { sessionId: session.sessionId, title: session.title },
+    );
+    if (!created.accepted) return mutationReasonMessageId(created.reason);
+    // The answer belongs to the connection that asked.
+    if (bridgeGenerationRef.current !== generation) return null;
+    setNewTaskApprovalOverride(null);
+    setNewTaskRequestedModel(null);
+    pendingTaskSelection.current = created.taskId;
+    setRoute("workbench");
+    void refreshSnapshot();
+    return null;
   }
   function openWorkbenchPage(destination: ShellRoute) {
     if (route === destination) return;
@@ -7143,12 +7201,42 @@ export default function App() {
               )
             }
             pendingContent={pendingMessages}
+            sessionActions={
+              handoff ? undefined : (
+                <SavedSessionActions
+                  workspace={
+                    draftDirectoryId && composerWorkspace
+                      ? {
+                          id: composerWorkspace.id,
+                          epoch: composerWorkspace.epoch,
+                          name:
+                            composerWorkspace.displayName ||
+                            composerWorkspace.canonicalRoot,
+                        }
+                      : null
+                  }
+                  disabled={
+                    composerLocked ||
+                    !newTaskModelState.intent ||
+                    composerWorkspace?.authorization !== "available"
+                  }
+                  list={(workspaceId, epoch) =>
+                    client.listSavedSessions(workspaceId, epoch)
+                  }
+                  importFrom={(workspaceId, epoch, source) =>
+                    client.importSavedSession(workspaceId, epoch, source)
+                  }
+                  open={openSavedSession}
+                />
+              )
+            }
             taskContent={
               <TaskContent
                 onReport={feedback.open}
                 onRunError={feedback.reportRunError}
                 key={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
                 task={activeTask}
+                transcript={taskTranscript}
                 renderRunSupplement={renderRunSupplement}
                 memory={taskReadingMemory}
                 history={{
