@@ -13,12 +13,15 @@ export function TaskWorkspace({
   composer,
   pendingContent,
   starterConfig,
+  sessionActions,
 }: {
   newTask: boolean;
   taskContent?: ReactNode;
   composer: ReactNode;
   pendingContent?: ReactNode;
   starterConfig?: CapabilityStarterProps;
+  /** Ways to start the new Task from a conversation that already exists. */
+  sessionActions?: ReactNode;
 }) {
   const { t } = useI18n();
   return (
@@ -38,6 +41,7 @@ export function TaskWorkspace({
           )}
           {newTask && pendingContent}
           {composer}
+          {newTask && sessionActions}
         </div>
       </section>
     </div>

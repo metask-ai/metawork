@@ -137,6 +137,16 @@ import {
   decodeWorkspaceOpenResult,
 } from "./decode-contracts.ts";
 import { RendererBridgeContractError } from "./contract-error.ts";
+import {
+  decodeSavedSessionImport,
+  decodeSavedSessionList,
+  decodeTranscriptPage,
+  type SavedSessionImport,
+  type SavedSessionList,
+  type SavedSessionRequestKey,
+  type SavedSessionSource,
+  type TranscriptPage,
+} from "./saved-sessions.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchWorkbenchSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
@@ -197,6 +207,7 @@ export class BridgeClient {
   private nextReceiveBatch = 1n;
   private nextFileOperation = 1n;
   private nextRunProcessRequest = 1n;
+  private nextSavedSessionRequest = 1n;
   private nextInboxRequest = 1n;
   private nextFeedbackRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
@@ -322,6 +333,7 @@ export class BridgeClient {
     this.nextReceiveBatch = 1n;
     this.nextFileOperation = 1n;
     this.nextRunProcessRequest = 1n;
+    this.nextSavedSessionRequest = 1n;
     return result.generation;
   }
   async disconnect(generation: string) {
@@ -1405,6 +1417,76 @@ export class BridgeClient {
     );
   }
 
+  private savedSessionRequest(): SavedSessionRequestKey {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextSavedSessionRequest > 18446744073709551615n)
+      throw new Error("Saved session request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextSavedSessionRequest++),
+    };
+  }
+  /**
+   * The saved sessions AgentCore keeps for a project directory: what the
+   * MetaCodes CLI saved there, what was imported, and this application's own.
+   */
+  async listSavedSessions(
+    workspaceId: string,
+    expectedWorkspaceEpoch: string,
+  ): Promise<SavedSessionList> {
+    const key = this.savedSessionRequest();
+    return decodeSavedSessionList(
+      await this.invoke(commands.listSavedSessions, {
+        ...key,
+        workspaceId,
+        expectedWorkspaceEpoch,
+      }),
+      key,
+    );
+  }
+  /**
+   * Has the user pick another agent's session file and the Host import it
+   * into the project directory. The file's path stays in the Host.
+   */
+  async importSavedSession(
+    workspaceId: string,
+    expectedWorkspaceEpoch: string,
+    source: SavedSessionSource,
+  ): Promise<SavedSessionImport> {
+    const key = this.savedSessionRequest();
+    // A native file dialog lasts as long as the user takes; see chooseWorkspace.
+    return decodeSavedSessionImport(
+      await this.bridge().invoke(commands.importSavedSession, {
+        ...key,
+        workspaceId,
+        expectedWorkspaceEpoch,
+        source,
+      }),
+      key,
+    );
+  }
+  /**
+   * The newest messages of a Task's transcript segment below `before`, at
+   * most `limit`. The Host answers only with messages no Run produced.
+   */
+  async readTaskTranscript(
+    taskId: string,
+    range: { fromIndex: string; toIndex: string | null; before: string | null },
+    limit: number,
+  ): Promise<TranscriptPage> {
+    const key = this.savedSessionRequest();
+    return decodeTranscriptPage(
+      await this.invoke(commands.readTaskTranscript, {
+        ...key,
+        taskId,
+        ...range,
+        limit,
+      }),
+      key,
+      range,
+    );
+  }
   async createTask(
     workspace: TaskWorkspaceIntent,
     modelSelection: NewTaskModelSelectionIntent,
@@ -1413,10 +1495,13 @@ export class BridgeClient {
     approvalMode: ApprovalMode,
     projectId: string | null,
     handoff?: HandoffCreate,
+    /** The existing saved session the Task continues, and its shown name. */
+    savedSession?: { sessionId: string; title: string },
   ) {
     return decodeTaskCreateResult(
       await this.invoke(commands.createTask, {
         ...(handoff ? { handoff } : {}),
+        ...(savedSession ? { savedSession } : {}),
         workspace,
         projectId,
         modelSelection,

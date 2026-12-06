@@ -93,6 +93,10 @@ import {
 } from "./assistant-output.ts";
 import { formatRunTimestamp } from "./run-presentation.ts";
 import {
+  TranscriptSegmentView,
+  type TranscriptRead,
+} from "./TranscriptSegment.tsx";
+import {
   copyCodeText,
   copyResponseMarkdown,
   latestCopyableResponseId,
@@ -533,6 +537,11 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /**
+   * Reads the messages of the Task's saved session that no Run produced.
+   * Without it the Task's transcript segments are not shown.
+   */
+  transcript?: { read: TranscriptRead };
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
@@ -643,6 +652,7 @@ export function TaskContent({
   onRespond,
   renderPendingUi,
   localSubmissions,
+  transcript,
   history,
   runManifest = emptyManifest,
   memory,
@@ -1267,6 +1277,39 @@ export function TaskContent({
     observer.observe(content);
     return () => observer.disconnect();
   }, [task?.id, reading]);
+  // A Task with nothing of its own to show says so, unless its saved session
+  // holds a conversation, which is then what the page shows.
+  const emptyTask =
+    task &&
+    task.runs.length === 0 &&
+    (plan?.before.length ?? 0) === 0 &&
+    (plan?.after.length ?? 0) === 0 &&
+    !localSubmissions?.length ? (
+      <div className="ai-conversation-empty">
+        <h2>{t("task.empty_title")}</h2>
+        <p>{t("task.created_empty_body")}</p>
+      </div>
+    ) : null;
+  const headTranscript =
+    transcript !== undefined &&
+    !history?.available &&
+    Boolean(
+      task?.transcriptSegments?.some((segment) => segment.afterRunId === null),
+    );
+  function transcriptSegmentsAfter(runId: string | null, whenEmpty: ReactNode) {
+    if (!task || !transcript) return null;
+    return task.transcriptSegments
+      ?.filter((segment) => segment.afterRunId === runId)
+      .map((segment) => (
+        <TranscriptSegmentView
+          key={`transcript:${task.id}:${segment.fromIndex}`}
+          taskId={task.id}
+          segment={segment}
+          read={transcript.read}
+          whenEmpty={whenEmpty}
+        />
+      ));
+  }
   return (
     <Conversation
       aria-label={task?.title}
@@ -1346,86 +1389,84 @@ export function TaskContent({
         </p>
       )}
       {plan?.before.map(renderOutside)}
+      {
+        // What precedes every Run is shown once no earlier Run is left to
+        // load: until then the top of the page is not the Task's beginning.
+        !history?.available && transcriptSegmentsAfter(null, emptyTask)
+      }
       {task &&
         plan?.runs.map((runPlan) => {
           const { run } = runPlan;
           const isCurrent = run.id === currentRun?.id;
           return (
-            <RunExchange
-              key={`${task.id}:${run.id}`}
-              taskId={task.id}
-              plan={runPlan}
-              isCurrent={isCurrent}
-              latestCopyable={run.id === latestCopyableId}
-              latestInput={run.id === latestInputId}
-              pendingUi={
-                isCurrent &&
-                task.pendingUi &&
-                task.permissionReviewState !== "reviewing" &&
-                renderPendingUi({
-                  taskId: task.id,
-                  task,
-                  pending: task.pendingUi,
-                  busy: responseDisabled,
-                  respond: onRespond,
-                })
-              }
-              reviewingPermission={
-                isCurrent && task.permissionReviewState === "reviewing"
-              }
-              snapshotReceivedAt={
-                runPlan.presentation.active ? snapshotReceivedAt : null
-              }
-              rechargeAvailable={recharge?.available}
-              rechargeBusy={recharge?.busy}
-              onReport={report}
-              localNodes={runPlan.local.length ? localNodes : undefined}
-              synchronized={synchronized}
-              requestingStop={requestingStop}
-              retryAvailable={retryAvailable}
-              composerHasDraft={composerHasDraft}
-              responseDisabled={responseDisabled}
-              fileChangesEnabled={fileChangesEnabled}
-              outputsEnabled={outputsEnabled}
-              outputsCount={task.conversationOutputs?.length ?? 0}
-              onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
-              webLink={webLink}
-              workspaceIdentity={workspaceIdentity}
-              workspaceRoot={workspaceRoot}
-              onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-              onPrepareRetry={onPrepareRetry}
-              onRetryInput={onRetryInput}
-              onDiscardInputRetry={onDiscardInputRetry}
-              onOpenSettings={onOpenSettings}
-              onPreviewFile={onPreviewFile}
-              onReviewFileChanges={onReviewFileChanges}
-              loadFilePreview={loadFilePreview}
-              describeFile={describeFile}
-              loadRunTools={loadRunTools}
-              securityEpoch={securityEpoch}
-              renderRunSupplement={renderRunSupplement}
-              retryDisabled={retryDisabled}
-              onRecharge={onRecharge}
-              renderRunInput={renderRunInput}
-              renderSubmission={renderSubmission}
-              toolsCache={toolsCache}
-              processDisclosure={processDisclosure}
-              toolDisclosure={toolDisclosure}
-              nowUnixMs={nowUnixMs}
-              followDeferredOutput={followDeferredOutput}
-            />
+            <Fragment key={`${task.id}:${run.id}`}>
+              <RunExchange
+                taskId={task.id}
+                plan={runPlan}
+                isCurrent={isCurrent}
+                latestCopyable={run.id === latestCopyableId}
+                latestInput={run.id === latestInputId}
+                pendingUi={
+                  isCurrent &&
+                  task.pendingUi &&
+                  task.permissionReviewState !== "reviewing" &&
+                  renderPendingUi({
+                    taskId: task.id,
+                    task,
+                    pending: task.pendingUi,
+                    busy: responseDisabled,
+                    respond: onRespond,
+                  })
+                }
+                reviewingPermission={
+                  isCurrent && task.permissionReviewState === "reviewing"
+                }
+                snapshotReceivedAt={
+                  runPlan.presentation.active ? snapshotReceivedAt : null
+                }
+                rechargeAvailable={recharge?.available}
+                rechargeBusy={recharge?.busy}
+                onReport={report}
+                localNodes={runPlan.local.length ? localNodes : undefined}
+                synchronized={synchronized}
+                requestingStop={requestingStop}
+                retryAvailable={retryAvailable}
+                composerHasDraft={composerHasDraft}
+                responseDisabled={responseDisabled}
+                fileChangesEnabled={fileChangesEnabled}
+                outputsEnabled={outputsEnabled}
+                outputsCount={task.conversationOutputs?.length ?? 0}
+                onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
+                webLink={webLink}
+                workspaceIdentity={workspaceIdentity}
+                workspaceRoot={workspaceRoot}
+                onPreviewWorkspaceFile={onPreviewWorkspaceFile}
+                onPrepareRetry={onPrepareRetry}
+                onRetryInput={onRetryInput}
+                onDiscardInputRetry={onDiscardInputRetry}
+                onOpenSettings={onOpenSettings}
+                onPreviewFile={onPreviewFile}
+                onReviewFileChanges={onReviewFileChanges}
+                loadFilePreview={loadFilePreview}
+                describeFile={describeFile}
+                loadRunTools={loadRunTools}
+                securityEpoch={securityEpoch}
+                renderRunSupplement={renderRunSupplement}
+                retryDisabled={retryDisabled}
+                onRecharge={onRecharge}
+                renderRunInput={renderRunInput}
+                renderSubmission={renderSubmission}
+                toolsCache={toolsCache}
+                processDisclosure={processDisclosure}
+                toolDisclosure={toolDisclosure}
+                nowUnixMs={nowUnixMs}
+                followDeferredOutput={followDeferredOutput}
+              />
+              {transcriptSegmentsAfter(run.id, null)}
+            </Fragment>
           );
         })}
-      {task &&
-        task.runs.length === 0 &&
-        (plan?.before.length ?? 0) === 0 &&
-        (plan?.after.length ?? 0) === 0 &&
-        !localSubmissions?.length && (
-          <div className="ai-conversation-empty">
-            <h2>{t("task.empty_title")}</h2>
-            <p>{t("task.created_empty_body")}</p>
-          </div>
-        )}
+      {emptyTask !== null && !headTranscript && emptyTask}
       {plan?.after.map(renderOutside)}
       {!task &&
         localSubmissions?.map((entry) => (

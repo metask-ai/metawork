@@ -4438,6 +4438,7 @@ test {
     _ = session_binding;
     _ = session_runtime;
     _ = session_prompt;
+    _ = session_saved;
     _ = session_guidance;
 }
 

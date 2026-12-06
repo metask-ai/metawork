@@ -29,6 +29,7 @@ import {
   decodeInboxSendResultWire,
   decodeInboxPeopleWire,
 } from "./generated-wire.ts";
+import { decodeTranscriptSegments } from "./saved-sessions.ts";
 import {
   exactKeys,
   fail,
@@ -452,6 +453,9 @@ const scheduledTaskAdmissions = [
   "source_changed",
 ] as const;
 const taskCreateReasons = [
+  "saved_session_not_found",
+  "saved_session_in_use",
+  "saved_session_unavailable",
   "handoff_changed",
   "history_unavailable",
   "project_unavailable",
@@ -4246,6 +4250,9 @@ function decodeTask(
     ...(Object.hasOwn(record(value, path), "conversationOutputs")
       ? ["conversationOutputs"]
       : []),
+    ...(Object.hasOwn(record(value, path), "transcriptSegments")
+      ? ["transcriptSegments"]
+      : []),
     ...(Object.hasOwn(record(value, path), "sessionCloseRetryAvailable")
       ? ["sessionCloseRetryAvailable"]
       : []),
@@ -4902,6 +4909,14 @@ function decodeTask(
             item.conversationOutputs,
             `${path}.conversationOutputs`,
             manifest,
+          ),
+        }),
+    ...(item.transcriptSegments === undefined
+      ? {}
+      : {
+          transcriptSegments: decodeTranscriptSegments(
+            item.transcriptSegments,
+            `${path}.transcriptSegments`,
           ),
         }),
     compacts,
