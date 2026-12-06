@@ -143,7 +143,7 @@ DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事�
 
 应用签名后必须复核主程序所有 file-backed section 的地址、文件偏移、长度和内容与构建输出一致，并拒绝 load command 与 section 重叠的 Mach-O。签名验证或公证通过不能替代这项 executable integrity 检查；失败时不得继续生成或提交 DMG。最终 DMG 只读挂载时必须对内含主程序重复同一检查，只有它与原始构建输出一致才能报告发布验证成功。
 
-入口先检查全部所选 npm 平台包，每轮构建替换当前 `.app`，并由 `hdiutil convert -ov` 写入对应最终 DMG。本流程不创建 preview 或 ZIP。`all` 中任一架构失败即使整个命令失败，已经完成签名、公证和验证的前序架构 DMG 仍是独立有效产物。等待超时不会取消 Apple 已接收的 submission，必须以原 submission ID 继续查询，不能盲目重传同一构建。
+入口先检查全部所选 npm 平台包，每轮构建替换当前 `.app`，并由 `hdiutil convert -ov` 写入对应最终 DMG。正式签名流程将已 staple 的应用归档为对应架构的更新 ZIP。`all` 中任一架构失败即使整个命令失败，已经完成签名、公证和验证的前序架构 DMG 仍是独立有效产物。等待超时不会取消 Apple 已接收的 submission，必须以原 submission ID 继续查询，不能盲目重传同一构建。
 
 现有 development Bundle ID `com.metask.metawork.dev` 及其数据和 credential namespace 保持不变；DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG，不执行自动替换或安装。打包入口显式开启 `automatic-update-check`，并在签名、公证前将同一份 feed 公钥写入应用的 `Contents/Resources/native-update.keys`。SDK runner 从分发配置取得 stable/beta HTTPS feed 和公钥。测试同事退出主实例后，可用 `METAWORK_UPDATE_CHANNEL=beta /path/to/MetaWork.app/Contents/MacOS/metawork` 启动，切回时指定 `stable`。隔离演练可设置 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向回环服务，并用临时测试公钥构建测试应用。应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)，不构成 DMG 安装事务。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
 
