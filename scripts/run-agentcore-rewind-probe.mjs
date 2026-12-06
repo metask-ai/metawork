@@ -59,12 +59,14 @@ const server = createServer(async (request, response) => {
     // context window is the Host's own input, which the probe controls, so
     // the summarization reply stays small enough for a compact to shrink
     // anything.
+    // Core uses the last reported input usage when deciding manual compact.
+    const promptTokens = Math.ceil(Buffer.byteLength(body) / 4);
     const answer =
       answers[requests.length - 1] ?? `fill reply ${requests.length}`;
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(
       `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: answer }, finish_reason: null }] })}\n\n` +
-        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: promptTokens, completion_tokens: 1, total_tokens: promptTokens + 1 } })}\n\n` +
         "data: [DONE]\n\n",
     );
   } catch (error) {
@@ -235,6 +237,8 @@ pub fn build(b: *std.Build) void {
   assert.equal(report.checkpoint_remembers_rewind, true);
 
   const { compaction } = report;
+  // Three history requests, one per fill turn, one summary, one rerun.
+  assert.equal(requests.length, 3 + compaction.turns + 1 + 1);
   assert.equal(
     compaction.engaged,
     true,

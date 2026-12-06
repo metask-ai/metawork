@@ -23,6 +23,7 @@ pub const Limits = struct {
 pub const Error = error{
     InvalidLimits,
     InvalidIdentity,
+    DisabledEvent,
     EventTooLarge,
     GlobalCapacity,
     SessionCapacity,
@@ -92,7 +93,7 @@ pub const EventPump = struct {
     pub fn enqueue(self: *EventPump, envelope: OwnedCoreEvent) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.enqueueLocked(envelope);
+        return self.enqueueLocked(envelope, try classify(envelope.event.value));
     }
 
     pub fn enqueueWaiting(
@@ -107,13 +108,14 @@ pub const EventPump = struct {
             if (stopped.load(.acquire)) return error.ConsumerStopped;
             // Waiting can only resolve occupancy, not a single envelope that
             // exceeds the queue's entire usable byte capacity.
-            const data = classify(envelope.event.value) == .data;
+            const class = try classify(envelope.event.value);
+            const data = class == .data;
             const global_bytes = self.limits.global_bytes -
                 (if (data) self.limits.global_control_reserved_bytes else @as(usize, 0));
             const session_bytes = self.limits.per_session_bytes -
                 (if (data) self.limits.per_session_control_reserved_bytes else @as(usize, 0));
             if (envelope.ownedBytes() > @min(global_bytes, session_bytes)) return error.EventTooLarge;
-            self.enqueueLocked(envelope) catch |err| {
+            self.enqueueLocked(envelope, class) catch |err| {
                 if (!isCapacityError(err)) return err;
                 self.condition.waitUncancelable(self.io, &self.mutex);
                 continue;
@@ -189,12 +191,11 @@ pub const EventPump = struct {
         self.* = undefined;
     }
 
-    fn enqueueLocked(self: *EventPump, envelope: OwnedCoreEvent) Error!void {
+    fn enqueueLocked(self: *EventPump, envelope: OwnedCoreEvent, class: EventClass) Error!void {
         if (envelope.session_id == 0 or envelope.run_id == 0) return error.InvalidIdentity;
         if (envelope.encoded_bytes != envelope.json.len or
             envelope.ownedBytes() > self.limits.max_event_bytes)
             return error.EventTooLarge;
-        const class = classify(envelope.event.value);
         const usage = self.findOrReserveSession(envelope.session_id) orelse
             return error.SessionSlotCapacity;
         errdefer {
@@ -267,7 +268,7 @@ pub const EventPump = struct {
     }
 };
 
-pub fn classify(event: sdk.DecodedCoreEvent) EventClass {
+fn classify(event: sdk.DecodedCoreEvent) error{DisabledEvent}!EventClass {
     return switch (event) {
         .unknown => .data,
         .known => |known| switch (known) {
@@ -292,8 +293,8 @@ pub fn classify(event: sdk.DecodedCoreEvent) EventClass {
             .stream_done,
             .permission_provenance,
             .input_adopted,
-            .goal_updated,
             => .control,
+            else => error.DisabledEvent,
         },
     };
 }
@@ -317,6 +318,7 @@ fn fits(count: usize, added: usize, max_count: usize, max_bytes: usize, current:
 fn isCapacityError(err: Error) bool {
     return switch (err) {
         error.GlobalCapacity, error.SessionCapacity, error.SessionSlotCapacity => true,
+        error.DisabledEvent,
         error.InvalidLimits,
         error.InvalidIdentity,
         error.EventTooLarge,

@@ -100,7 +100,32 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
     return switch (event) {
         .unknown => |unknown| validUtf8(&.{ unknown.tag, unknown.payload_json }),
         .known => |known| switch (known) {
-            .goal_updated => false,
+            .notification,
+            .stream_begin,
+            .clear_current_tool,
+            .ui_request_resolved,
+            .config_changed,
+            .session_lifecycle,
+            .agent_lifecycle,
+            .tasks_changed,
+            .diag_turn_begin,
+            .diag_turn_end,
+            .diag_model_request,
+            .diag_compact_request,
+            .diag_compact_begin,
+            .diag_compact_end,
+            .diag_tool_stage,
+            .diag_breaker_tripped,
+            .diag_cache_break,
+            .diag_continuation,
+            .diag_run_end,
+            .context_projection,
+            .policy_decision,
+            .environment_fault,
+            .ui_request_pending,
+            .set_current_tool,
+            .goal_updated,
+            => false,
             .input_adopted => true,
             .text_chunk, .thinking_chunk => |text| std.unicode.utf8ValidateSlice(text),
             .tool_start => |tool| validUtf8(&.{ tool.id, tool.name, tool.input }),
@@ -271,7 +296,8 @@ pub fn skillPolicy(
         .reserved0 = 0,
         .granted_skill_ids = if (views.len == 0) null else views.ptr,
         .granted_skill_id_count = views.len,
-        .reserved = [_]u64{0} ** 4,
+        .granted_skill_states = null,
+        .reserved = @splat(0),
     };
 }
 
@@ -295,8 +321,9 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     );
 }
 
-test "AgentCore unopened Goal events are refused" {
+test "AgentCore unopened Goal and disabled callback events are refused" {
     for ([_][]const u8{
+        "{\"clear_current_tool\":null}",
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
     }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(std.testing.allocator, encoded));
 }

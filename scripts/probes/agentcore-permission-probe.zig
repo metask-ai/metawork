@@ -146,6 +146,7 @@ const Probe = struct {
             else
                 return wire.UI_FATAL,
             .allow_once, .deny_once => null,
+            .allow_tool, .deny_tool => return wire.UI_FATAL,
         };
         const response_json = agentcore.encodeUiResponse(
             std.heap.c_allocator,

@@ -10,6 +10,10 @@
 
 - Native SDK 升级至 `0.11.1-fork.7`，Windows 上 WebView2 浏览器进程正常退出后，界面会自动重载，不再一直白屏。
 
+### Fixed
+
+- AgentCore 升级至 `0.20.0-fork.1`（ABI revision 31）。中文 Windows 的 Bash 代码页文本可直接显示，完整内联输出不再引导模型读取缺失的 artifact。
+
 ## [0.3.4] - 2026-12-06
 
 ### Added
