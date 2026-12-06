@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Native SDK 升级至 `0.11.1-fork.7`，Windows 上 WebView2 浏览器进程正常退出后，界面会自动重载，不再一直白屏。
+
 ## [0.3.4] - 2026-12-06
 
 ### Added
