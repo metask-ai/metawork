@@ -1405,6 +1405,7 @@ pub fn run(init: std.process.Init) !void {
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
