@@ -31,6 +31,8 @@ Windows 和读取旧清单的客户端从 [Update owner](../src/product/update.z
 
 继续发布同一路径和以上四个下载目标，macOS 指向 DMG，Windows 指向 Inno EXE。清单只包含 `version` 和 `downloads`。用 0.3.3 等旧客户端可接受的官方 HTTPS 下载地址，并保留完整查询参数。beta 发布只更新 beta feed。
 
+<a name="macos-应用内更新"></a>
+
 ## macOS 签名 feed
 
 每个渠道、每个 SDK target 有一份独立的 Ed25519 envelope。客户端地址为 `https://metawork.metask-ai.com/updates/{channel}/{target}/native-update.json`。默认渠道是 `stable`，测试同事手动选择 `beta`。渠道写入签名 payload；把 beta 升为 stable 时，对已验证的同一版本 ZIP 用 `--channel stable` 重新签名。
