@@ -520,18 +520,12 @@ const projectMembershipOnly =
   process.env.METAWORK_PROJECT_MEMBERSHIP_ONLY === "1";
 const taskArchiveOnly = process.env.METAWORK_TASK_ARCHIVE_ONLY === "1";
 const savedSessionOnly = process.env.METAWORK_SAVED_SESSION_ONLY === "1";
-// What an automation build's file dialog answers with. The saved-session
-// scope imports a session file, so it names that one file instead.
-let automationAttachments = [
-  attachmentPngPath,
-  attachmentJpegPath,
-  attachmentLogPath,
-];
+// The saved-session scope imports a session file: the file dialog of an
+// automation build then answers with that one file, not the attachments.
 const importedSessionFiles = savedSessionOnly
   ? await writeImportedSessionFiles(fixtureRoot)
   : null;
-if (importedSessionFiles)
-  automationAttachments = [importedSessionFiles.claudeCode];
+let importedSessionFile = importedSessionFiles?.claudeCode ?? null;
 const memoryGrowthOnly = process.env.METAWORK_MEMORY_GROWTH_ONLY === "1";
 const executionLinkOnly = process.env.METAWORK_EXECUTION_LINK_ONLY === "1";
 const activeInputOnly = process.env.METAWORK_ACTIVE_INPUT_ONLY === "1";
@@ -1235,7 +1229,7 @@ desktopVertical: try {
     await audit.continueInCli();
     await rm(automationDir, { recursive: true, force: true });
     // And the dialog of the next launch with the Codex one.
-    automationAttachments = [importedSessionFiles.codex];
+    importedSessionFile = importedSessionFiles.codex;
     startApplication();
     await waitForBridge();
     await audit.verifyRestart();
@@ -2980,7 +2974,14 @@ function startApplication({ installProvider = true } = {}) {
         : "0",
       ...(nativeDialogsOnly ? { METAWORK_AUTOMATION_NATIVE_DIALOGS: "1" } : {}),
       METAWORK_AUTOMATION_WORKSPACE: canonicalWorkspace,
-      METAWORK_AUTOMATION_ATTACHMENTS: automationAttachments.join("\n"),
+      METAWORK_AUTOMATION_ATTACHMENTS: [
+        attachmentPngPath,
+        attachmentJpegPath,
+        attachmentLogPath,
+      ].join("\n"),
+      ...(importedSessionFile === null
+        ? {}
+        : { METAWORK_AUTOMATION_ATTACHMENTS: importedSessionFile }),
       METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: installProvider
         ? baseUrl
         : undefined,
