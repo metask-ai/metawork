@@ -227,6 +227,113 @@ pub fn read(
     };
 }
 
+const Exported = struct {
+    files: []const File,
+
+    const File = struct {
+        name: []const u8,
+        bytes: u64,
+        masked_lines: u64,
+    };
+};
+
+/// Has AgentCore write the files of the saved session `id` into `dest_dir`,
+/// masked for leaving the device.
+///
+/// AgentCore never replaces a file, so `dest_dir` has to be a directory that
+/// holds none of them yet; whatever it wrote before failing it removes.
+pub fn exportTo(
+    allocator: std.mem.Allocator,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    cwd: []const u8,
+    id: surface.SavedSessionId,
+    dest_dir: []const u8,
+) CallError!surface.SavedSessionExport {
+    var answer = try ask(allocator, api.transcript().exportSession(), runtime, .{
+        .cwd = cwd,
+        .session_id = id.slice(),
+        .dest_dir = dest_dir,
+    });
+    defer answer.deinit(api);
+    switch (answer.status orelse return error.SavedSessionCallFailed) {
+        .ok => {},
+        .invalid_argument => {
+            if (answer.refusedAs(allocator, &.{"session_not_found"}) catch |err| return callFailure(err))
+                return error.SavedSessionNotFound;
+            return error.SavedSessionCallFailed;
+        },
+        .invalid_state => return error.SavedSessionStoreUnavailable,
+        .out_of_memory => return error.OutOfMemory,
+        else => return error.SavedSessionCallFailed,
+    }
+    const exported = decode(Exported, allocator, answer.bytes) catch |err| return callFailure(err);
+    defer exported.deinit();
+    var result: surface.SavedSessionExport = .{};
+    for (exported.value.files) |file| {
+        // A name this build does not know is a file it would upload unseen.
+        const kind = surface.SavedSessionExport.Kind.named(file.name) orelse return error.SavedSessionCallFailed;
+        const slot = result.slot(kind);
+        if (slot.* != null) return error.SavedSessionCallFailed;
+        slot.* = .{ .bytes = file.bytes, .masked_lines = file.masked_lines };
+    }
+    if (result.transcript == null) return error.SavedSessionCallFailed;
+    return result;
+}
+
+const Imported = struct {
+    session_id: []const u8,
+    message_count: u64,
+};
+
+/// Has AgentCore save the reported session at `transcript_path` (a
+/// `transcript.jsonl` AgentCore exported, with its `meta.json` beside it when
+/// the report has one) as a new saved session of the Workspace at `cwd`.
+///
+/// The records are copied as they are; the session gets a new id and a title
+/// naming `report_id`.
+pub fn importReport(
+    allocator: std.mem.Allocator,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    cwd: []const u8,
+    transcript_path: []const u8,
+    report_id: []const u8,
+) CallError!surface.SavedSessionImport {
+    var answer = try ask(allocator, api.transcript().importSession(), runtime, .{
+        .cwd = cwd,
+        .source = "metacodes",
+        .path = transcript_path,
+        .report_id = report_id,
+    });
+    defer answer.deinit(api);
+    switch (answer.status orelse return error.SavedSessionCallFailed) {
+        .ok => {},
+        .invalid_argument => {
+            // What the report holds is not a session AgentCore can keep; no
+            // retry with the same files changes that.
+            if (answer.refusedAs(allocator, &.{
+                "not_a_session",
+                "empty_session",
+                "session_too_large",
+                "file_too_large",
+            }) catch |err| return callFailure(err)) return error.SavedSessionSourceRejected;
+            if (answer.refusedAs(allocator, &.{ "file_not_readable", "invalid_path" }) catch |err| return callFailure(err))
+                return error.SavedSessionSourceUnreadable;
+            return error.SavedSessionCallFailed;
+        },
+        .invalid_state => return error.SavedSessionStoreUnavailable,
+        .out_of_memory => return error.OutOfMemory,
+        else => return error.SavedSessionCallFailed,
+    }
+    const imported = decode(Imported, allocator, answer.bytes) catch |err| return callFailure(err);
+    defer imported.deinit();
+    return .{
+        .session_id = surface.SavedSessionId.parse(imported.value.session_id) orelse return error.SavedSessionCallFailed,
+        .message_count = imported.value.message_count,
+    };
+}
+
 fn ownEntry(arena: std.mem.Allocator, entry: Listed.Entry) error{OutOfMemory}!?surface.SavedSessionEntry {
     const id = surface.SavedSessionId.parse(entry.session_id) orelse return null;
     return .{

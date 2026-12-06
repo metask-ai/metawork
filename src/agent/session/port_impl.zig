@@ -441,6 +441,16 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             return runtimeOf(context).readSavedSession(arena, workspace_root, id, offset, limit);
         }
     }.call,
+    .export_saved_session = struct {
+        fn call(context: ?*anyopaque, workspace_root: []const u8, id: surface.SavedSessionId, dest_dir: []const u8) (surface.Error || std.mem.Allocator.Error)!surface.SavedSessionExport {
+            return runtimeOf(context).exportSavedSession(workspace_root, id, dest_dir);
+        }
+    }.call,
+    .import_reported_session = struct {
+        fn call(context: ?*anyopaque, workspace_root: []const u8, transcript_path: []const u8, report_id: []const u8) (surface.Error || std.mem.Allocator.Error)!surface.SavedSessionImport {
+            return runtimeOf(context).importReportedSession(workspace_root, transcript_path, report_id);
+        }
+    }.call,
     .narrow_skill_restore_inputs = struct {
         fn call(
             context: ?*anyopaque,

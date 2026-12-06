@@ -77,6 +77,8 @@ Agent 将官方 descriptor 调用前的单调时钟观测与该不可变目录�
 
 Conversation 有两条并存的恢复路径，由 Session 打开选项 `saved_session` 区分。`.none` 是上述 checkpoint 路径，AgentCore 不为它保存会话；`.create` 让 AgentCore 把 Conversation 保存为新的已保存会话（`SessionCreateConfigV1.persist_transcript = 1`），`.open` 以 `saved_session_id` 打开一个已保存会话并续写。checkpoint restore 只接受 `.none`。已保存会话的位置、格式与读写完全由 AgentCore 拥有，MetaCodes CLI 读写的是同一种记录：MetaWork 不读取或写入会话文件，不从 CLI 行为推断 resume，只通过官方 `transcript` 表访问它们，也不在 `agent/` 外复制 ABI。打开失败保留官方含义：其余配置已由 Host 校验时，`invalid_argument` 表示该 Workspace 下没有这个已保存会话，`logical_session_conflict` 表示已有 live Session 持有它，`invalid_state` 表示 AgentCore 没有可用的 state root。
 
+已保存会话离开或进入本机同样只经 `transcript` 表。`export_session` 由 AgentCore 把一个已保存会话写入 Host 给出的目录，文件为 `transcript.jsonl`、`meta.json` 与 `spans.jsonl`（会话有哪个写哪个），内容已按 AgentCore 的规则隐藏凭据，与 MetaCodes CLI 上报时附带的文件逐字节相同；Host 每次给一个已存在且不含这三个文件名的绝对目录，AgentCore 不覆盖已有文件，失败时不留下已写出的文件。会话可以正被 live Session 持有，导出的是最近一次 Run、compact 或 rewind 保存的内容。`import_session` 的 `metacodes` 来源把这样一份导出保存成该 Workspace 下一个新的已保存会话：记录原样复制，取得新的会话 id，`report_id` 写入标题；之后以 `.open` 打开。Agent 把官方拒绝收敛为四类：没有这个会话、没有 state root、内容不是可保存的会话（`not_a_session`、`empty_session`、`session_too_large`、`file_too_large`，同一份文件重试不会成功），以及其余导出或导入失败。MetaWork 不自行拼接、解析或改写这些文件的记录，也不用 `read_messages` 的结果重建它们。
+
 state root 是进程级设置，同一进程内的 Runtime 必须指向同一位置。`Limits.state_root` 为空时不传 `RuntimeSettingsV1`，由库按 MetaCodes CLI 的规则解析，这是双方能找到对方会话的原因；Application 仅在用户目录被显式配置时把其下的 `.metacodes` 交给执行进程。
 
 `Session.savedSessionState` 是 idle-only 的 describe-backed 读取，返回会话 id，以及 live Conversation 与已保存会话各自的消息数和 compact 边界。AgentCore 在 Run、compact 与 rewind 之后写入已保存会话且不报告写入失败，调用方以两侧比较确认；compact 只移动边界、不改变消息数，所以两个量都要比较。以已保存会话打开的 Session 的 Run/compact 计数从零开始，不能作为 checkpoint export 的 expectation 来源，因此同一 Session 不同时走两条路径。

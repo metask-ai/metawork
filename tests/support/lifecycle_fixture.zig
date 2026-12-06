@@ -564,6 +564,9 @@ pub const FakeCore = struct {
     external_saved_sessions: usize = 0,
     /// How many messages the next `import_session` saves.
     import_message_count: usize = 4,
+    /// How many coming exports fail after the transcript was written, as a
+    /// full disk fails one.
+    saved_session_export_failures: usize = 0,
     saved_session_imports: usize = 0,
     session_destroyed: usize = 0,
     run_calls: usize = 0,
@@ -3318,9 +3321,139 @@ fn transcriptListSessions(
     return wire.STATUS_OK;
 }
 
+const saved_session_file_names = [_][]const u8{ "transcript.jsonl", "meta.json", "spans.jsonl" };
+
+/// Answers from the fixture's own buffer, as the real Core hands one out.
+/// Called with the fake locked.
+fn transcriptAnswer(out: *wire.OwnedBytesV1, status: u32, comptime format: []const u8, args: anytype) u32 {
+    const text = std.fmt.bufPrint(fake_core.nextSavedSessionPageLocked(), format, args) catch return wire.STATUS_OUT_OF_MEMORY;
+    out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
+    return status;
+}
+
+/// Writes what the saved session holds the way the real Core lays an export
+/// out: one record per line in `transcript.jsonl`, and a `meta.json`. The
+/// fixture keeps roles and no text, so nothing is masked.
+fn transcriptExportSession(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
+    out.* = .{ .ptr = null, .len = 0 };
+    const Request = struct { cwd: []const u8, session_id: []const u8, dest_dir: []const u8 };
+    const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
+    var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
+    defer parsed.deinit();
+    const request = parsed.value;
+    const io = fixtureIo();
+    fake_core.lock();
+    defer fake_core.unlock();
+    if (!std.fs.path.isAbsolute(request.cwd))
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_cwd\"}}", .{});
+    const entry = for (&fake_core.saved_sessions) |*entry| {
+        if (entry.in_use and entry.written and std.mem.eql(u8, &entry.id, request.session_id)) break entry;
+    } else return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"session_not_found\",\"session_id\":null}}", .{});
+    if (!std.fs.path.isAbsolute(request.dest_dir))
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_dest_dir\"}}", .{});
+    var dest = std.Io.Dir.openDirAbsolute(io, request.dest_dir, .{}) catch
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_dest_dir\"}}", .{});
+    defer dest.close(io);
+    for (saved_session_file_names) |name| {
+        if (dest.access(io, name, .{})) |_|
+            return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"dest_dir_occupied\"}}", .{})
+        else |_| {}
+    }
+    var transcript: [max_conversation_messages * 40]u8 = undefined;
+    var transcript_len: usize = 0;
+    for (entry.conversation[0..entry.message_count]) |role| {
+        const line = std.fmt.bufPrint(transcript[transcript_len..], "{{\"role\":\"{s}\",\"blocks\":[]}}\n", .{@tagName(role)}) catch
+            return wire.STATUS_OUT_OF_MEMORY;
+        transcript_len += line.len;
+    }
+    var meta_storage: [128]u8 = undefined;
+    const meta = std.fmt.bufPrint(&meta_storage, "{{\"message_count\":{d},\"compact_boundary\":{d}}}\n", .{ entry.message_count, entry.compact_boundary }) catch
+        return wire.STATUS_OUT_OF_MEMORY;
+    dest.writeFile(io, .{ .sub_path = "transcript.jsonl", .data = transcript[0..transcript_len] }) catch
+        return transcriptAnswer(out, wire.STATUS_CORE_ERROR, "{{\"error\":\"export_unwritable\"}}", .{});
+    if (fake_core.saved_session_export_failures != 0) {
+        fake_core.saved_session_export_failures -= 1;
+        dest.deleteFile(io, "transcript.jsonl") catch {};
+        return transcriptAnswer(out, wire.STATUS_CORE_ERROR, "{{\"error\":\"export_unwritable\"}}", .{});
+    }
+    dest.writeFile(io, .{ .sub_path = "meta.json", .data = meta }) catch {
+        dest.deleteFile(io, "transcript.jsonl") catch {};
+        return transcriptAnswer(out, wire.STATUS_CORE_ERROR, "{{\"error\":\"export_unwritable\"}}", .{});
+    };
+    return transcriptAnswer(
+        out,
+        wire.STATUS_OK,
+        "{{\"session_id\":\"{s}\",\"dest_dir\":\"\",\"total_bytes\":{d},\"files\":[{{\"name\":\"transcript.jsonl\",\"bytes\":{d},\"masked_lines\":0}},{{\"name\":\"meta.json\",\"bytes\":{d},\"masked_lines\":0}}]}}",
+        .{ entry.id, transcript_len + meta.len, transcript_len, meta.len },
+    );
+}
+
+/// Saves the export at `path` as a new session, the way the real Core restores
+/// a reported one: the records as they are, under a new id. Called with the
+/// fake locked.
+fn importReportedSession(out: *wire.OwnedBytesV1, path: []const u8, report_id: ?[]const u8) u32 {
+    const io = fixtureIo();
+    if (report_id) |id| if (id.len == 0 or id.len > 128)
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"invalid_report_id\"}}", .{});
+    var storage: [max_conversation_messages * 40]u8 = undefined;
+    const transcript = std.Io.Dir.cwd().readFile(io, path, &storage) catch
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"file_not_readable\"}}", .{});
+    var conversation: [max_conversation_messages]ConversationRole = @splat(.user);
+    var message_count: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, transcript, '\n');
+    while (lines.next()) |line| {
+        const Record = struct { role: ConversationRole };
+        const record = std.json.parseFromSlice(Record, alloc(), line, .{ .ignore_unknown_fields = true }) catch
+            return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"not_a_session\"}}", .{});
+        defer record.deinit();
+        if (message_count == max_conversation_messages)
+            return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"session_too_large\"}}", .{});
+        conversation[message_count] = record.value.role;
+        message_count += 1;
+    }
+    if (message_count == 0)
+        return transcriptAnswer(out, wire.STATUS_INVALID_ARGUMENT, "{{\"error\":\"empty_session\"}}", .{});
+    // A `meta.json` beside the transcript carries the compaction state.
+    var compact_boundary: usize = 0;
+    if (std.fs.path.dirname(path)) |directory| {
+        var meta_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var meta_storage: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&meta_path, "{s}{c}meta.json", .{ directory, std.fs.path.sep })) |beside| {
+            if (std.Io.Dir.cwd().readFile(io, beside, &meta_storage)) |meta| {
+                const Meta = struct { compact_boundary: usize = 0 };
+                if (std.json.parseFromSlice(Meta, alloc(), meta, .{ .ignore_unknown_fields = true })) |value| {
+                    defer value.deinit();
+                    compact_boundary = @min(value.value.compact_boundary, message_count);
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+    const id = fake_core.saveExternalSessionLocked(message_count) orelse return wire.STATUS_OUT_OF_MEMORY;
+    const saved = for (&fake_core.saved_sessions) |*entry| {
+        if (entry.in_use and std.mem.eql(u8, &entry.id, &id)) break entry;
+    } else unreachable;
+    saved.conversation = conversation;
+    saved.compact_boundary = compact_boundary;
+    fake_core.saved_session_imports += 1;
+    return transcriptAnswer(
+        out,
+        wire.STATUS_OK,
+        "{{\"session_id\":\"{s}\",\"title\":\"[{s}] reported session\",\"model\":\"fixture\",\"last_modified_ns\":0,\"message_count\":{d}}}",
+        .{ id, report_id orelse "", message_count },
+    );
+}
+
 /// Saves `import_message_count` messages as a new session without reading the
 /// file. A path ending in `.rejected` is a file that holds no session, and
-/// one ending in `.missing` a file that cannot be read.
+/// one ending in `.missing` a file that cannot be read. The `metacodes`
+/// source is a reported session, whose file is read.
 fn transcriptImportSession(
     _: ?*wire.RuntimeHandle,
     request_json: wire.BytesViewV1,
@@ -3330,11 +3463,16 @@ fn transcriptImportSession(
     if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
     const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
     out.* = .{ .ptr = null, .len = 0 };
-    const Request = struct { cwd: []const u8, source: []const u8, path: []const u8 };
+    const Request = struct { cwd: []const u8, source: []const u8, path: []const u8, report_id: ?[]const u8 = null };
     const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
     var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
     defer parsed.deinit();
     const request = parsed.value;
+    if (std.mem.eql(u8, request.source, "metacodes") and std.fs.path.isAbsolute(request.cwd) and std.fs.path.isAbsolute(request.path)) {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return importReportedSession(out, request.path, request.report_id);
+    }
     const refusal: ?[]const u8 = if (!std.fs.path.isAbsolute(request.cwd))
         "{\"error\":\"invalid_cwd\"}"
     else if (lifecycle.SavedSessionSource.named(request.source) == null)
@@ -3596,6 +3734,8 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .read_messages = transcriptReadMessages,
     .resolve_session_id = unopenedJsonRequest,
     .import_session = transcriptImportSession,
+    .delete_session = unopenedJsonRequest,
+    .export_session = transcriptExportSession,
 };
 
 const fake_jobs_api = wire.JobsApiV1{
@@ -3882,9 +4022,14 @@ fn invokeConcurrentIdentityCallbacks(
 }
 
 pub fn openSession(runtime: *lifecycle.Runtime) !*lifecycle.Session {
+    return runtime.createSession(sessionOptions());
+}
+
+/// What `openSession` opens, for a test that changes one of them.
+pub fn sessionOptions() lifecycle.SessionOpenOptions {
     const workspace_root = if (std.fs.path.sep == '\\') "C:\\tmp\\metawork-gate2" else "/tmp/metawork-gate2";
     const temporary_root = if (std.fs.path.sep == '\\') "C:\\tmp" else "/tmp";
-    return runtime.createSession(.{
+    return .{
         .task_id = test_task_id,
         .binding_epoch = test_binding_epoch,
         .model_binding = .{
@@ -3902,7 +4047,7 @@ pub fn openSession(runtime: *lifecycle.Runtime) !*lifecycle.Session {
             .canonical_root = workspace_root,
             .trust = .{ .temporary = temporary_root },
         },
-    });
+    };
 }
 
 pub const TestCompositionLimits = struct {

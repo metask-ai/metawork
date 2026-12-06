@@ -467,6 +467,40 @@ pub const Runtime = struct {
         return session_saved.read(arena, self.api, raw_runtime, workspace_root, id, offset, limit);
     }
 
+    /// Has AgentCore write the saved session `id` of the Workspace at
+    /// `workspace_root` into `dest_dir`, masked for leaving the device; see
+    /// `SavedSessionExport`. One synchronous AgentCore call that reads and
+    /// writes files.
+    ///
+    /// `dest_dir` is an existing absolute directory holding none of the
+    /// export's files. The session may be open: the export is what its last
+    /// Run, compact or rewind saved.
+    pub fn exportSavedSession(
+        self: *Runtime,
+        workspace_root: []const u8,
+        id: root.SavedSessionId,
+        dest_dir: []const u8,
+    ) (Error || std.mem.Allocator.Error)!root.SavedSessionExport {
+        const raw_runtime = try self.beginSavedCall();
+        defer self.finishSavedCall();
+        return session_saved.exportTo(self.allocator, self.api, raw_runtime, workspace_root, id, dest_dir);
+    }
+
+    /// Has AgentCore save a reported session as a new saved session of the
+    /// Workspace at `workspace_root`, which `SavedSession.open` then opens.
+    /// `transcript_path` is the absolute path of the report's
+    /// `transcript.jsonl`; a `meta.json` beside it is used when present.
+    pub fn importReportedSession(
+        self: *Runtime,
+        workspace_root: []const u8,
+        transcript_path: []const u8,
+        report_id: []const u8,
+    ) (Error || std.mem.Allocator.Error)!root.SavedSessionImport {
+        const raw_runtime = try self.beginSavedCall();
+        defer self.finishSavedCall();
+        return session_saved.importReport(self.allocator, self.api, raw_runtime, workspace_root, transcript_path, report_id);
+    }
+
     fn beginSavedCall(self: *Runtime) Error!*wire.RuntimeHandle {
         self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);

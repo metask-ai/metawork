@@ -2,6 +2,8 @@
 //
 // One Agent process creates a saved session and runs a turn; a second process
 // opens it by id and runs another, as the application does after a restart.
+// A third exports that session the way a feedback report carries it and
+// continues the copy AgentCore saves from the export.
 // The provider is a loopback server, so each request shows what the model was
 // given. A Claude Code session file and a Codex one are imported, listed, read
 // back and continued. With METACODES_BIN naming a MetaCodes CLI, the CLI
@@ -133,9 +135,15 @@ async function agent(mode, prompt, answer, subject, importPath) {
   const [head, ...transcript] = (await readFile(resultPath, "utf8"))
     .trim()
     .split("\n");
-  const [id, saved] = head.split(" ");
+  const [id, saved, maskedLines] = head.split(" ");
   assert.match(id, /^[0-9a-f]{24}$/);
-  return { id, saved: Number(saved), transcript };
+  return {
+    id,
+    saved: Number(saved),
+    maskedLines: Number(maskedLines),
+    transcript,
+    exportDir: `${resultPath}.export`,
+  };
 }
 
 // What each agent writes for one exchange with a tool call in it, in the
@@ -339,6 +347,48 @@ try {
   assert.equal(conversation(requests.at(-1)).includes("You are Codex"), false);
   const imported = [fromClaude.id, fromCodex.id];
 
+  // The session as a feedback report carries it: masked files, which
+  // AgentCore saves again as a session of its own.
+  const secret = "sk-abcdefgh12345678";
+  const withSecret = await agent(
+    "open",
+    `the key was ${secret}`,
+    "noted the key",
+    created.id,
+  );
+  assert.equal(withSecret.saved, 6);
+  const report = await agent(
+    "report",
+    "what did the report hold",
+    "kiwi and a masked key",
+    created.id,
+  );
+  assert.notEqual(report.id, created.id);
+  assert.equal(report.saved, 8);
+  assert.equal(report.maskedLines, 1);
+  const exported = await readFile(
+    path.join(report.exportDir, "transcript.jsonl"),
+    "utf8",
+  );
+  assert.ok(exported.includes("remember kiwi"));
+  assert.ok(!exported.includes(secret), "the export still holds the key");
+  assert.deepEqual((await readdir(report.exportDir)).sort(), [
+    "meta.json",
+    "transcript.jsonl",
+  ]);
+  expectTurns(requests.at(-1), [
+    "remember kiwi",
+    "noted kiwi",
+    "which fruit was it",
+    "it was kiwi",
+    "noted the key",
+    "what did the report hold",
+  ]);
+  assert.ok(
+    !conversation(requests.at(-1)).includes(secret),
+    "the reported session gave the model the key",
+  );
+
   if (cli) {
     // The CLI continues the Agent's session and sees both turns.
     await metacodes("and the colour", "green", created.id);
@@ -347,6 +397,7 @@ try {
       "noted kiwi",
       "which fruit was it",
       "it was kiwi",
+      "noted the key",
       "and the colour",
     ]);
     // The Agent opens it again and sees the CLI's turn.
@@ -356,7 +407,7 @@ try {
       "green kiwi",
       created.id,
     );
-    assert.equal(afterCli.saved, 8);
+    assert.equal(afterCli.saved, 10);
     expectTurns(requests.at(-1), [
       "and the colour",
       "green",
@@ -366,7 +417,8 @@ try {
     // A session the CLI started is one the Agent opens and continues.
     await metacodes("remember plum", "noted plum");
     const started = (await savedSessionIds()).filter(
-      (id) => id !== created.id && !imported.includes(id),
+      (id) =>
+        id !== created.id && id !== report.id && !imported.includes(id),
     );
     assert.equal(started.length, 1);
     const continued = await agent(

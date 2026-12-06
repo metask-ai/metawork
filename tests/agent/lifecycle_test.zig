@@ -6666,6 +6666,76 @@ test "restore installs the base profile whatever instructions the checkpoint fro
     try std.testing.expect(std.meta.eql(base, rawSession(restored.session).prompt_profile));
 }
 
+test "a saved session is exported once into an empty directory and a reported one comes back under a new id" {
+    fake_core.reset();
+    const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const port = runtime.runtimePort();
+    const workspace_root = if (std.fs.path.sep == '\\') "C:\\tmp\\metawork-gate2" else "/tmp/metawork-gate2";
+    const id = lifecycle.SavedSessionId.parse("000001a2431a8119c7b05378").?;
+    fake_core.saved_sessions[0] = .{ .in_use = true, .written = true, .id = id.bytes, .message_count = 3, .compact_boundary = 2 };
+    fake_core.saved_sessions[0].conversation[1] = .assistant;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dest = storage[0..try tmp.dir.realPath(std.testing.io, &storage)];
+
+    const unknown = lifecycle.SavedSessionId.parse("0123456789abcdef01234567").?;
+    try std.testing.expectError(error.SavedSessionNotFound, port.exportSavedSession(workspace_root, unknown, dest));
+    try std.testing.expectError(error.SavedSessionCallFailed, port.exportSavedSession(workspace_root, id, "relative"));
+
+    // A failed export leaves the directory as it found it, so the same
+    // directory takes the next one.
+    fake_core.saved_session_export_failures = 1;
+    try std.testing.expectError(error.SavedSessionCallFailed, port.exportSavedSession(workspace_root, id, dest));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "transcript.jsonl", .{}));
+
+    const exported = try port.exportSavedSession(workspace_root, id, dest);
+    const transcript = "{\"role\":\"user\",\"blocks\":[]}\n{\"role\":\"assistant\",\"blocks\":[]}\n{\"role\":\"user\",\"blocks\":[]}\n";
+    var read: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(transcript, try tmp.dir.readFile(std.testing.io, "transcript.jsonl", &read));
+    try std.testing.expectEqual(@as(u64, transcript.len), exported.transcript.?.bytes);
+    try std.testing.expectEqual(@as(u64, 0), exported.transcript.?.masked_lines);
+    const meta = try tmp.dir.readFile(std.testing.io, "meta.json", &read);
+    try std.testing.expectEqual(@as(u64, meta.len), exported.meta.?.bytes);
+    try std.testing.expectEqual(@as(?lifecycle.SavedSessionExport.File, null), exported.spans);
+    // AgentCore never replaces a file of an earlier export.
+    try std.testing.expectError(error.SavedSessionCallFailed, port.exportSavedSession(workspace_root, id, dest));
+
+    const transcript_path = try std.fs.path.join(std.testing.allocator, &.{ dest, "transcript.jsonl" });
+    defer std.testing.allocator.free(transcript_path);
+    const imported = try port.importReportedSession(workspace_root, transcript_path, "FB-20261206-ABCDEFGH");
+    try std.testing.expect(!imported.session_id.eql(id));
+    try std.testing.expectEqual(@as(u64, 3), imported.message_count);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.saved_sessions[1].compact_boundary);
+
+    // What a report holds is either a session or it is not; a file that is
+    // missing may be there next time.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.jsonl", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other.jsonl", .data = "not a record\n" });
+    for ([_]struct { name: []const u8, expected: anyerror }{
+        .{ .name = "empty.jsonl", .expected = error.SavedSessionSourceRejected },
+        .{ .name = "other.jsonl", .expected = error.SavedSessionSourceRejected },
+        .{ .name = "missing.jsonl", .expected = error.SavedSessionSourceUnreadable },
+    }) |case| {
+        const path = try std.fs.path.join(std.testing.allocator, &.{ dest, case.name });
+        defer std.testing.allocator.free(path);
+        try std.testing.expectError(case.expected, port.importReportedSession(workspace_root, path, "FB-20261206-ABCDEFGH"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_imports);
+
+    // The session a report became is one a Session opens.
+    var options = fixture.sessionOptions();
+    options.saved_session = .{ .open = imported.session_id };
+    const session = try runtime.createSession(options);
+    try std.testing.expect((try session.savedSessionState()).session_id.eql(imported.session_id));
+    try session.close(.session_close);
+}
+
 test "saved sessions are listed, imported and read through the Runtime without a Session" {
     fake_core.reset();
     const runtime = try createTestRuntime(.{ .max_sessions = 1 });

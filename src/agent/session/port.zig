@@ -566,6 +566,8 @@ pub const RuntimePort = struct {
         list_saved_sessions: *const fn (?*anyopaque, std.mem.Allocator, []const u8) Allocating!surface.SavedSessionList,
         import_saved_session: *const fn (?*anyopaque, std.mem.Allocator, []const u8, surface.SavedSessionSource, []const u8) Allocating!surface.SavedSessionEntry,
         read_saved_session: *const fn (?*anyopaque, std.mem.Allocator, []const u8, surface.SavedSessionId, u64, u32) Allocating!surface.SavedSessionPage,
+        export_saved_session: *const fn (?*anyopaque, []const u8, surface.SavedSessionId, []const u8) Allocating!surface.SavedSessionExport,
+        import_reported_session: *const fn (?*anyopaque, []const u8, []const u8, []const u8) Allocating!surface.SavedSessionImport,
         /// Narrows a captured restore capability; the result is a new handle
         /// the caller owns.
         narrow_skill_restore_inputs: *const fn (?*anyopaque, *SkillRestoreInputs, surface.SkillPolicyInput) Allocating!*SkillRestoreInputs,
@@ -703,6 +705,16 @@ pub const RuntimePort = struct {
         }.call,
         .read_saved_session = struct {
             fn call(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: surface.SavedSessionId, _: u64, _: u32) Allocating!surface.SavedSessionPage {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .export_saved_session = struct {
+            fn call(_: ?*anyopaque, _: []const u8, _: surface.SavedSessionId, _: []const u8) Allocating!surface.SavedSessionExport {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .import_reported_session = struct {
+            fn call(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8) Allocating!surface.SavedSessionImport {
                 @panic("Agent call on a Runtime port that has no Agent");
             }
         }.call,
@@ -860,6 +872,31 @@ pub const RuntimePort = struct {
         limit: u32,
     ) Allocating!surface.SavedSessionPage {
         return self.vtable.read_saved_session(self.context, arena, workspace_root, id, offset, limit);
+    }
+
+    /// Has AgentCore write the saved session `id` of the Workspace at
+    /// `workspace_root` into the existing absolute directory `dest_dir`,
+    /// masked for leaving the device. Blocks on file I/O; the session may be
+    /// open.
+    pub fn exportSavedSession(
+        self: RuntimePort,
+        workspace_root: []const u8,
+        id: surface.SavedSessionId,
+        dest_dir: []const u8,
+    ) Allocating!surface.SavedSessionExport {
+        return self.vtable.export_saved_session(self.context, workspace_root, id, dest_dir);
+    }
+
+    /// Has AgentCore save the reported session whose `transcript.jsonl` is at
+    /// the absolute `transcript_path` as a new saved session of the Workspace
+    /// at `workspace_root`. Blocks on file I/O.
+    pub fn importReportedSession(
+        self: RuntimePort,
+        workspace_root: []const u8,
+        transcript_path: []const u8,
+        report_id: []const u8,
+    ) Allocating!surface.SavedSessionImport {
+        return self.vtable.import_reported_session(self.context, workspace_root, transcript_path, report_id);
     }
 
     pub fn narrowSkillRestoreInputs(

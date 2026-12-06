@@ -2020,6 +2020,46 @@ fn ownSavedSessionEntry(arena: std.mem.Allocator, entry: surface.SavedSessionEnt
     return owned;
 }
 
+fn runtimeExportSavedSession(
+    context: ?*anyopaque,
+    workspace_root: []const u8,
+    id: surface.SavedSessionId,
+    dest_dir: []const u8,
+) Allocating!surface.SavedSessionExport {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .export_saved_session, 0, .{
+        .workspace_root = workspace_root,
+        .session_id = id,
+        .dest_dir = dest_dir,
+    }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    return switch (reply.answer) {
+        .err => |err| narrow(Allocating, err),
+        .ok => |value| value,
+    };
+}
+
+fn runtimeImportReportedSession(
+    context: ?*anyopaque,
+    workspace_root: []const u8,
+    transcript_path: []const u8,
+    report_id: []const u8,
+) Allocating!surface.SavedSessionImport {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .import_reported_session, 0, .{
+        .workspace_root = workspace_root,
+        .transcript_path = transcript_path,
+        .report_id = report_id,
+    }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    return switch (reply.answer) {
+        .err => |err| narrow(Allocating, err),
+        .ok => |value| value,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // MCP
 // ---------------------------------------------------------------------------
@@ -2445,6 +2485,8 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .list_saved_sessions = runtimeListSavedSessions,
     .import_saved_session = runtimeImportSavedSession,
     .read_saved_session = runtimeReadSavedSession,
+    .export_saved_session = runtimeExportSavedSession,
+    .import_reported_session = runtimeImportReportedSession,
     .narrow_skill_restore_inputs = runtimeNarrowSkillRestoreInputs,
     .clone_skill_restore_inputs = runtimeCloneSkillRestoreInputs,
     .borrow_skill_restore_inputs = runtimeBorrowSkillRestoreInputs,

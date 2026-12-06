@@ -1382,6 +1382,47 @@ fn suspendProcess(id: std.process.Child.Id) !void {
     }
 }
 
+test "a saved session's export and a report's import are answered by the execution process" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDir(io, "export", .default_dir);
+    const export_dir = try std.fs.path.join(allocator, &.{ root, "export" });
+    defer allocator.free(export_dir);
+    const report_path = try std.fs.path.join(allocator, &.{ root, "transcript.jsonl" });
+    defer allocator.free(report_path);
+
+    // No process runs yet: the first call starts one, and its refusal comes
+    // back as the contract's own error.
+    try std.testing.expect(owner.currentProcess() == null);
+    const unknown = agent.SavedSessionId.parse("0123456789abcdef01234567").?;
+    try std.testing.expectError(error.SavedSessionNotFound, port.exportSavedSession(root, unknown, export_dir));
+    try std.testing.expect(owner.currentProcess() != null);
+    try std.testing.expectError(error.SavedSessionSourceUnreadable, port.importReportedSession(root, report_path, "FB-20261206-ABCDEFGH"));
+
+    const report = "{\"role\":\"user\",\"blocks\":[]}\n{\"role\":\"assistant\",\"blocks\":[]}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "transcript.jsonl", .data = report });
+    const imported = try port.importReportedSession(root, report_path, "FB-20261206-ABCDEFGH");
+    try std.testing.expectEqual(@as(u64, 2), imported.message_count);
+    const exported = try port.exportSavedSession(root, imported.session_id, export_dir);
+    try std.testing.expectEqual(@as(u64, report.len), exported.transcript.?.bytes);
+    try std.testing.expect(exported.meta != null);
+    try std.testing.expectEqual(@as(?agent.SavedSessionExport.File, null), exported.spans);
+    var read: [128]u8 = undefined;
+    var exported_dir = try tmp.dir.openDir(io, "export", .{});
+    defer exported_dir.close(io);
+    try std.testing.expectEqualStrings(report, try exported_dir.readFile(io, "transcript.jsonl", &read));
+}
+
 test "saved sessions are listed, imported and read by the execution process, into the caller's arena" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);

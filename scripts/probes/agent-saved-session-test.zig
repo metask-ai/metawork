@@ -10,6 +10,9 @@ const Mode = enum {
     /// Imports another agent's session file, reads it back through the
     /// listing and the message reader, then continues it as `open` does.
     import,
+    /// Exports the saved session as a feedback report carries it, has
+    /// AgentCore save that export as a new session and continues the new one.
+    report,
 };
 
 fn runText(runtime: *agent.Runtime, session: *agent.Session, text: []const u8) !void {
@@ -58,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     defer transcript.deinit();
     const saved_id: ?[]const u8 = switch (mode) {
         .create => null,
-        .open => subject.?,
+        .open, .report => subject.?,
         .import => imported: {
             const source = agent.SavedSessionSource.named(subject.?) orelse return error.UnknownSource;
             // A file that is not there is refused as unreadable, and one that
@@ -98,6 +101,36 @@ pub fn main(init: std.process.Init) !void {
             break :imported try arena.dupe(u8, entry.session_id.slice());
         },
     };
+    var masked_lines: u64 = 0;
+    var reported: ?agent.SavedSessionId = null;
+    if (mode == .report) {
+        const source = agent.SavedSessionId.parse(saved_id.?) orelse return error.InvalidSavedSessionId;
+        const export_dir = try std.fmt.allocPrint(allocator, "{s}.export", .{result_path});
+        defer allocator.free(export_dir);
+        try std.Io.Dir.cwd().createDir(init.io, export_dir, .default_dir);
+        const port = runtime.runtimePort();
+        const exported = try port.exportSavedSession(workspace, source, export_dir);
+        const transcript = exported.transcript orelse return error.ExportWithoutTranscript;
+        if (exported.meta == null) return error.ExportWithoutMeta;
+        const transcript_path = try std.fs.path.join(allocator, &.{ export_dir, agent.SavedSessionExport.Kind.transcript.name() });
+        defer allocator.free(transcript_path);
+        if ((try std.Io.Dir.cwd().statFile(init.io, transcript_path, .{})).size != transcript.bytes) return error.ExportSizeMismatch;
+        masked_lines = transcript.masked_lines;
+        // AgentCore never replaces an earlier export.
+        if (port.exportSavedSession(workspace, source, export_dir)) |_| return error.ExportReplacedFiles else |err| {
+            if (err != error.SavedSessionCallFailed) return err;
+        }
+        if (port.exportSavedSession(workspace, agent.SavedSessionId.parse("0123456789abcdef01234567").?, export_dir)) |_| return error.MissingSessionExported else |err| {
+            if (err != error.SavedSessionNotFound) return err;
+        }
+        const imported = try port.importReportedSession(workspace, transcript_path, "FB-20261206-ABCDEFGH");
+        if (imported.session_id.eql(source)) return error.ReportKeptItsSessionId;
+        if (imported.message_count == 0) return error.ReportWithoutMessages;
+        if (port.importReportedSession(workspace, export_dir, "FB-20261206-ABCDEFGH")) |_| return error.DirectoryImported else |err| {
+            if (err != error.SavedSessionSourceUnreadable and err != error.SavedSessionSourceRejected and err != error.SavedSessionCallFailed) return err;
+        }
+        reported = imported.session_id;
+    }
     const options = agent.SessionOpenOptions{
         .task_id = 1,
         .binding_epoch = 1,
@@ -117,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
         .saved_session = switch (mode) {
             .create => .create,
             .open, .import => .{ .open = agent.SavedSessionId.parse(saved_id.?) orelse return error.InvalidSavedSessionId },
+            .report => .{ .open = reported.? },
         },
     };
 
@@ -142,6 +176,10 @@ pub fn main(init: std.process.Init) !void {
                 if (err != error.LogicalSessionConflict) return err;
             }
         },
+        .report => {
+            if (!before.session_id.eql(reported.?)) return error.SavedSessionIdChanged;
+            if (before.message_count == 0 or before.saved_message_count != before.message_count) return error.SavedHistoryNotLoaded;
+        },
     }
 
     try runText(runtime, session, prompt);
@@ -151,9 +189,10 @@ pub fn main(init: std.process.Init) !void {
     if (!after.reachesConversation()) return error.SavedSessionBehindConversation;
     try session.close(.session_close);
 
-    // The id and how much is saved, then what the import read back.
+    // The id, how much is saved and how many lines an export masked, then
+    // what the import read back.
     var result: std.Io.Writer.Allocating = .init(allocator);
     defer result.deinit();
-    try result.writer.print("{s} {d}\n{s}", .{ after.session_id.slice(), after.saved_message_count, transcript.written() });
+    try result.writer.print("{s} {d} {d}\n{s}", .{ after.session_id.slice(), after.saved_message_count, masked_lines, transcript.written() });
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = result_path, .data = result.written() });
 }

@@ -755,6 +755,8 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
         .list_saved_sessions => return reply(self, method, runtime.listSavedSessions(arena, request.workspace_root)),
         .import_saved_session => return reply(self, method, runtime.importSavedSession(arena, request.workspace_root, request.source, request.path)),
         .read_saved_session => return reply(self, method, runtime.readSavedSession(arena, request.workspace_root, request.session_id, request.offset, request.limit)),
+        .export_saved_session => return reply(self, method, runtime.exportSavedSession(request.workspace_root, request.session_id, request.dest_dir)),
+        .import_reported_session => return reply(self, method, runtime.importReportedSession(request.workspace_root, request.transcript_path, request.report_id)),
         else => comptime unreachable,
     }
 }
@@ -1021,6 +1023,8 @@ fn answerSession(
         .list_saved_sessions,
         .import_saved_session,
         .read_saved_session,
+        .export_saved_session,
+        .import_reported_session,
         => comptime unreachable,
     };
 }

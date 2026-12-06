@@ -93,6 +93,8 @@ pub const Method = enum(u16) {
     list_saved_sessions = 45,
     import_saved_session = 46,
     read_saved_session = 47,
+    export_saved_session = 48,
+    import_reported_session = 49,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -111,6 +113,8 @@ pub const Method = enum(u16) {
             .list_saved_sessions,
             .import_saved_session,
             .read_saved_session,
+            .export_saved_session,
+            .import_reported_session,
             => false,
             else => true,
         };
@@ -487,6 +491,8 @@ fn MethodRequest(comptime method: Method) type {
         .list_saved_sessions => struct { workspace_root: []const u8 },
         .import_saved_session => struct { workspace_root: []const u8, source: surface.SavedSessionSource, path: []const u8 },
         .read_saved_session => struct { workspace_root: []const u8, session_id: surface.SavedSessionId, offset: u64, limit: u32 },
+        .export_saved_session => struct { workspace_root: []const u8, session_id: surface.SavedSessionId, dest_dir: []const u8 },
+        .import_reported_session => struct { workspace_root: []const u8, transcript_path: []const u8, report_id: []const u8 },
     };
 }
 
@@ -537,6 +543,8 @@ fn MethodResponse(comptime method: Method) type {
         .list_saved_sessions => surface.SavedSessionList,
         .import_saved_session => surface.SavedSessionEntry,
         .read_saved_session => surface.SavedSessionPage,
+        .export_saved_session => surface.SavedSessionExport,
+        .import_reported_session => surface.SavedSessionImport,
     };
 }
 

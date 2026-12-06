@@ -413,6 +413,62 @@ pub const SavedSessionPage = struct {
     messages: []const SavedMessage,
 };
 
+/// What AgentCore wrote of a saved session into a directory, masked for
+/// leaving the device: the transcript always, the rest when the session has
+/// it. The file names are AgentCore's and are what a feedback report carries.
+pub const SavedSessionExport = struct {
+    transcript: ?File = null,
+    meta: ?File = null,
+    spans: ?File = null,
+
+    pub const File = struct {
+        bytes: u64,
+        /// Lines in which AgentCore masked a secret.
+        masked_lines: u64,
+    };
+
+    pub const Kind = enum {
+        transcript,
+        meta,
+        spans,
+
+        pub fn name(self: Kind) []const u8 {
+            return switch (self) {
+                .transcript => "transcript.jsonl",
+                .meta => "meta.json",
+                .spans => "spans.jsonl",
+            };
+        }
+
+        pub fn named(text: []const u8) ?Kind {
+            for (std.enums.values(Kind)) |kind| if (std.mem.eql(u8, kind.name(), text)) return kind;
+            return null;
+        }
+    };
+
+    pub fn slot(self: *SavedSessionExport, kind: Kind) *?File {
+        return switch (kind) {
+            .transcript => &self.transcript,
+            .meta => &self.meta,
+            .spans => &self.spans,
+        };
+    }
+
+    pub fn file(self: SavedSessionExport, kind: Kind) ?File {
+        return switch (kind) {
+            .transcript => self.transcript,
+            .meta => self.meta,
+            .spans => self.spans,
+        };
+    }
+};
+
+/// A reported session AgentCore saved as a new session of a Workspace.
+pub const SavedSessionImport = struct {
+    session_id: SavedSessionId,
+    message_count: u64,
+};
+
 pub const SessionOpenOptions = struct {
     /// Which Task this Session belongs to, and at which binding epoch.
     ///
