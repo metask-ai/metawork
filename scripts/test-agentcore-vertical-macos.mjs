@@ -49,7 +49,10 @@ import { runMemoryGrowthVertical } from "./memory-growth-vertical.mjs";
 import { runExecutionLinkVertical } from "./execution-link-vertical.mjs";
 import { runTaskProjectMembershipVertical } from "./task-project-membership-vertical.mjs";
 import { runTaskArchiveVertical } from "./task-archive-vertical.mjs";
-import { runSavedSessionVertical } from "./saved-session-vertical.mjs";
+import {
+  runSavedSessionVertical,
+  writeImportedSessionFiles,
+} from "./saved-session-vertical.mjs";
 import { runModelSwitchVertical } from "./agentcore-model-switch-vertical.mjs";
 import { runModelErrorVertical } from "./agentcore-model-error-vertical.mjs";
 import { runMcpLifecycleVertical } from "./mcp-lifecycle-vertical.mjs";
@@ -517,6 +520,18 @@ const projectMembershipOnly =
   process.env.METAWORK_PROJECT_MEMBERSHIP_ONLY === "1";
 const taskArchiveOnly = process.env.METAWORK_TASK_ARCHIVE_ONLY === "1";
 const savedSessionOnly = process.env.METAWORK_SAVED_SESSION_ONLY === "1";
+// What an automation build's file dialog answers with. The saved-session
+// scope imports a session file, so it names that one file instead.
+let automationAttachments = [
+  attachmentPngPath,
+  attachmentJpegPath,
+  attachmentLogPath,
+];
+const importedSessionFiles = savedSessionOnly
+  ? await writeImportedSessionFiles(fixtureRoot)
+  : null;
+if (importedSessionFiles)
+  automationAttachments = [importedSessionFiles.claudeCode];
 const memoryGrowthOnly = process.env.METAWORK_MEMORY_GROWTH_ONLY === "1";
 const executionLinkOnly = process.env.METAWORK_EXECUTION_LINK_ONLY === "1";
 const activeInputOnly = process.env.METAWORK_ACTIVE_INPUT_ONLY === "1";
@@ -1214,12 +1229,18 @@ desktopVertical: try {
         ? path.resolve(process.env.METACODES_BIN)
         : null,
     });
+    // The file dialog of this launch answers with the Claude Code session.
+    await audit.importSession("claude-code");
     await stopApplication("Saved session cold restart");
     await audit.continueInCli();
     await rm(automationDir, { recursive: true, force: true });
+    // And the dialog of the next launch with the Codex one.
+    automationAttachments = [importedSessionFiles.codex];
     startApplication();
     await waitForBridge();
     await audit.verifyRestart();
+    await audit.importSession("codex");
+    await audit.openCliSession();
     await writeFile(
       join(root, ".zig-cache/saved-session-vertical-evidence.json"),
       JSON.stringify(
@@ -2924,11 +2945,7 @@ function startApplication({ installProvider = true } = {}) {
         : "0",
       ...(nativeDialogsOnly ? { METAWORK_AUTOMATION_NATIVE_DIALOGS: "1" } : {}),
       METAWORK_AUTOMATION_WORKSPACE: canonicalWorkspace,
-      METAWORK_AUTOMATION_ATTACHMENTS: [
-        attachmentPngPath,
-        attachmentJpegPath,
-        attachmentLogPath,
-      ].join("\n"),
+      METAWORK_AUTOMATION_ATTACHMENTS: automationAttachments.join("\n"),
       METAWORK_AGENTCORE_VERTICAL_PROVIDER_BASE_URL: installProvider
         ? baseUrl
         : undefined,
