@@ -5634,12 +5634,18 @@ pub const Runtime = struct {
         return true;
     }
 
+    pub const SavedSessionTask = struct {
+        id: u64,
+        /// The Task's projected title, borrowed; empty until it has one.
+        title: []const u8,
+    };
+
     /// The Task whose Conversation is the saved session `id`, if any.
-    pub fn taskForSavedSession(self: *const Runtime, id: agent.SavedSessionId) ?u64 {
+    pub fn taskForSavedSession(self: *const Runtime, id: agent.SavedSessionId) ?SavedSessionTask {
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const saved = task.durable.saved_session_id orelse continue;
-            if (saved.eql(id)) return task.durable.id;
+            if (saved.eql(id)) return .{ .id = task.durable.id, .title = task.durable.title };
         }
         return null;
     }

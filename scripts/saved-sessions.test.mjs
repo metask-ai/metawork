@@ -253,17 +253,20 @@ test("a transcript page carries only messages of the range that was asked for", 
 
 test("transcript segments are disjoint, ordered, and open only at the end", () => {
   const segments = [
-    { afterRunId: null, fromIndex: "0", toIndex: "4" },
-    { afterRunId: "1", fromIndex: "6", toIndex: null },
+    { beforeRunId: "1", fromIndex: "0", toIndex: "4" },
+    { beforeRunId: null, fromIndex: "6", toIndex: null },
   ];
   assert.deepEqual(decodeTranscriptSegments(segments, "$"), segments);
   assert.deepEqual(decodeTranscriptSegments([], "$"), []);
   for (const invalid of [
     [segments[1], segments[0]],
-    [segments[0], { afterRunId: "1", fromIndex: "3", toIndex: "9" }],
-    [{ afterRunId: null, fromIndex: "4", toIndex: "4" }],
-    [{ afterRunId: "0", fromIndex: "0", toIndex: null }],
-    [{ afterRunId: null, fromIndex: "0", toIndex: null, extra: true }],
+    [segments[0], { beforeRunId: "2", fromIndex: "3", toIndex: "9" }],
+    [{ beforeRunId: "1", fromIndex: "4", toIndex: "4" }],
+    // A bounded stretch ends at a Run's input, and only the open one at none.
+    [{ beforeRunId: null, fromIndex: "0", toIndex: "4" }],
+    [{ beforeRunId: "1", fromIndex: "0", toIndex: null }],
+    [{ beforeRunId: "0", fromIndex: "0", toIndex: "4" }],
+    [{ beforeRunId: null, fromIndex: "0", toIndex: null, extra: true }],
   ])
     assert.throws(() => decodeTranscriptSegments(invalid, "$"));
 });
@@ -475,8 +478,8 @@ test("a Task shows its saved session's other messages where they stand in the Co
   const task = taskView(
     ["5"],
     [
-      { afterRunId: null, fromIndex: "0", toIndex: "4" },
-      { afterRunId: "5", fromIndex: "6", toIndex: null },
+      { beforeRunId: "5", fromIndex: "0", toIndex: "4" },
+      { beforeRunId: null, fromIndex: "6", toIndex: null },
     ],
   );
   const { container } = render(
@@ -525,8 +528,49 @@ test("a Task shows its saved session's other messages where they stand in the Co
   );
 });
 
+test("the CLI's turn is shown before the next Run's input, wherever the reading plan puts that input", async () => {
+  // A later Run's input is shown at its submission anchor, inside the flow
+  // of the Run it was sent after. The CLI's turn came before that input.
+  const task = taskView(
+    ["5", "6"],
+    [
+      { beforeRunId: "6", fromIndex: "2", toIndex: "4" },
+      { beforeRunId: null, fromIndex: "6", toIndex: null },
+    ],
+  );
+  task.runs[1].submission.anchorRunId = "5";
+  render(
+    withI18n(
+      createElement(
+        TaskContent,
+        contentProps(task, {
+          transcript: {
+            read: async (_taskId, range) =>
+              range.toIndex === null
+                ? ready([])
+                : ready([
+                    message(2, "user", [block("asked in the CLI")]),
+                    message(3, "assistant", [block("answered in the CLI")]),
+                  ]),
+          },
+        }),
+      ),
+    ),
+  );
+  await waitFor(() => assert.ok(screen.getByText("answered in the CLI")));
+  const follows = (first, second) =>
+    Boolean(
+      first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  const firstInput = screen.getByText("own message 5");
+  const cliAnswer = screen.getByText("answered in the CLI");
+  const secondInput = screen.getByText("own message 6");
+  assert.equal(follows(firstInput, cliAnswer), true);
+  assert.equal(follows(cliAnswer, secondInput), true);
+});
+
 test("a Task with no Run shows the session it was opened on, or says it is empty", async () => {
-  const head = [{ afterRunId: null, fromIndex: "0", toIndex: null }];
+  const head = [{ beforeRunId: null, fromIndex: "0", toIndex: null }];
   const filled = render(
     withI18n(
       createElement(
@@ -564,22 +608,25 @@ test("a Task with no Run shows the session it was opened on, or says it is empty
   );
   cleanup();
 
-  // Earlier Runs are still to be loaded: the top of the page is not the
-  // Task's beginning, so what precedes every Run is not asked for.
+  // A stretch is shown before the input of the Run it precedes. While that
+  // Run is among the earlier ones still to be loaded, it is not asked for.
   let asked = 0;
   render(
     withI18n(
       createElement(
         TaskContent,
-        contentProps(taskView(["5"], head), {
-          history: { available: true, loading: false, onLoad() {} },
-          transcript: {
-            read: async () => {
-              asked += 1;
-              return ready([]);
+        contentProps(
+          taskView(["5"], [{ beforeRunId: "3", fromIndex: "0", toIndex: "2" }]),
+          {
+            history: { available: true, loading: false, onLoad() {} },
+            transcript: {
+              read: async () => {
+                asked += 1;
+                return ready([]);
+              },
             },
           },
-        }),
+        ),
       ),
     ),
   );
@@ -602,7 +649,7 @@ test("earlier messages of a long stretch are loaded on request, and a failed rea
       createElement(
         TaskContent,
         contentProps(
-          taskView([], [{ afterRunId: null, fromIndex: "0", toIndex: "40" }]),
+          taskView([], [{ beforeRunId: null, fromIndex: "0", toIndex: null }]),
           { transcript: { read } },
         ),
       ),

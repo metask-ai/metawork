@@ -221,3 +221,7 @@ p.transcript-tool[data-error] {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.saved-session-actions button:disabled {
+  opacity: 0.5;
+}

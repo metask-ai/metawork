@@ -17,8 +17,11 @@ import {
 
 /** A stretch of a Task's saved session that Product history has no Run for. */
 export type TranscriptSegment = {
-  /** The Run whose turn precedes the stretch; null when no Run's does. */
-  afterRunId: string | null;
+  /**
+   * The Run whose input follows the stretch, which is where it is shown.
+   * Null exactly for the stretch that runs to the end of the session.
+   */
+  beforeRunId: string | null;
   /** Message indexes counted from zero: `[fromIndex, toIndex)`. */
   fromIndex: string;
   /** Null for the end of the session, wherever it is by now. */
@@ -293,21 +296,24 @@ export function decodeTranscriptSegments(
   let cursor = 0n;
   return arrayValue(value, path, (entry, entryPath) => {
     const item = object(entry, entryPath, [
-      "afterRunId",
+      "beforeRunId",
       "fromIndex",
       "toIndex",
     ]);
     const segment: TranscriptSegment = {
-      afterRunId:
-        item.afterRunId === null
+      beforeRunId:
+        item.beforeRunId === null
           ? null
-          : positiveWireId(item.afterRunId, `${entryPath}.afterRunId`),
+          : positiveWireId(item.beforeRunId, `${entryPath}.beforeRunId`),
       fromIndex: u64WireInteger(item.fromIndex, `${entryPath}.fromIndex`),
       toIndex:
         item.toIndex === null
           ? null
           : u64WireInteger(item.toIndex, `${entryPath}.toIndex`),
     };
+    // A bounded stretch ends at a Run's input; the open one ends nowhere yet.
+    if ((segment.beforeRunId === null) !== (segment.toIndex === null))
+      fail(entryPath, "a transcript segment ends at a Run or at the end");
     // Segments are disjoint and in Conversation order; only the last is open.
     const from = BigInt(segment.fromIndex);
     if (cursor < 0n || from < cursor)

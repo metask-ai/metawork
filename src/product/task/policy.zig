@@ -979,9 +979,11 @@ pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunReco
 /// the MetaCodes CLI added while the Task was not running. Product history
 /// has no record of these messages, so they are read from the saved session.
 pub const TranscriptSegment = struct {
-    /// The Run whose turn comes right before the segment in the
-    /// Conversation. Null when no Run's does.
-    after_run_id: ?u64,
+    /// The Run whose input comes right after the segment in the
+    /// Conversation, which is where a reader is shown the segment: a Run's
+    /// input is the one message of a Run that has a fixed place of its own.
+    /// Null for the segment that runs to the end of the session.
+    before_run_id: ?u64,
     /// Message indexes counted from zero: `[from, to)`.
     from: u64,
     /// Null for the end of the saved session, wherever it is by now: only
@@ -1042,16 +1044,14 @@ pub fn transcriptSegments(
     }
     std.mem.sort(Placed, placed.items, {}, Placed.before);
     var cursor: u64 = 0;
-    var after_run_id: ?u64 = null;
     for (placed.items) |run| {
         if (run.start > cursor)
-            try segments.append(allocator, .{ .after_run_id = after_run_id, .from = cursor, .to = run.start });
+            try segments.append(allocator, .{ .before_run_id = run.run_id, .from = cursor, .to = run.start });
         const end = run.end orelse return;
         cursor = @max(cursor, end);
-        after_run_id = run.run_id;
     }
     if (pending_unplaced) return;
-    try segments.append(allocator, .{ .after_run_id = after_run_id, .from = cursor, .to = null });
+    try segments.append(allocator, .{ .before_run_id = null, .from = cursor, .to = null });
 }
 
 /// Runs retain the evidence for a delivery. The first visible registration
@@ -1685,11 +1685,11 @@ test "a saved session's messages outside every Run's range are its transcript se
     runs[3].?.conversation_position = 13;
     try transcriptSegments(allocator, &task, &segments);
     try std.testing.expectEqualSlices(TranscriptSegment, &.{
-        .{ .after_run_id = null, .from = 0, .to = 4 },
-        .{ .after_run_id = 1, .from = 6, .to = 8 },
+        .{ .before_run_id = 1, .from = 0, .to = 4 },
+        .{ .before_run_id = 2, .from = 6, .to = 8 },
         // Whatever precedes the pending Run is not its own; nothing from its
         // start on is offered.
-        .{ .after_run_id = 2, .from = 10, .to = 12 },
+        .{ .before_run_id = 4, .from = 10, .to = 12 },
     }, segments.items);
 
     // Confirmed, the Run has a range and the end of the session is open.
@@ -1697,7 +1697,7 @@ test "a saved session's messages outside every Run's range are its transcript se
     runs[3].?.conversation_end = 14;
     try transcriptSegments(allocator, &task, &segments);
     try std.testing.expectEqual(@as(usize, 4), segments.items.len);
-    try std.testing.expectEqual(TranscriptSegment{ .after_run_id = 4, .from = 14, .to = null }, segments.items[3]);
+    try std.testing.expectEqual(TranscriptSegment{ .before_run_id = null, .from = 14, .to = null }, segments.items[3]);
     try std.testing.expect(segments.items[3].contains(14));
     try std.testing.expect(!segments.items[2].contains(12));
 
@@ -1709,14 +1709,14 @@ test "a saved session's messages outside every Run's range are its transcript se
     runs[1].?.superseded_by_run_id = 4;
     try transcriptSegments(allocator, &task, &segments);
     try std.testing.expectEqualSlices(TranscriptSegment, &.{
-        .{ .after_run_id = null, .from = 0, .to = 4 },
+        .{ .before_run_id = 1, .from = 0, .to = 4 },
     }, segments.items);
 
     // With no Run at all, everything the session holds is a segment.
     for (&runs) |*run| run.* = null;
     try transcriptSegments(allocator, &task, &segments);
     try std.testing.expectEqualSlices(TranscriptSegment, &.{
-        .{ .after_run_id = null, .from = 0, .to = null },
+        .{ .before_run_id = null, .from = 0, .to = null },
     }, segments.items);
 }
 

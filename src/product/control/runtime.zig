@@ -4613,7 +4613,7 @@ pub const Runtime = struct {
         errdefer |err| self.recordCreateRejected(err, .ordinary, std.meta.activeTag(workspace), model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
-        if (self.task_runtime.taskForSavedSession(session_id)) |id| return .{ .id = id, .existing = true };
+        if (self.task_runtime.taskForSavedSession(session_id)) |task| return .{ .id = task.id, .existing = true };
         // Sessions are saved per directory, and only a Manual Workspace is a
         // directory that exists before its Task does.
         if (workspace != .manual) return error.InvalidWorkspace;
@@ -11368,13 +11368,18 @@ pub const Runtime = struct {
     }
 
     /// `taskId` is the Task that already continues the session, so the reader
-    /// opens that Task instead of asking for a second one.
+    /// opens that Task instead of asking for a second one. Such a session is
+    /// listed under the Task's title, which is how the user knows it:
+    /// AgentCore names a session after its first message, and a Task's first
+    /// message begins with what the Host put in front of it.
     fn writeSavedSessionEntry(self: *const Runtime, writer: *std.Io.Writer, text: product_task.ProjectionText, entry: lifecycle.SavedSessionEntry) product_task.ProjectionError!void {
+        const task = self.task_runtime.taskForSavedSession(entry.session_id);
+        const title = if (task) |continuing| if (continuing.title.len != 0) continuing.title else entry.title else entry.title;
         writer.print("{{\"sessionId\":\"{s}\",\"title\":", .{entry.session_id.slice()}) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, entry.title);
+        try text.writeJson(writer, title);
         writer.print(",\"messageCount\":\"{d}\",\"modifiedAtUnixMs\":\"{d}\",\"taskId\":", .{ entry.message_count, entry.modified_unix_ms }) catch return error.SnapshotTooLarge;
-        if (self.task_runtime.taskForSavedSession(entry.session_id)) |task_id|
-            writer.print("\"{d}\"}}", .{task_id}) catch return error.SnapshotTooLarge
+        if (task) |continuing|
+            writer.print("\"{d}\"}}", .{continuing.id}) catch return error.SnapshotTooLarge
         else
             writer.writeAll("null}") catch return error.SnapshotTooLarge;
     }

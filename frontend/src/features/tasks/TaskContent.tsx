@@ -759,7 +759,7 @@ export function TaskContent({
           run.additionalInputs.length > 0 || !plan?.transferred.has(run.id),
       )
       .at(-1)?.id ?? null;
-  const renderRunInput = useCallback(
+  const renderOwnRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
       if (!taskId) return null;
       const readingId = runMessageReadingId(run);
@@ -844,6 +844,38 @@ export function TaskContent({
       loadAttachmentThumbnail,
       onOpenSentAttachment,
     ],
+  );
+
+  // A Run's input is the one message of a Run with a fixed place in the
+  // Conversation, wherever the reading plan shows it. What the saved session
+  // holds right before it, from another agent or the MetaCodes CLI, is shown
+  // right before it.
+  const transcriptSegments = task?.transcriptSegments;
+  const renderRunInput = useCallback(
+    (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
+      const input = renderOwnRunInput(run, anchoredOperationId);
+      const before =
+        taskId && transcript
+          ? transcriptSegments?.filter(
+              (segment) => segment.beforeRunId === run.id,
+            )
+          : undefined;
+      if (!taskId || !transcript || !before?.length) return input;
+      return (
+        <Fragment key={anchoredOperationId ?? `input:${run.id}`}>
+          {before.map((segment) => (
+            <TranscriptSegmentView
+              key={`transcript:${taskId}:${segment.fromIndex}`}
+              taskId={taskId}
+              segment={segment}
+              read={transcript.read}
+            />
+          ))}
+          {input}
+        </Fragment>
+      );
+    },
+    [renderOwnRunInput, taskId, transcript, transcriptSegments],
   );
 
   const renderSubmission = useCallback(
@@ -1290,26 +1322,12 @@ export function TaskContent({
         <p>{t("task.created_empty_body")}</p>
       </div>
     ) : null;
-  const headTranscript =
-    transcript !== undefined &&
-    !history?.available &&
-    Boolean(
-      task?.transcriptSegments?.some((segment) => segment.afterRunId === null),
-    );
-  function transcriptSegmentsAfter(runId: string | null, whenEmpty: ReactNode) {
-    if (!task || !transcript) return null;
-    return task.transcriptSegments
-      ?.filter((segment) => segment.afterRunId === runId)
-      .map((segment) => (
-        <TranscriptSegmentView
-          key={`transcript:${task.id}:${segment.fromIndex}`}
-          taskId={task.id}
-          segment={segment}
-          read={transcript.read}
-          whenEmpty={whenEmpty}
-        />
-      ));
-  }
+  // What the session holds after the Task's last Run: everything, for a
+  // Task with no Run yet.
+  const openTranscript =
+    task && transcript
+      ? task.transcriptSegments?.find((segment) => segment.beforeRunId === null)
+      : undefined;
   return (
     <Conversation
       aria-label={task?.title}
@@ -1389,84 +1407,87 @@ export function TaskContent({
         </p>
       )}
       {plan?.before.map(renderOutside)}
-      {
-        // What precedes every Run is shown once no earlier Run is left to
-        // load: until then the top of the page is not the Task's beginning.
-        !history?.available && transcriptSegmentsAfter(null, emptyTask)
-      }
       {task &&
         plan?.runs.map((runPlan) => {
           const { run } = runPlan;
           const isCurrent = run.id === currentRun?.id;
           return (
-            <Fragment key={`${task.id}:${run.id}`}>
-              <RunExchange
-                taskId={task.id}
-                plan={runPlan}
-                isCurrent={isCurrent}
-                latestCopyable={run.id === latestCopyableId}
-                latestInput={run.id === latestInputId}
-                pendingUi={
-                  isCurrent &&
-                  task.pendingUi &&
-                  task.permissionReviewState !== "reviewing" &&
-                  renderPendingUi({
-                    taskId: task.id,
-                    task,
-                    pending: task.pendingUi,
-                    busy: responseDisabled,
-                    respond: onRespond,
-                  })
-                }
-                reviewingPermission={
-                  isCurrent && task.permissionReviewState === "reviewing"
-                }
-                snapshotReceivedAt={
-                  runPlan.presentation.active ? snapshotReceivedAt : null
-                }
-                rechargeAvailable={recharge?.available}
-                rechargeBusy={recharge?.busy}
-                onReport={report}
-                localNodes={runPlan.local.length ? localNodes : undefined}
-                synchronized={synchronized}
-                requestingStop={requestingStop}
-                retryAvailable={retryAvailable}
-                composerHasDraft={composerHasDraft}
-                responseDisabled={responseDisabled}
-                fileChangesEnabled={fileChangesEnabled}
-                outputsEnabled={outputsEnabled}
-                outputsCount={task.conversationOutputs?.length ?? 0}
-                onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
-                webLink={webLink}
-                workspaceIdentity={workspaceIdentity}
-                workspaceRoot={workspaceRoot}
-                onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-                onPrepareRetry={onPrepareRetry}
-                onRetryInput={onRetryInput}
-                onDiscardInputRetry={onDiscardInputRetry}
-                onOpenSettings={onOpenSettings}
-                onPreviewFile={onPreviewFile}
-                onReviewFileChanges={onReviewFileChanges}
-                loadFilePreview={loadFilePreview}
-                describeFile={describeFile}
-                loadRunTools={loadRunTools}
-                securityEpoch={securityEpoch}
-                renderRunSupplement={renderRunSupplement}
-                retryDisabled={retryDisabled}
-                onRecharge={onRecharge}
-                renderRunInput={renderRunInput}
-                renderSubmission={renderSubmission}
-                toolsCache={toolsCache}
-                processDisclosure={processDisclosure}
-                toolDisclosure={toolDisclosure}
-                nowUnixMs={nowUnixMs}
-                followDeferredOutput={followDeferredOutput}
-              />
-              {transcriptSegmentsAfter(run.id, null)}
-            </Fragment>
+            <RunExchange
+              key={`${task.id}:${run.id}`}
+              taskId={task.id}
+              plan={runPlan}
+              isCurrent={isCurrent}
+              latestCopyable={run.id === latestCopyableId}
+              latestInput={run.id === latestInputId}
+              pendingUi={
+                isCurrent &&
+                task.pendingUi &&
+                task.permissionReviewState !== "reviewing" &&
+                renderPendingUi({
+                  taskId: task.id,
+                  task,
+                  pending: task.pendingUi,
+                  busy: responseDisabled,
+                  respond: onRespond,
+                })
+              }
+              reviewingPermission={
+                isCurrent && task.permissionReviewState === "reviewing"
+              }
+              snapshotReceivedAt={
+                runPlan.presentation.active ? snapshotReceivedAt : null
+              }
+              rechargeAvailable={recharge?.available}
+              rechargeBusy={recharge?.busy}
+              onReport={report}
+              localNodes={runPlan.local.length ? localNodes : undefined}
+              synchronized={synchronized}
+              requestingStop={requestingStop}
+              retryAvailable={retryAvailable}
+              composerHasDraft={composerHasDraft}
+              responseDisabled={responseDisabled}
+              fileChangesEnabled={fileChangesEnabled}
+              outputsEnabled={outputsEnabled}
+              outputsCount={task.conversationOutputs?.length ?? 0}
+              onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
+              webLink={webLink}
+              workspaceIdentity={workspaceIdentity}
+              workspaceRoot={workspaceRoot}
+              onPreviewWorkspaceFile={onPreviewWorkspaceFile}
+              onPrepareRetry={onPrepareRetry}
+              onRetryInput={onRetryInput}
+              onDiscardInputRetry={onDiscardInputRetry}
+              onOpenSettings={onOpenSettings}
+              onPreviewFile={onPreviewFile}
+              onReviewFileChanges={onReviewFileChanges}
+              loadFilePreview={loadFilePreview}
+              describeFile={describeFile}
+              loadRunTools={loadRunTools}
+              securityEpoch={securityEpoch}
+              renderRunSupplement={renderRunSupplement}
+              retryDisabled={retryDisabled}
+              onRecharge={onRecharge}
+              renderRunInput={renderRunInput}
+              renderSubmission={renderSubmission}
+              toolsCache={toolsCache}
+              processDisclosure={processDisclosure}
+              toolDisclosure={toolDisclosure}
+              nowUnixMs={nowUnixMs}
+              followDeferredOutput={followDeferredOutput}
+            />
           );
         })}
-      {emptyTask !== null && !headTranscript && emptyTask}
+      {task && transcript && openTranscript ? (
+        <TranscriptSegmentView
+          key={`transcript:${task.id}:${openTranscript.fromIndex}`}
+          taskId={task.id}
+          segment={openTranscript}
+          read={transcript.read}
+          whenEmpty={emptyTask}
+        />
+      ) : (
+        emptyTask
+      )}
       {plan?.after.map(renderOutside)}
       {!task &&
         localSubmissions?.map((entry) => (

@@ -1249,6 +1249,41 @@ desktopVertical: try {
         2,
       ),
     );
+    if (process.env.METAWORK_SAVED_SESSION_UI_HOLD === "1") {
+      const releaseFile = join(root, ".zig-cache/saved-session-ui-release");
+      await rm(releaseFile, { force: true });
+      await writeFile(
+        join(root, ".zig-cache/saved-session-vertical-session.json"),
+        JSON.stringify(
+          {
+            pid: app.pid,
+            binary,
+            appCwd,
+            automationDir,
+            workspaceRoot: canonicalWorkspace,
+            workspaceId,
+            tasks: audit.evidence.tasks,
+          },
+          null,
+          2,
+        ),
+      );
+      process.stdout.write(
+        "Saved session host vertical passed; isolated App awaits UI verification.\n",
+      );
+      await poll(
+        async () => {
+          try {
+            await readFile(releaseFile);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        1_800_000,
+        "Saved session UI verification release",
+      );
+    }
     await stopApplication("Saved session verification complete");
     process.stdout.write(
       `Saved session desktop Host vertical passed: ${audit.evidence.cases.join("; ")}.\n`,

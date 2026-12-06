@@ -110,6 +110,8 @@ export async function runSavedSessionVertical({
     scope:
       "Real Application/Bridge/Product/canonical Core with scripted model replies",
     cases: [],
+    // Which Task each part of the scope left behind, for a reader of the UI.
+    tasks: {},
   };
   const read = async (id) =>
     (await snapshot({ taskId: id })).tasks.find((task) => task.id === id);
@@ -128,6 +130,7 @@ export async function runSavedSessionVertical({
   });
   assert.equal(created.accepted, true, JSON.stringify(created));
   const taskId = created.taskId;
+  evidence.tasks.created = taskId;
   // A title of the user's own, so no automatic title request is made.
   await invoke("metawork.tasks.rename", { taskId, title: "Saved session" });
 
@@ -269,7 +272,7 @@ export async function runSavedSessionVertical({
   async function continueSession(session, expected, prompt, answer) {
     const id = await taskOnSession(session);
     assert.deepEqual((await read(id)).transcriptSegments, [
-      { afterRunId: null, fromIndex: "0", toIndex: null },
+      { beforeRunId: null, fromIndex: "0", toIndex: null },
     ]);
     const shown = await transcriptOf(id);
     assert.deepEqual(
@@ -299,9 +302,9 @@ export async function runSavedSessionVertical({
         "transcript segments around the Task's first Run",
       ),
       [
-        { afterRunId: null, fromIndex: "0", toIndex: held },
+        { beforeRunId: run.id, fromIndex: "0", toIndex: held },
         {
-          afterRunId: run.id,
+          beforeRunId: null,
           fromIndex: String(expected.length + 2),
           toIndex: null,
         },
@@ -412,6 +415,7 @@ export async function runSavedSessionVertical({
         ).taskId,
         id,
       );
+      evidence.tasks[source] = id;
       evidence.cases.push(
         `a ${source} session file was imported, shown from the saved session and continued with its turns in the request`,
       );
@@ -472,12 +476,14 @@ export async function runSavedSessionVertical({
       assert.ok(entry, JSON.stringify(listed));
       assert.equal(entry.taskId, null);
       assert.equal(entry.messageCount, "2");
-      await continueSession(
-        entry,
-        ["remember plum", "noted plum"],
-        "which fruit did the CLI hear",
-        "plum",
-      );
+      evidence.tasks.cli = (
+        await continueSession(
+          entry,
+          ["remember plum", "noted plum"],
+          "which fruit did the CLI hear",
+          "plum",
+        )
+      ).id;
       evidence.cases.push(
         "a session the MetaCodes CLI started was listed, opened as a Task and continued",
       );
@@ -489,7 +495,7 @@ export async function runSavedSessionVertical({
       // What the CLI added is not Product's: it is read from the saved
       // session, after the last Run, without restoring anything.
       assert.deepEqual(restored.transcriptSegments, [
-        { afterRunId: restored.runs[1].id, fromIndex: "4", toIndex: null },
+        { beforeRunId: null, fromIndex: "4", toIndex: null },
       ]);
       assert.deepEqual(
         await transcriptOf(taskId),

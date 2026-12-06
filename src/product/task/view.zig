@@ -1207,8 +1207,8 @@ fn writeTranscriptSegments(writer: *std.Io.Writer, scratch: std.mem.Allocator, t
     writer.writeAll(",\"transcriptSegments\":[") catch return error.SnapshotTooLarge;
     for (segments.items, 0..) |segment, index| {
         if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-        writer.writeAll("{\"afterRunId\":") catch return error.SnapshotTooLarge;
-        try writeInputId(writer, segment.after_run_id);
+        writer.writeAll("{\"beforeRunId\":") catch return error.SnapshotTooLarge;
+        try writeInputId(writer, segment.before_run_id);
         writer.print(",\"fromIndex\":\"{d}\",\"toIndex\":", .{segment.from}) catch return error.SnapshotTooLarge;
         try writeInputId(writer, segment.to);
         writer.writeByte('}') catch return error.SnapshotTooLarge;

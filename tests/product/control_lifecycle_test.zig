@@ -4538,7 +4538,7 @@ test "a Task opened on a session the MetaCodes CLI saved shows what no Run of it
     try std.testing.expectEqual(task_id, again.id);
 
     // With no Run, everything the session holds is shown from the session.
-    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":null}]");
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"beforeRunId\":null,\"fromIndex\":\"0\",\"toIndex\":null}]");
     var answer: SavedSessionAnswer = .{};
     try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(1, task_id, 0, null, null, 32));
     try std.testing.expectEqual(product_control.SavedSessionState.ready, answer.state.?);
@@ -4561,7 +4561,7 @@ test "a Task opened on a session the MetaCodes CLI saved shows what no Run of it
         try std.testing.expectEqual(@as(?u64, 5), run.conversation_position);
         try std.testing.expectEqual(@as(?u64, 6), run.conversation_end);
     }
-    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":null}]");
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"beforeRunId\":\"1\",\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"beforeRunId\":null,\"fromIndex\":\"6\",\"toIndex\":null}]");
     // A reader that asks for everything still gets only what is not the Run's.
     try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(4, task_id, 0, null, null, 32));
     try expectContains(answer.text(), "{\"total\":\"6\"");
@@ -4573,7 +4573,7 @@ test "a Task opened on a session the MetaCodes CLI saved shows what no Run of it
     const before = try scenario.restart();
     defer std.testing.allocator.free(before);
     fake_core.appendExternalTurns(&cli, 1);
-    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":null}]");
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "{\"beforeRunId\":null,\"fromIndex\":\"6\",\"toIndex\":null}]");
     // Opening the Task reads the CLI's turn without restoring a Session.
     try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(5, task_id, 6, null, null, 32));
     try expectContains(answer.text(), "{\"total\":\"8\",\"compactBoundary\":\"0\",\"previousBefore\":null,\"messages\":[{\"index\":\"6\",\"role\":\"user\"");
@@ -4595,7 +4595,7 @@ test "a Task opened on a session the MetaCodes CLI saved shows what no Run of it
         try std.testing.expectEqual(@as(?u64, 9), run.conversation_position);
         try std.testing.expectEqual(@as(?u64, 10), run.conversation_end);
     }
-    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":\"8\"},{\"afterRunId\":\"2\",\"fromIndex\":\"10\",\"toIndex\":null}]");
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"beforeRunId\":\"1\",\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"beforeRunId\":\"2\",\"fromIndex\":\"6\",\"toIndex\":\"8\"},{\"beforeRunId\":null,\"fromIndex\":\"10\",\"toIndex\":null}]");
     try expectContains(scenario.history(), "\"conversation_position\":9,\"conversation_end\":10,");
 }
 
@@ -4662,9 +4662,9 @@ test "a session imported from another agent is listed and becomes the Task that 
     const session = lifecycle.SavedSessionId.parse("c00000000000000000000001").?;
     const created = try scenario.control.createSavedSessionTask(session, "imported from codex", workspace, null, selection, null, null, null);
     try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"c00000000000000000000001\"");
-    // The listing says which Task continues the session.
     try answer.settle(&scenario.control, scenario.control.beginSavedSessionList(6, manual.workspace_id, manual.expected_epoch));
-    try expectContains(answer.text(), "\"sessionId\":\"c00000000000000000000001\",\"title\":\"session 0001\",\"messageCount\":\"4\",\"modifiedAtUnixMs\":\"1000\",\"taskId\":\"1\"}");
+    // The listing says which Task continues the session, under its title.
+    try expectContains(answer.text(), "\"sessionId\":\"c00000000000000000000001\",\"title\":\"imported from codex\",\"messageCount\":\"4\",\"modifiedAtUnixMs\":\"1000\",\"taskId\":\"1\"}");
 
     // The imported history is shown from the session and is what the next
     // Run continues.
