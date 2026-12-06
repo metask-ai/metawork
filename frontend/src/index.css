@@ -11283,7 +11283,8 @@ button.reply-image-open {
 .file-preview-decoded[data-ready="false"] > img {
   visibility: hidden;
 }
-.file-preview-image-feedback {
+.file-preview-image-feedback,
+.media-lightbox-state {
   display: grid;
   align-items: center;
   justify-items: center;
@@ -11339,7 +11340,6 @@ button.reply-image-open {
 }
 .media-lightbox-state {
   margin: 0;
-  padding: 32px 0;
   color: var(--ui-content-muted);
   font-size: 13px;
 }
