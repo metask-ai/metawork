@@ -11283,7 +11283,8 @@ button.reply-image-open {
 .file-preview-decoded[data-ready="false"] > img {
   visibility: hidden;
 }
-.file-preview-image-feedback {
+.file-preview-image-feedback,
+.media-lightbox-state {
   display: grid;
   align-items: center;
   justify-items: center;
@@ -11291,13 +11292,23 @@ button.reply-image-open {
 }
 
 .media-lightbox {
-  gap: 12px;
-  width: min(72rem, calc(100vw - 2rem));
-  padding: 16px;
+  --frame-width: min(72rem, calc(100vw - 2rem));
+  --frame-padding: 16px;
+  --frame-gap: 12px;
+  --bar-height: 2.25rem;
+  /* Account for padding and the dialog's one-pixel border on both sides. */
+  --frame-inset: calc(2 * (var(--frame-padding) + 1px));
+  gap: var(--frame-gap);
+  width: max-content;
+  min-width: min(16rem, var(--frame-width));
+  max-width: var(--frame-width);
+  padding: var(--frame-padding);
 }
 .media-lightbox-bar {
   display: flex;
   align-items: center;
+  height: var(--bar-height);
+  contain: inline-size;
   gap: 8px;
 }
 .media-lightbox-title {
@@ -11312,16 +11323,23 @@ button.reply-image-open {
   display: grid;
   place-items: center;
   min-height: 0;
-  overflow: auto;
+  text-align: center;
+}
+/* Only the visible image or feedback contributes to the popup's size. */
+.media-lightbox-body .file-preview-decoded {
+  display: contents;
+}
+.media-lightbox-body .file-preview-decoded[data-ready="false"] > img {
+  display: none;
 }
 .media-lightbox-body .file-preview-decoded > img {
-  max-width: 100%;
-  max-height: calc(100dvh - 10rem);
-  object-fit: contain;
+  max-width: calc(var(--frame-width) - var(--frame-inset));
+  max-height: calc(
+    100dvh - 2rem - var(--frame-inset) - var(--bar-height) - var(--frame-gap)
+  );
 }
 .media-lightbox-state {
   margin: 0;
-  padding: 32px 0;
   color: var(--ui-content-muted);
   font-size: 13px;
 }
