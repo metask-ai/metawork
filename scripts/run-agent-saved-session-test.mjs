@@ -106,7 +106,6 @@ async function agent(mode, prompt, answer, savedId) {
       "--",
       mode,
       endpoint,
-      stateRoot,
       workspace,
       prompt,
       resultPath,
@@ -117,6 +116,8 @@ async function agent(mode, prompt, answer, savedId) {
       label: `Agent saved session ${mode}`,
       env: {
         ...process.env,
+        // As the application does for its execution process.
+        METACODES_HOME: stateRoot,
         RG_BIN: path.join(bundle.root, bundle.manifest.runtime_assets[0].path),
       },
     },

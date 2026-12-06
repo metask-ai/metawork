@@ -207,8 +207,6 @@ pub const Options = struct {
     heartbeat_deadline_ms: u64 = default_heartbeat_deadline_ms,
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
-    /// The AgentCore state root, when the window names one. Passed on.
-    state_root: ?[]const u8 = null,
     logging: ?@import("app_logging").Launch = null,
     log_sink: ?log.Sink = null,
     /// Tests only: called with a started process's `lost` flag before the
@@ -607,17 +605,6 @@ const Generation = struct {
             execution_host.data_root_flag,
             data_root,
         })) |argument| arguments.appendAssumeCapacity(argument) else |_| {};
-        var state_root_text: [4096 + execution_host.state_root_flag.len]u8 = undefined;
-        // Unlike the data root, this one decides whose saved sessions the
-        // process reads and writes, so one that does not fit starts nothing.
-        if (owner.options.state_root) |state_root| arguments.appendAssumeCapacity(std.fmt.bufPrint(&state_root_text, "{s}{s}", .{
-            execution_host.state_root_flag,
-            state_root,
-        }) catch {
-            self.pending.deinit();
-            owner.allocator.destroy(self);
-            return null;
-        });
         const logging = @import("app_logging");
         var directory_text: [4096 + logging.directory_flag.len]u8 = undefined;
         var session_text: [32 + logging.session_flag.len]u8 = undefined;

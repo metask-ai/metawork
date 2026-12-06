@@ -29,7 +29,6 @@ pub fn main(init: std.process.Init) !void {
     _ = args.skip();
     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.MissingMode) orelse return error.UnknownMode;
     const endpoint = args.next() orelse return error.MissingEndpoint;
-    const state_root = args.next() orelse return error.MissingStateRoot;
     const workspace = args.next() orelse return error.MissingWorkspace;
     const prompt = args.next() orelse return error.MissingPrompt;
     const result_path = args.next() orelse return error.MissingResultPath;
@@ -37,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.next() != null) return error.UnexpectedArgument;
     if ((mode == .open) != (saved_id != null)) return error.SavedSessionIdMismatch;
 
-    const runtime = try agent.Runtime.init(init.io, allocator, .{ .max_sessions = 2, .state_root = state_root });
+    const runtime = try agent.Runtime.init(init.io, allocator, .{ .max_sessions = 2 });
     defer {
         runtime.shutdown() catch unreachable;
         runtime.deinit();

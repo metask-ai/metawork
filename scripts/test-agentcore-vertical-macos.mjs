@@ -1207,9 +1207,9 @@ desktopVertical: try {
       catalog,
       historyPath: join(dataRoot, "workbench", "workbench-history.sqlite"),
       checkpointRoot: join(dataRoot, "workbench", "checkpoints"),
-      // An automation build's user home is its Workspace, and the window
-      // names the state root below it.
-      stateRoot: join(canonicalWorkspace, ".metacodes"),
+      // The execution process keeps AgentCore state in the application's
+      // own directory, so that is where the CLI has to be pointed.
+      stateRoot: join(dataRoot, "agentcore"),
       cli: process.env.METACODES_BIN
         ? path.resolve(process.env.METACODES_BIN)
         : null,
@@ -3489,10 +3489,10 @@ async function readCheckpointEvidence(
   };
 }
 
-// An automation build's user home is its Workspace, and the window names the
-// AgentCore state root below it.
+// The execution process keeps AgentCore state in the application's own
+// directory.
 async function readSavedSession(sessionId) {
-  const projects = join(canonicalWorkspace, ".metacodes", "projects");
+  const projects = join(dataRoot, "agentcore", "projects");
   let entries;
   try {
     entries = await readdir(projects);

@@ -183,7 +183,7 @@ pub const Host = struct {
         explicit: []const []const u8,
     };
 
-    pub const max_extra_arguments = 5;
+    pub const max_extra_arguments = 4;
 
     /// Run once the child has been reaped and before the read end closes.
     ///
@@ -596,25 +596,12 @@ pub const data_root_flag = "--data-root=";
 
 /// The data root the window passed, if it passed one. The caller owns it.
 pub fn dataRoot(args: std.process.Args, gpa: std.mem.Allocator) ?[]u8 {
-    return flagValue(args, gpa, data_root_flag);
-}
-
-/// The state root AgentCore keeps saved sessions under, when the window
-/// names one. Without it AgentCore resolves the root itself.
-pub const state_root_flag = "--state-root=";
-
-/// The state root the window passed, if it passed one. The caller owns it.
-pub fn stateRoot(args: std.process.Args, gpa: std.mem.Allocator) ?[]u8 {
-    return flagValue(args, gpa, state_root_flag);
-}
-
-fn flagValue(args: std.process.Args, gpa: std.mem.Allocator, flag: []const u8) ?[]u8 {
     var iterator = std.process.Args.Iterator.initAllocator(args, gpa) catch return null;
     defer iterator.deinit();
     _ = iterator.next(); // argv[0]
     while (iterator.next()) |argument| {
-        if (!std.mem.startsWith(u8, argument, flag)) continue;
-        const value = argument[flag.len..];
+        if (!std.mem.startsWith(u8, argument, data_root_flag)) continue;
+        const value = argument[data_root_flag.len..];
         if (value.len == 0) return null;
         return gpa.dupe(u8, value) catch null;
     }

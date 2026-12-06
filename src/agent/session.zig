@@ -508,13 +508,6 @@ pub const Limits = struct {
     /// its own: Product routes events to a Task by route id, and Tasks it has
     /// not touched since still hold the dead process's ids.
     session_id_floor: u64 = 0,
-    /// The absolute state root AgentCore keeps saved sessions under.
-    ///
-    /// Empty leaves the library to resolve it the way the MetaCodes CLI does
-    /// (`METACODES_HOME`, else the user's `.metacodes`), which is what makes
-    /// a session saved here one the CLI finds. The setting belongs to the
-    /// process: every Runtime in it has to name the same root.
-    state_root: []const u8 = "",
 };
 
 const max_core_session_id_bytes: usize = @intCast(wire.MAX_SESSION_ID_BYTES_V1);
@@ -970,8 +963,7 @@ pub const Session = struct {
                 if (result.struct_size != @sizeOf(wire.CompactResultV1) or
                     result.window_tokens == 0 or result.window_tokens > std.math.maxInt(u32) or
                     result.manual_compact_threshold != result.window_tokens / 2 or
-                    result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or
-                    result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE or
+                    !transcriptResultValid(self.saved, result.transcript_outcome_code, result.transcript_error_code) or
                     !allZero(&result.reserved))
                 {
                     self.dependency_contract_failure = true;
@@ -2393,7 +2385,7 @@ pub const Session = struct {
 
             // Admission counts and transcript results are defined even on failed Runs.
             if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count) or
-                result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE)
+                !transcriptResultValid(self.saved, result.transcript_outcome_code, result.transcript_error_code))
             {
                 self.dependency_contract_failure = true;
                 failure = .dependency_contract;
@@ -4369,6 +4361,19 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
     };
 }
 
+/// Only a saved Session writes a transcript. It reports each flush, and a
+/// failed one names its error; the saved session then stays behind until a
+/// later flush repairs it, which `savedSessionState` shows.
+fn transcriptResultValid(saved: bool, outcome_code: u32, error_code: u32) bool {
+    return switch (outcome_code) {
+        wire.TRANSCRIPT_OUTCOME_NONE => error_code == wire.TRANSCRIPT_ERROR_NONE,
+        wire.TRANSCRIPT_OUTCOME_WRITTEN => saved and error_code == wire.TRANSCRIPT_ERROR_NONE,
+        wire.TRANSCRIPT_OUTCOME_FAILED => saved and error_code >= wire.TRANSCRIPT_ERROR_PERMISSION_DENIED and
+            error_code <= wire.TRANSCRIPT_ERROR_IO,
+        else => false,
+    };
+}
+
 fn allZero(values: []const u64) bool {
     for (values) |value| if (value != 0) return false;
     return true;
@@ -4543,4 +4548,27 @@ test "delivery attestation claims only the exact successful Host receipt once" {
     try std.testing.expect(tail.delivered_files[1] == null);
     try std.testing.expect(session.takeTerminalReceiptsLocked().isEmpty());
     try std.testing.expect(session.delivery_receipts[1] != null);
+}
+
+test "a transcript write is accepted only from a saved Session and a failed one names its error" {
+    const none = wire.TRANSCRIPT_OUTCOME_NONE;
+    const written = wire.TRANSCRIPT_OUTCOME_WRITTEN;
+    const failed = wire.TRANSCRIPT_OUTCOME_FAILED;
+    const no_error = wire.TRANSCRIPT_ERROR_NONE;
+    const io_error = wire.TRANSCRIPT_ERROR_IO;
+
+    try std.testing.expect(transcriptResultValid(false, none, no_error));
+    try std.testing.expect(!transcriptResultValid(false, written, no_error));
+    try std.testing.expect(!transcriptResultValid(false, failed, io_error));
+
+    try std.testing.expect(transcriptResultValid(true, none, no_error));
+    try std.testing.expect(transcriptResultValid(true, written, no_error));
+    try std.testing.expect(transcriptResultValid(true, failed, wire.TRANSCRIPT_ERROR_PERMISSION_DENIED));
+    try std.testing.expect(transcriptResultValid(true, failed, io_error));
+
+    try std.testing.expect(!transcriptResultValid(true, none, io_error));
+    try std.testing.expect(!transcriptResultValid(true, written, io_error));
+    try std.testing.expect(!transcriptResultValid(true, failed, no_error));
+    try std.testing.expect(!transcriptResultValid(true, failed, io_error + 1));
+    try std.testing.expect(!transcriptResultValid(true, failed + 1, no_error));
 }

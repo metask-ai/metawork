@@ -438,6 +438,10 @@ pub const FakeSession = struct {
     compact_boundary: usize = 0,
     /// The saved session a Session created with `persist_transcript` writes.
     saved: ?*FakeSavedSession = null,
+    /// How the last write to the saved session went, as the Run or Compact
+    /// result that follows it reports.
+    transcript_outcome: u32 = wire.TRANSCRIPT_OUTCOME_NONE,
+    transcript_error: u32 = wire.TRANSCRIPT_ERROR_NONE,
 
     pub fn lock(self: *FakeSession) void {
         self.mutex.lockUncancelable(fixtureIo());
@@ -465,14 +469,18 @@ pub const FakeSession = struct {
     }
 
     /// Writes the Conversation to the saved session, as the real Core does
-    /// after a Run, a compaction and a rewind. A write that fails is not
-    /// reported, there or here: the saved session just stays behind.
+    /// after a Run, a compaction and a rewind. A write that fails leaves the
+    /// saved session behind and is named in the operation's result.
     fn writeSavedLocked(self: *FakeSession) void {
         const saved = self.saved orelse return;
         if (fake_core.saved_session_write_failures.load(.acquire) != 0) {
             _ = fake_core.saved_session_write_failures.fetchSub(1, .acq_rel);
+            self.transcript_outcome = wire.TRANSCRIPT_OUTCOME_FAILED;
+            self.transcript_error = wire.TRANSCRIPT_ERROR_IO;
             return;
         }
+        self.transcript_outcome = wire.TRANSCRIPT_OUTCOME_WRITTEN;
+        self.transcript_error = wire.TRANSCRIPT_ERROR_NONE;
         saved.written = true;
         saved.conversation = self.conversation;
         saved.message_count = self.message_count;
@@ -1322,7 +1330,7 @@ pub fn sessionCreate(
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     };
-    if (config.?.persist_transcript > 1 or config.?.reserved1 != 0 or
+    if (config.?.persist_transcript > 1 or config.?.run_control_flags != 0 or config.?.new_session_id.len != 0 or
         (saved_session_id.len != 0 and (config.?.persist_transcript != 1 or
             lifecycle.SavedSessionId.parse(saved_session_id) == null)))
     {
@@ -2277,6 +2285,10 @@ pub fn sessionCompact(
         defer session.unlock();
         session.compact_boundary = @min(session.message_count, session.compact_boundary + 2);
         session.writeSavedLocked();
+        if (session.saved != null) {
+            result.transcript_outcome_code = session.transcript_outcome;
+            result.transcript_error_code = session.transcript_error;
+        }
     }
     return wire.STATUS_OK;
 }
@@ -2854,6 +2866,9 @@ pub fn sessionRunInput(
             .mismatched_checkpoint_outcome => wire.RUN_CHECKPOINT_RESOURCE_LIMIT,
             else => wire.RUN_CHECKPOINT_NONE,
         };
+        // This Run's turn was written to the saved session when it was admitted.
+        result.transcript_outcome_code = session.transcript_outcome;
+        result.transcript_error_code = session.transcript_error;
         if (plan == .unexpected_transcript_write) result.transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_WRITTEN;
         if (plan == .invalid_result_flags) result.result_flags = 1 << 31;
         result.input_accepted_count = session.input_accepted;

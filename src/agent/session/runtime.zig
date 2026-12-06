@@ -267,12 +267,6 @@ pub const Runtime = struct {
             };
         errdefer mcp_servers.deinit();
         mcp_servers.attach(&runtime_config);
-        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
-        settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
-        if (limits.state_root.len != 0) {
-            settings.state_dir = sdk.bytesView(limits.state_root);
-            runtime_config.settings = &settings;
-        }
         var diagnostic = emptyOwnedBytes();
         var runtime: ?*wire.RuntimeHandle = null;
         const status = api.runtime().create()(&runtime_config, null, &runtime, &diagnostic);

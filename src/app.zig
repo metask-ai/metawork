@@ -1096,10 +1096,8 @@ fn createAgentRuntime(
     notifier: agent.EventReadyNotifier,
     mcp_input: ?*agent.McpRuntimeInput,
     session_id_floor: u64,
-    state_root: []const u8,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
-        .state_root = state_root,
         .log_sink = logging.sink(),
         .max_sessions = 50,
         .mcp_input = mcp_input,
@@ -1157,12 +1155,11 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const Factory = struct {
         io: std.Io,
         floor: u64,
-        state_root: []const u8,
         runtime: ?*agent.Runtime = null,
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor, self.state_root) catch return null;
+            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1190,9 +1187,6 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     var factory: Factory = .{
         .io = init.io,
         .floor = floor,
-        // Absent in ordinary use, where AgentCore resolves the state root
-        // the way the MetaCodes CLI does.
-        .state_root = execution_host.stateRoot(init.minimal.args, init.gpa) orelse "",
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
@@ -1419,7 +1413,6 @@ pub fn run(init: std.process.Init) !void {
         .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
-        .state_root = paths_state.saved_session_root,
     });
     // After Product has let go of every Session, which the teardown below
     // does first: deferred calls run in reverse.

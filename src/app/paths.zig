@@ -28,10 +28,6 @@ pub const Paths = struct {
     skill_staging_len: usize = 0,
     mcp_len: usize = 0,
     canonical_user_home: ?[:0]u8 = null,
-    /// The AgentCore state root, when this process has to name one. Null
-    /// leaves AgentCore to resolve it as the MetaCodes CLI does, which is
-    /// what lets the two continue each other's saved sessions.
-    saved_session_root: ?[]u8 = null,
 
     pub fn init(
         self: *Paths,
@@ -111,16 +107,9 @@ pub const Paths = struct {
             resolveCanonicalDirectory(io, allocator, home)
         else
             resolveCanonicalUserHome(io, allocator, env_map);
-        self.saved_session_root = try savedSessionRoot(
-            allocator,
-            configured_user_home != null,
-            self.canonical_user_home,
-        );
     }
 
     pub fn deinit(self: *Paths) void {
-        if (self.saved_session_root) |root| self.allocator.free(root);
-        self.saved_session_root = null;
         if (self.canonical_user_home) |home| self.allocator.free(home);
         self.canonical_user_home = null;
     }
@@ -231,27 +220,6 @@ test "product and automation data roots are compile-time isolated" {
             dataDirectoryName(.windows),
         );
     }
-}
-
-/// A configured home stands in for the user's, so saved sessions go below it
-/// too and never into the real user's. Otherwise AgentCore resolves the root.
-fn savedSessionRoot(
-    allocator: std.mem.Allocator,
-    home_configured: bool,
-    canonical_user_home: ?[]const u8,
-) std.mem.Allocator.Error!?[]u8 {
-    if (!home_configured) return null;
-    const home = canonical_user_home orelse return null;
-    return try std.fs.path.join(allocator, &.{ home, ".metacodes" });
-}
-
-test "only a configured home names the AgentCore state root" {
-    const allocator = std.testing.allocator;
-    try std.testing.expectEqual(@as(?[]u8, null), try savedSessionRoot(allocator, false, "/home/user"));
-    try std.testing.expectEqual(@as(?[]u8, null), try savedSessionRoot(allocator, true, null));
-    const root = (try savedSessionRoot(allocator, true, "/isolated/home")).?;
-    defer allocator.free(root);
-    try std.testing.expectEqualStrings("/isolated/home" ++ std.fs.path.sep_str ++ ".metacodes", root);
 }
 
 test "canonical user home keeps its sentinel allocation through release" {
