@@ -439,6 +439,44 @@ export const enUS = {
   "report.session.unavailable":
     "The session could not be exported. Go back to try again or to send the report without it.",
   "report.back": "Back",
+  "reproduce.entry": "Reproduce a report",
+  "reproduce.title": "Reproduce a report",
+  "reproduce.description":
+    "Downloads the session a report attached, saves it in the project folder you choose, and opens it as a Task you can continue. The download needs the feedback service's admin token: start MetaWork with it in the environment variable METACODES_FEEDBACK_TOKEN.",
+  "reproduce.report_id": "Report number",
+  "reproduce.folder": "Project folder",
+  "reproduce.no_folder":
+    "Add a project folder first. The report's session is saved in it.",
+  "reproduce.start": "Reproduce",
+  "reproduce.working": "Downloading and saving…",
+  "reproduce.imported":
+    "The session of report {id} ({count} messages) was saved in “{folder}”. This is what the report says of where it came from.",
+  "reproduce.open_task": "Open as a Task",
+  "reproduce.report.version": "Version",
+  "reproduce.report.model": "Model",
+  "reproduce.report.unknown": "Not recorded",
+  "reproduce.report.created": "Reported at",
+  "reproduce.report.client": "Environment",
+  "reproduce.report.diagnostics": "Diagnostics",
+  "reproduce.report.no_diagnostics": "The report has no diagnostics.",
+  "reproduce.failure.no_token":
+    "This launch has no admin token. Quit MetaWork, set the environment variable METACODES_FEEDBACK_TOKEN and start it again from a terminal.",
+  "reproduce.failure.workspace_unavailable":
+    "This project folder is not available now. Choose another one.",
+  "reproduce.failure.token_refused":
+    "The feedback service did not accept the admin token.",
+  "reproduce.failure.not_found":
+    "The feedback service has no report with this number.",
+  "reproduce.failure.no_session":
+    "This report attached no session, so there is nothing to reproduce.",
+  "reproduce.failure.invalid":
+    "What this report attached is not a session that can be restored.",
+  "reproduce.failure.too_large":
+    "This report's bundle is too large to reproduce here.",
+  "reproduce.failure.unavailable":
+    "The report could not be reproduced. Check the network and try again; one report is reproduced at a time.",
+  "reproduce.failure.open":
+    "The session was saved, but it could not be opened as a Task. Try again.",
   "report.upload_session": "Upload",
   "report.confirm_title": "Upload this conversation?",
   "report.confirm_description":

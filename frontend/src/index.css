@@ -10270,6 +10270,34 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: pre-wrap;
   user-select: text;
 }
+.reproduce-report {
+  display: grid;
+  gap: 10px;
+  max-height: 320px;
+  overflow: auto;
+  font-size: 13px;
+  user-select: text;
+}
+.reproduce-report p {
+  margin: 0;
+}
+.reproduce-facts {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+}
+.reproduce-facts div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.reproduce-facts dt {
+  color: var(--ui-content-muted);
+}
+.reproduce-facts dd {
+  margin: 0;
+  text-align: end;
+}
 .run-diagnostics .feedback-diagnostics {
   border-top: 1px solid var(--ui-border);
 }

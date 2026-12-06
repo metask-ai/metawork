@@ -386,6 +386,37 @@ export const zhCN: Record<MessageId, string> = {
     "这个任务的会话超过 32 MB，不能附上。可以返回，不附会话发送。",
   "report.session.unavailable": "会话没能导出。可以返回重试，或不附会话发送。",
   "report.back": "返回",
+  "reproduce.entry": "复现反馈",
+  "reproduce.title": "复现反馈",
+  "reproduce.description":
+    "下载一条报告附带的会话，保存到所选的项目文件夹，再打开成任务接着聊。下载需要反馈服务的管理令牌：启动 MetaWork 时放在环境变量 METACODES_FEEDBACK_TOKEN 里。",
+  "reproduce.report_id": "报告编号",
+  "reproduce.folder": "项目文件夹",
+  "reproduce.no_folder": "先添加一个项目文件夹，报告的会话要保存在里面。",
+  "reproduce.start": "复现",
+  "reproduce.working": "正在下载并保存…",
+  "reproduce.imported":
+    "报告 {id} 的会话（{count} 条消息）已保存到「{folder}」。原报告的信息如下。",
+  "reproduce.open_task": "打开为任务",
+  "reproduce.report.version": "版本",
+  "reproduce.report.model": "模型",
+  "reproduce.report.unknown": "未记录",
+  "reproduce.report.created": "上报时间",
+  "reproduce.report.client": "环境",
+  "reproduce.report.diagnostics": "诊断信息",
+  "reproduce.report.no_diagnostics": "这条报告没有诊断信息。",
+  "reproduce.failure.no_token":
+    "这次启动没有管理令牌。退出 MetaWork，设置环境变量 METACODES_FEEDBACK_TOKEN 后从终端重新启动。",
+  "reproduce.failure.workspace_unavailable":
+    "这个项目文件夹现在不可用，换一个再试。",
+  "reproduce.failure.token_refused": "反馈服务没有接受这个管理令牌。",
+  "reproduce.failure.not_found": "反馈服务里没有这个编号的报告。",
+  "reproduce.failure.no_session": "这条报告没有附带会话，无法复现。",
+  "reproduce.failure.invalid": "这条报告附带的内容不是可以恢复的会话。",
+  "reproduce.failure.too_large": "这条报告的复现包太大，无法在这里复现。",
+  "reproduce.failure.unavailable":
+    "没能复现这条报告。请检查网络后重试；同一时间只能复现一条。",
+  "reproduce.failure.open": "会话已保存，但没能打开成任务。请重试。",
   "report.upload_session": "上传",
   "report.confirm_title": "确认上传这段会话？",
   "report.confirm_description":

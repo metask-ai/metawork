@@ -302,6 +302,10 @@ fn writeHeader(writer: *std.Io.Writer, signature: u32, entry: Attachment, crc: u
 
 const reports_url = "https://support.metask-ai.com/api/reports/";
 
+/// Where a maintainer's launch carries the service's admin token: the
+/// variable the MetaCodes CLI reads for the same purpose.
+pub const admin_token_environment = "METACODES_FEEDBACK_TOKEN";
+
 /// A report id as the service issues it, safe as one URL path segment.
 pub fn validReportId(id: []const u8) bool {
     if (id.len <= 3 or id.len > Limits.report_id_bytes or !std.mem.startsWith(u8, id, "FB-")) return false;

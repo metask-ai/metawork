@@ -110,12 +110,12 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.Dir.cwd().createDir(init.io, export_dir, .default_dir);
         const port = runtime.runtimePort();
         const exported = try port.exportSavedSession(workspace, source, export_dir);
-        const transcript = exported.transcript orelse return error.ExportWithoutTranscript;
+        const exported_transcript = exported.transcript orelse return error.ExportWithoutTranscript;
         if (exported.meta == null) return error.ExportWithoutMeta;
         const transcript_path = try std.fs.path.join(allocator, &.{ export_dir, agent.SavedSessionExport.Kind.transcript.name() });
         defer allocator.free(transcript_path);
-        if ((try std.Io.Dir.cwd().statFile(init.io, transcript_path, .{})).size != transcript.bytes) return error.ExportSizeMismatch;
-        masked_lines = transcript.masked_lines;
+        if ((try std.Io.Dir.cwd().statFile(init.io, transcript_path, .{})).size != exported_transcript.bytes) return error.ExportSizeMismatch;
+        masked_lines = exported_transcript.masked_lines;
         // AgentCore never replaces an earlier export.
         if (port.exportSavedSession(workspace, source, export_dir)) |_| return error.ExportReplacedFiles else |err| {
             if (err != error.SavedSessionCallFailed) return err;

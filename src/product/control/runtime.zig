@@ -11273,7 +11273,10 @@ pub const Runtime = struct {
 
     /// Sessions are saved per directory, and only a Manual Workspace is a
     /// directory the user chose.
-    fn savedSessionWorkspaceRoot(self: *const Runtime, workspace_id: u64, expected_epoch: u64) ?[]const u8 {
+    /// The directory AgentCore keeps the saved sessions of a Manual
+    /// Workspace under, when a Task can be created in it now. Main-thread
+    /// only; borrowed.
+    pub fn savedSessionWorkspaceRoot(self: *const Runtime, workspace_id: u64, expected_epoch: u64) ?[]const u8 {
         const authority = self.workspace.taskCreateAuthority(workspace_id, expected_epoch, false) catch return null;
         if (authority.kind != .manual) return null;
         return authority.canonical_root;

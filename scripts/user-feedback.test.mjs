@@ -309,3 +309,99 @@ test("a saved session is exported by the Host and submitted by name, never stage
     assert.equal((await client.exportFeedbackSession(key, "9")).state, state);
   }
 });
+
+test("a report is reproduced by the Host, which answers the saved session and what the report says of itself", async () => {
+  const calls = [];
+  const origin = {
+    reportId: "FB-20261206-XBB5TQ5P",
+    kind: "bug",
+    createdAt: "2026-12-06T05:39:40.077Z",
+    version: "0.3.4",
+    model: "glm-5.3",
+    client: [{ name: "os", value: "macos" }],
+    diagnostics: [{ name: "http_status", value: "429" }],
+  };
+  let answer = {
+    state: "imported",
+    sessionId: "000001a2431a8119c7b05379",
+    messageCount: "2",
+    report: origin,
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      if (command === "metawork.events.connect") return connected;
+      calls.push({ command, payload });
+      return { requestId: payload.requestId, ...answer };
+    }),
+  });
+  await assert.rejects(
+    client.reproduceFeedback(origin.reportId, "7", "1"),
+    /Host connection is unavailable/,
+  );
+  await client.connect();
+
+  const reproduced = await client.reproduceFeedback(origin.reportId, "7", "1");
+  assert.equal(reproduced.state, "imported");
+  assert.equal(reproduced.sessionId, "000001a2431a8119c7b05379");
+  assert.deepEqual(reproduced.report, origin);
+  assert.equal(calls[0].command, "metawork.feedback.reproduce");
+  // The request names the report and the folder; no token passes through.
+  assert.deepEqual(Object.keys(calls[0].payload).sort(), [
+    "expectedWorkspaceEpoch",
+    "generation",
+    "reportId",
+    "requestId",
+    "workspaceId",
+  ]);
+  assert.equal(calls[0].payload.reportId, origin.reportId);
+  assert.equal(calls[0].payload.workspaceId, "7");
+
+  for (const state of [
+    "no_token",
+    "workspace_unavailable",
+    "token_refused",
+    "not_found",
+    "no_session",
+    "invalid",
+    "too_large",
+    "unavailable",
+  ]) {
+    answer = { state, sessionId: null, messageCount: null, report: null };
+    assert.equal(
+      (await client.reproduceFeedback(origin.reportId, "7", "1")).state,
+      state,
+    );
+  }
+  // An answer for another report, a failure that names a session, or an
+  // imported one that names none is not an answer.
+  for (const invalid of [
+    {
+      state: "imported",
+      sessionId: "000001a2431a8119c7b05379",
+      messageCount: "2",
+      report: { ...origin, reportId: "FB-20261206-OTHERONE" },
+    },
+    {
+      state: "not_found",
+      sessionId: "000001a2431a8119c7b05379",
+      messageCount: null,
+      report: null,
+    },
+    { state: "imported", sessionId: null, messageCount: null, report: null },
+    {
+      state: "imported",
+      sessionId: "../../etc",
+      messageCount: "2",
+      report: origin,
+    },
+    {
+      state: "imported",
+      sessionId: "000001a2431a8119c7b05379",
+      messageCount: "2",
+      report: { ...origin, kind: "crash" },
+    },
+  ]) {
+    answer = invalid;
+    await assert.rejects(client.reproduceFeedback(origin.reportId, "7", "1"));
+  }
+});

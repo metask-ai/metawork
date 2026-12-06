@@ -109,6 +109,7 @@ import { AboutSettingsContent } from "../features/account/AboutSettingsContent.t
 import type { UpdateControls } from "../features/account/update-actions.ts";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
+import { ReproduceFeedbackDialog } from "../features/feedback/ReproduceFeedback.tsx";
 import { accountFeedback } from "../features/account/account-feedback.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import {
@@ -645,6 +646,7 @@ export default function App() {
     client,
     bridgeReady,
   );
+  const [reproduceOpen, setReproduceOpen] = useState(false);
   // Stable for the life of the client, so a transcript segment is read once
   // for each stretch it shows.
   const taskTranscript = useMemo(
@@ -3486,25 +3488,27 @@ export default function App() {
     dispatchWorkbench({ type: "task.selected", taskId });
   }
   /**
-   * Opens the Task that continues a saved session, creating it in the new
-   * Task's project folder with the new Task's model and approval mode when
-   * none does yet. Resolves to why it could not.
+   * Opens the Task that continues a saved session, creating it in `folder`,
+   * the new Task's project folder unless another is named, with the new
+   * Task's model and approval mode when none does yet. Resolves to why it
+   * could not.
    */
   async function openSavedSession(
     session: SavedSessionEntry,
+    folder: { id: string; epoch: string } | undefined = composerWorkspace,
   ): Promise<MessageId | null> {
     if (session.taskId !== null) {
       openTask(session.taskId);
       return null;
     }
-    if (!composerWorkspace || !newTaskModelState.intent)
+    if (!folder || !newTaskModelState.intent)
       return "saved_session.failure.unavailable";
     const generation = bridgeGenerationRef.current;
     const created = await client.createTask(
       {
         kind: "manual",
-        workspaceId: composerWorkspace.id,
-        expectedWorkspaceEpoch: composerWorkspace.epoch,
+        workspaceId: folder.id,
+        expectedWorkspaceEpoch: folder.epoch,
         ensureProjectEntry: true,
       },
       newTaskModelState.intent,
@@ -6649,6 +6653,7 @@ export default function App() {
                 updateControls={updateControls}
                 onOpenExternalLink={openExternalLink}
                 onFeedback={() => feedback.open({ kind: "suggestion" })}
+                onReproduce={() => setReproduceOpen(true)}
                 automaticErrorReports={{
                   enabled: feedback.automaticErrorReports,
                   set: feedback.setAutomaticErrorReports,
@@ -7598,6 +7603,32 @@ export default function App() {
     <FileMenuProvider value={fileMenuHandler}>
       {shell}
       {feedbackDialog}
+      {reproduceOpen && (
+        <ReproduceFeedbackDialog
+          folders={orderedDirectories(snapshot.workspaces)
+            .filter(
+              (workspace) =>
+                workspace.authorization === "available" && !workspace.redacted,
+            )
+            .map((workspace) => ({
+              id: workspace.id,
+              epoch: workspace.epoch,
+              name: workspace.displayName || workspace.canonicalRoot,
+            }))}
+          reproduce={(reportId, folder) =>
+            client.reproduceFeedback(reportId, folder.id, folder.epoch)
+          }
+          open={async (session, folder) => {
+            const failure = await openSavedSession(
+              { ...session, modifiedAtUnixMs: 0, taskId: null },
+              folder,
+            );
+            if (failure === null) closeSettings();
+            return failure;
+          }}
+          onClose={() => setReproduceOpen(false)}
+        />
+      )}
     </FileMenuProvider>
   );
 }

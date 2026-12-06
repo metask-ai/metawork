@@ -257,17 +257,21 @@ const Export = struct {
     }
 };
 
-/// What became of reproducing a report. `no_session` is a report that
-/// attached none; `invalid` is a bundle or a session that is not one, which
-/// the same report will be again.
-pub const ReproductionState = enum { imported, token_refused, not_found, no_session, invalid, too_large, unavailable };
+/// What became of reproducing a report. `no_token` is a launch that was
+/// given no admin token; `no_session` is a report that attached none;
+/// `invalid` is a bundle or a session that is not one, which the same report
+/// will be again.
+pub const ReproductionState = enum { imported, no_token, workspace_unavailable, token_refused, not_found, no_session, invalid, too_large, unavailable };
 
 pub const ReproductionRequest = struct {
     request_id: u64,
     report_id: []const u8,
-    /// The service's admin token, borrowed for the call.
-    token: []const u8,
-    workspace_root: []const u8,
+    /// The service's admin token, borrowed for the call; null when this
+    /// launch has none.
+    token: ?[]const u8,
+    /// Where the session is saved; null when the Workspace asked for is not
+    /// one a session can be saved in now.
+    workspace_root: ?[]const u8,
 };
 
 /// The bundle as it arrives, held in memory up to the size a bundle may have.
@@ -632,10 +636,15 @@ pub const Coordinator = struct {
     /// means the request was not taken.
     pub fn reproduce(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request: ReproductionRequest) bool {
         self.assertMain();
-        if (bridge_id.len > max_bridge_id_bytes or !feedback.validReportId(request.report_id) or request.token.len == 0 or
-            !std.fs.path.isAbsolute(request.workspace_root)) return false;
+        if (bridge_id.len > max_bridge_id_bytes or !feedback.validReportId(request.report_id)) return false;
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
+        const token = request.token orelse "";
+        const workspace_root = request.workspace_root orelse "";
+        if (token.len == 0 or !std.fs.path.isAbsolute(workspace_root)) {
+            reply.sendUnreproduced(if (token.len == 0) .no_token else .workspace_unavailable);
+            return true;
+        }
         const source = self.sessions orelse {
             reply.sendUnreproduced(.unavailable);
             return true;
@@ -644,7 +653,7 @@ pub const Coordinator = struct {
             reply.sendUnreproduced(.unavailable);
             return true;
         }
-        const work = self.prepareReproduction(reply, source, request) catch {
+        const work = self.prepareReproduction(reply, source, request.report_id, token, workspace_root) catch {
             reply.sendUnreproduced(.unavailable);
             return true;
         };
@@ -658,14 +667,14 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn prepareReproduction(self: *Coordinator, reply: Reply, source: SessionSource, request: ReproductionRequest) !*Reproduction {
+    fn prepareReproduction(self: *Coordinator, reply: Reply, source: SessionSource, id: []const u8, token: []const u8, root: []const u8) !*Reproduction {
         const directory = try self.sessionDirectory();
         errdefer self.allocator.free(directory);
-        const workspace_root = try self.allocator.dupe(u8, request.workspace_root);
+        const workspace_root = try self.allocator.dupe(u8, root);
         errdefer self.allocator.free(workspace_root);
-        const report_id = try self.allocator.dupe(u8, request.report_id);
+        const report_id = try self.allocator.dupe(u8, id);
         errdefer self.allocator.free(report_id);
-        const authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{request.token});
+        const authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
         errdefer {
             std.crypto.secureZero(u8, authorization);
             self.allocator.free(authorization);
@@ -1252,7 +1261,7 @@ test "feedback answers what became of a session export and stages nothing that i
     for ([_]Case{
         .{ .state = .none, .no_session = true },
         .{ .state = .missing, .err = error.SavedSessionNotFound },
-        .{ .state = .unavailable, .err = error.SavedSessionExportFailed },
+        .{ .state = .unavailable, .err = error.SavedSessionCallFailed },
         .{ .state = .unavailable, .err = error.DependencyUnreachable },
         .{ .state = .too_large, .reported = feedback.Limits.transcript_bytes + 1 },
         .{ .state = .unavailable, .mask_refuses = true },
@@ -1643,15 +1652,27 @@ test "feedback reproduces a report from its bundle and leaves no session file be
         "\"diagnostics\":[{\"name\":\"http_status\",\"value\":\"429\"}]}}") != null);
     try std.testing.expectEqual(1, harness.responses);
 
-    // A request that names no report, no token or no Workspace is not taken.
+    // A request that names no report is not taken. One without a token or a
+    // Workspace is answered as that, before anything is downloaded.
     var request = reproduction("/workspace");
     request.report_id = "FB-2026/../x";
     try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", request));
-    request = reproduction("/workspace");
-    request.token = "";
-    try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", request));
-    try std.testing.expect(!coordinator.reproduce(harness.responder(), "bridge", reproduction("workspace")));
     try std.testing.expectEqual(1, harness.responses);
+    harness.download_authorization_len = 0;
+    for ([_]struct { token: ?[]const u8, root: ?[]const u8, state: []const u8 }{
+        .{ .token = null, .root = "/workspace", .state = "no_token" },
+        .{ .token = "", .root = "/workspace", .state = "no_token" },
+        .{ .token = "admin-token", .root = null, .state = "workspace_unavailable" },
+        .{ .token = "admin-token", .root = "workspace", .state = "workspace_unavailable" },
+    }) |case| {
+        request = reproduction("/workspace");
+        request.token = case.token;
+        request.workspace_root = case.root;
+        try std.testing.expect(coordinator.reproduce(harness.responder(), "bridge", request));
+        var expected: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], try std.fmt.bufPrint(&expected, "\"state\":\"{s}\",\"sessionId\":null", .{case.state})) != null);
+    }
+    try std.testing.expectEqual(0, harness.download_authorization_len);
 }
 
 test "feedback answers why a report was not reproduced and saves nothing then" {
@@ -1689,7 +1710,8 @@ test "feedback answers why a report was not reproduced and saves nothing then" {
         .{ .state = .invalid, .bundle = .garbage },
         .{ .state = .too_large, .bundle = .oversized },
         .{ .state = .invalid, .import_error = error.SavedSessionSourceRejected, .imports = true },
-        .{ .state = .unavailable, .import_error = error.SavedSessionImportFailed, .imports = true },
+        .{ .state = .unavailable, .import_error = error.SavedSessionSourceUnreadable, .imports = true },
+        .{ .state = .unavailable, .import_error = error.SavedSessionCallFailed, .imports = true },
         .{ .state = .unavailable, .import_error = error.DependencyUnreachable, .imports = true },
     }) |case| {
         var harness: TestHarness = .{

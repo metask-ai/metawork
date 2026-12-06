@@ -417,8 +417,7 @@ try {
     // A session the CLI started is one the Agent opens and continues.
     await metacodes("remember plum", "noted plum");
     const started = (await savedSessionIds()).filter(
-      (id) =>
-        id !== created.id && id !== report.id && !imported.includes(id),
+      (id) => id !== created.id && id !== report.id && !imported.includes(id),
     );
     assert.equal(started.length, 1);
     const continued = await agent(

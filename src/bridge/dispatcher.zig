@@ -25,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 33;
+const async_product_handler_count = 34;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -225,6 +225,10 @@ pub const FeedbackHost = struct {
     export_session_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, request_id: u64, key: []const u8, session: ?product_control.SavedSession) bool,
     /// The start of one file of the export staged under a key, borrowed.
     preview_session_fn: *const fn (*anyopaque, key: []const u8, name: []const u8) ?FeedbackPreview,
+    /// Downloads a report and has its session saved under `workspace_root`,
+    /// answering the request itself; a null root is a Workspace no session
+    /// can be saved in now.
+    reproduce_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, request_id: u64, report_id: []const u8, workspace_root: ?[]const u8) bool,
     /// The size of the previous launch's crash summary, when there is one.
     crash_fn: *const fn (*anyopaque) ?usize,
 };
@@ -711,6 +715,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[30] = self.asyncHandler(commands.list_saved_sessions, beginSavedSessionList, "Saved sessions are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.import_saved_session, beginSavedSessionImport, "Session import is unavailable");
         self.registered_async_handlers[32] = self.asyncHandler(commands.feedback_export_session, beginFeedbackSessionExport, "The session was not prepared");
+        self.registered_async_handlers[33] = self.asyncHandler(commands.feedback_reproduce, beginFeedbackReproduction, "The report was not reproduced");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1243,6 +1248,25 @@ pub const Dispatcher = struct {
         const control = try self.requireProductControl();
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         if (!host.export_session_fn(host.context, responder, invocation.request.id, request_id, parsed.value.key, control.taskSavedSession(task_id)))
+            return error.InvalidBridgePayload;
+    }
+
+    /// The Workspace is resolved here, on the main thread, to the directory
+    /// a Task could be created in now; the report id is checked by the Host.
+    fn beginFeedbackReproduction(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FeedbackReproduce, invocation.request.payload);
+        defer parsed.deinit();
+        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+        const request_id = try handlers.parseWireId(parsed.value.requestId);
+        const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
+        const workspace_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
+        if (request_id == 0 or workspace_id == 0) return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const host = self.feedback_host orelse return error.InvalidBridgePayload;
+        if (!host.reproduce_fn(host.context, responder, invocation.request.id, request_id, parsed.value.reportId, control.savedSessionWorkspaceRoot(workspace_id, workspace_epoch)))
             return error.InvalidBridgePayload;
     }
 
@@ -9366,6 +9390,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, if (session == null) "{\"answered\":true,\"session\":false}" else "{\"answered\":true,\"session\":true}") catch {};
             return true;
         }
+        fn reproduceFeedback(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, report_id: []const u8, workspace_root: ?[]const u8) bool {
+            if (request_id != 6 or !std.mem.eql(u8, report_id, "FB-20261206-TESTTEST")) return false;
+            responder.success(id, if (workspace_root == null) "{\"answered\":true,\"workspace\":false}" else "{\"answered\":true,\"workspace\":true}") catch {};
+            return true;
+        }
         fn previewFeedbackSession(_: *anyopaque, key: []const u8, name: []const u8) ?FeedbackPreview {
             if (!std.mem.eql(u8, key, "11111111-2222-4333-8444-555555555555") or !std.mem.eql(u8, name, "transcript.jsonl")) return null;
             return .{ .text = "{\"role\":\"user\"}\n", .truncated = true };
@@ -9607,7 +9636,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
-    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash, .export_session_fn = Harness.exportFeedbackSession, .preview_session_fn = Harness.previewFeedbackSession });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash, .export_session_fn = Harness.exportFeedbackSession, .preview_session_fn = Harness.previewFeedbackSession, .reproduce_fn = Harness.reproduceFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -10011,6 +10040,22 @@ test "Dispatcher validates authority before domain calls and preserves committed
             defer std.testing.allocator.free(payload);
             try export_session.invoke_fn(export_session.context, .{ .request = .{ .id = "feedback-session", .command = commands.feedback_export_session, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = case[1] } }, responder);
             try std.testing.expectEqual(case[2], std.mem.indexOf(u8, capture.response.?, "{\"answered\":true,\"session\":false}") != null);
+        }
+        // A report is reproduced on the current connection only; a Workspace
+        // that is not one a session can be saved in is answered as that.
+        const reproduce = native_dispatcher.async_registry.find(commands.feedback_reproduce).?;
+        for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-TESTTEST\",\"workspaceId\":\"77\",\"expectedWorkspaceEpoch\":\"1\"}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-TESTTEST\",\"workspaceId\":\"77\",\"expectedWorkspaceEpoch\":\"1\"}", 4, false },
+            .{ "{\"generation\":\"999\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-TESTTEST\",\"workspaceId\":\"77\",\"expectedWorkspaceEpoch\":\"1\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-TESTTEST\",\"workspaceId\":\"0\",\"expectedWorkspaceEpoch\":\"1\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-OTHERONE\",\"workspaceId\":\"77\",\"expectedWorkspaceEpoch\":\"1\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"6\",\"reportId\":\"FB-20261206-TESTTEST\",\"workspaceId\":\"77\",\"expectedWorkspaceEpoch\":\"1\",\"token\":\"t\"}", 3, false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try reproduce.invoke_fn(reproduce.context, .{ .request = .{ .id = "feedback-reproduce", .command = commands.feedback_reproduce, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = case[1] } }, responder);
+            try std.testing.expectEqual(case[2], std.mem.indexOf(u8, capture.response.?, "{\"answered\":true,\"workspace\":false}") != null);
         }
         for ([_]struct { []const u8, []const u8, bool }{
             .{ generation, "transcript.jsonl", true },

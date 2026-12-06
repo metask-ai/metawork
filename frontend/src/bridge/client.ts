@@ -11,6 +11,7 @@ import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "./wire-codec.ts";
 import {
   decodeFeedbackDescription,
+  decodeFeedbackReproduction,
   decodeFeedbackResult,
   decodeFeedbackSession,
   decodeFeedbackSessionPreview,
@@ -18,6 +19,7 @@ import {
   utf8Parts,
   type FeedbackDescription,
   type FeedbackReport,
+  type FeedbackReproduction,
   type FeedbackResult,
   type FeedbackSession,
   type FeedbackSessionPreview,
@@ -610,6 +612,42 @@ export class BridgeClient {
         name,
       }),
     );
+  }
+  /**
+   * Has the Host download a report's bundle and AgentCore save the session
+   * it carries as a new saved session of a project folder. The admin token
+   * is the Host's and never passes through here.
+   */
+  async reproduceFeedback(
+    reportId: string,
+    workspaceId: string,
+    expectedWorkspaceEpoch: string,
+  ): Promise<FeedbackReproduction> {
+    const generation = this.attachmentConnection?.generation;
+    if (!generation) throw new Error("Host connection is unavailable");
+    const requestId = String(this.nextFeedbackRequest++);
+    const result = decodeFeedbackReproduction(
+      await this.invoke(
+        commands.feedbackReproduce,
+        {
+          generation,
+          requestId,
+          reportId,
+          workspaceId,
+          expectedWorkspaceEpoch,
+        },
+        360000,
+      ),
+    );
+    if (
+      result.requestId !== requestId ||
+      (result.report !== null && result.report.reportId !== reportId)
+    )
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Feedback identity mismatch",
+      );
+    return result;
   }
   /** The size of the previous launch's crash record, when there is one. */
   async describeFeedback(): Promise<FeedbackDescription> {

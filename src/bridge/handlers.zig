@@ -328,6 +328,16 @@ pub const FeedbackSessionExport = struct {
     taskId: []const u8,
 };
 
+/// Saves the session a report carried as a new saved session of a Manual
+/// Workspace.
+pub const FeedbackReproduce = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    reportId: []const u8,
+    workspaceId: []const u8,
+    expectedWorkspaceEpoch: []const u8,
+};
+
 /// Reads the start of one file of the export staged under `key`.
 pub const FeedbackSessionPreview = struct {
     generation: []const u8,

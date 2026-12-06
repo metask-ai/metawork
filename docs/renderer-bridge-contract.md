@@ -698,6 +698,8 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 `metawork.feedback.previewSession` 为同步命令，payload 为 `{ generation, key, name }`，要求已协商的启动窗口与当前连接；结果为 `{ text, truncated }`，即该 `key` 下已暂存导出中名为 `name` 的文件开头至多 128 KiB，在字符边界截断，`truncated` 表示文件还有后续内容。没有这样的暂存时拒绝。导出的文件内容只经此命令进入 Renderer。
 
+`metawork.feedback.reproduce` 为异步命令，payload 为 `{ generation, requestId, reportId, workspaceId, expectedWorkspaceEpoch }`，未知字段拒绝，要求已协商的启动窗口与当前连接；`reportId` 必须是 `FB-` 开头、只含大写字母、数字与 `-` 的报告编号。Host 在主线程把 Workspace 解析为当前可创建 Task 的 Manual Workspace 目录，读取本次启动的管理令牌，下载复现包并由 AgentCore 把其中的会话保存为该目录下新的已保存会话；管理令牌不出现在任何 payload 或结果里。结果为 `{ requestId, state, sessionId, messageCount, report }`，`state = imported | no_token | workspace_unavailable | token_refused | not_found | no_session | invalid | too_large | unavailable`。只有 `imported` 携带 24 位小写十六进制的 `sessionId`、canonical decimal `u64` string 的 `messageCount` 与 `report = { reportId, kind, createdAt, version, model, client, diagnostics }`，其余状态三者均为 null。`report.reportId` 等于请求的编号，`kind = suggestion | error | bug`，`model` 可为 null，`client` 与 `diagnostics` 为 `{ name, value }` 数组：只保留原报告中的标量字段，字段名限 64 字节内的字母、数字、`_`、`.`、`-`，值截断到 256 字节，各至多 32 项，一律按不可信文本呈现。`no_token` 表示本次启动没有管理令牌，`no_session` 表示报告未附会话，`invalid` 表示复现包或其中的会话不是可恢复的内容，`too_large` 表示复现包或其中文件超过上限；Host 同一时间只复现一条报告，其余请求为 `unavailable`。Renderer 以 `metawork.tasks.create` 的 `savedSession` 打开所得会话。
+
 `metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes }`，即本次启动可附上的上次崩溃摘要字节数，没有时为 null。
 
 ## Inbox commands

@@ -761,7 +761,7 @@ const App = struct {
         return if (coordinator.crashSummary()) |summary| summary.len else null;
     }
     fn feedbackHost(self: *App) bridge_api.FeedbackHost {
-        return .{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash, .export_session_fn = exportFeedbackSession, .preview_session_fn = previewFeedbackSession };
+        return .{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash, .export_session_fn = exportFeedbackSession, .preview_session_fn = previewFeedbackSession, .reproduce_fn = reproduceFeedback };
     }
     fn exportFeedbackSession(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, key: []const u8, session: ?product_control.SavedSession) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -777,6 +777,18 @@ const App = struct {
         const coordinator = if (self.feedback) |*value| value else return null;
         const preview = coordinator.previewSession(key, name) orelse return null;
         return .{ .text = preview.text, .truncated = preview.truncated };
+    }
+    /// The admin token is this launch's environment, as the MetaCodes CLI
+    /// reads it; it goes into the one request and nowhere else.
+    fn reproduceFeedback(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, report_id: []const u8, workspace_root: ?[]const u8) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const coordinator = if (self.feedback) |*value| value else return false;
+        return coordinator.reproduce(responder, bridge_id, .{
+            .request_id = request_id,
+            .report_id = report_id,
+            .token = self.env_map.get(product_feedback.admin_token_environment),
+            .workspace_root = workspace_root,
+        });
     }
     /// AgentCore's saved sessions for feedback: the execution process's.
     fn exportSavedSession(context: ?*anyopaque, workspace_root: []const u8, id: agent.SavedSessionId, dest_dir: []const u8) anyerror!agent.SavedSessionExport {

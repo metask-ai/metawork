@@ -13,9 +13,12 @@ export function AboutSettingsContent({
   updateControls,
   onOpenExternalLink,
   onFeedback,
+  onReproduce,
   automaticErrorReports,
 }: {
   onFeedback?: () => void;
+  /** Opens the maintainer's dialog that reproduces a report. */
+  onReproduce?: () => void;
   automaticErrorReports?: { enabled: boolean; set: (enabled: boolean) => void };
   updates: UpdateView;
   updateControls: UpdateControls;
@@ -85,6 +88,11 @@ export function AboutSettingsContent({
             {onFeedback && (
               <Button size="sm" variant="secondary" onClick={onFeedback}>
                 {t("report.entry")}
+              </Button>
+            )}
+            {onReproduce && (
+              <Button size="sm" variant="secondary" onClick={onReproduce}>
+                {t("reproduce.entry")}
               </Button>
             )}
           </div>

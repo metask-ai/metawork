@@ -151,6 +151,128 @@ export function decodeFeedbackSessionPreview(
   };
 }
 
+/** A report id as the service issues it. */
+export const feedbackReportIdPattern = /^FB-[A-Z0-9-]{1,61}$/;
+
+/**
+ * What became of reproducing a report. `no_token` is a launch that was given
+ * no admin token; `no_session` is a report that attached no session;
+ * `invalid` is a report whose attachment is not a session.
+ */
+export const feedbackReproductionStates = [
+  "imported",
+  "no_token",
+  "workspace_unavailable",
+  "token_refused",
+  "not_found",
+  "no_session",
+  "invalid",
+  "too_large",
+  "unavailable",
+] as const;
+
+export type FeedbackOriginFact = { name: string; value: string };
+
+/** What the reproduced report says of where it came from. */
+export type FeedbackOrigin = {
+  reportId: string;
+  kind: FeedbackKind;
+  createdAt: string;
+  version: string;
+  model: string | null;
+  client: FeedbackOriginFact[];
+  diagnostics: FeedbackOriginFact[];
+};
+
+export type FeedbackReproduction =
+  | {
+      requestId: string;
+      state: "imported";
+      /** The saved session AgentCore made of the report's session. */
+      sessionId: string;
+      messageCount: string;
+      report: FeedbackOrigin;
+    }
+  | {
+      requestId: string;
+      state: Exclude<(typeof feedbackReproductionStates)[number], "imported">;
+      sessionId: null;
+      messageCount: null;
+      report: null;
+    };
+
+function decodeFacts(value: unknown, path: string) {
+  return arrayValue(value, path, (entry, at) => {
+    const fact = object(entry, at, ["name", "value"]);
+    return {
+      name: stringValue(fact.name, `${at}.name`),
+      value: stringValue(fact.value, `${at}.value`),
+    };
+  });
+}
+
+export function decodeFeedbackReproduction(
+  value: unknown,
+): FeedbackReproduction {
+  const item = object(value, "$", [
+    "requestId",
+    "state",
+    "sessionId",
+    "messageCount",
+    "report",
+  ]);
+  const requestId = stringValue(item.requestId, "$.requestId");
+  const state = enumValue(item.state, "$.state", feedbackReproductionStates);
+  if (state !== "imported") {
+    if (
+      item.sessionId !== null ||
+      item.messageCount !== null ||
+      item.report !== null
+    )
+      fail("$.state", "only an imported report names a session");
+    return {
+      requestId,
+      state,
+      sessionId: null,
+      messageCount: null,
+      report: null,
+    };
+  }
+  const sessionId = stringValue(item.sessionId, "$.sessionId");
+  if (!/^[0-9a-f]{24}$/.test(sessionId))
+    fail("$.sessionId", "unexpected session id");
+  const report = object(item.report, "$.report", [
+    "reportId",
+    "kind",
+    "createdAt",
+    "version",
+    "model",
+    "client",
+    "diagnostics",
+  ]);
+  const reportId = stringValue(report.reportId, "$.report.reportId");
+  if (!feedbackReportIdPattern.test(reportId))
+    fail("$.report.reportId", "unexpected report id");
+  return {
+    requestId,
+    state,
+    sessionId,
+    messageCount: u64WireInteger(item.messageCount, "$.messageCount"),
+    report: {
+      reportId,
+      kind: enumValue(report.kind, "$.report.kind", feedbackKinds),
+      createdAt: stringValue(report.createdAt, "$.report.createdAt"),
+      version: stringValue(report.version, "$.report.version"),
+      model:
+        report.model === null
+          ? null
+          : stringValue(report.model, "$.report.model"),
+      client: decodeFacts(report.client, "$.report.client"),
+      diagnostics: decodeFacts(report.diagnostics, "$.report.diagnostics"),
+    },
+  };
+}
+
 /** Bytes per staged part: escaped, the largest still fits one Bridge message. */
 export const feedbackStageBytes = 128 * 1024;
 
