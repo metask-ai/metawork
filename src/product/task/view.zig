@@ -685,6 +685,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     writer.writeAll(",\"context\":") catch return error.SnapshotTooLarge;
     try writeConversationContext(writer, task.conversation_observation);
     try writeConversationOutputs(writer, input.text, task, input.file_open);
+    try writeTranscriptSegments(writer, input.scratch, task);
     writer.writeAll(",\"runs\":[") catch return error.SnapshotTooLarge;
     var run_count: usize = 0;
     for (task.durable.runs, 0..) |*entry, run_index| {
@@ -1193,6 +1194,80 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
         }
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
+}
+
+/// Present exactly on a Task whose Conversation is an AgentCore saved
+/// session: where its messages that no Run produced lie, for the reader to
+/// fetch and show in place.
+fn writeTranscriptSegments(writer: *std.Io.Writer, scratch: std.mem.Allocator, task: *const task_state.Task) Error!void {
+    if (task.durable.saved_session_id == null) return;
+    var segments: std.ArrayList(task_policy.TranscriptSegment) = .empty;
+    defer segments.deinit(scratch);
+    try task_policy.transcriptSegments(scratch, task, &segments);
+    writer.writeAll(",\"transcriptSegments\":[") catch return error.SnapshotTooLarge;
+    for (segments.items, 0..) |segment, index| {
+        if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.writeAll("{\"afterRunId\":") catch return error.SnapshotTooLarge;
+        try writeInputId(writer, segment.after_run_id);
+        writer.print(",\"fromIndex\":\"{d}\",\"toIndex\":", .{segment.from}) catch return error.SnapshotTooLarge;
+        try writeInputId(writer, segment.to);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+    writer.writeByte(']') catch return error.SnapshotTooLarge;
+}
+
+/// Writes the messages of `page`, which begin at index `offset`, that lie in
+/// one of `segments`, oldest first.
+///
+/// The page is filled from its newest message back, so a page that cannot
+/// carry everything drops the oldest, and `previousBefore` names where an
+/// earlier page ends; null once the reader's range, which began at `from`,
+/// is exhausted. A message whose blocks are all hidden is left out.
+pub fn writeTranscriptPage(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    segments: []const task_policy.TranscriptSegment,
+    from: u64,
+    offset: u64,
+    page: agent.SavedSessionPage,
+    source_budget: usize,
+) Error!void {
+    const messages = page.messages;
+    var first = messages.len;
+    var source_bytes: usize = 0;
+    while (first > 0) {
+        var message_bytes: usize = 0;
+        for (messages[first - 1].blocks) |block| message_bytes += block.text.len + block.name.len;
+        // The newest message is always carried: a page makes progress.
+        if (first != messages.len and source_bytes + message_bytes > source_budget) break;
+        source_bytes += message_bytes;
+        first -= 1;
+    }
+    const floor = offset + first;
+    writer.print("{{\"total\":\"{d}\",\"compactBoundary\":\"{d}\",\"previousBefore\":", .{ page.total, page.compact_boundary }) catch return error.SnapshotTooLarge;
+    try writeInputId(writer, if (floor > from) floor else null);
+    writer.writeAll(",\"messages\":[") catch return error.SnapshotTooLarge;
+    var written: usize = 0;
+    for (messages[first..]) |message| {
+        if (message.blocks.len == 0) continue;
+        const shown = for (segments) |segment| {
+            if (segment.contains(message.index)) break true;
+        } else false;
+        if (!shown) continue;
+        if (written != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        written += 1;
+        writer.print("{{\"index\":\"{d}\",\"role\":\"{s}\",\"truncated\":{},\"blocks\":[", .{ message.index, @tagName(message.role), message.truncated }) catch return error.SnapshotTooLarge;
+        for (message.blocks, 0..) |block, index| {
+            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+            writer.print("{{\"kind\":\"{s}\",\"isError\":{},\"truncated\":{},\"name\":", .{ @tagName(block.kind), block.is_error, block.truncated }) catch return error.SnapshotTooLarge;
+            try text.writeJson(writer, block.name);
+            writer.writeAll(",\"text\":") catch return error.SnapshotTooLarge;
+            try text.writeJson(writer, block.text);
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
+        }
+        writer.writeAll("]}") catch return error.SnapshotTooLarge;
+    }
+    writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
 
 fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {

@@ -88,16 +88,26 @@ pub const PreparedAttempt = struct {
     /// on a Task that is restored from a checkpoint blob.
     saved_session_id: ?agent.SavedSessionId = null,
 
-    /// How the attempt's Session is opened.
-    ///
-    /// AgentCore writes a saved session with its first Run or compaction, so
-    /// a record that covers neither names a session that does not exist to
-    /// be opened: that Task gets a new saved session, as a new Task does.
+    /// How the attempt's Session is opened: on the saved session the Task
+    /// names, when it names one.
     pub fn savedSession(self: *const PreparedAttempt) agent.SavedSession {
         const id = self.saved_session_id orelse return .none;
-        const record = self.checkpoint orelse return .create;
-        if (record.session.last_run_id == 0 and record.session.last_compact_id == 0) return .create;
         return .{ .open = id };
+    }
+
+    /// Whether a saved session that turns out not to exist may be replaced by
+    /// a new one.
+    ///
+    /// AgentCore writes a saved session with its first Run or compaction, so
+    /// a new Task names one that is not there yet, and only AgentCore knows
+    /// whether it is: a Task opened on a session the MetaCodes CLI saved or
+    /// on an imported one has no Run either, and its session exists. With
+    /// nothing of the Task covered there is nothing a new session loses. Once
+    /// a Run or a compaction is covered, a missing session is a missing
+    /// Conversation.
+    pub fn savedSessionMayBeNew(self: *const PreparedAttempt) bool {
+        const record = self.checkpoint orelse return true;
+        return record.session.last_run_id == 0 and record.session.last_compact_id == 0;
     }
 };
 
@@ -648,7 +658,14 @@ pub const Job = struct {
             }) catch |err| return .{ .failure = mapRestoreError(err) };
             report = restored.report;
             break :restored restored.takeBinding();
-        } else agent_session.Binding.open(self.runtime, options) catch |err| return .{ .failure = mapRestoreError(err) };
+        } else agent_session.Binding.open(self.runtime, options) catch |err| unopened: {
+            if (err != error.SavedSessionNotFound or !self.attempt.savedSessionMayBeNew())
+                return .{ .failure = mapRestoreError(err) };
+            var fresh = options;
+            fresh.saved_session = .create;
+            break :unopened agent_session.Binding.open(self.runtime, fresh) catch |fresh_err|
+                return .{ .failure = mapRestoreError(fresh_err) };
+        };
         if (self.cancellation.load(.acquire)) return self.rejectCandidate(&binding, report, .cancelled);
         var access = binding.acquireAccess() catch {
             return self.rejectCandidate(&binding, report, .restore_rejected);

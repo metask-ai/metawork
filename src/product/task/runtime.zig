@@ -758,6 +758,11 @@ pub const TaskConversation = enum {
 
 pub const CreateTaskInput = struct {
     conversation: TaskConversation,
+    /// The existing AgentCore saved session the Task continues: one the
+    /// MetaCodes CLI saved, an imported one, or a reported one. The Task's
+    /// Conversation starts as what the session holds. Only with
+    /// `.saved_session`; null gives the Task a new saved session.
+    existing_saved_session: ?agent.SavedSessionId = null,
     agent_runtime: agent.RuntimePort,
     execution: models_contract.ConfigInput,
     protocol: task_state.Protocol,
@@ -2538,7 +2543,7 @@ pub const Runtime = struct {
                 .checkpoint => .none,
                 // Where the MetaCodes CLI keeps its own, so either can
                 // continue the other's.
-                .saved_session => .create,
+                .saved_session => if (input.existing_saved_session) |id| .{ .open = id } else .create,
             },
         });
         var pinned: ?product_skill.catalog.Snapshot = input.pinned_catalog.*;
@@ -2568,10 +2573,17 @@ pub const Runtime = struct {
         // The Task has to name its saved session before it is durable: the
         // next process opens the Conversation by this id and nothing else.
         if (input.conversation == .saved_session) {
-            candidate.saved_session_id = savedSessionId(&candidate.binding) catch |err| {
+            const opened = savedSessionId(&candidate.binding) catch |err| {
                 deinitCreateCandidate(self, &candidate, input.release);
                 return err;
             };
+            // A Session asked to continue one session and holding another
+            // would have the Task name a Conversation it was not given.
+            if (input.existing_saved_session) |existing| if (!existing.eql(opened)) {
+                deinitCreateCandidate(self, &candidate, input.release);
+                return error.CoreCallFailed;
+            };
+            candidate.saved_session_id = opened;
         }
         input.workspace_order.apply();
         const result = self.create(
@@ -5580,6 +5592,54 @@ pub const Runtime = struct {
             const task = entry orelse continue;
             const saved = task.durable.creation_receipt orelse continue;
             if (std.mem.eql(u8, &saved, &receipt)) return task.durable.id;
+        }
+        return null;
+    }
+
+    pub const TaskSavedSession = struct { id: agent.SavedSessionId, workspace_id: u64 };
+
+    /// The saved session that holds the Task's Conversation, and the
+    /// Workspace it is saved for. Null for an unknown Task and for one
+    /// restored from checkpoints.
+    pub fn savedSession(self: *const Runtime, task_id: u64) ?TaskSavedSession {
+        const task = self.findConst(task_id) orelse return null;
+        const id = task.durable.saved_session_id orelse return null;
+        return .{ .id = id, .workspace_id = task.durable.workspace_id };
+    }
+
+    /// Writes the messages of `page`, which begin at index `offset`, that lie
+    /// in one of the Task's transcript segments as they are now. `from` is
+    /// where the reader's range began. False when the Task is gone or its
+    /// Conversation is no longer the session the page was read from, which a
+    /// Task with nothing covered can change.
+    pub fn writeTranscriptPage(
+        self: *const Runtime,
+        allocator: std.mem.Allocator,
+        writer: *std.Io.Writer,
+        text: task_view.TextProjection,
+        task_id: u64,
+        session_id: agent.SavedSessionId,
+        from: u64,
+        offset: u64,
+        page: agent.SavedSessionPage,
+        source_budget: usize,
+    ) task_view.Error!bool {
+        const task = self.findConst(task_id) orelse return false;
+        const current = task.durable.saved_session_id orelse return false;
+        if (!current.eql(session_id)) return false;
+        var segments: std.ArrayList(task_policy.TranscriptSegment) = .empty;
+        defer segments.deinit(allocator);
+        try task_policy.transcriptSegments(allocator, task, &segments);
+        try task_view.writeTranscriptPage(writer, text, segments.items, from, offset, page, source_budget);
+        return true;
+    }
+
+    /// The Task whose Conversation is the saved session `id`, if any.
+    pub fn taskForSavedSession(self: *const Runtime, id: agent.SavedSessionId) ?u64 {
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const saved = task.durable.saved_session_id orelse continue;
+            if (saved.eql(id)) return task.durable.id;
         }
         return null;
     }
@@ -9407,6 +9467,9 @@ fn beginCheckpointCoverageOverlay(
         .next_run_id = record.session.last_run_id,
         .next_compact_id = record.session.last_compact_id,
     };
+    // The Runs this record newly covers are the ones the Conversation gained
+    // since the last confirmation, and the record says where it ends now.
+    if (record.confirmed_message_count) |message_count| placePendingRuns(task, message_count);
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.coverage == .pending) run.coverage = .covered;
@@ -9422,6 +9485,37 @@ fn beginCheckpointCoverageOverlay(
     return overlay;
 }
 
+/// Gives every pending Run that is still in the Conversation the range of
+/// messages it put there, for a Conversation confirmed to hold
+/// `message_count` messages.
+///
+/// The pending Runs all ran in one attachment after its last confirmation,
+/// and only this Task's Session wrote to the Conversation meanwhile. So they
+/// follow one another without a gap: each ends where the next begins, and the
+/// last ends where the Conversation does. A Run without a position cannot be
+/// placed and gets no range.
+fn placePendingRuns(task: *task_state.Task, message_count: u64) void {
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (run.coverage != .pending) continue;
+        run.conversation_end = pendingRunEnd(task, run, message_count);
+    }
+}
+
+fn pendingRunEnd(task: *const task_state.Task, run: *const task_state.RunRecord, message_count: u64) ?u64 {
+    if (task_policy.runSuperseded(task, run)) return null;
+    const position = run.conversation_position orelse return null;
+    var end = message_count;
+    for (task.durable.runs) |*entry| {
+        const other = &(entry.* orelse continue);
+        if (other == run or other.coverage != .pending or task_policy.runSuperseded(task, other)) continue;
+        const next = other.conversation_position orelse continue;
+        if (next > position and next - 1 < end) end = next - 1;
+    }
+    // A Run whose input the Conversation did not keep occupies nothing.
+    return if (end >= position) end else null;
+}
+
 fn rollbackCheckpointCoverageOverlay(
     task: *task_state.Task,
     overlay: CheckpointCoverageOverlay,
@@ -9431,7 +9525,10 @@ fn rollbackCheckpointCoverageOverlay(
         if (run.coverage == .covered and
             run.id > overlay.prior_run_id and
             run.id <= overlay.next_run_id)
+        {
             run.coverage = .pending;
+            run.conversation_end = null;
+        }
     }
     for (task.durable.compacts) |*entry| {
         const compact = &(entry.* orelse continue);

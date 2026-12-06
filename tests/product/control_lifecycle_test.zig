@@ -4370,6 +4370,12 @@ test "a saved session that falls behind leaves its Run pending until a later one
     try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":1,\"coverage\":\"covered\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, scenario.history(), "\"id\":2,\"coverage\":\"covered\"") != null);
     try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
+    // One confirmation placed both: the first Run ends where the second begins.
+    const runs = scenario.control.testTaskConst(task_id).?.durable.runs;
+    try std.testing.expectEqual(@as(?u64, 1), runs[0].?.conversation_position);
+    try std.testing.expectEqual(@as(?u64, 2), runs[0].?.conversation_end);
+    try std.testing.expectEqual(@as(?u64, 3), runs[1].?.conversation_position);
+    try std.testing.expectEqual(@as(?u64, 4), runs[1].?.conversation_end);
 }
 
 test "a compaction the saved session missed stays pending although no message is missing" {
@@ -4457,6 +4463,220 @@ test "a saved-session Task changes its approval mode by confirming the saved ses
     fake_core.lock();
     defer fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_exports);
+}
+
+/// What a saved-session request answered, kept past the drain.
+const SavedSessionAnswer = struct {
+    state: ?product_control.SavedSessionState = null,
+    json: [16 * 1024]u8 = undefined,
+    len: usize = 0,
+
+    fn complete(context: *anyopaque, result: product_control.SavedSessionResult) void {
+        const self: *SavedSessionAnswer = @ptrCast(@alignCast(context));
+        self.state = result.state;
+        self.len = result.json.len;
+        @memcpy(self.json[0..self.len], result.json);
+    }
+
+    fn text(self: *const SavedSessionAnswer) []const u8 {
+        return self.json[0..self.len];
+    }
+
+    /// Takes the answer of a request that was just admitted.
+    fn settle(self: *SavedSessionAnswer, control: *product_control.Runtime, admission: product_control.SavedSessionAdmission) !void {
+        self.* = .{};
+        switch (admission) {
+            .immediate => |state| {
+                self.state = state;
+                return;
+            },
+            .queued => {},
+        }
+        for (0..10_000) |_| {
+            control.drainSavedSessionCompletions(.{ .context = self, .complete_fn = complete });
+            if (self.state != null) return;
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) != null) return;
+    std.debug.print("\nmissing: {s}\nin: {s}\n", .{ needle, haystack });
+    return error.TestExpectedEqual;
+}
+
+fn savedSessionWorkspace(scenario: *SavedSessionScenario) !product_control.TaskWorkspaceRequest {
+    const workspace = try scenario.control.openWorkspace(productControlTaskInput());
+    try settleWorkspaceSkillQueries(&scenario.control, workspace);
+    return .{ .manual = .{ .workspace_id = workspace, .expected_epoch = scenario.control.workspace.facts(workspace).?.epoch } };
+}
+
+test "a Task opened on a session the MetaCodes CLI saved shows what no Run of its own produced" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const workspace = try savedSessionWorkspace(&scenario);
+    const selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control);
+
+    // The CLI saved two turns in this directory.
+    const cli = fake_core.saveExternalSession(4);
+    const session = lifecycle.SavedSessionId.parse(&cli).?;
+    const created = try scenario.control.createSavedSessionTask(session, "  fix the\nparser  ", workspace, null, selection, null, null, null);
+    try std.testing.expect(!created.existing);
+    const task_id = created.id;
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"c00000000000000000000001\"");
+    try expectContains(scenario.history(), "\"title\":\"fix the parser\"");
+    // The Session holds the saved session; nothing new was created.
+    try std.testing.expect(SavedSessionScenario.saved(0).held);
+    try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
+
+    // One Conversation, one Task: asking again answers with the same Task.
+    const again = try scenario.control.createSavedSessionTask(session, "", workspace, null, selection, null, null, null);
+    try std.testing.expect(again.existing);
+    try std.testing.expectEqual(task_id, again.id);
+
+    // With no Run, everything the session holds is shown from the session.
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":null}]");
+    var answer: SavedSessionAnswer = .{};
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(1, task_id, 0, null, null, 32));
+    try std.testing.expectEqual(product_control.SavedSessionState.ready, answer.state.?);
+    try expectContains(answer.text(), "{\"total\":\"4\",\"compactBoundary\":\"0\",\"previousBefore\":null,\"messages\":[{\"index\":\"0\",\"role\":\"user\",\"truncated\":false,\"blocks\":[{\"kind\":\"text\",\"isError\":false,\"truncated\":false,\"name\":\"\",\"text\":\"message 0\"}]}");
+    try expectContains(answer.text(), "{\"index\":\"3\",\"role\":\"assistant\"");
+
+    // The newest page comes first, and says where an earlier one ends.
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(2, task_id, 0, null, null, 3));
+    try expectContains(answer.text(), "\"previousBefore\":\"1\",\"messages\":[{\"index\":\"1\"");
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(3, task_id, 0, null, 1, 3));
+    try expectContains(answer.text(), "\"previousBefore\":null,\"messages\":[{\"index\":\"0\"");
+    try std.testing.expect(std.mem.indexOf(u8, answer.text(), "\"index\":\"1\"") == null);
+
+    // The Task's own Run continues the session and takes positions 5 and 6.
+    try std.testing.expectEqual(@as(u64, 1), try runPreparedTask(&scenario.control, task_id, .{ .text = "continue in MetaWork" }));
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+    try std.testing.expectEqual(@as(usize, 6), SavedSessionScenario.saved(0).message_count);
+    {
+        const run = scenario.control.testTaskConst(task_id).?.durable.runs[0].?;
+        try std.testing.expectEqual(@as(?u64, 5), run.conversation_position);
+        try std.testing.expectEqual(@as(?u64, 6), run.conversation_end);
+    }
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":null}]");
+    // A reader that asks for everything still gets only what is not the Run's.
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(4, task_id, 0, null, null, 32));
+    try expectContains(answer.text(), "{\"total\":\"6\"");
+    try expectContains(answer.text(), "\"index\":\"3\"");
+    try std.testing.expect(std.mem.indexOf(u8, answer.text(), "\"index\":\"4\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, answer.text(), "\"index\":\"5\"") == null);
+
+    // The application stops; the CLI resumes the session for one more turn.
+    const before = try scenario.restart();
+    defer std.testing.allocator.free(before);
+    fake_core.appendExternalTurns(&cli, 1);
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":null}]");
+    // Opening the Task reads the CLI's turn without restoring a Session.
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(5, task_id, 6, null, null, 32));
+    try expectContains(answer.text(), "{\"total\":\"8\",\"compactBoundary\":\"0\",\"previousBefore\":null,\"messages\":[{\"index\":\"6\",\"role\":\"user\"");
+    try expectContains(answer.text(), "{\"index\":\"7\",\"role\":\"assistant\"");
+    {
+        fake_core.lock();
+        defer fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_opens);
+    }
+
+    // The next message reopens the session with the CLI's turn in it, and the
+    // new Run takes its place after that turn.
+    _ = try scenario.control.restoreTaskConversation(task_id, try scenario.control.taskBindingEpoch(task_id));
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationAvailable\":true");
+    try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&scenario.control, task_id, .{ .text = "after the CLI" }));
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"logical_session_id\":\"c00000000000000000000001\",\"last_run_id\":2,");
+    {
+        const run = scenario.control.testTaskConst(task_id).?.durable.runs[1].?;
+        try std.testing.expectEqual(@as(?u64, 9), run.conversation_position);
+        try std.testing.expectEqual(@as(?u64, 10), run.conversation_end);
+    }
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"transcriptSegments\":[{\"afterRunId\":null,\"fromIndex\":\"0\",\"toIndex\":\"4\"},{\"afterRunId\":\"1\",\"fromIndex\":\"6\",\"toIndex\":\"8\"},{\"afterRunId\":\"2\",\"fromIndex\":\"10\",\"toIndex\":null}]");
+    try expectContains(scenario.history(), "\"conversation_position\":9,\"conversation_end\":10,");
+}
+
+test "a Task opened on a saved session keeps it across a restart before its first Run" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const workspace = try savedSessionWorkspace(&scenario);
+    const cli = fake_core.saveExternalSession(2);
+    const created = try scenario.control.createSavedSessionTask(lifecycle.SavedSessionId.parse(&cli).?, "", workspace, null, try product_control.TestSupport.fixtureModelSelection(&scenario.control), null, null, null);
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"c00000000000000000000001\"");
+
+    // Nothing of the Task is covered, yet its session exists: AgentCore is
+    // asked, and no new session takes its place.
+    const before = try scenario.restart();
+    defer std.testing.allocator.free(before);
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
+    _ = try scenario.control.restoreTaskConversation(created.id, try scenario.control.taskBindingEpoch(created.id));
+    try waitTaskSnapshot(&scenario.control, "\"id\":\"1\"", "\"continuationAvailable\":true");
+    {
+        fake_core.lock();
+        defer fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_opens);
+    }
+    try std.testing.expect(scenario.control.testTaskConst(created.id).?.durable.saved_session_id.?.eql(lifecycle.SavedSessionId.parse(&cli).?));
+    try std.testing.expect(!SavedSessionScenario.saved(1).in_use);
+
+    _ = try runPreparedTask(&scenario.control, created.id, .{ .text = "first turn after the restart" });
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"logical_session_id\":\"c00000000000000000000001\",\"last_run_id\":1,");
+    try std.testing.expectEqual(@as(usize, 4), SavedSessionScenario.saved(0).message_count);
+}
+
+test "a session imported from another agent is listed and becomes the Task that continues it" {
+    var scenario: SavedSessionScenario = undefined;
+    try scenario.init();
+    defer scenario.deinit();
+    const workspace = try savedSessionWorkspace(&scenario);
+    const manual = workspace.manual;
+    var answer: SavedSessionAnswer = .{};
+    const source_path = if (std.fs.path.sep == '\\') "C:\\Users\\dev\\.codex\\sessions\\rollout.jsonl" else "/home/dev/.codex/sessions/rollout.jsonl";
+
+    // A file that holds no session is refused, and nothing is saved.
+    const rejected_path = if (std.fs.path.sep == '\\') "C:\\Users\\dev\\notes.rejected" else "/home/dev/notes.rejected";
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionImport(1, manual.workspace_id, manual.expected_epoch, .codex, rejected_path));
+    try std.testing.expectEqual(product_control.SavedSessionState.source_rejected, answer.state.?);
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionImport(2, manual.workspace_id, manual.expected_epoch, .codex, "relative.jsonl"));
+    try std.testing.expectEqual(product_control.SavedSessionState.source_unreadable, answer.state.?);
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionList(3, manual.workspace_id, manual.expected_epoch));
+    try std.testing.expectEqualStrings("{\"sessions\":[],\"truncated\":false}", answer.text());
+    // A Workspace that changed since the reader looked answers nothing.
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionList(4, manual.workspace_id, manual.expected_epoch + 1));
+    try std.testing.expectEqual(product_control.SavedSessionState.workspace_unavailable, answer.state.?);
+
+    // No Task is made of a session that does not exist, or outside a
+    // directory the user chose.
+    const selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control);
+    try std.testing.expectError(error.SavedSessionNotFound, scenario.control.createSavedSessionTask(lifecycle.SavedSessionId.parse("ffffffffffffffffffffffff").?, "", workspace, null, selection, null, null, null));
+    try std.testing.expectError(error.InvalidWorkspace, scenario.control.createSavedSessionTask(lifecycle.SavedSessionId.parse("ffffffffffffffffffffffff").?, "", .automatic, null, selection, null, null, null));
+
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionImport(5, manual.workspace_id, manual.expected_epoch, .codex, source_path));
+    try std.testing.expectEqual(product_control.SavedSessionState.ready, answer.state.?);
+    try std.testing.expectEqualStrings("{\"session\":{\"sessionId\":\"c00000000000000000000001\",\"title\":\"imported from codex\",\"messageCount\":\"4\",\"modifiedAtUnixMs\":\"1000\",\"taskId\":null}}", answer.text());
+
+    const session = lifecycle.SavedSessionId.parse("c00000000000000000000001").?;
+    const created = try scenario.control.createSavedSessionTask(session, "imported from codex", workspace, null, selection, null, null, null);
+    try waitHistoryNeedle(&scenario.control, &scenario.persistence, "\"saved_session_id\":\"c00000000000000000000001\"");
+    // The listing says which Task continues the session.
+    try answer.settle(&scenario.control, scenario.control.beginSavedSessionList(6, manual.workspace_id, manual.expected_epoch));
+    try expectContains(answer.text(), "\"sessionId\":\"c00000000000000000000001\",\"title\":\"session 0001\",\"messageCount\":\"4\",\"modifiedAtUnixMs\":\"1000\",\"taskId\":\"1\"}");
+
+    // The imported history is shown from the session and is what the next
+    // Run continues.
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(7, created.id, 0, null, null, 32));
+    try expectContains(answer.text(), "\"index\":\"3\"");
+    _ = try runPreparedTask(&scenario.control, created.id, .{ .text = "continue the imported session" });
+    try waitCheckpointRecord(&scenario.control, &scenario.persistence);
+    try std.testing.expectEqual(@as(usize, 6), SavedSessionScenario.saved(0).message_count);
+
+    // An unknown Task has no saved session to read.
+    try answer.settle(&scenario.control, scenario.control.beginTranscriptRead(8, created.id + 1, 0, null, null, 32));
+    try std.testing.expectEqual(product_control.SavedSessionState.task_unavailable, answer.state.?);
 }
 
 test "a saved-session Task switches model by closing its Session and reopening the saved session" {

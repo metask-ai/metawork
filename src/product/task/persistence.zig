@@ -885,6 +885,9 @@ pub const RunWire = struct {
     /// The Conversation position this Run's input took, read from `describe`
     /// at submission. Null for history written before it was recorded.
     conversation_position: ?u64 = null,
+    /// The last Conversation position this Run reaches, once it was confirmed
+    /// into the Task's saved session.
+    conversation_end: ?u64 = null,
     /// The Run whose rewind took this one's turn out of the Conversation.
     superseded_by_run_id: ?u64 = null,
     generation: u64,
@@ -1801,6 +1804,7 @@ fn projectRun(
         .id = run.id,
         .coverage = @tagName(run.coverage),
         .conversation_position = run.conversation_position,
+        .conversation_end = run.conversation_end,
         .superseded_by_run_id = run.superseded_by_run_id,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
@@ -2475,6 +2479,7 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         .id = wire.id,
         .coverage = if (persisted_coverage == .pending) .excluded else persisted_coverage,
         .conversation_position = wire.conversation_position,
+        .conversation_end = wire.conversation_end,
         .superseded_by_run_id = wire.superseded_by_run_id,
         .generation = wire.generation,
         .execution_generation = wire.execution_generation,
@@ -4169,6 +4174,11 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             if (previous.id == run.id or previous.generation == run.generation or
                 (previous.execution_generation == run.execution_generation and !std.mem.eql(u8, previous.execution_protocol, run.execution_protocol)))
                 return error.Invalid;
+        // A range is a position and an end at or after it.
+        if (run.conversation_end) |end| {
+            const position = run.conversation_position orelse return error.Invalid;
+            if (position == 0 or end < position) return error.Invalid;
+        }
         try validateRunInput(run.input, limits);
         // Identity and activity order collisions are checked with sets in
         // validateActivityIdentities, which can allocate and report memory.

@@ -285,7 +285,7 @@ fn confirmSavedSession(
         if (!mutated) return Job.fail(.dependency_contract, true);
     }
     if (cancelled.load(.acquire)) return Job.fail(.cancelled, mutated);
-    work.access.confirmSavedSession(saved_session_id) catch |err| return Job.fail(
+    const message_count = work.access.confirmSavedSession(saved_session_id) catch |err| return Job.fail(
         switch (err) {
             error.SavedSessionChanged => .dependency_contract,
             error.SavedSessionBehind, error.SavedSessionUnreadable => .checkpoint_failed,
@@ -299,6 +299,7 @@ fn confirmSavedSession(
         work.last_compact_id,
         work.model,
         .{ .terminal = .{ .approval = work.approval_revision }, .binding_epoch = work.binding_epoch },
+        message_count,
     ) catch return Job.fail(.checkpoint_failed, mutated);
     return .{ .checkpoint = record };
 }

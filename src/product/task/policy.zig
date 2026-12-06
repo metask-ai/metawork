@@ -974,6 +974,86 @@ pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunReco
     return !runSuperseded(task, run);
 }
 
+/// A stretch of a saved-session Task's Conversation that no Run of the Task
+/// put there: what the session held when the Task was opened on it, or what
+/// the MetaCodes CLI added while the Task was not running. Product history
+/// has no record of these messages, so they are read from the saved session.
+pub const TranscriptSegment = struct {
+    /// The Run whose turn comes right before the segment in the
+    /// Conversation. Null when no Run's does.
+    after_run_id: ?u64,
+    /// Message indexes counted from zero: `[from, to)`.
+    from: u64,
+    /// Null for the end of the saved session, wherever it is by now: only
+    /// AgentCore knows how much was added after the Task's last Run.
+    to: ?u64,
+
+    pub fn contains(self: TranscriptSegment, index: u64) bool {
+        return index >= self.from and (self.to == null or index < self.to.?);
+    }
+};
+
+/// The stretches of a saved-session Task's Conversation outside every Run's
+/// range, in Conversation order. Empty for a Task restored from checkpoints.
+///
+/// A Run confirmed into the saved session has a range; see
+/// `RunRecord.conversation_end`. A Run still pending confirmation has only
+/// its start, so what precedes it is known and what follows is not: nothing
+/// from its start on is offered until it is confirmed, or the Run's own
+/// messages would be shown a second time. A Run that never made it into the
+/// Conversation occupies nothing.
+pub fn transcriptSegments(
+    allocator: std.mem.Allocator,
+    task: *const task_state.Task,
+    segments: *std.ArrayList(TranscriptSegment),
+) std.mem.Allocator.Error!void {
+    segments.clearRetainingCapacity();
+    if (task.durable.saved_session_id == null) return;
+    const Placed = struct {
+        run_id: u64,
+        /// The index of the Run's first message.
+        start: u64,
+        /// One past the index of its last; null while the Run is pending.
+        end: ?u64,
+
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return a.start < b.start;
+        }
+    };
+    var placed: std.ArrayList(Placed) = .empty;
+    defer placed.deinit(allocator);
+    var pending_unplaced = false;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (run.coverage == .excluded or runSuperseded(task, run)) continue;
+        const position = run.conversation_position orelse {
+            if (run.coverage == .pending) pending_unplaced = true;
+            continue;
+        };
+        if (position == 0) continue;
+        switch (run.coverage) {
+            .pending => try placed.append(allocator, .{ .run_id = run.id, .start = position - 1, .end = null }),
+            // Positions count from one, so the last position is one past the
+            // last index.
+            .covered => if (run.conversation_end) |end|
+                try placed.append(allocator, .{ .run_id = run.id, .start = position - 1, .end = end }),
+            .excluded => unreachable,
+        }
+    }
+    std.mem.sort(Placed, placed.items, {}, Placed.before);
+    var cursor: u64 = 0;
+    var after_run_id: ?u64 = null;
+    for (placed.items) |run| {
+        if (run.start > cursor)
+            try segments.append(allocator, .{ .after_run_id = after_run_id, .from = cursor, .to = run.start });
+        const end = run.end orelse return;
+        cursor = @max(cursor, end);
+        after_run_id = run.run_id;
+    }
+    if (pending_unplaced) return;
+    try segments.append(allocator, .{ .after_run_id = after_run_id, .from = cursor, .to = null });
+}
+
 /// Runs retain the evidence for a delivery. The first visible registration
 /// supplies the identity of the file in the conversation.
 pub fn conversationOutput(task: *const task_state.Task, delivered: *const task_state.OutputRecord) *const task_state.OutputRecord {
@@ -1556,6 +1636,88 @@ test "checkpoint matches covered frontier and permits only excluded Product tail
     task.durable.runs[1].?.coverage = .excluded;
     task.durable.runs[0].?.coverage = .excluded;
     try std.testing.expect(!checkpointMatchesCurrentHistory(&task, record));
+}
+
+test "a saved session's messages outside every Run's range are its transcript segments" {
+    var runs = [_]?task_state.RunRecord{
+        terminalRun(1, .covered),
+        terminalRun(2, .covered),
+        terminalRun(3, .excluded),
+        terminalRun(4, .pending),
+    };
+    var compacts: [0]?task_state.CompactRecord = .{};
+    var ui_history: [0]?task_state.UiRecord = .{};
+    var task = task_state.Task{
+        .durable = .{
+            .id = 3,
+            .recent_order = 1,
+            .execution_generation = 1,
+            .execution_protocol = .anthropic_messages,
+            .execution_model = @constCast("model"),
+            .permission_profile = .approval_required,
+            .permission_interaction = .interactive,
+            .workspace_id = 2,
+            .workspace_root = @constCast("root"),
+            .title = @constCast("title"),
+            .runs = &runs,
+            .compacts = &compacts,
+            .ui_history = &ui_history,
+        },
+        .runtime = .{},
+    };
+    const allocator = std.testing.allocator;
+    var segments: std.ArrayList(TranscriptSegment) = .empty;
+    defer segments.deinit(allocator);
+
+    // A Task restored from checkpoints has no saved session to read.
+    try transcriptSegments(allocator, &task, &segments);
+    try std.testing.expectEqual(@as(usize, 0), segments.items.len);
+
+    // The session held four messages when the Task was opened on it. Run 1
+    // took positions 5 and 6; the CLI then added two; Run 2 took 9 and 10.
+    task.durable.saved_session_id = agent.SavedSessionId.parse("000001a2431a8119c7b05378").?;
+    runs[0].?.conversation_position = 5;
+    runs[0].?.conversation_end = 6;
+    runs[1].?.conversation_position = 9;
+    runs[1].?.conversation_end = 10;
+    // Run 3 never made it into the Conversation, and Run 4 is not confirmed.
+    runs[2].?.conversation_position = 11;
+    runs[3].?.conversation_position = 13;
+    try transcriptSegments(allocator, &task, &segments);
+    try std.testing.expectEqualSlices(TranscriptSegment, &.{
+        .{ .after_run_id = null, .from = 0, .to = 4 },
+        .{ .after_run_id = 1, .from = 6, .to = 8 },
+        // Whatever precedes the pending Run is not its own; nothing from its
+        // start on is offered.
+        .{ .after_run_id = 2, .from = 10, .to = 12 },
+    }, segments.items);
+
+    // Confirmed, the Run has a range and the end of the session is open.
+    runs[3].?.coverage = .covered;
+    runs[3].?.conversation_end = 14;
+    try transcriptSegments(allocator, &task, &segments);
+    try std.testing.expectEqual(@as(usize, 4), segments.items.len);
+    try std.testing.expectEqual(TranscriptSegment{ .after_run_id = 4, .from = 14, .to = null }, segments.items[3]);
+    try std.testing.expect(segments.items[3].contains(14));
+    try std.testing.expect(!segments.items[2].contains(12));
+
+    // A pending Run that could not be placed hides the open end too, and a
+    // Run a rewind replaced occupies nothing.
+    runs[3].?.coverage = .pending;
+    runs[3].?.conversation_position = null;
+    runs[3].?.conversation_end = null;
+    runs[1].?.superseded_by_run_id = 4;
+    try transcriptSegments(allocator, &task, &segments);
+    try std.testing.expectEqualSlices(TranscriptSegment, &.{
+        .{ .after_run_id = null, .from = 0, .to = 4 },
+    }, segments.items);
+
+    // With no Run at all, everything the session holds is a segment.
+    for (&runs) |*run| run.* = null;
+    try transcriptSegments(allocator, &task, &segments);
+    try std.testing.expectEqualSlices(TranscriptSegment, &.{
+        .{ .after_run_id = null, .from = 0, .to = null },
+    }, segments.items);
 }
 
 test "a rewind leaves its turns in history and out of the Conversation" {

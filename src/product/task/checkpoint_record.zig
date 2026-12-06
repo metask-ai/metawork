@@ -40,6 +40,12 @@ pub const Record = struct {
     blob: ?checkpoint_store.Identity,
     session: SessionBinding,
     anchor: CommitAnchor,
+    /// On a saved-session record made in this process: how many messages the
+    /// Conversation held when the saved session was confirmed to hold all of
+    /// them. It places the Runs the record newly covers, once, where the
+    /// record is committed, and is not persisted: a record read back from
+    /// history covers nothing new.
+    confirmed_message_count: ?u64 = null,
 
     /// The record of a recovery point that is an AgentCore saved session: no
     /// blob, the saved session's id, and the Product facts frozen for the
@@ -52,6 +58,7 @@ pub const Record = struct {
         last_compact_id: u64,
         model: []const u8,
         anchor: CommitAnchor,
+        confirmed_message_count: u64,
     ) std.mem.Allocator.Error!Record {
         const logical_session_id = try allocator.dupe(u8, saved_session_id);
         errdefer allocator.free(logical_session_id);
@@ -64,6 +71,7 @@ pub const Record = struct {
                 .model = try allocator.dupe(u8, model),
             },
             .anchor = anchor,
+            .confirmed_message_count = confirmed_message_count,
         };
     }
 
@@ -96,6 +104,7 @@ pub const Record = struct {
                 .model = model,
             },
             .anchor = self.anchor,
+            .confirmed_message_count = self.confirmed_message_count,
         };
     }
 

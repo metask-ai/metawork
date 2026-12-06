@@ -767,6 +767,7 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .id = try batch.u(v.id),
         .coverage = t(v.coverage),
         .conversation_position = try batch.ou(v.conversation_position),
+        .conversation_end = try batch.ou(v.conversation_end),
         .superseded_by_run_id = try batch.ou(v.superseded_by_run_id),
         .generation = try batch.u(v.generation),
         .execution_generation = try batch.u(v.execution_generation),
@@ -808,6 +809,7 @@ fn readRun(row: Record) !wire.RunWire {
     v.id = try row.u("id");
     v.coverage = try row.t("coverage");
     v.conversation_position = try row.ou("conversation_position");
+    v.conversation_end = try row.ou("conversation_end");
     v.superseded_by_run_id = try row.ou("superseded_by_run_id");
     v.generation = try row.u("generation");
     v.execution_generation = try row.u("execution_generation");
@@ -968,7 +970,7 @@ comptime {
     if (std.meta.fields(wire.TaskWire).len != 31) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error is a nullable typed JSON value read and written with its Run.
-    if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");
+    if (std.meta.fields(wire.RunWire).len != 38) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");

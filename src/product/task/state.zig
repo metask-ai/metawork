@@ -1199,6 +1199,16 @@ pub const RunRecord = struct {
     /// history written before #114 and for a Run whose submission could not
     /// read it.
     conversation_position: ?u64 = null,
+    /// The last Conversation position this Run reaches: with
+    /// `conversation_position` it is the range of messages the Run put there.
+    /// Set when the Run is confirmed into the Task's saved session, which is
+    /// the one moment Product knows where the Conversation ends and that
+    /// nothing but its own operations wrote there. A saved session is shared
+    /// with the MetaCodes CLI and with imports, so messages outside every
+    /// Run's range exist and are shown from the saved session; see
+    /// `task_policy.transcriptSegments`. Null on a Run that was never
+    /// confirmed, and on every Run of a Task restored from checkpoints.
+    conversation_end: ?u64 = null,
     /// The Run whose rewind dropped this Run's turn from the Conversation.
     /// The turn stays in Product history, and the files and other effects it
     /// produced stay too; only the Conversation lost it. Read through
