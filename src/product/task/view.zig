@@ -827,6 +827,7 @@ pub fn writePendingUi(
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
     for (permission.responses) |choice| {
+        if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
             if (visible_candidate == null) continue;
         }

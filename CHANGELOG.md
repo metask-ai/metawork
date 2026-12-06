@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- AgentCore 升级至 `0.20.0-fork.1`（ABI revision 31）。中文 Windows 的 Bash 代码页文本可直接显示，完整内联输出不再引导模型读取缺失的 artifact。
+
 ## [0.3.4] - 2026-12-06
 
 ### Added

@@ -270,12 +270,14 @@ fn userInstructions(runtime: *agent.Runtime, options: agent.SessionOpenOptions, 
     });
     defer catalog.deinitProjection();
     defer runtime.releaseSkillCatalog(catalog.lease) catch unreachable;
-    if (catalog.projection.skills.len != 1) return error.MissingIsolatedSkill;
-    const skill = catalog.projection.skills[0];
+    if (catalog.projection.skills.len != 2) return error.MissingSkill;
+    const skill = for (catalog.projection.skills) |entry| {
+        if (std.mem.eql(u8, entry.invocation_name, "identity-proof")) break entry;
+    } else return error.MissingIsolatedSkill;
     var bound = options;
     bound.workspace_epoch = "instructions-proof";
     bound.skill_catalog = catalog.lease;
-    bound.skill_policy = .{ .granted_skill_ids = &.{skill.skill_id} };
+    bound.skill_policy = .{ .granted_skill_ids = &.{ catalog.projection.skills[0].skill_id, catalog.projection.skills[1].skill_id } };
     const global_path = "/probe/home/.metawork/AGENTS.md";
     const project_path = "/probe/workspace/AGENTS.md";
     const project: agent.InstructionDocument = .{
@@ -406,6 +408,8 @@ fn validateManifest(manifest: anytype, child: bool) !void {
             project_index = index;
         }
         if (std.mem.eql(u8, section.id, if (child) "metacodes:subagent" else "metacodes:identity")) identity_seen = section.origin == .host;
+        if (std.mem.eql(u8, section.id, "metacodes:skills") and
+            (section.origin != .kernel or section.class != .generated or section.order != 9200)) return error.InvalidPromptManifest;
         if (std.mem.eql(u8, section.id, "metacodes:env")) env_seen = section.class == .generated;
         if (std.mem.eql(u8, section.id, "metacodes:safety-policy")) safety_seen = section.class == .locked and section.origin == .kernel;
         if (std.mem.eql(u8, section.id, "metacodes:system")) system_seen = section.class == .locked and section.origin == .kernel;
@@ -526,8 +530,10 @@ fn isolatedIdentity(runtime: *agent.Runtime, options: agent.SessionOpenOptions, 
     });
     defer catalog.deinitProjection();
     defer runtime.releaseSkillCatalog(catalog.lease) catch unreachable;
-    if (catalog.projection.skills.len != 1) return error.MissingIsolatedSkill;
-    const skill = catalog.projection.skills[0];
+    if (catalog.projection.skills.len != 2) return error.MissingSkill;
+    const skill = for (catalog.projection.skills) |entry| {
+        if (std.mem.eql(u8, entry.invocation_name, "identity-proof")) break entry;
+    } else return error.MissingIsolatedSkill;
     var bound = options;
     bound.workspace_epoch = "identity-proof";
     bound.skill_catalog = catalog.lease;
