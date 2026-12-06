@@ -1,3 +1,4 @@
+import { UpdateButtons } from "./UpdateButtons.tsx";
 import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
 import { productVersion } from "../../app/product-identity.ts";
 import type { UpdateView } from "../../bridge/contracts.ts";
@@ -21,11 +22,8 @@ export function AboutMetaWorkDialog({
   updateControls: UpdateControls;
 }) {
   const { t } = useI18n();
-  const { act, errorMessage, busy, checking, checkDisabled } = useUpdateActions(
-    updates,
-    updateControls,
-    open,
-  );
+  const actions = useUpdateActions(updates, updateControls, open);
+  const { act, errorMessage, checking, checkDisabled } = actions;
   const preparing = updates.downloadState === "checking";
   const status = updates.updateAvailable
     ? t("updates.new_version", { version: updates.latestVersion! })
@@ -35,7 +33,9 @@ export function AboutMetaWorkDialog({
         ? t("updates.latest")
         : updates.checkState === "unchecked"
           ? t("updates.check_hint")
-          : t("updates.check_failed");
+          : updates.checkState === "unavailable"
+            ? t("updates.install_unavailable")
+            : t("updates.check_failed");
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -84,9 +84,11 @@ export function AboutMetaWorkDialog({
               {updates.updateAvailable && updates.checkState === "failed" && (
                 <small>{t("updates.last_known")}</small>
               )}
-              {updates.updateAvailable && !updates.downloadAvailable && (
-                <small>{t("updates.package_missing")}</small>
-              )}
+              {updates.updateAvailable &&
+                !updates.installAvailable &&
+                !updates.downloadAvailable && (
+                  <small>{t("updates.package_missing")}</small>
+                )}
               {preparing && <small>{t("updates.preparing")}</small>}
               {updates.installState === "downloading" && (
                 <small>{t("updates.installing_download")}</small>
@@ -114,34 +116,7 @@ export function AboutMetaWorkDialog({
               </DiagnosticDisclosure>
             )}
             <div className="about-update-actions">
-              {updates.installAvailable && (
-                <Button
-                  type="button"
-                  size="md"
-                  disabled={busy || checking}
-                  onClick={() =>
-                    void act(
-                      updates.installState === "ready" ? "restart" : "install",
-                    )
-                  }
-                >
-                  {t(
-                    updates.installState === "ready"
-                      ? "updates.restart_to_install"
-                      : "updates.install",
-                  )}
-                </Button>
-              )}
-              {updates.downloadAvailable && !updates.installAvailable && (
-                <Button
-                  type="button"
-                  size="md"
-                  disabled={busy || checking}
-                  onClick={() => void act("download")}
-                >
-                  {t("updates.download")}
-                </Button>
-              )}
+              <UpdateButtons updates={updates} actions={actions} />
               <Button
                 type="button"
                 variant="secondary"
@@ -152,15 +127,6 @@ export function AboutMetaWorkDialog({
                 {updates.checkState === "failed"
                   ? t("updates.retry")
                   : t("updates.check")}
-              </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                size="md"
-                disabled={busy}
-                onClick={() => void act("website")}
-              >
-                {t("updates.website")}
               </Button>
             </div>
           </section>

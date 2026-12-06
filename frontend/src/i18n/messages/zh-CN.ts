@@ -412,7 +412,8 @@ export const zhCN: Record<MessageId, string> = {
   "updates.latest": "当前已是最新版本。",
   "updates.check_failed": "暂时无法检查更新，请稍后重试。",
   "updates.last_known": "本次检查失败，以上为上次确认的版本。",
-  "updates.download": "下载新版",
+  "updates.download": "在浏览器下载",
+  "updates.cancel_download": "取消下载",
   "updates.preparing": "正在检查下载链接…",
   "updates.browser_opened": "已交给浏览器，请在浏览器中查看下载。",
   "updates.package_missing": "该平台新版安装包尚未发布，请前往官网查看。",
@@ -426,8 +427,10 @@ export const zhCN: Record<MessageId, string> = {
   "updates.install": "下载并安装",
   "updates.restart_to_install": "重启以更新",
   "updates.installing_download": "正在后台下载新版…",
+  "updates.install_unavailable":
+    "当前位置无法在应用内更新。请在浏览器下载新版。",
   "updates.install_ready":
-    "新版已下载并通过校验。重启后完成更新，正在运行的任务会中断。",
+    "新版已下载并通过校验。现在重启会中断运行中的任务，也可在下次正常退出时安装。",
   "updates.install_launching": "正在重启以完成更新…",
   "updates.install_download_failed": "新版下载失败，请重试或前往官网下载。",
   "updates.install_verification_failed":

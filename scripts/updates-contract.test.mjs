@@ -119,6 +119,10 @@ test("updates client submits only explicit fixed intent and expected release ver
     "accepted",
   );
   assert.equal(
+    (await client.cancelUpdateInstall("0.2.10")).outcome,
+    "accepted",
+  );
+  assert.equal(
     (await client.restartToInstallUpdate("0.2.10")).outcome,
     "accepted",
   );
@@ -131,6 +135,10 @@ test("updates client submits only explicit fixed intent and expected release ver
     { command: "metawork.updates.openWebsite", payload: {} },
     {
       command: "metawork.updates.prepareInstall",
+      payload: { expectedVersion: "0.2.10" },
+    },
+    {
+      command: "metawork.updates.cancelInstall",
       payload: { expectedVersion: "0.2.10" },
     },
     {

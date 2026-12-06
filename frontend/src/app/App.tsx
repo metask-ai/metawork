@@ -6001,6 +6001,11 @@ export default function App() {
       await refreshSnapshot();
       return result.outcome === "accepted";
     },
+    cancel: async (version) => {
+      const result = await client.cancelUpdateInstall(version);
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
     restart: async (version) => {
       const result = await client.restartToInstallUpdate(version);
       await refreshSnapshot();

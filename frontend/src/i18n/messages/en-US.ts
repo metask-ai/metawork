@@ -465,7 +465,8 @@ export const enUS = {
   "updates.check_failed": "Couldn’t check for updates. Try again later.",
   "updates.last_known":
     "This check failed. This is the last confirmed version.",
-  "updates.download": "Download update",
+  "updates.download": "Download in browser",
+  "updates.cancel_download": "Cancel download",
   "updates.preparing": "Checking the download link…",
   "updates.browser_opened": "Sent to your browser. Check the download there.",
   "updates.package_missing":
@@ -486,8 +487,10 @@ export const enUS = {
   "updates.restart_to_install": "Restart to update",
   "updates.installing_download":
     "Downloading the new version in the background…",
+  "updates.install_unavailable":
+    "In-app updates are unavailable here. Download the latest version in your browser.",
   "updates.install_ready":
-    "The new version is downloaded and verified. Restart to finish updating; running tasks will be interrupted.",
+    "The new version is downloaded and verified. Restart now to update, which interrupts running tasks, or install on your next normal quit.",
   "updates.install_launching": "Restarting to finish the update…",
   "updates.install_download_failed":
     "The new version could not be downloaded. Try again or download it from the website.",

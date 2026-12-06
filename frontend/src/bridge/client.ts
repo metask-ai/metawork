@@ -357,6 +357,11 @@ export class BridgeClient {
       await this.invoke(commands.updatesPrepareInstall, { expectedVersion }),
     );
   }
+  async cancelUpdateInstall(expectedVersion: string) {
+    return decodeUpdateCommandResult(
+      await this.invoke(commands.updatesCancelInstall, { expectedVersion }),
+    );
+  }
   async restartToInstallUpdate(expectedVersion: string) {
     return decodeUpdateCommandResult(
       await this.invoke(commands.updatesRestartToInstall, { expectedVersion }),
