@@ -215,6 +215,7 @@ pub const Plan = enum {
     budget_stop_result,
     backgrounded_stop_result,
     invalid_result_layout,
+    unexpected_transcript_write,
     invalid_checkpoint_outcome,
     invalid_result_flags,
     mismatched_checkpoint_outcome,
@@ -623,7 +624,7 @@ pub const FakeCore = struct {
     forced_compact_abort_status: ?u32 = null,
     forced_rewind_status: ?u32 = null,
     forced_compact_outcome: ?u32 = null,
-    malformed_compact_result: bool = false,
+    malformed_compact_result: ?enum { size, threshold, transcript } = null,
     forced_session_destroy_status: ?u32 = null,
     forced_checkpoint_export_status: ?u32 = null,
     forced_checkpoint_describe_status: ?u32 = null,
@@ -908,9 +909,9 @@ pub const FakeCore = struct {
         self.unlock();
     }
 
-    pub fn makeNextCompactResultMalformed(self: *FakeCore) void {
+    pub fn makeNextCompactResultMalformed(self: *FakeCore, field: @TypeOf(self.malformed_compact_result)) void {
         self.lock();
-        self.malformed_compact_result = true;
+        self.malformed_compact_result = field;
         self.unlock();
     }
 
@@ -1480,7 +1481,7 @@ pub fn runtimeQuerySkillCatalog(
         for (sources[0..fake_core.catalog_source_count], 0..) |source, index| {
             if (source.struct_size != @sizeOf(wire.SkillSourceV1) or
                 source.reserved0 != 0 or
-                !std.mem.allEqual(u64, &source.reserved, 0) or
+                source.skill_namespace.ptr != null or source.skill_namespace.len != 0 or
                 (source.scope_code != wire.SKILL_SOURCE_USER and
                     source.scope_code != wire.SKILL_SOURCE_WORKSPACE)) return wire.STATUS_INVALID_ARGUMENT;
             const source_root = sdk.borrowedBytes(source.root) catch return wire.STATUS_INVALID_ARGUMENT;
@@ -2010,7 +2011,7 @@ pub fn sessionDescribe(
         (if (session.restore_degraded)
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":40,\"window_tokens\":128,\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2029,7 +2030,7 @@ pub fn sessionDescribe(
         else
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":40,\"window_tokens\":128,\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2230,7 +2231,7 @@ pub fn sessionCompact(
     const forced_outcome = fake_core.forced_compact_outcome;
     fake_core.forced_compact_outcome = null;
     const malformed = fake_core.malformed_compact_result;
-    fake_core.malformed_compact_result = false;
+    fake_core.malformed_compact_result = null;
     fake_core.unlock();
 
     session.lock();
@@ -2248,15 +2249,27 @@ pub fn sessionCompact(
     }
     const result = out_result.?;
     result.* = std.mem.zeroes(wire.CompactResultV1);
-    result.struct_size = if (malformed) 0 else @sizeOf(wire.CompactResultV1);
+    result.struct_size = @sizeOf(wire.CompactResultV1);
     result.outcome_code = if (aborted)
         wire.COMPACT_ABORTED
     else
         forced_outcome orelse wire.COMPACT_COMPACTED;
+    result.window_tokens = 128;
+    result.manual_compact_threshold = 64;
+    if (malformed) |field| switch (field) {
+        .size => result.struct_size = 0,
+        .threshold => result.manual_compact_threshold += 1,
+        .transcript => result.transcript_error_code = 1,
+    };
     result.before_context_tokens = 100;
     result.after_context_tokens = 40;
     result.input_tokens = 5;
     result.output_tokens = 2;
+    if (result.outcome_code == wire.COMPACT_NO_CHANGE) {
+        result.before_context_tokens = result.after_context_tokens;
+        result.input_tokens = 0;
+        result.output_tokens = 0;
+    }
     if (result.outcome_code == wire.COMPACT_COMPACTED) {
         // The real policy summarizes the oldest turn and leaves the rest
         // where they were: the boundary rises, the count does not move.
@@ -2682,10 +2695,12 @@ pub fn sessionRunInput(
                                 else
                                     false,
                                 .allow_once, .deny_once => permission.rule_id == null,
+                                .allow_tool, .deny_tool => false,
                             };
                         if (valid and plan == .ui_wait_twice) switch (permission.permission) {
                             .allow_session, .deny_session => session.permission_session_granted = true,
                             .allow_once, .deny_once => {},
+                            .allow_tool, .deny_tool => unreachable, // Rejected above.
                         };
                         // Official Core emits provenance after every answered
                         // permission callback. Exercise the same Agent event
@@ -2804,9 +2819,11 @@ pub fn sessionRunInput(
     }
     if (plan == .image_input_unsupported_status or plan == .image_input_capability_unknown_status) {
         if (out_result) |result| {
-            // Other result fields remain undefined on this refusal; revision
-            // 24 defines only active-input counts on every return.
+            // Keep every undefined field poisoned. Revision 31 also defines
+            // transcript status on refusals, even without an admitted Run.
             @memset(std.mem.asBytes(result), 0xA5);
+            result.transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_NONE;
+            result.transcript_error_code = wire.TRANSCRIPT_ERROR_NONE;
             result.input_accepted_count = 0;
             result.input_adopted_count = 0;
         }
@@ -2837,6 +2854,7 @@ pub fn sessionRunInput(
             .mismatched_checkpoint_outcome => wire.RUN_CHECKPOINT_RESOURCE_LIMIT,
             else => wire.RUN_CHECKPOINT_NONE,
         };
+        if (plan == .unexpected_transcript_write) result.transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_WRITTEN;
         if (plan == .invalid_result_flags) result.result_flags = 1 << 31;
         result.input_accepted_count = session.input_accepted;
         result.input_adopted_count = session.input_adopted;
@@ -2996,6 +3014,14 @@ fn unopenedProcessSpawnLock() callconv(.c) void {
 
 fn unopenedSessionJsonRequest(_: ?*wire.SessionHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     @panic("MetaWork called an unused AgentCore entry: SessionJsonRequest");
+}
+
+fn unopenedSessionOperation(_: ?*wire.SessionHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork called an unused AgentCore Session operation");
+}
+
+fn unopenedAppendInput(_: ?*wire.SessionHandle, _: ?*const wire.RunInputV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    @panic("MetaWork must not append idle input");
 }
 
 fn unopenedSessionRequestBackground(_: ?*wire.SessionHandle, _: u64, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3173,6 +3199,7 @@ const fake_team_api = wire.TeamApiV1{
     .poll = unopenedSessionJson,
     .deliver_message = unopenedSessionJsonRequest,
     .read_inbox = unopenedSessionJsonRequest,
+    .take_spawn = unopenedSessionJsonRequest,
 };
 
 /// Answers with the page header alone: MetaWork reads the total, and the
@@ -3368,6 +3395,11 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = unopenedSessionJsonRequest,
     .reload_hooks = unopenedSessionJsonRequest,
+    .set_reasoning_effort = unopenedSessionJsonRequest,
+    .set_route = unopenedSessionJsonRequest,
+    .set_additional_directories = unopenedSessionJsonRequest,
+    .poll_events = unopenedSessionOperation,
+    .append_input = unopenedAppendInput,
 };
 
 const fake_skill_api = wire.SkillApiV1{
@@ -3387,6 +3419,7 @@ const fake_mcp_api = wire.McpApiV1{
     .describe = runtimeDescribeMcp,
     .update_selection = sessionUpdateMcp,
     .list_configuration = unopenedJsonRequest,
+    .connect_configured = unopenedJsonRequest,
     .edit_configuration = unopenedJsonRequest,
     .begin_login = unopenedMcpBeginLogin,
     .poll_login = unopenedMcpPollLogin,
@@ -3443,6 +3476,8 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .read_messages = transcriptReadMessages,
     .resolve_session_id = unopenedJsonRequest,
     .import_session = unopenedJsonRequest,
+    .delete_session = unopenedJsonRequest,
+    .export_session = unopenedJsonRequest,
 };
 
 const fake_jobs_api = wire.JobsApiV1{
@@ -3452,6 +3487,8 @@ const fake_jobs_api = wire.JobsApiV1{
     .describe = unopenedSessionJsonRequest,
     .cancel = unopenedSessionJsonRequest,
     .take_due = unopenedSessionJsonRequest,
+    .list_tasks = unopenedSessionJsonRequest,
+    .stop_all = unopenedSessionOperation,
 };
 
 const fake_kg_api = wire.KgApiV1{
@@ -3508,7 +3545,7 @@ pub fn createCompletion(
 
 fn validSkillPolicy(policy: *const wire.SkillPolicyV1) bool {
     if (policy.struct_size != @sizeOf(wire.SkillPolicyV1) or
-        policy.reserved0 != 0 or
+        policy.reserved0 != 0 or policy.granted_skill_states != null or
         (policy.granted_skill_ids == null) !=
             (policy.granted_skill_id_count == 0))
         return false;
@@ -3655,8 +3692,8 @@ fn permissionRequestJson(
     std.json.Stringify.value(arguments, .{}, &writer) catch return error.NoSpaceLeft;
     return std.fmt.bufPrint(
         storage,
-        "{{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
-        .{ session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
+        "{{\"type\":\"permission\",\"hard_to_undo\":false,\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
+        .{ session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
     );
 }
 

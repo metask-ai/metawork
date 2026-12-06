@@ -284,8 +284,8 @@ const test_environment: Environment = .{
     .os = "macos",
     .os_version = "26.1",
     .arch = "aarch64",
-    .agentcore_version = "0.18.0",
-    .abi_revision = 30,
+    .agentcore_version = "0.20.0",
+    .abi_revision = 31,
 };
 
 test "feedback report carries environment and closed diagnostics only" {
@@ -298,7 +298,7 @@ test "feedback report carries environment and closed diagnostics only" {
     });
     defer testing.allocator.free(json);
     try testing.expectEqualStrings(
-        \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64","agentcore_version":"0.18.0","abi_revision":30,"model":"glm-5.3"},"diagnostics":{"source":"run","category":"rate_limited","code":"rate_limit","http_status":429,"request_id":"req-1","attempts":3}}
+        \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64","agentcore_version":"0.20.0","abi_revision":31,"model":"glm-5.3"},"diagnostics":{"source":"run","category":"rate_limited","code":"rate_limit","http_status":429,"request_id":"req-1","attempts":3}}
     , json);
 }
 

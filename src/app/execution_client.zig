@@ -185,7 +185,7 @@ pub const RouteRange = struct {
 
 pub const Spawn = union(enum) {
     /// This executable with its mode flag, as the application starts it.
-    self,
+    self: execution_host.CoreState,
     /// A fixture, for tests.
     explicit: []const []const u8,
 };
@@ -194,7 +194,7 @@ pub const Options = struct {
     identity: agent_link.Identity,
     message_limits: agent_link.MessageLimits,
     queue_limits: agent_link.QueueLimits,
-    spawn: Spawn = .self,
+    spawn: Spawn,
     /// How Product's event consumer is woken; the same notifier an
     /// in-process Runtime would be given.
     wake: control.EventReadyNotifier,
@@ -629,7 +629,7 @@ const Generation = struct {
         }
         var argv_storage: [18][]const u8 = undefined;
         const spawn: execution_host.Host.Spawn = switch (owner.options.spawn) {
-            .self => .{ .self_with = arguments.items },
+            .self => |state| .{ .self = .{ .arguments = arguments.items, .state = state } },
             .explicit => |prefix| explicit: {
                 std.debug.assert(prefix.len + arguments.items.len <= argv_storage.len);
                 @memcpy(argv_storage[0..prefix.len], prefix);

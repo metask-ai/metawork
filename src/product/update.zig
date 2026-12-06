@@ -24,18 +24,6 @@ pub const Limits = struct {
     pub const installer_signature_text = 88;
 };
 
-pub const installer_public_key: ?[32]u8 = decodeKey(std.mem.trim(u8, @embedFile("update_public_key.txt"), " \r\n"));
-
-fn decodeKey(comptime text: []const u8) ?[32]u8 {
-    if (text.len == 0) return null;
-    var key: [32]u8 = undefined;
-    const decoder = std.base64.standard.Decoder;
-    if ((decoder.calcSizeForSlice(text) catch @compileError("invalid installer public key")) != key.len)
-        @compileError("invalid installer public key");
-    decoder.decode(&key, text) catch @compileError("invalid installer public key");
-    return key;
-}
-
 fn Text(comptime capacity: usize) type {
     return struct {
         bytes: [capacity]u8 = undefined,
@@ -91,18 +79,10 @@ pub const Installer = struct {
     signature: [64]u8,
 };
 
-pub const MacosArchive = struct {
-    envelope: Text(32 * 1024),
-    target: Target,
-};
-
-pub const InstallArtifact = union(enum) { windows: Installer, macos: MacosArchive };
-
 pub const Release = struct {
     version: Version,
     download: ?Url,
     installer: ?Installer = null,
-    macos_archive: ?MacosArchive = null,
 };
 
 pub fn validDownloadUrl(value: []const u8) bool {
@@ -165,23 +145,6 @@ pub fn parseManifest(allocator: std.mem.Allocator, bytes: []const u8, target: Ta
                 if (platform.object.get(arch)) |entry| {
                     const installer = try parseInstaller(entry);
                     if (target.os == .windows and std.mem.eql(u8, arch, @tagName(target.arch))) release.installer = installer;
-                }
-            }
-        }
-        if (installers.object.get("macos")) |platform| {
-            if (platform != .object) return error.InvalidManifest;
-            inline for (.{ "arm64", "x64" }) |arch| {
-                if (platform.object.get(arch)) |entry| {
-                    if (entry != .object or entry.object.count() != 2) return error.InvalidManifest;
-                    const payload = entry.object.get("payload") orelse return error.InvalidManifest;
-                    const signature = entry.object.get("signature") orelse return error.InvalidManifest;
-                    if (payload != .string or payload.string.len == 0 or signature != .string or signature.string.len != Limits.installer_signature_text) return error.InvalidManifest;
-                    var decoded: [64]u8 = undefined;
-                    std.base64.standard.Decoder.decode(&decoded, signature.string) catch return error.InvalidManifest;
-                    const envelope = std.json.Stringify.valueAlloc(allocator, entry, .{}) catch return error.InvalidManifest;
-                    defer allocator.free(envelope);
-                    const archive: MacosArchive = .{ .envelope = try .init(envelope), .target = target };
-                    if (target.os == .macos and std.mem.eql(u8, arch, @tagName(target.arch))) release.macos_archive = archive;
                 }
             }
         }
@@ -284,7 +247,7 @@ pub const View = struct {
     installError: InstallError,
 };
 pub const DownloadPreparation = struct { id: u64, version: Version, url: Url };
-pub const InstallPreparation = struct { id: u64, version: Version, artifact: InstallArtifact, key: [32]u8 };
+pub const InstallPreparation = struct { id: u64, version: Version, artifact: Installer, key: [32]u8 };
 /// `diagnostic` exists only when the request itself failed; a rejected status
 /// or an unusable manifest body is a completed request with no such evidence.
 pub const CheckFailure = struct { kind: CheckError, diagnostic: ?CheckDiagnostic = null };
@@ -293,7 +256,14 @@ pub const CheckPreparation = struct { id: u64, target: Target };
 
 /// Application receives only update lifecycle capabilities, never the Control
 /// owner or a mutable aggregate pointer. All callbacks execute on its thread.
+pub const EngineInstall = struct {
+    version: ?Version = null,
+    state: InstallState = .idle,
+    failure: InstallError = .none,
+};
+
 pub const Management = struct {
+    engine_install_fn: *const fn (*anyopaque, EngineInstall) void,
     context: *anyopaque,
     start_fn: *const fn (*anyopaque, u64, bool) void,
     next_check_fn: *const fn (*anyopaque) ?u64,
@@ -328,7 +298,9 @@ pub const Runtime = struct {
     check_failures: u8 = 0,
     download_state: DownloadState = .idle,
     download_error: DownloadError = .none,
-    installer_key: ?[32]u8 = installer_public_key,
+    engine_install: bool = false,
+    // Only an explicitly provisioned legacy installer can use this port.
+    installer_key: ?[32]u8 = null,
     install: ?InstallPreparation = null,
     prepared: ?Version = null,
     install_state: InstallState = .idle,
@@ -401,6 +373,14 @@ pub const Runtime = struct {
         return true;
     }
 
+    pub fn engineInstall(self: *Runtime, status: EngineInstall) void {
+        if (self.target.os != .macos or !self.available) return;
+        self.engine_install = status.version != null;
+        self.prepared = if (status.state == .ready) status.version else null;
+        self.install_state = status.state;
+        self.install_error = status.failure;
+    }
+
     pub fn view(self: *const Runtime) View {
         const newer = if (self.release) |release| release.version.newerThan(self.current) else false;
         return .{
@@ -412,19 +392,15 @@ pub const Runtime = struct {
             .downloadAvailable = self.available and newer and self.release.?.download != null,
             .downloadState = self.download_state,
             .downloadError = self.download_error,
-            .installAvailable = self.available and newer and self.installer() != null,
+            .installAvailable = self.available and newer and (self.engine_install or self.installer() != null),
             .installState = self.install_state,
             .installError = self.install_error,
         };
     }
 
-    fn installer(self: *const Runtime) ?InstallArtifact {
-        if (self.installer_key == null) return null;
-        const release = self.release orelse return null;
-        return switch (self.target.os) {
-            .windows => .{ .windows = release.installer orelse return null },
-            .macos => .{ .macos = release.macos_archive orelse return null },
-        };
+    fn installer(self: *const Runtime) ?Installer {
+        if (self.target.os != .windows or self.installer_key == null) return null;
+        return (self.release orelse return null).installer;
     }
 
     fn latest(self: *const Runtime, expected_version: []const u8) ?Release {
@@ -543,6 +519,7 @@ pub const Runtime = struct {
 
     pub fn stop(self: *Runtime) void {
         self.available = false;
+        self.engine_install = false;
         self.next_check_ms = null;
         self.check_id = null;
         self.check_state = .unavailable;
@@ -843,6 +820,24 @@ test "updates read signed installers for the running Windows target only and ign
         "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":9}}}}",
         "{\"version\":\"0.2.10\",\"downloads\":{},\"installers\":{\"windows\":{\"x64\":{\"url\":\"https://downloads.metask-ai.com/a.exe\",\"size\":9,\"signature\":\"" ++ signature ++ "\",\"sha\":1}}}}",
     }) |bytes| try std.testing.expectError(error.InvalidManifest, parseManifest(std.testing.allocator, bytes, .{ .os = .windows, .arch = .x64 }));
+}
+
+test "updates Windows distribution offers only browser handoff with a valid signed Inno entry" {
+    var runtime = try Runtime.init("0.2.7", .{ .os = .windows, .arch = .x64 });
+    runtime.start(0, true);
+    var buffer: [1024]u8 = undefined;
+    const signed = try signedManifest(&buffer, "installer", 9);
+    const manifest = try std.mem.replaceOwned(u8, std.testing.allocator, signed, "\"downloads\":{}", "\"downloads\":{\"windows\":{\"x64\":\"https://downloads.metask-ai.com/metawork/x64.exe\"}}");
+    defer std.testing.allocator.free(manifest);
+    const release = try parseManifest(std.testing.allocator, manifest, runtime.target);
+    try std.testing.expect(release.installer != null);
+    try std.testing.expect(runtime.completeCheck(1, runtime.beginCheck().?, .{ .release = release }));
+    try std.testing.expect(!runtime.view().installAvailable);
+    try std.testing.expect(runtime.beginInstall("0.2.10") == null);
+    try std.testing.expect(runtime.beginLaunch("0.2.10") == null);
+    try std.testing.expect(runtime.view().downloadAvailable);
+    const request = runtime.beginDownload("0.2.10").?;
+    try std.testing.expectEqualStrings("https://downloads.metask-ai.com/metawork/x64.exe", runtime.completeDownload(request.id, .accessible).?.slice());
 }
 
 test "updates offer in-app installation only on Windows with a provisioned key" {

@@ -10893,7 +10893,7 @@ pub const Runtime = struct {
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
+        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .engine_install_fn = updateEngineInstall, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
     }
 
     fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
@@ -10940,6 +10940,13 @@ pub const Runtime = struct {
         self.updates.cancelDownload();
         self.updateChanged();
     }
+    fn updateEngineInstall(context: *anyopaque, status: update.EngineInstall) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return;
+        self.updates.engineInstall(status);
+        self.updateChanged();
+    }
+
     fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;
@@ -12948,6 +12955,7 @@ fn testEnvelope(session_id: u64, run_id: u64, encoded: []const u8) !lifecycle.Ow
 fn testPermissionRequest(tool_name: []const u8, arguments_json: []const u8) lifecycle.PermissionRequest {
     return .{
         .type = "permission",
+        .hard_to_undo = false,
         .request_id = "1111111111111111111111111111111111111111111111111111111111111111",
         .session_id = "000000000000000000000001",
         .run_id = 1,
@@ -20417,6 +20425,7 @@ test "permission UI re-encoding remains inside its concurrent snapshot allowance
     @memset(payload, 1);
     const request = lifecycle.PermissionRequest{
         .type = "permission",
+        .hard_to_undo = false,
         .request_id = "request-1",
         .session_id = "000000000000000000000001",
         .run_id = 1,
@@ -20573,6 +20582,7 @@ test "permission pending projection follows responses and candidate scope" {
     defer control.deinit();
     const with_candidate = lifecycle.PermissionRequest{
         .type = "permission",
+        .hard_to_undo = true,
         .request_id = "1111111111111111111111111111111111111111111111111111111111111111",
         .session_id = "000000000000000000000001",
         .run_id = 1,
@@ -20585,7 +20595,7 @@ test "permission pending projection follows responses and candidate scope" {
         .canonical_arguments_digest = "3333333333333333333333333333333333333333333333333333333333333333",
         .policy_generation = 1,
         .arguments_json = "{}",
-        .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+        .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool },
         .candidate = .{
             .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
             .scope = .exact_arguments,
@@ -20603,6 +20613,8 @@ test "permission pending projection follows responses and candidate scope" {
         with_candidate,
     );
     const candidate_json = candidate_writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_tool") == null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_session") != null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") != null);
     try std.testing.expect(std.mem.indexOf(

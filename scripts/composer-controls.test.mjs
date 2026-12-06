@@ -181,6 +181,26 @@ function searchElement(props) {
   );
 }
 
+test("SelectionMenu opens beside the trigger on mouse input", async (ctx) => {
+  const viewport = document.documentElement;
+  for (const [name, value] of [
+    ["clientWidth", 640],
+    ["clientHeight", 346],
+  ]) {
+    Object.defineProperty(viewport, name, { configurable: true, value });
+    ctx.after(() => delete viewport[name]);
+  }
+  const user = userEvent.setup({ document: dom.window.document });
+  renderMenu(() => {});
+  const trigger = screen.getByRole("combobox", { name: "Switch workspace" });
+  ctx.mock.method(trigger, "getBoundingClientRect", () =>
+    dom.window.DOMRect.fromRect({ x: 16, y: 260, width: 160, height: 36 }),
+  );
+  await user.click(trigger);
+  const list = await screen.findByRole("listbox");
+  assert.match(list.closest("[data-side]").dataset.side, /^(top|bottom)$/);
+});
+
 test("SelectionMenu portals above Settings and supports keyboard selection", async () => {
   const selected = [];
   const user = userEvent.setup({ document: dom.window.document });

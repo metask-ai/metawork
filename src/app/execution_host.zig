@@ -35,6 +35,38 @@ pub const mode_flag = "--execution-host";
 /// that is already wedged.
 pub const stop_grace_ms: u64 = 5_000;
 
+pub const CoreState = struct {
+    data_root: []const u8,
+    parent_environment: *const std.process.Environ.Map,
+
+    fn environment(self: CoreState, io: std.Io, allocator: std.mem.Allocator) !std.process.Environ.Map {
+        if (!std.fs.path.isAbsolute(self.data_root)) return error.InvalidDataRoot;
+        const root = try std.fs.path.join(allocator, &.{ self.data_root, "agentcore" });
+        defer allocator.free(root);
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
+            .open_options = .{ .follow_symlinks = false },
+            .permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700),
+        });
+        defer dir.close(io);
+
+        if (builtin.os.tag != .windows) try dir.setPermissions(io, .fromMode(0o700));
+
+        // This file is product configuration. Replace it atomically even on a
+        // respawn so a stale or edited Core table cannot override Host limits.
+        var table = try dir.createFileAtomic(io, "models.toml", .{
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+            .replace = true,
+        });
+        defer table.deinit(io);
+        try table.file.writePositionalAll(io, "# Intentionally empty: use host model declarations and protocol defaults.\n", 0);
+        try table.replace(io);
+        var env = try self.parent_environment.clone(allocator);
+        errdefer env.deinit();
+        try env.put("METACODES_HOME", root);
+        return env;
+    }
+};
+
 pub const StartFailure = union(enum) {
     /// The executable's own path could not be resolved, so there is nothing to
     /// start. Never guessed from `argv[0]`.
@@ -144,10 +176,10 @@ pub const Host = struct {
     /// stand-in, because the application executable carries the Renderer
     /// bundle and a fixture does not.
     pub const Spawn = union(enum) {
-        self,
-        /// This executable, with arguments after the mode flag. The only one
-        /// production passes is `session_floor_flag`.
-        self_with: []const []const u8,
+        self: struct {
+            arguments: []const []const u8,
+            state: CoreState,
+        },
         explicit: []const []const u8,
     };
 
@@ -182,11 +214,8 @@ pub const Host = struct {
         var path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var self_argv: [2 + max_extra_arguments][]const u8 = undefined;
         const argv: []const []const u8 = switch (spawn) {
-            .self, .self_with => blk: {
-                const extra: []const []const u8 = switch (spawn) {
-                    .self_with => |values| values,
-                    else => &.{},
-                };
+            .self => |options| blk: {
+                const extra = options.arguments;
                 std.debug.assert(extra.len <= max_extra_arguments);
                 const path_len = std.process.executablePath(io, &path_storage) catch
                     return .executable_unknown;
@@ -202,7 +231,13 @@ pub const Host = struct {
         // the same moment would otherwise take this child's pipe ends with it
         // -- inherited on Windows, forked before close-on-exec is set on
         // Darwin -- and keep the link open after the child is gone.
+        var environment = switch (spawn) {
+            .self => |options| options.state.environment(io, allocator) catch return .spawn_failed,
+            .explicit => null,
+        };
+        defer if (environment) |*env| env.deinit();
         var child = process_spawn.spawn(io, .{
+            .environ_map = if (environment) |*env| env else null,
             .argv = argv,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -605,6 +640,30 @@ pub fn sessionFloor(args: std.process.Args, gpa: std.mem.Allocator) u64 {
         return std.fmt.parseInt(u64, argument[session_floor_flag.len..], 10) catch 0;
     }
     return 0;
+}
+
+test "execution child replaces stale window overrides without mutating the parent environment" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(data);
+    var parent = std.process.Environ.Map.init(allocator);
+    defer parent.deinit();
+    try parent.put("METACODES_HOME", "parent-only");
+    const state: CoreState = .{ .data_root = data, .parent_environment = &parent };
+    try tmp.dir.createDir(io, "agentcore", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "agentcore/models.toml", .data = "[models]\ngpt-5 = 1\n" });
+    var child = try state.environment(io, allocator);
+    defer child.deinit();
+    const expected_root = try std.fs.path.join(allocator, &.{ data, "agentcore" });
+    defer allocator.free(expected_root);
+    try std.testing.expectEqualStrings(expected_root, child.get("METACODES_HOME").?);
+    try std.testing.expectEqualStrings("parent-only", parent.get("METACODES_HOME").?);
+    const table = try tmp.dir.readFileAlloc(io, "agentcore/models.toml", allocator, .limited(1024));
+    defer allocator.free(table);
+    try std.testing.expectEqualStrings("# Intentionally empty: use host model declarations and protocol defaults.\n", table);
 }
 
 test "the mode flag is the only thing that selects the execution half" {

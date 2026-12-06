@@ -609,12 +609,11 @@ const App = struct {
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
                 .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
-                .receipt_directory = std.fs.path.dirname(self.installer_directory),
-                .running_release = if (product_identity.artifact_kind == .release) product_identity.version else null,
-                .macos = if (builtin.os.tag == .macos) native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version) else null,
+                .sdk_updates = builtin.os.tag == .macos and product_identity.build_kind == .distribution and product_identity.automatic_update_checks,
+                .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
             };
             self.updates.?.start(product_identity.automatic_update_checks);
-            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
+            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
             self.startInbox(control_storage, native_runtime.app_active);
 
@@ -678,6 +677,10 @@ const App = struct {
     fn requestUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestInstall(expected_version) else .unavailable;
+    }
+    fn cancelUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.cancelInstall(expected_version) else .unavailable;
     }
     fn requestUpdateRestart(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1408,6 +1411,7 @@ pub fn run(init: std.process.Init) !void {
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
@@ -1633,6 +1637,10 @@ pub fn run(init: std.process.Init) !void {
     const mode = frontend.mode(init.environ_map);
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Read the previous install receipt under the primary lease before the
+    // runner configures the SDK engine (which also consumes that receipt).
+    if (builtin.os.tag == .macos and product_identity.build_kind == .distribution) if (logging.sink()) |sink|
+        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version), paths_state.dataDir(), product_identity.version, sink);
     try runner.runWithOptions(app.app(), .{
         .app_name = "MetaWork",
         .window_title = "MetaWork",

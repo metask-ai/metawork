@@ -968,6 +968,10 @@ pub const Session = struct {
                 self.dependency_contract_failure = true;
             } else if (status == .ok) {
                 if (result.struct_size != @sizeOf(wire.CompactResultV1) or
+                    result.window_tokens == 0 or result.window_tokens > std.math.maxInt(u32) or
+                    result.manual_compact_threshold != result.window_tokens / 2 or
+                    result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or
+                    result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE or
                     !allZero(&result.reserved))
                 {
                     self.dependency_contract_failure = true;
@@ -1869,6 +1873,7 @@ pub const Session = struct {
             else => return error.InvalidUiResponse,
         };
         const rule_id = switch (choice) {
+            .allow_tool, .deny_tool => return error.InvalidUiResponse,
             .allow_once, .deny_once => null,
             .allow_session, .deny_session => session_rule: {
                 const candidate = permission_request.candidate orelse
@@ -2386,8 +2391,10 @@ pub const Session = struct {
                 self.first_host_failure == null and self.controlled_callback_close == null)
                 setTerminationSignalLocked(self, .{ .callback_failure = .event });
 
-            // Counts are defined on every known status, including failed Runs.
-            if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count)) {
+            // Admission counts and transcript results are defined even on failed Runs.
+            if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count) or
+                result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE)
+            {
                 self.dependency_contract_failure = true;
                 failure = .dependency_contract;
                 self.state = .poisoned;
@@ -3686,6 +3693,7 @@ pub const Session = struct {
             self.recordTerminationSignal(.{ .event_pump_failure = switch (err) {
                 error.EventTooLarge => .event_too_large,
                 error.InvalidIdentity,
+                error.DisabledEvent,
                 error.InvalidLimits,
                 => .invalid_event,
                 error.GlobalCapacity,

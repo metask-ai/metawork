@@ -43,6 +43,17 @@ export function AboutSettingsContent({
             </span>
           </div>
           <Button
+            size="sm"
+            variant="secondary"
+            disabled={actions.browserDisabled}
+            onClick={() => {
+              setShowCheck(false);
+              void actions.downloadInBrowser();
+            }}
+          >
+            {t("updates.download")}
+          </Button>
+          <Button
             ref={checkButton}
             size="sm"
             variant="secondary"
