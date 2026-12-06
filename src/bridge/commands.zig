@@ -78,6 +78,9 @@ pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
 pub const read_run_process = "metawork.tasks.process";
+pub const read_task_transcript = "metawork.tasks.transcript";
+pub const list_saved_sessions = "metawork.tasks.savedSessions";
+pub const import_saved_session = "metawork.tasks.importSession";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
@@ -220,6 +223,9 @@ pub const product = [_][]const u8{
     cancel_file_action,
     register_output,
     read_run_process,
+    read_task_transcript,
+    list_saved_sessions,
+    import_saved_session,
     preview_file,
     describe_file,
     list_directory,

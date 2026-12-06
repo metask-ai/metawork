@@ -1299,6 +1299,9 @@ pub const saved_session_result_bytes: usize = 768 * 1024;
 /// earlier message; the page's cursor says where it stopped.
 pub const transcript_page_source_bytes: usize = 256 * 1024;
 
+pub const SavedSessionId = lifecycle.SavedSessionId;
+pub const SavedSessionSource = lifecycle.SavedSessionSource;
+
 pub const SavedSessionState = enum {
     ready,
     /// The lane is full; the same request can be made again.
@@ -11243,6 +11246,29 @@ pub const Runtime = struct {
             .before = before,
             .limit = limit,
         } });
+    }
+
+    /// Where `source` keeps its session files below the user's home, for a
+    /// file dialog to start in: the files sit in directories a dialog does
+    /// not show by default. Null without a known home.
+    pub fn savedSessionSourceDirectory(self: *const Runtime, buffer: []u8, source: lifecycle.SavedSessionSource) ?[]const u8 {
+        const home = self.canonical_user_home orelse return null;
+        const below: []const []const u8 = switch (source) {
+            .claude_code => &.{ ".claude", "projects" },
+            .codex => &.{ ".codex", "sessions" },
+            .workbuddy => &.{ ".workbuddy", "projects" },
+            .dsh => &.{ ".dsh", "sessions" },
+        };
+        var writer = std.Io.Writer.fixed(buffer);
+        writer.writeAll(home) catch return null;
+        for (below) |name| writer.print("{c}{s}", .{ std.fs.path.sep, name }) catch return null;
+        return writer.buffered();
+    }
+
+    /// Whether a Manual Workspace can have its saved sessions listed and a
+    /// session imported into it right now.
+    pub fn savedSessionWorkspaceAvailable(self: *const Runtime, workspace_id: u64, expected_epoch: u64) bool {
+        return self.savedSessionWorkspaceRoot(workspace_id, expected_epoch) != null;
     }
 
     /// Sessions are saved per directory, and only a Manual Workspace is a
