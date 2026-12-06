@@ -492,10 +492,10 @@ pub const Coordinator = struct {
         return self.openBrowser(update.website_url, null);
     }
 
-    fn openBrowser(self: *Coordinator, url: []const u8, version: ?update.Version) bool {
+    fn openBrowser(self: *Coordinator, url: []const u8, release_version: ?update.Version) bool {
         const opened = if (self.host.open_fn(self.host.context, url)) |_| true else |_| false;
         if (self.log_sink) |sink| sink.record(if (opened) .info else .@"error", .@"update.handed_off", .{
-            .version = if (version) |v| log.Version.init(v.text.slice()) else null,
+            .version = if (release_version) |version| log.Version.init(version.text.slice()) else null,
             .outcome = @as(enum { opened, failed }, if (opened) .opened else .failed),
             .origin = @as(?log.Origin, if (opened) null else .environment),
         });
