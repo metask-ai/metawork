@@ -3,8 +3,10 @@
 // One Agent process creates a saved session and runs a turn; a second process
 // opens it by id and runs another, as the application does after a restart.
 // The provider is a loopback server, so each request shows what the model was
-// given. With METACODES_BIN naming a MetaCodes CLI, the CLI continues the
-// session in between and saves one of its own for the Agent to open.
+// given. A Claude Code session file and a Codex one are imported, listed, read
+// back and continued. With METACODES_BIN naming a MetaCodes CLI, the CLI
+// continues the session in between and saves one of its own for the Agent to
+// open.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
@@ -15,6 +17,7 @@ import {
   readFile,
   realpath,
   rm,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -93,7 +96,11 @@ function expectTurns(request, turns) {
 }
 
 let step = 0;
-async function agent(mode, prompt, answer, savedId) {
+/**
+ * `subject` is the saved session `open` names, or the source `import` reads
+ * from the file at `importPath`.
+ */
+async function agent(mode, prompt, answer, subject, importPath) {
   step += 1;
   const resultPath = path.join(scratch, `result-${step}.txt`);
   answers.push(answer);
@@ -110,7 +117,8 @@ async function agent(mode, prompt, answer, savedId) {
       workspace,
       prompt,
       resultPath,
-      ...(savedId ? [savedId] : []),
+      ...(subject ? [subject] : []),
+      ...(importPath ? [importPath] : []),
     ],
     {
       cwd: repositoryRoot,
@@ -122,9 +130,110 @@ async function agent(mode, prompt, answer, savedId) {
     },
   );
   if (requestError) throw requestError;
-  const [id, saved] = (await readFile(resultPath, "utf8")).trim().split(" ");
+  const [head, ...transcript] = (await readFile(resultPath, "utf8"))
+    .trim()
+    .split("\n");
+  const [id, saved] = head.split(" ");
   assert.match(id, /^[0-9a-f]{24}$/);
-  return { id, saved: Number(saved) };
+  return { id, saved: Number(saved), transcript };
+}
+
+// What each agent writes for one exchange with a tool call in it, in the
+// shape AgentCore's importer reads. Text the agent itself injects at the
+// start of a turn is there to be dropped.
+const claudeCodeSession = [
+  { type: "queue-operation", operation: "enqueue" },
+  {
+    type: "user",
+    message: {
+      role: "user",
+      content:
+        "<system-reminder>injected</system-reminder>\nwhich files mention plum",
+    },
+  },
+  {
+    type: "assistant",
+    message: {
+      id: "m1",
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "look", signature: "s" }],
+    },
+  },
+  {
+    type: "assistant",
+    message: {
+      id: "m1",
+      role: "assistant",
+      content: [
+        {
+          type: "tool_use",
+          id: "toolu_1",
+          name: "Grep",
+          input: { pattern: "plum" },
+        },
+      ],
+    },
+  },
+  {
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_1",
+          content: [{ type: "text", text: "notes.md" }],
+          is_error: false,
+        },
+      ],
+    },
+  },
+  {
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "only notes.md mentions plum" }],
+    },
+  },
+];
+const codexSession = [
+  { timestamp: "t", type: "session_meta", payload: { id: "x", cwd: "/p" } },
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "You are Codex" }],
+    },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "rename fig to date" }],
+    },
+  },
+  {
+    type: "response_item",
+    payload: { type: "reasoning", summary: [], encrypted_content: "gAAA" },
+  },
+  {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: "renamed fig to date" }],
+    },
+  },
+];
+async function sessionFile(name, records) {
+  const file = path.join(scratch, name);
+  await writeFile(
+    file,
+    records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+  );
+  return file;
 }
 
 // Print mode starts a session; `--resume` is the REPL, which reads its lines
@@ -183,6 +292,53 @@ try {
     "which fruit was it",
   ]);
 
+  // A Claude Code session becomes a saved session of the directory: listed,
+  // read back without what Claude Code injected or thought, and continued
+  // with its history in front of the model.
+  const fromClaude = await agent(
+    "import",
+    "and which mention fig",
+    "none mention fig",
+    "claude-code",
+    await sessionFile("claude-code.jsonl", claudeCodeSession),
+  );
+  assert.deepEqual(fromClaude.transcript, [
+    "0 user text which files mention plum",
+    '1 assistant tool_use Grep{"pattern":"plum"}',
+    "2 user tool_result notes.md",
+    "3 assistant text only notes.md mentions plum",
+  ]);
+  assert.equal(fromClaude.saved, 6);
+  expectTurns(requests.at(-1), [
+    "which files mention plum",
+    "notes.md",
+    "only notes.md mentions plum",
+    "and which mention fig",
+  ]);
+  assert.equal(conversation(requests.at(-1)).includes("injected"), false);
+
+  // A Codex session likewise, in the same directory beside it.
+  const fromCodex = await agent(
+    "import",
+    "what was renamed",
+    "fig became date",
+    "codex",
+    await sessionFile("rollout-codex.jsonl", codexSession),
+  );
+  assert.notEqual(fromCodex.id, fromClaude.id);
+  assert.deepEqual(fromCodex.transcript, [
+    "0 user text rename fig to date",
+    "1 assistant text renamed fig to date",
+  ]);
+  assert.equal(fromCodex.saved, 4);
+  expectTurns(requests.at(-1), [
+    "rename fig to date",
+    "renamed fig to date",
+    "what was renamed",
+  ]);
+  assert.equal(conversation(requests.at(-1)).includes("You are Codex"), false);
+  const imported = [fromClaude.id, fromCodex.id];
+
   if (cli) {
     // The CLI continues the Agent's session and sees both turns.
     await metacodes("and the colour", "green", created.id);
@@ -209,7 +365,9 @@ try {
 
     // A session the CLI started is one the Agent opens and continues.
     await metacodes("remember plum", "noted plum");
-    const started = (await savedSessionIds()).filter((id) => id !== created.id);
+    const started = (await savedSessionIds()).filter(
+      (id) => id !== created.id && !imported.includes(id),
+    );
     assert.equal(started.length, 1);
     const continued = await agent(
       "open",
