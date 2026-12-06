@@ -489,8 +489,17 @@ pub const Coordinator = struct {
     pub fn openWebsite(self: *Coordinator) bool {
         self.assertMain();
         if (self.stopped) return false;
-        self.host.open_fn(self.host.context, update.website_url) catch return false;
-        return true;
+        return self.openBrowser(update.website_url, null);
+    }
+
+    fn openBrowser(self: *Coordinator, url: []const u8, version: ?update.Version) bool {
+        const opened = if (self.host.open_fn(self.host.context, url)) |_| true else |_| false;
+        if (self.log_sink) |sink| sink.record(if (opened) .info else .@"error", .@"update.handed_off", .{
+            .version = if (version) |v| log.Version.init(v.text.slice()) else null,
+            .outcome = @as(enum { opened, failed }, if (opened) .opened else .failed),
+            .origin = @as(?log.Origin, if (opened) null else .environment),
+        });
+        return opened;
     }
 
     pub fn cancelDownload(self: *Coordinator) void {
@@ -514,6 +523,8 @@ pub const Coordinator = struct {
     fn drainEngine(self: *Coordinator) void {
         const status = macos_update.take() orelse return;
         const previous = self.engine_status;
+        // The mailbox may coalesce the downloading snapshot with its final result.
+        const was_downloading = self.engine_download_pending or previous.state == .downloading;
         self.engine_status = status;
         self.engine_download_pending = false;
         if (status.state == .unsupported) {
@@ -531,6 +542,16 @@ pub const Coordinator = struct {
         const install = status.install();
         if (!self.restarting and (previous.state != status.state or checked))
             self.management.engine_install_fn(self.management.context, install);
+        // Only a cancelled stage returns from downloading to available in the SDK.
+        if (was_downloading and !checked and status.state == .available) {
+            if (self.log_sink) |sink| if (install.version) |version| sink.record(.info, .@"update.install_finished", .{
+                .stage = .prepare,
+                .result = .cancelled,
+                .version = log.Version.init(version.text.slice()),
+                .origin = @as(?log.Origin, null),
+                .http_status = @as(?u16, null),
+            });
+        }
         if (previous.state != status.state and (status.state == .ready or status.state == .failed)) {
             if (install.version) |version| self.recordPreparation(version, switch (install.failure) {
                 .network => .network,
@@ -571,13 +592,8 @@ pub const Coordinator = struct {
                 .network, .timeout => job.failureOrigin(.environment),
             });
             if (self.management.complete_download_fn(self.management.context, job.work.download.id, job.head_result)) |url| {
-                const opened = if (self.host.open_fn(self.host.context, url.slice())) |_| true else |_| false;
+                const opened = self.openBrowser(url.slice(), job.work.download.version);
                 self.management.browser_result_fn(self.management.context, opened);
-                if (self.log_sink) |sink| sink.record(if (opened) .info else .@"error", .@"update.handed_off", .{
-                    .version = log.Version.init(job.work.download.version.text.slice()),
-                    .outcome = @as(enum { opened, failed }, if (opened) .opened else .failed),
-                    .origin = @as(?log.Origin, if (opened) null else .environment),
-                });
             }
             job.destroy();
             self.download = null;
@@ -870,10 +886,16 @@ test "updates download errors never auto-open the website and unsupported HEAD s
     try TestHost.settle(&coordinator);
     try std.testing.expectEqual(update.DownloadError.browser_unavailable, host.state.view().downloadError);
     try records.expect(1, .@"update.download_checked", .@"error", .{ .result = "invalid_link", .http_status = 404, .origin = "external_service" });
-    try records.expect(2, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 405, .origin = "external_service" });
-    try records.expect(3, .@"update.handed_off", .info, .{ .version = "0.2.8", .outcome = "opened", .origin = null });
-    try records.expect(4, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 501, .origin = "external_service" });
-    try records.expect(5, .@"update.handed_off", .@"error", .{ .version = "0.2.8", .outcome = "failed", .origin = "environment" });
+    try records.expect(2, .@"update.handed_off", .info, .{ .version = null, .outcome = "opened", .origin = null });
+    try records.expect(3, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 405, .origin = "external_service" });
+    try records.expect(4, .@"update.handed_off", .info, .{ .version = "0.2.8", .outcome = "opened", .origin = null });
+    try records.expect(5, .@"update.download_checked", .info, .{ .result = "unsupported", .http_status = 501, .origin = "external_service" });
+    try records.expect(6, .@"update.handed_off", .@"error", .{ .version = "0.2.8", .outcome = "failed", .origin = "environment" });
+    try std.testing.expect(!coordinator.openWebsite());
+    try records.expect(7, .@"update.handed_off", .@"error", .{ .version = null, .outcome = "failed", .origin = "environment" });
+    coordinator.shutdown();
+    try std.testing.expect(!coordinator.openWebsite());
+    try std.testing.expectEqual(8, records.count);
 }
 
 test "updates disconnect cancels only the pending download, while shutdown joins all work" {
@@ -1257,22 +1279,28 @@ test "updates macOS engine checks a signed release, cancels automatic staging, r
         var host = try TestHost.init();
         var coordinator = host.coordinator();
         coordinator.sdk_updates = true;
+        var records: log.testing.Records = .{ .only = .@"update.install_finished" };
+        coordinator.log_sink = records.sink();
         coordinator.launcher.quit_fn = TestMacos.quit;
         coordinator.start(false);
         defer coordinator.shutdown();
         try std.testing.expectEqual(Outcome.accepted, coordinator.requestCheck());
         engine.join();
         coordinator.drain();
-        for (0..1000) |_| {
+        // Exercise cancellation both before and after draining the downloading snapshot.
+        if (restart) {
             coordinator.drain();
-            if (host.state.view().installState == .downloading) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            try std.testing.expectEqual(update.InstallState.downloading, host.state.view().installState);
         }
-        try std.testing.expectEqual(update.InstallState.downloading, host.state.view().installState);
         try std.testing.expectEqual(Outcome.rejected, coordinator.cancelInstall("0.2.9"));
         try std.testing.expectEqual(Outcome.accepted, coordinator.cancelInstall("0.2.8"));
+        try std.testing.expectEqual(0, records.count);
         engine.join();
         coordinator.drain();
+        try records.expect(0, .@"update.install_finished", .info, .{ .stage = "prepare", .result = "cancelled", .version = "0.2.8", .origin = null, .http_status = null });
+        try std.testing.expectEqual(Outcome.unavailable, coordinator.cancelInstall("0.2.8"));
+        coordinator.drain();
+        try std.testing.expectEqual(1, records.count);
         try std.testing.expectEqual(update.InstallState.idle, host.state.view().installState);
         try std.testing.expect(host.state.view().installAvailable);
         backend.block = false;
@@ -1280,6 +1308,8 @@ test "updates macOS engine checks a signed release, cancels automatic staging, r
         engine.join();
         coordinator.drain();
         try std.testing.expectEqual(update.InstallState.ready, host.state.view().installState);
+        try records.expect(1, .@"update.install_finished", .info, .{ .stage = "prepare", .result = "ready", .version = "0.2.8", .origin = null, .http_status = null });
+        try std.testing.expectEqual(2, records.count);
         if (restart) {
             try std.testing.expectEqual(Outcome.rejected, coordinator.requestRestart("0.2.9"));
             try std.testing.expectEqual(Outcome.accepted, coordinator.requestRestart("0.2.8"));
