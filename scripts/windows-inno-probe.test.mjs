@@ -11,9 +11,13 @@ test(
       process.env.GITHUB_HEAD_REF !== "feat/windows-inno-runner",
   },
   () => {
-    execFileSync("pwsh", ["-NoProfile", "-File", "scripts/probes/windows-inno.ps1"], {
-      stdio: "inherit",
-      timeout: 240_000,
-    });
+    execFileSync(
+      "pwsh",
+      ["-NoProfile", "-File", "scripts/probes/windows-inno.ps1"],
+      {
+        stdio: "inherit",
+        timeout: 240_000,
+      },
+    );
   },
 );

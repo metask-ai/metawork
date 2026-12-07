@@ -44,17 +44,34 @@ if ($wasLive) {
 $nsis = Join-Path ${env:ProgramFiles(x86)} NSIS\makensis.exe
 if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress }
 & $nsis /VERSION
+# Repackage the same released runtime to measure the SDK baseline, without
+# building or running a migration installer.
+$stage = Join-Path $env:RUNNER_TEMP size-probe/image
+$bin = New-Item -ItemType Directory "$stage/bin" -Force
+Copy-Item "$env:PROBE_ROOT/bin/rg.exe","$env:PROBE_ROOT/bin/ripgrep-LICENSE-MIT" $bin.FullName
+Copy-Item "$env:PROBE_ROOT/assets" "$stage/assets" -Recurse
+node node_modules/@native-sdk/cli/bin/native.js package --target windows --installer --binary $app --assets "$env:PROBE_ROOT/resources/frontend/dist" --output $stage --optimize ReleaseSafe --makensis $nsis
+if ($LASTEXITCODE) { throw 'SDK size comparison failed' }
+$sample = Get-Item "$env:RUNNER_TEMP/size-probe/*-setup.exe"
+Mark "Same-runtime SDK installer: $($sample.Length) bytes; staged rg equality=$((Get-FileHash "$stage/bin/rg.exe").Hash -eq (Get-FileHash "$env:PROBE_ROOT/bin/rg.exe").Hash)"
 & $nsis scripts\probes\windows-inno.nsi
 if ($LASTEXITCODE) { throw 'makensis failed' }
 $probe = Start-Process "$PSScriptRoot\wait-probe.exe" -PassThru
 $seen = @{}
 do {
-    foreach ($process in @(Get-Process -Name 'unins*','_iu*','is-*' -ErrorAction SilentlyContinue)) {
+    foreach ($process in @(Get-Process -Name 'unins*','_unins*','_iu*','is-*' -ErrorAction SilentlyContinue)) {
         if ($process.Path) { $seen[$process.Id] = $process.Path }
     }
 } until ($probe.WaitForExit(10))
 Mark ((Get-Content "$env:RUNNER_TEMP\wait-result.txt") -join '')
 $seen.GetEnumerator() | Format-Table
-Select-String -Path "$env:RUNNER_TEMP\inno-uninstall.log" -Pattern 'Uninstaller filename|Original Uninstall EXE|Starting the uninstallation process|Uninstallation process succeeded'
+Get-Content "$env:RUNNER_TEMP\inno-uninstall.log" -TotalCount 18
 Mark "After wrapper: uninstallKey=$(Test-Path -LiteralPath $key) scheme=$(Test-Path HKCU:\Software\Classes\metawork) desktop=$(Test-Path $desktop) start=$(Test-Path $start) exe=$(Test-Path $app)"
 if (-not $wasLive) { throw 'Published host did not stay running at its installed image path' }
+
+$result = Get-Content "$env:RUNNER_TEMP/wait-result.txt" -Raw
+if ($result -notmatch 'exit=0 display=\[\] scheme=\[\] binary=absent' -or
+    (Test-Path -LiteralPath $key) -or (Test-Path HKCU:\Software\Classes\metawork) -or
+    (Test-Path $desktop) -or (Test-Path $start) -or (Test-Path $app)) {
+    throw 'Legacy state still exists after ExecWait'
+}
