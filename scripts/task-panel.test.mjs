@@ -10541,6 +10541,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
       readSkillScope: async (_generation, _epoch, reader, target) =>
         target
           ? {
+              available: true,
               catalog: {
                 availability: "ready",
                 redacted: false,

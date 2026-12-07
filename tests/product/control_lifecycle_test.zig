@@ -1769,7 +1769,7 @@ const WorkspaceSkillQueryProbe = struct {
 };
 
 fn chooseWorkspaceSkills(workbench: *product_control.Runtime, id: u64) !void {
-    _ = try workbench.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } });
+    _ = (try workbench.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } })).?.available;
 }
 
 fn settleWorkspaceSkillQueries(workbench: *product_control.Runtime, id: u64) !void {
@@ -1810,7 +1810,7 @@ fn expectWorkspaceSkillProjection(workbench: *product_control.Runtime, id: u64, 
             defer scoped.deinit();
             try std.testing.expect(scoped.value.object.get("sourceDiscovery").? != .null);
         } else {
-            try std.testing.expectError(error.WorkspaceUnavailable, workbench.selectSkillScope(.management, scope));
+            try std.testing.expect((try workbench.selectSkillScope(.management, scope)).? == .unavailable);
         }
         if (automatic) {
             try std.testing.expect(!present);
@@ -5079,6 +5079,116 @@ test "automatic Task binding adoption survives another restart and admits a seco
     runtime_live = false;
 }
 
+fn composerSkillVersion(workbench: *product_control.Runtime) !u64 {
+    var output: [256 * 1024]u8 = undefined;
+    const bytes = try workbench.writeViewFixture(&output, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const capabilities = parsed.value.object.get("context").?.object.get("capabilities").?;
+    return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
+}
+
+fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !void {
+    var output: [128 * 1024]u8 = undefined;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try workbench.readSkillScope(.composer, scope, &output), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("available").?.bool);
+    const availability = parsed.value.object.get("catalog").?.object.get("availability").?.string;
+    try std.testing.expect(std.mem.eql(u8, availability, "ready") or std.mem.eql(u8, availability, "degraded"));
+}
+
+test "Composer Skill read of a restarted Automatic Task waits for continuation instead of failing" {
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoint_tmp = std.testing.tmpDir(.{});
+    defer checkpoint_tmp.cleanup();
+    const checkpoint_root = try checkpoint_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(checkpoint_root);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, checkpoint_root);
+    defer checkpoint_store.deinit();
+    const history = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(history);
+    var persistence: TaskPersistenceProbe = .{ .storage = history };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 1 };
+
+    var task_id: u64 = undefined;
+    var restart_history: []u8 = &.{};
+    defer std.testing.allocator.free(restart_history);
+    {
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+        defer automatic_root.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.task_persistence = persistence.capability();
+        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+        var first = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
+        defer first.deinit();
+        try installControlExecutionGeneration(&first, 1);
+        task_id = try first.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&first), null, null, .{ .interactive = null });
+        try waitInitialTaskCatalog(&first, task_id);
+        _ = try runPreparedTask(&first, task_id, .{ .text = "automatic first run" });
+        try waitCheckpointRecord(&first, &persistence);
+        restart_history = try std.testing.allocator.dupe(u8, history[0..persistence.len]);
+        first.shutdownExecutor();
+    }
+
+    fake_core.lock();
+    fake_core.session_created = 0;
+    fake_core.checkpoint_restores = 0;
+    fake_core.run_calls = 0;
+    fake_core.restore_last_run_id = 1;
+    fake_core.restore_last_compact_id = 0;
+    fake_core.unlock();
+    const restarted = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(restarted) catch unreachable;
+        deinitTestComposition(restarted);
+    }
+    var restored_automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer restored_automatic_root.deinit();
+    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement_store.deinit();
+    var restored_configuration = productControlConfiguration();
+    restored_configuration.directories.canonical_user_home = home;
+    restored_configuration.directories.testing_automatic_workspace_root = &restored_automatic_root;
+    restored_configuration.task_persistence = persistence.capabilityRestored(restart_history);
+    restored_configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    restored_configuration.skill_enablement = .{ .file_store = &enablement_store };
+    var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, restarted.runtimePort(), limits, restored_configuration);
+    defer restored.deinit();
+    try installControlExecutionGeneration(&restored, 2);
+    try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
+
+    // The Renderer reads as soon as the Workspace is authorized. Until the
+    // Task can continue, the Host answers unavailable instead of failing.
+    const unavailable = "{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}";
+    const workspace_id = try restored.taskWorkspaceId(task_id);
+    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try restored.workspaceEpoch(workspace_id) } };
+    var read_storage: [128 * 1024]u8 = undefined;
+    try std.testing.expectEqualStrings(unavailable, try restored.readSkillScope(.composer, scope, &read_storage));
+    const waiting = try composerSkillVersion(&restored);
+    try std.testing.expectEqual(waiting, try composerSkillVersion(&restored));
+
+    // The kept subscription announces the scope once it becomes readable.
+    _ = try restored.restoreTaskConversation(task_id, try restored.taskBindingEpoch(task_id));
+    try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationAvailable\":true");
+    try std.testing.expect(try composerSkillVersion(&restored) != waiting);
+    _ = try restored.readSkillScope(.composer, scope, &read_storage);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try expectReadyComposerSkills(&restored, scope);
+    restored.shutdownExecutor();
+}
+
 test "accepted Task deletion advances after checkpoint quiescence without a second command" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
@@ -6608,14 +6718,14 @@ test "scoped Skill readers share a cold query and release the last catalog lease
     try probe.expectQueries(1);
     try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
     try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
-    const ready = (try workbench.selectSkillScope(.composer, scope)).?;
+    const ready = (try workbench.selectSkillScope(.composer, scope)).?.available;
     try std.testing.expect(ready.skills.len > 0);
     _ = try workbench.selectSkillScope(.composer, null);
     try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
     _ = try workbench.selectSkillScope(.management, null);
     try std.testing.expectEqual(.uninitialized, (try workbench.workspaceCatalog(workspace_id)).availability);
     try std.testing.expectEqual(@as(usize, 1), fake_core.catalog_releases);
-    try std.testing.expectEqual(.loading, (try workbench.selectSkillScope(.composer, scope)).?.availability);
+    try std.testing.expectEqual(.loading, (try workbench.selectSkillScope(.composer, scope)).?.available.availability);
     try settleWorkspaceSkillQueries(&workbench, workspace_id);
     try probe.expectQueries(2);
     try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);

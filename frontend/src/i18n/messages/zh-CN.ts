@@ -857,6 +857,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.export": "导出",
   "skills.uninstall": "卸载",
   "skills.read_failed": "读取 Skill 失败。",
+  "skills.read_error.capacity": "当前没有足够的处理容量，请稍后重试。",
+  "skills.read_error.generic": "出现意外问题，请重试。",
   "skills.retry": "重试",
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",

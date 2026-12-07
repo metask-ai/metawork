@@ -1952,11 +1952,21 @@ export type SkillReadScope = Extract<
   { kind: "project" | "personal" }
 >;
 export type SkillReader = "composer" | "management";
-export type SkillScopeView = {
-  catalog: SkillCatalogView;
-  sourceDiscovery: SkillSourceDiscovery;
-  management: SkillManagementView | null;
-};
+// The Host alone decides whether a scope is readable now. An unavailable
+// scope is an answer, not a failure; the reader version changes when it is.
+export type SkillScopeView =
+  | {
+      available: true;
+      catalog: SkillCatalogView;
+      sourceDiscovery: SkillSourceDiscovery;
+      management: SkillManagementView | null;
+    }
+  | {
+      available: false;
+      catalog: null;
+      sourceDiscovery: null;
+      management: null;
+    };
 export type SkillManagementSummary = Pick<
   SkillManagementView,
   "availability" | "enablementAvailability" | "importOperation"

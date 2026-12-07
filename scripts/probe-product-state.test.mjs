@@ -103,6 +103,7 @@ test("desktop Skill probes switch scopes without replacing the live composer sub
     assert.equal(command, "metawork.skills.readScope");
     reads.push([payload.reader, payload.scope, payload.workspaceId]);
     return {
+      available: true,
       catalog: fixture.tasks[0].skillCatalog,
       sourceDiscovery: null,
       management: { ...fixture.skillManagement, assets: [] },

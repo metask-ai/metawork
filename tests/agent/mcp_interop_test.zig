@@ -3805,7 +3805,7 @@ fn configureTaskSwitchProvider(control: *product_control.Runtime, endpoint: []co
 }
 
 fn waitTaskSwitchCatalog(control: *product_control.Runtime, workspace: u64, skill_count: usize) !product_control.CatalogProjection {
-    _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } });
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
     for (0..2000) |_| {
         try control.drainAgentEvents();
         const catalog = try control.workspaceCatalog(workspace);
@@ -4755,7 +4755,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const install_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "install-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
     const initial_catalog = blk: {
-        _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } });
+        _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
         for (0..2000) |_| {
             try control.drainAgentEvents();
             const catalog = try control.workspaceCatalog(workspace);

@@ -216,6 +216,7 @@ async function renderSubmissionApp(
     readSkillScope: async (_generation, _epoch, _reader, target) =>
       target
         ? {
+            available: true,
             catalog:
               target.kind === "personal" && snapshot.personalSkills
                 ? snapshot.personalSkills
@@ -1101,6 +1102,7 @@ test("Composer shows loading on a cold directory switch, then uses that director
       if (reader === "composer" && target.workspaceId === "2")
         return pending.promise;
       return {
+        available: true,
         catalog: f.task.skillCatalog,
         sourceDiscovery: null,
         management: null,
@@ -1129,6 +1131,7 @@ test("Composer shows loading on a cold directory switch, then uses that director
   await screen.findByText("Skills are still loading. Text remains available.");
   await act(async () =>
     pending.resolve({
+      available: true,
       catalog: fresh,
       sourceDiscovery: null,
       management: null,
@@ -1142,19 +1145,20 @@ test("Composer shows loading on a cold directory switch, then uses that director
   );
 });
 
-test("streaming task revisions keep the Skill reader quiet and failed scoped reads can be retried", async (ctx) => {
+test("streaming task revisions keep the Skill reader quiet and failed scoped reads explain themselves without error codes", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { active: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   let reads = 0;
-  let fail = true;
+  let failure = "QueueFull";
   ctx.mock.method(
     BridgeClient.prototype,
     "readSkillScope",
     async (_generation, _epoch, reader, target) => {
       if (!target || reader !== "composer") return null;
       reads++;
-      if (fail) throw new Error("Catalog read timed out");
+      if (failure) throw new Error(failure);
       return {
+        available: true,
         catalog: f.task.skillCatalog,
         sourceDiscovery: null,
         management: null,
@@ -1168,16 +1172,72 @@ test("streaming task revisions keep the Skill reader quiet and failed scoped rea
   assert.equal(reads, 0);
   f.snapshot.capabilities.composerSkillVersion = "42";
   await f.publish();
-  await screen.findByText(/Catalog read timed out/);
+  const capacity = await screen.findByText(/Could not read Skills/);
+  assert.match(capacity.textContent, /not enough processing capacity/);
+  assert.doesNotMatch(capacity.textContent, /QueueFull/);
   assert.equal(reads, 1);
-  fail = false;
-  await userEvent
-    .setup({ document })
-    .click(screen.getByRole("button", { name: "Retry", exact: true }));
+  // A name the Renderer does not know reads generically, never verbatim.
+  failure = "CatalogReaderLost";
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() => assert.equal(reads, 2));
+  const generic = await screen.findByText(/Could not read Skills/);
   await waitFor(() =>
-    assert.equal(screen.queryByText(/Catalog read timed out/), null),
+    assert.match(generic.textContent, /Something went wrong/),
   );
+  assert.doesNotMatch(generic.textContent, /CatalogReaderLost/);
+  failure = null;
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() =>
+    assert.equal(screen.queryByText(/Could not read Skills/), null),
+  );
+  assert.equal(reads, 3);
+});
+
+test("an unavailable composer Skill scope shows no failure and rereads when its version moves", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const ready = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  let readable = false;
+  let reads = 0;
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, target) => {
+      if (!target || reader !== "composer") return null;
+      reads++;
+      return readable
+        ? {
+            available: true,
+            catalog: ready,
+            sourceDiscovery: null,
+            management: null,
+          }
+        : {
+            available: false,
+            catalog: null,
+            sourceDiscovery: null,
+            management: null,
+          };
+    },
+  );
+  f.snapshot.capabilities.composerSkillVersion = "42";
+  await f.publish();
+  await waitFor(() => assert.equal(reads, 1));
+  await userEvent.setup({ document }).type(f.textarea, "/");
+  await screen.findByText("Skills are unavailable in this context.");
+  assert.equal(screen.queryByText(/Could not read Skills/), null);
+  readable = true;
+  f.snapshot.capabilities.composerSkillVersion = "43";
+  await f.publish();
+  assert.ok(await screen.findByRole("option", { name: /Review/ }));
   assert.equal(reads, 2);
+  assert.equal(screen.queryByText(/Could not read Skills/), null);
 });
 
 test("directory picker expands recent registrations and searches the full path", async (ctx) => {
