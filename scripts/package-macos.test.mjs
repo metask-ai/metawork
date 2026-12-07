@@ -11,11 +11,11 @@ import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   buildDeveloperIdRequirement,
   compareAppTrees,
+  findDistributionIdentity,
   nativePackageArgs,
   verifyDmgRoot,
   prepareArchives,
   stageMacosInputs,
-  isDeveloperIdApplicationIdentityName,
   localPackageMetadata,
   localProductIdentity,
   macosDistributionForAgentCoreTarget,
@@ -25,7 +25,6 @@ import {
   parseNativePackageMetadata,
   parseTeamIdentifier,
   requireSingleMacosExecutableArchitecture,
-  selectDistributionCodeSigningIdentity,
   verifyMacosMinimumSystemVersion,
 } from "./package-macos.mjs";
 
@@ -349,32 +348,62 @@ test(
   },
 );
 
-test("distribution signing selects only one Developer ID Application identity", () => {
-  const output = `
-  1) ${secondFingerprint} "${distributionIdentityName}"
-     1 valid identities found
-`;
-  assert.equal(
-    isDeveloperIdApplicationIdentityName(distributionIdentityName),
-    true,
-  );
-  assert.deepEqual(selectDistributionCodeSigningIdentity(output), {
-    fingerprint: secondFingerprint,
-    name: distributionIdentityName,
+const developerId = `1) ${fingerprint} "${distributionIdentityName}"`;
+const otherIdentity = `2) ${secondFingerprint} "Apple Distribution: Developer Name (${teamId})"`;
+const secondDeveloperId = `2) ${secondFingerprint} "Developer ID Application: Second Developer (${teamId})"`;
+
+function signingPreflight(status, identities) {
+  const keychain = "/fixture/login.keychain-db";
+  return findDistributionIdentity(keychain, (command, args) => {
+    if (command === "/usr/bin/xcrun") {
+      assert.deepEqual(args, [
+        "swift",
+        "packaging/macos/keychain-status.swift",
+        keychain,
+      ]);
+      return { stdout: status + "\n" };
+    }
+    assert.equal(status, "unlocked", "checked identities in a locked keychain");
+    assert.equal(command, "/usr/bin/security");
+    assert.deepEqual(args, [
+      "find-identity",
+      "-v",
+      "-p",
+      "codesigning",
+      keychain,
+    ]);
+    return { stdout: identities };
   });
+}
+
+test("signing preflight rejects a locked keychain before looking for identities", () => {
   assert.throws(
-    () =>
-      selectDistributionCodeSigningIdentity(
-        `1) ${fingerprint} "Apple Distribution: Developer Name (${teamId})"`,
-      ),
+    () => signingPreflight("locked"),
+    /signing keychain is locked/u,
+  );
+});
+
+test("signing preflight rejects a keychain without a Developer ID Application identity", () => {
+  assert.throws(
+    () => signingPreflight("unlocked", otherIdentity),
     /Developer ID Application.*found 0/u,
   );
+});
+
+test("signing preflight rejects multiple Developer ID Application identities", () => {
   assert.throws(
-    () =>
-      selectDistributionCodeSigningIdentity(
-        `${output}\n3) ${fingerprint} "Developer ID Application: Second Developer (${teamId})"`,
-      ),
-    /found 2/u,
+    () => signingPreflight("unlocked", developerId + "\n" + secondDeveloperId),
+    /Developer ID Application.*found 2/u,
+  );
+});
+
+test("signing preflight selects the unique Developer ID Application identity", () => {
+  assert.deepEqual(
+    signingPreflight("unlocked", developerId + "\n" + otherIdentity),
+    {
+      fingerprint,
+      name: distributionIdentityName,
+    },
   );
 });
 

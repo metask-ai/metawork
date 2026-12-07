@@ -97,7 +97,7 @@ xcrun notarytool store-credentials "metawork-notary" \
 
 ## 正式 DMG
 
-签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
+正式打包前，签名账户须已登录，登录钥匙串须已解锁。脚本在构建前检查钥匙串的锁定状态，并确认其中恰好有一个有效的 `Developer ID Application` 签名身份。从 Native SDK fork.8 起，SDK 直接写入 `.DS_Store`，制作 DMG 无需 Finder。在版本标签对应的工作树中运行以下命令，首次打包时先准备布局验证器的依赖。
 
 ```bash
 set -e
