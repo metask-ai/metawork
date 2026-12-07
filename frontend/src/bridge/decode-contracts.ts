@@ -1118,7 +1118,23 @@ export function decodeSkillScope(
   scope: SkillReadScope,
   reader: SkillReader,
 ): SkillScopeView {
-  const item = object(value, "$", ["catalog", "sourceDiscovery", "management"]);
+  const item = object(value, "$", [
+    "available",
+    "catalog",
+    "sourceDiscovery",
+    "management",
+  ]);
+  if (!booleanValue(item.available, "$.available")) {
+    for (const field of ["catalog", "sourceDiscovery", "management"] as const)
+      if (item[field] !== null)
+        fail(`$.${field}`, "an unavailable scope carries no view");
+    return {
+      available: false,
+      catalog: null,
+      sourceDiscovery: null,
+      management: null,
+    };
+  }
   const management =
     reader === "management"
       ? decodeSkillManagement(item.management, "$.management")
@@ -1135,6 +1151,7 @@ export function decodeSkillScope(
   )
     fail("$.management.assets", "asset belongs to another scope");
   return {
+    available: true,
     catalog: decodeSkillCatalog(item.catalog, "$.catalog"),
     sourceDiscovery: decodeSkillSourceDiscovery(
       item.sourceDiscovery,

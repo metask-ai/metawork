@@ -112,6 +112,8 @@ export function useSkillScope(
     error: current?.error,
     retry: () => refresh.current?.(),
     view: current?.view ?? null,
+    // A scope the Host answers as unavailable shows as an unavailable
+    // catalog; its reader version announces when it becomes readable.
     catalog:
       current?.view?.catalog ??
       (target && !current ? loadingCatalog : unavailableCatalog),

@@ -473,6 +473,7 @@ async function fixture(ctx, configure = () => {}) {
           asset.scope.workspaceId === (target.workspaceId ?? null),
       );
       return structuredClone({
+        available: true,
         catalog: workspace?.skillCatalog ?? snapshot.skillCatalog,
         sourceDiscovery:
           target.kind === "personal"

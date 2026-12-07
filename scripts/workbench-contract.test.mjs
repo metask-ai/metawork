@@ -397,6 +397,7 @@ test("Automatic Workspace root projection and mutation results are strict", () =
 
 function personalSkillView() {
   return {
+    available: true,
     catalog: clone(fixture.tasks[0].skillCatalog),
     sourceDiscovery: null,
     management: { ...fixture.skillManagement, assets: [] },
@@ -525,6 +526,39 @@ test("Skill reads validate source checks and inventory against the requested sco
     mutate(next);
     assert.throws(() => decodeWorkbenchSnapshot(next));
   }
+});
+
+test("An unreadable Skill scope decodes as unavailable and carries no view", () => {
+  const project = { kind: "project", workspaceId: "1", workspaceEpoch: "1" };
+  const unavailable = {
+    available: false,
+    catalog: null,
+    sourceDiscovery: null,
+    management: null,
+  };
+  for (const scope of [project, { kind: "personal" }])
+    for (const reader of ["composer", "management"])
+      assert.deepEqual(
+        decodeSkillScope(clone(unavailable), scope, reader),
+        unavailable,
+      );
+  const view = personalSkillView();
+  for (const [field, value] of [
+    ["catalog", view.catalog],
+    ["sourceDiscovery", []],
+    ["management", view.management],
+  ])
+    assert.throws(
+      () => decodePersonal({ ...unavailable, [field]: value }),
+      /an unavailable scope carries no view/,
+    );
+  const { available: _available, ...withoutAvailability } = view;
+  for (const invalid of [
+    withoutAvailability,
+    { ...view, available: "true" },
+    { ...unavailable, available: true },
+  ])
+    assert.throws(() => decodePersonal(invalid));
 });
 
 test("Run elapsed time is nullable, bounded, and frozen for terminal history", () => {

@@ -1485,7 +1485,7 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
-    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, fingerprint: u64 = 0 } = @splat(null),
+    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, readable: bool = true, fingerprint: u64 = 0 } = @splat(null),
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
@@ -3932,22 +3932,45 @@ pub const Runtime = struct {
         inline for (std.meta.tags(SkillReader)) |reader| self.closeSkillReader(reader, null);
     }
 
+    /// What a reader sees for the scope it selected. `unavailable` is the
+    /// Host's answer that the scope cannot be read now, not a failure.
+    pub const SkillScopeSelection = union(enum) { unavailable, available: CatalogProjection };
+
+    /// The only rule for whether a reader may read a scope now. A missing or
+    /// replaced Workspace is not readable; an Automatic one is readable only
+    /// by the Composer of its interactive Task while that Task can continue.
+    fn skillScopeReadable(self: *Runtime, reader: SkillReader, scope: SkillReadScope) bool {
+        const project = switch (scope) {
+            .personal => return true,
+            .project => |project| project,
+        };
+        const facts = self.workspace.facts(project.workspace_id) orelse return false;
+        if (facts.epoch != project.workspace_epoch) return false;
+        return switch (facts.kind) {
+            .manual => workspaceSkillCatalogAuthorized(facts),
+            .automatic => facts.authorization == .available and reader == .composer and
+                self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) == .interactive and
+                self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())),
+        };
+    }
+
     /// One replaceable subscription per visible surface of the live connection.
-    pub fn selectSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope) Error!?CatalogProjection {
+    /// An unreadable scope keeps its subscription, so the reader version
+    /// changes when the scope becomes readable.
+    pub fn selectSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope) Error!?SkillScopeSelection {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const slot = &self.skill_readers[@intFromEnum(reader)];
         if (slot.*) |previous| {
             if (requested == null or !previous.scope.eql(requested.?)) self.closeSkillReader(reader, null);
         }
         const scope = requested orelse return null;
+        if (!self.skillScopeReadable(reader, scope)) {
+            slot.* = .{ .scope = scope, .security_epoch = self.projectionSecurityEpoch(), .readable = false };
+            return .unavailable;
+        }
         errdefer self.closeSkillReader(reader, null);
         if (scope == .project) {
-            const project = scope.project;
-            const facts = self.workspace.facts(project.workspace_id) orelse return error.UnknownWorkspace;
-            if (facts.epoch != project.workspace_epoch) return error.WorkspaceEpochMismatch;
-            if (facts.kind == .manual and !workspaceSkillCatalogAuthorized(facts)) return error.WorkspaceUnavailable;
-            if (facts.kind == .automatic and (facts.authorization != .available or reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
-                !self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())))) return error.WorkspaceUnavailable;
+            const facts = self.workspace.facts(scope.project.workspace_id).?;
             try self.bindSkillWorkspace(facts.id);
             if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
         }
@@ -3966,15 +3989,18 @@ pub const Runtime = struct {
             .security_epoch = self.projectionSecurityEpoch(),
             .fingerprint = self.skillScopeFingerprint(reader, scope),
         };
-        return projection;
+        return .{ .available = projection };
     }
 
     pub fn readSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope, output: []u8) Error![]const u8 {
-        const projection = (try self.selectSkillScope(reader, requested)) orelse return "null";
+        const projection = switch ((try self.selectSkillScope(reader, requested)) orelse return "null") {
+            .unavailable => return "{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}",
+            .available => |projection| projection,
+        };
         const scope = requested.?;
         const text = self.liveViewText();
         var writer = std.Io.Writer.fixed(output);
-        writer.writeAll("{\"catalog\":") catch return error.SnapshotTooLarge;
+        writer.writeAll("{\"available\":true,\"catalog\":") catch return error.SnapshotTooLarge;
         try skill_runtime.Runtime.writeCatalogProjection(&writer, skillTextProjection(&text), projection);
         writer.writeAll(",\"sourceDiscovery\":") catch return error.SnapshotTooLarge;
         switch (scope) {
@@ -3997,8 +4023,12 @@ pub const Runtime = struct {
     fn skillReaderVersion(self: *Runtime, reader: SkillReader) u64 {
         const index = @intFromEnum(reader);
         if (self.skill_readers[index]) |*active| {
-            const current = self.skillScopeFingerprint(reader, active.scope);
-            if (active.fingerprint != current) {
+            // While unreadable the reader sees nothing that the catalog
+            // fingerprint could change; readability itself still counts.
+            const readable = self.skillScopeReadable(reader, active.scope);
+            const current = if (readable) self.skillScopeFingerprint(reader, active.scope) else 0;
+            if (active.readable != readable or active.fingerprint != current) {
+                active.readable = readable;
                 active.fingerprint = current;
                 self.skill_reader_versions[index] +%= 1;
             }

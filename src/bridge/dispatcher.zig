@@ -10785,14 +10785,21 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     const connected = native.dispatch("{\"id\":\"c\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, response);
     try std.testing.expect(std.mem.indexOf(u8, connected, "\"accepted\":true") != null);
     var scope_request: [384]u8 = undefined;
-    for ([_][]const u8{ "personal", "closed" }) |scope| {
-        const request = try std.fmt.bufPrint(&scope_request, "{{\"id\":\"skills\",\"command\":\"metawork.skills.readScope\",\"payload\":{{\"reader\":\"management\",\"scope\":\"{s}\",\"generation\":\"{d}\",\"securityEpoch\":\"{d}\",\"workspaceId\":null,\"expectedWorkspaceEpoch\":null}}}}", .{ scope, dispatcher.delivery.connectedGeneration().?, control.projectionSecurityEpoch() });
+    for ([_][]const u8{ "personal", "workspace", "closed" }) |scope| {
+        const identity = if (std.mem.eql(u8, scope, "workspace")) "\"999\"" else "null";
+        const request = try std.fmt.bufPrint(&scope_request, "{{\"id\":\"skills\",\"command\":\"metawork.skills.readScope\",\"payload\":{{\"reader\":\"management\",\"scope\":\"{s}\",\"generation\":\"{d}\",\"securityEpoch\":\"{d}\",\"workspaceId\":{s},\"expectedWorkspaceEpoch\":{s}}}}}", .{ scope, dispatcher.delivery.connectedGeneration().?, control.projectionSecurityEpoch(), identity, identity });
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(request, source, response), .{});
         defer parsed.deinit();
         const value = parsed.value.object.get("result") orelse return error.MissingScopedSkillResponse;
         if (std.mem.eql(u8, scope, "closed")) {
             try std.testing.expect(value == .null);
+        } else if (std.mem.eql(u8, scope, "workspace")) {
+            // A Workspace the Host cannot read now is an answer, not a command failure.
+            try std.testing.expect(!value.object.get("available").?.bool);
+            for ([_][]const u8{ "catalog", "sourceDiscovery", "management" }) |field|
+                try std.testing.expect(value.object.get(field).? == .null);
         } else {
+            try std.testing.expect(value.object.get("available").?.bool);
             try std.testing.expect(value.object.contains("catalog"));
             try std.testing.expect(value.object.contains("sourceDiscovery"));
             try std.testing.expect(value.object.get("management").?.object.contains("assets"));

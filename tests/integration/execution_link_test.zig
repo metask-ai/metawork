@@ -975,7 +975,7 @@ test "a Skill selected with attachments crosses into the execution process as th
         try lifecycle.installProductControlExecution(&control);
         const workspace_id = try control.openWorkspace(lifecycle.productControlTaskInput());
         const catalog = catalog: {
-            _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } });
+            _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
             var waited: u64 = 0;
             while (waited < wait_limit_ms) : (waited += wait_tick_ms) {
                 try turn(&control, &owner);
