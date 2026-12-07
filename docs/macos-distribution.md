@@ -97,7 +97,7 @@ xcrun notarytool store-credentials "metawork-notary" \
 
 ## 正式 DMG
 
-签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。制镜前检查 Finder 中是否仍挂载名为 `MetaWork` 的旧安装卷；如有，先退出卷中正在使用的应用并正常推出旧卷。fork.7 在两个卷同名时可能报告排版成功，却将图标留在自动排列位置。排查时用 `hdiutil info` 确认已挂载的镜像，再以最终只读卷的 `Iloc` 记录验证。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
+签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
 
 ```bash
 set -e
@@ -135,13 +135,13 @@ DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事�
 
 ### 正式产物的验证与恢复
 
-打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证，按现有 UTF-8 `trim()` 规则暂存更新公钥。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。校验要求该架构主程序的 Mach-O minos 等于 13.0。fork.7 在 plist 和 actool 中使用 11.0。
+打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证，按现有 UTF-8 `trim()` 规则暂存更新公钥。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
 
-每个架构从仓库根目录的 `app.zon` 派生同目录临时清单，加入 rg、许可证、公钥、托盘 PNG 和 Icon Composer 源。SDK 调用结束后清理清单。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 改为含架构的文件名，并从同一份已 staple 的 app 用 ditto 生成更新 ZIP。
+SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可证、公钥与托盘 PNG。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 改为含架构的文件名，并从同一份已 staple 的 app 用 ditto 生成更新 ZIP。
 
 打包后核验 Developer ID leaf、Team ID、Apple anchor、hardened runtime、可信时间戳、主程序和 rg 的标识及单一目标架构。主程序所有 file-backed section 的地址、文件偏移、长度和字节必须与构建输出相同，load command 不得与 section 重叠。在本地 app 及最终 DMG 内复核这些条件、最低系统和 plist 身份字段，核对 Renderer 集合与摘要、AppIcon 产物、托盘、许可证和更新公钥。应用通过 Renderer 携带仓库根目录的 [MIT 许可证](../LICENSE)。
 
-验证最终 DMG 的签名、票据、Gatekeeper 与 hdiutil 校验和，然后只读挂载。根目录允许系统创建的 `.fseventsd` 目录，其余条目必须恰好为 `.DS_Store`、`.background`、`MetaWork.app` 和精确指向 `/Applications` 的符号链接。读取卷中持久化的 Finder 窗口、图标视图、背景和两项坐标。解开 ZIP，与 DMG 内应用逐项比较文件类型、模式、链接目标、普通文件及资源叉字节；两份 app 都须通过 staple 与 Gatekeeper 校验。
+验证最终 DMG 的签名、票据、Gatekeeper 与 hdiutil 校验和，然后只读挂载。根目录条目必须恰好为 `.DS_Store`、`.background`、`MetaWork.app` 和精确指向 `/Applications` 的符号链接。读取卷中持久化的 Finder 窗口、图标视图、背景和两项坐标。解开 ZIP，与 DMG 内应用逐项比较文件类型、模式、链接目标、普通文件及资源叉字节；两份 app 都须通过 staple 与 Gatekeeper 校验。
 
 **全部校验通过后才能上传和发布。** 成功时输出带架构名的 DMG、ZIP 和各自的 SHA-256，然后才开始下一个架构。失败时整个命令返回非零；已经完成的前序架构独立有效。SDK 的 notarytool 等待没有脚本设置的两小时上限。失败后记录阶段及已有 submission ID，用原 ID 查询结果以便诊断。可恢复的网络或时间戳故障仅重新运行失败架构的完整 `npm run package:macos -- arm64` 或 `-- x64`；凭据、输入、公证拒绝或验证失败先处理原因。签名机锁屏后若找不到 `metawork-notary`，在本机恢复钥匙串访问再重试。
 
