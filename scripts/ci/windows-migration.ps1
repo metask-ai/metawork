@@ -125,7 +125,7 @@ Check-Installed $defaultRoot $true
 $env:METAWORK_TEST_INSTALLED_ROOT = $defaultRoot
 $report = zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all 2>&1 | Out-String
 Write-Host $report
-Check ($LASTEXITCODE -eq 0 -and $report -match '[1-9][0-9]*/[1-9][0-9]* tests passed') 'Installed Host registry test failed'
+Check ($LASTEXITCODE -eq 0 -and $report -match 'Build Summary: [^\r\n]*; ([1-9][0-9]*)/\1 tests passed') 'Installed Host registry test failed'
 Uninstall-New $defaultRoot
 
 $local = Get-Volume -DriveLetter $env:LOCALAPPDATA.Substring(0,1)
@@ -143,6 +143,11 @@ Check (-not (Test-Path -LiteralPath $root)) 'Second-volume fixture already exist
 Write-Host 'Second volume, required /D, running Host, retry, profile copy, pinned and desktop links'
 Install-Legacy $root
 New-Pin $root
+$otherPin = Join-Path $taskbar 'Unrelated test.lnk'
+$unrelated = $links.CreateShortcut($otherPin)
+$unrelated.TargetPath = "$env:WINDIR\System32\notepad.exe"
+$unrelated.Save()
+$unrelatedHash = (Get-FileHash -LiteralPath $otherPin).Hash
 Run-Setup $new '/S' 1
 Check-Old $root
 # The running application can write its own SQLite database. Inspect the marker while
@@ -172,7 +177,8 @@ Run-Setup $new "/S /D=$root"
 Check-Installed $root $true $true
 Uninstall-New $root
 foreach ($dir in @($profile,$newProfile)) { Check ((Get-Content "$dir\Default\preferences") -eq 'old-ui-marker') 'UI data lost' }
-Remove-Item -LiteralPath $pin
+Check ((Get-FileHash -LiteralPath $otherPin).Hash -eq $unrelatedHash) 'Unrelated pinned shortcut changed'
+Remove-Item -LiteralPath $pin, $otherPin
 
 Write-Host 'Missing uninstaller, explicit new target, existing profile wins'
 Install-Legacy $root
@@ -180,6 +186,9 @@ Set-Content "$newProfile\Default\preferences" 'new-ui-marker'
 Set-Content "$root\user-file.txt" 'user-owned'
 Set-Content "$root\resources\frontend\dist\user-note.txt" 'user-owned'
 Remove-Item -LiteralPath "$root\unins000.exe"
+$lock = [IO.File]::Open("$root\bin\metawork.exe",'Open','Read','Read')
+try { Run-Setup $new "/S /D=$defaultRoot" 1 } finally { $lock.Dispose() }
+Check-Old $root
 Run-Setup $new "/S /D=$defaultRoot"
 Check-Installed $defaultRoot $true
 Check ((Get-Content "$newProfile\Default\preferences") -eq 'new-ui-marker') 'Existing profile overwritten'
