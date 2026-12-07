@@ -7,6 +7,7 @@ function Run-Setup($Exe, $Arguments, $Expected = 0) {
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
     Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
     if ($process.ExitCode -ne $Expected) {
+        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
         Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
     }
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"

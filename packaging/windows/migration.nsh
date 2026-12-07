@@ -31,7 +31,8 @@ Function MetaWorkFindLegacy
     ReadRegStr $MWOldRoot HKCU "${MW_INNO}" "InstallLocation"
   ${EndIf}
   ${If} $MWOldRoot != ""
-    GetFullPathName $MWOldRoot "$MWOldRoot"
+    ; Keep the registered path even when the directory has disappeared.
+    ; Windows PowerShell validates both absolute registration values before cleanup.
     StrCpy $0 "$MWOldRoot" 1 -1
     ${If} $0 == "\"
       StrCpy $MWOldRoot "$MWOldRoot" -1
