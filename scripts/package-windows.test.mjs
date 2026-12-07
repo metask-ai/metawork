@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -15,7 +15,6 @@ import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 
 import {
-  buildWindowsInstaller,
   defaultWindowsTimestampUrl,
   parseWindowsPackageArguments,
   readPortableExecutableMachine,
@@ -131,7 +130,7 @@ test("Windows packaging stages the canonical window icon at its runtime path", (
   }
 });
 
-test("Windows installer uses app.zon directly and skips signing only in unsigned mode", async (t) => {
+test("Windows installer uses app.zon directly and skips signing only in unsigned mode", (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "metawork-windows-installer-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const manifest = path.join(root, "app.zon");
@@ -141,27 +140,19 @@ test("Windows installer uses app.zon directly and skips signing only in unsigned
       '.sign_command = "node scripts/sign-windows-file.mjs %1"',
     ),
   );
-  for (const [argv, skipSigning] of [
-    [[], true],
-    [["--signing", "none"], true],
-    [["--signing", "required"], false],
-  ]) {
-    const run = t.mock.fn((_node, args, { cwd }) => {
-      assert.deepEqual(readdirSync(cwd), ["app.zon"]);
-      assert.equal(args[args.indexOf("--manifest") + 1], manifest);
-      assert.equal(args.includes("--no-sign"), skipSigning);
-    });
-    await buildWindowsInstaller(
-      root,
-      {
-        signing: parseWindowsPackageArguments(argv).signing,
-        runtimeStagePath: path.join(root, "stage"),
-        releaseExecutablePath: path.join(root, "bin", "metawork.exe"),
-      },
-      run,
-    );
-    assert.equal(run.mock.callCount(), 1);
-  }
+  // Deny writes throughout SDK invocation setup so even a manifest that would
+  // be deleted before the SDK runs fails the test at its destination path.
+  execFileSync(
+    process.execPath,
+    [
+      "--permission",
+      "--allow-fs-read=*",
+      fileURLToPath(
+        new URL("./test-support/windows-installer.mjs", import.meta.url),
+      ),
+    ],
+    { cwd: root },
+  );
 });
 
 test("signed packaging is explicit and fail closed", () => {
