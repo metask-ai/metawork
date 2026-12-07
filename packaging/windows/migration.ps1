@@ -1,0 +1,173 @@
+param([Parameter(Mandatory)][string]$Target)
+
+$ErrorActionPreference = 'Stop'
+$legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1'
+$recovery = 'HKCU:\Software\Metask\MetaWork\InnoMigration'
+$scheme = 'HKCU:\Software\Classes\metawork'
+$identity = 'HKCU:\Software\Classes\AppUserModelId\com.metask.metawork.dev'
+$application = Join-Path $env:LOCALAPPDATA 'com.metask.metawork.dev'
+
+function Write-MigrationLog($Message) {
+    Add-Content -LiteralPath (Join-Path $application 'migration.log') -Value $Message
+}
+
+function Assert-PlainPath([string]$Path) {
+    # Check existing ancestors too: a normal filename below a junction still escapes the root.
+    while ($Path) {
+        $entry = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing redirected path: $Path"
+        }
+        $Path = Split-Path -Parent $Path
+    }
+}
+
+function Resolve-InstallRoot($Value) {
+    if ($Value -notmatch '^[A-Za-z]:\\[^:]+' -or $Value -match '\.\.(\\|$)') {
+        throw 'Invalid Inno installation path'
+    }
+    $path = [IO.Path]::GetFullPath($Value).TrimEnd('\')
+    if ($path.Length -le 3) { throw 'Invalid volume root' }
+    Assert-PlainPath $path
+    return $path
+}
+
+function Test-LegacyRunning($Root, $Profile) {
+    $prefix = $Root.TrimEnd('\') + '\'
+    foreach ($process in Get-CimInstance Win32_Process -ErrorAction Stop) {
+        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, 'OrdinalIgnoreCase')) { return $true }
+        if ($process.Name -eq 'msedgewebview2.exe' -and $process.CommandLine -and
+            $process.CommandLine.IndexOf($Profile, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        if ($process.Name -eq 'metawork.exe' -and -not $process.ExecutablePath) {
+            throw 'Cannot inspect a running MetaWork process'
+        }
+    }
+    return $false
+}
+
+function Copy-ProfileDirectory($Source, $Destination) {
+    [IO.Directory]::CreateDirectory($Destination) | Out-Null
+    foreach ($item in Get-ChildItem -LiteralPath $Source -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Profile contains a reparse point' }
+        $copy = Join-Path $Destination $item.Name
+        if ($item.PSIsContainer) {
+            Copy-ProfileDirectory $item.FullName $copy
+        } else {
+            [IO.File]::Copy($item.FullName, $copy)
+            if ((Get-FileHash -LiteralPath $item.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+                throw 'Profile copy failed verification'
+            }
+        }
+    }
+}
+
+function Protect-Profile($Source) {
+    $destination = Join-Path $application 'WebView2'
+    if ((Test-Path -LiteralPath $destination -PathType Container) -or -not (Test-Path -LiteralPath $Source)) { return }
+    Assert-PlainPath $Source
+    $temp = Join-Path $application ('migration-' + [guid]::NewGuid())
+    try {
+        Copy-ProfileDirectory $Source $temp
+        [IO.Directory]::Move($temp, $destination)
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
+    }
+}
+
+function Get-Shortcuts($HostPath) {
+    $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'MetaWork.lnk'
+    $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'MetaWork.lnk'
+    $taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+    $shell = New-Object -ComObject WScript.Shell
+    $pins = @()
+    if (Test-Path -LiteralPath $taskbar) {
+        $pins = @(Get-ChildItem -LiteralPath $taskbar -Filter '*.lnk' -File | Where-Object {
+            $shell.CreateShortcut($_.FullName).TargetPath -eq $HostPath
+        } | Select-Object -ExpandProperty Name)
+    }
+    $owned = @($start, $desktop | Where-Object {
+        (Test-Path -LiteralPath $_) -and $shell.CreateShortcut($_).TargetPath -eq $HostPath
+    })
+    return @{ Desktop = ($owned -contains $desktop); Owned = $owned; Pins = $pins }
+}
+
+function Clear-LegacyRegistration($Root, $Snapshot) {
+    $command = (Get-Item -LiteralPath "$scheme\shell\open\command" -ErrorAction SilentlyContinue)
+    if ($command -and $command.GetValue('') -ne ('"' + $Root + '\bin\metawork.exe" "%1"')) {
+        throw 'Protocol belongs to another installation'
+    }
+    foreach ($key in @($scheme, $identity)) {
+        if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
+    }
+    foreach ($link in $Snapshot.Owned) {
+        if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+    }
+    $binary = Join-Path $Root 'bin\metawork.exe'
+    if (Test-Path -LiteralPath $binary) {
+        # A broken legacy uninstall has no authoritative list of user files.
+        # Require this product's image metadata before touching its remaining binaries.
+        $manifest = Join-Path $Root 'package-manifest.zon'
+        Assert-PlainPath $manifest
+        $metadata = Get-Content -LiteralPath $manifest -Raw
+        if ($metadata -notmatch '\.app_id\s*=\s*"com\.metask\.metawork\.dev"' -or
+            $metadata -notmatch '\.executable\s*=\s*"metawork\.exe"') { throw 'Cannot identify legacy payload' }
+        foreach ($file in @('bin\metawork.exe','bin\WebView2Loader.dll','bin\rg.exe','bin\ripgrep-LICENSE-MIT',
+            'assets\icons\app-icon.ico','assets\icons\tray-icon.ico','install\register-file-types.ps1',
+            'app-icon.ico','package-manifest.zon','unins000.exe','unins000.dat','unins000.msg')) {
+            $path = Join-Path $Root $file
+            Assert-PlainPath $path
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+        }
+    }
+    if (Test-Path -LiteralPath $legacyKey) { Remove-Item -LiteralPath $legacyKey -Recurse -Force }
+    foreach ($path in @($legacyKey, $scheme, (Join-Path $Root 'bin\metawork.exe')) + @($Snapshot.Owned)) {
+        if ($path -and (Test-Path -LiteralPath $path)) { throw "Legacy entry remains: $path" }
+    }
+}
+
+function Invoke-Migration {
+    $legacy = Get-ItemProperty -LiteralPath $legacyKey
+    $root = Resolve-InstallRoot $legacy.InstallLocation
+    if ($legacy.'Inno Setup: App Path' -and $root -ne (Resolve-InstallRoot $legacy.'Inno Setup: App Path')) {
+        throw 'Inno registration paths disagree'
+    }
+    $exe = Join-Path $root 'bin\metawork.exe'
+    $profile = "$exe.WebView2"
+    Assert-PlainPath $application
+    [IO.Directory]::CreateDirectory($application) | Out-Null
+    if (Test-LegacyRunning $root $profile) { return 2 }
+    try {
+        $links = Get-Shortcuts $exe
+    } catch {
+        Write-MigrationLog 'Shell COM unavailable; skipping legacy shortcut snapshot and repair.'
+        $links = @{ Desktop = $false; Pins = @(); Owned = @() }
+    }
+    Protect-Profile $profile
+    if (Test-LegacyRunning $root $profile) { return 2 }
+    if (-not (Test-Path $recovery)) { New-Item -Path $recovery -Force | Out-Null }
+    New-ItemProperty $recovery -Name Target -Value $Target -PropertyType String -Force | Out-Null
+    if ($links.Desktop) { New-ItemProperty $recovery -Name Desktop -Value 1 -PropertyType DWord -Force | Out-Null }
+    foreach ($pin in $links.Pins) {
+        if (-not (Test-Path "$recovery\Pins")) { New-Item "$recovery\Pins" | Out-Null }
+        New-ItemProperty "$recovery\Pins" -Name $pin -Value 1 -PropertyType DWord -Force | Out-Null
+    }
+    $uninstaller = Join-Path $root 'unins000.exe'
+    Assert-PlainPath $uninstaller
+    if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
+        if ($signature.Status -ne 'Valid') { throw 'Cannot verify the legacy uninstaller signature' }
+        $p = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+        Write-MigrationLog "Inno process tree exited; initial exit code $($p.ExitCode)."
+    }
+    Clear-LegacyRegistration $root $links
+    Set-Content -LiteralPath (Join-Path $PSScriptRoot 'migration.ready') -Value 'ready'
+    return 0
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    try { exit (Invoke-Migration) }
+    catch {
+        if (Test-Path -LiteralPath $application) { Write-MigrationLog $_.Exception.Message }
+        exit 1
+    }
+}
