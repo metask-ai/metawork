@@ -1,0 +1,279 @@
+# Use only on the clean, disposable VM. These scenarios install and uninstall real packages.
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
+function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
+function Run-Setup($Exe, $Arguments, $Expected = 0) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
+    Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
+    if ($process.ExitCode -ne $Expected) {
+        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
+        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
+    }
+    Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
+}
+
+$id = 'com.metask.metawork.dev'
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$inno = "$uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
+$sdk = "$uninstall\$id"
+$scheme = 'HKCU:\Software\Classes\metawork'
+$aumid = "HKCU:\Software\Classes\AppUserModelId\$id"
+$recoveryKey = 'HKCU:\Software\Metask\MetaWork\InnoMigration'
+$defaultRoot = Join-Path $env:LOCALAPPDATA 'Programs\MetaWork'
+$newProfile = Join-Path $env:LOCALAPPDATA "$id\WebView2"
+$programs = [Environment]::GetFolderPath('Programs')
+$flat = Join-Path $programs 'MetaWork.lnk'
+$start = Join-Path $programs 'MetaWork\MetaWork.lnk'
+$desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'MetaWork.lnk'
+$taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+$pin = Join-Path $taskbar 'Legacy test.lnk'
+$links = New-Object -ComObject WScript.Shell
+$shell = New-Object -ComObject Shell.Application
+$data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
+$old = Join-Path $env:RUNNER_TEMP 'metawork-0.3.4-legacy.exe'
+$stage = (Get-Item 'zig-out/package/windows-runtime-x64').FullName
+$new = @(Get-Item 'zig-out/package/metawork-*-windows-x64.exe')
+Check ($new.Count -eq 1) 'Expected one built Windows x64 installer'
+$new = $new[0].FullName
+foreach ($path in @($inno, $sdk, $recoveryKey, $defaultRoot, $newProfile, $data)) {
+    Check (-not (Test-Path -LiteralPath $path)) "Expected clean runner: $path"
+}
+New-Item -ItemType Directory $data -Force | Out-Null
+Set-Content "$data\history-marker" 'original-user-data'
+$dataHash = (Get-FileHash "$data\history-marker").Hash
+New-Item -ItemType Directory $taskbar -Force | Out-Null
+
+function Install-Legacy($Root, $Tasks = 'desktopicon') {
+    Run-Setup $old "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=`"$Tasks`" /DIR=`"$Root`""
+    $script:legacyHostHash = (Get-FileHash "$Root\bin\metawork.exe").Hash
+    Check ((Get-ItemProperty -LiteralPath $inno).InstallLocation.TrimEnd('\') -eq $Root) 'Wrong legacy root'
+}
+function New-Pin($Root) {
+    $shortcut = $links.CreateShortcut($pin)
+    $shortcut.TargetPath = "$Root\bin\metawork.exe"
+    $shortcut.Save()
+}
+function Check-Link($Path, $Root) {
+    Check (Test-Path -LiteralPath $Path) "Missing shortcut: $Path"
+    Check ($links.CreateShortcut($Path).TargetPath -eq "$Root\metawork.exe") "Wrong shortcut target: $Path"
+    $item = $shell.Namespace((Split-Path $Path)).ParseName((Split-Path $Path -Leaf))
+    Check ($item.ExtendedProperty('System.AppUserModel.ID') -eq $id) "Missing shortcut AUMID: $Path"
+}
+function Read-DataInventory {
+    (Get-ChildItem -LiteralPath $data -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($data.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+    }) -join "`n"
+}
+$dataInventory = Read-DataInventory
+function Check-Data {
+    if ($null -ne $dataInventory) {
+        Check ((Read-DataInventory) -ceq $dataInventory) 'User data inventory changed'
+    }
+    Check ((Get-FileHash "$data\history-marker").Hash -eq $dataHash) 'User data changed'
+}
+function Check-Installed($Root, $WithDesktop, $WithPin = $false) {
+    $entry = Get-ItemProperty -LiteralPath $sdk
+    Check ($entry.InstallLocation -eq $Root) 'Wrong SDK InstallLocation'
+    Check (-not (Test-Path -LiteralPath $inno)) 'Legacy uninstall entry remains'
+    Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Migration recovery persisted after success'
+    Check (-not (Test-Path -LiteralPath $flat)) 'Old Start menu entry remains'
+    Check-Link $start $Root
+    Check ((Test-Path -LiteralPath $desktop) -eq $WithDesktop) 'Wrong desktop shortcut choice'
+    if ($WithDesktop) {
+        Check-Link $desktop $Root
+        Check ($entry.NativeSdkDesktopShortcut -eq $desktop) 'Desktop cleanup path missing'
+    }
+    if ($WithPin) { Check-Link $pin $Root }
+    Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\metawork.exe" "%1"')) 'Wrong activation command'
+    foreach ($file in @('bin\rg.exe','bin\ripgrep-LICENSE-MIT','assets\icons\app-icon.ico','assets\icons\tray-icon.ico')) {
+        Check ((Get-FileHash "$stage\$file").Hash -eq (Get-FileHash "$Root\app\$file").Hash) "Installed bytes differ: $file"
+    }
+    Check-Data
+}
+function Uninstall-New($Root) {
+    # Simulate notification registration and a stale migration recovery record.
+    New-Item $aumid -Force | Out-Null
+    New-Item $recoveryKey -Force | Out-Null
+    Run-Setup "$Root\uninstall.exe" '/S'
+    foreach ($item in @($sdk,$scheme,$aumid,$start,$desktop,$recoveryKey,"$Root\app\native-install.json","$Root\metawork.exe")) {
+        Check (-not (Test-Path -LiteralPath $item)) "NSIS uninstall left $item"
+    }
+    Check-Data
+}
+function Check-Old($Root) {
+    Check (Test-Path -LiteralPath $inno) 'Lost old registration on rejection'
+    Check ((Get-FileHash "$Root\bin\metawork.exe").Hash -eq $legacyHostHash) 'Legacy Host changed on rejection'
+    Check (-not (Test-Path -LiteralPath $sdk)) 'Unexpected SDK registration on rejection'
+    Check ($links.CreateShortcut($flat).TargetPath -eq "$Root\bin\metawork.exe") 'Lost legacy shortcut'
+    Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\bin\metawork.exe" "%1"')) 'Lost legacy activation'
+    Check-Data
+}
+curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
+Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
+    (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
+
+Write-Host 'Fresh install and NSIS overwrite'
+Run-Setup $new '/S'
+Run-Setup $new '/S'
+Check-Installed $defaultRoot $false
+Uninstall-New $defaultRoot
+
+Write-Host 'Default-directory migration, then registry-to-Host switch validation'
+Install-Legacy $defaultRoot
+Run-Setup $new '/S'
+Check-Installed $defaultRoot $true
+$env:METAWORK_TEST_INSTALLED_ROOT = $defaultRoot
+$report = zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all 2>&1 | Out-String
+Write-Host $report
+Check ($LASTEXITCODE -eq 0 -and $report -match 'Build Summary: [^\r\n]*; ([1-9][0-9]*)/\1 tests passed') 'Installed Host registry test failed'
+Uninstall-New $defaultRoot
+
+$local = Get-Volume -DriveLetter $env:LOCALAPPDATA.Substring(0,1)
+$other = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and $_.UniqueId -ne $local.UniqueId } | Select-Object -First 1
+if (-not $other) {
+    $vhd = Join-Path $env:RUNNER_TEMP 'migration.vhdx'
+    $commands = Join-Path $env:RUNNER_TEMP 'vhd.txt'
+    @("create vdisk file=`"$vhd`" maximum=1024 type=expandable","select vdisk file=`"$vhd`"",'attach vdisk','create partition primary','format fs=ntfs quick','assign letter=V') | Set-Content $commands
+    diskpart /s $commands
+    $other = Get-Volume -DriveLetter V
+}
+Check ($other.UniqueId -ne $local.UniqueId) 'Expected two different NTFS volumes'
+$root = "$($other.DriveLetter):\Legacy MetaWork"
+Check (-not (Test-Path -LiteralPath $root)) 'Second-volume fixture already exists'
+Write-Host 'Second volume, required /D, running Host, retry, profile copy, pinned and desktop links'
+Install-Legacy $root
+New-Pin $root
+$otherPin = Join-Path $taskbar 'Unrelated test.lnk'
+$unrelated = $links.CreateShortcut($otherPin)
+$unrelated.TargetPath = "$env:WINDIR\System32\notepad.exe"
+$unrelated.Save()
+$unrelatedHash = (Get-FileHash -LiteralPath $otherPin).Hash
+Run-Setup $new '/S' 1
+Check-Old $root
+# The running application can write its own SQLite database. Inspect the marker while
+# it is alive and capture the whole data tree again before migration.
+$dataInventory = $null
+$hostProcess = Start-Process "$root\bin\metawork.exe" -PassThru
+try {
+    Start-Sleep -Seconds 4
+    Check ((Get-Process -Id $hostProcess.Id).Path -eq "$root\bin\metawork.exe") 'Legacy Host did not start'
+    Run-Setup $new "/S /D=$root" 2
+    Check (-not $hostProcess.HasExited) 'Installer stopped the running Host'
+    Check-Old $root
+} finally {
+    if (-not $hostProcess.HasExited) { $hostProcess.Kill($true); $hostProcess.WaitForExit() }
+}
+$dataInventory = Read-DataInventory
+# A first launch may already have created the new profile on this disposable VM.
+if (Test-Path $newProfile) { Remove-Item -LiteralPath $newProfile -Recurse -Force }
+$profile = "$root\bin\metawork.exe.WebView2"
+New-Item -ItemType Directory "$profile\Default" -Force | Out-Null
+Set-Content "$profile\Default\preferences" 'old-ui-marker'
+$lock = [IO.File]::Open("$profile\Default\preferences",'Open','ReadWrite','None')
+try { Run-Setup $new "/S /D=$root" 1 } finally { $lock.Dispose() }
+Check (-not (Test-Path $newProfile)) 'Partial profile became visible'
+Check-Old $root
+Run-Setup $new "/S /D=$root"
+Check-Installed $root $true $true
+Uninstall-New $root
+foreach ($dir in @($profile,$newProfile)) { Check ((Get-Content "$dir\Default\preferences") -eq 'old-ui-marker') 'UI data lost' }
+Check ((Get-FileHash -LiteralPath $otherPin).Hash -eq $unrelatedHash) 'Unrelated pinned shortcut changed'
+Remove-Item -LiteralPath $pin, $otherPin
+
+Write-Host 'Missing uninstaller, explicit new target, existing profile wins'
+Install-Legacy $root
+Set-Content "$newProfile\Default\preferences" 'new-ui-marker'
+Set-Content "$root\user-file.txt" 'user-owned'
+Set-Content "$root\resources\frontend\dist\user-note.txt" 'user-owned'
+Remove-Item -LiteralPath "$root\unins000.exe"
+$lock = [IO.File]::Open("$root\bin\metawork.exe",'Open','Read','Read')
+try { Run-Setup $new "/S /D=$defaultRoot" 1 } finally { $lock.Dispose() }
+Check-Old $root
+Run-Setup $new "/S /D=$defaultRoot"
+Check-Installed $defaultRoot $true
+Check ((Get-Content "$newProfile\Default\preferences") -eq 'new-ui-marker') 'Existing profile overwritten'
+Check ((Get-Content "$root\user-file.txt") -eq 'user-owned') 'User file removed'
+Check (Test-Path -LiteralPath "$root\resources\frontend\dist\user-note.txt") 'Unlisted frontend file removed'
+Check (-not (Test-Path -LiteralPath "$root\resources\frontend\dist\index.html")) 'Legacy frontend remains'
+Uninstall-New $defaultRoot
+
+Write-Host 'Missing old directory and remaining registration'
+Install-Legacy $root
+Remove-Item -LiteralPath $root -Recurse -Force
+Run-Setup $new "/S /D=$root"
+Check-Installed $root $true
+Uninstall-New $root
+
+Write-Host 'Compiler contract, unavailable PowerShell and degraded COM'
+$fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP\migration-preflight"
+Copy-Item scripts/ci/windows-migration-hooks.nsi "$fixture\test.nsi"
+Copy-Item packaging/windows/migration.ps1 $fixture.FullName
+$hooks = Get-Content packaging/windows/migration.nsh -Raw
+# Change only the fixture copy. Production accepts no failure-injection switches.
+$hooks.Replace('powershell.exe"', 'missing-for-test.exe"') | Set-Content "$fixture\migration.nsh" -Encoding utf8
+foreach ($guard in @('EARLY','LATE')) {
+    & $env:METAWORK_MAKENSIS /V1 "/D$guard" "$fixture\test.nsi"
+    Check ($LASTEXITCODE -ne 0) "Hook silently accepted $guard include"
+}
+& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+Check ($LASTEXITCODE -eq 0) 'Preflight fixture did not compile'
+Run-Setup "$fixture\preflight.exe" "/S /D=$root"
+Run-Setup $new "/S /D=$root"
+Run-Setup "$fixture\preflight.exe" "/S /D=$root"
+Uninstall-New $root
+Install-Legacy $root
+Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+Check-Old $root
+
+$hooks | Set-Content "$fixture\migration.nsh" -Encoding utf8
+$script = Get-Content packaging/windows/migration.ps1 -Raw
+foreach ($operation in @('Get-CimInstance Win32_Process -ErrorAction Stop','Start-Process -FilePath $uninstaller -ArgumentList ''/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'' -Wait -PassThru','New-Object -ComObject WScript.Shell')) {
+    Check ($script.Contains($operation)) "Missing injection point $operation"
+    $script.Replace($operation, '& { throw "Injected failure" }') | Set-Content "$fixture\migration.ps1" -Encoding utf8
+    & $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+    Check ($LASTEXITCODE -eq 0) 'Could not compile degraded migration fixture'
+    if ($operation.StartsWith('New-Object')) {
+        Run-Setup "$fixture\preflight.exe" "/S /D=$root"
+        Check (-not (Test-Path -LiteralPath $inno)) 'COM failure stopped legacy cleanup'
+        Check (Select-String -LiteralPath "$env:LOCALAPPDATA\$id\migration.log" -SimpleMatch 'Shell COM unavailable') 'Missing COM degradation log'
+        Run-Setup $new "/S /D=$root"
+        Check-Installed $root $false
+        Uninstall-New $root
+
+        Write-Host 'Missing uninstaller and unavailable Shell COM: preserve the old install, then retry with COM'
+        Install-Legacy $root
+        Remove-Item -LiteralPath "$root\unins000.exe"
+        $oldStartHash = (Get-FileHash -LiteralPath $flat).Hash
+        $oldDesktopHash = (Get-FileHash -LiteralPath $desktop).Hash
+        Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+        Check-Old $root
+        Check ((Get-ItemProperty -LiteralPath $inno).InstallLocation.TrimEnd('\') -eq $root) 'Legacy install location changed'
+        Check ((Get-FileHash -LiteralPath $flat).Hash -eq $oldStartHash) 'Legacy Start menu shortcut changed'
+        Check ((Get-FileHash -LiteralPath $desktop).Hash -eq $oldDesktopHash) 'Legacy desktop shortcut changed'
+        Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Cleanup began despite unavailable shortcut ownership'
+        Check (Select-String -LiteralPath "$env:LOCALAPPDATA\$id\migration.log" -SimpleMatch 'Cannot identify legacy shortcuts') 'Missing double-failure diagnostic'
+        Run-Setup $new "/S /D=$root"
+        Check-Installed $root $true
+        Uninstall-New $root
+    } else {
+        Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+        Check-Old $root
+    }
+}
+Write-Host 'Recover after Inno removed its registration but cleanup was interrupted'
+Install-Legacy $root '!desktopicon'
+New-Pin $root
+$call = '    Clear-LegacyRegistration $root $links'
+Check ($script.Contains($call)) 'Missing cleanup injection point'
+$script.Replace($call, '    throw "Injected interruption after Inno"') | Set-Content "$fixture\migration.ps1" -Encoding utf8
+& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+Check ($LASTEXITCODE -eq 0) 'Could not compile recovery fixture'
+Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+Check (-not (Test-Path -LiteralPath $inno)) 'Expected Inno to have finished'
+Check ((Get-ItemProperty $recoveryKey).Phase -eq 'cleaning') 'Missing recoverable cleanup phase'
+Run-Setup $new "/S /D=$root"
+Check-Installed $root $false $true
+Uninstall-New $root
+
+if ($vhd) { Dismount-DiskImage -ImagePath $vhd }

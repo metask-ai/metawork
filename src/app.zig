@@ -1680,6 +1680,24 @@ test "Windows window chrome Application test roots" {
     _ = app_platform;
 }
 
+test "single-instance registry resolves the installed Windows Host" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const root = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_TEST_INSTALLED_ROOT") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(root);
+    const host = try std.fs.path.join(std.testing.allocator, &.{ root, "app", "bin", "metawork.exe" });
+    defer std.testing.allocator.free(host);
+    const build: @import("app/single_instance.zig").Build = .{ .kind = .distribution, .commit = "a" ** 40 };
+    _ = try app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = host });
+    for ([_][]const u8{ "metawork.exe", "bin\\metawork.exe" }) |relative| {
+        const other = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
+        defer std.testing.allocator.free(other);
+        try std.testing.expectError(error.InvalidTarget, app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = other }));
+    }
+}
+
 test "main-loop wake Application test roots" {
     std.testing.refAllDecls(app_platform);
     std.testing.refAllDecls(app_single_instance);

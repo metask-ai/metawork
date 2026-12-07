@@ -9,6 +9,13 @@
         "assets/icons/app-icon.ico",
     },
     .platforms = .{ "macos", "windows" },
+    .installer = .{
+        .install_mode = "current_user",
+        .allow_change_directory = true,
+        .desktop_shortcut = false,
+        .languages = .{ "en-US", "zh-CN" },
+        .hooks = "packaging/windows/migration.nsh",
+    },
     .permissions = .{ "window", "notifications" },
     .capabilities = .{ "webview", "js_bridge", "file_drops", "tray", "notifications" },
     .url_schemes = .{
