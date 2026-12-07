@@ -702,6 +702,12 @@ const App = struct {
             .stderr = .ignore,
         });
     }
+    fn quitFromWindow(self: *App) !void {
+        self.exit_reason = .user_quit;
+        if (self.single_instance) |coordinator| coordinator.stopIngress();
+        try self.platform.requestExplicitQuit();
+    }
+
     fn quitForUpdate(context: ?*anyopaque) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context.?));
         const previous = self.exit_reason;
@@ -950,7 +956,17 @@ const App = struct {
         runtime.cancelDialog(id);
     }
 
+    fn settleRecoveryIfConnected(self: *App, runtime: *native_sdk.Runtime) void {
+        if (!self.recovery_pending) return;
+        const dispatcher = self.dispatcher orelse return;
+        if (dispatcher.connectedWindow() != app_window.main_window_id) return;
+        self.recovery_pending = false;
+        self.recovery_deferred = null;
+        self.cancelRecoveryDialog(runtime);
+    }
+
     fn promptRecovery(self: *App, runtime: *native_sdk.Runtime) void {
+        self.settleRecoveryIfConnected(runtime);
         if (!self.recovery_pending or self.recovery_dialog != null) return;
         var windows: [1]native_sdk.WindowInfo = undefined;
         const list = runtime.listWindows(&windows);
@@ -992,6 +1008,7 @@ const App = struct {
 
     fn recoveryChoice(context: *anyopaque, runtime: *native_sdk.Runtime, _: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context));
+        self.settleRecoveryIfConnected(runtime);
         if (self.recovery_dialog != result.id) {
             logging.record(.@"app.webview_recovery_dialog", .{ .result = .superseded, .request_id = result.id });
             return;
@@ -1013,7 +1030,7 @@ const App = struct {
                 },
                 .secondary => {
                     logging.record(.@"app.webview_recovery_dialog", .{ .result = .quit, .request_id = result.id, .origin = .user });
-                    try quitForUpdate(self);
+                    try self.quitFromWindow();
                     self.recovery_pending = false;
                 },
                 .tertiary => logging.warn(.@"app.webview_recovery_dialog", .{ .result = .unexpected_button, .request_id = result.id, .origin = .internal }),
@@ -1036,6 +1053,7 @@ const App = struct {
     ) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         var windows: [1]native_sdk.WindowInfo = undefined;
+        self.settleRecoveryIfConnected(native_runtime);
         if (value == .lifecycle and value.lifecycle == .start and native_runtime.listWindows(&windows).len != 0 and windows[0].id == app_window.main_window_id and windows[0].open) {
             logging.record(.@"app.window_created", .{ .window_id = app_window.main_window_id });
             self.window_logged = true;
@@ -1140,7 +1158,7 @@ const App = struct {
                 if (command.source == .tray) {
                     const result = self.platform.handleTrayCommand(command.tray_item_id);
                     logging.record(.@"app.tray_command", .{ .item_id = command.tray_item_id, .result = result });
-                    if (result == .quit_requested) try quitForUpdate(self);
+                    if (result == .quit_requested) try self.quitFromWindow();
                     if (command.tray_item_id == app_window.tray_open_id) self.promptRecovery(native_runtime);
                 } else if (command.source == .notification and command.window_id == app_window.main_window_id) {
                     if (app_window.notificationTaskId(command.name)) |task_id| {

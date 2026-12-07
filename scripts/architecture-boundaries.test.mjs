@@ -4007,9 +4007,11 @@ test("Application arbitrates single-instance ownership before business owners", 
     /pub fn activateMainWindow\([\s\S]*?window\.showMainWindow\(runtime_value\);/u,
   );
 
-  const explicitQuit = app.match(
-    /if \(result == \.quit_requested\) \{[\s\S]*?\n\s*\}/u,
-  )?.[0];
+  assert.match(
+    app,
+    /if \(result == \.quit_requested\) try self\.quitFromWindow\(\);/u,
+  );
+  const explicitQuit = app.match(/fn quitFromWindow\([\s\S]*?\n    \}/u)?.[0];
   assert.ok(explicitQuit, "explicit quit lifecycle must remain explicit");
   assert.ok(explicitQuit.indexOf("coordinator.stopIngress();") >= 0);
   assert.ok(explicitQuit.indexOf("platform.requestExplicitQuit();") >= 0);
