@@ -21,8 +21,6 @@ FunctionEnd
 !ifdef LATE
   !include migration.nsh
 !endif
-LangString native_folder_holds_other 1033 "Reserved directory"
-LangString native_folder_holds_other 2052 "Reserved directory"
 Section
   !insertmacro NATIVE_HOOK_PREINSTALL
 SectionEnd

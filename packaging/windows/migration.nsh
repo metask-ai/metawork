@@ -94,17 +94,6 @@ FunctionEnd
 
 !macro NATIVE_HOOK_PREINSTALL
   Call MetaWorkFindLegacy
-  ; SDK rewrites these whole directories. Preserve a user's unrelated tree
-  ; if the chosen destination is not already an SDK installation.
-  ${IfNot} ${FileExists} "$INSTDIR\app\native-install.json"
-    ${If} ${FileExists} "$INSTDIR\app\*.*"
-    ${OrIf} ${FileExists} "$INSTDIR\app.next\*.*"
-    ${OrIf} ${FileExists} "$INSTDIR\app.prev\*.*"
-      MessageBox MB_ICONSTOP|MB_OK "$(native_folder_holds_other)" /SD IDOK
-      SetErrorLevel 1
-      Quit
-    ${EndIf}
-  ${EndIf}
   ${If} $MWOldRoot == ""
     EnumRegValue $0 HKCU "${MW_INNO}" 0
     ${If} $0 != ""

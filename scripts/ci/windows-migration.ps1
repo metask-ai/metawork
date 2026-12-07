@@ -117,6 +117,12 @@ Write-Host 'Fresh install and NSIS overwrite'
 Run-Setup $new '/S'
 Run-Setup $new '/S'
 Check-Installed $defaultRoot $false
+Write-Host 'Repair a registered SDK installation after interrupted image removal'
+$manifest = "$defaultRoot\app\native-install.json"
+Remove-Item -LiteralPath $manifest
+Run-Setup $new "/S /D=$defaultRoot"
+Check (Test-Path -LiteralPath $manifest -PathType Leaf) 'Repair did not restore the SDK manifest'
+Check-Installed $defaultRoot $false
 Uninstall-New $defaultRoot
 
 Write-Host 'Default-directory migration, then registry-to-Host switch validation'
