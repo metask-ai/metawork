@@ -272,31 +272,37 @@ function requireMacos() {
   }
 }
 
-export function resolveDistributionIdentity() {
-  requireMacos();
-  const identities = run(
+export function findDistributionIdentity(keychainPath, runCommand = run) {
+  const status = runCommand(
+    "/usr/bin/xcrun",
+    ["swift", "packaging/macos/keychain-status.swift", keychainPath],
+    { capture: true },
+  ).stdout.trim();
+  if (status === "locked") {
+    throw new Error(
+      "The signing keychain is locked. Unlock it before packaging.",
+    );
+  }
+  if (status !== "unlocked") {
+    throw new Error(
+      "Could not determine whether the signing keychain is unlocked.",
+    );
+  }
+  const identities = runCommand(
     "/usr/bin/security",
-    [
-      "find-identity",
-      "-v",
-      "-p",
-      "codesigning",
-      distributionSigningKeychainPath(),
-    ],
+    ["find-identity", "-v", "-p", "codesigning", keychainPath],
     { capture: true },
   );
-  const identity = selectDistributionCodeSigningIdentity(
-    combinedOutput(identities),
-  );
+  return selectDistributionCodeSigningIdentity(combinedOutput(identities));
+}
+
+export function resolveDistributionIdentity() {
+  requireMacos();
+  const keychainPath = distributionSigningKeychainPath();
+  const identity = findDistributionIdentity(keychainPath);
   const certificate = run(
     "/usr/bin/security",
-    [
-      "find-certificate",
-      "-c",
-      identity.name,
-      "-p",
-      distributionSigningKeychainPath(),
-    ],
+    ["find-certificate", "-c", identity.name, "-p", keychainPath],
     { capture: true },
   );
   const report = run(
