@@ -165,9 +165,7 @@ const server = createServer(async (request, response) => {
       )
         throw Error("image credential");
       if (
-        !["fixture-image", "gemini-3.1-flash-image-preview"].includes(
-          payload.model,
-        ) ||
+        !["fixture-image", "qwen-image-3.0-pro"].includes(payload.model) ||
         payload.n !== 1 ||
         payload.response_format !== "b64_json" ||
         typeof payload.prompt !== "string"
