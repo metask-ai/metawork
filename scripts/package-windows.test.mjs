@@ -75,7 +75,7 @@ test("Windows distributions derive exact target and artifact identities", () => 
   assert.throws(() => windowsFileVersion("1.70000.3"), /65535/u);
 });
 
-test("shared manifest supplies the canonical PNG and prebuilt Windows icon", () => {
+test("Native package consumes only shared PNG and the prebuilt Windows icon", () => {
   const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
   const iconDeclaration = manifest.match(
     /\.icons = \.\{(?<icons>[\s\S]*?)\n\s*\},/u,
@@ -85,6 +85,7 @@ test("shared manifest supplies the canonical PNG and prebuilt Windows icon", () 
   assert.match(iconDeclaration.groups.icons, /"assets\/icons\/app-icon\.ico"/u);
   assert.doesNotMatch(iconDeclaration.groups.icons, /app-icon\.svg/u);
   assert.doesNotMatch(iconDeclaration.groups.icons, /app-icon\.icns/u);
+  assert.doesNotMatch(iconDeclaration.groups.icons, /MetaWork\.icon/u);
 
   const ico = readFileSync(
     new URL("../assets/icons/app-icon.ico", import.meta.url),

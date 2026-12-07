@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   renameSync,
   rmdirSync,
@@ -422,8 +422,8 @@ function verifyArchitecture(executable, expectedArchitecture) {
   );
 }
 
-function packagedMinimumSystemVersion(appPath) {
-  return macosExecutableMinimumSystemVersion(
+export function verifyMacosMinimumSystemVersion(appPath) {
+  const minos = macosExecutableMinimumSystemVersion(
     readFileSync(
       path.join(
         appPath,
@@ -433,27 +433,9 @@ function packagedMinimumSystemVersion(appPath) {
       ),
     ),
   );
-}
-
-export function verifyMacosMinimumSystemVersion(appPath) {
-  const expected = packagedMinimumSystemVersion(appPath);
-  const actual = run(
-    "/usr/bin/plutil",
-    [
-      "-extract",
-      "LSMinimumSystemVersion",
-      "raw",
-      "-o",
-      "-",
-      path.join(appPath, "Contents", "Info.plist"),
-    ],
-    { capture: true },
-  ).stdout.trim();
-  if (actual !== expected)
-    throw new Error(
-      `Info.plist LSMinimumSystemVersion is ${actual}, expected ${expected}`,
-    );
-  return expected;
+  if (minos !== "13.0")
+    throw new Error(`Mach-O minos is ${minos}, expected 13.0`);
+  return minos;
 }
 
 function verifyRenderer(appPath) {
@@ -548,9 +530,33 @@ function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
   return { authorities, report, teamId };
 }
 
-export function nativePackageArgs(identity) {
+export function macosPackageManifest(source) {
+  const icons = /^    \.icons = \.\{$/gmu;
+  if (Array.from(source.matchAll(icons)).length !== 1)
+    throw new Error("expected one icons list in app.zon");
+  if (
+    /^    \.(external_bin|resources)\s*=/mu.test(source) ||
+    source.includes('"assets/icons/MetaWork.icon"')
+  )
+    throw new Error("macOS package inputs already declared in app.zon");
+  return source.replace(
+    icons,
+    `    .external_bin = .{.{ .path = "zig-out/macos-package-inputs/rg" }},
+    .resources = .{
+        .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT" },
+        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys" },
+        .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png" },
+    },
+    .icons = .{
+        "assets/icons/MetaWork.icon",`,
+  );
+}
+
+export function nativePackageArgs(identity, manifestPath) {
   const args = [
     "package",
+    "--manifest",
+    manifestPath,
     "--target",
     "macos",
     "--optimize",
@@ -693,6 +699,18 @@ export function compareAppTrees(left, right) {
   }
 }
 
+export function verifyDmgRoot(mount, appName) {
+  const entries = readdirSync(mount).sort();
+  const expected = [".DS_Store", ".background", appName, "Applications"];
+  if (
+    entries.includes(".fseventsd") &&
+    lstatSync(path.join(mount, ".fseventsd")).isDirectory()
+  )
+    expected.push(".fseventsd");
+  if (JSON.stringify(entries) !== JSON.stringify(expected.sort()))
+    throw new Error(`unexpected DMG root: ${entries.join(", ")}`);
+}
+
 function verifyArchives(
   check,
   dmg,
@@ -744,17 +762,7 @@ function verifyArchives(
     try {
       const name = localPackageMetadata.displayName + ".app";
       const app = path.join(mount, name);
-      check("DMG root", () => {
-        const entries = readdirSync(mount).sort();
-        if (
-          JSON.stringify(entries) !==
-          JSON.stringify(
-            [".DS_Store", ".background", name, "Applications"].sort(),
-          )
-        ) {
-          throw new Error(`unexpected DMG root: ${entries.join(", ")}`);
-        }
-      });
+      check("DMG root", () => verifyDmgRoot(mount, name));
       check("DMG Applications link", () => {
         if (readlinkSync(path.join(mount, "Applications")) !== "/Applications")
           throw new Error("wrong Applications link");
@@ -857,7 +865,15 @@ async function packageArchitecture(distribution, bundle, identity) {
   );
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
-  runNative(nativePackageArgs(identity));
+  // SDK paths are relative to the manifest, including frontend and build outputs.
+  const manifestPath = path.join(repositoryRoot, `.macos-${randomUUID()}.zon`);
+  const source = readFileSync(path.join(repositoryRoot, "app.zon"), "utf8");
+  writeFileSync(manifestPath, macosPackageManifest(source), { flag: "wx" });
+  try {
+    runNative(nativePackageArgs(identity, manifestPath));
+  } finally {
+    rmSync(manifestPath);
+  }
 
   const failures = [];
   function check(label, verify) {
