@@ -16,8 +16,8 @@ const repositoryRoot = path.resolve(
 );
 
 test("macOS Icon Composer source is the flat canonical app icon", () => {
-  const manifest = readFileSync(path.join(repositoryRoot, "app.zon"), "utf8");
-  assert.match(manifest, /\.icons = \.\{[^}]*"assets\/icons\/MetaWork\.icon"/u);
+  const appZon = readFileSync(path.join(repositoryRoot, "app.zon"), "utf8");
+  assert.match(appZon, /\.icons = \.\{[^}]*"assets\/icons\/MetaWork\.icon"/u);
   const sourcePath = path.join(
     repositoryRoot,
     "assets",
