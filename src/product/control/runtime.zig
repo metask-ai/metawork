@@ -4872,6 +4872,10 @@ pub const Runtime = struct {
             task.id(),
             binding_epoch,
             .{ .text = input.input },
+            switch (input.source) {
+                .manual => .user,
+                .timer => .timer,
+            },
             .{
                 .context = self,
                 .manual = false,
@@ -5866,7 +5870,7 @@ pub const Runtime = struct {
         else if (source) |id|
             try self.task_runtime.startInputContinuation(task_id, expected_binding_epoch, id, task_input, workspace_effect, operation_effects)
         else
-            try self.task_runtime.startRun(task_id, expected_binding_epoch, task_input, workspace_effect, operation_effects);
+            try self.task_runtime.startRun(task_id, expected_binding_epoch, task_input, .user, workspace_effect, operation_effects);
         if (source) |id| self.task_runtime.markInputTransferred(task_id, id, prepared.id());
         self.commitTaskStateBestEffort() catch |err| {
             if (source) |id| self.task_runtime.markInputTransferred(task_id, id, null);
@@ -6376,6 +6380,10 @@ pub const Runtime = struct {
     }
 
     fn syncPermissionReviews(self: *Runtime) void {
+        defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
+            self.commitTaskStateNoFail();
+            self.bumpRevision();
+        };
         for (&self.permission_jobs) |*slot| {
             const job = slot.* orelse continue;
             if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
