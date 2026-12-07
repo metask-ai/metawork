@@ -216,6 +216,8 @@ const App = struct {
     exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
     last_auto_reload_ns: ?u64 = null,
     recovery_pending: bool = false,
+    recovery_dialog: ?native_sdk.platform.DialogRequestId = null,
+    recovery_deferred: ?enum { hidden, busy, unsupported } = null,
     window_logged: bool = false,
     exit_logged: bool = false,
     single_instance: ?*app_single_instance.Coordinator = null,
@@ -387,6 +389,7 @@ const App = struct {
         const runtime = self.platform.native_runtime orelse return error.RuntimeUnavailable;
         try runtime.showWindow(app_window.main_window_id);
         try runtime.focusWindow(app_window.main_window_id);
+        self.promptRecovery(runtime);
         logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(product_identity.version), .peer_commit = log.BuildCommit.init(product_identity.commit), .peer_build_type = product_identity.build_kind });
     }
 
@@ -773,6 +776,8 @@ const App = struct {
 
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        self.recovery_dialog = null;
+        self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
         // The SDK can terminate the process as soon as this callback returns.
         // It delivers a generic shutdown for both session end and normal quit.
@@ -914,6 +919,8 @@ const App = struct {
         const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
         var failure: ?anyerror = null;
         if (attempt) {
+            self.cancelRecoveryDialog(runtime);
+            self.recovery_deferred = null;
             self.last_auto_reload_ns = gone.timestamp_ns;
             runtime.reloadWindows(self.app()) catch |err| {
                 failure = err;
@@ -934,6 +941,84 @@ const App = struct {
                 .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
             },
         });
+        self.promptRecovery(runtime);
+    }
+
+    fn cancelRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) void {
+        const id = self.recovery_dialog orelse return;
+        self.recovery_dialog = null;
+        runtime.cancelDialog(id);
+    }
+
+    fn promptRecovery(self: *App, runtime: *native_sdk.Runtime) void {
+        if (!self.recovery_pending or self.recovery_dialog != null) return;
+        var windows: [1]native_sdk.WindowInfo = undefined;
+        const list = runtime.listWindows(&windows);
+        const deferred: @TypeOf(self.recovery_deferred) = if (list.len == 0 or !list[0].open or list[0].hidden)
+            .hidden
+        else if (!self.platform.supportsAsyncDialogs())
+            .unsupported
+        else if (runtime.pendingDialogCount() != 0)
+            .busy
+        else
+            null;
+        if (deferred) |reason| {
+            if (self.recovery_deferred != reason) {
+                if (logging.sink()) |sink| sink.record(if (reason == .unsupported) .warn else .info, .@"app.webview_recovery_dialog", .{
+                    .result = reason,
+                    .origin = @as(?log.Origin, if (reason == .unsupported) .environment else null),
+                });
+            }
+            self.recovery_deferred = reason;
+            return;
+        }
+        self.recovery_deferred = null;
+        self.requestRecoveryDialog(runtime) catch |err| {
+            logging.warn(.@"app.webview_recovery_dialog", .{ .result = .request_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
+        };
+    }
+
+    fn requestRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) !void {
+        try runtime.focusWindow(app_window.main_window_id);
+        const zh = systemChinese();
+        self.recovery_dialog = try runtime.requestMessageDialog(.{
+            .title = "MetaWork",
+            .style = .warning,
+            .message = if (zh) "界面意外退出，自动恢复已停止。重新加载不会中断正在运行的任务。退出 MetaWork 会中断这些任务。" else "The interface closed unexpectedly and automatic recovery has stopped. Reloading keeps running tasks active. Quitting MetaWork interrupts them.",
+            .primary_button = if (zh) "重新加载" else "Reload",
+            .secondary_button = if (zh) "退出 MetaWork" else "Quit MetaWork",
+        }, app_window.main_window_id, .{ .context = self, .on_result = recoveryChoice });
+    }
+
+    fn recoveryChoice(context: *anyopaque, runtime: *native_sdk.Runtime, _: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context));
+        if (self.recovery_dialog != result.id) {
+            logging.record(.@"app.webview_recovery_dialog", .{ .result = .superseded, .request_id = result.id });
+            return;
+        }
+        self.recovery_dialog = null;
+        switch (result.outcome) {
+            .cancelled => logging.record(.@"app.webview_recovery_dialog", .{ .result = .dismissed, .request_id = result.id, .origin = .unknown }),
+            .failed => logging.warn(.@"app.webview_recovery_dialog", .{ .result = .failed, .request_id = result.id, .origin = .unknown }),
+            .selected => switch (result.button) {
+                .primary => {
+                    logging.record(.@"app.webview_recovery_dialog", .{ .result = .reload, .request_id = result.id, .origin = .user });
+                    self.last_auto_reload_ns = null;
+                    runtime.reloadWindows(self.app()) catch |err| {
+                        if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
+                        return;
+                    };
+                    self.recovery_pending = false;
+                    logging.record(.@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_requested, .origin = .user });
+                },
+                .secondary => {
+                    logging.record(.@"app.webview_recovery_dialog", .{ .result = .quit, .request_id = result.id, .origin = .user });
+                    try quitForUpdate(self);
+                    self.recovery_pending = false;
+                },
+                .tertiary => logging.warn(.@"app.webview_recovery_dialog", .{ .result = .unexpected_button, .request_id = result.id, .origin = .internal }),
+            },
+        }
     }
 
     fn reloadFailureOrigin(err: anyerror) log.Origin {
@@ -1055,14 +1140,12 @@ const App = struct {
                 if (command.source == .tray) {
                     const result = self.platform.handleTrayCommand(command.tray_item_id);
                     logging.record(.@"app.tray_command", .{ .item_id = command.tray_item_id, .result = result });
-                    if (result == .quit_requested) {
-                        self.exit_reason = .user_quit;
-                        if (self.single_instance) |coordinator| coordinator.stopIngress();
-                        try self.platform.requestExplicitQuit();
-                    }
+                    if (result == .quit_requested) try quitForUpdate(self);
+                    if (command.tray_item_id == app_window.tray_open_id) self.promptRecovery(native_runtime);
                 } else if (command.source == .notification and command.window_id == app_window.main_window_id) {
                     if (app_window.notificationTaskId(command.name)) |task_id| {
                         self.platform.activateMainWindow();
+                        self.promptRecovery(native_runtime);
                         if (self.dispatcher) |dispatcher| try dispatcher.openTaskFromNotification(task_id);
                     }
                 }
@@ -1071,7 +1154,10 @@ const App = struct {
             .lifecycle => |phase| if (phase == .activate or phase == .deactivate) {
                 // OS URL opens activate the existing process on macOS. Restore
                 // its main window as well, including a tray-hidden window.
-                if (phase == .activate) self.platform.activateMainWindow();
+                if (phase == .activate) {
+                    self.platform.activateMainWindow();
+                    self.promptRecovery(native_runtime);
+                }
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
