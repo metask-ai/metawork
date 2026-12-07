@@ -1061,6 +1061,9 @@ const App = struct {
         switch (value) {
             .webview_process_gone => |gone| self.webViewGone(native_runtime, gone),
             .effects_wake => {
+                // The SDK adopts dialog results before this wake, so a
+                // dialog that kept the prompt busy may have settled now.
+                if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
@@ -2976,6 +2979,60 @@ test "SDK consumption WebView recovery owns the interval, delayed prompt and use
             return error.MissingRecoveryLog;
         }
     }
+}
+
+test "SDK consumption WebView recovery re-prompts once the dialog it cancelled settles" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    const Spy = struct {
+        var fail = false;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            if (fail) return error.AccessDenied;
+        }
+    };
+    Spy.fail = false;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    const ns = std.time.ns_per_s;
+
+    // A second loss inside the interval shows the recovery dialog.
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 0));
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 20 * ns));
+    try std.testing.expect(host.recovery_dialog != null);
+    const cancelled = host.recovery_dialog.?;
+    // A later loss may reload again, so MetaWork cancels its dialog; the
+    // reload then fails at once. The SDK holds the cancelled request until
+    // the platform's result is adopted on the next wake.
+    Spy.fail = true;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 50 * ns));
+    try std.testing.expectEqual(1, harness.null_platform.dialog_cancel_count);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expect(host.recovery_deferred != null and host.recovery_deferred.? == .busy);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+
+    // The platform posts the cancellation's wake; the SDK adopts the result
+    // and then dispatches `.effects_wake` to MetaWork.
+    var wakes: usize = 0;
+    while (harness.null_platform.takeWake()) |event| {
+        wakes += 1;
+        try runtime.dispatchPlatformEvent(app, event);
+    }
+    try std.testing.expect(wakes != 0);
+    try std.testing.expect(host.recovery_dialog != null);
+    const reprompted = host.recovery_dialog.?;
+    try std.testing.expect(reprompted != cancelled);
+    try std.testing.expect(host.recovery_pending and host.recovery_deferred == null);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try std.testing.expect(harness.null_platform.findPresentedDialog(reprompted) != null);
 }
 
 test "SDK consumption WebView loss revokes the connected generation once" {
