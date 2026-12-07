@@ -2827,3 +2827,186 @@ test "single-instance secondary file contains only header and legacy result" {
     try std.testing.expect(lines.next() == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ui.log", .{}));
 }
+
+test "SDK consumption WebView recovery owns the interval, delayed prompt and user choices" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    try std.testing.expect(app.handles_webview_process_gone);
+    const Spy = struct {
+        var loads: usize = 0;
+        var fail = false;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            loads += 1;
+            if (fail) return error.AccessDenied;
+        }
+    };
+    Spy.loads = 0;
+    Spy.fail = false;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    const ns = std.time.ns_per_s;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 1000));
+
+    try App.event(&host, runtime, .{ .webview_process_gone = .{ .window_id = 1, .label = "child", .process = .content, .reason = .unknown, .timestamp_ns = 0 } });
+    try std.testing.expectEqual(0, Spy.loads);
+    try runtime.hideWindow(1);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 0));
+    try std.testing.expectEqual(1, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 20 * ns));
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expectEqual(@as(?u64, 0), host.last_auto_reload_ns);
+    var windows: [1]native_sdk.WindowInfo = undefined;
+    try std.testing.expect(runtime.listWindows(&windows)[0].hidden);
+    try runtime.dispatchCommand(app, .{ .source = .tray, .name = "metawork.tray.open", .tray_item_id = app_window.tray_open_id });
+    const first = host.recovery_dialog.?;
+    try App.event(&host, runtime, .{ .lifecycle = .activate });
+    try std.testing.expectEqual(first, host.recovery_dialog.?);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(first, .cancelled, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try App.event(&host, runtime, .{ .lifecycle = .activate });
+    const second = host.recovery_dialog.?;
+    try std.testing.expect(first != second);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 45 * ns));
+    runtime.adoptDialogResults();
+    try std.testing.expect(!host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expectEqual(2, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 75 * ns));
+    try std.testing.expectEqual(3, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, .{ .webview_process_gone = .{ .window_id = 1, .label = "main", .process = .browser, .reason = .launch_failed, .platform_code = -42, .timestamp_ns = 76 * ns } });
+    try std.testing.expectEqual(3, Spy.loads);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .failed, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.recovery_pending);
+    try host.instanceHandoff();
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.last_auto_reload_ns == null and !host.recovery_pending);
+    try std.testing.expectEqual(4, Spy.loads);
+    Spy.fail = true;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 77 * ns));
+    try std.testing.expectEqual(5, Spy.loads);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(6, Spy.loads);
+    try std.testing.expect(host.recovery_pending);
+    // Other native UI owns the parent. Opening while busy must not queue another dialog.
+    const other = try runtime.requestMessageDialog(.{ .title = "Other", .message = "Other" }, 1, .{ .context = &host, .on_result = App.dismissSwitchError });
+    try host.instanceHandoff();
+    try std.testing.expect(host.recovery_dialog == null);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(other, .cancelled, "", .primary);
+    runtime.adoptDialogResults();
+
+    // Reject request admission itself, before a dialog ID is allocated.
+    const original_allocator = runtime.owned_allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    runtime.owned_allocator = failing.allocator();
+    host.promptRecovery(runtime);
+    runtime.owned_allocator = original_allocator;
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    // Force an error preparing the request. The next open can try again.
+    const services = &runtime.options.platform.services;
+    const cancel = services.cancel_dialog_fn;
+    services.cancel_dialog_fn = null;
+    host.promptRecovery(runtime);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    services.cancel_dialog_fn = cancel;
+    const focus = services.focus_window_fn;
+    services.focus_window_fn = null;
+    host.promptRecovery(runtime);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    services.focus_window_fn = focus;
+    try App.event(&host, runtime, .{ .command = .{ .source = .notification, .name = "metawork.schedule.open.1", .window_id = 1 } });
+    try std.testing.expect(host.recovery_dialog != null);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .secondary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(.user_quit, host.exit_reason);
+    try std.testing.expectEqual(0, harness.null_platform.webview_reload_count);
+
+    logging.flush(logging.deadline(io, 2000));
+    const bytes = try tmp.dir.readFileAlloc(io, "ui.log", allocator, .limited(64 * 1024));
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(6, std.mem.count(u8, bytes, "\"event\":\"app.webview_process_gone\""));
+    const rows: []const []const []const u8 = &.{
+        &.{ "app.webview_process_gone", "warn", "reload_requested", "\"since_last_auto_ms\":null", "\"platform_code\":null", "\"origin\":\"unknown\"" },
+        &.{ "app.webview_process_gone", "error", "gave_up", "\"since_last_auto_ms\":20000", "\"process\":\"content\"", "\"reason\":\"unknown\"" },
+        &.{ "app.webview_process_gone", "error", "gave_up", "launch_failed", "\"platform_code\":-42", "\"origin\":\"environment\"" },
+        &.{ "app.webview_process_gone", "error", "reload_failed", "AccessDenied", "environment" },
+        &.{ "app.webview_recovery_dialog", "info", "hidden" },
+        &.{ "app.webview_recovery_dialog", "info", "busy" },
+        &.{ "app.webview_recovery_dialog", "warn", "unsupported", "environment" },
+        &.{ "app.webview_recovery_dialog", "warn", "request_failed", "OutOfMemory", "environment" },
+        &.{ "app.webview_recovery_dialog", "info", "dismissed", "unknown" },
+        &.{ "app.webview_recovery_dialog", "info", "superseded", "request_id" },
+        &.{ "app.webview_recovery_dialog", "warn", "failed", "unknown" },
+        &.{ "app.webview_recovery_dialog", "warn", "request_failed", "UnsupportedService" },
+        &.{ "app.webview_recovery_dialog", "info", "\"result\":\"reload\"", "user" },
+        &.{ "app.webview_recovery_dialog", "info", "\"result\":\"quit\"", "user" },
+        &.{ "app.webview_manual_reload", "info", "dialog", "reload_requested", "user" },
+        &.{ "app.webview_manual_reload", "error", "dialog", "reload_failed", "environment" },
+    };
+    for (rows) |fields| {
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.object.get("event").?.string, fields[0]) or
+                !std.mem.eql(u8, parsed.value.object.get("level").?.string, fields[1])) continue;
+            for (fields[2..]) |field| {
+                if (!std.mem.containsAtLeast(u8, line, 1, field)) break;
+            } else break;
+        } else {
+            std.debug.print("missing recovery log with {s} / {s} / {s}\n", .{ fields[0], fields[1], fields[2] });
+            return error.MissingRecoveryLog;
+        }
+    }
+}
+
+test "SDK consumption WebView loss revokes the connected generation once" {
+    const allocator = std.testing.allocator;
+    const h = try native_sdk.TestHarness().create(allocator, .{});
+    defer h.destroy(allocator);
+    _ = try h.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    var platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    try platform.start(&h.runtime);
+    defer platform.stop(&h.runtime);
+    const control = try allocator.create(product_control.Runtime);
+    defer allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, "/tmp/metawork-recovery-test");
+    defer control.deinit();
+    var dispatcher = try bridge_api.Dispatcher.init(allocator, control, undefined, undefined, platform.dispatcherPlatform(), .{}, 1);
+    defer dispatcher.deinit();
+    h.runtime.options.bridge = dispatcher.register(bridge_api.policy.product(.release));
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = platform, .dispatcher = &dispatcher };
+    const app = host.app();
+    const connect = "{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}";
+    const handshake: native_sdk.platform.Event = .{ .bridge_message = .{ .bytes = connect, .origin = "zero://app", .window_id = 1 } };
+    try h.runtime.dispatchPlatformEvent(app, handshake);
+    const old = dispatcher.productDelivery().connectedGeneration().?;
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(1, "main", 0));
+    try std.testing.expect(dispatcher.connectedWindow() == null);
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(1, "main", 1));
+    try std.testing.expect(dispatcher.connectedWindow() == null);
+    try h.runtime.dispatchPlatformEvent(app, handshake);
+    try std.testing.expect(dispatcher.productDelivery().connectedGeneration().? > old);
+    host.promptRecovery(&h.runtime);
+    try std.testing.expect(!host.recovery_pending and host.recovery_dialog == null);
+}
