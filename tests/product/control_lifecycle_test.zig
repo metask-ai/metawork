@@ -613,6 +613,52 @@ fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     return error.TestUnexpectedResult;
 }
 
+test "Task recent order stays fixed from Stop through terminal publication" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const order = task.durable.recent_order;
+    try scenario.control.stopTask(scenario.task_id);
+    try std.testing.expect(task.runtime.cancel_requested);
+    try std.testing.expectEqual(order, task.durable.recent_order);
+    try waitControlSnapshot(&scenario.control, "\"activeOperation\":null");
+    try std.testing.expectEqual(order, task.durable.recent_order);
+}
+
+test "Task recent order advances once for a completed or failed Run" {
+    for ([_]fixture.Plan{ .controlled, .model_error_controlled }) |plan| {
+        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 1, plan, false, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const running = task.durable.recent_order;
+        fake_core.releaseControlled();
+        try waitControlSnapshot(&scenario.control, if (plan == .controlled) "\"terminal\":{\"outcome\":\"completed\"" else "\"terminal\":{\"outcome\":\"failed\"");
+        const finished = task.durable.recent_order;
+        try std.testing.expect(finished > running);
+        try scenario.control.drainAgentEvents();
+        try std.testing.expectEqual(finished, task.durable.recent_order);
+    }
+}
+
+test "Task recent order counts a submitted message once through queued Run admission" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const previous = task.durable.recent_order;
+    const sent = try scenario.control.sendInput("second", scenario.task_id, .{ .text = "next turn" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+    try std.testing.expectEqual(previous + 1, task.durable.recent_order);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(previous + 2, task.durable.recent_order);
+}
+
 test "Control permission reviewer keeps repeated manual and full-access requests idle" {
     for ([_]product_control.ApprovalMode{ .manual, .full_access }) |mode| {
         fake_core.reset();
@@ -631,8 +677,13 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         var input = productControlTaskInput();
         input.approval_mode = mode;
         const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const created = control.testTask(task_id).?.durable.recent_order;
+        try std.testing.expect(created > 0);
         const run_id = try runPreparedTask(&control, task_id, .{ .text = "Inspect two local operations" });
+        const sent = control.testTask(task_id).?.durable.recent_order;
+        try std.testing.expect(sent > created);
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"1\"");
+        try std.testing.expect(control.testTask(task_id).?.durable.recent_order > sent);
         try control.respondUi(task_id, run_id, 1, .{ .permission = .allow_once });
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"2\"");
         var snapshot: [64 * 1024]u8 = undefined;
@@ -640,7 +691,11 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         try std.testing.expect(std.mem.indexOf(u8, json, "\"permissionReviewState\":\"idle\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"permissionReviewState\":\"needs_user\"") == null);
         try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+        const wait_order = control.testTask(task_id).?.durable.recent_order;
+        control.syncLifecycle();
+        try std.testing.expectEqual(wait_order, control.testTask(task_id).?.durable.recent_order);
         try control.respondUi(task_id, run_id, 2, .{ .permission = .deny_once });
+        try std.testing.expectEqual(wait_order, control.testTask(task_id).?.durable.recent_order);
         fake_core.releaseControlled();
         try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
         const task = control.testTask(task_id).?;
@@ -802,8 +857,10 @@ test "Control permission reviewer commits once-only decisions and projects audit
         input.approval_mode = .auto_review;
         const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
         _ = try runPreparedTask(&control, task_id, .{ .text = "Perform the bounded operation without disclosing fixture-secret" });
+        const sent = control.testTask(task_id).?.durable.recent_order;
         try transport.awaitEntered(&control);
         try waitControlSnapshot(&control, "\"permissionReviewState\":\"reviewing\"");
+        try std.testing.expectEqual(sent, control.testTask(task_id).?.durable.recent_order);
         const reviewing_signals = control.task_runtime.workspaceSignals(control.testTask(task_id).?.durable.workspace_id);
         try std.testing.expectEqual(@as(u32, 1), reviewing_signals.running);
         try std.testing.expectEqual(@as(u32, 0), reviewing_signals.attention);
@@ -812,11 +869,13 @@ test "Control permission reviewer commits once-only decisions and projects audit
         if (index < 2) {
             try waitControlSnapshot(&control, "\"answeredBy\":\"reviewer\"");
             const task = control.testTask(task_id).?;
+            try std.testing.expectEqual(sent, task.durable.recent_order);
             try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
             try std.testing.expectEqualStrings(if (index == 0) "allowed_once" else "denied", @tagName(task.durable.ui_history[0].?.state));
             try std.testing.expect(persistence.commits > before);
         } else {
             try waitControlSnapshot(&control, "\"permissionReviewState\":\"needs_user\"");
+            try std.testing.expect(control.testTask(task_id).?.durable.recent_order > sent);
             const manual_signals = control.task_runtime.workspaceSignals(control.testTask(task_id).?.durable.workspace_id);
             const cause = control.testTask(task_id).?.runtime.permission_review.cause;
             try std.testing.expectEqual(@as(@TypeOf(cause), switch (index) {
@@ -899,7 +958,9 @@ test "queued input skips permission review and keeps the request available for t
     const scenario = try ReviewScenario.initConfigured(configuration, 2, .ui_wait, false);
     defer scenario.deinit();
     const task = scenario.control.testTask(scenario.task_id).?;
+    const order_before = task.durable.recent_order;
     const result = try scenario.control.sendInput("follow-up", scenario.task_id, .{ .text = "wait for my answer" });
+    try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, findSubmission(task, "follow-up").?.state);
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
@@ -7359,7 +7420,9 @@ test "Task model selection during a Run persists intent for the next explicit ad
     try expectFakeSessionModel(0, "fixture-model-2");
     try std.testing.expectEqual(epoch, task.durable.binding_epoch);
     try std.testing.expectEqual(profile, task.durable.permission_profile);
+    const order_before = task.durable.recent_order;
     _ = try product_control.TestSupport.retryTaskSessionClose(&workbench, id);
+    try std.testing.expectEqual(order_before, task.durable.recent_order);
     var detached = false;
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
@@ -8786,7 +8849,9 @@ test "Product Control manual compact uses the active operation lane and appends 
     // for every lease. Compact when the Task offers it, as a user would.
     const compact_offered = "\"compactBlocker\":null";
     try waitControlSnapshot(&workbench, compact_offered);
+    const before_compact = workbench.testTask(task_id).?.durable.recent_order;
     _ = try workbench.compactTaskAtBinding(task_id, 1);
+    try std.testing.expectEqual(before_compact, workbench.testTask(task_id).?.durable.recent_order);
     clock_ms += 37;
     try waitControlSnapshot(&workbench, "\"phase\":\"compacted\"");
     try waitControlSnapshot(&workbench, compact_offered);
@@ -9152,7 +9217,9 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try installControlExecution(&workbench);
     const blocker_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
     const target_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const order_before = workbench.testTask(target_id).?.durable.recent_order;
     try workbench.renameTask(target_id, "queued cancellation target");
+    try std.testing.expectEqual(order_before, workbench.testTask(target_id).?.durable.recent_order);
     fake_core.setSessionPlan(.controlled);
     _ = try runPreparedTask(&workbench, blocker_id, .{ .text = "occupy the worker" });
     try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
@@ -9160,7 +9227,9 @@ test "Product Control coverage saves queued Run cancellation before and after th
     const task = workbench.testTask(target_id).?;
     const run = task_state.findRun(task.durable.runs, run_id).?;
     persistence.watch(&workbench, target_id, run_id, false);
+    const queued_order = task.durable.recent_order;
     try workbench.cancel(target_id, run_id);
+    try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try persistence.expect(0, "running", .pending);
     try std.testing.expect(run.terminal_observed);
     try std.testing.expect(!run.event_stream_finalized);
@@ -9172,6 +9241,7 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try workbench.drainAgentEvents();
     try std.testing.expect(persistence.count > commits_after_cancel);
     try persistence.expect(persistence.count - 1, "cancelled", .excluded);
+    try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try std.testing.expect(run.event_stream_finalized);
     const commits_after_drain = persistence.count;
     try workbench.drainAgentEvents();
@@ -12881,7 +12951,9 @@ test "an approval mode change across the full access boundary keeps queued input
             try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
             continue;
         }
+        const order_before = task.durable.recent_order;
         const accepted = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-batch");
+        try std.testing.expect(task.durable.recent_order > order_before);
         try std.testing.expectEqual(.accepted, accepted.outcome);
         try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
         try std.testing.expect(source.additional_inputs[0].?.retried_as != null);
@@ -13192,7 +13264,9 @@ test "Task message acceptance synchronously submits ready text without duplicati
     fake_core.adopt_input_before_receipt = true;
     const task = scenario.control.testTask(scenario.task_id).?;
     const run_id = task.runtime.active_run_id;
+    const order_before = task.durable.recent_order;
     const accepted = try scenario.control.sendInput("accepted-ready", scenario.task_id, .{ .text = "new constraint fixture-secret" });
+    try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try std.testing.expect(accepted.reason == null);
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);

@@ -6376,6 +6376,10 @@ pub const Runtime = struct {
     }
 
     fn syncPermissionReviews(self: *Runtime) void {
+        defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
+            self.commitTaskStateNoFail();
+            self.bumpRevision();
+        };
         for (&self.permission_jobs) |*slot| {
             const job = slot.* orelse continue;
             if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
