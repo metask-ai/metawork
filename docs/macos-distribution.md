@@ -97,7 +97,7 @@ xcrun notarytool store-credentials "metawork-notary" \
 
 ## 正式 DMG
 
-签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
+签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。制镜前检查 Finder 中是否仍挂载名为 `MetaWork` 的旧安装卷；如有，先退出卷中正在使用的应用并正常推出旧卷。fork.7 在两个卷同名时可能报告排版成功，却将图标留在自动排列位置。排查时用 `hdiutil info` 确认已挂载的镜像，再以最终只读卷的 `Iloc` 记录验证。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
 
 ```bash
 set -e
