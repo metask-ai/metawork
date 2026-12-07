@@ -1452,6 +1452,55 @@ test("project and recent rows consume the Host navigation signal", () => {
   }
 });
 
+function runningTaskLists() {
+  const tasks = ["1", "2", "3", "4"].map((id) => ({
+    id,
+    workspaceId: "1",
+    title: `Task ${id}`,
+    recentOrder: id,
+    currentRunPhase: "running",
+    signal: "running",
+  }));
+  const workspaces = [
+    { id: "1", kind: "manual", displayName: "Project", recentOrder: "1" },
+  ];
+  function expectRows(expected, activeTaskId = null) {
+    const markup = renderTaskList(tasks, { workspaces, activeTaskId });
+    const ids = [...markup.matchAll(/data-task-id="(\d+)"/g)].map((m) => m[1]);
+    assert.deepEqual(ids, [...expected, ...expected]);
+  }
+  return { tasks, expectRows };
+}
+
+test("stopping one of four running tasks preserves both lists", () => {
+  const { tasks, expectRows } = runningTaskLists();
+  expectRows(["4", "3", "2", "1"]);
+  tasks[2].currentRunPhase = "stopping";
+  expectRows(["4", "3", "2", "1"]);
+  Object.assign(tasks[2], { currentRunPhase: null, signal: null });
+  expectRows(["4", "3", "2", "1"]);
+});
+
+test("new results and manual waits lead both lists and viewing preserves order", () => {
+  const { tasks, expectRows } = runningTaskLists();
+  Object.assign(tasks[0], {
+    currentRunPhase: null,
+    signal: null,
+    unreadCompletionRunId: "9",
+    recentOrder: "5",
+  });
+  expectRows(["1", "4", "3", "2"]);
+  tasks[0].unreadCompletionRunId = null;
+  expectRows(["1", "4", "3", "2"], "1");
+
+  Object.assign(tasks[1], {
+    currentRunPhase: "waiting_ui",
+    signal: "attention",
+    recentOrder: "6",
+  });
+  expectRows(["2", "1", "4", "3"], "1");
+});
+
 test("Manual projects repeat their tasks while automatic tasks stay global", () => {
   const task = (id, workspaceId, overrides = {}) => ({
     id,
@@ -1537,7 +1586,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   );
   assert.deepEqual(
     [...alpha.matchAll(/data-task-id="([^"]+)"/g)].map((match) => match[1]),
-    ["2", "3", "6", "4"],
+    ["6", "4", "3", "2"],
   );
   assert.ok(
     projects.indexOf('data-workspace-id="beta"') <

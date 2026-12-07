@@ -412,7 +412,7 @@ STDIO 安全诊断区分未找到程序、权限拒绝、格式无效、其他�
 
 全局 Task 列表以“最近 / Recent”为标题，保留所有可见任务，每个 Task 在该列表中只出现一次；其上方展示“项目”区域，canonical snapshot 中 `projectEntry` 为真的 Manual Workspace 使用自己的 identity 和目录名称提供项目入口，Task 以独立 `projectId` 分组。Automatic Workspace 不生成项目，包括用户调整了默认目录上级位置的情形。两处任务入口共享选择、状态、完成提醒和任务操作，不复制 Task 状态或因项目展示改变绑定。
 
-全局列表与每个项目内部共用同一排序：依次按需要处理、正在运行、排队、其他未归档的优先级排列，同一优先级内按 Task `recentOrder` 倒序；状态优先级不生成标题、分隔或独立栏目。项目之间按 Workspace `recentOrder` 倒序：
+全局列表和每个项目内部的未归档 Task 按 `recentOrder` 倒序排列，同值时按 Task id 的数值升序排列。新建 Task（含定时触发）、用户提交消息或重试时置顶，运行中插话或排队的消息以提交时刻为准。Run 正常完成、失败结束或出现需要用户处理的请求时也置顶。手动停止、回应当前请求、查看完成结果、改名、手动压缩、释放 Session 和其他状态变化均保留位置。项目之间按 Workspace `recentOrder` 倒序排列。
 
 ```text
 Projects
@@ -427,11 +427,10 @@ Recent
 - 列表不按状态拆分栏目，不显示 `Needs your attention / Running / Queued / Archived` 等状态标题；
 - “项目”区始终提供添加项目入口，即使尚无项目。添加失败在入口下方提示。目录摘要的编码字节超限时说明原因，并提示选择已登记的目录。仅有入口的 Manual Workspace 生成分组；目录标题使用文件夹图标与单行名称，文件夹图标和名称分别与上方能力导航的图标、文字对齐；完整安全路径放在 hover title 中，redacted 时不显示路径。项目内任务名称与文件夹名称左对齐，空项目提示沿用同一文字起点；任务行的点击区域、悬停与选中底色占满项目列表可用宽度，不随文字缩进。不在每个任务行重复目录说明；同名目录保留 canonical identity，可通过标题的路径区分；
 - 项目任务默认展开。点击目录标题或用 Enter / Space 激活标题可独立展开或收起该项目，标题通过 `aria-expanded` 提供可访问状态。按 Manual Workspace identity 将收起的项目保存在本机界面偏好中，重启后恢复。收起仅隐藏该项目的任务列表及空态提示，不改变当前 Task、工作面或全局“最近”列表。空项目展开时显示无任务说明；全局与项目列表固定隐藏归档任务，不提供归档显示开关；项目只有隐藏的归档任务时说明归档已隐藏，不误称项目没有任务；全局任务计数只计算唯一 Task，不因项目入口重复计数；
-- 当前排序优先级只决定行的位置，不在视觉上形成分组；排序规则后续变化不得重新引入状态栏目；
 - 任务标题使用扣除右侧状态与操作区后的可用宽度，超出时在可见区域末端淡出。悬停或键盘聚焦任务行片刻后，溢出标题在同一区域内横向滚动一次，离开后恢复末端淡出。开启减少动效时保留静态淡出；
 - Task 列表项显示任务名称，状态信号与“…”按钮共用行右侧的同一位置：默认显示状态信号，鼠标悬停任务行或操作按钮获得键盘焦点时依次显示归档图标和“…”；仅选中或点击任务行不保持操作按钮显示；“…”占据状态图标原位置，归档图标在其前方，不因显隐移动文字或图标。归档快捷按钮复用菜单的禁用条件与既有归档流程，不切换当前任务。操作图标统一为 14 px，默认使用低对比中性色，按钮自身保持透明，悬停或键盘聚焦时仅加深图标颜色，不绘制独立背景块。两个操作按钮均与任务选择按钮并列；点击“…”只打开同一份任务右键菜单，不切换任务或改变草稿；菜单以按钮定位，Escape 关闭后焦点回到按钮，Enter/Space 可操作。项目内和“最近”使用同一规则。不在名称下追加 Workspace、`Default / 默认`、模型或其他配置标签；同名 Task 仍保持原名称，由用户按需重命名，不用第二行元数据替代命名；
 - 运行中、排队、等待用户、失败和中断使用图标和颜色共同表达；可访问名称通过 `aria-label` 和 tooltip 提供，不在行内保留文字状态标签；
-- 后台 Task 产生待处理请求时必须取得最高排序优先级，并继续由行内图标表达；
+- 后台 Task 的请求转为人工处理时置顶一次，并显示行内等待图标。自动评审自行处理的请求保留位置；
 - 不能只用绿点、灰点区分状态。
 
 应用内容区统一禁用 WebView 默认浏览器右键菜单，包括正文、空白区域、输入框与覆盖层；文本选择、复制粘贴快捷键和产品提供的操作继续可用。项目、Task 与工作区文件的业务右键菜单保留指针及键盘操作，不因禁用浏览器菜单而被阻止。
@@ -554,7 +553,7 @@ Execution binding availability 是下一次 admission 的独立前置事实，�
 1. Host 从 有界的产品历史存储 恢复 Workspace/Task、消息、Run/tool/UI 决策、compact 历史、无 secret execution binding 与 checkpoint record；不得把当前默认配置静默写入历史 Task；
 2. 没有 live owner 的 non-terminal Run 或 compact 显示为 `Interrupted`，不显示 Running/Stopping，不自动重放输入、工具或 permission；
 3. 点击左栏 Task 始终只是导航。满足资格的 detached Task 使用普通 Composer，不显示恢复卡片、恢复按钮、专用 placeholder 或其他 capability continuity 提示；用户发送第一条新消息时，Renderer 才在同一次发送意图内提交现有 restore，并等待 Host snapshot 确认 attachment 后继续提交该条 Run；选择、reload 或 timeout 不会自动触发 restore；
-4. restore 只表现为该次普通发送的 preparing/busy 状态，期间禁用发送、compact 和重复提交，不显示 `Restoring conversation / 正在恢复对话`。左栏只更新该 Task 的运行状态图标与排序位置，不能创建恢复分组、伪造 Agent Run 或 Stop 按钮；
+4. restore 只表现为该次普通发送的 preparing/busy 状态，期间禁用发送、compact 和重复提交，不显示 `Restoring conversation / 正在恢复对话`。左栏按提交时刻排序，restore 期间只更新该 Task 的运行状态图标，不能创建恢复分组、伪造 Agent Run 或 Stop 按钮；
 5. restore 失败时保留可阅读历史、用户草稿与稳定原因，并显示准确、可执行的失败说明；Host 仍发布 `continuationRecoveryAvailable = true` 时，下一次普通发送重试同一前置流程，不建立专用 `Try again / 重试` 按钮。timeout 只触发 canonical snapshot resync，绝不重放 restore 或 Run；
 6. 成功后 Host 原子发布 attachment 与 `continuationAvailable = true`，Renderer 只在这一状态确认后提交一次 Run。`continuationAvailable`、`continuationUnavailableReason` 和 `continuationRecoveryAvailable` 是同一 continuation 模型；不得建立第二个 `recovery.state` 或由 Renderer 猜测资格；
 7. checkpoint、Task/Workspace/Execution identity、Agent Runtime 或 checkpoint store 任一恢复事实不满足时显示对应 unavailable 说明，不开放该历史 Conversation 的恢复发送。Workspace 是否因导航语义 `visible=false`、Skill catalog 是否 ready、MCP selection 是否可重建、Permission 是否仍有效、projection capacity 以及 Task persistence health 都不是 Product Task 的全局运行资格；这些可选能力缺失时 Host 可以发布成功但 degraded 的 attachment，普通 Text 立即可用，相关能力按各自现有显式流程恢复。Task store read/corrupt/write/outcome-unknown health 由 Host 发布，Renderer 只提示，不自行清空、修复、迁移或阻塞 mutation；

@@ -141,7 +141,7 @@ test("continuation is a Task reservation without a fabricated active Run phase",
   });
 });
 
-test("Task list stays flat while ordering action before recency", () => {
+test("Task list filters archives and orders every phase by recency", () => {
   const tasks = [
     task({ id: "recent-old", recentOrder: "9007199254740993" }),
     task({ id: "queued", currentRunPhase: "queued", recentOrder: "8" }),
@@ -164,12 +164,12 @@ test("Task list stays flat while ordering action before recency", () => {
   assert.deepEqual(
     ordered.map((item) => item.id),
     [
+      "recent-new",
+      "recent-old",
       "attention-new",
       "attention-old",
       "running",
       "queued",
-      "recent-new",
-      "recent-old",
     ],
   );
   assert.deepEqual(
@@ -178,10 +178,10 @@ test("Task list stays flat while ordering action before recency", () => {
   );
 });
 
-test("equal Task priority and recency use numeric identity instead of input order", () => {
+test("Tasks with equal recency use numeric identity instead of input order", () => {
   const tasks = [
     task({ id: "9007199254740994", recentOrder: "8" }),
-    task({ id: "12", recentOrder: "8" }),
+    task({ id: "12", recentOrder: "8", currentRunPhase: "running" }),
     task({ id: "2", recentOrder: "8" }),
   ];
   const expected = ["2", "12", "9007199254740994"];
@@ -213,9 +213,10 @@ test("automatic review is processing until the current request needs a user", ()
   assert.deepEqual(taskDisplayState(reviewing), { kind: "permission_review" });
   assert.deepEqual(
     orderedTasks([reviewing, working, manual]).map((item) => item.id),
-    ["manual", "working", "reviewing"],
+    ["working", "reviewing", "manual"],
   );
   reviewing.permissionReviewState = "needs_user";
+  reviewing.recentOrder = "12";
   assert.deepEqual(taskDisplayState(reviewing), {
     kind: "phase",
     value: "waiting_ui",
