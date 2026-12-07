@@ -232,7 +232,7 @@ pub const DownloadError = enum { none, stale_version, missing_download, invalid_
 pub const HeadResult = enum { accessible, unsupported, invalid_link, network, timeout };
 pub const InstallState = enum { idle, downloading, ready, launching, failed };
 pub const InstallError = enum { none, stale_version, network, timeout, verification_failed, storage, launch_failed, unavailable };
-pub const InstallResult = enum { ready, network, timeout, verification_failed, storage, unavailable };
+pub const InstallResult = enum { ready, cancelled, network, timeout, verification_failed, storage, unavailable };
 pub const CommandOutcome = enum { accepted, rejected, unavailable };
 
 pub fn headResult(status: u16) HeadResult {
@@ -437,9 +437,14 @@ pub const Runtime = struct {
         const pending = self.install orelse return;
         if (!self.available or pending.id != id) return;
         self.install = null;
+        if (result == .cancelled) {
+            self.install_state = .idle;
+            self.install_error = .none;
+            return;
+        }
         const current = self.latest(pending.version.text.slice());
         self.install_error = if (current == null) .stale_version else switch (result) {
-            .ready => .none,
+            .ready, .cancelled => .none,
             .network => .network,
             .timeout => .timeout,
             .verification_failed => .verification_failed,
@@ -861,6 +866,17 @@ test "updates offer in-app installation only on Windows with a provisioned key" 
     try installFixture(&macos);
     try std.testing.expect(!macos.view().installAvailable);
     try std.testing.expect(macos.beginInstall("0.2.10") == null);
+}
+
+test "updates return a cancelled installer download to idle without an error" {
+    var runtime = try windowsRuntime();
+    const pending = runtime.beginInstall("0.2.10").?;
+    runtime.completeInstall(pending.id, .cancelled);
+    try std.testing.expectEqual(InstallState.idle, runtime.view().installState);
+    try std.testing.expectEqual(InstallError.none, runtime.view().installError);
+    try std.testing.expect(runtime.view().installAvailable);
+    try std.testing.expect(runtime.beginLaunch("0.2.10") == null);
+    try std.testing.expect(runtime.beginInstall("0.2.10") != null);
 }
 
 test "updates prepare one installer for the confirmed version and launch it once" {

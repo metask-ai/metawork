@@ -466,7 +466,7 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 浏览器 manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`，与 macOS feed 共用；为空或 manifest 没有本目标条目时不提供应用内安装，只保留浏览器下载。
 
-`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。
+`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。`cancelInstall` 只取消同一版本的在途下载，取消后状态回到 `idle`，不报告错误，可再次准备。
 
 `restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。两端始终提供独立的「在浏览器下载」，没有可交接的目标或预检失败时，由用户点击打开固定下载网站。
 
