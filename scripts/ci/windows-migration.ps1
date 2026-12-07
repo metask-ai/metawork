@@ -240,6 +240,22 @@ foreach ($operation in @('Get-CimInstance Win32_Process -ErrorAction Stop','Star
         Run-Setup $new "/S /D=$root"
         Check-Installed $root $false
         Uninstall-New $root
+
+        Write-Host 'Missing uninstaller and unavailable Shell COM: preserve the old install, then retry with COM'
+        Install-Legacy $root
+        Remove-Item -LiteralPath "$root\unins000.exe"
+        $oldStartHash = (Get-FileHash -LiteralPath $flat).Hash
+        $oldDesktopHash = (Get-FileHash -LiteralPath $desktop).Hash
+        Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+        Check-Old $root
+        Check ((Get-ItemProperty -LiteralPath $inno).InstallLocation.TrimEnd('\') -eq $root) 'Legacy install location changed'
+        Check ((Get-FileHash -LiteralPath $flat).Hash -eq $oldStartHash) 'Legacy Start menu shortcut changed'
+        Check ((Get-FileHash -LiteralPath $desktop).Hash -eq $oldDesktopHash) 'Legacy desktop shortcut changed'
+        Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Cleanup began despite unavailable shortcut ownership'
+        Check (Select-String -LiteralPath "$env:LOCALAPPDATA\$id\migration.log" -SimpleMatch 'Cannot identify legacy shortcuts') 'Missing double-failure diagnostic'
+        Run-Setup $new "/S /D=$root"
+        Check-Installed $root $true
+        Uninstall-New $root
     } else {
         Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
         Check-Old $root

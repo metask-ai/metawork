@@ -82,4 +82,4 @@ for arch in arm64 x64; do
 done
 ```
 
-4. stable 发布后也读回 `manifest.json`，逐项核对两份 DMG 和两份 Inno EXE 的地址及可下载性。遇到旧缓存按响应的 `Cache-Control` 等待后再核对（现有浏览器清单为 `max-age=300, s-maxage=600`）。保留本次两个 feed 与旧清单的发布副本，任一对象上传失败时以同一批已验产物重试。发布私钥由创建者保管，CI 只验证构建和测试用签名。
+4. stable 发布后也读回 `manifest.json`，逐项核对两份 DMG 和两份 NSIS EXE 的地址及可下载性。遇到旧缓存按响应的 `Cache-Control` 等待后再核对（现有浏览器清单为 `max-age=300, s-maxage=600`）。保留本次两个 feed 与旧清单的发布副本，任一对象上传失败时以同一批已验产物重试。发布私钥由创建者保管，CI 只验证构建和测试用签名。

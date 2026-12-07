@@ -195,11 +195,17 @@ function Invoke-Migration {
     Assert-PlainPath $application
     New-Item -ItemType Directory -Path $application -Force | Out-Null
     if (Test-LegacyRunning $root $profile) { return 2 }
+    $uninstaller = Join-Path $root 'unins000.exe'
+    Assert-PlainPath $uninstaller
+    $hasUninstaller = $legacy -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)
     try {
         $links = Get-Shortcuts $exe
     } catch {
+        if (-not $hasUninstaller) {
+            throw 'Cannot identify legacy shortcuts without Shell COM or the Inno uninstaller. Restore either and retry.'
+        }
         Write-MigrationLog 'Shell COM unavailable; skipping legacy shortcut snapshot and repair.'
-        $links = @{ Desktop = $false; Pins = @(); Owned = @() }
+        $links = $null
         if (Test-Path -LiteralPath "$recovery\Pins") { Remove-Item -LiteralPath "$recovery\Pins" -Recurse -Force }
         if (Test-Path -LiteralPath $recovery) { Remove-ItemProperty -LiteralPath $recovery -Name Desktop -ErrorAction SilentlyContinue }
     }
@@ -214,13 +220,17 @@ function Invoke-Migration {
     }
     New-ItemProperty $recovery -Name LegacyRoot -Value $root -PropertyType String -Force | Out-Null
     New-ItemProperty $recovery -Name Phase -Value 'cleaning' -PropertyType String -Force | Out-Null
-    $uninstaller = Join-Path $root 'unins000.exe'
-    Assert-PlainPath $uninstaller
-    if ($legacy -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+    if ($hasUninstaller) {
+        Assert-PlainPath $uninstaller
         $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
         if ($signature.Status -eq 'Valid') {
             $p = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
             Write-MigrationLog "Inno process tree exited; initial exit code $($p.ExitCode)."
+            if ($null -eq $links -and $p.ExitCode -ne 0) {
+                throw 'Inno failed to clean up legacy shortcuts while Shell COM was unavailable.'
+            }
+        } elseif ($null -eq $links) {
+            throw 'Shell COM is unavailable and the Inno uninstaller signature is invalid. Restore either and retry.'
         } else {
             Write-MigrationLog 'Invalid legacy uninstaller signature; using registered payload cleanup.'
         }
