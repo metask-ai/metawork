@@ -452,7 +452,7 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 ### 2.8 版本提醒与下载交接
 
-Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。Application 在 macOS 分发构建驱动 SDK 更新引擎。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
+Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。本版 macOS 和 Windows 分发构建均通过浏览器清单检查版本。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
 
 浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
 
@@ -472,7 +472,9 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 #### 应用内安装（macOS）
 
-主实例取得 lease 后，SDK runner 从 macOS 分发配置初始化一次 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
+本版暂时关闭 SDK 更新引擎接入。macOS 正式版从 `manifest.json` 检查更新，发现新版时提醒用户，点击下载并通过预检后由系统浏览器打开当前架构的 DMG。
+
+重新启用引擎后，主实例取得 lease 时 SDK runner 才会从 macOS 分发配置初始化 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
 
 SDK 回调复制有界状态并唤醒主线程。Application 在主线程完成 Product 检查、排期和安装投影。发现更高版本后后台下载，取消后可手动重试。下载就绪后提示重启会中断运行中的任务。用户选择重启时，SDK 准备 helper，Application 收到退出请求后走正常关闭路径，helper 安装并重开；用户稍后正常退出时，runner 的 `finish` 交接就绪包并保持应用关闭。Application 在释放宿主资源前取消在途下载并 `join`。
 

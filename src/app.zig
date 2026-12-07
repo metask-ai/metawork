@@ -615,10 +615,9 @@ const App = struct {
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
                 .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
-                .sdk_updates = builtin.os.tag == .macos and product_identity.build_kind == .distribution and product_identity.automatic_update_checks,
                 .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
             };
-            self.updates.?.start(product_identity.automatic_update_checks);
+            startUpdateChecks(&self.updates.?);
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
             self.startInbox(control_storage, native_runtime.app_active);
@@ -648,6 +647,11 @@ const App = struct {
             self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
+        coordinator.sdk_updates = product_identity.sdk_updates;
+        coordinator.start(product_identity.automatic_update_checks);
     }
 
     fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
@@ -2114,6 +2118,10 @@ test "quitting closes Product Control before releasing the Account it reads" {
     // that just closed. Releasing Account first makes that a read of freed
     // memory, which fails Account's main-thread assertion.
     try std.testing.expect(!composition.closeAfterRunner(account_runtime));
+}
+
+pub fn testDistributionBrowserDownload() !void {
+    try update_coordinator.testDistributionBrowserDownload(App.startUpdateChecks);
 }
 
 test "MCP Application composition imports the startup owner" {

@@ -19,6 +19,9 @@ const ArtifactOption = enum {
     automation,
 };
 
+// Enable when macOS distributions publish a signed feed again.
+const enable_macos_sdk_updates = false;
+
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
         b.graph.io = windows_build_spawn.serialize(b.graph.io, b.allocator);
@@ -272,6 +275,16 @@ pub fn build(b: *std.Build) void {
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
     const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    const distribution_updates = b.createModule(.{
+        .root_source_file = b.path("tests/integration/distribution_updates.zig"),
+        .target = modules.app.resolved_target,
+        .optimize = modules.app.optimize,
+    });
+    distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
+    distribution_updates.addImport("metawork_app", modules.app);
+    distribution_updates.addImport("product_identity", existingImport(modules.app, "metawork_product_identity"));
+    b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
     if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const receipt_module = b.createModule(.{
             .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
@@ -1686,7 +1699,7 @@ fn wireAgentCore(
     const runner = existingImport(root_module, "runner");
     // The SDK runner configures the engine before App.start. Only the macOS
     // distribution gets installation authority, including when a test feed is selected.
-    if (target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
+    if (enable_macos_sdk_updates and target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
         const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
         const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
         const updates = b.fmt(
