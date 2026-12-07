@@ -4,6 +4,9 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Run-Setup($Exe, $Arguments, $Expected = 0) {
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
+    if ($process.ExitCode -ne $Expected) {
+        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
+    }
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
 }
 
@@ -40,6 +43,7 @@ New-Item -ItemType Directory $taskbar -Force | Out-Null
 
 function Install-Legacy($Root, $Tasks = 'desktopicon') {
     Run-Setup $old "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=`"$Tasks`" /DIR=`"$Root`""
+    $script:legacyHostHash = (Get-FileHash "$Root\bin\metawork.exe").Hash
     Check ((Get-ItemProperty -LiteralPath $inno).InstallLocation.TrimEnd('\') -eq $Root) 'Wrong legacy root'
 }
 function New-Pin($Root) {
@@ -53,7 +57,16 @@ function Check-Link($Path, $Root) {
     $item = $shell.Namespace((Split-Path $Path)).ParseName((Split-Path $Path -Leaf))
     Check ($item.ExtendedProperty('System.AppUserModel.ID') -eq $id) "Missing shortcut AUMID: $Path"
 }
+function Read-DataInventory {
+    (Get-ChildItem -LiteralPath $data -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($data.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+    }) -join "`n"
+}
+$dataInventory = Read-DataInventory
 function Check-Data {
+    if ($null -ne $dataInventory) {
+        Check ((Read-DataInventory) -ceq $dataInventory) 'User data inventory changed'
+    }
     Check ((Get-FileHash "$data\history-marker").Hash -eq $dataHash) 'User data changed'
 }
 function Check-Installed($Root, $WithDesktop, $WithPin = $false) {
@@ -87,7 +100,7 @@ function Uninstall-New($Root) {
 }
 function Check-Old($Root) {
     Check (Test-Path -LiteralPath $inno) 'Lost old registration on rejection'
-    Check (Test-Path -LiteralPath "$Root\bin\metawork.exe") 'Lost old binary on rejection'
+    Check ((Get-FileHash "$Root\bin\metawork.exe").Hash -eq $legacyHostHash) 'Legacy Host changed on rejection'
     Check (-not (Test-Path -LiteralPath $sdk)) 'Unexpected SDK registration on rejection'
     Check ($links.CreateShortcut($flat).TargetPath -eq "$Root\bin\metawork.exe") 'Lost legacy shortcut'
     Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\bin\metawork.exe" "%1"')) 'Lost legacy activation'
@@ -108,8 +121,9 @@ Install-Legacy $defaultRoot
 Run-Setup $new '/S'
 Check-Installed $defaultRoot $true
 $env:METAWORK_TEST_INSTALLED_ROOT = $defaultRoot
-zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all
-Check ($LASTEXITCODE -eq 0) 'Installed Host registry test failed'
+$report = zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all 2>&1 | Out-String
+Write-Host $report
+Check ($LASTEXITCODE -eq 0 -and $report -match '[1-9][0-9]*/[1-9][0-9]* tests passed') 'Installed Host registry test failed'
 Uninstall-New $defaultRoot
 
 $local = Get-Volume -DriveLetter $env:LOCALAPPDATA.Substring(0,1)
@@ -129,6 +143,9 @@ Install-Legacy $root
 New-Pin $root
 Run-Setup $new '/S' 1
 Check-Old $root
+# The running application can write its own SQLite database. Inspect the marker while
+# it is alive and capture the whole data tree again before migration.
+$dataInventory = $null
 $hostProcess = Start-Process "$root\bin\metawork.exe" -PassThru
 try {
     Start-Sleep -Seconds 4
@@ -139,6 +156,7 @@ try {
 } finally {
     if (-not $hostProcess.HasExited) { $hostProcess.Kill($true); $hostProcess.WaitForExit() }
 }
+$dataInventory = Read-DataInventory
 # A first launch may already have created the new profile on this disposable VM.
 if (Test-Path $newProfile) { Remove-Item -LiteralPath $newProfile -Recurse -Force }
 $profile = "$root\bin\metawork.exe.WebView2"
@@ -212,4 +230,19 @@ foreach ($operation in @('Get-CimInstance Win32_Process -ErrorAction Stop','Star
         Check-Old $root
     }
 }
+Write-Host 'Recover after Inno removed its registration but cleanup was interrupted'
+Install-Legacy $root '!desktopicon'
+New-Pin $root
+$call = '    Clear-LegacyRegistration $root $links'
+Check ($script.Contains($call)) 'Missing cleanup injection point'
+$script.Replace($call, '    throw "Injected interruption after Inno"') | Set-Content "$fixture\migration.ps1" -Encoding utf8
+& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+Check ($LASTEXITCODE -eq 0) 'Could not compile recovery fixture'
+Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
+Check (-not (Test-Path -LiteralPath $inno)) 'Expected Inno to have finished'
+Check ((Get-ItemProperty $recoveryKey).Phase -eq 'cleaning') 'Missing recoverable cleanup phase'
+Run-Setup $new "/S /D=$root"
+Check-Installed $root $false $true
+Uninstall-New $root
+
 if ($vhd) { Dismount-DiskImage -ImagePath $vhd }

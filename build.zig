@@ -130,6 +130,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{"single-instance registry resolves"},
     }));
+    installed_host.has_side_effects = true; // Reads the current user's real installation.
     const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
     installed_host_step.dependOn(&installed_host.step);
 
