@@ -44,7 +44,7 @@ npm run package:windows -- arm64 --signing none
 1. 构建所选架构的 ReleaseSafe Host 和 Renderer，检查 GUI subsystem、PE machine、automation isolation 和主包资源边界。SDK 生成安装镜像和单文件 NSIS 包，根启动器启动 `app\bin\metawork.exe`。
 2. 复核 `windows_nsis.zig` 在 MUI2 之后、页面及语言宏之前 include 项目 hooks，安装前后钩子仍在相应阶段，初始目录与 helper 接口仍适用。CI 编译正确位置，并要求两种错误位置触发编译错误。
 3. 复核 `createDesktopArtifact` 复用干净的预置 staging 并在其后枚举整个安装镜像。图标、rg 和许可证由脚本在 SDK 调用前放入既有相对路径。CI 对真实安装后的这四个文件逐字节比对源镜像，staging 另与仓库图标及锁定的目标包核对。
-4. 签名构建从 app.zon 派生临时 manifest 并加入 `installer.sign_command`。由同一 Certum EV 封装签署和验证 Host、SDK 启动器、卸载器及最终安装器。无签名构建直接使用 app.zon。产物使用既有架构文件名，输出字节数与 SHA-256。
+4. 打包脚本使用 `app.zon`，默认的 `--signing none` 向 SDK 传入 `--no-sign`。`--signing required` 使用清单中的 `installer.sign_command`，由同一 Certum EV 封装签署和验证 Host、SDK 启动器、卸载器及最终安装器。产物使用既有架构文件名，输出字节数与 SHA-256。
 
 安装包通过 Renderer 资源携带仓库根目录的 [MetaWork MIT 许可证](../LICENSE)。
 
@@ -53,6 +53,8 @@ npm run package:windows -- arm64 --signing none
 跨平台标签、CI 打包、正式产物上传和更新清单发布见[发布流程](release.md)。
 
 ## 签名边界
+
+在仓库根目录直接调用 `native package --target windows --installer` 时，省略 `--no-sign` 就会执行 `app.zon` 中的签名命令。
 
 普通 x64 或 ARM64 package 调用生成不读取签名身份的本地未签名安装器。正式签名构建必须显式要求 signing，并通过环境传入当前证书的精确 SHA-1 thumbprint；两个架构共用同一套 Authenticode、WebView2 原厂签名验证和 SDK SignTool 流程：
 
