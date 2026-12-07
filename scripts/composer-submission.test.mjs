@@ -1240,39 +1240,69 @@ test("an unavailable composer Skill scope shows no failure and rereads when its 
   assert.equal(screen.queryByText(/Could not read Skills/), null);
 });
 
-test("directory picker expands recent registrations and searches the full path", async (ctx) => {
+test("directory picker lists, expands and searches only the sidebar projects in sidebar order", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { newTask: true });
   for (let id = 2; id <= 14; id++)
     f.snapshot.workspaces.push({
       ...f.snapshot.workspaces[0],
       id: String(id),
       recentOrder: String(id),
-      displayName: "Directory " + id,
+      displayName: "Project " + id,
       canonicalRoot: "/projects/path-" + id,
-      projectEntry: false,
     });
+  f.snapshot.workspaces.push(
+    {
+      ...f.snapshot.workspaces[0],
+      id: "15",
+      recentOrder: "15",
+      displayName: "Removed project",
+      canonicalRoot: "/projects/path-2-removed",
+      projectEntry: false,
+    },
+    {
+      ...f.snapshot.workspaces[0],
+      id: "16",
+      recentOrder: "8",
+      displayName: "Registered directory",
+      canonicalRoot: "/projects/path-2-registered",
+      projectEntry: false,
+    },
+  );
   await f.publish();
   const user = userEvent.setup({ document });
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".task-project-heading").length, 14),
+  );
+  const sidebarProjects = Array.from(
+    document.querySelectorAll(".task-project-heading"),
+    (heading) => heading.textContent,
+  );
+  const choices = () =>
+    within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map(
+        (option) =>
+          option.querySelector(".selection-menu-item-copy").textContent,
+      );
+  const footer = ["Open local folder", "No working directory"];
   const picker = screen.getByRole("combobox", {
     name: "Choose working directory",
   });
   await user.click(picker);
-  assert.ok(await screen.findByRole("option", { name: "Directory 14" }));
-  assert.ok(
-    !screen.queryByRole("option", { name: "Directory 2", exact: true }),
-  );
+  await screen.findByRole("listbox");
+  assert.deepEqual(choices(), [...sidebarProjects.slice(0, 8), ...footer]);
   await user.click(
     screen.getByRole("button", { name: "Show all directories" }),
   );
-  assert.ok(
-    await screen.findByRole("option", { name: "Directory 2", exact: true }),
+  await waitFor(() =>
+    assert.deepEqual(choices(), [...sidebarProjects, ...footer]),
   );
   await user.type(screen.getByLabelText("Search directories"), "path-2");
-  assert.ok(!screen.queryByRole("option", { name: "Directory 14" }));
+  await waitFor(() => assert.deepEqual(choices(), ["Project 2", ...footer]));
   await user.click(
-    screen.getByRole("option", { name: "Directory 2", exact: true }),
+    screen.getByRole("option", { name: "Project 2", exact: true }),
   );
-  assert.equal(picker.textContent, "Directory 2");
+  assert.equal(picker.textContent, "Project 2");
 });
 
 test("App old creation rejection cannot unlock a newer pending creation", async (ctx) => {
@@ -3287,8 +3317,17 @@ test("a working directory opened outside the project list becomes a project only
   assert.equal(picker.title, directory.canonicalRoot);
   await user.click(picker);
   await screen.findByRole("option", { name: project.displayName, exact: true });
-  assert.ok(screen.getByRole("option", { name: directory.displayName }));
+  assert.deepEqual(
+    within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map(
+        (option) =>
+          option.querySelector(".selection-menu-item-copy").textContent,
+      ),
+    [project.displayName, "Open local folder", "No working directory"],
+  );
   await user.keyboard("{Escape}");
+  assert.equal(picker.textContent, directory.displayName);
   assert.equal(fixture.textarea.value, "Work for P in C");
   assert.equal(screen.queryByRole("combobox", { name: "Project" }), null);
   assert.equal(screen.queryByText("No project", { exact: true }), null);
@@ -3327,6 +3366,18 @@ test("a working directory opened outside the project list becomes a project only
   assert.equal(created.workspaceId, "2");
   assert.equal(created.projectId, "2");
   await fixture.settle();
+  await user.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await user.click(
+    screen.getByRole("combobox", { name: "Choose working directory" }),
+  );
+  assert.ok(
+    await screen.findByRole("option", {
+      name: directory.displayName,
+      exact: true,
+    }),
+  );
 });
 
 test("returning to a project draft consumes the original pending creation", async (ctx) => {

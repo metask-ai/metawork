@@ -4862,6 +4862,52 @@ test("a saved Workspace can be selected directly without opening the folder pick
   assert.equal(screen.queryByText("Directory unavailable"), null);
 });
 
+test("Workspace menu keeps each folder icon and name in one row", async () => {
+  renderComposer({
+    workspaceEditable: true,
+    workspaceOptions: [
+      { id: "automatic", label: "Default", authorization: "available" },
+      { id: "saved", label: "/repo/saved", authorization: "available" },
+    ],
+    selectedWorkspaceOptionId: "automatic",
+  });
+  await userEvent
+    .setup()
+    .click(screen.getByRole("combobox", { name: "Choose working directory" }));
+  const options = await screen.findAllByRole("option");
+  assert.deepEqual(
+    options.map((option) => {
+      const row = option.querySelector(
+        ".selection-menu-item-copy > .selection-menu-item-label",
+      );
+      const [leading, name, ...rest] = row.children;
+      assert.equal(rest.length, 0);
+      assert.ok(leading.matches(".selection-menu-item-leading"));
+      assert.equal(leading.children.length, 1);
+      assert.equal(leading.firstElementChild.tagName, "svg");
+      assert.equal(name.tagName, "SPAN");
+      return name.textContent;
+    }),
+    ["/repo/saved", "Open local folder", "Default"],
+  );
+  const stylesheet = readFileSync(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    stylesheet,
+    /\.selection-menu-item-copy > \.selection-menu-item-label\s*\{[^}]*display: flex;[^}]*align-items: center;/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-menu \.selection-menu-item-label\s*\{[^}]*gap: 8px;/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-menu \.selection-menu-item-leading svg\s*\{[^}]*width: 16px;[^}]*height: 16px;/su,
+  );
+});
+
 for (const accessRequired of [false, true]) {
   test(`Workspace menu opens the native folder picker without changing the draft selection; accessRequired=${accessRequired}`, async () => {
     const user = userEvent.setup();

@@ -132,16 +132,20 @@ export function WorkspaceContextSelector({
                       <Icon name="check" />
                     </Combobox.ItemIndicator>
                     <span className="selection-menu-item-copy">
-                      <Icon
-                        name={
-                          item.id === openLocalFolder
-                            ? "folder-open"
-                            : item.id === automaticWorkspaceOptionId
-                              ? "folder-x"
-                              : "workspace"
-                        }
-                      />
-                      {item.label}
+                      <span className="selection-menu-item-label">
+                        <span className="selection-menu-item-leading">
+                          <Icon
+                            name={
+                              item.id === openLocalFolder
+                                ? "folder-open"
+                                : item.id === automaticWorkspaceOptionId
+                                  ? "folder-x"
+                                  : "workspace"
+                            }
+                          />
+                        </span>
+                        <span>{item.label}</span>
+                      </span>
                     </span>
                     {item.authorization === "removing" &&
                       t("workspace.removing_short")}
