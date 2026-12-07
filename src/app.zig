@@ -1023,6 +1023,7 @@ const App = struct {
                     self.last_auto_reload_ns = null;
                     runtime.reloadWindows(self.app()) catch |err| {
                         if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
+                        self.promptRecovery(runtime);
                         return;
                     };
                     self.recovery_pending = false;
@@ -2981,7 +2982,7 @@ test "SDK consumption WebView recovery owns the interval, delayed prompt and use
     }
 }
 
-test "SDK consumption WebView recovery re-prompts once the dialog it cancelled settles" {
+test "SDK consumption WebView recovery re-prompts once a busy dialog settles" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const harness = try native_sdk.TestHarness().create(allocator, .{});
@@ -3033,6 +3034,26 @@ test "SDK consumption WebView recovery re-prompts once the dialog it cancelled s
     try std.testing.expect(host.recovery_pending and host.recovery_deferred == null);
     try std.testing.expectEqual(1, runtime.pendingDialogCount());
     try std.testing.expect(harness.null_platform.findPresentedDialog(reprompted) != null);
+
+    // Reload is chosen but fails at once. The choice is still being
+    // delivered, so the prompt waits as busy until the next wake.
+    try harness.null_platform.finishDialog(reprompted, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.last_auto_reload_ns == null);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expect(host.recovery_deferred != null and host.recovery_deferred.? == .busy);
+    try std.testing.expectEqual(0, runtime.pendingDialogCount());
+    wakes = 0;
+    while (harness.null_platform.takeWake()) |event| {
+        wakes += 1;
+        try runtime.dispatchPlatformEvent(app, event);
+    }
+    try std.testing.expect(wakes != 0);
+    try std.testing.expect(host.recovery_dialog != null);
+    const after_reload = host.recovery_dialog.?;
+    try std.testing.expect(after_reload != reprompted);
+    try std.testing.expect(host.recovery_pending and host.recovery_deferred == null);
+    try std.testing.expect(harness.null_platform.findPresentedDialog(after_reload) != null);
 }
 
 test "SDK consumption WebView loss revokes the connected generation once" {
