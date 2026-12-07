@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -13,12 +15,12 @@ import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 
 import {
+  buildWindowsInstaller,
   defaultWindowsTimestampUrl,
   parseWindowsPackageArguments,
   readPortableExecutableMachine,
   readPortableExecutableSubsystem,
   resolveWindowsSignTool,
-  signedWindowsManifest,
   stageWindowsTrayIcon,
   stageWindowsWindowIcon,
   verifyWindowsInstaller,
@@ -129,12 +131,37 @@ test("Windows packaging stages the canonical window icon at its runtime path", (
   }
 });
 
-test("the signed Windows manifest derives only the signing command", () => {
-  const base = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
-  const signed = signedWindowsManifest(base);
-  assert.equal(signed.replace(/^.*\.sign_command = .*\n/mu, ""), base);
-  assert.match(signed, /node scripts\/sign-windows-file\.mjs %1/u);
-  assert.throws(() => signedWindowsManifest(signed), /unsigned installer/u);
+test("Windows installer uses app.zon directly and skips signing only in unsigned mode", async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-windows-installer-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "app.zon");
+  copyFileSync(new URL("../app.zon", import.meta.url), manifest);
+  assert.ok(
+    readFileSync(manifest, "utf8").includes(
+      '.sign_command = "node scripts/sign-windows-file.mjs %1"',
+    ),
+  );
+  for (const [argv, skipSigning] of [
+    [[], true],
+    [["--signing", "none"], true],
+    [["--signing", "required"], false],
+  ]) {
+    const run = t.mock.fn((_node, args, { cwd }) => {
+      assert.deepEqual(readdirSync(cwd), ["app.zon"]);
+      assert.equal(args[args.indexOf("--manifest") + 1], manifest);
+      assert.equal(args.includes("--no-sign"), skipSigning);
+    });
+    await buildWindowsInstaller(
+      root,
+      {
+        signing: parseWindowsPackageArguments(argv).signing,
+        runtimeStagePath: path.join(root, "stage"),
+        releaseExecutablePath: path.join(root, "bin", "metawork.exe"),
+      },
+      run,
+    );
+    assert.equal(run.mock.callCount(), 1);
+  }
 });
 
 test("signed packaging is explicit and fail closed", () => {
