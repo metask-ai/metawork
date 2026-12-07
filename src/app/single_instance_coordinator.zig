@@ -75,7 +75,7 @@ pub const Target = struct {
         const bundle = switch (builtin.os.tag) {
             .macos => try bundleUnder(root, pathname),
             .windows => blk: {
-                const expected = try std.fmt.bufPrint(&buffer, "{s}\\bin\\metawork.exe", .{root});
+                const expected = try std.fmt.bufPrint(&buffer, "{s}\\app\\bin\\metawork.exe", .{root});
                 if (!std.ascii.eqlIgnoreCase(pathname, expected)) return error.InvalidTarget;
                 break :blk "";
             },
@@ -803,9 +803,9 @@ test "single-instance installation rechecks the file and bundle the user confirm
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const mac = builtin.os.tag == .macos;
-    const directory = if (mac) "MetaWork.app/Contents/MacOS" else "bin";
+    const directory = if (mac) "MetaWork.app/Contents/MacOS" else "app/bin";
     try tmp.dir.createDirPath(io, directory);
-    const name = if (mac) "MetaWork.app/Contents/MacOS/metawork" else "bin/metawork.exe";
+    const name = if (mac) "MetaWork.app/Contents/MacOS/metawork" else "app/bin/metawork.exe";
     const file = try tmp.dir.createFile(io, name, .{ .permissions = if (mac) .fromMode(0o700) else .default_file });
     file.close(io);
     const plist = "MetaWork.app/Contents/Info.plist";
@@ -833,5 +833,22 @@ test "single-instance installation rechecks the file and bundle the user confirm
         try std.testing.expectError(error.InvalidTarget, Target.inspectUnder(io, install, linked));
         try tmp.dir.writeFile(io, .{ .sub_path = plist, .data = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>other.app</string></dict></plist>" });
         try std.testing.expectError(error.InvalidTarget, Target.inspectUnder(io, root, path));
+    }
+}
+
+test "single-instance registry resolves the installed Windows Host" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const root = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_TEST_INSTALLED_ROOT") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(root);
+    const host = try std.fs.path.join(std.testing.allocator, &.{ root, "app", "bin", "metawork.exe" });
+    defer std.testing.allocator.free(host);
+    _ = try Target.inspect(std.testing.io, host);
+    for ([_][]const u8{ "metawork.exe", "bin\\metawork.exe" }) |relative| {
+        const other = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
+        defer std.testing.allocator.free(other);
+        try std.testing.expectError(error.InvalidTarget, Target.inspect(std.testing.io, other));
     }
 }

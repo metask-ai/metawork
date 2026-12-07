@@ -125,6 +125,14 @@ pub fn build(b: *std.Build) void {
         log_step.dependOn(check);
         artifacts.tests.step.dependOn(check);
     }
+    const installed_host = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-installed-host",
+        .root_module = test_modules.app,
+        .filters = &.{"single-instance registry resolves"},
+    }));
+    const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
+    installed_host_step.dependOn(&installed_host.step);
+
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
