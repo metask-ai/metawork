@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -8,7 +8,6 @@ import {
   rmSync,
   statSync,
   renameSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -441,17 +440,35 @@ async function verifyWindowsSignature(configuration, filePath, label) {
   });
 }
 
-export function signedWindowsManifest(source) {
-  const section = /^( *)\.installer = \.\{$/gmu;
-  if (
-    [...source.matchAll(section)].length !== 1 ||
-    /\.sign_command\s*=/u.test(source)
-  ) {
-    throw new Error("Expected one unsigned installer section in app.zon");
-  }
-  return source.replace(
-    section,
-    '$&\n$1    .sign_command = "node scripts/sign-windows-file.mjs %1",',
+export function buildWindowsInstaller(
+  root,
+  { signing, runtimeStagePath, releaseExecutablePath },
+  run = runChild,
+) {
+  return run(
+    process.execPath,
+    [
+      nativeCli,
+      "package",
+      "--target",
+      "windows",
+      "--installer",
+      "--manifest",
+      path.join(root, "app.zon"),
+      ...(signing === "required" ? [] : ["--no-sign"]),
+      "--output",
+      runtimeStagePath,
+      "--binary",
+      releaseExecutablePath,
+      "--optimize",
+      "ReleaseSafe",
+      "--assets",
+      path.join(root, "frontend", "dist"),
+      ...(process.env.METAWORK_MAKENSIS
+        ? ["--makensis", process.env.METAWORK_MAKENSIS]
+        : []),
+    ],
+    { cwd: root, label: "Native SDK Windows installer", timeoutMs: null },
   );
 }
 
@@ -499,47 +516,11 @@ async function packageWindows() {
   const bin = path.join(distribution.runtimeStagePath, "bin");
   await stageAgentCoreRuntimeAssets(bundle, bin);
 
-  const manifestPath = path.join(repositoryRoot, "app.zon");
-  const signedPath = path.join(repositoryRoot, `.windows-${randomUUID()}.zon`);
-  if (signing) {
-    writeFileSync(
-      signedPath,
-      signedWindowsManifest(readFileSync(manifestPath, "utf8")),
-      { flag: "wx" },
-    );
-  }
-  try {
-    await runChild(
-      process.execPath,
-      [
-        nativeCli,
-        "package",
-        "--target",
-        "windows",
-        "--installer",
-        "--manifest",
-        signing ? signedPath : manifestPath,
-        "--output",
-        distribution.runtimeStagePath,
-        "--binary",
-        releaseExecutablePath,
-        "--optimize",
-        "ReleaseSafe",
-        "--assets",
-        path.join(repositoryRoot, "frontend", "dist"),
-        ...(process.env.METAWORK_MAKENSIS
-          ? ["--makensis", process.env.METAWORK_MAKENSIS]
-          : []),
-      ],
-      {
-        cwd: repositoryRoot,
-        label: "Native SDK Windows installer",
-        timeoutMs: null,
-      },
-    );
-  } finally {
-    if (signing) rmSync(signedPath, { force: true });
-  }
+  await buildWindowsInstaller(repositoryRoot, {
+    signing: options.signing,
+    runtimeStagePath: distribution.runtimeStagePath,
+    releaseExecutablePath,
+  });
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
   await verifyAgentCoreRuntimeAssets(bundle, bin);
   verifyMainPackageStage(distribution.runtimeStagePath);

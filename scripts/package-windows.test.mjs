@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,7 +20,6 @@ import {
   readPortableExecutableMachine,
   readPortableExecutableSubsystem,
   resolveWindowsSignTool,
-  signedWindowsManifest,
   stageWindowsTrayIcon,
   stageWindowsWindowIcon,
   verifyWindowsInstaller,
@@ -129,12 +130,29 @@ test("Windows packaging stages the canonical window icon at its runtime path", (
   }
 });
 
-test("the signed Windows manifest derives only the signing command", () => {
-  const base = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
-  const signed = signedWindowsManifest(base);
-  assert.equal(signed.replace(/^.*\.sign_command = .*\n/mu, ""), base);
-  assert.match(signed, /node scripts\/sign-windows-file\.mjs %1/u);
-  assert.throws(() => signedWindowsManifest(signed), /unsigned installer/u);
+test("Windows installer uses app.zon directly and skips signing only in unsigned mode", (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-windows-installer-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "app.zon");
+  copyFileSync(new URL("../app.zon", import.meta.url), manifest);
+  assert.ok(
+    readFileSync(manifest, "utf8").includes(
+      '.sign_command = "node scripts/sign-windows-file.mjs %1"',
+    ),
+  );
+  // Deny writes throughout SDK invocation setup so even a manifest that would
+  // be deleted before the SDK runs fails the test at its destination path.
+  execFileSync(
+    process.execPath,
+    [
+      "--permission",
+      "--allow-fs-read=*",
+      fileURLToPath(
+        new URL("./test-support/windows-installer.mjs", import.meta.url),
+      ),
+    ],
+    { cwd: root },
+  );
 });
 
 test("signed packaging is explicit and fail closed", () => {

@@ -24,6 +24,7 @@
         .allow_change_directory = true,
         .desktop_shortcut = false,
         .languages = .{ "en-US", "zh-CN" },
+        .sign_command = "node scripts/sign-windows-file.mjs %1",
         .hooks = "packaging/windows/migration.nsh",
     },
     .permissions = .{ "window", "notifications" },
