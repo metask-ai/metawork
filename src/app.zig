@@ -214,6 +214,8 @@ const App = struct {
     mcp_candidate_turn: bool = false,
     log_deadline: ?std.Io.Clock.Timestamp = null,
     exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
+    last_auto_reload_ns: ?u64 = null,
+    recovery_pending: bool = false,
     window_logged: bool = false,
     exit_logged: bool = false,
     single_instance: ?*app_single_instance.Coordinator = null,
@@ -250,6 +252,7 @@ const App = struct {
             }),
             .source_fn = source,
             .start_fn = start,
+            .handles_webview_process_gone = true,
             .event_fn = event,
             .stop_fn = stop,
         };
@@ -902,6 +905,45 @@ const App = struct {
         return false;
     }
 
+    fn webViewGone(self: *App, runtime: *native_sdk.Runtime, gone: native_sdk.platform.WebViewProcessGoneEvent) void {
+        if (gone.window_id != app_window.main_window_id or !std.mem.eql(u8, gone.label, "main")) return;
+        if (self.dispatcher) |dispatcher| {
+            if (dispatcher.connectedWindow() == gone.window_id) dispatcher.breakConnection();
+        }
+        const elapsed: ?u64 = if (self.last_auto_reload_ns) |last| gone.timestamp_ns -| last else null;
+        const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
+        var failure: ?anyerror = null;
+        if (attempt) {
+            self.last_auto_reload_ns = gone.timestamp_ns;
+            runtime.reloadWindows(self.app()) catch |err| {
+                failure = err;
+            };
+        }
+        self.recovery_pending = !attempt or failure != null;
+        const decision: enum { reload_requested, gave_up, reload_failed } = if (!attempt) .gave_up else if (failure != null) .reload_failed else .reload_requested;
+        if (logging.sink()) |sink| sink.record(if (self.recovery_pending) .@"error" else .warn, .@"app.webview_process_gone", .{
+            .window_id = gone.window_id,
+            .process = gone.process,
+            .reason = gone.reason,
+            .platform_code = gone.platform_code,
+            .since_last_auto_ms = if (elapsed) |ns| @as(?u64, ns / std.time.ns_per_ms) else null,
+            .decision = decision,
+            .@"error" = failure,
+            .origin = if (failure) |err| reloadFailureOrigin(err) else switch (gone.reason) {
+                .unknown => log.Origin.unknown,
+                .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
+            },
+        });
+    }
+
+    fn reloadFailureOrigin(err: anyerror) log.Origin {
+        return switch (err) {
+            error.OutOfMemory, error.AccessDenied => .environment,
+            error.WebViewLayerNotBuilt, error.FrontendAssetsNotFound => .internal,
+            else => .unknown,
+        };
+    }
+
     fn event(
         context: *anyopaque,
         native_runtime: *native_sdk.Runtime,
@@ -914,6 +956,7 @@ const App = struct {
             self.window_logged = true;
         }
         switch (value) {
+            .webview_process_gone => |gone| self.webViewGone(native_runtime, gone),
             .effects_wake => {
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();

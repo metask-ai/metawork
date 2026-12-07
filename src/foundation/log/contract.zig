@@ -87,6 +87,7 @@ pub const Event = enum {
     @"app.launch_result",
     @"app.instance_switch",
     @"app.tray_command",
+    @"app.webview_process_gone",
     @"app.window_created",
     @"app.window_closed",
     @"execution.catalog_release_failed",
