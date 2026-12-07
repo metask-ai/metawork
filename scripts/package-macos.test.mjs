@@ -12,7 +12,6 @@ import {
   buildDeveloperIdRequirement,
   compareAppTrees,
   nativePackageArgs,
-  macosPackageManifest,
   verifyDmgRoot,
   prepareArchives,
   stageMacosInputs,
@@ -44,6 +43,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.deepEqual(localProductIdentity, manifest.identity);
   assert.deepEqual(macosDistributionForAgentCoreTarget("aarch64-macos"), {
     artifact: "arm64",
+    sdkDiskImageName: `${artifactStem}-macos-aarch64-ReleaseSafe.dmg`,
     diskImageName: `${artifactStem}-macos-arm64.dmg`,
     diskImagePath: fileURLToPath(
       new URL(
@@ -63,6 +63,10 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").diskImageName,
     `${artifactStem}-macos-x64.dmg`,
+  );
+  assert.equal(
+    macosDistributionForAgentCoreTarget("x86_64-macos").sdkDiskImageName,
+    `${artifactStem}-macos-x86_64-ReleaseSafe.dmg`,
   );
   assert.throws(
     () => macosDistributionForAgentCoreTarget("x86_64-windows-msvc"),
@@ -146,7 +150,7 @@ test("the SDK owns distribution signing and credentials-free ad hoc packaging", 
   const args = [
     "package",
     "--manifest",
-    "derived.zon",
+    "app.zon",
     "--target",
     "macos",
     "--optimize",
@@ -154,12 +158,8 @@ test("the SDK owns distribution signing and credentials-free ad hoc packaging", 
     "--assets",
     "frontend/dist",
   ];
-  assert.deepEqual(nativePackageArgs(null, "derived.zon"), [
-    ...args,
-    "--signing",
-    "adhoc",
-  ]);
-  assert.deepEqual(nativePackageArgs({ fingerprint }, "derived.zon"), [
+  assert.deepEqual(nativePackageArgs(null), [...args, "--signing", "adhoc"]);
+  assert.deepEqual(nativePackageArgs({ fingerprint }), [
     ...args,
     "--signing",
     "identity",
@@ -172,25 +172,7 @@ test("the SDK owns distribution signing and credentials-free ad hoc packaging", 
   ]);
 });
 
-test("macOS package inputs are added only to a derived manifest", () => {
-  const source = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
-  const derived = macosPackageManifest(source);
-  assert.match(derived, /\.icons = \.\{\s*"assets\/icons\/MetaWork\.icon",/u);
-  for (const name of ["rg", "ripgrep-LICENSE-MIT", "native-update.keys"])
-    assert.ok(derived.includes(`"zig-out/macos-package-inputs/${name}"`));
-  assert.ok(derived.includes('.target = "assets/icons/tray-icon.png"'));
-  assert.equal(
-    derived.replace(
-      /    \.external_bin =[\s\S]+?"assets\/icons\/MetaWork\.icon",/u,
-      "    .icons = .{",
-    ),
-    source,
-  );
-  assert.throws(() => macosPackageManifest(derived), /already declared/u);
-  assert.throws(() => macosPackageManifest(""), /one icons list/u);
-});
-
-test("DMG root permits only the required items and optional events directory", async () => {
+test("DMG root permits only the required items", async () => {
   const mount = await mkdtemp(path.join(tmpdir(), "metawork-dmg-root-"));
   try {
     for (const entry of [
@@ -202,58 +184,69 @@ test("DMG root permits only the required items and optional events directory", a
       mkdirSync(path.join(mount, entry));
     const check = () => verifyDmgRoot(mount, "MetaWork.app");
     check();
-    writeFileSync(path.join(mount, ".fseventsd"), "");
-    assert.throws(check, /unexpected DMG root/u);
-    rmSync(path.join(mount, ".fseventsd"));
     mkdirSync(path.join(mount, ".fseventsd"));
-    check();
-    mkdirSync(path.join(mount, ".Trashes"));
     assert.throws(check, /unexpected DMG root/u);
   } finally {
     rmSync(mount, { recursive: true, force: true });
   }
 });
 
-test("Mach-O minos must be 13.0 independently of the SDK plist", async () => {
-  const appPath = await mkdtemp(path.join(tmpdir(), "metawork-minimum-os-"));
-  try {
-    mkdirSync(path.join(appPath, "Contents", "MacOS"), { recursive: true });
-    const executable = Buffer.alloc(56);
-    executable.writeUInt32LE(0xfeedfacf, 0);
-    executable.writeUInt32LE(1, 16);
-    executable.writeUInt32LE(24, 20);
-    executable.writeUInt32LE(0x32, 32);
-    executable.writeUInt32LE(24, 36);
-    executable.writeUInt32LE(1, 40);
-    executable.writeUInt32LE(13 << 16, 44);
-    writeFileSync(
-      path.join(
-        appPath,
-        "Contents",
-        "MacOS",
-        localProductIdentity.executableName,
-      ),
-      executable,
-    );
-    const plistPath = path.join(appPath, "Contents", "Info.plist");
-    writeFileSync(
-      plistPath,
-      '<?xml version="1.0"?><plist version="1.0"><dict><key>LSMinimumSystemVersion</key><string>11.0</string><key>CFBundleName</key><string>MetaWork</string></dict></plist>',
-    );
-    assert.equal(verifyMacosMinimumSystemVersion(appPath), "13.0");
-    executable.writeUInt32LE(14 << 16, 44);
-    writeFileSync(
-      path.join(appPath, "Contents/MacOS", localProductIdentity.executableName),
-      executable,
-    );
-    assert.throws(
-      () => verifyMacosMinimumSystemVersion(appPath),
-      /Mach-O minos is 14.0, expected 13.0/u,
-    );
-  } finally {
-    rmSync(appPath, { recursive: true, force: true });
-  }
-});
+test(
+  "the Mach-O and Info.plist must both require macOS 13.0",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    const appPath = await mkdtemp(path.join(tmpdir(), "metawork-minimum-os-"));
+    try {
+      mkdirSync(path.join(appPath, "Contents", "MacOS"), { recursive: true });
+      const executable = Buffer.alloc(56);
+      executable.writeUInt32LE(0xfeedfacf, 0);
+      executable.writeUInt32LE(1, 16);
+      executable.writeUInt32LE(24, 20);
+      executable.writeUInt32LE(0x32, 32);
+      executable.writeUInt32LE(24, 36);
+      executable.writeUInt32LE(1, 40);
+      executable.writeUInt32LE(13 << 16, 44);
+      writeFileSync(
+        path.join(
+          appPath,
+          "Contents",
+          "MacOS",
+          localProductIdentity.executableName,
+        ),
+        executable,
+      );
+      const plistPath = path.join(appPath, "Contents", "Info.plist");
+      writeFileSync(
+        plistPath,
+        '<?xml version="1.0"?><plist version="1.0"><dict><key>LSMinimumSystemVersion</key><string>11.0</string><key>CFBundleName</key><string>MetaWork</string></dict></plist>',
+      );
+      assert.throws(
+        () => verifyMacosMinimumSystemVersion(appPath),
+        /LSMinimumSystemVersion is 11.0/u,
+      );
+      writeFileSync(
+        plistPath,
+        readFileSync(plistPath, "utf8").replace("11.0", "13.0"),
+      );
+      assert.equal(verifyMacosMinimumSystemVersion(appPath), "13.0");
+      executable.writeUInt32LE(14 << 16, 44);
+      writeFileSync(
+        path.join(
+          appPath,
+          "Contents/MacOS",
+          localProductIdentity.executableName,
+        ),
+        executable,
+      );
+      assert.throws(
+        () => verifyMacosMinimumSystemVersion(appPath),
+        /Mach-O minos is 14.0, expected 13.0/u,
+      );
+    } finally {
+      rmSync(appPath, { recursive: true, force: true });
+    }
+  },
+);
 
 test("macOS package architecture gate rejects mislabeled and universal executables", () => {
   assert.equal(

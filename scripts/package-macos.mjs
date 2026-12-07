@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   renameSync,
   rmdirSync,
@@ -109,10 +109,12 @@ export function macosDistributionForAgentCoreTarget(targetId) {
   if (!architecture) {
     throw new Error(`unsupported macOS package target: ${targetId}`);
   }
-  const diskImageName = `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos-${architecture.artifact}.dmg`;
+  const stem = `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos`;
+  const diskImageName = `${stem}-${architecture.artifact}.dmg`;
   const updateArchiveName = diskImageName.replace(/\.dmg$/u, ".zip");
   return Object.freeze({
     ...architecture,
+    sdkDiskImageName: `${stem}-${targetId.split("-")[0]}-ReleaseSafe.dmg`,
     diskImageName,
     diskImagePath: path.join(
       repositoryRoot,
@@ -435,6 +437,16 @@ export function verifyMacosMinimumSystemVersion(appPath) {
   );
   if (minos !== "13.0")
     throw new Error(`Mach-O minos is ${minos}, expected 13.0`);
+  const plist = path.join(appPath, "Contents", "Info.plist");
+  const minimum = run(
+    "/usr/bin/plutil",
+    ["-extract", "LSMinimumSystemVersion", "raw", "-o", "-", plist],
+    { capture: true },
+  ).stdout.trim();
+  if (minimum !== minos)
+    throw new Error(
+      `Info.plist LSMinimumSystemVersion is ${minimum}, expected ${minos}`,
+    );
   return minos;
 }
 
@@ -530,33 +542,11 @@ function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
   return { authorities, report, teamId };
 }
 
-export function macosPackageManifest(source) {
-  const icons = /^    \.icons = \.\{$/gmu;
-  if (Array.from(source.matchAll(icons)).length !== 1)
-    throw new Error("expected one icons list in app.zon");
-  if (
-    /^    \.(external_bin|resources)\s*=/mu.test(source) ||
-    source.includes('"assets/icons/MetaWork.icon"')
-  )
-    throw new Error("macOS package inputs already declared in app.zon");
-  return source.replace(
-    icons,
-    `    .external_bin = .{.{ .path = "zig-out/macos-package-inputs/rg" }},
-    .resources = .{
-        .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT" },
-        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys" },
-        .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png" },
-    },
-    .icons = .{
-        "assets/icons/MetaWork.icon",`,
-  );
-}
-
-export function nativePackageArgs(identity, manifestPath) {
+export function nativePackageArgs(identity) {
   const args = [
     "package",
     "--manifest",
-    manifestPath,
+    "app.zon",
     "--target",
     "macos",
     "--optimize",
@@ -702,11 +692,6 @@ export function compareAppTrees(left, right) {
 export function verifyDmgRoot(mount, appName) {
   const entries = readdirSync(mount).sort();
   const expected = [".DS_Store", ".background", appName, "Applications"];
-  if (
-    entries.includes(".fseventsd") &&
-    lstatSync(path.join(mount, ".fseventsd")).isDirectory()
-  )
-    expected.push(".fseventsd");
   if (JSON.stringify(entries) !== JSON.stringify(expected.sort()))
     throw new Error(`unexpected DMG root: ${entries.join(", ")}`);
 }
@@ -859,21 +844,10 @@ async function packageArchitecture(distribution, bundle, identity) {
   const sections = macosExecutableSections(readFileSync(main));
   const packageDir = path.dirname(packagedAppPath);
   mkdirSync(packageDir, { recursive: true });
-  const sdkDmg = path.join(
-    packageDir,
-    `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos-ReleaseSafe.dmg`,
-  );
+  const sdkDmg = path.join(packageDir, distribution.sdkDiskImageName);
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
-  // SDK paths are relative to the manifest, including frontend and build outputs.
-  const manifestPath = path.join(repositoryRoot, `.macos-${randomUUID()}.zon`);
-  const source = readFileSync(path.join(repositoryRoot, "app.zon"), "utf8");
-  writeFileSync(manifestPath, macosPackageManifest(source), { flag: "wx" });
-  try {
-    runNative(nativePackageArgs(identity, manifestPath));
-  } finally {
-    rmSync(manifestPath);
-  }
+  runNative(nativePackageArgs(identity));
 
   const failures = [];
   function check(label, verify) {

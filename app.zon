@@ -4,7 +4,17 @@
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
     .version = "0.3.4",
+    .minimum_os_version = .{ .macos = "13.0" },
+    .external_bin = .{
+        .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
+    },
+    .resources = .{
+        .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT", .platforms = .{"macos"} },
+        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys", .platforms = .{"macos"} },
+        .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png", .platforms = .{"macos"} },
+    },
     .icons = .{
+        "assets/icons/MetaWork.icon",
         "assets/icons/app-icon.png",
         "assets/icons/app-icon.ico",
     },
