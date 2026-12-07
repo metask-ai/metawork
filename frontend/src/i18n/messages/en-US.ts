@@ -978,6 +978,9 @@ export const enUS = {
   "skills.export": "Export",
   "skills.uninstall": "Uninstall",
   "skills.read_failed": "Could not read Skills.",
+  "skills.read_error.capacity":
+    "There is not enough processing capacity right now. Try again later.",
+  "skills.read_error.generic": "Something went wrong. Try again.",
   "skills.retry": "Retry",
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",

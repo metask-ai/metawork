@@ -1145,18 +1145,18 @@ test("Composer shows loading on a cold directory switch, then uses that director
   );
 });
 
-test("streaming task revisions keep the Skill reader quiet and failed scoped reads can be retried", async (ctx) => {
+test("streaming task revisions keep the Skill reader quiet and failed scoped reads explain themselves without error codes", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { active: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   let reads = 0;
-  let fail = true;
+  let failure = "QueueFull";
   ctx.mock.method(
     BridgeClient.prototype,
     "readSkillScope",
     async (_generation, _epoch, reader, target) => {
       if (!target || reader !== "composer") return null;
       reads++;
-      if (fail) throw new Error("Catalog read timed out");
+      if (failure) throw new Error(failure);
       return {
         available: true,
         catalog: f.task.skillCatalog,
@@ -1172,16 +1172,26 @@ test("streaming task revisions keep the Skill reader quiet and failed scoped rea
   assert.equal(reads, 0);
   f.snapshot.capabilities.composerSkillVersion = "42";
   await f.publish();
-  await screen.findByText(/Catalog read timed out/);
+  const capacity = await screen.findByText(/Could not read Skills/);
+  assert.match(capacity.textContent, /not enough processing capacity/);
+  assert.doesNotMatch(capacity.textContent, /QueueFull/);
   assert.equal(reads, 1);
-  fail = false;
-  await userEvent
-    .setup({ document })
-    .click(screen.getByRole("button", { name: "Retry", exact: true }));
+  // A name the Renderer does not know reads generically, never verbatim.
+  failure = "CatalogReaderLost";
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() => assert.equal(reads, 2));
+  const generic = await screen.findByText(/Could not read Skills/);
   await waitFor(() =>
-    assert.equal(screen.queryByText(/Catalog read timed out/), null),
+    assert.match(generic.textContent, /Something went wrong/),
   );
-  assert.equal(reads, 2);
+  assert.doesNotMatch(generic.textContent, /CatalogReaderLost/);
+  failure = null;
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() =>
+    assert.equal(screen.queryByText(/Could not read Skills/), null),
+  );
+  assert.equal(reads, 3);
 });
 
 test("an unavailable composer Skill scope shows no failure and rereads when its version moves", async (ctx) => {

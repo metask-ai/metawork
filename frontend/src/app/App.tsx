@@ -5460,7 +5460,7 @@ export default function App() {
     return (
       scope.error && (
         <div role="alert" className="projection-note">
-          {t("skills.read_failed")} {scope.error}{" "}
+          {t("skills.read_failed")} {t(scope.error)}{" "}
           <Button
             type="button"
             size="sm"
