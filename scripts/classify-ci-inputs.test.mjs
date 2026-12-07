@@ -11,7 +11,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { classifyChangedPaths, readMergePaths } from "./classify-ci-inputs.mjs";
+import {
+  classifyChangedPaths,
+  readMergePaths,
+  selectsWindowsMigration,
+} from "./classify-ci-inputs.mjs";
 
 test("ordinary Renderer and Zig changes select no pre-merge heavy jobs", () => {
   assert.deepEqual(
@@ -50,6 +54,24 @@ test("Native test and distribution changes select their respective jobs", () => 
     native,
     packaging,
   });
+});
+
+test("Windows migration follows installer inputs and the single-instance layout", () => {
+  for (const input of [
+    "packaging/windows/migration.nsh",
+    "scripts/ci/windows-migration.ps1",
+    "src/app/single_instance_coordinator.zig",
+    "app.zon",
+  ]) {
+    assert.ok(selectsWindowsMigration(input), input);
+  }
+  for (const input of [
+    "scripts/package-macos.mjs",
+    "frontend/src/app.css",
+    "src/agent/session.zig",
+  ]) {
+    assert.equal(selectsWindowsMigration(input), false, input);
+  }
 });
 
 test("the CI entry compares the PR merge candidate with its target parent", (t) => {

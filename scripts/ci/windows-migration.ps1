@@ -176,11 +176,14 @@ Write-Host 'Missing uninstaller, explicit new target, existing profile wins'
 Install-Legacy $root
 Set-Content "$newProfile\Default\preferences" 'new-ui-marker'
 Set-Content "$root\user-file.txt" 'user-owned'
+Set-Content "$root\resources\frontend\dist\user-note.txt" 'user-owned'
 Remove-Item -LiteralPath "$root\unins000.exe"
 Run-Setup $new "/S /D=$defaultRoot"
 Check-Installed $defaultRoot $true
 Check ((Get-Content "$newProfile\Default\preferences") -eq 'new-ui-marker') 'Existing profile overwritten'
 Check ((Get-Content "$root\user-file.txt") -eq 'user-owned') 'User file removed'
+Check (Test-Path -LiteralPath "$root\resources\frontend\dist\user-note.txt") 'Unlisted frontend file removed'
+Check (-not (Test-Path -LiteralPath "$root\resources\frontend\dist\index.html")) 'Legacy frontend remains'
 Uninstall-New $defaultRoot
 
 Write-Host 'Missing old directory and remaining registration'

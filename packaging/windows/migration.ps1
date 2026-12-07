@@ -93,13 +93,49 @@ function Get-Shortcuts($HostPath) {
     return @{ Desktop = ($owned -contains $desktop); Owned = $owned; Pins = $pins }
 }
 
+function Remove-EmptyDirectory($Path) {
+    Assert-PlainPath $Path
+    if ((Test-Path -LiteralPath $Path -PathType Container) -and
+        -not (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+
+function Remove-LegacyRenderer($Root) {
+    # The released image lists each shipped frontend file and its SHA-256.
+    # Preserve additions and modified files, even in a package directory.
+    $dist = Join-Path $Root 'resources\frontend\dist'
+    $manifest = Join-Path $dist 'asset-manifest.zon'
+    Assert-PlainPath $manifest
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return }
+    foreach ($line in Get-Content -LiteralPath $manifest) {
+        if ($line -notmatch '\.bundle_path = "([^"]+)".*\.hash = "([a-fA-F0-9]{64})"') { continue }
+        $relative = $Matches[1].Replace('/', '\')
+        $digest = $Matches[2]
+        if ($relative -match '(^|\\)(\.{1,2}|)(\\|$)|[:*?"<>|\x00-\x1f]|[. ](\\|$)') {
+            throw 'Invalid path in the legacy frontend inventory'
+        }
+        $file = Join-Path $dist $relative
+        Assert-PlainPath $file
+        if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-FileHash -LiteralPath $file).Hash -eq $digest) {
+            Remove-Item -LiteralPath $file -Force
+            $parent = Split-Path -Parent $file
+            while ($parent -ne $dist) {
+                Remove-EmptyDirectory $parent
+                $parent = Split-Path -Parent $parent
+            }
+        }
+    }
+    Remove-Item -LiteralPath $manifest -Force
+}
+
 function Clear-LegacyRegistration($Root, $Snapshot) {
     $command = Get-ItemProperty -LiteralPath "$scheme\shell\open\command" -ErrorAction SilentlyContinue
     if ($command -and $command.'(default)' -ne ('"' + $Root + '\bin\metawork.exe" "%1"')) {
         throw 'Protocol belongs to another installation'
     }
     $binary = Join-Path $Root 'bin\metawork.exe'
-    if (Test-Path -LiteralPath $binary) {
+    if ((Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath (Join-Path $Root 'package-manifest.zon'))) {
         # A broken legacy uninstall has no authoritative list of user files.
         # Require this product's image metadata before touching its remaining binaries.
         $manifest = Join-Path $Root 'package-manifest.zon'
@@ -107,14 +143,25 @@ function Clear-LegacyRegistration($Root, $Snapshot) {
         $metadata = Get-Content -LiteralPath $manifest -Raw
         if ($metadata -notmatch '\.app_id\s*=\s*"com\.metask\.metawork\.dev"' -or
             $metadata -notmatch '\.executable\s*=\s*"metawork\.exe"') { throw 'Cannot identify legacy payload' }
+        Remove-LegacyRenderer $Root
+        $readme = Join-Path $Root 'README.txt'
+        Assert-PlainPath $readme
+        if ((Test-Path -LiteralPath $readme -PathType Leaf) -and
+            (Get-Content -LiteralPath $readme -Raw).TrimEnd() -eq 'Windows native-sdk artifact directory. Installer generation is future work.') {
+            Remove-Item -LiteralPath $readme -Force
+        }
         foreach ($file in @('bin\metawork.exe','bin\WebView2Loader.dll','bin\rg.exe','bin\ripgrep-LICENSE-MIT',
             'assets\icons\app-icon.ico','assets\icons\tray-icon.ico','install\register-file-types.ps1',
-            'app-icon.ico','package-manifest.zon','unins000.exe','unins000.dat','unins000.msg')) {
+            'app-icon.ico','unins000.exe','unins000.dat','unins000.msg','package-manifest.zon')) {
             $path = Join-Path $Root $file
             Assert-PlainPath $path
             if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
         }
     }
+    foreach ($relative in @('resources\frontend\dist', 'resources\frontend', 'resources', 'assets\icons', 'assets', 'install', 'bin')) {
+        Remove-EmptyDirectory (Join-Path $Root $relative)
+    }
+    Remove-EmptyDirectory $Root
     foreach ($key in @($scheme, $identity)) {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
     }

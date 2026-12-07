@@ -37,7 +37,7 @@ npm run package:windows -- arm64 --signing none
 
 迁移先保护旧版 WebView2 profile，再运行 Inno 卸载程序并等待整个进程树。旧 profile 仅在新位置不存在时复制，经校验后同卷改名发布。原 `bin\metawork.exe.WebView2` 永久留作备份，升级和卸载均保留它及其父目录；只有用户确认新版本数据完整后才可自行删除。应用任务、账号和日志沿用当前账户原有位置。
 
-只有检测到 Inno 安装才调用系统 Windows PowerShell。启动、进程检测或卸载等待失败会中止迁移。读快捷方式的 Shell COM 不可用时记录原因，继续安装并跳过旧快捷方式的恢复。安装器拒绝原因及迁移日志位于 `%LOCALAPPDATA%\com.metask.metawork.dev` 的 installer.log 和 migration.log。重试所需的清理阶段、原目录、目标目录、桌面项和匹配的固定项名称存于 `HKCU\Software\Metask\MetaWork\InnoMigration`，恢复完成和 NSIS 卸载时清除。任务栏固定沿用原 lnk，Win10 开始屏幕旧磁贴可能需要重新固定。重新运行旧 Inno 安装器会写回旧卸载项、快捷方式和协议；此降级不受支持。
+只有检测到 Inno 安装才调用系统 Windows PowerShell。启动、进程检测或卸载等待失败会中止迁移。读快捷方式的 Shell COM 不可用时记录原因，继续安装并跳过旧快捷方式的恢复。如果旧卸载器也缺失，无法确认归属的旧快捷方式会保留。安装器拒绝原因及迁移日志位于 `%LOCALAPPDATA%\com.metask.metawork.dev` 的 installer.log 和 migration.log。重试所需的清理阶段、原目录、目标目录、桌面项和匹配的固定项名称存于 `HKCU\Software\Metask\MetaWork\InnoMigration`，恢复完成和 NSIS 卸载时清除。任务栏固定沿用原 lnk，Win10 开始屏幕旧磁贴可能需要重新固定。重新运行旧 Inno 安装器会写回旧卸载项、快捷方式和协议；此降级不受支持。
 
 ## 构建和升级 SDK 时的复核项
 
