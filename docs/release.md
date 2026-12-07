@@ -29,24 +29,7 @@ Windows 和读取旧清单的客户端从 [Update owner](../src/product/update.z
 }
 ```
 
-继续发布同一路径和以上四个下载目标，macOS 指向 DMG，Windows 指向 Inno EXE。用 0.3.3 等旧客户端可接受的官方 HTTPS 下载地址，并保留完整查询参数。beta 发布只更新 beta feed。
-
-Windows 应用内安装读取清单中可选的 `installers` 字段，每个 Windows 架构一项，结构见 [Product 更新合同](product-architecture.md#应用内安装windows)。旧客户端忽略该字段，`downloads` 保持原样。发布者在持有签名私钥的机器上，对最终上传的、已 Authenticode 签名的安装器逐个运行：
-
-```bash
-node scripts/sign-update-installer.mjs metawork-0.2.13-windows-x64.exe "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-x64.exe?release=0.2.13&rev=20261116" --private-key <native-update.key>
-```
-
-脚本输出 `{ url, size, signature }`，原样填入 `installers.windows.<arch>`。私钥与 macOS feed 共用，是 Native SDK `native update keygen` 生成的 32 字节 Ed25519 seed 文件，不得进入仓库或日志；其公钥为 `src/product/update_public_key.txt`。脚本在签名前核对私钥与该公钥一致，不一致即失败。签名之后安装器字节不得再改变，否则客户端会拒绝它。不带 `installers` 的清单只提供浏览器下载。
-
-```json
-"installers": {
-  "windows": {
-    "x64": { "url": "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-x64.exe?release=0.2.13&rev=20261116", "size": 123456789, "signature": "<base64>" },
-    "arm64": { "url": "https://downloads.metask-ai.com/metawork/v0.2.13/metawork-0.2.13-windows-arm64.exe?release=0.2.13&rev=20261116", "size": 123456789, "signature": "<base64>" }
-  }
-}
-```
+继续发布上述四个下载目标。Windows x64 和 arm64 指向已验签、已读回校验的 NSIS EXE，地址位于 `https://downloads.metask-ai.com/` 下。发布下载页及清单时省略 `installers` 字段，使 Windows 用户通过浏览器下载安装包；现有应用内 Inno 安装路径只适用于提供了相应清单条目的旧分发。beta 发布只更新 beta feed。
 
 <a name="macos-应用内更新"></a>
 
