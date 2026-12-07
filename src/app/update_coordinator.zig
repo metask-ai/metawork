@@ -850,6 +850,48 @@ const TestHost = struct {
     }
 };
 
+pub fn testDistributionBrowserDownload(start: fn (*Coordinator) void) !void {
+    // A configured engine with a missing feed fails the check. An unconfigured
+    // engine reports unsupported and would mask the regression via fallback.
+    var backend: TestMacos = .{ .envelope = "<html>Not found</html>" };
+    engine.configure(.{
+        .feed_url = "https://example.com/{channel}/{target}",
+        .public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+        .channels = &.{"stable"},
+        .bundle_id = "dev.test",
+        .version = "0.2.7",
+        .target = "macos-aarch64",
+        .backend = backend.backend(),
+    });
+    defer engine.configure(.{});
+    var host = try TestHost.init();
+    const windows = @import("builtin").os.tag == .windows;
+    host.state.target = if (windows) .{ .os = .windows, .arch = .x64 } else .{ .os = .macos, .arch = .arm64 };
+    host.body =
+        \\{"version":"0.2.8","downloads":{
+        \\"macos":{"arm64":"https://downloads.metask-ai.com/metawork/new.dmg"},
+        \\"windows":{"x64":"https://downloads.metask-ai.com/metawork/new.exe"}}}
+    ;
+    var coordinator = host.coordinator();
+    start(&coordinator);
+    defer coordinator.shutdown();
+    host.now_ms = update.Limits.initial_delay_ms;
+    coordinator.onTimer();
+    engine.join();
+    try TestHost.settle(&coordinator);
+    const view = host.state.view();
+    try std.testing.expect(view.updateAvailable and view.downloadAvailable and !view.installAvailable);
+    try std.testing.expectEqualStrings("0.2.8", view.latestVersion.?);
+    try std.testing.expectEqual(1, host.requests.load(.acquire));
+    try std.testing.expectEqual(0, host.opened);
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestDownload("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(2, host.requests.load(.acquire));
+    try std.testing.expectEqual(1, host.opened);
+    const expected_url = "https://downloads.metask-ai.com/metawork/" ++ (if (windows) "new.exe" else "new.dmg");
+    try std.testing.expectEqualStrings(expected_url, host.last_url[0..host.last_url_len]);
+}
+
 test "updates lifecycle starts after delay, coalesces requests and recovers a missed wake with its timer" {
     var host = try TestHost.init();
     host.wake_fails = true;
