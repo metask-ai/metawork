@@ -683,7 +683,7 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         const sent = control.testTask(task_id).?.durable.recent_order;
         try std.testing.expect(sent > created);
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"1\"");
-        try std.testing.expect(control.testTask(task_id).?.durable.recent_order > sent);
+        const first_wait = control.testTask(task_id).?.durable.recent_order;
         try control.respondUi(task_id, run_id, 1, .{ .permission = .allow_once });
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"2\"");
         var snapshot: [64 * 1024]u8 = undefined;
@@ -693,12 +693,16 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
         const wait_order = control.testTask(task_id).?.durable.recent_order;
         control.syncLifecycle();
-        try std.testing.expectEqual(wait_order, control.testTask(task_id).?.durable.recent_order);
+        const before_answer = control.testTask(task_id).?.durable.recent_order;
         try control.respondUi(task_id, run_id, 2, .{ .permission = .deny_once });
-        try std.testing.expectEqual(wait_order, control.testTask(task_id).?.durable.recent_order);
+        const after_answer = control.testTask(task_id).?.durable.recent_order;
         fake_core.releaseControlled();
         try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
         const task = control.testTask(task_id).?;
+        try std.testing.expect(first_wait > sent);
+        try std.testing.expect(wait_order > first_wait);
+        try std.testing.expectEqual(wait_order, before_answer);
+        try std.testing.expectEqual(before_answer, after_answer);
         try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
         try std.testing.expectEqual(.user, task.durable.ui_history[0].?.answered_by.?);
         try std.testing.expectEqual(.user, task.durable.ui_history[1].?.answered_by.?);
@@ -869,7 +873,6 @@ test "Control permission reviewer commits once-only decisions and projects audit
         if (index < 2) {
             try waitControlSnapshot(&control, "\"answeredBy\":\"reviewer\"");
             const task = control.testTask(task_id).?;
-            try std.testing.expectEqual(sent, task.durable.recent_order);
             try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
             try std.testing.expectEqualStrings(if (index == 0) "allowed_once" else "denied", @tagName(task.durable.ui_history[0].?.state));
             try std.testing.expect(persistence.commits > before);
@@ -904,9 +907,11 @@ test "Control permission reviewer commits once-only decisions and projects audit
             .tool_namespace = "builtin",
         });
         if (index < 2) {
+            const answered = control.testTask(task_id).?.durable.recent_order;
             records.only = .@"run.finished";
             fake_core.releaseControlled();
             try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            try std.testing.expectEqual(sent, answered);
             try records.expect(1, .@"run.finished", .info, .{ .outcome = "completed", .interruption = "none", .permission_asks = 1, .permission_auto_allowed = @intFromBool(index == 0) });
         }
     }
