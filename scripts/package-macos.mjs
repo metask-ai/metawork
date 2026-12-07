@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  copyFileSync,
+  renameSync,
+  rmdirSync,
   writeFileSync,
   existsSync,
   lstatSync,
@@ -12,7 +13,6 @@ import {
   readlinkSync,
   rmSync,
   statSync,
-  symlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,22 +22,14 @@ import {
   parseNativeProductIdentity,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
-import {
-  compileMacosAppIcon,
-  removeCompiledMacosAppIcon,
-  stageMacosAppIcon,
-  verifyStagedMacosAppIcon,
-} from "./native-sdk-compat/macos-icon-composer.mjs";
+import { preflightMacosIcon } from "./native-sdk-compat/macos-icon-composer.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
   macosExecutableMinimumSystemVersion,
   macosExecutableSections,
   verifyMacosExecutableSections,
 } from "./macos-executable-integrity.mjs";
-import {
-  stageAgentCoreRuntimeAssets,
-  verifyAgentCoreRuntimeAssets,
-} from "./agentcore-runtime-assets.mjs";
+import { stageAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -74,13 +66,11 @@ const macosIconComposerSourcePath = path.join(
   "icons",
   "MetaWork.icon",
 );
-const packagedTrayIconPath = path.join(
-  packagedAppPath,
-  "Contents",
-  "Resources",
-  "assets",
-  "icons",
-  "tray-icon.png",
+const inputsPath = path.join(repositoryRoot, "zig-out/macos-package-inputs");
+const layoutPython = path.join(repositoryRoot, ".native/dmg-layout/bin/python");
+const layoutVerifier = path.join(
+  repositoryRoot,
+  "packaging/macos/verify_layout.py",
 );
 const notarizationProfile = "metawork-notary";
 const nativeDispatcher = path.join(
@@ -234,29 +224,6 @@ export function parseDeveloperIdCertificateReport(output) {
     );
   }
   return { fingerprint, teamId };
-}
-
-export function parseNotarySubmission(output) {
-  let value;
-  try {
-    value = JSON.parse(output);
-  } catch {
-    throw new Error("notarytool submission output is not valid JSON");
-  }
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    typeof value.id !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
-      value.id,
-    ) ||
-    typeof value.status !== "string" ||
-    !["Accepted", "Invalid", "In Progress", "Rejected"].includes(value.status)
-  ) {
-    throw new Error("notarytool submission output has an invalid shape");
-  }
-  return Object.freeze({ id: value.id, status: value.status });
 }
 
 export function parseCodeDirectoryIdentifier(output) {
@@ -414,87 +381,6 @@ export function verifyDeveloperIdSignature(
   return { authorities, identifier, policy, report, teamId };
 }
 
-// Every signature here carries --timestamp, which is a hard dependency on
-// Apple's RFC 3161 service, and the 0.2.13 release lost two signing runs to
-// it. The system log says the failure was the TCP connection itself: DNS had
-// already returned an IPv4 address, but the connection retransmitted SYN to
-// port 80 seven times and timed out after about 15 seconds
-// (NSURLErrorDomain -1001, response_status=-1, request_bytes=0,
-// response_bytes=0). Not one HTTP request left the machine, so this was packet
-// loss on the path and not server-side throttling, and Apple's own guidance on
-// the symptom treats it as a transient service or network fault. With no retry
-// at all, one blip threw away a signing and notarization sequence that takes
-// over twenty minutes.
-const timestampAttempts = 5;
-
-// An allowlist, so an unrecognized failure still fails on the first attempt.
-// A certificate, keychain, entitlement or policy failure is a real problem and
-// retrying it only reaches the same failure more slowly - the point is to
-// absorb a lost timestamp request, never to grind at a refusal.
-export function isTimestampServiceFailure(output) {
-  return /A timestamp was expected but was not found|The timestamp service is not available|errSecCSTimestamp|(?:^|[^0-9])-67882(?![0-9])/iu.test(
-    output,
-  );
-}
-
-// The whole retry decision in one place: how many seconds to wait before
-// attempt + 1, or null to fail now. Bounded on purpose - a timestamp service
-// that is still refusing after four waits is an outage to be reported, not
-// something to sit in front of while the release machine is held.
-export function timestampRetryPlan(attempt, output) {
-  if (attempt >= timestampAttempts || !isTimestampServiceFailure(output))
-    return null;
-  return { attempts: timestampAttempts, delaySeconds: 10 * 2 ** (attempt - 1) };
-}
-
-function waitSeconds(seconds) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
-}
-
-// Output is captured rather than inherited because the failure has to be read
-// to be classified, so it is echoed on success to keep codesign's own report
-// in the packaging log.
-function runTimestampedCodesign(args, label) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      const result = run("/usr/bin/codesign", args, { capture: true });
-      const output = combinedOutput(result).trim();
-      if (output) console.log(output);
-      return result;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const plan = timestampRetryPlan(attempt, message);
-      if (plan === null) throw error;
-      console.warn(
-        `${label}: Apple timestamp service failed on attempt ${attempt} of ${plan.attempts}, retrying in ${plan.delaySeconds}s`,
-      );
-      console.warn(message);
-      waitSeconds(plan.delaySeconds);
-    }
-  }
-}
-
-export function signWithDeveloperId(targetPath, identity, options = {}) {
-  requireMacos();
-  requireTarget(targetPath);
-  const identifier = options.identifier ?? localProductIdentity.bundleId;
-  const args = [
-    "--force",
-    "--sign",
-    identity.fingerprint,
-    "--identifier",
-    identifier,
-    "--options",
-    "runtime",
-    "--timestamp",
-  ];
-  if (options.preserveEntitlements) {
-    args.push("--preserve-metadata=entitlements");
-  }
-  args.push(targetPath);
-  runTimestampedCodesign(args, `${path.basename(targetPath)} signing`);
-}
-
 function runNative(args) {
   requireTarget(nativeDispatcher);
   run(process.execPath, [nativeDispatcher, ...args]);
@@ -502,21 +388,6 @@ function runNative(args) {
 
 function runNode(script, args = []) {
   run(process.execPath, [path.join(repositoryRoot, script), ...args]);
-}
-
-export function stageMacosTrayIcon(
-  sourcePath = trayIconSourcePath,
-  targetPath = packagedTrayIconPath,
-) {
-  if (!existsSync(sourcePath)) {
-    throw new Error(`macOS tray icon is missing: ${sourcePath}`);
-  }
-  mkdirSync(path.dirname(targetPath), { recursive: true });
-  copyFileSync(sourcePath, targetPath);
-  if (!existsSync(targetPath)) {
-    throw new Error(`macOS tray icon was not staged: ${targetPath}`);
-  }
-  return targetPath;
 }
 
 function regularFiles(root, directory = root) {
@@ -527,6 +398,8 @@ function regularFiles(root, directory = root) {
       files.push(...regularFiles(root, absolutePath));
     } else if (entry.isFile()) {
       files.push(path.relative(root, absolutePath));
+    } else {
+      throw new Error(`unexpected Renderer entry: ${absolutePath}`);
     }
   }
   return files.sort();
@@ -536,13 +409,7 @@ function fileDigest(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
-function verifyPackagedMacosExecutableArchitecture(expectedArchitecture) {
-  const executable = path.join(
-    packagedAppPath,
-    "Contents",
-    "MacOS",
-    localProductIdentity.executableName,
-  );
+function verifyArchitecture(executable, expectedArchitecture) {
   if (statSync(executable).size === 0) {
     throw new Error(`packaged executable is empty: ${executable}`);
   }
@@ -555,8 +422,8 @@ function verifyPackagedMacosExecutableArchitecture(expectedArchitecture) {
   );
 }
 
-function packagedMinimumSystemVersion(appPath) {
-  return macosExecutableMinimumSystemVersion(
+export function verifyMacosMinimumSystemVersion(appPath) {
+  const minos = macosExecutableMinimumSystemVersion(
     readFileSync(
       path.join(
         appPath,
@@ -566,49 +433,15 @@ function packagedMinimumSystemVersion(appPath) {
       ),
     ),
   );
+  if (minos !== "13.0")
+    throw new Error(`Mach-O minos is ${minos}, expected 13.0`);
+  return minos;
 }
 
-export function stageMacosMinimumSystemVersion(appPath) {
-  const version = packagedMinimumSystemVersion(appPath);
-  run("/usr/bin/plutil", [
-    "-replace",
-    "LSMinimumSystemVersion",
-    "-string",
-    version,
-    path.join(appPath, "Contents", "Info.plist"),
-  ]);
-  return verifyMacosMinimumSystemVersion(appPath);
-}
-
-export function verifyMacosMinimumSystemVersion(appPath) {
-  const expected = packagedMinimumSystemVersion(appPath);
-  const actual = run(
-    "/usr/bin/plutil",
-    [
-      "-extract",
-      "LSMinimumSystemVersion",
-      "raw",
-      "-o",
-      "-",
-      path.join(appPath, "Contents", "Info.plist"),
-    ],
-    { capture: true },
-  ).stdout.trim();
-  if (actual !== expected)
-    throw new Error(
-      `Info.plist LSMinimumSystemVersion is ${actual}, expected ${expected}`,
-    );
-  return expected;
-}
-
-// Everything a packaged .app can be held to without a signing identity: the
-// Renderer it carries, its icons, its declared identity and minimum system.
-// An unsigned run stops after this, because it is the last thing that can be
-// proven rather than faked.
-function verifyPackagedMacosAppContents(appIconArtifact) {
+function verifyRenderer(appPath) {
   const sourceAssets = path.join(repositoryRoot, "frontend", "dist");
   const packagedAssets = path.join(
-    packagedAppPath,
+    appPath,
     "Contents",
     "Resources",
     "frontend",
@@ -629,6 +462,13 @@ function verifyPackagedMacosAppContents(appIconArtifact) {
       throw new Error(`packaged Renderer asset differs: ${relativePath}`);
     }
   }
+}
+
+function verifyTrayIcon(appPath) {
+  const packagedTrayIconPath = path.join(
+    appPath,
+    "Contents/Resources/assets/icons/tray-icon.png",
+  );
   const trayBytes = readFileSync(packagedTrayIconPath);
   if (
     trayBytes.length < 24 ||
@@ -640,8 +480,13 @@ function verifyPackagedMacosAppContents(appIconArtifact) {
   ) {
     throw new Error("packaged macOS tray icon is not the exact 64x64 PNG");
   }
-  const plist = path.join(packagedAppPath, "Contents", "Info.plist");
+}
+
+function verifyPlist(appPath) {
+  const plist = path.join(appPath, "Contents", "Info.plist");
   for (const [key, expected] of [
+    ["CFBundleIconFile", "AppIcon.icns"],
+    ["CFBundleIconName", "AppIcon"],
     ["CFBundleIdentifier", localProductIdentity.bundleId],
     ["CFBundleExecutable", localProductIdentity.executableName],
     ["CFBundleDisplayName", localPackageMetadata.displayName],
@@ -656,18 +501,6 @@ function verifyPackagedMacosAppContents(appIconArtifact) {
       throw new Error(`Info.plist ${key} is ${actual}, expected ${expected}`);
     }
   }
-  verifyMacosMinimumSystemVersion(packagedAppPath);
-  verifyStagedMacosAppIcon(appIconArtifact, packagedAppPath);
-}
-
-function verifyPackagedMacosApp(identity, appIconArtifact) {
-  verifyPackagedMacosAppContents(appIconArtifact);
-  return verifyDeveloperIdSignature(
-    packagedAppPath,
-    identity,
-    localProductIdentity.bundleId,
-    { deep: true },
-  );
 }
 
 function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
@@ -697,135 +530,221 @@ function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
   return { authorities, report, teamId };
 }
 
-function appleScriptString(value) {
-  if (value.includes("\0")) throw new Error("AppleScript string contains NUL");
-  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-}
-
-export function buildDmgFinderLayoutScript(mountPoint) {
-  const target = appleScriptString(mountPoint);
-  const appName = appleScriptString(`${localPackageMetadata.displayName}.app`);
-  return `
-tell application "Finder"
-  set targetFolder to folder (POSIX file "${target}" as alias)
-  open targetFolder
-  delay 1
-  set targetWindow to front window
-  set current view of targetWindow to icon view
-  set toolbar visible of targetWindow to false
-  set statusbar visible of targetWindow to false
-  set pathbar visible of targetWindow to false
-  set bounds of targetWindow to {100, 100, 700, 440}
-  set viewOptions to icon view options of targetWindow
-  set arrangement of viewOptions to not arranged
-  set icon size of viewOptions to 112
-  set text size of viewOptions to 13
-  set position of item "${appName}" of targetFolder to {165, 135}
-  set position of item "Applications" of targetFolder to {435, 135}
-  close targetWindow
-  open targetFolder
-  set targetWindow to front window
-  delay 1
-  set statusbar visible of targetWindow to false
-  set bounds of targetWindow to {100, 100, 690, 430}
-  delay 1
-  set bounds of targetWindow to {100, 100, 700, 440}
-  update targetFolder without registering applications
-  delay 1
-  close targetWindow
-  delay 2
-end tell
-`;
-}
-
-function createDistributionDiskImage(identity, targetPath) {
-  const workRoot = mkdtempSync(path.join(tmpdir(), "metawork-dmg-build-"));
-  const stagingRoot = path.join(workRoot, "source");
-  const mountPoint = path.join(workRoot, "mount");
-  const writableDiskImagePath = path.join(workRoot, "layout.dmg");
-  mkdirSync(stagingRoot);
-  mkdirSync(mountPoint);
-  let attached = false;
-  try {
-    const stagedAppPath = path.join(
-      stagingRoot,
-      `${localPackageMetadata.displayName}.app`,
-    );
-    run("/usr/bin/ditto", [packagedAppPath, stagedAppPath]);
-    symlinkSync("/Applications", path.join(stagingRoot, "Applications"));
-    run("/usr/bin/hdiutil", [
-      "create",
-      "-volname",
-      localPackageMetadata.displayName,
-      "-srcfolder",
-      stagingRoot,
-      "-format",
-      "UDRW",
-      "-fs",
-      "HFS+",
-      "-ov",
-      writableDiskImagePath,
-    ]);
-    run(
-      "/usr/bin/hdiutil",
-      [
-        "attach",
-        "-readwrite",
-        "-noverify",
-        "-noautoopen",
-        "-mountpoint",
-        mountPoint,
-        writableDiskImagePath,
-      ],
-      { capture: true },
-    );
-    attached = true;
-    run("/usr/bin/osascript", ["-e", buildDmgFinderLayoutScript(mountPoint)]);
-    run("/bin/sync", []);
-    if (!existsSync(path.join(mountPoint, ".DS_Store"))) {
-      throw new Error("Finder did not persist the DMG layout to .DS_Store");
-    }
-    for (const runtimeMetadata of [
-      ".fseventsd",
-      ".Spotlight-V100",
-      ".Trashes",
-    ]) {
-      rmSync(path.join(mountPoint, runtimeMetadata), {
-        recursive: true,
-        force: true,
-      });
-    }
-    run("/bin/sync", []);
-    run("/usr/bin/hdiutil", ["detach", mountPoint], { capture: true });
-    attached = false;
-    run("/usr/bin/hdiutil", [
-      "convert",
-      writableDiskImagePath,
-      "-format",
-      "UDZO",
-      "-ov",
-      "-o",
-      targetPath,
-    ]);
-  } finally {
-    if (attached) {
-      run("/usr/bin/hdiutil", ["detach", mountPoint], { capture: true });
-    }
-    rmSync(workRoot, { recursive: true, force: true });
-  }
-  runTimestampedCodesign(
-    ["--force", "--sign", identity.fingerprint, "--timestamp", targetPath],
-    `${path.basename(targetPath)} signing`,
+export function macosPackageManifest(source) {
+  const icons = /^    \.icons = \.\{$/gmu;
+  if (Array.from(source.matchAll(icons)).length !== 1)
+    throw new Error("expected one icons list in app.zon");
+  if (
+    /^    \.(external_bin|resources)\s*=/mu.test(source) ||
+    source.includes('"assets/icons/MetaWork.icon"')
+  )
+    throw new Error("macOS package inputs already declared in app.zon");
+  return source.replace(
+    icons,
+    `    .external_bin = .{.{ .path = "zig-out/macos-package-inputs/rg" }},
+    .resources = .{
+        .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT" },
+        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys" },
+        .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png" },
+    },
+    .icons = .{
+        "assets/icons/MetaWork.icon",`,
   );
-  verifyDeveloperIdDiskImageSignature(targetPath, identity);
-  run("/usr/bin/hdiutil", ["verify", targetPath], {
-    capture: true,
-  });
 }
 
-function verifyDistributionDiskImage(identity, targetPath, executableSections) {
-  const mountPoint = mkdtempSync(path.join(tmpdir(), "metawork-dmg-mount-"));
-  let attached = false;
+export function nativePackageArgs(identity, manifestPath) {
+  const args = [
+    "package",
+    "--manifest",
+    manifestPath,
+    "--target",
+    "macos",
+    "--optimize",
+    "ReleaseSafe",
+    "--assets",
+    "frontend/dist",
+  ];
+  return identity
+    ? [
+        ...args,
+        "--signing",
+        "identity",
+        "--identity",
+        identity.fingerprint,
+        "--notarize",
+        "--notary-profile",
+        notarizationProfile,
+        "--archive",
+      ]
+    : [...args, "--signing", "adhoc"];
+}
+
+export async function stageMacosInputs(bundle, destination, keySource) {
+  rmSync(destination, { recursive: true, force: true });
+  await stageAgentCoreRuntimeAssets(bundle, destination);
+  writeFileSync(
+    path.join(destination, "native-update.keys"),
+    readFileSync(keySource, "utf8").trim(),
+  );
+}
+
+function verifyBundleSignature(target, identity, identifier, deep = false) {
+  if (identity) {
+    verifyDeveloperIdSignature(target, identity, identifier, { deep });
+  } else {
+    run("/usr/bin/codesign", [
+      "--verify",
+      "--strict",
+      ...(deep ? ["--deep"] : []),
+      target,
+    ]);
+    const report = signatureReport(target);
+    if (
+      !/^Signature=adhoc$/mu.test(report) ||
+      parseCodeDirectoryIdentifier(report) !== identifier
+    )
+      throw new Error(
+        `expected ad hoc signature with identifier ${identifier}`,
+      );
+  }
+}
+
+function verifyIconFiles(app) {
+  const resources = path.join(app, "Contents/Resources");
+  const catalog = path.join(resources, "Assets.car");
+  const info = JSON.parse(
+    run("/usr/bin/xcrun", ["assetutil", "--info", catalog], { capture: true })
+      .stdout,
+  );
+  if (!info.some((item) => item.Name === "AppIcon"))
+    throw new Error("Assets.car has no AppIcon rendition");
+  const icns = readFileSync(path.join(resources, "AppIcon.icns"));
+  if (
+    icns.length <= 8 ||
+    icns.toString("ascii", 0, 4) !== "icns" ||
+    icns.readUInt32BE(4) !== icns.length
+  )
+    throw new Error("invalid AppIcon.icns");
+}
+
+function verifyApp(check, app, identity, distribution, sections) {
+  const executable = path.join(
+    app,
+    "Contents/MacOS",
+    localProductIdentity.executableName,
+  );
+  const rg = path.join(app, "Contents/MacOS/rg");
+  check("main architecture and sections", () => {
+    verifyArchitecture(executable, distribution.executable);
+    verifyMacosExecutableSections(sections, readFileSync(executable));
+  });
+  check("main signature", () =>
+    verifyBundleSignature(app, identity, localProductIdentity.bundleId, true),
+  );
+  check("rg architecture and signature", () => {
+    verifyArchitecture(rg, distribution.executable);
+    verifyBundleSignature(rg, identity, `${localProductIdentity.bundleId}.rg`);
+  });
+  check("minimum system version", () => verifyMacosMinimumSystemVersion(app));
+  check("Info.plist identity and icon names", () => verifyPlist(app));
+  check("compiled icons", () => verifyIconFiles(app));
+  check("Renderer file set and digests", () => verifyRenderer(app));
+  check("tray icon", () => verifyTrayIcon(app));
+  for (const target of ["native-update.keys", "licenses/ripgrep-LICENSE-MIT"]) {
+    check(target, () => {
+      if (
+        !readFileSync(path.join(app, "Contents/Resources", target)).equals(
+          readFileSync(path.join(inputsPath, path.basename(target))),
+        )
+      )
+        throw new Error(`packaged ${target} differs from staged input`);
+    });
+  }
+}
+
+function assessApp(app) {
+  run("/usr/bin/xcrun", ["stapler", "validate", app]);
+  run("/usr/sbin/spctl", ["--assess", "--type", "execute", "--verbose=4", app]);
+}
+
+function resourceFork(file) {
+  try {
+    return readFileSync(file + "/..namedfork/rsrc");
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    return Buffer.alloc(0);
+  }
+}
+
+export function compareAppTrees(left, right) {
+  const a = lstatSync(left),
+    b = lstatSync(right);
+  if (a.mode !== b.mode) throw new Error(`type or mode differs: ${right}`);
+  if (a.isDirectory()) {
+    const names = readdirSync(left).sort();
+    if (JSON.stringify(names) !== JSON.stringify(readdirSync(right).sort()))
+      throw new Error(`directory entries differ: ${right}`);
+    for (const name of names)
+      compareAppTrees(path.join(left, name), path.join(right, name));
+  } else if (a.isSymbolicLink()) {
+    if (readlinkSync(left) !== readlinkSync(right))
+      throw new Error(`link differs: ${right}`);
+  } else if (
+    !a.isFile() ||
+    a.size !== b.size ||
+    !readFileSync(left).equals(readFileSync(right)) ||
+    !resourceFork(left).equals(resourceFork(right))
+  ) {
+    throw new Error(`bundle file differs: ${right}`);
+  }
+}
+
+export function verifyDmgRoot(mount, appName) {
+  const entries = readdirSync(mount).sort();
+  const expected = [".DS_Store", ".background", appName, "Applications"];
+  if (
+    entries.includes(".fseventsd") &&
+    lstatSync(path.join(mount, ".fseventsd")).isDirectory()
+  )
+    expected.push(".fseventsd");
+  if (JSON.stringify(entries) !== JSON.stringify(expected.sort()))
+    throw new Error(`unexpected DMG root: ${entries.join(", ")}`);
+}
+
+function verifyArchives(
+  check,
+  dmg,
+  zip,
+  work,
+  identity,
+  distribution,
+  sections,
+) {
+  check("DMG checksum", () =>
+    run("/usr/bin/hdiutil", ["verify", dmg], { capture: true }),
+  );
+  check("DMG signature", () =>
+    verifyDeveloperIdDiskImageSignature(dmg, identity),
+  );
+  check("DMG staple", () =>
+    run("/usr/bin/xcrun", ["stapler", "validate", dmg]),
+  );
+  check("DMG Gatekeeper", () =>
+    run("/usr/sbin/spctl", [
+      "--assess",
+      "--type",
+      "open",
+      "--context",
+      "context:primary-signature",
+      "--verbose=4",
+      dmg,
+    ]),
+  );
+  const unpack = path.join(work, "unpacked");
+  run("/usr/bin/ditto", ["-x", "-k", zip, unpack]);
+  const zipApp = path.join(unpack, path.basename(packagedAppPath));
+  check("ZIP app staple and Gatekeeper", () => assessApp(zipApp));
+  const mount = mkdtempSync(path.join(tmpdir(), "metawork-dmg-"));
   try {
     run(
       "/usr/bin/hdiutil",
@@ -833,227 +752,42 @@ function verifyDistributionDiskImage(identity, targetPath, executableSections) {
         "attach",
         "-readonly",
         "-nobrowse",
+        "-noautoopen",
         "-mountpoint",
-        mountPoint,
-        targetPath,
+        mount,
+        dmg,
       ],
       { capture: true },
     );
-    attached = true;
-    const expectedAppName = `${localPackageMetadata.displayName}.app`;
-    const entries = readdirSync(mountPoint);
-    if (
-      entries.sort().join("\n") !==
-      [".DS_Store", "Applications", expectedAppName].sort().join("\n")
-    ) {
-      throw new Error(`DMG has unexpected root entries: ${entries.join(", ")}`);
-    }
-    const applicationsLink = path.join(mountPoint, "Applications");
-    if (
-      !lstatSync(applicationsLink).isSymbolicLink() ||
-      readlinkSync(applicationsLink) !== "/Applications"
-    ) {
-      throw new Error(
-        "DMG Applications entry is not an exact /Applications symlink",
+    try {
+      const name = localPackageMetadata.displayName + ".app";
+      const app = path.join(mount, name);
+      check("DMG root", () => verifyDmgRoot(mount, name));
+      check("DMG Applications link", () => {
+        if (readlinkSync(path.join(mount, "Applications")) !== "/Applications")
+          throw new Error("wrong Applications link");
+      });
+      check("DMG persisted Finder layout", () =>
+        run(layoutPython, [layoutVerifier, mount, name], { capture: true }),
       );
+      verifyApp(
+        (label, fn) => check("DMG app " + label, fn),
+        app,
+        identity,
+        distribution,
+        sections,
+      );
+      check("DMG app staple and Gatekeeper", () => assessApp(app));
+      check("ZIP/DMG app byte equality", () => compareAppTrees(app, zipApp));
+    } finally {
+      run("/usr/bin/hdiutil", ["detach", mount], { capture: true });
     }
-    verifyDeveloperIdSignature(
-      path.join(mountPoint, expectedAppName),
-      identity,
-      undefined,
-      { deep: true },
-    );
-    verifyMacosExecutableSections(
-      executableSections,
-      readFileSync(
-        path.join(
-          mountPoint,
-          expectedAppName,
-          "Contents",
-          "MacOS",
-          localProductIdentity.executableName,
-        ),
-      ),
-    );
-    verifyMacosMinimumSystemVersion(path.join(mountPoint, expectedAppName));
   } finally {
-    if (attached) {
-      run("/usr/bin/hdiutil", ["detach", mountPoint], { capture: true });
-    }
-    rmSync(mountPoint, { recursive: true, force: true });
+    // Never recursively remove a mount after a failed detach.
+    rmdirSync(mount);
   }
 }
 
-function notarizeDiskImage(
-  identity,
-  distributionDiskImagePath,
-  executableSections,
-) {
-  const result = run(
-    "/usr/bin/xcrun",
-    [
-      "notarytool",
-      "submit",
-      distributionDiskImagePath,
-      "--keychain-profile",
-      notarizationProfile,
-      "--wait",
-      "--timeout",
-      "2h",
-      "--output-format",
-      "json",
-      "--no-progress",
-    ],
-    { capture: true },
-  );
-  const submission = parseNotarySubmission(result.stdout);
-  if (submission.status !== "Accepted") {
-    throw new Error(
-      `Apple notarization ${submission.id} finished with status ${submission.status}; inspect it with xcrun notarytool log ${submission.id} --keychain-profile ${notarizationProfile}`,
-    );
-  }
-
-  run("/usr/bin/xcrun", ["stapler", "staple", "-v", distributionDiskImagePath]);
-  run("/usr/bin/xcrun", [
-    "stapler",
-    "validate",
-    "-v",
-    distributionDiskImagePath,
-  ]);
-  run("/usr/sbin/spctl", [
-    "--assess",
-    "--type",
-    "open",
-    "--context",
-    "context:primary-signature",
-    "--verbose=4",
-    distributionDiskImagePath,
-  ]);
-  run("/usr/bin/hdiutil", ["verify", distributionDiskImagePath], {
-    capture: true,
-  });
-  verifyDeveloperIdDiskImageSignature(distributionDiskImagePath, identity);
-  verifyDistributionDiskImage(
-    identity,
-    distributionDiskImagePath,
-    executableSections,
-  );
-
-  const digest = createHash("sha256")
-    .update(readFileSync(distributionDiskImagePath))
-    .digest("hex");
-  return { artifactPath: distributionDiskImagePath, digest, submission };
-}
-
-async function buildPackagedMacosApp(
-  identity,
-  distribution,
-  appIconArtifact,
-  agentCoreBundle,
-) {
-  runNode("scripts/build.mjs", [
-    "release",
-    distribution.targetId,
-    "--automatic-update-check",
-  ]);
-  const executableSections = macosExecutableSections(
-    readFileSync(
-      path.join(
-        repositoryRoot,
-        "zig-out",
-        "bin",
-        localProductIdentity.executableName,
-      ),
-    ),
-  );
-  rmSync(packagedAppPath, { recursive: true, force: true });
-  runNative([
-    "package",
-    "--target",
-    "macos",
-    "--optimize",
-    "ReleaseSafe",
-    "--assets",
-    "frontend/dist",
-    "--signing",
-    "none",
-  ]);
-  stageMacosAppIcon(appIconArtifact, packagedAppPath);
-  stageMacosMinimumSystemVersion(packagedAppPath);
-  stageMacosTrayIcon();
-  // The SDK re-verifies the signed envelope against this bundled key at install.
-  writeFileSync(
-    path.join(packagedAppPath, "Contents", "Resources", "native-update.keys"),
-    readFileSync(
-      path.join(repositoryRoot, "src/product/update_public_key.txt"),
-      "utf8",
-    ).trim(),
-  );
-  const executableDirectory = path.join(packagedAppPath, "Contents", "MacOS");
-  const runtimeAssetOptions = {
-    licenseDirectory: path.join(
-      packagedAppPath,
-      "Contents",
-      "Resources",
-      "licenses",
-    ),
-  };
-  await stageAgentCoreRuntimeAssets(
-    agentCoreBundle,
-    executableDirectory,
-    runtimeAssetOptions,
-  );
-  await verifyAgentCoreRuntimeAssets(
-    agentCoreBundle,
-    executableDirectory,
-    runtimeAssetOptions,
-  );
-  verifyPackagedMacosExecutableArchitecture(distribution.executable);
-  // Where an unsigned package stops, which is the same boundary
-  // scripts/package-windows.mjs draws: the whole distribution packaging path
-  // runs, and only the steps that need the certificate are left out. A machine
-  // without a Developer ID still proves that the .app a signed run would sign
-  // can be built and is structurally the right one, which is what makes this
-  // path checkable anywhere instead of only on the release machine.
-  if (identity === null) {
-    verifyMacosExecutableSections(
-      executableSections,
-      readFileSync(
-        path.join(executableDirectory, localProductIdentity.executableName),
-      ),
-    );
-    verifyPackagedMacosAppContents(appIconArtifact);
-    return { executableSections };
-  }
-  const ripgrepPath = path.join(executableDirectory, "rg");
-  signWithDeveloperId(ripgrepPath, identity, {
-    identifier: `${localProductIdentity.bundleId}.agentcore.rg`,
-  });
-  verifyDeveloperIdSignature(
-    ripgrepPath,
-    identity,
-    `${localProductIdentity.bundleId}.agentcore.rg`,
-  );
-  signWithDeveloperId(packagedAppPath, identity, {
-    preserveEntitlements: true,
-  });
-  verifyMacosExecutableSections(
-    executableSections,
-    readFileSync(
-      path.join(executableDirectory, localProductIdentity.executableName),
-    ),
-  );
-  return {
-    ...verifyPackagedMacosApp(identity, appIconArtifact),
-    executableSections,
-  };
-}
-
-// The same shape scripts/package-windows.mjs takes, with the opposite default:
-// Windows packaging is also the ordinary local way to build an installer, while
-// this entry only ever produces a release artifact, so leaving the certificate
-// out has to be asked for rather than fallen into. A release operator running
-// the documented command cannot end up with an unsigned .app.
 export function parseMacosPackageArguments(arguments_) {
   let architecture = "all";
   let architectureSeen = false;
@@ -1092,72 +826,138 @@ export function parseMacosPackageArguments(arguments_) {
   return Object.freeze({ architecture, signing });
 }
 
+export function prepareArchives(sdkDmg, dmg, app, zip) {
+  renameSync(sdkDmg, dmg);
+  run("/usr/bin/ditto", [
+    "-c",
+    "-k",
+    "--sequesterRsrc",
+    "--keepParent",
+    app,
+    zip,
+  ]);
+}
+
+async function packageArchitecture(distribution, bundle, identity) {
+  await stageMacosInputs(
+    bundle,
+    inputsPath,
+    path.join(repositoryRoot, "src/product/update_public_key.txt"),
+  );
+  verifyArchitecture(path.join(inputsPath, "rg"), distribution.executable);
+  runNode("scripts/build.mjs", [
+    "release",
+    distribution.targetId,
+    "--automatic-update-check",
+  ]);
+  const main = path.join(
+    repositoryRoot,
+    "zig-out/bin",
+    localProductIdentity.executableName,
+  );
+  verifyArchitecture(main, distribution.executable);
+  const sections = macosExecutableSections(readFileSync(main));
+  const packageDir = path.dirname(packagedAppPath);
+  mkdirSync(packageDir, { recursive: true });
+  const sdkDmg = path.join(
+    packageDir,
+    `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos-ReleaseSafe.dmg`,
+  );
+  rmSync(packagedAppPath, { recursive: true, force: true });
+  rmSync(sdkDmg, { force: true });
+  // SDK paths are relative to the manifest, including frontend and build outputs.
+  const manifestPath = path.join(repositoryRoot, `.macos-${randomUUID()}.zon`);
+  const source = readFileSync(path.join(repositoryRoot, "app.zon"), "utf8");
+  writeFileSync(manifestPath, macosPackageManifest(source), { flag: "wx" });
+  try {
+    runNative(nativePackageArgs(identity, manifestPath));
+  } finally {
+    rmSync(manifestPath);
+  }
+
+  const failures = [];
+  function check(label, verify) {
+    try {
+      verify();
+      console.log(`PASS ${label}`);
+    } catch (error) {
+      failures.push(`${label}: ${error.message}`);
+      console.error(`FAIL ${failures.at(-1)}`);
+    }
+  }
+  const work = mkdtempSync(path.join(packageDir, ".checking-"));
+  try {
+    const dmg = path.join(work, distribution.diskImageName);
+    const zip = path.join(work, path.basename(distribution.updateArchivePath));
+    if (identity) {
+      prepareArchives(sdkDmg, dmg, packagedAppPath, zip);
+    }
+    verifyApp(check, packagedAppPath, identity, distribution, sections);
+    if (identity)
+      verifyArchives(check, dmg, zip, work, identity, distribution, sections);
+    if (failures.length) throw new Error(failures.join("\n"));
+    if (!identity) {
+      console.log(
+        `built unsigned ${distribution.artifact} macOS verification app ${packagedAppPath} (ad hoc)`,
+      );
+      return;
+    }
+    // Invalidate the old pair before promotion. An interruption can leave a
+    // missing archive, never a new disk image next to a previous build's ZIP.
+    rmSync(distribution.updateArchivePath, { force: true });
+    renameSync(dmg, distribution.diskImagePath);
+    try {
+      renameSync(zip, distribution.updateArchivePath);
+    } catch (error) {
+      rmSync(distribution.diskImagePath);
+      throw error;
+    }
+    for (const file of [
+      distribution.diskImagePath,
+      distribution.updateArchivePath,
+    ]) {
+      console.log(`built notarized ${file} (sha256=${fileDigest(file)})`);
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 async function packageMacos(selection, signing) {
   requireMacos();
   const distributions = macosPackageTargetIds(selection).map(
     macosDistributionForAgentCoreTarget,
   );
-  const agentCoreBundles = new Map();
+  const bundles = new Map();
   for (const distribution of distributions) {
-    agentCoreBundles.set(
+    bundles.set(
       distribution.targetId,
       await resolveAgentCorePackage(repositoryRoot, {
         targetId: distribution.targetId,
       }),
     );
   }
-  const appIconArtifact = compileMacosAppIcon(
-    macosIconComposerSourcePath,
-    appIconPngSourcePath,
-  );
+  preflightMacosIcon(macosIconComposerSourcePath, appIconPngSourcePath);
+  const identity =
+    signing === "required" ? resolveDistributionIdentity() : null;
+  if (identity) run(layoutPython, [layoutVerifier, "--check-dependencies"]);
+  const lock = inputsPath + ".lock";
+  mkdirSync(path.dirname(lock), { recursive: true });
+  mkdirSync(lock);
   try {
-    // Read only when it is going to be used. Resolving it first meant a
-    // machine without the certificate could not reach any build step at all,
-    // which is why no part of this path ran anywhere but the release machine.
-    const identity =
-      signing === "required" ? resolveDistributionIdentity() : null;
     for (const distribution of distributions) {
-      const signature = await buildPackagedMacosApp(
-        identity,
+      await packageArchitecture(
         distribution,
-        appIconArtifact,
-        agentCoreBundles.get(distribution.targetId),
-      );
-      if (identity === null) {
-        console.log(
-          `built unsigned ${distribution.artifact} macOS app ${packagedAppPath}: no disk image, signature or notarization, a verification artifact and never a release artifact`,
-        );
-        continue;
-      }
-      createDistributionDiskImage(identity, distribution.diskImagePath);
-      const notarized = notarizeDiskImage(
+        bundles.get(distribution.targetId),
         identity,
-        distribution.diskImagePath,
-        signature.executableSections,
-      );
-      run("/usr/bin/xcrun", ["stapler", "staple", "-v", packagedAppPath]);
-      run("/usr/bin/xcrun", ["stapler", "validate", "-v", packagedAppPath]);
-      rmSync(distribution.updateArchivePath, { force: true });
-      run("/usr/bin/ditto", [
-        "-c",
-        "-k",
-        "--sequesterRsrc",
-        "--keepParent",
-        packagedAppPath,
-        distribution.updateArchivePath,
-      ]);
-      console.log(
-        `built notarized update archive ${distribution.updateArchivePath}`,
-      );
-      console.log(
-        `built Developer ID signed and notarized ${distribution.artifact} package ${packagedAppPath} (${signature.policy})`,
-      );
-      console.log(
-        `Apple notarization ${notarized.submission.id} accepted; final DMG ${notarized.artifactPath} (sha256=${notarized.digest})`,
       );
     }
   } finally {
-    removeCompiledMacosAppIcon(appIconArtifact);
+    try {
+      rmSync(inputsPath, { recursive: true, force: true });
+    } finally {
+      rmdirSync(lock);
+    }
   }
 }
 

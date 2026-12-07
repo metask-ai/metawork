@@ -4,7 +4,7 @@
 
 本文定义 macOS 平台使用的两套签名身份。Apple Development 只保证本机构建在重新签名后仍有稳定 `TeamIdentifier`，从而维持 Account Keychain 身份；它不是分发身份。`npm run package:macos` 使用独立的 `Developer ID Application` identity，按显式架构选择生成经过签名、公证和验证的 DMG，以及包含已 staple 应用的更新 ZIP；ZIP 的发布与签名入口见[发布流程](release.md#macos-应用内更新)。
 
-开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 只拥有 Developer ID、DMG、公证和发布验证。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
+开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 选择 Developer ID、准备打包输入并验证 SDK 产物。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
 
 两条流程都直接读取 `app.zon` 中现有的 Bundle ID 与 executable name；当前分别是 `com.metask.metawork.dev` 和 `metawork`。`app.zon` 是跨平台产品 identity 与 release version 的唯一真源，Application 通过 `src/product_identity.zig` 消费同一个 Native SDK manifest module。Account 在所有平台使用同一 persistence 合同：`com.metask.metawork.dev.account` secure service 只保存 refresh token；模型选择由 Models 的 `models.json` 独立持久化。旧开发命名空间与 retired Models 文件都不迁移、不 fallback。
 
@@ -97,9 +97,13 @@ xcrun notarytool store-credentials "metawork-notary" \
 
 ## 正式 DMG
 
-profile 验证成功后执行：
+签名机在图形会话中用 Terminal 打开版本标签对应的 `.command`，脚本遇错即停。制镜前检查 Finder 中是否仍挂载名为 `MetaWork` 的旧安装卷；如有，先退出卷中正在使用的应用并正常推出旧卷。fork.7 在两个卷同名时可能报告排版成功，却将图标留在自动排列位置。排查时用 `hdiutil info` 确认已挂载的镜像，再以最终只读卷的 `Iloc` 记录验证。首次在这个工作树打包时准备只读 Finder 数据解析器，然后运行：
 
 ```bash
+set -e
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+python3 -m venv .native/dmg-layout
+.native/dmg-layout/bin/pip install -r packaging/macos/dmg-layout-requirements.lock
 npm ci
 npm run deps:target -- x86_64-macos
 npm run package:macos
@@ -117,7 +121,7 @@ npm run package:macos -- all
 
 `arm64`、`x64` 与 `all` 是唯一有效选择；缺少所选 target 的 npm 平台包时在访问签名 identity 前明确失败。打包参数选择发布架构。
 
-## 未签名边界
+## CI 的 ad hoc 验证
 
 `package:macos` 默认 `--signing required`：正式发版命令不变，缺少 Developer ID identity 时仍然明确失败。没有证书的机器显式要求未签名模式：
 
@@ -125,25 +129,21 @@ npm run package:macos -- all
 npm run package:macos -- arm64 --signing none
 ```
 
-未签名模式跑完整条分发打包路径，只省掉需要证书的那几步：检查 npm 平台包版本、用 `actool` 编译 Icon Composer 资产、ReleaseSafe 构建、Native SDK 生成 `.app`、stage 图标与最低系统版本、部署并核验 AgentCore runtime 资产、检查主程序恰好是单一目标架构、复核 Mach-O section 与构建输出一致，以及 Bundle ID、版本、Renderer、图标与托盘资源的结构校验。到这里干净停下：不生成 DMG、不签名、不公证、不装订、不执行 Gatekeeper assessment。它产出的 `.app` 是验证产物，永远不是发布产物。
-
-这个边界和 Windows 对称：两边都能在没有凭据的机器上跑一遍打包路径，证明它还能用。未签名模式不读取签名 identity，因此也无法靠它取得任何签名或公证结论；identity 只在 `--signing required` 下解析，正式签名路径的行为不受未签名模式存在的影响。
-
-DMG 留在签名一侧不是遗漏：它的 Finder 图标视图要在真实图形会话里由 Finder 写入 `.DS_Store`，最后一步又是以 Developer ID 签名磁盘映像，两者都不是未签名验证能代替的。
+该入口向 SDK 传 `--signing adhoc`，在没有分发凭据的 CI 上验证应用、rg 的签名、架构、主程序 section、最低系统、图标、Renderer 和声明的资源字节。输出只供验证。正式路径才使用钥匙串、归档、公证及 Gatekeeper。
 
 DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事务。第一次部署具备单实例能力的版本时，测试者或用户必须先显式退出仍在运行的旧 MetaWork，再替换 `/Applications` 中的 `.app`；旧 Host 尚未持有数据目录 lease，也不理解新的启动转交协议，因此这一代际边界不具备并行运行或双写保护。完成首次切换后，同一 artifact 与数据目录的兼容版本由应用自身执行单实例转交。
 
-打包入口先要求当前 `xcode-select` 提供 allowlist 内的 Xcode `actool`，把 `assets/icons/MetaWork.icon` 编译为临时 `Assets.car` 与 fallback ICNS；普通开发、check、test 和 build 不调用该工具。随后从 `security find-identity` 精确筛选唯一 Developer ID Application identity，再从所选证书的 subject `OU` 读取 Team ID 并复核 SHA-1 fingerprint。它构建 ReleaseSafe、调用 Native SDK 生成未签名 `.app`，以打包期 Native SDK compatibility seam 原位替换 SDK 临时图标、合并 Icon Composer metadata、stage 其余完整原生资源，再以 `--options runtime --timestamp` 执行唯一一次应用签名。验证必须覆盖 Bundle ID、产品版本、Renderer、Icon Composer resource digest、托盘资源、Developer ID leaf authority、Team ID、Apple anchor、hardened runtime 和可信时间戳。`Assets.car` 与 fallback ICNS 都是发布时生成并在结束后清理的 artifact，不提交到仓库；工具版本变化必须先复核输出与真实系统视觉，再扩展 allowlist。
+### 正式产物的验证与恢复
 
-签名验证通过后，入口把 `.app` 与指向 `/Applications` 的精确符号链接放入临时 staging root，使用系统 `hdiutil` 生成可写磁盘映像，并在当前 macOS 图形用户会话中通过 Finder 写入固定图标视图：`MetaWork.app` 位于左侧、`Applications` 位于右侧，使用固定窗口和图标尺寸并隐藏工具栏与状态栏。布局写入 `.DS_Store` 后，入口卸载临时映像并转换成最终 UDZO，再以同一 Developer ID Application identity 和可信时间戳签名 DMG。入口按显式 package selection 生成 `zig-out/package/metawork-<version>-macos-arm64.dmg`、`zig-out/package/metawork-<version>-macos-x64.dmg` 或两者，并在应用签名前确认主程序恰好为对应单一 Mach-O 架构；当前不生成 Universal 包。每份最终 DMG 都直接通过钥匙串 `metawork-notary` profile 提交 `notarytool`，并等待最多 2 小时。只有 typed terminal status 精确为 `Accepted` 才继续 staple/validate DMG、执行 Gatekeeper assessment、`hdiutil verify`，并只读挂载检查根目录恰好包含布局 `.DS_Store`、`MetaWork.app` 和精确 `/Applications` 符号链接，同时复核内含应用的 Developer ID 签名。全部通过后输出 SHA-256。
+打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证，按现有 UTF-8 `trim()` 规则暂存更新公钥。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。校验要求该架构主程序的 Mach-O minos 等于 13.0。fork.7 在 plist 和 actool 中使用 11.0。
 
-`.app` 通过 Renderer 资源携带仓库根目录的 [MetaWork MIT 许可证](../LICENSE)。
+每个架构从仓库根目录的 `app.zon` 派生同目录临时清单，加入 rg、许可证、公钥、托盘 PNG 和 Icon Composer 源。SDK 调用结束后清理清单。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 改为含架构的文件名，并从同一份已 staple 的 app 用 ditto 生成更新 ZIP。
 
-应用签名前，打包入口必须从主程序的 macOS deployment target 派生 `Info.plist` 的 `LSMinimumSystemVersion`，不得沿用 Native SDK packager 的独立默认值或另建手工版本常量。签名后的应用与最终 DMG 内的应用均必须复核这份声明与主程序一致。
+打包后核验 Developer ID leaf、Team ID、Apple anchor、hardened runtime、可信时间戳、主程序和 rg 的标识及单一目标架构。主程序所有 file-backed section 的地址、文件偏移、长度和字节必须与构建输出相同，load command 不得与 section 重叠。在本地 app 及最终 DMG 内复核这些条件、最低系统和 plist 身份字段，核对 Renderer 集合与摘要、AppIcon 产物、托盘、许可证和更新公钥。应用通过 Renderer 携带仓库根目录的 [MIT 许可证](../LICENSE)。
 
-应用签名后必须复核主程序所有 file-backed section 的地址、文件偏移、长度和内容与构建输出一致，并拒绝 load command 与 section 重叠的 Mach-O。签名验证或公证通过不能替代这项 executable integrity 检查；失败时不得继续生成或提交 DMG。最终 DMG 只读挂载时必须对内含主程序重复同一检查，只有它与原始构建输出一致才能报告发布验证成功。
+验证最终 DMG 的签名、票据、Gatekeeper 与 hdiutil 校验和，然后只读挂载。根目录允许系统创建的 `.fseventsd` 目录，其余条目必须恰好为 `.DS_Store`、`.background`、`MetaWork.app` 和精确指向 `/Applications` 的符号链接。读取卷中持久化的 Finder 窗口、图标视图、背景和两项坐标。解开 ZIP，与 DMG 内应用逐项比较文件类型、模式、链接目标、普通文件及资源叉字节；两份 app 都须通过 staple 与 Gatekeeper 校验。
 
-入口先检查全部所选 npm 平台包，每轮构建替换当前 `.app`，并由 `hdiutil convert -ov` 写入对应最终 DMG。正式签名流程将已 staple 的应用归档为对应架构的更新 ZIP。`all` 中任一架构失败即使整个命令失败，已经完成签名、公证和验证的前序架构 DMG 仍是独立有效产物。等待超时不会取消 Apple 已接收的 submission，必须以原 submission ID 继续查询，不能盲目重传同一构建。
+**全部校验通过后才能上传和发布。** 成功时输出带架构名的 DMG、ZIP 和各自的 SHA-256，然后才开始下一个架构。失败时整个命令返回非零；已经完成的前序架构独立有效。SDK 的 notarytool 等待没有脚本设置的两小时上限。失败后记录阶段及已有 submission ID，用原 ID 查询结果以便诊断。可恢复的网络或时间戳故障仅重新运行失败架构的完整 `npm run package:macos -- arm64` 或 `-- x64`；凭据、输入、公证拒绝或验证失败先处理原因。签名机锁屏后若找不到 `metawork-notary`，在本机恢复钥匙串访问再重试。
 
 现有 development Bundle ID `com.metask.metawork.dev` 及其数据和 credential namespace 保持不变；DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG，不执行自动替换或安装。打包入口显式开启 `automatic-update-check`，并在签名、公证前将同一份 feed 公钥写入应用的 `Contents/Resources/native-update.keys`。SDK runner 从分发配置取得 stable/beta HTTPS feed 和公钥。测试同事退出主实例后，可用 `METAWORK_UPDATE_CHANNEL=beta /path/to/MetaWork.app/Contents/MacOS/metawork` 启动，切回时指定 `stable`。隔离演练可设置 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向回环服务，并用临时测试公钥构建测试应用。应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)，不构成 DMG 安装事务。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
 
