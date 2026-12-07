@@ -10,6 +10,10 @@
 
 - 新建 Task 的对话保存为 AgentCore 已保存会话，与 MetaCodes CLI 的会话是同一种记录，保存在应用数据目录下的 `agentcore/`：MetaWork 重启后从这份会话恢复，不再导出 checkpoint；CLI 用 `--state-dir` 指向该目录后可以用 `metacodes --resume <id>` 接着聊。此前创建的 Task 继续按 checkpoint 恢复，不迁移。历史库迁移 19 给 Task 记录会话 id，并允许恢复点记录不带 checkpoint 文件。
 
+### Changed
+
+- Native SDK 升级至 `0.11.1-fork.7`，Windows 上 WebView2 浏览器进程正常退出后，界面会自动重载，不再一直白屏。
+
 ### Fixed
 
 - AgentCore 升级至 `0.20.0-fork.1`（ABI revision 31）。中文 Windows 的 Bash 代码页文本可直接显示，完整内联输出不再引导模型读取缺失的 artifact。
