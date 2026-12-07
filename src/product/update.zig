@@ -24,6 +24,18 @@ pub const Limits = struct {
     pub const installer_signature_text = 88;
 };
 
+pub const installer_public_key: ?[32]u8 = decodeKey(std.mem.trim(u8, @embedFile("update_public_key.txt"), " \r\n"));
+
+fn decodeKey(comptime text: []const u8) ?[32]u8 {
+    if (text.len == 0) return null;
+    var key: [32]u8 = undefined;
+    const decoder = std.base64.standard.Decoder;
+    if ((decoder.calcSizeForSlice(text) catch @compileError("invalid installer public key")) != key.len)
+        @compileError("invalid installer public key");
+    decoder.decode(&key, text) catch @compileError("invalid installer public key");
+    return key;
+}
+
 fn Text(comptime capacity: usize) type {
     return struct {
         bytes: [capacity]u8 = undefined,
@@ -299,8 +311,7 @@ pub const Runtime = struct {
     download_state: DownloadState = .idle,
     download_error: DownloadError = .none,
     engine_install: bool = false,
-    // Only an explicitly provisioned legacy installer can use this port.
-    installer_key: ?[32]u8 = null,
+    installer_key: ?[32]u8 = installer_public_key,
     install: ?InstallPreparation = null,
     prepared: ?Version = null,
     install_state: InstallState = .idle,
@@ -822,19 +833,18 @@ test "updates read signed installers for the running Windows target only and ign
     }) |bytes| try std.testing.expectError(error.InvalidManifest, parseManifest(std.testing.allocator, bytes, .{ .os = .windows, .arch = .x64 }));
 }
 
-test "updates Windows distribution offers only browser handoff with a valid signed Inno entry" {
+test "updates Windows offers in-app installation with the shipped key and keeps browser download" {
+    try std.testing.expect(installer_public_key != null);
     var runtime = try Runtime.init("0.2.7", .{ .os = .windows, .arch = .x64 });
+    try std.testing.expectEqual(installer_public_key, runtime.installer_key);
     runtime.start(0, true);
     var buffer: [1024]u8 = undefined;
     const signed = try signedManifest(&buffer, "installer", 9);
     const manifest = try std.mem.replaceOwned(u8, std.testing.allocator, signed, "\"downloads\":{}", "\"downloads\":{\"windows\":{\"x64\":\"https://downloads.metask-ai.com/metawork/x64.exe\"}}");
     defer std.testing.allocator.free(manifest);
     const release = try parseManifest(std.testing.allocator, manifest, runtime.target);
-    try std.testing.expect(release.installer != null);
     try std.testing.expect(runtime.completeCheck(1, runtime.beginCheck().?, .{ .release = release }));
-    try std.testing.expect(!runtime.view().installAvailable);
-    try std.testing.expect(runtime.beginInstall("0.2.10") == null);
-    try std.testing.expect(runtime.beginLaunch("0.2.10") == null);
+    try std.testing.expect(runtime.view().installAvailable);
     try std.testing.expect(runtime.view().downloadAvailable);
     const request = runtime.beginDownload("0.2.10").?;
     try std.testing.expectEqualStrings("https://downloads.metask-ai.com/metawork/x64.exe", runtime.completeDownload(request.id, .accessible).?.slice());
