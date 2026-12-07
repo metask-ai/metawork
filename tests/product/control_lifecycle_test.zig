@@ -628,15 +628,31 @@ test "Task recent order stays fixed from Stop through terminal publication" {
 
 test "Task recent order advances once for a completed or failed Run" {
     for ([_]fixture.Plan{ .controlled, .model_error_controlled }) |plan| {
-        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 1, plan, false, .manual, "\"currentRunPhase\":\"running\"");
-        defer scenario.deinit();
-        const task = scenario.control.testTask(scenario.task_id).?;
+        fake_core.reset();
+        fake_core.setNextPlan(plan);
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, productControlConfiguration());
+        defer control.deinit();
+        defer fake_core.releaseControlled();
+        try installControlExecution(&control);
+
+        const id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const task = control.testTaskConst(id).?;
+        const created = task.durable.recent_order;
+        try std.testing.expectEqual(@as(u64, 1), created);
+        _ = try runPreparedTask(&control, id, .{ .text = "Run to completion" });
+        try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
         const running = task.durable.recent_order;
+        try std.testing.expectEqual(created + 1, running);
         fake_core.releaseControlled();
-        try waitControlSnapshot(&scenario.control, if (plan == .controlled) "\"terminal\":{\"outcome\":\"completed\"" else "\"terminal\":{\"outcome\":\"failed\"");
+        try waitControlSnapshot(&control, if (plan == .controlled) "\"terminal\":{\"outcome\":\"completed\"" else "\"terminal\":{\"outcome\":\"failed\"");
         const finished = task.durable.recent_order;
-        try std.testing.expect(finished > running);
-        try scenario.control.drainAgentEvents();
+        try std.testing.expectEqual(running + 1, finished);
+        try control.drainAgentEvents();
         try std.testing.expectEqual(finished, task.durable.recent_order);
     }
 }
@@ -7762,14 +7778,14 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
 }
 
 test "custom schedule creates updates and launches manual and timed Tasks through source authority" {
-    try testScheduledSourceAuthority(.{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 300 } });
+    try testScheduledSourceAuthority(.{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 300 } }, .completed);
 }
 
 test "calendar schedule launches manual and timed Tasks through the same durable source authority" {
-    try testScheduledSourceAuthority(.{ .calendar = .{ .start_at_unix_seconds = 2_000, .timezone = .@"Asia/Shanghai", .frequency = .daily } });
+    try testScheduledSourceAuthority(.{ .calendar = .{ .start_at_unix_seconds = 2_000, .timezone = .@"Asia/Shanghai", .frequency = .daily } }, .failed);
 }
 
-fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence) !void {
+fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence, timed_outcome: enum { completed, failed }) !void {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
     defer {
@@ -7830,12 +7846,37 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"kind\":\"calendar\"") != null);
         try std.testing.expectEqual(@as(u64, 2), try workbench.scheduledTaskEpoch(id));
     }
+    const previous_order = workbench.testTaskConst(first).?.durable.recent_order;
+    fake_core.setNextPlan(switch (timed_outcome) {
+        .completed => .controlled,
+        .failed => .model_error_controlled,
+    });
+    defer fake_core.releaseControlled();
     schedule.now = 2_000;
     workbench.onScheduledTaskTimer();
     const occurrence = workbench.schedule.store.find(id).?.last_occurrence.?;
     try std.testing.expectEqual(@as(u64, 2_000), occurrence.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(u64, 2), occurrence.task_id);
     try std.testing.expect(first != occurrence.task_id);
+    const timed = workbench.testTaskConst(occurrence.task_id).?;
+    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    const running_order = timed.durable.recent_order;
+    fake_core.releaseControlled();
+    for (0..10_000) |_| {
+        try workbench.drainAgentEvents();
+        if (task_state.productTerminalFacts(&timed.durable.runs[0].?)) |terminal| {
+            try std.testing.expectEqual(switch (timed_outcome) {
+                .completed => task_state.RunOutcome.completed,
+                .failed => task_state.RunOutcome.failed,
+            }, terminal.outcome);
+            break;
+        }
+        std.Thread.yield() catch {};
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(running_order + 1, timed.durable.recent_order);
+    try std.testing.expectEqual(previous_order + 1, running_order);
+    // The first Task was created, explicitly started with Run now, and completed.
+    try std.testing.expectEqual(@as(u64, 3), previous_order);
     for ([_]u64{ first, occurrence.task_id }) |task_id| {
         const execution = workbench.testTaskConst(task_id).?.runtime.executionConst().?;
         try std.testing.expectEqualStrings("custom_provider:" ++ TaskModelsVault.slot, execution.provider_id);

@@ -3714,10 +3714,11 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
         input: RunInput,
+        trigger: RunTrigger,
         workspace: WorkspaceOrderEffect,
         effects: OperationEffects,
     ) RunError!PreparedRun {
-        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .manual);
+        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .direct = trigger });
     }
 
     pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
@@ -3734,7 +3735,8 @@ pub const Runtime = struct {
         return self.prepareRun(task_id, binding_epoch, input, workspace, effects, .continuation);
     }
 
-    const RunInputOrigin = union(enum) { manual, queued: usize, continuation };
+    const RunTrigger = enum { user, timer };
+    const RunInputOrigin = union(enum) { direct: RunTrigger, queued: usize, continuation };
 
     fn prepareRun(
         self: *Runtime,
@@ -3750,7 +3752,7 @@ pub const Runtime = struct {
             expected_binding_epoch != task.durable.binding_epoch)
             return error.BindingEpochMismatch;
         _ = try taskExecutionInput(task);
-        if (origin == .manual and hasWaitingInputs(task)) return error.TaskBusy;
+        if (origin == .direct and hasWaitingInputs(task)) return error.TaskBusy;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task_policy.hasActiveOperation(task) or
             checkpointMutationPending(task, effects.worker.checkpoint.store_health))
@@ -3933,8 +3935,8 @@ pub const Runtime = struct {
         task.runtime.active_run_id = run_id;
         task.runtime.active_operation = .{ .run = run_id };
         task.runtime.cancel_requested = false;
-        // Waiting inputs and their continuations already moved at submission.
-        if (origin == .manual) task.durable.recent_order = self.takeRecentOrder();
+        // Queued input moved at submission. A timer launch moved at Task creation.
+        if (origin == .direct and origin.direct == .user) task.durable.recent_order = self.takeRecentOrder();
         workspace.apply();
         job.access = access.take();
         access_live = false;

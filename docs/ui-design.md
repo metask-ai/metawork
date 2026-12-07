@@ -412,7 +412,7 @@ STDIO 安全诊断区分未找到程序、权限拒绝、格式无效、其他�
 
 全局 Task 列表以“最近 / Recent”为标题，保留所有可见任务，每个 Task 在该列表中只出现一次；其上方展示“项目”区域，canonical snapshot 中 `projectEntry` 为真的 Manual Workspace 使用自己的 identity 和目录名称提供项目入口，Task 以独立 `projectId` 分组。Automatic Workspace 不生成项目，包括用户调整了默认目录上级位置的情形。两处任务入口共享选择、状态、完成提醒和任务操作，不复制 Task 状态或因项目展示改变绑定。
 
-全局列表和每个项目内部的未归档 Task 按 `recentOrder` 倒序排列，同值时按 Task id 的数值升序排列。新建 Task（含定时触发）、用户提交消息或重试时置顶，运行中插话或排队的消息以提交时刻为准。Run 正常完成、失败结束或出现需要用户处理的请求时也置顶。手动停止、回应当前请求、查看完成结果、改名、手动压缩、释放 Session 和其他状态变化均保留位置。项目之间按 Workspace `recentOrder` 倒序排列。
+全局列表和每个项目内部的未归档 Task 按 `recentOrder` 倒序排列，同值时按 Task id 的数值升序排列。新建 Task、用户提交消息或重试时置顶，运行中插话或排队的消息以提交时刻为准。定时器到点创建 Task 时置顶一次，自动启动 Run 沿用创建时的顺序。手动点击“立即运行”计为用户开始新一轮。Run 正常完成、失败结束或出现需要用户处理的请求时也置顶。手动停止、回应当前请求、查看完成结果、改名、手动压缩、释放 Session 和其他状态变化均保留位置。项目之间按 Workspace `recentOrder` 倒序排列。
 
 ```text
 Projects

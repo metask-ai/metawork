@@ -361,6 +361,7 @@ const CompletionResolution = struct {
 /// transaction order; Product Control retains authority checks and the real
 /// Task effects behind this opaque capability. Runtime never retains it.
 pub const TaskLaunch = struct {
+    source: OccurrenceSource,
     title: []const u8,
     input: []const u8,
     model_ref: models_contract.ModelRef,
@@ -1109,6 +1110,7 @@ pub const Runtime = struct {
             // Control resolves the complete source authority before the
             // durable claim. No credential or live capability enters Schedule.
             switch (tasks.preflight_fn(tasks.context, .{
+                .source = source,
                 .title = item.title,
                 .input = item.input.borrowed(),
                 .model_ref = binding.model_ref,
@@ -1166,6 +1168,7 @@ pub const Runtime = struct {
         defer claim.deinit();
         const completion = &claim.completion.?;
         const launch = tasks.launch(.{
+            .source = source,
             .title = claim.title,
             .input = claim.input,
             .model_ref = .{
