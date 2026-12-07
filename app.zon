@@ -5,6 +5,7 @@
     .description = "A native workbench for structured agent sessions.",
     .version = "0.3.4",
     .icons = .{
+        "assets/icons/MetaWork.icon",
         "assets/icons/app-icon.png",
         "assets/icons/app-icon.ico",
     },
