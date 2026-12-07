@@ -62,15 +62,6 @@ permissions: {}
 
 env:
   ZIG_VERSION: 0.16.0
-  # packaging/windows/metawork.iss includes
-  # `compiler:Languages\ChineseSimplified.isl`, which resolves inside the
-  # compiler's own directory and ships only with Inno Setup 7, so the 6.7.1 the
-  # runner image preinstalls cannot build this installer at all. The compiler
-  # is therefore installed rather than taken from the image, pinned to the
-  # version the release machine uses, with the digest from the published winget
-  # manifest.
-  INNO_SETUP_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe
-  INNO_SETUP_SHA256: 0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
@@ -323,52 +314,9 @@ jobs:
         if: matrix.architecture == 'arm64'
         run: npm run deps:target -- ${{ matrix.target }}
 
-      - name: Install the pinned Inno Setup compiler
+      - name: Install the pinned NSIS compiler
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          curl.exe --fail --location --silent --show-error --output $installer $env:INNO_SETUP_URL
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
-          $expected = $env:INNO_SETUP_SHA256.ToUpperInvariant()
-          if ($actual -ne $expected) {
-            throw "Inno Setup download digest is $actual, expected $expected"
-          }
-          # The installer is a GUI program, so the call operator would not wait
-          # for it and the next step would look for a compiler that is still
-          # being written.
-          $process = Start-Process -Wait -PassThru -FilePath $installer -ArgumentList `
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS'
-          if ($process.ExitCode -ne 0) {
-            throw "Inno Setup installer exited with $($process.ExitCode)"
-          }
-          $location = $null
-          foreach ($key in @(
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 7_is1',
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 7_is1'
-          )) {
-            $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-            if ($entry -and $entry.InstallLocation) {
-              $location = $entry.InstallLocation
-              break
-            }
-          }
-          if (-not $location) { throw 'Inno Setup 7 registered no install location' }
-          $compiler = Join-Path $location 'ISCC.exe'
-          # Asserted by name rather than left to ISCC, so a compiler without
-          # the language files the installer script requires fails here with
-          # the reason instead of inside a compile log.
-          $language = Join-Path $location 'Languages\ChineseSimplified.isl'
-          foreach ($required in @($compiler, $language)) {
-            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-              throw "Inno Setup 7 install is missing $required"
-            }
-          }
-          # Pointing the packaging script at this exact compiler settles the
-          # discovery order, so the image's preinstalled Inno Setup 6 cannot be
-          # reached through PATH and fail the gate for the wrong reason.
-          "METAWORK_INNO_SETUP_COMPILER=$compiler" >> $env:GITHUB_ENV
-          & $compiler /? | Select-Object -First 1
+        run: ./scripts/ci/install-nsis.ps1
 
       # Unsigned is the script's own default, so this is the release path with
       # nothing removed from it except the parts that need the certificate.
@@ -381,6 +329,11 @@ jobs:
         # tee as a literal.
         run: |
           npm run package:windows -- "$ARCHITECTURE" 2>&1 | tee package.log
+
+      - name: Verify Windows x64 installation and migration
+        if: matrix.architecture == 'x64'
+        shell: pwsh
+        run: ./scripts/ci/windows-migration.ps1
 
       # The size delta only reports; it never fails a build. Putting it in the
       # run summary is what makes a drifting main package visible without

@@ -41,7 +41,7 @@ test("dependency, product identity, and CI inputs select both heavy jobs", () =>
 test("Native test and distribution changes select their respective jobs", () => {
   const native = ["scripts/run-tests.mjs"];
   const packaging = [
-    "packaging/windows/metawork.iss",
+    "packaging/windows/migration.nsh",
     "assets/icons/MetaWork.icon/icon.json",
     "scripts/native-sdk-compat/macos-icon-composer.mjs",
     "scripts/main-package-contents.mjs",
@@ -112,7 +112,10 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
       GITHUB_STEP_SUMMARY: summary,
     },
   });
-  assert.equal(readFileSync(output, "utf8"), "native=false\npackaging=true\n");
+  assert.equal(
+    readFileSync(output, "utf8"),
+    "native=false\npackaging=true\nmigration=true\n",
+  );
   assert.ok(readFileSync(summary, "utf8").includes(installer));
 
   const repoUrl = pathToFileURL(repo).href;
