@@ -5,11 +5,11 @@
 1. 更新 `app.zon` 中的产品版本及各包的版本镜像，在 `CHANGELOG.md` 写入该版本的发布说明。通过 PR 将 `chore: release` 提交合入 `main`。
 2. 在合入的确切提交上推送 `v<major>.<minor>.<patch>` 标签。[Release workflow](../.github/workflows/release.yml) 核对标签属于 `main` 的历史、版本与 `app.zon` 一致，并从 CHANGELOG 对应版本段创建或更新 Release 草稿。
 3. 草稿作业通过后，CI 从该标签为 Windows 和 macOS 的 x64、ARM64 分别运行打包脚本。Windows 验证未签名安装器，macOS 验证 ad hoc 签名的 `.app`。正式分发使用**同一标签的提交**和对应 target 的锁定 AgentCore bundle，在持有签名身份的机器上按[Windows 分发](windows-distribution.md)生成并验证签名安装器，按[macOS 分发](macos-distribution.md)签名、公证并验证 DMG。
-4. 将四个浏览器安装包和两个 macOS 更新 ZIP 上传到本版本的下载目录。逐一读回验证后，在同一发布窗口公开 GitHub Release、发布两个 stable feed 并更新浏览器清单。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
+4. 将两份 macOS DMG 和两份 Windows NSIS EXE 上传到本版本的下载目录，逐一读回验证。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。本版不发布 macOS 签名 feed，也不上传打包流程生成的 macOS 更新 ZIP。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
 
-## Windows 和旧版客户端的浏览器下载清单
+## 浏览器下载清单
 
-Windows 和读取旧清单的客户端从 [Update owner](../src/product/update.zig) 指定的 `https://metawork.metask-ai.com/manifest.json` 检查更新。生产清单在仓库外，由发布者通过 CloudBase 静态托管控制台或 `tcb` CLI 覆盖同一路径。推送标签只启动发布 workflow，清单需要单独上传。
+本版 macOS 和 Windows 客户端都从 [Update owner](../src/product/update.zig) 指定的 `https://metawork.metask-ai.com/manifest.json` 检查更新。生产清单在仓库外，由发布者通过 CloudBase 静态托管控制台或 `tcb` CLI 覆盖同一路径。推送标签只启动发布 workflow，清单需要单独上传。
 
 清单的 `version` 与发布版本一致。为每个操作系统和架构填写相应产物的完整 HTTPS 地址，同时更新目录、文件名和查询参数。`release` 取版本号，`rev` 取上传日期（`yyyymmdd`）。下面是 0.2.13 的已发布格式示例。
 
@@ -29,11 +29,13 @@ Windows 和读取旧清单的客户端从 [Update owner](../src/product/update.z
 }
 ```
 
-继续发布上述四个下载目标。Windows x64 和 arm64 指向已验签、已读回校验的 NSIS EXE，地址位于 `https://downloads.metask-ai.com/` 下。发布下载页及清单时省略 `installers` 字段，使 Windows 用户通过浏览器下载安装包；现有应用内 Inno 安装路径只适用于提供了相应清单条目的旧分发。beta 发布只更新 beta feed。
+继续发布上述四个下载目标。Windows x64 和 arm64 指向已验签、已读回校验的 NSIS EXE，地址位于 `https://downloads.metask-ai.com/` 下。发布下载页及清单时省略 `installers` 字段，使 Windows 用户通过浏览器下载安装包；现有应用内 Inno 安装路径只适用于提供了相应清单条目的旧分发。
 
 <a name="macos-应用内更新"></a>
 
 ## macOS 签名 feed
+
+以下步骤仅供重新启用 macOS 应用内更新后使用。本版跳过本节全部步骤。
 
 每个渠道、每个 SDK target 有一份独立的 Ed25519 envelope。客户端地址为 `https://metawork.metask-ai.com/updates/{channel}/{target}/native-update.json`。默认渠道是 `stable`，测试同事手动选择 `beta`。渠道写入签名 payload；把 beta 升为 stable 时，对已验证的同一版本 ZIP 用 `--channel stable` 重新签名。
 
