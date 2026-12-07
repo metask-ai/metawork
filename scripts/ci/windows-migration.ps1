@@ -3,7 +3,9 @@ $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
 function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Run-Setup($Exe, $Arguments, $Expected = 0) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
+    Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
     if ($process.ExitCode -ne $Expected) {
         Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
     }

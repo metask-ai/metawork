@@ -1,6 +1,9 @@
 param([Parameter(Mandatory)][string]$Target)
 
 $ErrorActionPreference = 'Stop'
+# Installers launched from pwsh can inherit its incompatible module search path.
+# All migration cmdlets come with the native Windows PowerShell installation.
+$env:PSModulePath = "$PSHOME\Modules"
 # FILE_ATTRIBUTE_REPARSE_POINT, also readable under constrained language.
 $reparsePoint = 0x400
 $legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1'

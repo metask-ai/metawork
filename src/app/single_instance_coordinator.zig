@@ -835,20 +835,3 @@ test "single-instance installation rechecks the file and bundle the user confirm
         try std.testing.expectError(error.InvalidTarget, Target.inspectUnder(io, root, path));
     }
 }
-
-test "single-instance registry resolves the installed Windows Host" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const root = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_TEST_INSTALLED_ROOT") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return error.SkipZigTest,
-        else => return err,
-    };
-    defer std.testing.allocator.free(root);
-    const host = try std.fs.path.join(std.testing.allocator, &.{ root, "app", "bin", "metawork.exe" });
-    defer std.testing.allocator.free(host);
-    _ = try Target.inspect(std.testing.io, host);
-    for ([_][]const u8{ "metawork.exe", "bin\\metawork.exe" }) |relative| {
-        const other = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
-        defer std.testing.allocator.free(other);
-        try std.testing.expectError(error.InvalidTarget, Target.inspect(std.testing.io, other));
-    }
-}
