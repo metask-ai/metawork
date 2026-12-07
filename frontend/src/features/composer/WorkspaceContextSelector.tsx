@@ -134,23 +134,32 @@ export function WorkspaceContextSelector({
                     <span className="selection-menu-item-copy">
                       <span className="selection-menu-item-label">
                         <span className="selection-menu-item-leading">
-                          <Icon
-                            name={
-                              item.id === openLocalFolder
-                                ? "folder-open"
-                                : item.id === automaticWorkspaceOptionId
+                          {item.id === openLocalFolder ? (
+                            <span className="composer-workspace-picker-icon">
+                              <Icon name="folder-open" />
+                            </span>
+                          ) : (
+                            <Icon
+                              name={
+                                item.id === automaticWorkspaceOptionId
                                   ? "folder-x"
                                   : "workspace"
-                            }
-                          />
+                              }
+                            />
+                          )}
                         </span>
                         <span>{item.label}</span>
                       </span>
                     </span>
-                    {item.authorization === "removing" &&
-                      t("workspace.removing_short")}
-                    {item.authorization === "reauthorization_required" &&
-                      t("workspace.access_required_short")}
+                    {item.authorization !== "available" && (
+                      <span className="selection-menu-item-trailing">
+                        {t(
+                          item.authorization === "removing"
+                            ? "workspace.removing_short"
+                            : "workspace.access_required_short",
+                        )}
+                      </span>
+                    )}
                   </Combobox.Item>
                 ))}
               </Combobox.List>

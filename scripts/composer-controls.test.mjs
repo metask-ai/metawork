@@ -4883,8 +4883,7 @@ test("Workspace menu keeps each folder icon and name in one row", async () => {
       const [leading, name, ...rest] = row.children;
       assert.equal(rest.length, 0);
       assert.ok(leading.matches(".selection-menu-item-leading"));
-      assert.equal(leading.children.length, 1);
-      assert.equal(leading.firstElementChild.tagName, "svg");
+      assert.equal(leading.querySelectorAll("svg").length, 1);
       assert.equal(name.tagName, "SPAN");
       return name.textContent;
     }),
@@ -4905,6 +4904,57 @@ test("Workspace menu keeps each folder icon and name in one row", async () => {
   assert.match(
     stylesheet,
     /\.composer-workspace-menu \.selection-menu-item-leading svg\s*\{[^}]*width: 16px;[^}]*height: 16px;/su,
+  );
+});
+
+test("Workspace menu separates the folder picker and mutes directory status hints", async () => {
+  renderComposer({
+    workspaceEditable: true,
+    workspaceOptions: [
+      { id: "automatic", label: "Default", authorization: "available" },
+      { id: "saved", label: "/repo/saved", authorization: "available" },
+      { id: "leaving", label: "/repo/leaving", authorization: "removing" },
+      {
+        id: "moved",
+        label: "/repo/moved",
+        authorization: "reauthorization_required",
+      },
+    ],
+    selectedWorkspaceOptionId: "automatic",
+  });
+  await userEvent
+    .setup()
+    .click(screen.getByRole("combobox", { name: "Choose working directory" }));
+  const options = await screen.findAllByRole("option");
+  const rows = options.map((option) => ({
+    name: option.querySelector(".selection-menu-item-label > span:last-child")
+      .textContent,
+    picker: option.querySelectorAll(
+      ".selection-menu-item-leading > .composer-workspace-picker-icon > svg",
+    ).length,
+    trailing: Array.from(option.children)
+      .filter((child) => child.matches(".selection-menu-item-trailing"))
+      .map((hint) => hint.textContent),
+  }));
+  assert.deepEqual(rows, [
+    { name: "/repo/saved", picker: 0, trailing: [] },
+    { name: "/repo/leaving", picker: 0, trailing: ["Removing"] },
+    { name: "/repo/moved", picker: 0, trailing: ["Directory unavailable"] },
+    { name: "Open local folder", picker: 1, trailing: [] },
+    { name: "Default", picker: 0, trailing: [] },
+  ]);
+  assert.ok(options[3].previousElementSibling);
+  const stylesheet = readFileSync(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-menu\s+\.selection-menu-item:has\(\.composer-workspace-picker-icon\):not\(\s*:first-child\s*\)::before\s*\{[^}]*border-top: 1px solid/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.selection-menu-item-trailing\s*\{[^}]*color: var\(--ui-content-muted\);/su,
   );
 });
 
