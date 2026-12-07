@@ -269,7 +269,7 @@ import {
   searchWorkbench,
   boundedSearchQuery,
   selectActiveTask,
-  orderedDirectories,
+  orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
   type SearchResult,
@@ -1702,16 +1702,14 @@ export default function App() {
     )
       clearFileChanges();
   }, [reviewTab?.taskId, reviewTab?.runId]);
-  const directories = useMemo(
-    () => orderedDirectories(snapshot.workspaces),
+  const projects = useMemo(
+    () => orderedProjects(snapshot.workspaces),
     [snapshot.workspaces],
   );
   const initialNewTaskProjectId =
     route === "workbench"
-      ? (directories.find(
-          (workspace) =>
-            workspace.projectEntry &&
-            workspace.id === selectedTaskSummary?.projectId,
+      ? (projects.find(
+          (workspace) => workspace.id === selectedTaskSummary?.projectId,
         )?.id ?? null)
       : null;
   const navigableTaskItems = useMemo(
@@ -3372,7 +3370,7 @@ export default function App() {
     if (!beginDraftContextChange()) return;
     if (
       workspaceId !== automaticWorkspaceOptionId &&
-      !directories.some(
+      !projects.some(
         (workspace) =>
           workspace.id === workspaceId &&
           workspace.authorization === "available",
@@ -5741,7 +5739,7 @@ export default function App() {
             disabled:
               Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
-          ...directories.map((workspace) => ({
+          ...projects.map((workspace) => ({
             path: workspace.redacted ? undefined : workspace.canonicalRoot,
             id: workspace.id,
             label: workspace.displayName || workspace.canonicalRoot,

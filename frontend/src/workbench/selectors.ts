@@ -48,20 +48,16 @@ function permissionReviewInProgress(task: TaskNavigation): boolean {
   );
 }
 
-export function orderedDirectories(workspaces: readonly WorkspaceView[]) {
+export function orderedProjects(workspaces: readonly WorkspaceView[]) {
   return workspaces
-    .filter((workspace) => workspace.kind === "manual")
+    .filter(
+      (workspace) => workspace.kind === "manual" && workspace.projectEntry,
+    )
     .sort((left, right) => {
       const leftOrder = BigInt(left.recentOrder);
       const rightOrder = BigInt(right.recentOrder);
       return rightOrder > leftOrder ? 1 : rightOrder < leftOrder ? -1 : 0;
     });
-}
-
-export function orderedProjects(workspaces: readonly WorkspaceView[]) {
-  return orderedDirectories(workspaces).filter(
-    (workspace) => workspace.projectEntry,
-  );
 }
 
 export function orderedTasks<T extends TaskNavigation>(tasks: T[]): T[] {
