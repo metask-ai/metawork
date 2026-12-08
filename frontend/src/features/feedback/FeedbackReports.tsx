@@ -427,6 +427,7 @@ function FeedbackDialog({
                     request.crash
                       ? "report.attach_crash_session"
                       : "report.attach_session",
+                    { title: taskTitle(sessions[0]!) },
                   )}
                 </label>
               )}

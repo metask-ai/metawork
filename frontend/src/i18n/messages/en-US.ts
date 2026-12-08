@@ -418,7 +418,7 @@ export const enUS = {
   "report.description_placeholder":
     "What happened, or what would you like to see?",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach this Task's conversation",
+  "report.attach_session": "Attach the conversation of “{title}”",
   "report.preparing": "Preparing…",
   "report.preview": "Preview",
   "report.send": "Send",
@@ -450,7 +450,7 @@ export const enUS = {
   "report.automatic_errors_help":
     "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
   "report.attach_crash_session":
-    "Attach the conversation of the Task that was running",
+    "Attach the conversation of “{title}”, which was running at the crash",
   "report.attach_recent_session": "Attach a Task's conversation",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
