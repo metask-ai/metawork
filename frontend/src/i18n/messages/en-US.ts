@@ -2309,8 +2309,7 @@ export const enUS = {
     "The selected skill is disabled for this task.",
   "mutation.reason.invalid_skill_arguments":
     "Review the message or choose another Skill, then try again.",
-  "mutation.reason.missing_instruction":
-    "Describe what you want the Agent to do with the attached text.",
+  "mutation.reason.missing_instruction": "The message text is empty.",
   "mutation.reason.unsupported_attachment":
     "The attachment is no longer available or valid.",
   "mutation.reason.capacity_reached":

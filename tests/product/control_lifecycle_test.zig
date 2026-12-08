@@ -6760,6 +6760,10 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     };
     var acceptance = Acceptance{};
     const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
+    const blank = try workbench.sendInput("blank", task_id, .{ .text = " \r\n" });
+    try std.testing.expectEqual(.rejected, blank.outcome);
+    try std.testing.expectEqual(.missing_instruction, blank.reason.?);
+
     _ = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
         .text = "Compare these",
         .attachment_ids = &ids,
@@ -6770,6 +6774,9 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(!workbench.releaseAttachment(ids[1]));
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
 
+    // The fixture model takes the user's text and one file reference per image.
+    try std.testing.expectEqual(@as(usize, 3), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.multimodal_reference_count);
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
@@ -6801,6 +6808,8 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         .{pure_run_id},
     );
     try waitControlSnapshot(&workbench, terminal);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
     const pure_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -6818,19 +6827,9 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         &text_descriptor_storage,
     );
     const text_ids = [_]u64{text_descriptors[0].id};
-    try std.testing.expectError(error.MissingInstruction, workbench.runTask(task_id, .{
-        .multimodal = .{ .text = " \r\n", .attachment_ids = &text_ids },
-    }));
-    try std.testing.expect(workbench.releaseAttachment(text_ids[0]));
-
-    const retry_descriptors = try workbench.stageAttachments(
-        &text_files,
-        &text_descriptor_storage,
-    );
-    const retry_ids = [_]u64{retry_descriptors[0].id};
     const text_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
-        .text = "Summarize this file",
-        .attachment_ids = &retry_ids,
+        .text = "",
+        .attachment_ids = &text_ids,
     } });
     const text_terminal = try std.fmt.bufPrint(
         &terminal_needle,
@@ -6842,10 +6841,12 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(std.mem.indexOf(
         u8,
         text_snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Summarize this file\",\"attachments\":[{\"kind\":\"file\",\"displayName\":\"report.docx\",\"sizeBytes\":\"12\",\"canReference\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
+        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"file\",\"displayName\":\"report.docx\",\"sizeBytes\":\"12\",\"canReference\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, text_snapshot, "PK\x03\x04\x00\xffbinary") == null);
-    try std.testing.expect(!workbench.releaseAttachment(retry_ids[0]));
+    try std.testing.expect(!workbench.releaseAttachment(text_ids[0]));
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
 }
 
 test "bounded executor rejects overflow and close cancels a queued Run" {
@@ -7082,33 +7083,32 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
 
     descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
-    const run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
-        .text = "Summarize by month",
+    const sent = try workbench.sendInput("skill-with-file", task_id, .{ .multimodal = .{
+        .text = "",
         .attachment_ids = &ids,
         .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = catalog.revision, .selection_revision = catalog.selection_revision.? },
     } });
-    var terminal_needle: [96]u8 = undefined;
-    try waitControlSnapshot(&workbench, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{run_id}));
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
     fake_core.lock();
     const block = fake_core.selected_skill_block;
     const part_count = fake_core.multimodal_part_count;
     const references = fake_core.multimodal_reference_count;
     fake_core.unlock();
-    // One Core MULTIMODAL Run: the user's text, the attachment reference, and
-    // the selection as the Run's one Host block holding only catalog facts.
+    // Core receives the attachment reference and the selected Skill's Host block.
     try std.testing.expectEqualStrings(
         "For this message the user explicitly selected the Skill \"review\" (skill_id " ++ fixture.fixture_skill_id ++
             ") in the composer. Invoke the Skill \"review\" first, then apply it to the user's request and the attached files.",
         block.?,
     );
-    try std.testing.expectEqual(@as(usize, 2), part_count);
+    try std.testing.expectEqual(@as(usize, 1), part_count);
     try std.testing.expectEqual(@as(usize, 1), references);
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Summarize by month\",\"attachments\":[{\"kind\":\"file\",\"displayName\":\"sales.xlsx\",\"sizeBytes\":\"9\",\"canReference\":true,\"redacted\":false}],\"skill\":{\"skillId\":\"" ++
+        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"file\",\"displayName\":\"sales.xlsx\",\"sizeBytes\":\"9\",\"canReference\":true,\"redacted\":false}],\"skill\":{\"skillId\":\"" ++
             fixture.fixture_skill_id ++ "\",\"catalogRevision\":\"" ++ fixture.fixture_catalog_revision ++
             "\",\"invocationName\":\"review\",\"displayName\":\"Review\"},\"redacted\":false}",
     ) != null);
@@ -7117,6 +7117,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
     const plain_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{ .text = "Again", .attachment_ids = &ids } });
+    var terminal_needle: [96]u8 = undefined;
     try waitControlSnapshot(&workbench, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{plain_run_id}));
     fake_core.lock();
     defer fake_core.unlock();

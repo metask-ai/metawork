@@ -1,4 +1,5 @@
 import {
+  composerDraftHasContent,
   draftWithoutAttachments,
   emptyComposerDraft,
   parseSlashInput,
@@ -45,9 +46,9 @@ export function newTaskDraftMoveDecision(
   sourceHasDirectory = false,
   targetHasDirectory = false,
 ) {
-  if (!draftHasContent(source) && !sourceHasDirectory)
+  if (!composerDraftHasContent(source) && !sourceHasDirectory)
     return "preserve_target" as const;
-  if (draftHasContent(target) || targetHasDirectory)
+  if (composerDraftHasContent(target) || targetHasDirectory)
     return "preserve_both" as const;
   return "move" as const;
 }
@@ -59,7 +60,7 @@ export function prepareRetryDraft(
   draft: ComposerDraft;
   kind: "prepared" | "preserved" | "too_long";
 } {
-  if (draftHasContent(currentDraft))
+  if (composerDraftHasContent(currentDraft))
     return { draft: currentDraft, kind: "preserved" };
   if (!composerDraftWithinLimits({ kind: "text", text: instruction }))
     return { draft: currentDraft, kind: "too_long" };
@@ -89,14 +90,6 @@ export function appendHandoffQuote(
   if (!composerDraftWithinLimits(draft))
     return { draft: currentDraft, kind: "too_long" };
   return { draft, kind: "prepared" };
-}
-
-function draftHasContent(draft: ComposerDraft) {
-  return (
-    draft.kind === "skill" ||
-    draft.text.trim().length > 0 ||
-    (draft.kind === "multimodal" && draft.attachments.length > 0)
-  );
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]) {
@@ -285,7 +278,7 @@ function writeDraftValue(
   legacyKey: string,
   value: ComposerDraft,
 ): void {
-  if (!draftHasContent(value)) {
+  if (!composerDraftHasContent(value)) {
     target.removeItem(key);
     target.removeItem(legacyKey);
     return;
@@ -398,7 +391,7 @@ export function writeNewTaskDraftRecord(
     if (!target) return;
     const key = `${newTaskPrefix}${projectKey}`;
     if (
-      !draftHasContent(value.content) &&
+      !composerDraftHasContent(value.content) &&
       value.directory.kind === "project_default"
     ) {
       target.removeItem(key);

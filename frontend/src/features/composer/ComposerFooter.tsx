@@ -373,9 +373,7 @@ export function ComposerFooter({
   const draftWithinLimits = composerDraftWithinLimits(draft);
   const sendEnabled =
     canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
-  const hasDraft =
-    (draft.kind === "multimodal" && draft.attachments.length > 0) ||
-    composerDraftHasContent(draft);
+  const hasDraft = composerDraftHasContent(draft);
   const submitPrimary = () => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
