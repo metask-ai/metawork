@@ -4081,7 +4081,7 @@ async function selectRenderedMode(taskId, targetMode) {
       "approval Renderer choice",
     );
     assert.equal(choice.overflow, false);
-    assert.match(choice.label, /先停止当前运行|Stops the current run/);
+    assert.match(choice.label, /当前运行将继续|The current run continues/);
     const evidence = join(root, ".zig-cache", "agentcore-r19");
     await mkdir(evidence, { recursive: true });
     const image = await webview.send("Page.captureScreenshot", {

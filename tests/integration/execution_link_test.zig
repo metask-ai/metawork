@@ -877,6 +877,44 @@ test "Product with an empty local queue waits for execution to forward preceding
     try std.testing.expectEqual(forwarded.request_id, task.runtime.pending_ui_request_id);
 }
 
+test "a live approval update crosses the execution link with Run identity and returns terminal verification" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "hold the first request" });
+    const task = control.testTask(task_id).?;
+    const run = &task.durable.runs[0].?;
+    const session = task.runtime.attached().?.binding.owner.?.session;
+    _ = try waitApproval(&wake, session, 1, true);
+    {
+        const handle = run.execution.?.run_control;
+        var stale = handle;
+        stale.generation += 1;
+        var stale_lease = stale.tryAcquireLease() orelse return error.MissingLease;
+        defer stale_lease.deinit();
+        try std.testing.expect(stale_lease.updatePermissionMode(.full_access) == .busy);
+        var lease = handle.tryAcquireLease() orelse return error.MissingLease;
+        defer lease.deinit();
+        const updated = lease.updatePermissionMode(.full_access);
+        try std.testing.expectEqual(@as(?u64, 1), updated.accepted);
+    }
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(run_id, task.runtime.active_operation.run);
+    // The fixture holds this Run until the user explicitly stops it.
+    try control.stopTask(task_id);
+    try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+    try std.testing.expect(run.permission_verification.? == .matched);
+}
+
 fn waitApproval(wake: *Wake, session: agent.SessionPort, request_id: u64, forwarded: bool) !agent.SessionPort.PendingUiObservation {
     while (true) {
         wake.event.reset();

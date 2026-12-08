@@ -160,11 +160,6 @@ export async function runApprovalModeVertical({
     );
     const run = current.runs.find((run) => run.id === runId);
     assert.equal(run.phase, phase, JSON.stringify(run.terminal));
-    // Every cancelled Run in this audit is stopped by an approval change that
-    // crosses the Core profile boundary, which is a Product reason of its own
-    // rather than a user Stop.
-    if (phase === "cancelled")
-      assert.equal(run.terminal.cause, "approval_mode_change");
     return observe(`run:${runId}:${phase}`, current);
   };
   const checkedCheckpoint = async (kind, id) => {
@@ -254,17 +249,30 @@ export async function runApprovalModeVertical({
   const reuseRun = await runGrant("mode-grant-noop-reuse");
   await grantTerminal(reuseRun, { noUi: true });
 
-  const cancelledRun = await start("mode-switch-cancelled-tool", [
+  const liveRun = await start("mode-switch-pending-tool", [
     toolSse("mode-cancel", "mode-cancel-tool", "Bash", {
       command: `powershell -NoProfile -Command "Set-Content -LiteralPath '${markerPath}' -Value unexpected"`,
     }),
+    toolSse("mode-live-next", "mode-live-next-tool", "Bash", { command }),
+    textSse("mode-live-done", "next command completed"),
   ]);
-  await pending(cancelledRun);
+  const oldCard = await pending(liveRun);
   const switched = await setMode("full_access", true);
-  assert.equal(switched.pendingUi, null);
-  await terminal(cancelledRun, { phase: "cancelled" });
+  assert.equal(switched.pendingUi?.requestId, oldCard.requestId);
+  assert.equal(switched.pendingUi.previousPolicy, true);
+  assert.deepEqual([...switched.pendingUi.availableChoices].sort(), [
+    "allow_once",
+    "deny_once",
+  ]);
+  await answer(oldCard, "deny_once");
+  const finished = await terminal(liveRun);
+  const calls = finished.runs.find((run) => run.id === liveRun).tools;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].isError, true);
+  assert.equal(calls[1].bash.result.exitCode, 0);
+  assert.ok(calls[1].bash.result.stdout.includes("MODE_GRANT"));
   await expectMissing(markerPath);
-  await checkedCheckpoint("approval", revision);
+  await checkedCheckpoint("run", liveRun);
   assert.equal(
     (await readTask(taskId)).runs.every(
       (run) => run.permissionProfile === "approval_required",
@@ -336,112 +344,34 @@ export async function runApprovalModeVertical({
     },
   ]);
   await terminal(waitedRun, { noUi: true });
-  let cancelledJobId;
-  const waitingRun = await start("mode-bash-output-cancel", [
-    toolSse("mode-background-cancel", "mode-background-cancel-tool", "Bash", {
-      command: 'powershell -NoProfile -Command "Start-Sleep -Seconds 30"',
-      run_in_background: true,
+  const waitingRun = await start("mode-switch-during-command", [
+    toolSse("mode-long", "mode-long-tool", "Bash", {
+      command:
+        'powershell -NoProfile -Command "Start-Sleep -Seconds 5; Write-Output MODE_UNINTERRUPTED"',
     }),
-    (payload) => {
-      const result = payload.messages
-        .at(-1)
-        .content.find(
-          (part) =>
-            part.type === "tool_result" &&
-            part.tool_use_id === "mode-background-cancel-tool",
-        );
-      assert.ok(result);
-      const encoded =
-        typeof result.content === "string"
-          ? result.content
-          : result.content.map((part) => part.text ?? "").join("");
-      cancelledJobId = JSON.parse(encoded).job_id;
-      assert.ok(cancelledJobId);
-      return backgroundTool(
-        "mode-wait-cancel",
-        "mode-wait-cancel-tool",
-        "BashOutput",
-        {
-          wait_ms: 30_000,
-          until: "exit",
-          max_bytes: 1024,
-        },
-      )(payload);
-    },
+    toolSse("mode-next", "mode-next-tool", "Bash", { command }),
+    textSse("mode-next-done", "switched back to manual"),
   ]);
   await poll(
-    async () => {
-      const current = await readTask(taskId);
-      return current.runs
+    async () =>
+      (await readTask(taskId)).runs
         .find((run) => run.id === waitingRun)
         ?.tools.some(
-          (tool) => tool.name === "BashOutput" && tool.state === "running",
-        );
-    },
+          (tool) => tool.name === "Bash" && tool.state === "running",
+        ),
     30_000,
-    "BashOutput long wait in real Core",
+    "long command running",
   );
-  const cancelStarted = Date.now();
-  const beforeBusy = await readTask(taskId);
-  const busyAck = await invoke("metawork.tasks.setApprovalMode", {
-    taskId,
-    targetMode: "manual",
-    expectedBindingEpoch: beforeBusy.binding.epoch,
-    expectedApprovalRevision: revision,
-  });
-  assert.equal(busyAck.accepted, true);
-  const busyResult = await poll(
-    async () => {
-      const current = await readTask(taskId);
-      return !current.approvalChange &&
-        current.approvalResult?.outcome === "failed"
-        ? current
-        : null;
-    },
-    30_000,
-    "active background job prevents checkpoint mutation",
-  );
-  assert.equal(busyResult.approvalResult.reason, "busy");
-  assert.equal(busyResult.approvalMode, "full_access");
-  assert.equal(busyResult.approvalRevision, revision);
-  await terminal(waitingRun, { phase: "cancelled" });
-  assert.equal(
-    (await readTask(taskId)).runs.length,
-    beforeBusy.runs.length,
-    "switch replayed a Run",
-  );
-  observations.push({
-    label: "BashOutput:cancel",
-    elapsedMs: Date.now() - cancelStarted,
-    switchFailure: "busy",
-  });
-  // A cancelled Run does not terminate Session-owned background jobs. Explicit
-  // user execution uses the official tool before another switch is requested.
-  const killRun = await start("mode-end-background-job", [
-    toolSse("mode-kill", "mode-kill-tool", "KillShell", {
-      job_id: cancelledJobId,
-    }),
-    (payload) => {
-      const result = payload.messages
-        .at(-1)
-        .content.find(
-          (part) =>
-            part.type === "tool_result" &&
-            part.tool_use_id === "mode-kill-tool",
-        );
-      assert.ok(result);
-      assert.equal(result.is_error ?? false, false);
-      const encoded =
-        typeof result.content === "string"
-          ? result.content
-          : result.content.map((part) => part.text ?? "").join("");
-      assert.equal(JSON.parse(encoded).status, "killed");
-      return textSse("mode-kill-done", "mode background job explicitly ended");
-    },
-  ]);
-  await terminal(killRun, { noUi: true });
   await setMode("manual");
-  await checkedCheckpoint("approval", revision);
+  const nextRequest = await pending(waitingRun);
+  assert.equal(nextRequest.presentation.command, command);
+  await answer(nextRequest, "allow_once");
+  const afterWait = await terminal(waitingRun);
+  const commands = afterWait.runs.find((run) => run.id === waitingRun).tools;
+  assert.equal(commands.length, 2);
+  assert.ok(commands[0].bash.result.stdout.includes("MODE_UNINTERRUPTED"));
+  assert.equal(commands[1].bash.result.exitCode, 0);
+  await checkedCheckpoint("run", waitingRun);
 
   const automatic = await create(
     { kind: "automatic" },

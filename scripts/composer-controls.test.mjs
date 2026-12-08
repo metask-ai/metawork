@@ -4773,7 +4773,7 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /The current run continues/,
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4787,6 +4787,24 @@ test("existing conversation approval selection is Host-controlled and restores k
     }),
   );
   assert.match(trigger.textContent, /Automatic approval/);
+  result.rerender(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+    ),
+  );
+  assert.match(
+    screen.getByRole("status").textContent,
+    /checked when the run ends/,
+  );
+  await user.click(trigger);
+  await user.click(screen.getByRole("option", { name: /Manual approval/ }));
+  assert.deepEqual(selected, ["auto_review", "manual"]);
   await user.keyboard("{Enter}{Escape}");
   assert.equal(document.activeElement, trigger);
 });

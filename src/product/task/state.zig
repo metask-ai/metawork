@@ -1224,6 +1224,9 @@ pub const RunRecord = struct {
     next_input_id: u64 = 1,
     /// Worker writes before publishing terminal; readers require that publication.
     completed_input_counts: ?agent.InputCounts = null,
+    permission_verification: ?agent.PermissionVerification = null,
+    previous_review_delegated: bool = false,
+    prior_policy_request_id: ?u64 = null,
     assistant: TrackedText = .{},
     assistant_redacted: bool = false,
     /// Cumulative byte ends for each non-empty, closed commentary group in
@@ -1400,6 +1403,7 @@ pub const UiRecordState = enum {
 };
 
 pub const UiRecord = struct {
+    pub const ReviewAuthority = struct { approval_revision: u64, policy_generation: u64 };
     pub const Review = task_attachment.PermissionReviewState.Audit;
     pub const ReviewOutcome = task_attachment.PermissionReviewState.Outcome;
     pub const ReviewCause = task_attachment.PermissionReviewState.Cause;
@@ -1411,6 +1415,7 @@ pub const UiRecord = struct {
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
     answered_by: ?enum { user, reviewer } = null,
+    review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
     review_reason_len: usize = 0,
@@ -1611,6 +1616,8 @@ pub const ApprovalChange = struct {
         outcome_unknown,
     } = .waiting,
     baseline_confirmed: bool = false,
+    live_run_id: ?u64 = null,
+    correcting_mode: bool = false,
     recovery_attempt_id: ?u64 = null,
     recovery_wait: ?struct { binding_epoch: u64, reason: ApprovalRecoveryWait } = null,
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
@@ -1646,6 +1653,7 @@ pub const Task = struct {
     skills_unavailable: bool = false,
     approval_change: ?ApprovalChange = null,
     approval_result: ?ApprovalResult = null,
+    verifying_run_id: ?u64 = null,
     /// One recovery step may retire its candidate plus the three finishRecovery
     /// records. Further checkpoint transitions wait for this batch to enqueue.
     pending_checkpoint_retirements: [4]?@FieldType(checkpoint_record.Record, "blob") = @splat(null),
@@ -1675,6 +1683,11 @@ pub const Task = struct {
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {
         if (ApprovalMode.fromFacts(self.durable.permission_profile, self.durable.permission_review_delegated) != .auto_review) return .idle;
+        if (self.runtime.pending_ui_request_id != 0) {
+            if (findRunConst(self.durable.runs, self.runtime.active_run_id)) |run| {
+                if (run.prior_policy_request_id == self.runtime.pending_ui_request_id) return .needs_user;
+            }
+        }
         return self.runtime.permission_review.phaseForRequest(self.runtime.active_run_id, self.runtime.pending_ui_request_id);
     }
 

@@ -790,6 +790,7 @@ pub fn writePendingUi(
     run_id: u64,
     order: u64,
     permission: agent.PermissionRequest,
+    previous_policy: bool,
 ) Error!void {
     const candidate_target = if (permission.candidate) |candidate| candidate.target else null;
     const target_sensitive = if (candidate_target) |target| text.containsSensitive(target) else false;
@@ -824,12 +825,13 @@ pub fn writePendingUi(
     try text.writeJson(writer, if (presentation_redacted) "***" else permission.arguments_json);
     writer.writeAll(",\"presentation\":") catch return error.SnapshotTooLarge;
     try writePermissionPresentation(writer, text, presentation);
+    if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
-            if (visible_candidate == null) continue;
+            if (visible_candidate == null or previous_policy) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
@@ -2271,6 +2273,7 @@ fn writeUiHistory(
         if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
         if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
         if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;

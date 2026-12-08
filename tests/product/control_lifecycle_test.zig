@@ -10744,35 +10744,36 @@ test "approval mutation workers retain the same Session and historical Run permi
             try std.testing.expect(task.durable.ui_history[0].?.permission != null);
             try std.testing.expectEqual(expected_generation, task.durable.ui_history[0].?.permission.?.policy_generation);
         }
-        // Crossing the Core mode boundary cancels this controlled Run and waits for
-        // actual quiescence; it must not replay or create a replacement Session.
-        const main_commits_before_switch = history.main_commits;
+        const old_checkpoint = task.durable.checkpoint.?.blob;
         const full_revision = try control.setApprovalMode(task_id, .full_access, epoch, task.durable.approval_revision);
-        try std.testing.expectEqual(main_commits_before_switch, history.main_commits);
         for (0..2000) |_| {
             try control.drainAgentEvents();
             if (task.approval_change == null) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
-        try std.testing.expect(task.approval_change == null);
-        try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+        try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
         try std.testing.expectEqual(full_revision, task.durable.approval_revision);
-        try std.testing.expectEqual(main_commits_before_switch, history.main_commits);
         try std.testing.expectEqual(.full_access, task.durable.permission_profile);
         try std.testing.expectEqual(.approval_required, task.durable.runs[0].?.permission_profile);
-        try std.testing.expectEqual(.cancelled, task_state.runPhase(&task.durable.runs[0].?));
+        try std.testing.expectEqual(manual_run, task.runtime.active_operation.run);
         try std.testing.expectEqual(route, task.runtime.routeId());
-        fake_core.lock();
-        const response_valid = fake_core.permission_response_valid;
-        const creates = fake_core.session_created;
-        fake_core.unlock();
-        try std.testing.expectEqual(answer_before_full, response_valid);
-        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqualDeep(old_checkpoint, task.durable.checkpoint.?.blob);
         if (!answer_before_full) {
-            try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
-            try std.testing.expect(task.durable.ui_history[0].?.answered_by == null);
+            var buffer: [128 * 1024]u8 = undefined;
+            const snapshot = try control.writeAggregateFixture(&buffer);
+            try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"previousPolicy\":true") != null);
+            try std.testing.expectError(error.InvalidUiResponse, control.respondUi(task_id, manual_run, request_id, .{ .permission = .allow_session }));
+            try control.respondUi(task_id, manual_run, request_id, .{ .permission = .deny_once });
         }
-        try std.testing.expectEqual(@as(usize, 1), creates);
+        fake_core.releaseControlled();
+        for (0..2000) |_| {
+            try control.drainAgentEvents();
+            if (task.approval_result.?.outcome == .completed and !task.runtime.worker_leases.hasLive()) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+        try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[0].?));
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         fake_core.rearmControlled();
         for (&fake_core.sessions) |*session| {
             session.lock();
@@ -10801,20 +10802,15 @@ test "approval mutation workers retain the same Session and historical Run permi
         try std.testing.expectEqual(full_revision, saved.durable.approval_revision);
         try std.testing.expectEqual(.approval_required, saved.durable.runs[0].?.permission_profile);
         try std.testing.expectEqual(.full_access, saved.durable.runs[1].?.permission_profile);
-        if (answer_before_full) {
-            try std.testing.expectEqual(.user, saved.durable.ui_history[0].?.answered_by.?);
-            try std.testing.expectEqual(expected_generation, saved.durable.ui_history[0].?.permission.?.policy_generation);
-        } else {
-            try std.testing.expectEqual(.cancelled, saved.durable.ui_history[0].?.state);
-            try std.testing.expect(saved.durable.ui_history[0].?.answered_by == null);
-        }
+        try std.testing.expectEqual(.user, saved.durable.ui_history[0].?.answered_by.?);
+        try std.testing.expectEqual(expected_generation, saved.durable.ui_history[0].?.permission.?.policy_generation);
         fake_core.lock();
         const runs = fake_core.run_calls;
         const mutations = fake_core.permission_mode_updates;
         const unavailable = fake_core.ui_unavailable_callbacks;
         fake_core.unlock();
         try std.testing.expectEqual(@as(usize, 2), runs);
-        try std.testing.expectEqual(@as(usize, if (answer_before_full) 0 else 1), unavailable);
+        try std.testing.expectEqual(@as(usize, 0), unavailable);
         // Three real mutations plus the four no-op observations above. Neither
         // Host delegation change invokes the official Core mutation function.
         try std.testing.expectEqual(@as(usize, 7), mutations);
@@ -11094,6 +11090,7 @@ test "approval recovery owns restore before waiting input" {
             fake_core.waitRunEntered();
             try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
             try std.testing.expectEqual(id, task.runtime.active_operation.run);
+            try control.stopTask(task_id);
             break :running id;
         } else null;
 
@@ -12884,8 +12881,8 @@ const ApprovalRunState = enum { generating, executing_tools, waiting_ui, reviewi
 fn approvalStateApplies(state: ApprovalRunState, from: product_control.ApprovalMode) bool {
     return switch (state) {
         .generating, .executing_tools, .queued_input => true,
-        // Only manual approval leaves a request waiting for the user.
-        .waiting_ui => from == .manual,
+        // Core can also ask about a protected operation under full access.
+        .waiting_ui => from != .auto_review,
         // Only automatic review has a reviewer in flight.
         .reviewing => from == .auto_review,
     };
@@ -12928,7 +12925,6 @@ test "an approval mode change acts on its declared impact in every Run state" {
         .{ .from = .full_access, .to = .auto_review },
     };
     for (transitions) |transition| {
-        const profile_changes = transition.from.profile() != transition.to.profile();
         for (std.enums.values(ApprovalRunState)) |state| {
             if (!approvalStateApplies(state, transition.from)) continue;
             var tmp = std.testing.tmpDir(.{});
@@ -12964,9 +12960,7 @@ test "an approval mode change acts on its declared impact in every Run state" {
             const prior_revision = task.durable.approval_revision;
             const ack = try scenario.control.setApprovalMode(scenario.task_id, transition.to, epoch, prior_revision);
             try std.testing.expectEqual(prior_revision + 1, ack);
-            if (!profile_changes) {
-                // Declared unchanged execution configuration: the Run is not
-                // asked to stop, and the queued batch stays where it is.
+            {
                 try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
                 try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
                 try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
@@ -12979,28 +12973,15 @@ test "an approval mode change acts on its declared impact in every Run state" {
             }
             try settleApprovalChange(scenario);
             try std.testing.expectEqual(transition.to, try scenario.control.taskApprovalMode(scenario.task_id));
-            if (profile_changes) {
-                // Crossing the Core profile boundary stops the Run by design.
-                // The queued text is retired for an explicit resend, never
-                // silently destroyed.
-                if (state == .queued_input) {
-                    try std.testing.expect(source.input_continuation_cancelled);
-                    const record = source.additional_inputs[0].?;
-                    try std.testing.expect(record.raw_text == null);
-                    try std.testing.expectEqualStrings("queued follow-up", record.retry_text.?);
-                    try std.testing.expect(record.retried_as == null);
-                    try std.testing.expectEqual(.approval_mode_change, record.continuation_cancel_reason.?);
-                }
-                transport.released.store(true, .release);
-                fake_core.releaseControlled();
-                try settleApprovalScenario(scenario);
-                try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-                continue;
-            }
             // The Run was never interrupted, so releasing it finishes the same
             // Run; a held batch then drives exactly one continuation.
             try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
             try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
+            if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
+                try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+                try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
+                try std.testing.expect(!transport.entered.load(.acquire));
+            }
             transport.released.store(true, .release);
             // A request the change handed back to the user keeps the untouched
             // Run waiting; answer it so the Run can finish.
@@ -13037,127 +13018,164 @@ test "an approval mode change acts on its declared impact in every Run state" {
     }
 }
 
-test "a stop for an approval mode change is distinguishable from a user stop in history" {
-    const Stop = enum { user, approval_mode_change };
-    for (std.enums.values(Stop)) |stop| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-        defer std.testing.allocator.free(home);
-        var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-        defer checkpoint_store.deinit();
-        const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
-        defer std.testing.allocator.free(bytes);
-        var history: TaskPersistenceProbe = .{ .storage = bytes };
-        var configuration = productControlConfiguration();
-        configuration.directories.canonical_user_home = home;
-        configuration.task_persistence = history.capability();
-        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-        const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
-        defer scenario.deinit();
-        const task = scenario.control.testTask(scenario.task_id).?;
-        const source = &task.durable.runs[0].?;
-        const epoch = task.durable.binding_epoch;
-        switch (stop) {
-            .user => try scenario.control.cancel(scenario.task_id, source.id),
-            .approval_mode_change => _ = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, task.durable.approval_revision),
-        }
-        try settleApprovalChange(scenario);
-        fake_core.releaseControlled();
-        try settleApprovalScenario(scenario);
-        const terminal = task_state.productTerminalFacts(source).?;
-        try std.testing.expectEqual(task_state.RunPhase.cancelled, terminal.phase);
-        try std.testing.expectEqual(task_state.RunOutcome.cancelled, terminal.outcome);
-        const expected: task_state.RunCause = switch (stop) {
-            .user => .user_cancel,
-            .approval_mode_change => .approval_mode_change,
-        };
-        try std.testing.expectEqual(expected, terminal.cause.?);
-        // The reason survives a restart: history keeps the Product cause, not
-        // the cancellation Core observed.
-        var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
-            .max_workspaces = 1,
-            .max_tasks = 1,
-            .max_runs_per_task = 8,
-            .max_compacts_per_task = 8,
-            .max_file_changes_per_run = 8,
-            .max_commentary_segments_per_run = 64,
-            .max_file_refs_per_tool = 8,
-            .max_ui_history_per_task = 8,
-            .max_workspace_bytes = 4096,
-            .max_task_title_bytes = 512,
-            .max_user_message_bytes = 4096,
-            .max_assistant_message_bytes = 4096,
-            .max_tool_field_bytes = 4096,
-            .max_file_ref_field_bytes = 4096,
-            .max_execution_model_bytes = 512,
-            .max_terminal_diagnostic_bytes = 512,
-        });
-        defer canonical.deinit();
-        try std.testing.expectEqualStrings(@tagName(expected), canonical.value.tasks[0].runs[0].cause.?);
+test "live approval restores the committed profile from the preceding checkpoint after a crash" {
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    var history: TaskPersistenceProbe = .{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const composition = try createTestComposition(.{ .worker_count = 2, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(composition) catch unreachable;
+        deinitTestComposition(composition);
     }
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 };
+    var first = try product_control.Runtime.init(std.testing.allocator, std.testing.io, composition.runtimePort(), limits, configuration);
+    defer first.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&first);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = .full_access;
+    const id = try first.createTask(input, try product_control.TestSupport.fixtureModelSelection(&first));
+    const task = first.testTask(id).?;
+    _ = try runPreparedTask(&first, id, .{ .text = "covered context" });
+    try waitCheckpointRecord(&first, &history);
+    const baseline = task.durable.checkpoint.?.blob;
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
+    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    const revision = try first.setApprovalMode(id, .auto_review, task.durable.binding_epoch, task.durable.approval_revision);
+    try waitControlSnapshot(&first, "\"outcome\":\"verifying\"");
+    try std.testing.expectEqual(active, task.runtime.active_operation.run);
+    try std.testing.expectEqualDeep(baseline, task.durable.checkpoint.?.blob);
+    // Freeze exactly the confirmed history packet with the older immutable
+    // blob. A fresh Product has only those two inputs, as after process loss.
+    const crash = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(crash);
+    var restart_store: TaskPersistenceProbe = .{};
+    configuration.task_persistence = restart_store.capabilityRestored(crash);
+    var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, composition.runtimePort(), limits, configuration);
+    defer restored.deinit();
+    const saved = restored.testTask(id).?;
+    try std.testing.expectEqual(revision, saved.durable.approval_revision);
+    try std.testing.expectEqual(.auto_review, try restored.taskApprovalMode(id));
+    try std.testing.expectEqualDeep(baseline, saved.durable.checkpoint.?.blob);
+    try std.testing.expectEqual(.excluded, saved.durable.runs[1].?.coverage);
+    try installControlExecutionGeneration(&restored, 2);
+    const workspace = try restored.openWorkspace(input);
+    try settleWorkspaceSkillQueries(&restored, workspace);
+    fake_core.setRestoredLogicalId(saved.durable.checkpoint.?.session.logical_session_id);
+    fake_core.lock();
+    fake_core.restore_last_run_id = 1;
+    fake_core.unlock();
+    _ = try restored.restoreTaskConversation(id, saved.durable.binding_epoch);
+    for (0..5000) |_| {
+        try restored.drainAgentEvents();
+        restored.syncLifecycle();
+        if (saved.runtime.restore_job == null and !saved.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(saved.runtime.hasAttachedSession());
+    var observed = try saved.runtime.acquireAccess();
+    defer observed.deinit();
+    try std.testing.expect(!(try observed.updatePermissionMode(.accept_edits, .accept_edits)).changed);
+    try std.testing.expectEqual(.full_access, saved.durable.runs[1].?.permission_profile);
 }
 
-test "an approval mode change across the full access boundary keeps queued input for an explicit resend" {
-    for ([_]bool{ true, false }) |resend| {
+test "live approval can switch back before publication without advancing Core generation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const epoch = task.durable.binding_epoch;
+    const initial = task.durable.approval_revision;
+    const full = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, initial);
+    try settleApprovalChange(scenario);
+    try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+    try std.testing.expectEqual(full, try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, full));
+    const manual = try scenario.control.setApprovalMode(scenario.task_id, .manual, epoch, full);
+    try settleApprovalChange(scenario);
+    try std.testing.expectEqual(manual, task.durable.approval_revision);
+    try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+    try std.testing.expectError(error.ApprovalRevisionMismatch, scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, initial));
+    fake_core.releaseControlled();
+    try settleApprovalScenario(scenario);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.permission_mode_updates);
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    const observed = try access.updatePermissionMode(.accept_edits, .accept_edits);
+    try std.testing.expectEqual(@as(u64, 1), observed.policy_generation);
+}
+
+test "live approval verifies terminal publication and retries a silent rollback exactly once" {
+    for ([_]bool{ false, true }) |retry_fails| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(home);
-        var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-        defer checkpoint_store.deinit();
+        var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+        defer store.deinit();
         var history: TaskPersistenceProbe = .{};
         var configuration = productControlConfiguration();
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability();
-        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+        configuration.checkpoint_store = .{ .file_store = &store };
         const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
         defer scenario.deinit();
+        defer fake_core.releaseControlled();
         const task = scenario.control.testTask(scenario.task_id).?;
-        const source = &task.durable.runs[0].?;
-        const epoch = task.durable.binding_epoch;
-        const queued = try scenario.control.testSendInput("retired-batch", scenario.task_id, epoch, .{ .run = source.id }, .{ .text = "keep this message" });
-        try std.testing.expectEqual(.submitted, queued.outcome);
-        _ = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, task.durable.approval_revision);
+        fake_core.setCheckpointGeneration(1);
+        const revision = try scenario.control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
         try settleApprovalChange(scenario);
+        try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+        for (&fake_core.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.in_use) continue;
+            try std.testing.expectEqual(wire.PERMISSION_FULL_ACCESS, session.pending_permission_mode_code.?);
+            session.reject_terminal_permission_publication = true;
+            if (retry_fails) session.forced_permission_mode_status = wire.STATUS_CHECKPOINT_BUDGET_REQUIRED;
+        }
         fake_core.releaseControlled();
         try settleApprovalScenario(scenario);
-        const record = source.additional_inputs[0].?;
-        try std.testing.expectEqual(.unadopted, record.state);
-        try std.testing.expectEqualStrings("keep this message", record.retry_text.?);
-        try std.testing.expectEqual(@as(usize, "keep this message".len), scenario.control.task_runtime.retry_input_bytes);
-        var snapshot_storage: [512 * 1024]u8 = undefined;
-        const snapshot = try scenario.control.writeAggregateFixture(&snapshot_storage);
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
-        defer parsed.deinit();
-        const inputs = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("additionalInputs").?.array.items;
-        try std.testing.expectEqualStrings("approval_mode_change", inputs[0].object.get("continuationReason").?.string);
-        try std.testing.expect(inputs[0].object.get("retryAvailable").?.bool);
-        if (!resend) {
-            try std.testing.expect(scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
-            try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
-            try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
-            try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
-            continue;
+        try std.testing.expectEqual(@as(usize, 2), fake_core.permission_mode_updates);
+        try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[0].?));
+        const checkpoint = task.durable.checkpoint orelse return error.MissingTerminalCheckpoint;
+        try std.testing.expectEqual(task.durable.runs[0].?.id, checkpoint.anchor.terminal.run);
+        if (retry_fails) {
+            try std.testing.expectEqual(revision + 1, task.durable.approval_revision);
+            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.mode_update_failed, task.approval_result.?.reason.?);
+            try std.testing.expectEqual(.manual, try scenario.control.taskApprovalMode(scenario.task_id));
+        } else {
+            try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.full_access, try scenario.control.taskApprovalMode(scenario.task_id));
         }
-        const order_before = task.durable.recent_order;
-        const accepted = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-batch");
-        try std.testing.expect(task.durable.recent_order > order_before);
-        try std.testing.expectEqual(.accepted, accepted.outcome);
-        try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
-        try std.testing.expect(source.additional_inputs[0].?.retried_as != null);
-        try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
-        // A resend is a new submission, so it never rejoins the retired batch.
-        const waiting = task.input_submissions.items[0];
-        try std.testing.expect(waiting.force_new_run);
-        try std.testing.expectEqualStrings("resent-batch", waiting.submission.operationId());
-        // An unknown response may repeat the command; it answers with the
-        // submission the first one produced instead of sending again.
-        const repeated = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-again");
-        try std.testing.expectEqual(.accepted, repeated.outcome);
-        try std.testing.expectEqualStrings("resent-batch", repeated.operationId());
-        try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
-        try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
     }
 }
 
@@ -13181,8 +13199,7 @@ test "active input joins one batch across an approval change in the same Core pr
         _ = try scenario.control.setApprovalMode(scenario.task_id, .auto_review, epoch, task.durable.approval_revision);
         try settleApprovalChange(scenario);
         try std.testing.expectEqual(.auto_review, try scenario.control.taskApprovalMode(scenario.task_id));
-        // Manual and automatic review share one Core profile, so the change
-        // declares the queued batch held.
+        // The queued batch keeps its original text and continuation authority.
         try std.testing.expect(!source.input_continuation_cancelled);
         try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_text.?);
         try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);

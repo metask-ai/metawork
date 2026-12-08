@@ -1258,6 +1258,7 @@ pub const UiRecordWire = struct {
     answered_by: ?[]const u8 = null,
     review_reason: ?[]const u8 = null,
     review: ?ReviewWire = null,
+    review_authority: ?task_state.UiRecord.ReviewAuthority = null,
 };
 
 pub const PermissionSummaryWire = struct {
@@ -1433,6 +1434,7 @@ pub fn projectTask(
             .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
             .review_reason = record.reviewReason(),
+            .review_authority = record.review_authority,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,
@@ -2866,6 +2868,7 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .detail_truncated = wire.detail_truncated,
         .redacted = wire.redacted,
     };
+    result.review_authority = wire.review_authority;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else .user;
     } else if (result.state != .cancelled) {
@@ -4360,6 +4363,11 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
 }
 
 fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void {
+    if (record.review_authority) |authority| {
+        if (!std.mem.eql(u8, record.answered_by orelse "", "reviewer") or authority.approval_revision == 0 or
+            authority.approval_revision > task.approval_revision or authority.policy_generation == 0) return error.Invalid;
+        if (record.permission) |permission| if (authority.policy_generation != permission.policy_generation) return error.Invalid;
+    }
     if (record.review) |review| {
         const outcome = parseEnum(task_state.UiRecord.ReviewOutcome, review.outcome) orelse return error.Invalid;
         if (review.cause) |cause| _ = parseEnum(task_state.UiRecord.ReviewCause, cause) orelse return error.Invalid;
@@ -4386,7 +4394,7 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
     if (!std.mem.eql(u8, source, "reviewer") or
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
-    if (!std.mem.eql(u8, run.permission_profile, "approval_required") or
+    if ((record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) or
         !std.mem.eql(u8, run.permission_interaction, "interactive")) return error.Invalid;
     const reason = record.review_reason orelse return error.Invalid;
     if (!validText(reason, task_state.ui_record_detail_capacity, false) or
