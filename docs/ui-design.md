@@ -563,6 +563,8 @@ Execution binding availability 是下一次 admission 的独立前置事实，�
 
 ## 7. 中间区域：Task 内容
 
+宿主确认本轮超限时，提示可缩短或拆分输入，并提供检查草稿的入口。对话余量不足和原因未能区分的准入拒绝均提供现有压缩操作，原消息可由用户显式重发或放弃。当前 Run 中被拒的补充输入保留自己的失败提示。单项限制只说明可确认的类别，轮数触顶有独立提示。保存超限在 Task 中标出上次成功保存的 Run，首次保存失败时说明尚无恢复点。
+
 > Capability：**混合**。用户输入、Agent 可见输出、permission、typed activity、Tool 摘要与 Run 状态属于当前产品路径；可信文件交付记录与 File Changes 只按各自 typed 合同呈现；其他 typed Delivery 与 Plan 仍是未来 capability，不得从 Agent 文本或普通 Tool 记录推断。
 
 中间区域使用同一套 MetaWork AI UI 基础语义：`Conversation` 组织阅读面，`Message` 表达用户与 Assistant 发言，`Activity` 表达当前过程与必要终止状态，`Intervention` 表达真正需要用户介入的决定，`Composer` 控制下一步输入，`Markdown` 与 `CodeBlock` 呈现回复内容。它们是 Renderer 视觉语法，不把 Bridge 或 AgentCore 对象直接变成组件。当前不存在第二套 Task 专用消息、状态、请求或输入表面，也不以 Tool、Reasoning、Question 或 Approval Card 建立平行组件分类。

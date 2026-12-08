@@ -116,6 +116,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 产品代码通过 Foundation 的有类型 Sink 写入注册事件。代码守卫检查产品源码中的旧日志 scope。标准库和依赖的 `std.log` 使用 Zig 默认输出。
 
+会话限额事件 `run.budget_limit` 标记宿主输入、追加、准入或执行阶段，用 Task/Run 身份关联，记录该阶段可获得的宿主输入字节数、单轮上限、Core status、stop reason、checkpoint outcome 及持久用量和所需字节数。准入的 required 可为占位值。Core 未发布序列化请求大小和 Skill 展开大小。checkpoint 导出超限使用 `task.checkpoint_limit`，记录上次成功保存的 Run。
+
 ## 5. 隐私
 
 ### 5.1 原则
