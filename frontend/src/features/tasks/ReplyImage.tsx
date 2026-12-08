@@ -8,6 +8,9 @@ import {
 import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { MediaLightbox } from "../media/MediaLightbox.tsx";
+import { useEventCallback } from "../../components/ui/useEventCallback.ts";
+import { fileName } from "./FileCard.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import {
   menuFile,
@@ -53,7 +56,14 @@ export function ReplyImage(props: {
       className="reply-media"
       resetKey={JSON.stringify(props.target)}
     >
-      <ReplyImageContent {...props} />
+      <ReplyImageContent
+        key={JSON.stringify([
+          props.target,
+          props.enabled,
+          Boolean(props.onOpen),
+        ])}
+        {...props}
+      />
     </FileMenuScope>
   );
 }
@@ -70,6 +80,8 @@ function ReplyImageContent({
   thumbnail,
 }: Parameters<typeof ReplyImage>[0]) {
   const root = useRef<HTMLElement | null>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const [expanded, setExpanded] = useState(false);
   const identity = JSON.stringify(target);
   const [result, setResult] = useState<{
     identity: string;
@@ -154,7 +166,7 @@ function ReplyImageContent({
     };
   }, [identity, enabled, load, attempt, asCard]);
 
-  if (asCard)
+  if (asCard && !expanded)
     return (
       <DescribedFileCard
         target={target}
@@ -164,33 +176,49 @@ function ReplyImageContent({
       />
     );
   return (
-    <ImageFigure
-      root={root}
-      preview={preview}
-      displayPath={displayPath}
-      menu={menu}
-      size={size}
-      enabled={enabled}
-      onOpen={onOpen}
-      thumbnail={thumbnail}
-      onFailure={() => {
-        preview?.release?.();
-        setResult({
-          identity,
-          value: {
-            state: "error",
-            content: "",
-            truncated: false,
-            redacted: false,
-          },
-        });
-      }}
-      onRetry={() => setAttempt((value) => value + 1)}
-    />
+    <>
+      <ImageFigure
+        onEnlarge={(button) => {
+          opener.current = button;
+          setExpanded(true);
+        }}
+        root={root}
+        preview={preview}
+        displayPath={displayPath}
+        menu={menu}
+        size={size}
+        enabled={enabled}
+        onOpen={onOpen}
+        thumbnail={thumbnail}
+        onFailure={() => {
+          preview?.release?.();
+          setResult({
+            identity,
+            value: {
+              state: "error",
+              content: "",
+              truncated: false,
+              redacted: false,
+            },
+          });
+        }}
+        onRetry={() => setAttempt((value) => value + 1)}
+      />
+      {expanded && (
+        <MediaLightbox
+          target={{ media: target, name: fileName(displayPath) }}
+          load={load}
+          file={menu}
+          finalFocus={opener}
+          onClose={() => setExpanded(false)}
+        />
+      )}
+    </>
   );
 }
 
 function ImageFigure({
+  onEnlarge,
   root,
   preview,
   displayPath,
@@ -202,6 +230,7 @@ function ImageFigure({
   onFailure,
   onRetry,
 }: {
+  onEnlarge: (opener: HTMLButtonElement) => void;
   root: React.RefObject<HTMLElement | null>;
   preview: FilePreview | null;
   displayPath: string;
@@ -214,6 +243,53 @@ function ImageFigure({
   onRetry: () => void;
 }) {
   const { t } = useI18n();
+  const cancelClick = useRef<() => void>(() => {});
+  const openPanel = useEventCallback(onOpen);
+  useEffect(() => () => cancelClick.current(), []);
+
+  function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
+    cancelClick.current();
+    const button = event.currentTarget;
+    if (event.detail === 0) {
+      openPanel?.(button);
+      return;
+    }
+    if (event.detail === 2) {
+      onEnlarge(button);
+      return;
+    }
+    if (event.detail !== 1) return;
+
+    const { clientX, clientY } = event;
+    const columns = button.closest(".app-columns");
+    function afterReflow(second: MouseEvent) {
+      if (
+        second.detail !== 2 ||
+        !(second.target instanceof Node) ||
+        !columns?.contains(second.target) ||
+        button.contains(second.target) ||
+        Math.hypot(second.clientX - clientX, second.clientY - clientY) > 5
+      )
+        return;
+      second.preventDefault();
+      second.stopPropagation();
+      onEnlarge(button);
+    }
+    const timer = setTimeout(() => {
+      // A slow system double-click can land outside the thumbnail once this
+      // single click opens the panel. Only its next click can complete it.
+      if (button.closest('.app-window[data-right-panel-open="false"]'))
+        document.addEventListener("click", afterReflow, {
+          capture: true,
+          once: true,
+        });
+      openPanel?.(button);
+    }, 300);
+    cancelClick.current = () => {
+      clearTimeout(timer);
+      document.removeEventListener("click", afterReflow, true);
+    };
+  }
   // A rotated photograph is only known to be one once it is decoded.
   const [decoded, setDecoded] = useState<{
     id: string;
@@ -254,7 +330,7 @@ function ImageFigure({
           className="reply-image-open focus-ring"
           style={natural && imageBox(natural, thumbnail)}
           aria-label={t("file_preview.open", { path: displayPath })}
-          onClick={(event) => onOpen(event.currentTarget)}
+          onClick={handleClick}
           {...trigger}
         >
           {content}

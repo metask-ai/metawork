@@ -3,31 +3,33 @@ import type {
   FilePreview,
   FilePreviewLoadOptions,
   MediaTarget,
+  FileTarget,
 } from "../../bridge/contracts.ts";
+import { ImageFileActions, type MenuFile } from "../../components/FileMenu.tsx";
+import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { ImageLightboxPopup } from "../../components/ImageLightboxPopup.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
-export type MediaViewerLoader = (
-  target: MediaTarget,
-  options?: FilePreviewLoadOptions,
-) => Promise<FilePreview>;
+type ImageTarget = MediaTarget | FileTarget;
+export type MediaViewerTarget<T extends ImageTarget = MediaTarget> = {
+  media: T;
+  name: string;
+};
 
-export type MediaViewerTarget = { media: MediaTarget; name: string };
-
-/// The one viewer surface for an attachment, used from the draft chip and from
-/// a sent message's chip. It is an overlay rather than a Task Panel tab: an
-/// attachment original is immutable, has no user-visible path to title a tab
-/// with and no refresh to offer, and a draft has no Task identity at all.
-/// Closing it leaves the draft, or the transcript, untouched.
-export function MediaLightbox({
+/** Reads and owns the original independently of thumbnails and panel tabs. */
+export function MediaLightbox<T extends ImageTarget>({
   target,
   load,
   securityEpoch,
+  file,
+  finalFocus,
   onClose,
 }: {
-  target: MediaViewerTarget | null;
-  load?: MediaViewerLoader;
+  target: MediaViewerTarget<T> | null;
+  load?: (target: T, options?: FilePreviewLoadOptions) => Promise<FilePreview>;
+  file?: MenuFile;
+  finalFocus?: React.RefObject<HTMLElement | null>;
   /// The security epoch the original is shown under. A newer one revokes it,
   /// so the viewer asks for it again in place.
   securityEpoch?: string;
@@ -47,7 +49,7 @@ export function MediaLightbox({
     const controller = new AbortController();
     setResult(null);
     if (!key || !load) return;
-    void load(JSON.parse(key) as MediaTarget, {
+    void load(JSON.parse(key) as T, {
       signal: controller.signal,
       priority: "interactive",
     }).then(
@@ -80,7 +82,7 @@ export function MediaLightbox({
   }, [key, load, securityEpoch]);
 
   const image = preview?.state === "ready" ? preview.image : undefined;
-  const failure = preview?.state === "ready" ? undefined : preview?.state;
+  const failure = preview?.state === "ready" ? "unsupported" : preview?.state;
   return (
     <Dialog.Root
       open={target !== null}
@@ -91,6 +93,15 @@ export function MediaLightbox({
       <ImageLightboxPopup
         name={target?.name ?? ""}
         image={image}
+        finalFocus={finalFocus}
+        fileActions={
+          file &&
+          image && (
+            <ImageFileActions
+              file={{ ...file, copyImage: previewImageCopy(image, true) }}
+            />
+          )
+        }
         onFailure={() =>
           setResult(
             key

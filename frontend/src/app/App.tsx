@@ -1244,11 +1244,6 @@ export default function App() {
     ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
     [client],
   );
-  const [enlargedPreview, setEnlargedPreview] = useState<{
-    tabId: string;
-    generation: number;
-    opener: HTMLButtonElement;
-  } | null>(null);
   function openFilePreview(
     taskId: string,
     runId: string,
@@ -1610,19 +1605,6 @@ export default function App() {
     taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
       ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
       : undefined;
-  const expandedFrom =
-    enlargedPreview &&
-    activePreview &&
-    enlargedPreview.tabId === activePreview.tabId &&
-    enlargedPreview.generation === activePreview.requestGeneration &&
-    rightPanelOpen &&
-    !settingsOpen &&
-    !inboxOpen
-      ? enlargedPreview.opener
-      : null;
-  useEffect(() => {
-    if (enlargedPreview && !expandedFrom) setEnlargedPreview(null);
-  }, [expandedFrom, enlargedPreview]);
   const workspaceFilesAvailable = Boolean(
     panelTask &&
     panelTask.lifecycle === "open" &&
@@ -6462,21 +6444,6 @@ export default function App() {
       rightPanelToggleRef={taskPanelToggle}
       onTaskStageExposureChange={setTaskStageExposed}
       onToggleRightPanel={toggleRightPanel}
-      onEnlargeReplyImage={(opener) => {
-        if (
-          !previewMatchesTarget ||
-          !activePreview ||
-          taskPanelOpeners.current.get(activePreview.tabId) !== opener
-        )
-          return false;
-        window.cancelAnimationFrame(panelFocusFrame.current);
-        setEnlargedPreview({
-          tabId: activePreview.tabId,
-          generation: activePreview.requestGeneration,
-          opener,
-        });
-        return true;
-      }}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
         !settingsOpen && !inboxOpen ? (
@@ -6532,8 +6499,6 @@ export default function App() {
                   activePreview?.tabId,
                   activePreview?.requestGeneration,
                 ])}
-                expandedFrom={expandedFrom}
-                onDismissExpanded={() => setEnlargedPreview(null)}
                 state={filePreviewViewState}
                 file={
                   taskPanel.activeTab
