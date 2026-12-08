@@ -552,6 +552,8 @@ pub const FakeCore = struct {
     last_shell_policy_code: ?u32 = null,
     last_created_provider_kind_code: ?u32 = null,
     last_created_protocol_kind_code: ?u32 = null,
+    created_budget: ?wire.DurableBudgetProfileV1 = null,
+    restored_budget: ?wire.DurableBudgetProfileV1 = null,
     last_restored_provider_kind_code: ?u32 = null,
     last_restored_protocol_kind_code: ?u32 = null,
     skill_run_seen: bool = false,
@@ -1184,6 +1186,12 @@ pub fn runtimeCreate(
     return wire.STATUS_OK;
 }
 
+fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
+    const budget = optional orelse return true;
+    return budget.struct_size == @sizeOf(wire.DurableBudgetProfileV1) and budget.reserved0 == 0 and
+        std.mem.allEqual(u64, &budget.reserved, 0) and budget.soft_bytes < budget.hard_bytes;
+}
+
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
     return rules.allow_count == 2 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
@@ -1273,8 +1281,7 @@ pub fn sessionCreate(
     if ((bound_catalog != null and !policy_valid) or
         (bound_catalog == null and host.skill_policy != null) or
         !validHostRules(host.permission_rules) or
-        !mcp_selection_valid or
-        host.durable_budget != null)
+        !mcp_selection_valid or !validHostBudget(host.durable_budget))
     {
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
@@ -1287,6 +1294,7 @@ pub fn sessionCreate(
     }
     fake_core.lock();
     defer fake_core.unlock();
+    fake_core.created_budget = if (host.durable_budget) |budget| budget.* else null;
     if (fake_core.forced_session_create_status) |status| {
         fake_core.forced_session_create_status = null;
         out_session.?.* = if (fake_core.malformed_session_create_handle) @ptrCast(&fake_core) else null;
@@ -1752,13 +1760,14 @@ pub fn sessionRestore(
     if (runtime == null or callbacks == null or out_session == null or out_report == null or
         input.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         input.limits == null or source.struct_size != @sizeOf(wire.CheckpointSourceV1) or
-        source.read == null or host.struct_size != @sizeOf(wire.SessionHostConfigV1))
+        source.read == null or host.struct_size != @sizeOf(wire.SessionHostConfigV1) or !validHostBudget(host.durable_budget))
     {
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     }
 
     fake_core.lock();
+    fake_core.restored_budget = if (host.durable_budget) |budget| budget.* else null;
     fake_core.checkpoint_restores += 1;
     fake_core.last_restored_provider_kind_code = host.provider_kind_code;
     fake_core.last_restored_protocol_kind_code = host.protocol_kind_code;

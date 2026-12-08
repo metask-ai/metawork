@@ -502,6 +502,7 @@ pub const PendingUiRequest = struct {
 /// half, issued by an earlier call and handed straight back here. Nothing else
 /// in the options is a capability, so everything else is itself.
 pub const SessionOpenOptions = struct {
+    durable_budget: ?surface.SessionOpenOptions.DurableBudget = null,
     /// Product's own identity for the Session. Plain data, and the reason it
     /// crosses is in `surface.SessionOpenOptions`: a checkpoint the execution
     /// half stages without being asked still has to be a record Product can

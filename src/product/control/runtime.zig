@@ -264,15 +264,35 @@ pub const Limits = struct {
 
 // Single Runtime-owned production source. Agent validates these product
 // limits against the official ABI ceilings at the dependency boundary.
-pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
+pub const durable_budget: lifecycle.SessionOpenOptions.DurableBudget = .{
     .hard_bytes = 64 * 1024 * 1024,
-    .max_section_bytes = 16 * 1024 * 1024,
+    .soft_bytes = 36 * 1024 * 1024,
+    .input_cap_bytes = 8 * 1024 * 1024,
+    .provider_request_cap_bytes = 19 * 1024 * 1024,
+    .provider_result_cap_bytes = 4 * 1024 * 1024,
+    .tool_result_cap_bytes = 2 * 1024 * 1024,
+    .mcp_result_cap_bytes = 2 * 1024 * 1024,
+    .audit_reserve_bytes = 4096,
+    .terminal_reserve_bytes = 1024,
+};
+
+pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
+    .hard_bytes = durable_budget.hard_bytes,
+    .max_section_bytes = durable_budget.hard_bytes,
     // Core Read stores the complete image JSON as one checkpoint string.
     .max_string_bytes = std.base64.standard.Encoder.calcSize(lifecycle.multimodal_input_limits.max_image_raw_bytes) + 64 * 1024,
     .max_messages = 4096,
     .max_blocks_per_message = 256,
     .chunk_bytes = 256 * 1024,
 };
+
+test "the durable budget, checkpoint envelope and transient provider ceiling agree" {
+    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.hard_bytes);
+    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.max_section_bytes);
+    try std.testing.expect(durable_budget.soft_bytes < durable_budget.hard_bytes - durable_budget.provider_request_cap_bytes - durable_budget.provider_result_cap_bytes);
+    try std.testing.expect(16 * 1024 * 1024 < durable_budget.provider_request_cap_bytes);
+    try std.testing.expect(durable_budget.provider_request_cap_bytes < 20_000_000);
+}
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
@@ -4732,6 +4752,7 @@ pub const Runtime = struct {
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
             .agent_runtime = self.agent_runtime.*,
+            .durable_budget = durable_budget,
             .execution = execution_input,
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
@@ -5021,6 +5042,7 @@ pub const Runtime = struct {
             .continuation_source_id = continuation_source_id,
             .approval_revision = approval_revision,
             .agent_runtime = self.agent_runtime.*,
+            .durable_budget = durable_budget,
             .checkpoint_store = self.checkpoint_store,
             .checkpoint_store_health = &self.checkpoint_store_health,
             .checkpoint_limits = checkpoint_export_limits,
@@ -9418,6 +9440,7 @@ pub const Runtime = struct {
             },
             .limits = .{
                 .max_user_message_bytes = self.limits.max_user_message_bytes,
+                .durable_budget = durable_budget,
                 .max_pending_inputs_per_task = self.limits.max_pending_inputs_per_task,
                 .max_catalog_projection_bytes = self.limits.max_catalog_projection_bytes,
                 .max_tool_field_bytes = self.limits.max_tool_field_bytes,

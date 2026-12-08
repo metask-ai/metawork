@@ -2866,6 +2866,10 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     if (task.runtime.last_restore_failure) |failure| std.debug.print("declaration rebuild failed: {s}\n", .{@tagName(failure)});
     try std.testing.expect(task.runtime.last_restore_failure == null);
     const execution = task.runtime.executionConst().?;
+    inline for (std.meta.fields(@TypeOf(product_control.durable_budget))) |field| {
+        try std.testing.expectEqual(@field(product_control.durable_budget, field.name), @field(fake_core.created_budget.?, field.name));
+        try std.testing.expectEqual(@field(product_control.durable_budget, field.name), @field(fake_core.restored_budget.?, field.name));
+    }
     // The table Product installs for the new Session as this model's capability.
     const declared = execution.model_declarations.entries;
     try std.testing.expectEqual(@as(usize, 1), declared.len);

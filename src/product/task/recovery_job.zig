@@ -408,6 +408,7 @@ pub const Job = struct {
     store: ?*checkpoint_store.FileStore,
     notifier: Notifier,
     checkpoint_limits: agent.CheckpointLimits,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     attempt: PreparedAttempt,
     cancellation: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(State) = .init(.queued),
@@ -565,6 +566,7 @@ pub const Job = struct {
         ) catch return .{ .failure = .binding_epoch_exhausted };
 
         const options: agent.SessionOpenOptions = .{
+            .durable_budget = self.durable_budget,
             .task_id = self.attempt.task_id,
             .binding_epoch = installed_epoch,
             .model_binding = .{
