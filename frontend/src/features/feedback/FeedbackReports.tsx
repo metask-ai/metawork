@@ -1,10 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import type { BridgeClient } from "../../bridge/client.ts";
-import type { RunView, TaskView } from "../../bridge/contracts.ts";
+import type { RunView, TaskSummary, TaskView } from "../../bridge/contracts.ts";
 import {
   newFeedbackKey,
   runDiagnostics,
+  type FeedbackDiagnostics,
   type FeedbackKind,
   type FeedbackRequest,
   type FeedbackReport,
@@ -14,7 +22,9 @@ import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
+import { FeedbackNotice } from "../../components/ui/FeedbackNotice.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { SelectField } from "../../components/ui/select.tsx";
 import { Textarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
@@ -27,40 +37,84 @@ import { buildTranscript } from "./transcript.ts";
 
 export type FeedbackControls = {
   open: (request: FeedbackRequest) => void;
-  /** Sends a Run's model error without asking, unless turned off. */
+  /** Opens "send feedback" with the recent Tasks to attach a session from. */
+  suggest: () => void;
+  /**
+   * Sends a Run's model error without asking, unless turned off, and offers
+   * once per Task to send its session too.
+   */
   reportRunError: (task: TaskView, run: RunView) => void;
   automaticErrorReports: boolean;
   setAutomaticErrorReports: (enabled: boolean) => void;
+  sessionPrompts: boolean;
+  setSessionPrompts: (enabled: boolean) => void;
+  /** The offer to send this Task's session, while it stands. */
+  sessionPrompt: (taskId: string) => ReactNode;
 };
 
 const automaticPreference = "metawork.feedback.automatic-error-reports";
+const promptsPreference = "metawork.feedback.session-prompts";
 const reportedPreference = "metawork.feedback.reported-runs";
-const reportedLimit = 200;
+const promptedPreference = "metawork.feedback.prompted-tasks";
+const rememberedLimit = 200;
+const recentSessionLimit = 10;
 const launchedAt = Date.now();
 
-function readReported(): string[] {
+function readRemembered(preference: string): Set<string> {
   try {
-    const value: unknown = JSON.parse(
-      readLocalPreference(reportedPreference) ?? "[]",
+    const value: unknown = JSON.parse(readLocalPreference(preference) ?? "[]");
+    return new Set(
+      Array.isArray(value)
+        ? value.filter((item) => typeof item === "string")
+        : [],
     );
-    return Array.isArray(value)
-      ? value.filter((item) => typeof item === "string")
-      : [];
   } catch {
-    return [];
+    return new Set();
   }
 }
+
+function remember(preference: string, items: Set<string>, item: string) {
+  items.add(item);
+  writeLocalPreference(
+    preference,
+    JSON.stringify([...items].slice(-rememberedLimit)),
+  );
+}
+
+function recentSessions(tasks: TaskSummary[]) {
+  return tasks
+    .filter((task) => !task.archived && task.deletionStatus === "idle")
+    .sort((a, b) => Number(BigInt(b.recentOrder) - BigInt(a.recentOrder)))
+    .slice(0, recentSessionLimit)
+    .map((task) => task.id);
+}
+
+type SessionPrompt = {
+  taskId: string;
+  model: string;
+  diagnostics: FeedbackDiagnostics;
+};
 
 /**
  * The feedback controls App hands to each entry point, and the one dialog
  * they open. Silent error reports and the crash prompt start here too.
  */
-export function useFeedbackReports(client: BridgeClient, connected: boolean) {
+export function useFeedbackReports(
+  client: BridgeClient,
+  connected: boolean,
+  tasks: TaskSummary[],
+) {
+  const { t } = useI18n();
   const [request, setRequest] = useState<FeedbackRequest | null>(null);
   const [automatic, setAutomatic] = useState(
     () => readLocalPreference(automaticPreference) !== "false",
   );
-  const reported = useRef(new Set(readReported()));
+  const [prompts, setPrompts] = useState(
+    () => readLocalPreference(promptsPreference) !== "false",
+  );
+  const [prompt, setPrompt] = useState<SessionPrompt | null>(null);
+  const reported = useRef(readRemembered(reportedPreference));
+  const prompted = useRef(readRemembered(promptedPreference));
   const crashOffered = useRef(false);
 
   useEffect(() => {
@@ -70,7 +124,16 @@ export function useFeedbackReports(client: BridgeClient, connected: boolean) {
       .describeFeedback()
       .then((description) => {
         if (description.crashBytes !== null)
-          setRequest((current) => current ?? { kind: "error", crash: true });
+          setRequest(
+            (current) =>
+              current ?? {
+                kind: "error",
+                crash: true,
+                sessions: description.crashTaskId
+                  ? [description.crashTaskId]
+                  : [],
+              },
+          );
       })
       .catch(() => {});
   }, [client, connected]);
@@ -79,45 +142,113 @@ export function useFeedbackReports(client: BridgeClient, connected: boolean) {
     (task: TaskView, run: RunView) => {
       const diagnostics = runDiagnostics(run);
       const finished = Number(run.finishedAtUnixMs ?? 0);
-      if (!automatic || !diagnostics || finished < launchedAt) return;
+      if (!diagnostics || finished < launchedAt) return;
       const id = `${task.id}:${run.id}`;
       if (reported.current.has(id)) return;
-      reported.current.add(id);
-      writeLocalPreference(
-        reportedPreference,
-        JSON.stringify([...reported.current].slice(-reportedLimit)),
-      );
-      void client
-        .submitFeedback({
-          kind: "error",
-          description: "",
-          key: newFeedbackKey(),
-          model: run.execution.model,
-          diagnostics,
-        })
-        .catch(() => {});
+      remember(reportedPreference, reported.current, id);
+      if (automatic)
+        void client
+          .submitFeedback({
+            kind: "error",
+            description: "",
+            key: newFeedbackKey(),
+            model: run.execution.model,
+            diagnostics,
+          })
+          .catch(() => {});
+      if (!prompts || prompted.current.has(task.id)) return;
+      remember(promptedPreference, prompted.current, task.id);
+      setPrompt({ taskId: task.id, model: run.execution.model, diagnostics });
     },
-    [automatic, client],
+    [automatic, prompts, client],
+  );
+
+  const setSessionPrompts = useCallback((enabled: boolean) => {
+    setPrompts(enabled);
+    writeLocalPreference(promptsPreference, String(enabled));
+    if (!enabled) setPrompt(null);
+  }, []);
+
+  const sessionPrompt = useCallback(
+    (taskId: string) =>
+      prompt?.taskId === taskId ? (
+        <FeedbackNotice
+          key={taskId}
+          title={t("report.session_prompt.title")}
+          message={t("report.session_prompt.message")}
+          detailsLabel={t("feedback.details")}
+          dismissLabel={t("report.session_prompt.dismiss")}
+          onDismiss={() => setPrompt(null)}
+          actions={
+            <>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setPrompt(null);
+                  setRequest({
+                    kind: "error",
+                    model: prompt.model,
+                    diagnostics: prompt.diagnostics,
+                    sessions: [taskId],
+                    attach: true,
+                  });
+                }}
+              >
+                {t("report.session_prompt.attach")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setSessionPrompts(false)}
+              >
+                {t("report.session_prompt.never")}
+              </Button>
+            </>
+          }
+        />
+      ) : null,
+    [prompt, setSessionPrompts, t],
   );
 
   const controls = useMemo<FeedbackControls>(
     () => ({
       open: setRequest,
+      suggest: () =>
+        setRequest({
+          kind: "suggestion",
+          sessions: recentSessions(tasks),
+        }),
       reportRunError,
       automaticErrorReports: automatic,
       setAutomaticErrorReports: (enabled) => {
         setAutomatic(enabled);
         writeLocalPreference(automaticPreference, String(enabled));
       },
+      sessionPrompts: prompts,
+      setSessionPrompts,
+      sessionPrompt,
     }),
-    [automatic, reportRunError],
+    [
+      automatic,
+      prompts,
+      reportRunError,
+      setSessionPrompts,
+      sessionPrompt,
+      tasks,
+    ],
   );
 
   const dialog = request && (
     <FeedbackDialog
-      key={`${request.kind}-${request.task?.id ?? ""}-${request.crash ?? false}`}
+      key={`${request.kind}-${request.sessions?.join(",") ?? ""}-${request.crash ?? false}`}
       client={client}
       request={request}
+      taskTitle={(taskId) =>
+        tasks.find((task) => task.id === taskId)?.title ||
+        t("report.session_task", { id: taskId })
+      }
       onClose={() => setRequest(null)}
     />
   );
@@ -160,15 +291,20 @@ const utf8 = new TextEncoder();
 function FeedbackDialog({
   client,
   request,
+  taskTitle,
   onClose,
 }: {
   client: BridgeClient;
   request: FeedbackRequest;
+  taskTitle: (taskId: string) => string;
   onClose: () => void;
 }) {
   const { locale, t } = useI18n();
+  const sessions = request.sessions ?? [];
   const [description, setDescription] = useState("");
-  const [attachSession, setAttachSession] = useState(false);
+  const [session, setSession] = useState<string | null>(
+    request.attach ? (sessions[0] ?? null) : null,
+  );
   const [step, setStep] = useState<Step>({ kind: "compose" });
   const [confirming, setConfirming] = useState(false);
   const key = useRef(newFeedbackKey());
@@ -179,9 +315,9 @@ function FeedbackDialog({
     setStep({ kind: "preparing" });
     try {
       const transcript =
-        attachSession && request.task
+        session !== null
           ? await buildTranscript(
-              request.task.id,
+              session,
               (scope) => client.fetchSnapshot(scope),
               (taskId, runId, after) =>
                 client.readRunProcess(taskId, runId, after),
@@ -191,7 +327,7 @@ function FeedbackDialog({
         kind: request.kind,
         description,
         key: key.current,
-        model: request.model ?? request.task?.binding.model,
+        model: request.model,
         diagnostics: request.diagnostics,
         transcript: transcript ?? undefined,
         crash: request.crash,
@@ -276,16 +412,40 @@ function FeedbackDialog({
                 disabled={busy}
                 onChange={(event) => setDescription(event.target.value)}
               />
-              {request.task && (
+              {sessions.length === 1 && (
                 <label className="flex items-center gap-2 text-sm">
                   <Checkbox.Root
-                    checked={attachSession}
+                    checked={session !== null}
                     disabled={busy}
-                    onCheckedChange={(checked) => setAttachSession(checked)}
+                    onCheckedChange={(checked) =>
+                      setSession(checked ? sessions[0]! : null)
+                    }
                   >
                     <Checkbox.Indicator>✓</Checkbox.Indicator>
                   </Checkbox.Root>
-                  {t("report.attach_session")}
+                  {t(
+                    request.crash
+                      ? "report.attach_crash_session"
+                      : "report.attach_session",
+                  )}
+                </label>
+              )}
+              {sessions.length > 1 && (
+                <label className="flex flex-col gap-1 text-sm">
+                  {t("report.attach_recent_session")}
+                  <SelectField
+                    aria-label={t("report.attach_recent_session")}
+                    value={session ?? ""}
+                    disabled={busy}
+                    options={[
+                      { value: "", label: t("report.no_session") },
+                      ...sessions.map((taskId) => ({
+                        value: taskId,
+                        label: taskTitle(taskId),
+                      })),
+                    ]}
+                    onValueChange={(value) => setSession(value || null)}
+                  />
                 </label>
               )}
               <div className="flex justify-end gap-2">
@@ -299,7 +459,7 @@ function FeedbackDialog({
                   {t(
                     step.kind === "preparing"
                       ? "report.preparing"
-                      : attachSession
+                      : session !== null
                         ? "report.preview"
                         : "report.send",
                   )}

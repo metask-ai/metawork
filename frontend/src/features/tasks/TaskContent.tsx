@@ -660,7 +660,8 @@ export function TaskContent({
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
   const report = useEventCallback(
     onReport && task
-      ? (request: FeedbackRequest) => onReport({ ...request, task })
+      ? (request: FeedbackRequest) =>
+          onReport({ ...request, sessions: [task.id] })
       : undefined,
   );
   const onRecharge = useEventCallback(recharge?.onOpen);

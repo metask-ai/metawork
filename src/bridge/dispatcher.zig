@@ -220,8 +220,14 @@ pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
     stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
-    /// The size of the previous launch's crash summary, when there is one.
-    crash_fn: *const fn (*anyopaque) ?usize,
+    /// The previous launch's crash summary, when there is one.
+    crash_fn: *const fn (*anyopaque) ?FeedbackCrash,
+};
+
+pub const FeedbackCrash = struct {
+    bytes: usize,
+    /// The Task whose Run the crash interrupted, when the record names one.
+    task_id: ?u64,
 };
 
 pub const ModelsHost = struct {
@@ -1172,10 +1178,11 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
         const crash = if (self.feedback_host) |host| host.crash_fn(host.context) else null;
-        return if (crash) |bytes|
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\"}}", .{bytes})
+        const summary = crash orelse return std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"crashTaskId\":null}}", .{});
+        return if (summary.task_id) |task_id|
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"crashTaskId\":\"{d}\"}}", .{ summary.bytes, task_id })
         else
-            std.fmt.bufPrint(output, "{{\"crashBytes\":null}}", .{});
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"crashTaskId\":null}}", .{summary.bytes});
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -8890,7 +8897,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
             return offset + text.len;
         }
-        fn feedbackCrash(_: *anyopaque) ?usize {
+        fn feedbackCrash(_: *anyopaque) ?FeedbackCrash {
             return null;
         }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
@@ -9516,7 +9523,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         defer std.testing.allocator.free(staged_request);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"crashTaskId\":null}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

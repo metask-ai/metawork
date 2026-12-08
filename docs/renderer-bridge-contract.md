@@ -682,7 +682,7 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 `metawork.feedback.stage` 为同步命令，payload 为 `{ generation, key, offset, text }`，把会话的一段 UTF-8 文本追加到该 `key` 的暂存末尾，`offset` 必须等于已暂存字节数，`offset = 0` 清空该 key 已有暂存重新开始，因此同一报告的重试与导出 zip 都可重新完整暂存；结果为 `{ stagedBytes }`。单份会话上限 32 MiB，Host 最多同时暂存两份，新 key 替换最早的一份。分段使会话大小不受单条 Bridge 消息上限约束，上传过大时仍可导出 zip。
 
-`metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes }`，即本次启动可附上的上次崩溃摘要字节数，没有时为 null。
+`metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes, crashTaskId }`：`crashBytes` 是本次启动可附上的上次崩溃摘要字节数，没有时为 null；`crashTaskId` 是崩溃时被中断的 Run 所属 Task（优先取发生故障的线程上的 Run，否则取最近开始的一个），canonical decimal wire integer，崩溃记录没有正在执行的 Run 或没有崩溃摘要时为 null。
 
 ## Inbox commands
 
