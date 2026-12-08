@@ -747,6 +747,7 @@ pub const TaskWire = struct {
     permission_interaction: []const u8,
     permission_review_delegated: bool = false,
     approval_revision: u64 = 1,
+    last_live_profile_run_id: ?u64 = null,
     binding: BindingWire,
     model_intent: ?ModelIntentWire = null,
     next_run_generation: u64,
@@ -761,6 +762,19 @@ pub const TaskWire = struct {
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
+
+    /// Older framed imports lack the live selection fact. Use the same
+    /// conservative bound as the v18 SQL migration for those records only.
+    pub fn lastLiveProfileRunId(self: *const TaskWire) u64 {
+        if (self.last_live_profile_run_id) |id| return id;
+        const checkpoint = self.checkpoint orelse return 0;
+        if (self.approval_revision <= 1) return 0;
+        var newest: u64 = 0;
+        for (self.runs) |run| {
+            if (run.id > checkpoint.session.last_run_id) newest = @max(newest, run.id);
+        }
+        return newest;
+    }
 };
 
 pub const CheckpointWire = struct {
@@ -1494,6 +1508,7 @@ pub fn projectTask(
         .permission_interaction = @tagName(task.durable.permission_interaction),
         .permission_review_delegated = task.durable.permission_review_delegated,
         .approval_revision = task.durable.approval_revision,
+        .last_live_profile_run_id = task.durable.last_live_profile_run_id,
         .model_intent = if (task.durable.model_intent) |intent| .{
             .source_id = intent.source_id,
             .model_id = intent.model_id,
@@ -2183,6 +2198,7 @@ pub fn restoreTask(
             .permission_interaction = permission_interaction,
             .permission_review_delegated = wire.permission_review_delegated,
             .approval_revision = wire.approval_revision,
+            .last_live_profile_run_id = wire.lastLiveProfileRunId(),
             .model_intent = model_intent,
             .binding_epoch = wire.binding.epoch,
             .project_id = wire.project_id,
@@ -3252,7 +3268,9 @@ fn encodeUncheckedImpl(output: []u8, state: StateWire, preserved: PreservedFrame
             try appendRawRecord(output, &offset, record_task, original.task_id, original.recent_order, original.payload);
             continue;
         }
-        appendRecord(output, &offset, record_task, task.id, task.recent_order, task) catch |err|
+        var current = task;
+        current.last_live_profile_run_id = task.lastLiveProfileRunId();
+        appendRecord(output, &offset, record_task, task.id, task.recent_order, current) catch |err|
             return err;
     }
     for (preserved.retained) |record| if (record.kind == .task)

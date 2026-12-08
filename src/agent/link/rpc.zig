@@ -300,6 +300,7 @@ pub const SessionRestoreRoute = struct {
 };
 
 pub const RestoreExpectation = struct {
+    revoke_session_grants: bool = false,
     logical_session_id: []const u8,
     checkpoint_generation: u64,
     last_run_id: u64,

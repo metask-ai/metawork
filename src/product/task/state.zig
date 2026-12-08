@@ -1557,6 +1557,8 @@ pub const DurableTaskRecord = struct {
     permission_interaction: PermissionInteraction,
     binding_epoch: u64 = initial_binding_epoch,
     approval_revision: u64 = 1,
+    /// Most recent Run whose cross-profile selection was durably committed.
+    last_live_profile_run_id: u64 = 0,
     /// Persisted current Task delegation; Run authority is captured separately.
     permission_review_delegated: bool = false,
     project_id: ?u64 = null,

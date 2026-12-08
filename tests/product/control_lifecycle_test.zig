@@ -13019,7 +13019,18 @@ test "an approval mode change acts on its declared impact in every Run state" {
 }
 
 test "live approval restores the committed profile from the preceding checkpoint after a crash" {
+    try checkLiveApprovalCrash(.single_switch);
+}
+
+test "live approval recovery fences a published round trip and fails closed on refresh failure" {
+    for ([_]CrashProfileCase{ .round_trip, .refresh_failure, .no_switch }) |case| try checkLiveApprovalCrash(case);
+}
+
+const CrashProfileCase = enum { single_switch, round_trip, refresh_failure, no_switch };
+
+fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     fake_core.reset();
+    fake_core.persist_synthetic_session_rule = true;
     fake_core.setCheckpointGeneration(1);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13047,18 +13058,55 @@ test "live approval restores the committed profile from the preceding checkpoint
     var input = productControlTaskInput();
     input.workspace_root = home;
     input.trust = .explicitly_trusted;
-    input.approval_mode = .full_access;
+    input.approval_mode = if (case == .single_switch) .full_access else .manual;
     const id = try first.createTask(input, try product_control.TestSupport.fixtureModelSelection(&first));
     const task = first.testTask(id).?;
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
     _ = try runPreparedTask(&first, id, .{ .text = "covered context" });
+    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    for (&fake_core.sessions) |*session| {
+        session.lock();
+        defer session.unlock();
+        if (session.in_use) session.permission_session_granted = case != .single_switch;
+    }
+    fake_core.releaseControlled();
     try waitCheckpointRecord(&first, &history);
     const baseline = task.durable.checkpoint.?.blob;
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
     const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
     try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
-    const revision = try first.setApprovalMode(id, .auto_review, task.durable.binding_epoch, task.durable.approval_revision);
-    try waitControlSnapshot(&first, "\"outcome\":\"verifying\"");
+    var revision = task.durable.approval_revision;
+    const changes: []const task_state.ApprovalMode = switch (case) {
+        .no_switch => &.{},
+        .single_switch => &.{.auto_review},
+        .round_trip, .refresh_failure => &.{ .full_access, .manual },
+    };
+    for (changes, 0..) |mode, index| {
+        revision = try first.setApprovalMode(id, mode, task.durable.binding_epoch, revision);
+        for (0..5000) |_| {
+            try first.drainAgentEvents();
+            first.syncLifecycle();
+            if (task.durable.approval_revision == revision and task.approval_result != null and task.approval_result.?.outcome == .verifying) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(revision, task.durable.approval_revision);
+        if (case == .single_switch) continue;
+        var published = false;
+        for (&fake_core.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.running) continue;
+            try std.testing.expectEqual(if (mode == .full_access) wire.PERMISSION_FULL_ACCESS else wire.PERMISSION_ACCEPT_EDITS, session.pending_permission_mode_code.?);
+            try std.testing.expectEqual(index == 0, session.permission_session_granted);
+            session.publishPendingPermissionMode();
+            try std.testing.expect(!session.permission_session_granted);
+            try std.testing.expectEqual(index + 2, session.policy_generation);
+            published = true;
+        }
+        try std.testing.expect(published);
+    }
     try std.testing.expectEqual(active, task.runtime.active_operation.run);
     try std.testing.expectEqualDeep(baseline, task.durable.checkpoint.?.blob);
     // Freeze exactly the confirmed history packet with the older immutable
@@ -13071,7 +13119,8 @@ test "live approval restores the committed profile from the preceding checkpoint
     defer restored.deinit();
     const saved = restored.testTask(id).?;
     try std.testing.expectEqual(revision, saved.durable.approval_revision);
-    try std.testing.expectEqual(.auto_review, try restored.taskApprovalMode(id));
+    try std.testing.expectEqual(if (case == .single_switch) task_state.ApprovalMode.auto_review else .manual, try restored.taskApprovalMode(id));
+    try std.testing.expectEqual(if (case == .no_switch) @as(u64, 0) else active, saved.durable.last_live_profile_run_id);
     try std.testing.expectEqualDeep(baseline, saved.durable.checkpoint.?.blob);
     try std.testing.expectEqual(.excluded, saved.durable.runs[1].?.coverage);
     try installControlExecutionGeneration(&restored, 2);
@@ -13080,6 +13129,7 @@ test "live approval restores the committed profile from the preceding checkpoint
     fake_core.setRestoredLogicalId(saved.durable.checkpoint.?.session.logical_session_id);
     fake_core.lock();
     fake_core.restore_last_run_id = 1;
+    fake_core.reject_restore_rule_refresh = case == .refresh_failure;
     fake_core.unlock();
     _ = try restored.restoreTaskConversation(id, saved.durable.binding_epoch);
     for (0..5000) |_| {
@@ -13088,11 +13138,28 @@ test "live approval restores the committed profile from the preceding checkpoint
         if (saved.runtime.restore_job == null and !saved.runtime.worker_leases.hasLive()) break;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
+    if (case == .refresh_failure) {
+        try std.testing.expect(!saved.runtime.hasAttachedSession());
+        try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+        return;
+    }
     try std.testing.expect(saved.runtime.hasAttachedSession());
+    const counts = saved.runtime.last_restore_permission.?;
+    try std.testing.expectEqual(@intFromBool(case == .no_switch), counts.restored_rules);
+    try std.testing.expectEqual(@intFromBool(case == .round_trip), counts.invalidated_rules);
+    var checked_grant = false;
+    for (&fake_core.sessions) |*session| {
+        session.lock();
+        defer session.unlock();
+        if (!session.in_use or !session.restored) continue;
+        try std.testing.expectEqual(case == .no_switch, session.permission_session_granted);
+        checked_grant = true;
+    }
+    try std.testing.expect(checked_grant);
     var observed = try saved.runtime.acquireAccess();
     defer observed.deinit();
     try std.testing.expect(!(try observed.updatePermissionMode(.accept_edits, .accept_edits)).changed);
-    try std.testing.expectEqual(.full_access, saved.durable.runs[1].?.permission_profile);
+    try std.testing.expectEqual(if (case == .single_switch) task_state.PermissionProfile.full_access else .approval_required, saved.durable.runs[1].?.permission_profile);
 }
 
 test "live approval can switch back before publication without advancing Core generation" {

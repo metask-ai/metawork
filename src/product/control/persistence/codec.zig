@@ -694,6 +694,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .permission_interaction = t(v.permission_interaction),
         .permission_review_delegated = boolean(v.permission_review_delegated),
         .approval_revision = try batch.u(v.approval_revision),
+        .last_live_profile_run_id = try batch.u(v.lastLiveProfileRunId()),
         .binding_epoch = try batch.u(v.binding.epoch),
         .execution_generation = try batch.u(v.binding.execution_generation),
         .protocol = t(v.binding.protocol),
@@ -739,6 +740,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.permission_interaction = try row.t("permission_interaction");
     v.permission_review_delegated = try row.boolean("permission_review_delegated");
     v.approval_revision = try row.u("approval_revision");
+    v.last_live_profile_run_id = try row.u("last_live_profile_run_id");
     v.binding.epoch = try row.u("binding_epoch");
     v.binding.execution_generation = try row.u("execution_generation");
     v.binding.protocol = try row.t("protocol");
@@ -954,7 +956,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 9) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 8) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 30) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 31) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error is a nullable typed JSON value read and written with its Run.
     if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");

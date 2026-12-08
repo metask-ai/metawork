@@ -682,6 +682,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .checkpoint_limits = request.checkpoint_limits,
                 .source = source.source(),
                 .expectation = .{
+                    .revoke_session_grants = request.expectation.revoke_session_grants,
                     .logical_session_id = request.expectation.logical_session_id,
                     .checkpoint_generation = request.expectation.checkpoint_generation,
                     .last_run_id = request.expectation.last_run_id,

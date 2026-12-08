@@ -1812,6 +1812,7 @@ fn runtimeRestoreSessionRoute(context: ?*anyopaque, options: surface.SessionRest
         .session = wire_session,
         .checkpoint_limits = options.checkpoint_limits,
         .expectation = .{
+            .revoke_session_grants = options.expectation.revoke_session_grants,
             .logical_session_id = options.expectation.logical_session_id,
             .checkpoint_generation = options.expectation.checkpoint_generation,
             .last_run_id = options.expectation.last_run_id,

@@ -1862,6 +1862,7 @@ pub const Runtime = struct {
         previous_profile: task_state.PermissionProfile,
         previous_delegated: bool,
         previous_revision: u64,
+        previous_profile_run_id: u64,
         coverage: ?CheckpointCoverageOverlay,
         checkpoint: ?*const checkpoint_record.Record,
 
@@ -1869,6 +1870,7 @@ pub const Runtime = struct {
             self.task.durable.permission_profile = self.previous_profile;
             self.task.durable.permission_review_delegated = self.previous_delegated;
             self.task.durable.approval_revision = self.previous_revision;
+            self.task.durable.last_live_profile_run_id = self.previous_profile_run_id;
             if (self.coverage) |overlay| rollbackCheckpointCoverageOverlay(self.task, overlay);
         }
     };
@@ -1881,10 +1883,12 @@ pub const Runtime = struct {
             .previous_profile = task.durable.permission_profile,
             .previous_delegated = task.durable.permission_review_delegated,
             .previous_revision = task.durable.approval_revision,
+            .previous_profile_run_id = task.durable.last_live_profile_run_id,
             .coverage = null,
             .checkpoint = null,
         };
         if (change.phase == .mode_commit) {
+            if (change.live_run_id) |id| task.durable.last_live_profile_run_id = id;
             task.durable.permission_profile = change.target.profile();
             task.durable.permission_review_delegated = change.target == .auto_review;
             task.durable.approval_revision = change.revision;
@@ -8040,6 +8044,7 @@ pub const Runtime = struct {
                 .workspace_kind = input.workspace_kind,
                 .checkpoint = checkpoint_copy,
                 .run_id_floor = task_policy.runHistoryHighWater(task),
+                .last_live_profile_run_id = task.durable.last_live_profile_run_id,
                 .compact_id_floor = task_policy.compactHistoryHighWater(task),
                 .ui_request_id_floor = task_policy.uiRequestHistoryHighWater(task),
                 .workspace = workspace,
@@ -9207,8 +9212,8 @@ pub const Runtime = struct {
                     task.runtime.credential_renewal_deferred = false;
                     task.runtime.last_restore_report = candidate.report;
                     task.runtime.last_restore_permission = if (candidate.report) |report| .{
-                        .restored_rules = report.restored_permission_rules,
-                        .invalidated_rules = report.invalidated_permission_rules,
+                        .restored_rules = if (report.revoked_after_restore) 0 else report.restored_permission_rules,
+                        .invalidated_rules = report.invalidated_permission_rules +| (if (report.revoked_after_restore) report.restored_permission_rules else 0),
                     } else null;
                     var pinned: ?product_skill.catalog.Snapshot = null;
                     if (job.rebind != null and job.rebind.?.capabilities != null) {
