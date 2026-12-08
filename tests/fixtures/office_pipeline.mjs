@@ -246,7 +246,7 @@ const server = createServer(async (request, response) => {
       } else if (mode === "bash-background" || managed) {
         if (result.is_error || JSON.parse(result.content).status !== "started")
           throw Error("background Bash command did not start");
-        if (managed) await managed.verify();
+        if (managed) trace({ kind: "generation-restart", ...await managed.verify() });
       } else {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.

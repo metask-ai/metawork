@@ -366,14 +366,17 @@ pub const Coordinator = struct {
         }
     }
 
-    extern "c" fn metawork_office_generation_idle(directory: [*:0]const u8) bool;
+    const image_reference = "interpreter.ref";
+    extern "c" fn metawork_office_generation_idle(directory: [*:0]const u8, reference: [*:0]const u8) bool;
 
     fn interpreterIdle(self: *Coordinator, dir: Dir) bool {
         switch (builtin.os.tag) {
             .macos => {
                 const path = dir.realPathFileAlloc(self.io, ".", self.arena.child_allocator) catch return false;
                 defer self.arena.child_allocator.free(path);
-                return metawork_office_generation_idle(path);
+                const ref_path = std.fmt.allocPrintSentinel(self.arena.child_allocator, "{s}/{s}", .{ path, image_reference }, 0) catch return false;
+                defer self.arena.child_allocator.free(ref_path);
+                return metawork_office_generation_idle(path, ref_path);
             },
             .windows => {
                 // A mapped executable image refuses FILE_WRITE_DATA. Probe before
@@ -440,6 +443,7 @@ pub const Coordinator = struct {
             const path = try tmp.dupe(u8, entry.path);
             if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
             if (std.mem.eql(u8, path, "inventory.json") or std.mem.eql(u8, path, "owner.sha256") or std.mem.eql(u8, path, "in-use")) continue;
+            if (builtin.os.tag == .macos and std.mem.eql(u8, path, image_reference)) continue;
             const expected = entries.object.get(path) orelse return error.Checksum;
             if (expected != .string) return error.BadArchive;
             const file = try entry.dir.openFile(self.io, entry.basename, .{ .follow_symlinks = false });
@@ -459,6 +463,18 @@ pub const Coordinator = struct {
             count += 1;
         }
         if (count != entries.object.count()) return error.Checksum;
+        if (builtin.os.tag == .macos) {
+            // Link only after verifying the original bytes. This also upgrades a
+            // verified pre-existing installation without changing its identity.
+            dir.hardLink(self.spec.executable, dir, image_reference, self.io, .{}) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    const image = try dir.statFile(self.io, self.spec.executable, .{ .follow_symlinks = false });
+                    const ref = try dir.statFile(self.io, image_reference, .{ .follow_symlinks = false });
+                    if (ref.kind != .file or ref.inode != image.inode) return error.Checksum;
+                },
+                else => return err,
+            };
+        }
     }
 
     fn probe(self: *Coordinator, directory: []const u8) !void {
@@ -805,6 +821,15 @@ test "Office component installs and repairs the real pinned runtime and collects
         old = Coordinator.generation(try c.root.readFile(io, "current", &buf)).?;
         const name = try std.fs.path.join(a, &.{ &old, c.spec.executable });
         defer a.free(name);
+        if (builtin.os.tag == .macos) {
+            const installed = try c.root.openDir(io, &old, .{});
+            defer installed.close(io);
+            try installed.deleteFile(io, Coordinator.image_reference);
+            try installed.writeFile(io, .{ .sub_path = Coordinator.image_reference, .data = "unrelated inode" });
+            try std.testing.expectError(error.Checksum, c.verifyGeneration(&old));
+            try installed.deleteFile(io, Coordinator.image_reference);
+            try c.verifyGeneration(&old); // Existing verified installs gain a reference without a download.
+        }
         try c.root.deleteFile(io, name);
     }
     {

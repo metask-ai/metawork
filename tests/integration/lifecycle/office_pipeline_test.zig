@@ -458,7 +458,10 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
             try std.testing.expect(std.mem.indexOf(u8, trace, "Controlled fixture assertion") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
-
+        if (std.mem.eql(u8, mode, "managed-interpreter")) {
+            const start = std.mem.indexOf(u8, trace, "{\"kind\":\"generation-restart\"") orelse return error.MissingRestartEvidence;
+            std.debug.print("{s}\n", .{std.mem.sliceTo(trace[start..], '\n')});
+        }
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
             const saved = (try history.loadAlloc(std.testing.allocator)).?;
             defer std.testing.allocator.free(saved);

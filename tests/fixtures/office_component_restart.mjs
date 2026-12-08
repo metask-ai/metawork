@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { componentHost } from "./office_component_host.mjs";
@@ -20,11 +27,7 @@ export async function prepareRestart(executable, workspace) {
   mkdirSync(data);
   const root = join(data, "components", "office-python");
   const launch = () =>
-    componentHost(
-      executable,
-      data,
-      process.env.METAWORK_OFFICE_INPUT_DIR,
-    );
+    componentHost(executable, data, process.env.METAWORK_OFFICE_INPUT_DIR);
   let host = launch();
   async function install(action) {
     const state = await host.request("snapshot");
@@ -86,28 +89,43 @@ import fractions
     async verify() {
       await waitFor(() => existsSync(join(workspace, "python-ready")));
       assert.notEqual(await install("reinstall"), old);
-      await host.close();
-      host = launch();
-      await host.request("snapshot");
-      assert.ok(
-        existsSync(directory),
-        "new primary removed the running interpreter",
-      );
-      writeFileSync(join(workspace, "host-restarted"), "");
-      await waitFor(
-        () => existsSync(exited) && readFileSync(exited, "utf8").length > 0,
-      );
-      assert.equal(readFileSync(exited, "utf8"), "0");
-      assert.equal(readFileSync(join(workspace, "actual-sha"), "utf8"), digest);
-      await host.close();
-      host = launch();
-      await host.request("snapshot");
-      assert.equal(
-        existsSync(directory),
-        false,
-        "next primary retained an idle generation",
-      );
-      await host.close();
+      // A running, unrelated image without a directory entry gives Darwin's
+      // proc_pidpath ENOENT throughout both launches, including after Bash exits.
+      let unrelated;
+      try {
+        if (process.platform === "darwin") {
+          const copy = join(workspace, "unrelated-host");
+          const otherData = join(workspace, "unrelated-data");
+          mkdirSync(otherData);
+          copyFileSync(executable, copy);
+          unrelated = componentHost(copy, otherData);
+          await unrelated.request("snapshot");
+          unlinkSync(copy);
+          unlinkSync(python);
+        }
+        await host.close();
+        host = launch();
+        await host.request("snapshot");
+        const retained = existsSync(directory);
+        assert.ok(retained, "new primary removed the running interpreter");
+        writeFileSync(join(workspace, "host-restarted"), "");
+        await waitFor(
+          () => existsSync(exited) && readFileSync(exited, "utf8").length > 0,
+        );
+        const exitCode = readFileSync(exited, "utf8");
+        const readDigest = readFileSync(join(workspace, "actual-sha"), "utf8");
+        assert.equal(exitCode, "0");
+        assert.equal(readDigest, digest);
+        await host.close();
+        host = launch();
+        await host.request("snapshot");
+        const collected = !existsSync(directory);
+        assert.ok(collected, "next primary retained an idle generation");
+        return { generation: old, retained, exitCode, readDigest, collected };
+      } finally {
+        await host.close();
+        if (unrelated) await unrelated.close();
+      }
     },
   };
 }
