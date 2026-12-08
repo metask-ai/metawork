@@ -83,6 +83,14 @@ const host_rules = blk: {
 
 const max_mcp_configuration_applies: usize = 128;
 
+fn wireBudget(profile: SessionOpenOptions.DurableBudget) wire.DurableBudgetProfileV1 {
+    var budget = std.mem.zeroes(wire.DurableBudgetProfileV1);
+    budget.struct_size = @sizeOf(wire.DurableBudgetProfileV1);
+    inline for (std.meta.fields(SessionOpenOptions.DurableBudget)) |field|
+        @field(budget, field.name) = @field(profile, field.name);
+    return budget;
+}
+
 pub const Runtime = struct {
     log_sink: ?@import("metawork_log_contract").Sink,
     image_test: ?root.ImageGenerationTestOptions = null,
@@ -1087,7 +1095,8 @@ pub const Runtime = struct {
             &raw_mcp_selection
         else
             null;
-        host_config.durable_budget = null;
+        const budget = if (options.durable_budget) |profile| wireBudget(profile) else null;
+        host_config.durable_budget = if (budget) |*value| value else null;
         // MetaWork persists finalized Conversation checkpoints. AgentCore's
         // active-Run journal remains disabled until a crash-recovery policy is
         // defined for its intent/result evidence.
@@ -1340,7 +1349,8 @@ pub const Runtime = struct {
             &raw_mcp_selection
         else
             null;
-        host_config.durable_budget = null;
+        const budget = if (session_options.durable_budget) |profile| wireBudget(profile) else null;
+        host_config.durable_budget = if (budget) |*value| value else null;
         host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
         host_config.allowed_tools = if (allowed_views.len == 0) null else allowed_views.ptr;
         host_config.allowed_tool_count = allowed_views.len;

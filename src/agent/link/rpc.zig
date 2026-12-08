@@ -693,6 +693,7 @@ pub fn openOptionsToWire(
             try mcp_catalog.selectionToWire(selection, scratch)
         else
             null,
+        .durable_budget = value.durable_budget,
         .operation_id_floor = value.operation_id_floor,
     };
 }
@@ -734,6 +735,7 @@ pub fn openOptionsFromWire(
             .skill_catalog = skill_lease,
             .skill_policy = value.skill_policy,
             .mcp_selection = selection,
+            .durable_budget = value.durable_budget,
             .operation_id_floor = value.operation_id_floor,
         },
         .selection = selection,
