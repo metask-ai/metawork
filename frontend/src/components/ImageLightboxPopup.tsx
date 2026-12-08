@@ -13,6 +13,7 @@ type Props = {
   image?: PreviewImageResource;
   onFailure?: () => void;
   children?: ReactNode;
+  fileActions?: ReactNode;
 };
 
 type Size = { width: number; height: number };
@@ -38,7 +39,13 @@ export function ImageLightboxPopup(props: Props) {
   );
 }
 
-function ImageLightboxContent({ name, image, onFailure, children }: Props) {
+function ImageLightboxContent({
+  name,
+  image,
+  onFailure,
+  children,
+  fileActions,
+}: Props) {
   const { t } = useI18n();
   const stage = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
@@ -184,6 +191,9 @@ function ImageLightboxContent({ name, image, onFailure, children }: Props) {
                 y: clamp(event.clientY - start.y, -limitY, limitY),
               });
             }}
+            onPointerUp={(event) => {
+              if (drag.current?.id === event.pointerId) drag.current = null;
+            }}
             onLostPointerCapture={() => {
               drag.current = null;
             }}
@@ -243,6 +253,7 @@ function ImageLightboxContent({ name, image, onFailure, children }: Props) {
           >
             {view.scale === null ? "1:1" : t("image_view.fit")}
           </button>
+          {fileActions}
         </div>
       )}
     </Dialog.Popup>

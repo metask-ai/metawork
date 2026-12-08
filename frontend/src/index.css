@@ -11362,6 +11362,9 @@ button.reply-image-open {
   bottom: 12px;
   left: 50%;
   translate: -50% 0;
+  width: max-content;
+  flex-wrap: wrap;
+  justify-content: center;
   padding: 3px;
   max-width: calc(100% - 16px);
   font-size: 13px;
@@ -11390,6 +11393,22 @@ button.reply-image-open {
   min-width: 5ch;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+.media-lightbox-file-actions {
+  display: flex;
+  padding-left: 3px;
+  border-left: 1px solid rgb(255 255 255 / 22%);
+}
+.media-lightbox-notice {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  max-width: 100%;
+  width: max-content;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #242528;
+  white-space: normal;
 }
 .media-lightbox-mode {
   padding-inline: 8px;
