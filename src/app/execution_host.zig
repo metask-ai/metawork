@@ -37,11 +37,14 @@ pub const stop_grace_ms: u64 = 5_000;
 
 pub const CoreState = struct {
     data_root: []const u8,
-    parent_environment: *const std.process.Environ.Map,
 
-    fn environment(self: CoreState, io: std.Io, allocator: std.mem.Allocator) !std.process.Environ.Map {
+    pub fn directory(self: CoreState, allocator: std.mem.Allocator) ![]u8 {
         if (!std.fs.path.isAbsolute(self.data_root)) return error.InvalidDataRoot;
-        const root = try std.fs.path.join(allocator, &.{ self.data_root, "agentcore" });
+        return std.fs.path.join(allocator, &.{ self.data_root, "agentcore" });
+    }
+
+    fn prepare(self: CoreState, io: std.Io, allocator: std.mem.Allocator) !void {
+        const root = try self.directory(allocator);
         defer allocator.free(root);
         var dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
             .open_options = .{ .follow_symlinks = false },
@@ -60,10 +63,6 @@ pub const CoreState = struct {
         defer table.deinit(io);
         try table.file.writePositionalAll(io, "# Intentionally empty: use host model declarations and protocol defaults.\n", 0);
         try table.replace(io);
-        var env = try self.parent_environment.clone(allocator);
-        errdefer env.deinit();
-        try env.put("METACODES_HOME", root);
-        return env;
     }
 };
 
@@ -215,6 +214,7 @@ pub const Host = struct {
         var self_argv: [2 + max_extra_arguments][]const u8 = undefined;
         const argv: []const []const u8 = switch (spawn) {
             .self => |options| blk: {
+                options.state.prepare(io, allocator) catch return .spawn_failed;
                 const extra = options.arguments;
                 std.debug.assert(extra.len <= max_extra_arguments);
                 const path_len = std.process.executablePath(io, &path_storage) catch
@@ -231,13 +231,7 @@ pub const Host = struct {
         // the same moment would otherwise take this child's pipe ends with it
         // -- inherited on Windows, forked before close-on-exec is set on
         // Darwin -- and keep the link open after the child is gone.
-        var environment = switch (spawn) {
-            .self => |options| options.state.environment(io, allocator) catch return .spawn_failed,
-            .explicit => null,
-        };
-        defer if (environment) |*env| env.deinit();
         var child = process_spawn.spawn(io, .{
-            .environ_map = if (environment) |*env| env else null,
             .argv = argv,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -590,8 +584,7 @@ pub fn processNumber(route_id: u64) u64 {
 /// `--session-id-floor=<decimal>`. A number, so it cannot redirect anything.
 pub const session_floor_flag = "--session-id-floor=";
 
-/// Where the execution process keeps its fault record: the window's data
-/// root, which the child has no other way to know.
+/// The window's data root for the execution process's fault record and AgentCore state.
 pub const data_root_flag = "--data-root=";
 
 /// The data root the window passed, if it passed one. The caller owns it.
@@ -629,25 +622,19 @@ pub fn sessionFloor(args: std.process.Args, gpa: std.mem.Allocator) u64 {
     return 0;
 }
 
-test "execution child replaces stale window overrides without mutating the parent environment" {
+test "execution host prepares an absolute Core state directory and replaces stale model overrides" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(data);
-    var parent = std.process.Environ.Map.init(allocator);
-    defer parent.deinit();
-    try parent.put("METACODES_HOME", "parent-only");
-    const state: CoreState = .{ .data_root = data, .parent_environment = &parent };
-    try tmp.dir.createDir(io, "agentcore", .default_dir);
+    const relative: CoreState = .{ .data_root = "relative" };
+    try std.testing.expectError(error.InvalidDataRoot, relative.prepare(io, allocator));
+    const state: CoreState = .{ .data_root = data };
+    try state.prepare(io, allocator);
     try tmp.dir.writeFile(io, .{ .sub_path = "agentcore/models.toml", .data = "[models]\ngpt-5 = 1\n" });
-    var child = try state.environment(io, allocator);
-    defer child.deinit();
-    const expected_root = try std.fs.path.join(allocator, &.{ data, "agentcore" });
-    defer allocator.free(expected_root);
-    try std.testing.expectEqualStrings(expected_root, child.get("METACODES_HOME").?);
-    try std.testing.expectEqualStrings("parent-only", parent.get("METACODES_HOME").?);
+    try state.prepare(io, allocator);
     const table = try tmp.dir.readFileAlloc(io, "agentcore/models.toml", allocator, .limited(1024));
     defer allocator.free(table);
     try std.testing.expectEqualStrings("# Intentionally empty: use host model declarations and protocol defaults.\n", table);

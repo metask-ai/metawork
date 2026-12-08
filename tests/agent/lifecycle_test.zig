@@ -28,6 +28,20 @@ const closeSession = fixture.closeSession;
 const takeTestTerminal = fixture.takeTestTerminal;
 const shutdownTestComposition = fixture.shutdownTestComposition;
 
+test "Runtime passes the absolute state directory to AgentCore create" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    fake_core.expected_state_dir = path;
+    defer fake_core.expected_state_dir = null;
+    try std.testing.expectError(error.InvalidLimits, createTestRuntime(.{ .max_sessions = 1, .state_dir = "relative" }));
+    const runtime = try createTestRuntime(.{ .max_sessions = 1, .state_dir = path });
+    defer runtime.deinit();
+    try runtime.shutdown();
+}
+
 test "canonical Core accepts Agent abort from its starting callback" {
     const Consumer = struct {
         runtime: *lifecycle.Runtime = undefined,

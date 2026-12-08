@@ -476,6 +476,8 @@ pub const SessionRestoreRoute = struct {
 
 const default_event_limits: event_pump.Limits = .{ .session_slots = 1 };
 pub const Limits = struct {
+    /// Absolute AgentCore state root, borrowed during Runtime creation.
+    state_dir: ?[]const u8 = null,
     log_sink: ?@import("metawork_log_contract").Sink = null,
     max_sessions: usize,
     /// Consumed exactly once during successful Agent Runtime construction.

@@ -1249,13 +1249,13 @@ const App = struct {
 fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
-    mcp_input: ?*agent.McpRuntimeInput,
+    state_dir: []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
-        .mcp_input = mcp_input,
+        .state_dir = state_dir,
         .max_ui_request_bytes = pending_ui_json_capacity,
         .max_terminal_diagnostic_bytes = terminal_diagnostic_capacity,
         .event_ready_notifier = notifier,
@@ -1310,11 +1310,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const Factory = struct {
         io: std.Io,
         floor: u64,
+        state_dir: []const u8,
         runtime: ?*agent.Runtime = null,
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1328,7 +1329,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // The window passes its data root, which it alone resolved and holds the
     // instance lease for; this process keeps a record file of its own there,
     // so a fault here never overwrites the window's evidence.
-    const capturing = if (execution_host.dataRoot(init.minimal.args, init.gpa)) |data_root| installed: {
+    const data_root = execution_host.dataRoot(init.minimal.args, init.gpa) orelse
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const state: execution_host.CoreState = .{ .data_root = data_root };
+    const state_dir = state.directory(init.gpa) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
             .data_root = data_root,
@@ -1338,10 +1344,11 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             break :installed false;
         };
         break :installed true;
-    } else false;
+    };
     var factory: Factory = .{
         .io = init.io,
         .floor = floor,
+        .state_dir = state_dir,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
@@ -1560,7 +1567,7 @@ pub fn run(init: std.process.Init) !void {
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
-        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir() } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,

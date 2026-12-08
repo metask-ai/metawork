@@ -206,6 +206,13 @@ pub const Runtime = struct {
 
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+        if (limits.state_dir) |state_dir| {
+            if (!std.fs.path.isAbsolute(state_dir)) return error.InvalidLimits;
+            settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+            settings.state_dir = sdk.bytesView(state_dir);
+            runtime_config.settings = &settings;
+        }
         var builtin_views: [capabilities.builtins.len]wire.BytesViewV1 = undefined;
         for (capabilities.builtins, 0..) |builtin, index|
             builtin_views[index] = sdk.bytesView(capabilities.wireName(builtin));
