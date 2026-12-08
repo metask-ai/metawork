@@ -1242,7 +1242,7 @@ test("a restarted Automatic task opens both Skill pickers using its Workspace ca
   await screen.findByRole("option", { name: /Review/ });
   await user.clear(f.textarea);
   await user.click(screen.getByRole("button", { name: "Add to message" }));
-  await user.click(screen.getByRole("menuitem", { name: "Add Skill" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add Skill" }));
   await user.click(await screen.findByRole("menuitem", { name: /Review/ }));
   assert.equal(refresh.mock.callCount(), 2);
   assert.equal(
