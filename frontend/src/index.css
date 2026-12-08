@@ -11291,25 +11291,6 @@ button.reply-image-open {
   min-height: 100px;
 }
 
-.media-lightbox-backdrop {
-  background: rgb(12 13 15 / 98%);
-}
-.media-lightbox {
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-height: none;
-  translate: none;
-  scale: none;
-  overflow: hidden;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: #fafafa;
-  box-shadow: none;
-  color-scheme: dark;
-}
 .media-lightbox-stage {
   position: absolute;
   inset: 8px;

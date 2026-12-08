@@ -35,7 +35,7 @@ function panLimit(image: number, viewport: number) {
 export function ImageLightboxPopup(props: Props) {
   return (
     <Dialog.Portal>
-      <Dialog.Backdrop className="media-lightbox-backdrop" />
+      <Dialog.Backdrop className="bg-[#0c0d0f]/98" />
       <ImageLightboxContent {...props} />
     </Dialog.Portal>
   );
@@ -141,7 +141,8 @@ function ImageLightboxContent({
   );
   return (
     <Dialog.Popup
-      className="media-lightbox"
+      fullscreen
+      className="media-lightbox scheme-dark text-[#fafafa]"
       initialFocus={close}
       finalFocus={finalFocus}
       onKeyDown={(event) => {
