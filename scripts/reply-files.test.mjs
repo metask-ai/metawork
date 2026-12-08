@@ -1619,6 +1619,12 @@ test("an image in the panel opens the menu of its tab with the image to copy, an
 
 test("the panel enlarges its decoded original and restores focus after closing", async (t) => {
   installImageEncoding(t, { decode: async () => {} });
+  const bounds = HTMLElement.prototype.getBoundingClientRect;
+  t.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    if (this.className === "media-lightbox-stage")
+      return { left: 8, top: 8, width: 200, height: 100 };
+    return bounds.call(this);
+  });
   const user = userEvent.setup({ document });
   const { image } = imageResource();
   const mounted = render(view(null, panelFilePreview({ image })));
@@ -1633,6 +1639,51 @@ test("the panel enlarges its decoded original and restores focus after closing",
   const enlarged = within(dialog).getByRole("img", { name: "a.png" });
   await waitFor(() => assert.equal(enlarged.getAttribute("src"), image.src));
   await act(async () => fireEvent.load(enlarged));
+  assert.ok(
+    within(dialog)
+      .getByRole("heading", { name: "a.png" })
+      .classList.contains("sr-only"),
+  );
+  const frame = enlarged.closest(".media-lightbox-image");
+  const ratio = (percent, width) => {
+    assert.equal(within(dialog).getByRole("status").textContent, percent);
+    assert.equal(frame.style.width, width);
+  };
+  ratio("50%", "200px");
+  await user.click(within(dialog).getByRole("button", { name: "Zoom in" }));
+  ratio("63%", "250px");
+  await user.click(within(dialog).getByRole("button", { name: "Zoom out" }));
+  ratio("50%", "200px");
+  await user.keyboard("+-0");
+  ratio("50%", "200px");
+  await user.keyboard("+");
+  ratio("63%", "250px");
+  await user.keyboard("-");
+  ratio("50%", "200px");
+  await user.keyboard("0");
+  await user.dblClick(enlarged);
+  ratio("100%", "400px");
+  await user.dblClick(enlarged);
+  ratio("50%", "200px");
+  fireEvent.wheel(enlarged, { deltaY: -10, clientX: 148, clientY: 58 });
+  ratio("63%", "250px");
+  assert.equal(frame.style.transform, "translate(-10px, 0px)");
+  frame.setPointerCapture = () => {};
+  fireEvent.pointerDown(enlarged, {
+    pointerId: 1,
+    button: 0,
+    clientX: 148,
+    clientY: 58,
+  });
+  fireEvent.pointerMove(frame, { pointerId: 1, clientX: 400, clientY: 58 });
+  assert.equal(frame.style.transform, "translate(25px, 0px)");
+  fireEvent.lostPointerCapture(frame, { pointerId: 1 });
+  for (let i = 0; i < 20; i++) fireEvent.keyDown(dialog, { key: "+" });
+  ratio("800%", "3200px");
+  assert.ok(within(dialog).getByRole("button", { name: "Zoom in" }).disabled);
+  for (let i = 0; i < 30; i++) fireEvent.keyDown(dialog, { key: "-" });
+  ratio("10%", "40px");
+  assert.ok(within(dialog).getByRole("button", { name: "Zoom out" }).disabled);
   await user.keyboard("{Escape}");
   await waitFor(() =>
     assert.ok(

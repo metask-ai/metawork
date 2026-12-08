@@ -1,43 +1,250 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Dialog } from "./ui/dialog.tsx";
 import { Icon } from "./ui/Icon.tsx";
-import { Button } from "./ui/button.tsx";
 import { useI18n } from "../i18n/context.ts";
+import {
+  PreviewImageView,
+  type PreviewImageResource,
+} from "./PreviewImageView.tsx";
+import { useEventCallback } from "./ui/useEventCallback.ts";
 
-/// The enlarged-image overlay shared by the attachment viewer and the file
-/// panel's image preview: a titled popup with a close button around whatever
-/// image view the caller supplies. It must be rendered inside a Dialog.Root.
-export function ImageLightboxPopup({
-  name,
-  children,
-}: {
+type Props = {
   name: string;
-  children: ReactNode;
-}) {
-  const { t } = useI18n();
+  image?: PreviewImageResource;
+  onFailure?: () => void;
+  children?: ReactNode;
+};
+
+type Size = { width: number; height: number };
+type Point = { x: number; y: number };
+type View = Point & { scale: number | null };
+const fitView: View = { scale: null, x: 0, y: 0 };
+const maxScale = 8;
+const step = 1.25;
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
+
+function panLimit(image: number, viewport: number) {
+  return Math.max(0, (image - viewport) / 2);
+}
+
+/** Mounted with the portal so each opening starts fitted to the window. */
+export function ImageLightboxPopup(props: Props) {
   return (
     <Dialog.Portal>
-      <Dialog.Backdrop />
-      <Dialog.Popup className="media-lightbox">
-        <div className="media-lightbox-bar">
-          <Dialog.Title className="media-lightbox-title" dir="auto">
-            {name}
-          </Dialog.Title>
-          <Dialog.Close
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("attachment.close_preview")}
-              >
-                <Icon name="close" />
-              </Button>
-            }
-          />
-        </div>
-        <div className="media-lightbox-body">{children}</div>
-      </Dialog.Popup>
+      <Dialog.Backdrop className="media-lightbox-backdrop" />
+      <ImageLightboxContent {...props} />
     </Dialog.Portal>
+  );
+}
+
+function ImageLightboxContent({ name, image, onFailure, children }: Props) {
+  const { t } = useI18n();
+  const stage = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
+  const [natural, setNatural] = useState<Size | null>(null);
+  const [view, setView] = useState(fitView);
+  const drag = useRef<(Point & { id: number }) | null>(null);
+  useLayoutEffect(() => {
+    setNatural(null);
+    setView(fitView);
+    drag.current = null;
+  }, [image]);
+  useLayoutEffect(() => {
+    const element = stage.current!;
+    function measure() {
+      const { width, height } = element.getBoundingClientRect();
+      setViewport({ width, height });
+    }
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []);
+
+  const fit =
+    natural && viewport.width && viewport.height
+      ? Math.min(
+          1,
+          viewport.width / natural.width,
+          viewport.height / natural.height,
+        )
+      : 1;
+  const minScale = Math.min(fit, 0.1);
+  const scale = view.scale ?? fit;
+  const width = (natural?.width ?? 0) * scale;
+  const height = (natural?.height ?? 0) * scale;
+  const limitX = panLimit(width, viewport.width);
+  const limitY = panLimit(height, viewport.height);
+  const x = clamp(view.x, -limitX, limitX);
+  const y = clamp(view.y, -limitY, limitY);
+
+  function zoom(multiplier: number, anchor: Point = { x: 0, y: 0 }) {
+    if (!natural) return;
+    setView((previous) => {
+      const before = previous.scale ?? fit;
+      const after = clamp(before * multiplier, minScale, maxScale);
+      // Keep the same image pixel under the pointer as its distance from
+      // the center grows, up to the edge of the enlarged image.
+      function offset(
+        old: number,
+        cursor: number,
+        size: number,
+        available: number,
+      ) {
+        const oldLimit = panLimit(size * before, available);
+        const newLimit = panLimit(size * after, available);
+        const origin = clamp(old, -oldLimit, oldLimit);
+        return clamp(
+          cursor + ((origin - cursor) * after) / before,
+          -newLimit,
+          newLimit,
+        );
+      }
+      return {
+        scale: after,
+        x: offset(previous.x, anchor.x, natural.width, viewport.width),
+        y: offset(previous.y, anchor.y, natural.height, viewport.height),
+      };
+    });
+  }
+  function toggleFit() {
+    setView(view.scale === null ? { scale: 1, x: 0, y: 0 } : fitView);
+  }
+  const wheel = useEventCallback((event: WheelEvent) => {
+    event.preventDefault();
+    if (!natural || !event.deltaY) return;
+    const bounds = stage.current!.getBoundingClientRect();
+    zoom(event.deltaY < 0 ? step : 1 / step, {
+      x: event.clientX - bounds.left - bounds.width / 2,
+      y: event.clientY - bounds.top - bounds.height / 2,
+    });
+  });
+  useLayoutEffect(() => {
+    const element = stage.current!;
+    element.addEventListener("wheel", wheel, { passive: false });
+    return () => element.removeEventListener("wheel", wheel);
+  }, [wheel]);
+  const toggleLabel = t(
+    view.scale === null ? "image_view.actual_size" : "image_view.fit",
+  );
+  return (
+    <Dialog.Popup
+      className="media-lightbox"
+      onKeyDown={(event) => {
+        if (!natural || event.metaKey || event.ctrlKey || event.altKey) return;
+        switch (event.key) {
+          case "+":
+          case "=":
+            zoom(step);
+            break;
+          case "-":
+            zoom(1 / step);
+            break;
+          case "0":
+            setView(fitView);
+            break;
+          default:
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <Dialog.Title className="sr-only" dir="auto">
+        {name}
+      </Dialog.Title>
+      <div ref={stage} className="media-lightbox-stage">
+        {image ? (
+          <div
+            className="media-lightbox-image"
+            data-pannable={Boolean(limitX || limitY)}
+            style={
+              natural
+                ? { width, height, transform: `translate(${x}px, ${y}px)` }
+                : undefined
+            }
+            onDoubleClick={() => natural && toggleFit()}
+            onDragStart={(event) => event.preventDefault()}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || drag.current || !(limitX || limitY))
+                return;
+              drag.current = {
+                id: event.pointerId,
+                x: event.clientX - x,
+                y: event.clientY - y,
+              };
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              const start = drag.current;
+              if (!start || start.id !== event.pointerId) return;
+              setView({
+                scale,
+                x: clamp(event.clientX - start.x, -limitX, limitX),
+                y: clamp(event.clientY - start.y, -limitY, limitY),
+              });
+            }}
+            onLostPointerCapture={() => {
+              drag.current = null;
+            }}
+          >
+            <PreviewImageView
+              image={image}
+              alt={name}
+              onReady={(width, height) => setNatural({ width, height })}
+              onFailure={() => {
+                setNatural(null);
+                onFailure?.();
+              }}
+            />
+          </div>
+        ) : (
+          children
+        )}
+      </div>
+      <Dialog.Close
+        className="media-lightbox-close"
+        aria-label={t("attachment.close_preview")}
+        title={t("attachment.close_preview")}
+      >
+        <Icon name="close" />
+      </Dialog.Close>
+      {natural && (
+        <div
+          className="media-lightbox-toolbar"
+          role="group"
+          aria-label={t("image_view.controls")}
+        >
+          <button
+            type="button"
+            aria-label={t("image_view.zoom_out")}
+            title={t("image_view.zoom_out")}
+            disabled={scale <= minScale}
+            onClick={() => zoom(1 / step)}
+          >
+            <Icon name="minimize" />
+          </button>
+          <output>{Math.round(scale * 100)}%</output>
+          <button
+            type="button"
+            aria-label={t("image_view.zoom_in")}
+            title={t("image_view.zoom_in")}
+            disabled={scale >= maxScale}
+            onClick={() => zoom(step)}
+          >
+            <Icon name="plus" />
+          </button>
+          <button
+            type="button"
+            className="media-lightbox-mode"
+            aria-label={toggleLabel}
+            title={toggleLabel}
+            onClick={toggleFit}
+          >
+            {view.scale === null ? "1:1" : t("image_view.fit")}
+          </button>
+        </div>
+      )}
+    </Dialog.Popup>
   );
 }

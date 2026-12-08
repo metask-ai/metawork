@@ -107,9 +107,10 @@ function PreviewedImage({
           />
         </Dialog.Trigger>
       </div>
-      <ImageLightboxPopup name={displayPath.split("/").at(-1) || displayPath}>
-        <PreviewImageView image={image} alt={displayPath} />
-      </ImageLightboxPopup>
+      <ImageLightboxPopup
+        name={displayPath.split("/").at(-1) || displayPath}
+        image={image}
+      />
     </Dialog.Root>
   );
 }

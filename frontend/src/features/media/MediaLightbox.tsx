@@ -6,7 +6,6 @@ import type {
 } from "../../bridge/contracts.ts";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { ImageLightboxPopup } from "../../components/ImageLightboxPopup.tsx";
-import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
 export type MediaViewerLoader = (
@@ -89,28 +88,26 @@ export function MediaLightbox({
         if (!open) onClose();
       }}
     >
-      <ImageLightboxPopup name={target?.name ?? ""}>
-        {image ? (
-          <PreviewImageView
-            image={image}
-            alt={target?.name ?? ""}
-            onFailure={() =>
-              setResult(
-                key
-                  ? {
-                      key,
-                      value: {
-                        state: "error",
-                        content: "",
-                        truncated: false,
-                        redacted: false,
-                      },
-                    }
-                  : null,
-              )
-            }
-          />
-        ) : (
+      <ImageLightboxPopup
+        name={target?.name ?? ""}
+        image={image}
+        onFailure={() =>
+          setResult(
+            key
+              ? {
+                  key,
+                  value: {
+                    state: "error",
+                    content: "",
+                    truncated: false,
+                    redacted: false,
+                  },
+                }
+              : null,
+          )
+        }
+      >
+        {!image && (
           <p className="media-lightbox-state" aria-live="polite">
             {preview?.reason
               ? t(`file_preview.state.${preview.reason}`)
