@@ -3842,6 +3842,10 @@ pub const Runtime = struct {
     }
 
     fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+        if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
+            if (self.skillScopeReadable(.composer, reader.scope))
+                self.skill.requestObservedReconciliation(reader.scope);
+        }
         return self.skill.sync(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),

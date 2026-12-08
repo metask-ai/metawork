@@ -249,6 +249,8 @@ pub const FakeCatalog = struct {
 
 pub const CatalogPlan = enum {
     healthy,
+    empty,
+    personal_review,
     degraded,
     controlled,
     duplicate_skill_id,
@@ -1054,18 +1056,27 @@ pub var diagnostic_byte: u8 = 0xA5;
 pub const fixture_catalog_revision = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 pub const fixture_skill_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const fixture_catalog_scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const healthy_catalog_json =
-    "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++
-    fixture_catalog_scope ++
-    "\",\"catalog_revision\":\"" ++
-    fixture_catalog_revision ++
-    "\",\"health\":\"healthy\",\"skills\":[{\"skill_id\":\"" ++
-    fixture_skill_id ++
-    "\",\"skill_policy_key\":\"review\",\"invocation_name\":\"review\",\"source\":{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\",\"contribution_id\":\"" ++
-    fixture_catalog_scope ++
-    "\"},\"content_revision\":\"" ++
-    fixture_catalog_revision ++
-    "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[]}";
+const healthy_catalog_json = reviewCatalog("workspace", "agents.workspace.default", fixture_catalog_revision);
+
+fn reviewCatalog(comptime scope: []const u8, comptime source: []const u8, comptime revision: []const u8) []const u8 {
+    return "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++
+        fixture_catalog_scope ++
+        "\",\"catalog_revision\":\"" ++
+        revision ++
+        "\",\"health\":\"healthy\",\"skills\":[{\"skill_id\":\"" ++
+        fixture_skill_id ++
+        "\",\"skill_policy_key\":\"review\",\"invocation_name\":\"review\",\"source\":{\"provider_id\":\"agents.directory\",\"source_scope\":\"" ++ scope ++ "\",\"source_instance_id\":\"" ++ source ++ "\",\"contribution_id\":\"" ++
+        fixture_catalog_scope ++
+        "\"},\"content_revision\":\"" ++
+        fixture_catalog_revision ++
+        "\",\"display_name\":\"Review\",\"description\":\"Review one target\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\",\"focus\"]}}],\"issues\":[]}";
+}
+
+const empty_catalog_json =
+    "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++ fixture_catalog_scope ++
+    "\",\"catalog_revision\":\"" ++ "0" ** 64 ++
+    "\",\"health\":\"healthy\",\"skills\":[],\"issues\":[]}";
+
 const degraded_catalog_json =
     "{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"" ++
     fixture_catalog_scope ++
@@ -1424,6 +1435,11 @@ pub fn runtimeQuerySkillCatalog(
         out_catalog.?.* = @ptrCast(catalog_entry);
         const descriptor: []const u8 = switch (fake_core.catalog_plan) {
             .healthy => healthy_catalog_json,
+            .empty => empty_catalog_json,
+            .personal_review => if (epoch.len == 0)
+                reviewCatalog("workspace", "agents.workspace.default", "d" ** 64)
+            else
+                reviewCatalog("user", "agents.user.default", fixture_catalog_revision),
             .degraded => degraded_catalog_json,
             .controlled => healthy_catalog_json,
             .duplicate_skill_id => duplicate_catalog_json,

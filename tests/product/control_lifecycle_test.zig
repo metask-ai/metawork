@@ -2069,6 +2069,22 @@ test "Automatic catalog refresh uses personal discovery before and after restart
         try settleWorkspaceSkillQueries(&workbench, workspace_id);
         try expectReadyComposerSkills(&workbench, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
         try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
+        if (restore_workspace) {
+            try workbench.setTaskArchived(task_id, true);
+            // Hold deletion at its catalog-worker barrier so both commands address
+            // the still-registered Workspace and cannot pass by mere absence.
+            probe.hold_queries.store(true, .release);
+            try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+            const subscribed = try composerSkillVersion(&workbench);
+            try workbench.deleteTask(task_id);
+            try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(task_id));
+            try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
+            const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
+            var out: [1024]u8 = undefined;
+            try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
+            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
+            try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
+        }
     }
 }
 
@@ -2111,18 +2127,9 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
     const workspace_id = try workbench.taskWorkspaceId(id);
     const root = try std.testing.allocator.dupe(u8, workbench.workspace.facts(workspace_id).?.canonical_root);
     defer std.testing.allocator.free(root);
-    const epoch = try workbench.workspaceEpoch(workspace_id);
-    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
     try workbench.setTaskArchived(id, true);
-    try std.testing.expect((try workbench.selectSkillScope(.composer, scope)).? == .available);
-    const subscribed = try composerSkillVersion(&workbench);
     try workbench.deleteTask(id);
     try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(id));
-    try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
-    var out: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
-    try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
-    try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
     var retained = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{});
     retained.close(std.testing.io);
     probe.hold_queries.store(false, .release);
@@ -5188,6 +5195,108 @@ fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product
     try std.testing.expect(std.mem.eql(u8, availability, "ready") or std.mem.eql(u8, availability, "degraded"));
 }
 
+fn skillTestUnixMs(_: ?*anyopaque) ?u64 {
+    return 1_800_000_000_000;
+}
+
+fn installReviewSkill(control: *product_control.Runtime) !product_skill.management.InstallId {
+    var source = std.testing.tmpDir(.{});
+    defer source.cleanup();
+    try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: review\ndescription: Review one target\n---\nReview the target.\n" });
+    const path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const prepared = try control.prepareSkillImport(path, .local_directory, .{ .scope = .personal });
+    try control.preflightSkillImport(prepared.id, prepared.revision, prepared.effect);
+    return (try control.commitSkillImport(prepared.id, prepared.revision, prepared.effect)).install_id;
+}
+
+fn selectedCatalog(control: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !product_control.CatalogProjection {
+    return switch ((try control.selectSkillScope(.composer, scope)).?) {
+        .unavailable => error.UnavailableComposerScope,
+        .available => |catalog| catalog,
+    };
+}
+
+test "personal Skill installation and removal refresh the subscribed Composer catalog" {
+    const runtime = try lifecycle.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var home_dir = std.testing.tmpDir(.{});
+    defer home_dir.cleanup();
+    const home = try home_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
+        .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
+        .skill_enablement = .{ .file_store = &enablement },
+        .skill_management = .{ .file_store = &management, .staging_root = home },
+        .run_clock = .{ .now_unix_ms_fn = skillTestUnixMs },
+    });
+    defer control.deinit();
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    try installControlExecution(&control);
+    var manual_dir = std.testing.tmpDir(.{});
+    defer manual_dir.cleanup();
+    const manual_path = try manual_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(manual_path);
+    const manual = try control.openWorkspace(.{ .workspace_root = manual_path, .trust = .explicitly_trusted });
+    const task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try waitInitialTaskCatalog(&control, task);
+    const automatic = try control.taskWorkspaceId(task);
+    var work = try std.Io.Dir.openDirAbsolute(std.testing.io, control.workspace.facts(automatic).?.canonical_root, .{});
+    defer work.close(std.testing.io);
+    try work.createDirPath(std.testing.io, ".agents/skills/local-only");
+    try work.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/local-only/SKILL.md", .data = "---\nname: local-only\ndescription: Workspace file\n---\nLocal only.\n" });
+    const Scope = product_control.Runtime.SkillReadScope;
+    const manual_scope: Scope = .{ .project = .{ .workspace_id = manual, .workspace_epoch = try control.workspaceEpoch(manual) } };
+    const automatic_scope: Scope = .{ .project = .{ .workspace_id = automatic, .workspace_epoch = try control.workspaceEpoch(automatic) } };
+    for ([_]Scope{ .personal, manual_scope, automatic_scope }) |scope| {
+        const id = if (scope == .project) scope.project.workspace_id else manual;
+        _ = try selectedCatalog(&control, scope);
+        try settleWorkspaceSkillQueries(&control, id);
+        const before = try composerSkillVersion(&control);
+        const installed = try installReviewSkill(&control);
+        try settleWorkspaceSkillQueries(&control, id);
+        const after = try composerSkillVersion(&control);
+        try std.testing.expect(before != after);
+        const added = try selectedCatalog(&control, scope);
+        var found = false;
+        for (added.skills) |skill| {
+            if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) found = true;
+            try std.testing.expect(!skill.enabled or !std.mem.eql(u8, skill.invocation_name, "local-only"));
+        }
+        try std.testing.expect(found);
+        // Updating the next-turn candidates leaves the Session's binding alone.
+        for ((try control.taskCatalog(task)).skills) |pinned|
+            try std.testing.expect(!std.mem.eql(u8, pinned.invocation_name, "review"));
+        _ = try control.uninstallSkill(installed);
+        try settleWorkspaceSkillQueries(&control, id);
+        try std.testing.expect(try composerSkillVersion(&control) != after);
+        const removed = try selectedCatalog(&control, scope);
+        for (removed.skills) |skill| try std.testing.expect(!std.mem.eql(u8, skill.invocation_name, "review"));
+    }
+    // The management reader holds the old Manual result while the Composer is closed.
+    _ = try control.selectSkillScope(.management, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    _ = try control.selectSkillScope(.composer, null);
+    const queries = probe.queries.load(.acquire);
+    _ = try installReviewSkill(&control);
+    try settleWorkspaceSkillQueries(&control, manual);
+    try std.testing.expectEqual(queries, probe.queries.load(.acquire));
+    _ = try selectedCatalog(&control, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    const reopened = try selectedCatalog(&control, manual_scope);
+    for (reopened.skills) |skill| {
+        if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) break;
+    } else return error.MissingInstalledSkill;
+}
+
 test "Automatic catalog read of a restarted Task precedes Session recovery" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);
@@ -5204,7 +5313,7 @@ test "Automatic catalog read of a restarted Task precedes Session recovery" {
     const history = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(history);
     var persistence: TaskPersistenceProbe = .{ .storage = history };
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 1 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 };
 
     var task_id: u64 = undefined;
     var restart_history: []u8 = &.{};
@@ -5249,10 +5358,14 @@ test "Automatic catalog read of a restarted Task precedes Session recovery" {
     defer restored_automatic_root.deinit();
     var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement_store.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    fake_core.setCatalogPlan(.empty);
     var restored_configuration = productControlConfiguration();
     restored_configuration.directories.canonical_user_home = home;
     restored_configuration.directories.testing_automatic_workspace_root = &restored_automatic_root;
     restored_configuration.task_persistence = persistence.capabilityRestored(restart_history);
+    restored_configuration.skill_management = .{ .file_store = &management, .staging_root = home };
+    restored_configuration.run_clock = .{ .now_unix_ms_fn = skillTestUnixMs };
     restored_configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     restored_configuration.skill_enablement = .{ .file_store = &enablement_store };
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, restarted.runtimePort(), limits, restored_configuration);
@@ -5267,6 +5380,36 @@ test "Automatic catalog read of a restarted Task precedes Session recovery" {
     try expectReadyComposerSkills(&restored, scope);
     try std.testing.expectEqual(0, fake_core.checkpoint_restores);
     try std.testing.expectEqual(0, fake_core.session_created);
+    const version = try composerSkillVersion(&restored);
+    fake_core.setCatalogPlan(.personal_review);
+    const installed = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const added = try composerSkillVersion(&restored);
+    try std.testing.expect(added != version);
+    try std.testing.expectEqual(1, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.empty);
+    _ = try restored.uninstallSkill(installed);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try std.testing.expect(try composerSkillVersion(&restored) != added);
+    try std.testing.expectEqual(0, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.personal_review);
+    _ = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const catalog = try selectedCatalog(&restored, scope);
+    try std.testing.expectEqual(1, catalog.skills.len);
+    try std.testing.expect(catalog.skills[0].enabled);
+    try std.testing.expectEqualStrings("review", catalog.skills[0].invocation_name);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    const sent = try restored.sendInput("restored-skill", task_id, .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{ "src/main.zig", "correctness" },
+    } });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitTaskSnapshot(&restored, "\"id\":\"2\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", "\"outcome\":\"completed\"");
+    try std.testing.expectEqual(1, fake_core.checkpoint_restores);
+    try std.testing.expect(fake_core.skill_input_matches);
     restored.shutdownExecutor();
 }
 
