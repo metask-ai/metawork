@@ -214,7 +214,7 @@ Uninstall-New $root
 Write-Host 'Compiler contract, unavailable PowerShell and degraded COM'
 $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP\migration-preflight"
 Copy-Item scripts/ci/windows-migration-hooks.nsi "$fixture\test.nsi"
-Copy-Item packaging/windows/migration.ps1 $fixture.FullName
+Copy-Item packaging/windows/migration.ps1, packaging/windows/close-running.nsh $fixture.FullName
 $hooks = Get-Content packaging/windows/migration.nsh -Raw
 # Change only the fixture copy. Production accepts no failure-injection switches.
 $hooks.Replace('powershell.exe"', 'missing-for-test.exe"') | Set-Content "$fixture\migration.nsh" -Encoding utf8

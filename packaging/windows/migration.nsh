@@ -16,8 +16,6 @@ Var MWRecoveryTarget
 Var MWMigrating
 Var MWMutex
 
-LangString MWRunning 1033 "Please exit MetaWork from the system tray, then click Retry."
-LangString MWRunning 2052 "请从系统托盘退出 MetaWork，然后点重试。"
 LangString MWDirectory 1033 "Legacy installation found in a different directory. Specify /D=path to migrate."
 LangString MWDirectory 2052 "检测到旧版安装在其他目录。请用 /D=路径 指定目标后重试。"
 LangString MWPowerShell 1033 "Windows PowerShell could not start the migration script. Allow the system PowerShell to run it, then retry. Your legacy installation is intact."
@@ -71,7 +69,8 @@ Function MetaWorkSelectDirectory
   ${EndIf}
 FunctionEnd
 
-Function MetaWorkLog
+!macro MW_LOG_FUNCTION P
+Function ${P}MetaWorkLog
   Exch $0
   Push $1
   CreateDirectory "$LOCALAPPDATA\com.metask.metawork.dev"
@@ -82,6 +81,11 @@ Function MetaWorkLog
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+!insertmacro MW_LOG_FUNCTION ""
+!insertmacro MW_LOG_FUNCTION "un."
+
+!include /CHARSET=UTF8 "${__FILEDIR__}\close-running.nsh"
 
 Function MetaWorkMigrationFailed
   Push "$(MWFailed)"
@@ -145,7 +149,19 @@ FunctionEnd
       ${EndIf}
       ${If} $0 == 2
         IfSilent mw_in_use
+        ; The script has validated the registered root. Its busy check also
+        ; protects the old profile, which can be held from outside bin.
+        StrCpy $MWProcessPrefix "$MWOldRoot\bin\"
+        Call MetaWorkCheckRunning
+        ${If} $MWFound != 0
+          Call MetaWorkCloseRunning
+          Goto mw_retry
+        ${EndIf}
+        Push "Migration still reports the legacy installation in use."
+        Call MetaWorkLog
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(MWRunning)" IDRETRY mw_retry
+        Push "User cancelled migration."
+        Call MetaWorkLog
         mw_in_use:
         SetErrorLevel 2
         Quit
