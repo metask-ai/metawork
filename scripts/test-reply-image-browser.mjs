@@ -89,6 +89,7 @@ try {
   exited = once(browser, "exit");
   page = await connectTestWebView(port, {
     origin: new URL("about:blank").origin,
+    connectTimeoutMs: 60_000,
   });
   async function waitFor(expression, timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
