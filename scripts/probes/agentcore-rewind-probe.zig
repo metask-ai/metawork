@@ -78,6 +78,8 @@ const Snapshot = struct {
     policy_generation: u64,
     message_count: u64,
     compact_boundary: u64,
+    window_tokens: u64,
+    manual_compact_threshold: u64,
 
     fn deinit(self: Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.session_id);
@@ -217,6 +219,8 @@ fn describe(
         .policy_generation = parsed.value.policy_generation,
         .message_count = parsed.value.conversation.message_count,
         .compact_boundary = parsed.value.conversation.compact_boundary,
+        .window_tokens = parsed.value.context.window_tokens,
+        .manual_compact_threshold = parsed.value.context.manual_compact_threshold,
     };
 }
 
@@ -324,6 +328,10 @@ pub fn main(init: std.process.Init) !void {
         "rewind-probe surface: abi_revision={d} rewind_slot_non_null={}\n",
         .{ api.raw.abi_revision, api.sessionControl().raw.rewind_to_user_message != null },
     );
+
+    if (api.raw.session.?.struct_size != 80 or api.sessionControl().raw.struct_size != 168 or
+        @sizeOf(wire.SessionApiV1) != 80 or @sizeOf(wire.SessionCallbacksV1) != 88)
+        return error.UnexpectedRevision31Layout;
 
     const callbacks = makeCallbacks();
     var host = makeHostConfig();
@@ -694,6 +702,14 @@ fn probeCompaction(
             },
         );
         if (status != .ok) return error.CompactRefused;
+        if (result.window_tokens != after_turn.window_tokens or result.manual_compact_threshold != after_turn.manual_compact_threshold or
+            result.window_tokens == 0 or result.manual_compact_threshold != result.window_tokens / 2 or
+            result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or
+            result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE) return error.InvalidCompactResult;
+        if (result.before_context_tokens <= result.manual_compact_threshold and
+            (result.outcome_code != wire.COMPACT_NO_CHANGE or result.before_context_tokens != result.after_context_tokens or
+                result.input_tokens != 0 or result.output_tokens != 0 or result.cache_read_input_tokens != 0 or result.cache_creation_input_tokens != 0))
+            return error.InvalidBelowThresholdCompact;
         if (result.outcome_code != wire.COMPACT_NO_CHANGE) {
             engaged = true;
             count_before = after_turn.message_count;

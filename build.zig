@@ -19,6 +19,9 @@ const ArtifactOption = enum {
     automation,
 };
 
+// Enable when macOS distributions publish a signed feed again.
+const enable_macos_sdk_updates = false;
+
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
         b.graph.io = windows_build_spawn.serialize(b.graph.io, b.allocator);
@@ -133,6 +136,15 @@ pub fn build(b: *std.Build) void {
     const component_test_step = b.step("test-office-component", "Exercise the Office component installation lifecycle");
     component_test_step.dependOn(&component_tests.step);
     artifacts.tests.step.dependOn(&component_tests.step);
+    const installed_host = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-installed-host",
+        .root_module = test_modules.app,
+        .filters = &.{"single-instance registry resolves"},
+    }));
+    installed_host.has_side_effects = true; // Reads the current user's real installation.
+    const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
+    installed_host_step.dependOn(&installed_host.step);
+
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -291,6 +303,16 @@ pub fn build(b: *std.Build) void {
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
     const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    const distribution_updates = b.createModule(.{
+        .root_source_file = b.path("tests/integration/distribution_updates.zig"),
+        .target = modules.app.resolved_target,
+        .optimize = modules.app.optimize,
+    });
+    distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
+    distribution_updates.addImport("metawork_app", modules.app);
+    distribution_updates.addImport("product_identity", existingImport(modules.app, "metawork_product_identity"));
+    b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
     if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const receipt_module = b.createModule(.{
             .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
@@ -503,8 +525,15 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
-        if (spec.root_module == test_modules.product_control_runtime)
+        if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
+            const audit = b.addTest(.{
+                .name = "workspace-boundary-audit",
+                .root_module = spec.root_module,
+                .filters = &.{"workspace byte boundary audit"},
+            });
+            b.step("workspace-boundary-audit", "Verify the production workspace snapshot limit").dependOn(&b.addRunArtifact(audit).step);
+        }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)
@@ -1569,6 +1598,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for image fixture"));
     fixture_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/image_generation.mjs"));
+    fixture_options.addOption([]const u8, "office_fixture_dir", b.pathFromRoot("tests/fixtures/office/read"));
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
     fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
@@ -1580,6 +1610,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
     cases.addImport("image_http_backend", backend);
+    cases.addImport("office_reader", existingImport(modules.app, "office_reader"));
     cases.addImport("app_execution_client", modules.app_execution_client);
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
@@ -1595,6 +1626,19 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     const tests = b.addTest(.{ .name = "metawork-generate-image", .root_module = cases });
     const run = b.addRunArtifact(tests);
     b.step("test-generate-image", "Run canonical Core image tool and real HTTP lifecycle tests").dependOn(&run.step);
+    const read_step = b.step("test-read-office", "Verify native Office extraction and paginated attachment reads");
+    const reader_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-office-reader",
+        .root_module = existingImport(modules.app, "office_reader"),
+    }));
+    reader_tests.setEnvironmentVariable("METAWORK_READ_OFFICE_FIXTURES", b.pathFromRoot("tests/fixtures/office/read"));
+    read_step.dependOn(&reader_tests.step);
+    run.step.dependOn(&reader_tests.step);
+    read_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "metawork-read-office",
+        .root_module = cases,
+        .filters = &.{"ReadOffice"},
+    })).step);
     const vision_tests = b.step("test-view-image", "Exercise the vision tool with the canonical Core and loopback providers");
     vision_tests.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-view-image",
@@ -1696,6 +1740,18 @@ fn wireAgentCore(
     root_module.resolved_target = target;
 
     const runner = existingImport(root_module, "runner");
+    // The SDK runner configures the engine before App.start. Only the macOS
+    // distribution gets installation authority, including when a test feed is selected.
+    if (enable_macos_sdk_updates and target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
+        const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
+        const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
+        const updates = b.fmt(
+            ".updates = .{{ .mode = \"app\", .channels = .{{ \"stable\", \"beta\" }}, .feed_url = \"https://metawork.metask-ai.com/updates/{{channel}}/{{target}}/native-update.json\", .public_key = \"{s}\" }},",
+            .{public_key},
+        );
+        const manifest = b.addWriteFiles().add("macos-app.zon", b.fmt(".{{{s}{s}", .{ updates, fields }));
+        runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+    }
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);
@@ -2987,6 +3043,21 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     output_file.addImport("no_follow_file", no_follow_file);
+    const office_reader = b.createModule(.{
+        .root_source_file = b.path("src/app/office/reader.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        .link_libc = true,
+    });
+    office_reader.addImport("app_output_file", output_file);
+    office_reader.addImport("metawork_agent_contract", agent_contract);
+    const expat = b.dependency("expat", .{});
+    office_reader.addIncludePath(b.path("build_support/expat"));
+    office_reader.addCSourceFiles(.{
+        .root = expat.path("lib"),
+        .files = &.{ "xmlparse.c", "xmlrole.c", "xmltok.c", "xcs.c", if (target.result.os.tag == .windows) "random_rand_s.c" else "random_arc4random_buf.c" },
+        .flags = &.{ "-std=c99", "-DXML_STATIC" },
+    });
     const video_output = b.createModule(.{
         .root_source_file = b.path("src/app/video_output.zig"),
         .target = target,
@@ -3246,16 +3317,13 @@ fn wireAgentCore(
     app.addImport("metawork_product_office_component", office_component);
     if (target.result.os.tag == .macos)
         app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
-    const component_manifest: std.Build.LazyPath = if (b.graph.environ_map.get("METAWORK_OFFICE_COMPONENT_MANIFEST")) |path|
-        .{ .cwd_relative = path }
-    else
-        b.path("build_support/office-python-packages.json");
-    app.addAnonymousImport("office_component_manifest", .{ .root_source_file = component_manifest });
+    app.addAnonymousImport("office_component_manifest", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
     app.addImport("metawork_product_update", product_update);
     app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
+    app.addImport("office_reader", office_reader);
     app.addImport("metawork_product_workspace", product_workspace);
     app.addImport("metawork_product_control", product_control);
     app.addImport(

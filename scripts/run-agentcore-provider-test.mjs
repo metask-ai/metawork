@@ -519,6 +519,13 @@ function instructionStage(latestUserText, prompt) {
 }
 
 function verifyInstructionRequest(stage, prompt) {
+  assert.ok(!prompt.includes("Verify isolated MetaWork identity"));
+  if (!stage.child) {
+    assert.ok(prompt.includes("# Available skills"));
+    assert.ok(
+      prompt.includes("- **window-proof** — Verify visible catalog listing"),
+    );
+  }
   const markers = {
     A: "METAWORK_GLOBAL_INSTRUCTION_A",
     B: "METAWORK_GLOBAL_INSTRUCTION_B",
@@ -827,6 +834,12 @@ try {
     await writeFile(
       path.join(skillRoot, "SKILL.md"),
       "---\nname: Identity proof\ndescription: Verify isolated MetaWork identity\ndisable-model-invocation: true\ncontext: fork\n---\nMETAWORK_ISOLATED_IDENTITY_PROOF\nReply with one short sentence.\n",
+    );
+    const visibleRoot = path.join(path.dirname(skillRoot), "window-proof");
+    await mkdir(visibleRoot);
+    await writeFile(
+      path.join(visibleRoot, "SKILL.md"),
+      "---\nname: window-proof\ndescription: Verify visible catalog listing\n---\nVisible proof body.\n",
     );
     await writeFile(
       path.join(consumerRoot, "image.png"),

@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 30) @compileError("MetaWork expects AgentCore ABI revision 30");
+    if (sdk.types.ABI_REVISION != 31) @compileError("MetaWork expects AgentCore ABI revision 31");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -72,12 +72,12 @@ const McpRefreshLease = struct {
     registry_generation: ?u64,
 };
 
-const vision_allow = [_]wire.BytesViewV1{sdk.bytesView(vision_tool.name)};
+const read_allow = [_]wire.BytesViewV1{ sdk.bytesView(vision_tool.name), sdk.bytesView(contract.read_office.name) };
 const host_rules = blk: {
     var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
     rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
-    rules.allow = &vision_allow;
-    rules.allow_count = vision_allow.len;
+    rules.allow = &read_allow;
+    rules.allow_count = read_allow.len;
     break :blk rules;
 };
 
@@ -250,8 +250,13 @@ pub const Runtime = struct {
         vision_descriptor.description = sdk.bytesView(vision_tool.description);
         vision_descriptor.input_schema_json = sdk.bytesView(vision_tool.schema);
         vision_descriptor.execute = Session.executeVision;
-        vision_descriptor.release_result = Session.releaseVisionResult;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor };
+        vision_descriptor.release_result = Session.releaseReadResult;
+        var office_descriptor = vision_descriptor;
+        office_descriptor.name = sdk.bytesView(contract.read_office.name);
+        office_descriptor.description = sdk.bytesView(contract.read_office.description);
+        office_descriptor.input_schema_json = sdk.bytesView(contract.read_office.schema);
+        office_descriptor.execute = Session.executeOffice;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -310,7 +315,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name, contract.read_office.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));

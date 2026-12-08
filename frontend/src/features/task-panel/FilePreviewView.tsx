@@ -1,4 +1,5 @@
 import {
+  ImageFileActions,
   useFileMenuTrigger,
   type MenuFile,
 } from "../../components/FileMenu.tsx";
@@ -74,12 +75,11 @@ function PreviewedImage({
   const { t } = useI18n();
   const [decoded, setDecoded] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const trigger = useFileMenuTrigger(
-    file && {
-      ...file,
-      copyImage: previewImageCopy(image, decoded),
-    },
-  );
+  const imageFile = file && {
+    ...file,
+    copyImage: previewImageCopy(image, decoded),
+  };
+  const trigger = useFileMenuTrigger(imageFile);
   return (
     <Dialog.Root
       open={expanded}
@@ -107,9 +107,11 @@ function PreviewedImage({
           />
         </Dialog.Trigger>
       </div>
-      <ImageLightboxPopup name={displayPath.split("/").at(-1) || displayPath}>
-        <PreviewImageView image={image} alt={displayPath} />
-      </ImageLightboxPopup>
+      <ImageLightboxPopup
+        fileActions={imageFile && <ImageFileActions file={imageFile} />}
+        name={displayPath.split("/").at(-1) || displayPath}
+        image={image}
+      />
     </Dialog.Root>
   );
 }

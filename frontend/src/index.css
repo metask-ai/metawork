@@ -25,6 +25,19 @@ html[data-metawork-renderer-window-controls="true"] {
   box-sizing: border-box;
 }
 
+::selection {
+  color: var(--ui-text-selection-content);
+  background-color: var(--ui-text-selection-surface);
+  text-shadow: none;
+}
+
+@media (forced-colors: active) {
+  ::selection {
+    color: HighlightText;
+    background-color: Highlight;
+  }
+}
+
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
@@ -3152,6 +3165,19 @@ button.run-process-header:hover {
   font-size: var(--text-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.run-process-chevron {
+  display: inline-flex;
+  color: var(--ui-content-muted);
+}
+
+.run-process-chevron svg {
+  transition: transform 140ms ease;
+}
+
+.run-process-header[aria-expanded="true"] .run-process-chevron svg {
+  transform: rotate(180deg);
 }
 
 .run-process-body {
@@ -7968,6 +7994,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     animation: none;
   }
 
+  .run-process-chevron svg,
   .task-panel-change-chevron svg {
     transition: none;
   }
@@ -8097,6 +8124,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   line-height: 1.3;
   letter-spacing: -0.02em;
   text-align: center;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .new-task-content {
@@ -11269,46 +11298,119 @@ button.reply-image-open {
 .file-preview-decoded[data-ready="false"] > img {
   visibility: hidden;
 }
-.file-preview-image-feedback {
+.file-preview-image-feedback,
+.media-lightbox-state {
   display: grid;
   align-items: center;
   justify-items: center;
   min-height: 100px;
 }
 
-.media-lightbox {
-  gap: 12px;
-  width: min(72rem, calc(100vw - 2rem));
-  padding: 16px;
+.media-lightbox-stage {
+  position: absolute;
+  inset: 8px;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  overflow: hidden;
+  user-select: none;
 }
-.media-lightbox-bar {
+.media-lightbox-image {
+  touch-action: none;
+  cursor: zoom-in;
+}
+.media-lightbox-image[data-pannable="true"] {
+  cursor: grab;
+}
+.media-lightbox-image[data-pannable="true"]:active {
+  cursor: grabbing;
+}
+.media-lightbox-image .file-preview-decoded[data-ready="false"] {
+  display: contents;
+}
+.media-lightbox-image .file-preview-decoded[data-ready="false"] > img {
+  display: none;
+}
+.media-lightbox-image .file-preview-decoded > img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.media-lightbox-close,
+.media-lightbox-toolbar {
+  position: absolute;
   display: flex;
   align-items: center;
-  gap: 8px;
+  background: rgb(36 37 40 / 90%);
+  border: 1px solid rgb(255 255 255 / 22%);
+  border-radius: 12px;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 30%);
 }
-.media-lightbox-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
+.media-lightbox-close {
+  top: 12px;
+  right: 12px;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+}
+.media-lightbox-toolbar {
+  bottom: 12px;
+  left: 50%;
+  translate: -50% 0;
+  width: max-content;
+  flex-wrap: wrap;
+  justify-content: center;
+  padding: 3px;
+  max-width: calc(100% - 16px);
   font-size: 13px;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.media-lightbox-body {
+.media-lightbox-toolbar button {
   display: grid;
   place-items: center;
-  min-height: 0;
-  overflow: auto;
+  min-width: 32px;
+  height: 32px;
+  border-radius: 8px;
 }
-.media-lightbox-body .file-preview-decoded > img {
+.media-lightbox-toolbar button:hover:enabled,
+.media-lightbox-close:hover {
+  background-color: #484a50;
+}
+.media-lightbox-toolbar button:focus-visible,
+.media-lightbox-close:focus-visible {
+  outline: 2px solid white;
+  outline-offset: -2px;
+}
+.media-lightbox-toolbar button:disabled {
+  opacity: 0.4;
+}
+.media-lightbox-toolbar output {
+  min-width: 5ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.media-lightbox-file-actions {
+  display: flex;
+  padding-left: 3px;
+  border-left: 1px solid rgb(255 255 255 / 22%);
+}
+.media-lightbox-notice {
+  position: absolute;
+  bottom: calc(100% + 6px);
   max-width: 100%;
-  max-height: calc(100dvh - 10rem);
-  object-fit: contain;
+  width: max-content;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #242528;
+  white-space: normal;
+}
+.media-lightbox-mode {
+  padding-inline: 8px;
 }
 .media-lightbox-state {
   margin: 0;
-  padding: 32px 0;
-  color: var(--ui-content-muted);
   font-size: 13px;
 }
 

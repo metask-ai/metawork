@@ -1,6 +1,7 @@
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
+const ArchivePayload = @import("archive_payload.zig");
 
 pub const Limits = struct {
     max_files: usize = 512,
@@ -123,13 +124,11 @@ pub const Manifest = struct {
     }
 };
 
-pub const ArchiveInspection = struct {
-    file_count: usize,
-    total_bytes: u64,
+const SkillRoot = struct {
     wrapper: ?[default_max_component_bytes]u8 = null,
     wrapper_len: usize = 0,
 
-    pub fn wrapperName(self: *const ArchiveInspection) ?[]const u8 {
+    pub fn wrapperName(self: *const SkillRoot) ?[]const u8 {
         if (self.wrapper) |*bytes| return bytes[0..self.wrapper_len];
         return null;
     }
@@ -167,7 +166,7 @@ pub fn openDirectorySource(io: std.Io, allocator: std.mem.Allocator, selected: s
     return selected.openDir(io, root.wrapperName() orelse ".", .{ .follow_symlinks = false, .iterate = true }) catch error.SourceUnavailable;
 }
 
-fn directoryRoot(manifest: *const Manifest) Error!ArchiveInspection {
+fn directoryRoot(manifest: *const Manifest) Error!SkillRoot {
     var definition: ?[]const u8 = null;
     for (manifest.files) |entry| {
         if (!std.mem.eql(u8, std.fs.path.basename(entry.path), "SKILL.md")) continue;
@@ -181,8 +180,8 @@ fn directoryRoot(manifest: *const Manifest) Error!ArchiveInspection {
     return root;
 }
 
-fn definitionRoot(definition: []const u8) Error!ArchiveInspection {
-    var root: ArchiveInspection = .{ .file_count = 0, .total_bytes = 0 };
+fn definitionRoot(definition: []const u8) Error!SkillRoot {
+    var root: SkillRoot = .{};
     if (std.mem.eql(u8, definition, "SKILL.md")) return root;
     const slash = std.mem.findScalar(u8, definition, '/') orelse return error.InvalidArchiveRoot;
     if (slash == 0 or slash > default_max_component_bytes or !std.mem.eql(u8, definition[slash + 1 ..], "SKILL.md"))
@@ -305,6 +304,105 @@ pub fn previewDirectory(
     };
 }
 
+pub const ArchiveInspection = struct {
+    allocator: std.mem.Allocator,
+    /// Borrowed for extraction. Keep the selected file open until then.
+    archive: std.Io.File,
+    root: SkillRoot = .{},
+    file_count: usize = 0,
+    total_bytes: u64 = 0,
+    /// The decoded relative path is the only name used at extraction. A null
+    /// payload denotes an explicit directory entry.
+    entries: std.StringArrayHashMapUnmanaged(?ArchivePayload) = .empty,
+
+    pub fn wrapperName(self: *const ArchiveInspection) ?[]const u8 {
+        return self.root.wrapperName();
+    }
+
+    pub fn deinit(self: *ArchiveInspection) void {
+        for (self.entries.keys()) |path| self.allocator.free(path);
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn extract(self: *const ArchiveInspection, io: std.Io, scratch: std.Io.Dir) Error!void {
+        var buffer: [4096]u8 = undefined;
+        var reader = self.archive.reader(io, &buffer);
+        for (self.entries.keys(), self.entries.values()) |path, payload| {
+            const data = payload orelse {
+                scratch.createDirPath(io, path) catch return error.ArchiveCorrupt;
+                continue;
+            };
+            if (std.fs.path.dirname(path)) |parent|
+                scratch.createDirPath(io, parent) catch return error.ArchiveCorrupt;
+            const file = scratch.createFile(io, path, .{ .exclusive = true }) catch return error.ArchiveCorrupt;
+            defer file.close(io);
+            var output_buffer: [4096]u8 = undefined;
+            var writer = file.writer(io, &output_buffer);
+            data.writeTo(&reader, &writer.interface) catch return error.ArchiveCorrupt;
+            writer.end() catch return error.ArchiveCorrupt;
+        }
+    }
+};
+
+const utf8_flag: u16 = 1 << 11;
+const system_oem_code_page = 1; // Win32 CP_OEMCP
+const max_raw_name = default_max_path_bytes + 1;
+const NameBuffer = [3 * max_raw_name]u8;
+
+extern "kernel32" fn MultiByteToWideChar(u32, u32, [*]const u8, i32, [*]u16, i32) callconv(.winapi) i32;
+
+const NameEncoding = enum { utf8, oem };
+
+fn readNamedHeader(
+    reader: *std.Io.File.Reader,
+    entry: std.zip.Iterator.Entry,
+    name_buffer: []u8,
+) Error!std.zip.CentralDirectoryFileHeader {
+    if (entry.filename_len == 0 or entry.filename_len > name_buffer.len) return error.InvalidPath;
+    reader.seekTo(entry.header_zip_offset) catch return error.ArchiveCorrupt;
+    const header = reader.interface.takeStruct(std.zip.CentralDirectoryFileHeader, .little) catch return error.ArchiveCorrupt;
+    reader.interface.readSliceAll(name_buffer[0..entry.filename_len]) catch return error.ArchiveCorrupt;
+    return header;
+}
+
+// Inspect a copy of the central-directory iterator before interpreting any
+// paths: even the last name can disambiguate an earlier, UTF-8-valid GBK name.
+fn unflaggedNameEncoding(directory: std.zip.Iterator, name_buffer: []u8) Error!NameEncoding {
+    var scan = directory;
+    while (scan.next() catch return error.ArchiveCorrupt) |entry| {
+        if (@as(u16, @bitCast(entry.flags)) & utf8_flag != 0) continue;
+        const header = try readNamedHeader(scan.input, entry, name_buffer);
+        const raw = name_buffer[0..entry.filename_len];
+        if (isAsciiName(raw)) continue;
+        switch (header.version_made_by >> 8) {
+            0, 11, 14 => return .oem, // FAT, NTFS, VFAT
+            else => if (!std.unicode.utf8ValidateSlice(raw)) return .oem,
+        }
+    }
+    return .utf8;
+}
+
+fn decodeArchiveName(storage: *NameBuffer, raw_len: usize, encoding: NameEncoding, code_page: u32) Error![]u8 {
+    const raw = storage[0..raw_len];
+    const name = name: {
+        if (encoding == .utf8) {
+            if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidPath;
+            break :name raw;
+        }
+        if (builtin.os.tag != .windows) return error.InvalidPath;
+        var wide: [max_raw_name]u16 = undefined;
+        const mb_err_invalid_chars = 0x8;
+        const count = MultiByteToWideChar(code_page, mb_err_invalid_chars, raw.ptr, @intCast(raw.len), &wide, wide.len);
+        if (count == 0) return error.InvalidPath;
+        const len = std.unicode.utf16LeToUtf8(storage, wide[0..@intCast(count)]) catch return error.InvalidPath;
+        break :name storage[0..len];
+    };
+    // A legacy multibyte character can contain 0x5c as its trailing byte.
+    std.mem.replaceScalar(u8, name, '\\', '/');
+    return name;
+}
+
 /// Preflights a ZIP-compatible `.skill`/`.zip` before any extraction. This
 /// closes the gaps in std.zip: special Unix entries, duplicate normalized
 /// names, wrapper layout, and bounded expanded sizes are checked here.
@@ -314,93 +412,76 @@ pub fn inspectArchive(
     archive: std.Io.File,
     limits: Limits,
 ) Error!ArchiveInspection {
+    return inspectArchiveWithCodePage(io, allocator, archive, limits, system_oem_code_page);
+}
+
+fn inspectArchiveWithCodePage(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    archive: std.Io.File,
+    limits: Limits,
+    code_page: u32,
+) Error!ArchiveInspection {
     const length = archive.length(io) catch return error.ReadFailed;
     if (length == 0) return error.ArchiveCorrupt;
     if (length > limits.max_archive_bytes) return error.ArchiveTooLarge;
     var buffer: [4096]u8 = undefined;
     var reader = archive.reader(io, &buffer);
     var iterator = std.zip.Iterator.init(&reader) catch return error.ArchiveCorrupt;
-    var names: std.StringHashMapUnmanaged(bool) = .empty;
-    defer {
-        var it = names.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        names.deinit(allocator);
-    }
-    var file_count: usize = 0;
-    var total: u64 = 0;
+    var inspection: ArchiveInspection = .{ .allocator = allocator, .archive = archive };
+    errdefer inspection.deinit();
     var definition_path: ?[]const u8 = null;
     if (limits.max_path_bytes > default_max_path_bytes or
         limits.max_component_bytes > default_max_component_bytes)
         return error.InvalidPath;
-    var filename_storage: [default_max_path_bytes + 1]u8 = undefined;
+    var filename_storage: NameBuffer = undefined;
+    const raw_buffer = filename_storage[0 .. limits.max_path_bytes + 1];
+    const unflagged_encoding = try unflaggedNameEncoding(iterator, raw_buffer);
     while (iterator.next() catch return error.ArchiveCorrupt) |entry| {
-        if (entry.filename_len == 0 or entry.filename_len > limits.max_path_bytes + 1)
-            return error.InvalidPath;
-        reader.seekTo(entry.header_zip_offset + @sizeOf(std.zip.CentralDirectoryFileHeader)) catch
-            return error.ArchiveCorrupt;
-        const filename = filename_storage[0..entry.filename_len];
-        reader.interface.readSliceAll(filename) catch return error.ArchiveCorrupt;
-        if (std.mem.findScalar(u8, filename, '\\') != null) return error.InvalidPath;
+        const header = try readNamedHeader(&reader, entry, raw_buffer);
+        const encoding = if (@as(u16, @bitCast(entry.flags)) & utf8_flag != 0) .utf8 else unflagged_encoding;
+        const filename = try decodeArchiveName(&filename_storage, entry.filename_len, encoding, code_page);
         const is_directory = filename[filename.len - 1] == '/';
         const normalized = if (is_directory) filename[0 .. filename.len - 1] else filename;
         try validateRelativePath(normalized, limits);
-        try validateArchiveKind(&reader, entry, is_directory);
+        try validateArchiveKind(header, entry.uncompressed_size, is_directory);
         switch (entry.compression_method) {
             .store, .deflate => {},
             else => return error.UnsupportedCompression,
         }
+        const payload = ArchivePayload.inspect(&reader, entry) catch return error.ArchiveCorrupt;
         const owned_name = try allocator.dupe(u8, normalized);
-        const result = try names.getOrPut(allocator, owned_name);
+        const result = inspection.entries.getOrPut(allocator, owned_name) catch |err| {
+            allocator.free(owned_name);
+            return err;
+        };
         if (result.found_existing) {
             allocator.free(owned_name);
             return error.DuplicatePath;
         }
-        result.value_ptr.* = is_directory;
+        result.value_ptr.* = if (is_directory) null else payload;
         if (is_directory) {
             if (entry.uncompressed_size != 0) return error.ArchiveCorrupt;
             continue;
         }
-        if (file_count == limits.max_files) return error.FileLimitExceeded;
+        if (inspection.file_count == limits.max_files) return error.FileLimitExceeded;
         if (entry.uncompressed_size > limits.max_file_bytes) return error.FileTooLarge;
-        total = std.math.add(u64, total, entry.uncompressed_size) catch
+        inspection.total_bytes = std.math.add(u64, inspection.total_bytes, entry.uncompressed_size) catch
             return error.TotalSizeExceeded;
-        if (total > limits.max_total_bytes) return error.TotalSizeExceeded;
-        file_count += 1;
+        if (inspection.total_bytes > limits.max_total_bytes) return error.TotalSizeExceeded;
+        inspection.file_count += 1;
         if (!ignoredPath(normalized, false) and std.mem.eql(u8, std.fs.path.basename(normalized), "SKILL.md")) {
             if (definition_path != null) return error.MultipleSkillDefinitions;
             definition_path = result.key_ptr.*;
         }
     }
-    const definition = definition_path orelse return error.SkillDefinitionMissing;
-    var inspection = try definitionRoot(definition);
-    inspection.file_count = file_count;
-    inspection.total_bytes = total;
+    inspection.root = try definitionRoot(definition_path orelse return error.SkillDefinitionMissing);
     if (inspection.wrapperName()) |wrapper| {
-        var it = names.iterator();
-        while (it.next()) |entry| {
-            if (!ignoredPath(entry.key_ptr.*, entry.value_ptr.*) and !pathInsideWrapper(entry.key_ptr.*, wrapper)) return error.InvalidArchiveRoot;
-        }
-    } else {
-        var it = names.keyIterator();
-        while (it.next()) |name| {
-            if (std.mem.indexOfScalar(u8, name.*, '/')) |slash| {
-                if (slash == 0) return error.InvalidArchiveRoot;
-            }
+        for (inspection.entries.keys(), inspection.entries.values()) |path, payload| {
+            if (!ignoredPath(path, payload == null) and !pathInsideWrapper(path, wrapper)) return error.InvalidArchiveRoot;
         }
     }
     return inspection;
-}
-
-/// Extracts a preflighted archive into an empty scratch directory. Callers
-/// subsequently inspect and copy either the scratch root or the one wrapper.
-pub fn extractArchive(
-    io: std.Io,
-    archive: std.Io.File,
-    scratch: std.Io.Dir,
-) Error!void {
-    var buffer: [4096]u8 = undefined;
-    var reader = archive.reader(io, &buffer);
-    std.zip.extract(scratch, &reader, .{}) catch return error.ArchiveCorrupt;
 }
 
 /// Writes a deterministic, store-only canonical `.skill` ZIP. File names are
@@ -488,10 +569,19 @@ const CentralRecord = struct {
     local_offset: u32,
 };
 
+fn isAsciiName(path: []const u8) bool {
+    for (path) |byte| if (!std.ascii.isAscii(byte)) return false;
+    return true;
+}
+
+fn filenameFlags(path: []const u8) u16 {
+    return if (isAsciiName(path)) 0 else utf8_flag;
+}
+
 fn writeLocalHeader(writer: *std.Io.Writer, path: []const u8, size: u32, crc: u32) Error!void {
     writer.writeAll(&std.zip.local_file_header_sig) catch return error.WriteFailed;
     writer.writeInt(u16, 20, .little) catch return error.WriteFailed;
-    writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
+    writer.writeInt(u16, filenameFlags(path), .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
@@ -507,7 +597,7 @@ fn writeCentralHeader(writer: *std.Io.Writer, record: CentralRecord) Error!void 
     writer.writeAll(&std.zip.central_file_header_sig) catch return error.WriteFailed;
     writer.writeInt(u16, (3 << 8) | 20, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 20, .little) catch return error.WriteFailed;
-    writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
+    writer.writeInt(u16, filenameFlags(record.path), .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
@@ -535,10 +625,7 @@ fn writeEndRecord(writer: *std.Io.Writer, count: u16, central_size: u32, central
     writer.writeInt(u16, 0, .little) catch return error.WriteFailed;
 }
 
-fn validateArchiveKind(reader: *std.Io.File.Reader, entry: std.zip.Iterator.Entry, is_directory: bool) Error!void {
-    reader.seekTo(entry.header_zip_offset) catch return error.ArchiveCorrupt;
-    const header = reader.interface.takeStruct(std.zip.CentralDirectoryFileHeader, .little) catch
-        return error.ArchiveCorrupt;
+fn validateArchiveKind(header: std.zip.CentralDirectoryFileHeader, size: u64, is_directory: bool) Error!void {
     const host = header.version_made_by >> 8;
     if (host == 3 or host == 19) {
         const file_type = (header.external_file_attributes >> 16) & 0xf000;
@@ -547,6 +634,8 @@ fn validateArchiveKind(reader: *std.Io.File.Reader, entry: std.zip.Iterator.Entr
         if (file_type == 0x4000 and !is_directory) return error.UnsupportedEntry;
         if (file_type == 0x8000 and is_directory) return error.UnsupportedEntry;
     } else if ((header.external_file_attributes & 0x10 != 0) != is_directory) {
+        // Compress-Archive marks empty directories with a trailing separator alone.
+        if (is_directory and size == 0 and header.external_file_attributes == 0) return;
         return error.UnsupportedEntry;
     }
 }
@@ -729,11 +818,11 @@ test "directory inspection is stable and excludes platform metadata" {
     try std.testing.expectEqual(@as(u64, 11), manifest.total_bytes);
 }
 
-test "canonical archive round trips through bounded preflight" {
+test "canonical archive marks UTF-8 names in both headers and round trips the resource tree" {
     var source = std.testing.tmpDir(.{ .iterate = true });
     defer source.cleanup();
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "# Demo" });
-    try source.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "notes" });
+    try source.dir.writeFile(std.testing.io, .{ .sub_path = "中文.txt", .data = "notes" });
     var manifest = try inspectDirectory(std.testing.io, std.testing.allocator, source.dir, .{});
     defer manifest.deinit();
     var output = std.testing.tmpDir(.{});
@@ -741,10 +830,28 @@ test "canonical archive round trips through bounded preflight" {
     const archive = try output.dir.createFile(std.testing.io, "demo.skill", .{ .read = true });
     defer archive.close(std.testing.io);
     try exportArchive(std.testing.io, source.dir, archive, &manifest);
-    const inspection = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    var buffer: [4096]u8 = undefined;
+    var reader = archive.reader(std.testing.io, &buffer);
+    var entries = try std.zip.Iterator.init(&reader);
+    for (manifest.files) |file| {
+        const entry = (try entries.next()).?;
+        const expected: u16 = if (std.mem.eql(u8, file.path, "中文.txt")) 1 << 11 else 0;
+        try std.testing.expectEqual(expected, @as(u16, @bitCast(entry.flags)));
+        try reader.seekTo(entry.file_offset);
+        const local = try reader.interface.takeStruct(std.zip.LocalFileHeader, .little);
+        try std.testing.expectEqual(expected, @as(u16, @bitCast(local.flags)));
+    }
+    var inspection = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    defer inspection.deinit();
     try std.testing.expectEqual(@as(usize, 2), inspection.file_count);
     try std.testing.expectEqual(@as(u64, 11), inspection.total_bytes);
     try std.testing.expectEqual(@as(?[]const u8, null), inspection.wrapperName());
+    var extracted = std.testing.tmpDir(.{ .iterate = true });
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    var reimported = try inspectDirectory(std.testing.io, std.testing.allocator, extracted.dir, .{});
+    defer reimported.deinit();
+    try std.testing.expectEqual(manifest.content_hash, reimported.content_hash);
 }
 
 test "selected directories unwrap one exact root and reject ambiguous definitions" {
@@ -778,29 +885,274 @@ test "selected directory roots reject deeper wrappers and unrelated entries" {
     try std.testing.expectError(error.InvalidArchiveRoot, openDirectorySource(std.testing.io, std.testing.allocator, selected.dir, .{}));
 }
 
-const ArchiveFixtureEntry = struct { path: []const u8, data: []const u8 };
+const ArchiveFixtureEntry = struct {
+    path: []const u8,
+    data: []const u8,
+    deflated: ?[]const u8 = null,
+    flags: u16 = 0,
+    creator: u8 = 0, // DOS/FAT
+    attributes: u32 = 0,
+};
 
+// Keep the raw name bytes, flags and creator independent, as in ZIP headers.
 fn writeArchiveFixture(file: std.Io.File, entries: []const ArchiveFixtureEntry) !void {
     var buffer: [4096]u8 = undefined;
     var writer = file.writer(std.testing.io, &buffer);
-    var records: [8]CentralRecord = undefined;
-    std.debug.assert(entries.len <= records.len);
+    var records: [8]std.zip.CentralDirectoryFileHeader = undefined;
     var offset: u32 = 0;
-    for (entries, 0..) |entry, index| {
-        const size: u32 = @intCast(entry.data.len);
-        const crc = std.hash.Crc32.hash(entry.data);
-        records[index] = .{ .path = entry.path, .size = size, .crc32 = crc, .local_offset = offset };
-        try writeLocalHeader(&writer.interface, entry.path, size, crc);
-        try writer.interface.writeAll(entry.data);
-        offset += @intCast(@sizeOf(std.zip.LocalFileHeader) + entry.path.len + size);
+    for (entries, records[0..entries.len]) |entry, *record| {
+        const bytes = entry.deflated orelse entry.data;
+        const local = std.mem.zeroInit(std.zip.LocalFileHeader, .{
+            .signature = std.zip.local_file_header_sig,
+            .version_needed_to_extract = 20,
+            .flags = @as(@FieldType(std.zip.LocalFileHeader, "flags"), @bitCast(entry.flags)),
+            .compression_method = if (entry.deflated != null) std.zip.CompressionMethod.deflate else std.zip.CompressionMethod.store,
+            .crc32 = std.hash.Crc32.hash(entry.data),
+            .compressed_size = @as(u32, @intCast(bytes.len)),
+            .uncompressed_size = @as(u32, @intCast(entry.data.len)),
+            .filename_len = @as(u16, @intCast(entry.path.len)),
+        });
+        record.* = std.mem.zeroInit(std.zip.CentralDirectoryFileHeader, .{
+            .signature = std.zip.central_file_header_sig,
+            .version_made_by = (@as(u16, entry.creator) << 8) | 20,
+            .version_needed_to_extract = local.version_needed_to_extract,
+            .flags = local.flags,
+            .compression_method = local.compression_method,
+            .crc32 = local.crc32,
+            .compressed_size = local.compressed_size,
+            .uncompressed_size = local.uncompressed_size,
+            .filename_len = local.filename_len,
+            .external_file_attributes = entry.attributes,
+            .local_file_header_offset = offset,
+        });
+        try writer.interface.writeStruct(local, .little);
+        try writer.interface.writeAll(entry.path);
+        try writer.interface.writeAll(bytes);
+        offset += @intCast(@sizeOf(std.zip.LocalFileHeader) + entry.path.len + bytes.len);
     }
     const central_offset = offset;
-    for (records[0..entries.len]) |record| {
-        try writeCentralHeader(&writer.interface, record);
-        offset += @intCast(@sizeOf(std.zip.CentralDirectoryFileHeader) + record.path.len);
+    for (entries, records[0..entries.len]) |entry, record| {
+        try writer.interface.writeStruct(record, .little);
+        try writer.interface.writeAll(entry.path);
+        offset += @intCast(@sizeOf(std.zip.CentralDirectoryFileHeader) + entry.path.len);
     }
     try writeEndRecord(&writer.interface, @intCast(entries.len), offset - central_offset, central_offset);
     try writer.interface.flush();
+}
+
+test "PowerShell DOS archive with only ASCII backslash paths and implicit directories imports and previews" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(std.testing.io, "handoff.skill", .{ .read = true });
+    defer archive.close(std.testing.io);
+    try writeArchiveFixture(archive, &.{
+        .{
+            .path = "handoff\\SKILL.md",
+            .data = "---\nname: handoff\n---\n",
+            .deflated = "\xd3\xd5\xd5\xe5\xca\x4b\xcc\x4d\xb5\x52\xc8\x48\xcc\x4b\xc9\x4f\x4b\xe3\xd2\x05\x8a\x00\x00",
+        },
+        .{ .path = "handoff\\references\\guide.txt", .data = "guide" },
+    });
+    var inspection = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    defer inspection.deinit();
+    try std.testing.expectEqualStrings("handoff", inspection.wrapperName().?);
+    var extracted = std.testing.tmpDir(.{});
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    const root = try extracted.dir.openDir(std.testing.io, inspection.wrapperName().?, .{ .iterate = true });
+    defer root.close(std.testing.io);
+    var preview = try previewDirectory(std.testing.io, std.testing.allocator, root, .{});
+    defer preview.deinit();
+    try std.testing.expectEqualStrings("handoff", preview.invocation_name);
+    try std.testing.expectEqual(2, preview.file_count);
+    var bytes: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("guide", try root.readFile(std.testing.io, "references/guide.txt", &bytes));
+}
+
+const gbk_pictures = "\xcd\xbc\xc6\xac"; // 图片, also valid UTF-8 for ͼƬ
+const gbk_description = "\xcb\xb5\xc3\xf7"; // 说明, invalid UTF-8
+
+fn expectExtractedFile(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(expected, try dir.readFile(std.testing.io, path, &buffer));
+}
+
+test "Explorer archive with an ambiguous unflagged pictures directory uses the Windows OEM code page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u8{ 0, 11, 14 }) |creator| {
+        const archive = try tmp.dir.createFile(std.testing.io, "pictures.zip", .{ .read = true });
+        defer archive.close(std.testing.io);
+        try writeArchiveFixture(archive, &.{
+            .{ .creator = creator, .path = "demo/SKILL.md", .data = "definition" },
+            .{ .creator = creator, .path = "demo/" ++ gbk_pictures ++ "/a.txt", .data = "picture" },
+        });
+        if (builtin.os.tag != .windows) {
+            try std.testing.expectError(error.InvalidPath, inspectArchive(std.testing.io, std.testing.allocator, archive, .{}));
+            continue;
+        }
+        var inspection = try inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936);
+        defer inspection.deinit();
+        var extracted = std.testing.tmpDir(.{});
+        defer extracted.cleanup();
+        try inspection.extract(std.testing.io, extracted.dir);
+        try expectExtractedFile(extracted.dir, "demo/图片/a.txt", "picture");
+    }
+}
+
+test "Unix tar archive with ambiguous and invalid UTF-8 GBK names keeps one pictures wrapper" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(std.testing.io, "pictures.zip", .{ .read = true });
+    defer archive.close(std.testing.io);
+    try writeArchiveFixture(archive, &.{
+        .{ .creator = 3, .path = gbk_pictures ++ "/SKILL.md", .data = "definition" },
+        .{ .creator = 3, .path = gbk_pictures ++ "/a.png", .data = "picture" },
+        .{ .creator = 3, .path = gbk_pictures ++ "/" ++ gbk_description ++ ".png", .data = "description" },
+    });
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectError(error.InvalidPath, inspectArchive(std.testing.io, std.testing.allocator, archive, .{}));
+        return;
+    }
+    var inspection = try inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936);
+    defer inspection.deinit();
+    try std.testing.expectEqualStrings("图片", inspection.wrapperName().?);
+    var extracted = std.testing.tmpDir(.{ .iterate = true });
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    var it = extracted.dir.iterate();
+    try std.testing.expectEqualStrings("图片", (try it.next(std.testing.io)).?.name);
+    try std.testing.expect(try it.next(std.testing.io) == null);
+    try expectExtractedFile(extracted.dir, "图片/a.png", "picture");
+    try expectExtractedFile(extracted.dir, "图片/说明.png", "description");
+}
+
+test "old Unix export preserves unflagged UTF-8 Chinese filenames" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(std.testing.io, "old.skill", .{ .read = true });
+    defer archive.close(std.testing.io);
+    try writeArchiveFixture(archive, &.{
+        .{ .creator = 3, .path = "SKILL.md", .data = "definition" },
+        .{ .creator = 3, .path = "图片/说明.txt", .data = "notes" },
+    });
+    var inspection = try inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936);
+    defer inspection.deinit();
+    var extracted = std.testing.tmpDir(.{});
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    try expectExtractedFile(extracted.dir, "图片/说明.txt", "notes");
+}
+
+test "PowerShell archive materializes an empty directory with zero DOS attributes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(std.testing.io, "empty.zip", .{ .read = true });
+    defer archive.close(std.testing.io);
+    try writeArchiveFixture(archive, &.{
+        .{ .path = "handoff\\SKILL.md", .data = "definition" },
+        .{ .path = "handoff\\empty\\", .data = "" },
+    });
+    var inspection = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    defer inspection.deinit();
+    var extracted = std.testing.tmpDir(.{});
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    try expectExtractedFile(extracted.dir, "handoff/SKILL.md", "definition");
+    const empty = try extracted.dir.openDir(std.testing.io, "handoff/empty", .{ .iterate = true });
+    defer empty.close(std.testing.io);
+    var it = empty.iterate();
+    try std.testing.expect(try it.next(std.testing.io) == null);
+}
+
+test "ASCII and flagged DOS names do not select the encoding and flagged names always use UTF-8" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "说明", gbk_description }) |unflagged| {
+        const archive = try tmp.dir.createFile(std.testing.io, "mixed.zip", .{ .read = true });
+        defer archive.close(std.testing.io);
+        try writeArchiveFixture(archive, &.{
+            .{ .path = "SKILL.md", .data = "definition" },
+            .{ .flags = 1 << 11, .path = "索引.txt", .data = "index" },
+            .{ .creator = 3, .path = unflagged, .data = "notes" },
+        });
+        if (builtin.os.tag != .windows and std.mem.eql(u8, unflagged, gbk_description)) {
+            try std.testing.expectError(error.InvalidPath, inspectArchive(std.testing.io, std.testing.allocator, archive, .{}));
+            continue;
+        }
+        var inspection = try inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936);
+        defer inspection.deinit();
+        var extracted = std.testing.tmpDir(.{});
+        defer extracted.cleanup();
+        try inspection.extract(std.testing.io, extracted.dir);
+        try expectExtractedFile(extracted.dir, "索引.txt", "index");
+        try expectExtractedFile(extracted.dir, "说明", "notes");
+    }
+}
+
+test "directory attribute mismatches still reject inconsistent entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]ArchiveFixtureEntry{
+        .{ .path = "empty", .data = "", .attributes = 0x10 },
+        .{ .path = "empty/", .data = "", .attributes = 0x20 },
+        .{ .path = "empty/", .data = "x" },
+        .{ .creator = 3, .path = "empty/", .data = "", .attributes = 0o100644 << 16 },
+    }) |entry| {
+        const archive = try tmp.dir.createFile(std.testing.io, "mismatch.zip", .{ .read = true });
+        defer archive.close(std.testing.io);
+        try writeArchiveFixture(archive, &.{ .{ .path = "SKILL.md", .data = "definition" }, entry });
+        try std.testing.expectError(error.UnsupportedEntry, inspectArchive(std.testing.io, std.testing.allocator, archive, .{}));
+    }
+}
+
+test "unflagged GBK archive decodes trailing 0x5c before separators on Windows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const archive = try tmp.dir.createFile(std.testing.io, "gbk.zip", .{ .read = true });
+    defer archive.close(std.testing.io);
+    const wrapper = "\xdf\x5c\xd0\xd0"; // 運行 in CP936
+    try writeArchiveFixture(archive, &.{
+        .{ .path = wrapper ++ "\\SKILL.md", .data = "definition" },
+        .{ .path = wrapper ++ "\\references\\", .data = "", .attributes = 0x10 },
+        .{ .path = wrapper ++ "\\references\\" ++ wrapper ++ ".txt", .data = "guide" },
+    });
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectError(error.InvalidPath, inspectArchive(std.testing.io, std.testing.allocator, archive, .{}));
+        return;
+    }
+    var inspection = try inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936);
+    defer inspection.deinit();
+    try std.testing.expectEqualStrings("運行", inspection.wrapperName().?);
+    var extracted = std.testing.tmpDir(.{});
+    defer extracted.cleanup();
+    try inspection.extract(std.testing.io, extracted.dir);
+    var bytes: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("guide", try extracted.dir.readFile(std.testing.io, "運行/references/運行.txt", &bytes));
+}
+
+test "archive rejects invalid flagged UTF-8 and unsafe or duplicate normalized paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { path: []const u8, flags: u16 = 0, err: Error = error.InvalidPath }{
+        .{ .path = "\xdf\x5c.txt", .flags = 1 << 11 },
+        .{ .path = "truncated-\x81" },
+        .{ .path = "..\\x" },
+        .{ .path = "C:\\x" },
+        .{ .path = "\\\\server\\x" },
+        .{ .path = "docs\\NUL.txt" },
+        .{ .path = "docs\\x", .err = error.DuplicatePath },
+    };
+    for (cases) |case| {
+        const archive = try tmp.dir.createFile(std.testing.io, "invalid.zip", .{ .read = true });
+        defer archive.close(std.testing.io);
+        try writeArchiveFixture(archive, &.{
+            .{ .path = "SKILL.md", .data = "definition" },
+            .{ .path = "docs/x", .data = "first" },
+            .{ .path = case.path, .data = "second", .flags = case.flags },
+        });
+        try std.testing.expectError(case.err, inspectArchiveWithCodePage(std.testing.io, std.testing.allocator, archive, .{}, 936));
+    }
 }
 
 test "archive metadata does not change the root or bypass raw budgets and path checks" {
@@ -813,7 +1165,8 @@ test "archive metadata does not change the root or bypass raw budgets and path c
         .{ .path = "__MACOSX/SKILL.md", .data = "metadata" },
         .{ .path = "._demo", .data = "metadata" },
     });
-    const root = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    var root = try inspectArchive(std.testing.io, std.testing.allocator, archive, .{});
+    defer root.deinit();
     try std.testing.expectEqualStrings("demo", root.wrapperName().?);
     try std.testing.expectEqual(@as(usize, 3), root.file_count);
     try std.testing.expectError(error.FileLimitExceeded, inspectArchive(std.testing.io, std.testing.allocator, archive, .{ .max_files = 2 }));

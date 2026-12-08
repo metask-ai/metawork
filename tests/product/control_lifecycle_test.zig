@@ -613,6 +613,68 @@ fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     return error.TestUnexpectedResult;
 }
 
+test "Task recent order stays fixed from Stop through terminal publication" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const order = task.durable.recent_order;
+    try scenario.control.stopTask(scenario.task_id);
+    try std.testing.expect(task.runtime.cancel_requested);
+    try std.testing.expectEqual(order, task.durable.recent_order);
+    try waitControlSnapshot(&scenario.control, "\"activeOperation\":null");
+    try std.testing.expectEqual(order, task.durable.recent_order);
+}
+
+test "Task recent order advances once for a completed or failed Run" {
+    for ([_]fixture.Plan{ .controlled, .model_error_controlled }) |plan| {
+        fake_core.reset();
+        fake_core.setNextPlan(plan);
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, productControlConfiguration());
+        defer control.deinit();
+        defer fake_core.releaseControlled();
+        try installControlExecution(&control);
+
+        const id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const task = control.testTaskConst(id).?;
+        const created = task.durable.recent_order;
+        try std.testing.expectEqual(@as(u64, 1), created);
+        _ = try runPreparedTask(&control, id, .{ .text = "Run to completion" });
+        try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+        const running = task.durable.recent_order;
+        try std.testing.expectEqual(created + 1, running);
+        fake_core.releaseControlled();
+        try waitControlSnapshot(&control, if (plan == .controlled) "\"terminal\":{\"outcome\":\"completed\"" else "\"terminal\":{\"outcome\":\"failed\"");
+        const finished = task.durable.recent_order;
+        try std.testing.expectEqual(running + 1, finished);
+        try control.drainAgentEvents();
+        try std.testing.expectEqual(finished, task.durable.recent_order);
+    }
+}
+
+test "Task recent order counts a submitted message once through queued Run admission" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const previous = task.durable.recent_order;
+    const sent = try scenario.control.sendInput("second", scenario.task_id, .{ .text = "next turn" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+    try std.testing.expectEqual(previous + 1, task.durable.recent_order);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(previous + 2, task.durable.recent_order);
+}
+
 test "Control permission reviewer keeps repeated manual and full-access requests idle" {
     for ([_]product_control.ApprovalMode{ .manual, .full_access }) |mode| {
         fake_core.reset();
@@ -631,8 +693,13 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         var input = productControlTaskInput();
         input.approval_mode = mode;
         const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const created = control.testTask(task_id).?.durable.recent_order;
+        try std.testing.expect(created > 0);
         const run_id = try runPreparedTask(&control, task_id, .{ .text = "Inspect two local operations" });
+        const sent = control.testTask(task_id).?.durable.recent_order;
+        try std.testing.expect(sent > created);
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"1\"");
+        const first_wait = control.testTask(task_id).?.durable.recent_order;
         try control.respondUi(task_id, run_id, 1, .{ .permission = .allow_once });
         try waitControlSnapshot(&control, "\"pendingUi\":{\"requestId\":\"2\"");
         var snapshot: [64 * 1024]u8 = undefined;
@@ -640,10 +707,18 @@ test "Control permission reviewer keeps repeated manual and full-access requests
         try std.testing.expect(std.mem.indexOf(u8, json, "\"permissionReviewState\":\"idle\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"permissionReviewState\":\"needs_user\"") == null);
         try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+        const wait_order = control.testTask(task_id).?.durable.recent_order;
+        control.syncLifecycle();
+        const before_answer = control.testTask(task_id).?.durable.recent_order;
         try control.respondUi(task_id, run_id, 2, .{ .permission = .deny_once });
+        const after_answer = control.testTask(task_id).?.durable.recent_order;
         fake_core.releaseControlled();
         try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
         const task = control.testTask(task_id).?;
+        try std.testing.expect(first_wait > sent);
+        try std.testing.expect(wait_order > first_wait);
+        try std.testing.expectEqual(wait_order, before_answer);
+        try std.testing.expectEqual(before_answer, after_answer);
         try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
         try std.testing.expectEqual(.user, task.durable.ui_history[0].?.answered_by.?);
         try std.testing.expectEqual(.user, task.durable.ui_history[1].?.answered_by.?);
@@ -802,8 +877,10 @@ test "Control permission reviewer commits once-only decisions and projects audit
         input.approval_mode = .auto_review;
         const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
         _ = try runPreparedTask(&control, task_id, .{ .text = "Perform the bounded operation without disclosing fixture-secret" });
+        const sent = control.testTask(task_id).?.durable.recent_order;
         try transport.awaitEntered(&control);
         try waitControlSnapshot(&control, "\"permissionReviewState\":\"reviewing\"");
+        try std.testing.expectEqual(sent, control.testTask(task_id).?.durable.recent_order);
         const reviewing_signals = control.task_runtime.workspaceSignals(control.testTask(task_id).?.durable.workspace_id);
         try std.testing.expectEqual(@as(u32, 1), reviewing_signals.running);
         try std.testing.expectEqual(@as(u32, 0), reviewing_signals.attention);
@@ -817,6 +894,7 @@ test "Control permission reviewer commits once-only decisions and projects audit
             try std.testing.expect(persistence.commits > before);
         } else {
             try waitControlSnapshot(&control, "\"permissionReviewState\":\"needs_user\"");
+            try std.testing.expect(control.testTask(task_id).?.durable.recent_order > sent);
             const manual_signals = control.task_runtime.workspaceSignals(control.testTask(task_id).?.durable.workspace_id);
             const cause = control.testTask(task_id).?.runtime.permission_review.cause;
             try std.testing.expectEqual(@as(@TypeOf(cause), switch (index) {
@@ -845,9 +923,11 @@ test "Control permission reviewer commits once-only decisions and projects audit
             .tool_namespace = "builtin",
         });
         if (index < 2) {
+            const answered = control.testTask(task_id).?.durable.recent_order;
             records.only = .@"run.finished";
             fake_core.releaseControlled();
             try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            try std.testing.expectEqual(sent, answered);
             try records.expect(1, .@"run.finished", .info, .{ .outcome = "completed", .interruption = "none", .permission_asks = 1, .permission_auto_allowed = @intFromBool(index == 0) });
         }
     }
@@ -899,7 +979,9 @@ test "queued input skips permission review and keeps the request available for t
     const scenario = try ReviewScenario.initConfigured(configuration, 2, .ui_wait, false);
     defer scenario.deinit();
     const task = scenario.control.testTask(scenario.task_id).?;
+    const order_before = task.durable.recent_order;
     const result = try scenario.control.sendInput("follow-up", scenario.task_id, .{ .text = "wait for my answer" });
+    try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, findSubmission(task, "follow-up").?.state);
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
@@ -1768,6 +1850,10 @@ const WorkspaceSkillQueryProbe = struct {
     }
 };
 
+fn chooseWorkspaceSkills(workbench: *product_control.Runtime, id: u64) !void {
+    _ = (try workbench.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } })).?.available;
+}
+
 fn settleWorkspaceSkillQueries(workbench: *product_control.Runtime, id: u64) !void {
     for (0..5_000) |_| {
         workbench.syncLifecycle();
@@ -1795,16 +1881,18 @@ fn expectWorkspaceSkillProjection(workbench: *product_control.Runtime, id: u64, 
     defer parsed.deinit();
     for (parsed.value.object.get("workspaces").?.array.items) |workspace| {
         if (try std.fmt.parseInt(u64, workspace.object.get("id").?.string, 10) != id) continue;
-        try std.testing.expectEqual(present, workspace.object.get("skillSourceDiscovery").? != .null);
+        try std.testing.expect(!workspace.object.contains("skillSourceDiscovery"));
+        try std.testing.expect(!workspace.object.contains("skillCatalog"));
         const automatic = std.mem.eql(u8, "automatic", workspace.object.get("kind").?.string);
-        if (!automatic and !present) {
-            const catalog = workspace.object.get("skillCatalog").?;
-            try std.testing.expectEqualStrings("unavailable", catalog.object.get("availability").?.string);
-            try std.testing.expect(!catalog.object.get("redacted").?.bool);
-            try std.testing.expect(catalog.object.get("revision").? == .null);
-            try std.testing.expect(catalog.object.get("selectionRevision").? == .null);
-            try std.testing.expectEqual(@as(usize, 0), catalog.object.get("skills").?.array.items.len);
-            try std.testing.expectEqual(@as(usize, 0), catalog.object.get("issues").?.array.items.len);
+        const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } };
+        if (present) {
+            var scoped_storage: [128 * 1024]u8 = undefined;
+            const result = try workbench.readSkillScope(.management, scope, &scoped_storage);
+            var scoped = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
+            defer scoped.deinit();
+            try std.testing.expect(scoped.value.object.get("sourceDiscovery").? != .null);
+        } else {
+            try std.testing.expect((try workbench.selectSkillScope(.management, scope)).? == .unavailable);
         }
         if (automatic) {
             try std.testing.expect(!present);
@@ -1857,7 +1945,10 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     try installControlExecution(&restored);
     const authority = try restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false);
     try std.testing.expectEqualStrings(home, authority.canonical_root);
-    try restored.refreshWorkspaceCatalog(workspace_id, authority.epoch);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try probe.expectQueries(0);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_queries);
+    try chooseWorkspaceSkills(&restored, workspace_id);
     try settleWorkspaceSkillQueries(&restored, workspace_id);
     try std.testing.expect(probe.root_checks.load(.acquire) > 0);
     try std.testing.expect(probe.queries.load(.acquire) > 0);
@@ -1903,7 +1994,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     }
 }
 
-test "Automatic catalog uses personal discovery after creation and waits for Session recovery" {
+test "Automatic catalog refresh uses personal discovery before and after restart" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
@@ -1972,11 +2063,27 @@ test "Automatic catalog uses personal discovery after creation and waits for Ses
             try std.testing.expectEqual(@as(usize, 1), pinned.skills.len);
             try std.testing.expect(!pinned.skills[0].enabled);
         }
-        if (restore_workspace)
-            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id)))
-        else {
-            try workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id));
-            try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        const epoch = try workbench.workspaceEpoch(workspace_id);
+        try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+        try chooseWorkspaceSkills(&workbench, workspace_id);
+        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        try expectReadyComposerSkills(&workbench, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
+        try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
+        if (restore_workspace) {
+            try workbench.setTaskArchived(task_id, true);
+            // Hold deletion at its catalog-worker barrier so both commands address
+            // the still-registered Workspace and cannot pass by mere absence.
+            probe.hold_queries.store(true, .release);
+            try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+            const subscribed = try composerSkillVersion(&workbench);
+            try workbench.deleteTask(task_id);
+            try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(task_id));
+            try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
+            const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
+            var out: [1024]u8 = undefined;
+            try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
+            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
+            try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
         }
     }
 }
@@ -2073,6 +2180,7 @@ test "Skill source authorization returns after close failures and checkpoint int
         probe.attach(&workbench);
         try installControlExecution(&workbench);
         const workspace_id = try workbench.openWorkspace(.{ .workspace_root = home, .trust = .explicitly_trusted });
+        try chooseWorkspaceSkills(&workbench, workspace_id);
         try settleWorkspaceSkillQueries(&workbench, workspace_id);
         try probe.expectQueries(1);
         const epoch = try workbench.workspaceEpoch(workspace_id);
@@ -2096,6 +2204,7 @@ test "Skill source authorization returns after close failures and checkpoint int
             product_task.testing.state_module.ConversationCoverage.covered,
             workbench.testTaskSlots()[0].?.durable.runs[0].?.coverage,
         );
+        try chooseWorkspaceSkills(&workbench, workspace_id);
         try settleWorkspaceSkillQueries(&workbench, workspace_id);
         try probe.expectQueries(if (immediate_failure) 3 else 2);
         try expectWorkspaceSkillProjection(&workbench, workspace_id, true);
@@ -3910,6 +4019,7 @@ fn waitCatalogReady(
     workbench: *product_control.Runtime,
     workspace_id: u64,
 ) !product_control.CatalogProjection {
+    try chooseWorkspaceSkills(workbench, workspace_id);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const projection = try workbench.workspaceCatalog(workspace_id);
@@ -4637,7 +4747,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 15), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 16), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;
@@ -5065,6 +5175,242 @@ test "automatic Task binding adoption survives another restart and admits a seco
     try shutdownTestComposition(runtime);
     deinitTestComposition(runtime);
     runtime_live = false;
+}
+
+fn composerSkillVersion(workbench: *product_control.Runtime) !u64 {
+    var output: [256 * 1024]u8 = undefined;
+    const bytes = try workbench.writeViewFixture(&output, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const capabilities = parsed.value.object.get("context").?.object.get("capabilities").?;
+    return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
+}
+
+fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !void {
+    var output: [128 * 1024]u8 = undefined;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try workbench.readSkillScope(.composer, scope, &output), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("available").?.bool);
+    const availability = parsed.value.object.get("catalog").?.object.get("availability").?.string;
+    try std.testing.expect(std.mem.eql(u8, availability, "ready") or std.mem.eql(u8, availability, "degraded"));
+}
+
+fn skillTestUnixMs(_: ?*anyopaque) ?u64 {
+    return 1_800_000_000_000;
+}
+
+fn installReviewSkill(control: *product_control.Runtime) !product_skill.management.InstallId {
+    var source = std.testing.tmpDir(.{});
+    defer source.cleanup();
+    try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: review\ndescription: Review one target\n---\nReview the target.\n" });
+    const path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const prepared = try control.prepareSkillImport(path, .local_directory, .{ .scope = .personal });
+    try control.preflightSkillImport(prepared.id, prepared.revision, prepared.effect);
+    return (try control.commitSkillImport(prepared.id, prepared.revision, prepared.effect)).install_id;
+}
+
+fn selectedCatalog(control: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !product_control.CatalogProjection {
+    return switch ((try control.selectSkillScope(.composer, scope)).?) {
+        .unavailable => error.UnavailableComposerScope,
+        .available => |catalog| catalog,
+    };
+}
+
+test "personal Skill installation and removal refresh the subscribed Composer catalog" {
+    const runtime = try lifecycle.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var home_dir = std.testing.tmpDir(.{});
+    defer home_dir.cleanup();
+    const home = try home_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
+        .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
+        .skill_enablement = .{ .file_store = &enablement },
+        .skill_management = .{ .file_store = &management, .staging_root = home },
+        .run_clock = .{ .now_unix_ms_fn = skillTestUnixMs },
+    });
+    defer control.deinit();
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    try installControlExecution(&control);
+    var manual_dir = std.testing.tmpDir(.{});
+    defer manual_dir.cleanup();
+    const manual_path = try manual_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(manual_path);
+    const manual = try control.openWorkspace(.{ .workspace_root = manual_path, .trust = .explicitly_trusted });
+    const task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try waitInitialTaskCatalog(&control, task);
+    const automatic = try control.taskWorkspaceId(task);
+    var work = try std.Io.Dir.openDirAbsolute(std.testing.io, control.workspace.facts(automatic).?.canonical_root, .{});
+    defer work.close(std.testing.io);
+    try work.createDirPath(std.testing.io, ".agents/skills/local-only");
+    try work.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/local-only/SKILL.md", .data = "---\nname: local-only\ndescription: Workspace file\n---\nLocal only.\n" });
+    const Scope = product_control.Runtime.SkillReadScope;
+    const manual_scope: Scope = .{ .project = .{ .workspace_id = manual, .workspace_epoch = try control.workspaceEpoch(manual) } };
+    const automatic_scope: Scope = .{ .project = .{ .workspace_id = automatic, .workspace_epoch = try control.workspaceEpoch(automatic) } };
+    for ([_]Scope{ .personal, manual_scope, automatic_scope }) |scope| {
+        const id = if (scope == .project) scope.project.workspace_id else manual;
+        _ = try selectedCatalog(&control, scope);
+        try settleWorkspaceSkillQueries(&control, id);
+        const before = try composerSkillVersion(&control);
+        const installed = try installReviewSkill(&control);
+        try settleWorkspaceSkillQueries(&control, id);
+        const after = try composerSkillVersion(&control);
+        try std.testing.expect(before != after);
+        const added = try selectedCatalog(&control, scope);
+        var found = false;
+        for (added.skills) |skill| {
+            if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) found = true;
+            try std.testing.expect(!skill.enabled or !std.mem.eql(u8, skill.invocation_name, "local-only"));
+        }
+        try std.testing.expect(found);
+        // Updating the next-turn candidates leaves the Session's binding alone.
+        for ((try control.taskCatalog(task)).skills) |pinned|
+            try std.testing.expect(!std.mem.eql(u8, pinned.invocation_name, "review"));
+        _ = try control.uninstallSkill(installed);
+        try settleWorkspaceSkillQueries(&control, id);
+        try std.testing.expect(try composerSkillVersion(&control) != after);
+        const removed = try selectedCatalog(&control, scope);
+        for (removed.skills) |skill| try std.testing.expect(!std.mem.eql(u8, skill.invocation_name, "review"));
+    }
+    // The management reader holds the old Manual result while the Composer is closed.
+    _ = try control.selectSkillScope(.management, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    _ = try control.selectSkillScope(.composer, null);
+    const queries = probe.queries.load(.acquire);
+    _ = try installReviewSkill(&control);
+    try settleWorkspaceSkillQueries(&control, manual);
+    try std.testing.expectEqual(queries, probe.queries.load(.acquire));
+    _ = try selectedCatalog(&control, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    const reopened = try selectedCatalog(&control, manual_scope);
+    for (reopened.skills) |skill| {
+        if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) break;
+    } else return error.MissingInstalledSkill;
+}
+
+test "Automatic catalog read of a restarted Task precedes Session recovery" {
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoint_tmp = std.testing.tmpDir(.{});
+    defer checkpoint_tmp.cleanup();
+    const checkpoint_root = try checkpoint_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(checkpoint_root);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, checkpoint_root);
+    defer checkpoint_store.deinit();
+    const history = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(history);
+    var persistence: TaskPersistenceProbe = .{ .storage = history };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 };
+
+    var task_id: u64 = undefined;
+    var restart_history: []u8 = &.{};
+    defer std.testing.allocator.free(restart_history);
+    {
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+        defer automatic_root.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.task_persistence = persistence.capability();
+        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+        var first = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
+        defer first.deinit();
+        try installControlExecutionGeneration(&first, 1);
+        task_id = try first.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&first), null, null, .{ .interactive = null });
+        try waitInitialTaskCatalog(&first, task_id);
+        _ = try runPreparedTask(&first, task_id, .{ .text = "automatic first run" });
+        try waitCheckpointRecord(&first, &persistence);
+        restart_history = try std.testing.allocator.dupe(u8, history[0..persistence.len]);
+        first.shutdownExecutor();
+    }
+
+    fake_core.lock();
+    fake_core.session_created = 0;
+    fake_core.checkpoint_restores = 0;
+    fake_core.run_calls = 0;
+    fake_core.restore_last_run_id = 1;
+    fake_core.restore_last_compact_id = 0;
+    fake_core.unlock();
+    const restarted = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(restarted) catch unreachable;
+        deinitTestComposition(restarted);
+    }
+    var restored_automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer restored_automatic_root.deinit();
+    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement_store.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    fake_core.setCatalogPlan(.empty);
+    var restored_configuration = productControlConfiguration();
+    restored_configuration.directories.canonical_user_home = home;
+    restored_configuration.directories.testing_automatic_workspace_root = &restored_automatic_root;
+    restored_configuration.task_persistence = persistence.capabilityRestored(restart_history);
+    restored_configuration.skill_management = .{ .file_store = &management, .staging_root = home };
+    restored_configuration.run_clock = .{ .now_unix_ms_fn = skillTestUnixMs };
+    restored_configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    restored_configuration.skill_enablement = .{ .file_store = &enablement_store };
+    var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, restarted.runtimePort(), limits, restored_configuration);
+    defer restored.deinit();
+    try installControlExecutionGeneration(&restored, 2);
+    try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
+
+    const workspace_id = try restored.taskWorkspaceId(task_id);
+    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try restored.workspaceEpoch(workspace_id) } };
+    try std.testing.expect((try restored.selectSkillScope(.composer, scope)).? == .available);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try expectReadyComposerSkills(&restored, scope);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    try std.testing.expectEqual(0, fake_core.session_created);
+    const version = try composerSkillVersion(&restored);
+    fake_core.setCatalogPlan(.personal_review);
+    const installed = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const added = try composerSkillVersion(&restored);
+    try std.testing.expect(added != version);
+    try std.testing.expectEqual(1, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.empty);
+    _ = try restored.uninstallSkill(installed);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try std.testing.expect(try composerSkillVersion(&restored) != added);
+    try std.testing.expectEqual(0, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.personal_review);
+    _ = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const catalog = try selectedCatalog(&restored, scope);
+    try std.testing.expectEqual(1, catalog.skills.len);
+    try std.testing.expect(catalog.skills[0].enabled);
+    try std.testing.expectEqualStrings("review", catalog.skills[0].invocation_name);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    const sent = try restored.sendInput("restored-skill", task_id, .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{ "src/main.zig", "correctness" },
+    } });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitTaskSnapshot(&restored, "\"id\":\"2\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", "\"outcome\":\"completed\"");
+    try std.testing.expectEqual(1, fake_core.checkpoint_restores);
+    try std.testing.expect(fake_core.skill_input_matches);
+    restored.shutdownExecutor();
 }
 
 test "accepted Task deletion advances after checkpoint quiescence without a second command" {
@@ -5731,6 +6077,7 @@ fn waitCatalogUnavailable(
     workbench: *product_control.Runtime,
     workspace_id: u64,
 ) !void {
+    try chooseWorkspaceSkills(workbench, workspace_id);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const projection = try workbench.workspaceCatalog(workspace_id);
@@ -6541,6 +6888,85 @@ test "bounded executor rejects overflow and close cancels a queued Run" {
     try closeSession(rejected, .session_close);
 }
 
+test "scoped Skill readers share a cold query and release the last catalog lease" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement_store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.skill_enablement = .{ .file_store = &enablement_store };
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer workbench.deinit();
+    try installControlExecution(&workbench);
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&workbench);
+    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
+    const epoch = try workbench.workspaceEpoch(workspace_id);
+    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(0);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_queries);
+    var out: [256 * 1024]u8 = undefined;
+    probe.hold_queries.store(true, .release);
+    defer probe.hold_queries.store(false, .release);
+    const cold = try workbench.readSkillScope(.composer, scope, &out);
+    try std.testing.expect(std.mem.indexOf(u8, cold, "\"availability\":\"loading\"") != null);
+    _ = try workbench.readSkillScope(.management, scope, &out);
+    _ = try workbench.readSkillScope(.composer, scope, &out);
+    const Version = struct {
+        fn read(control: *product_control.Runtime, storage: []u8) !u64 {
+            const bytes = try control.writeViewFixture(storage, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const capabilities = parsed.value.object.get("context").?.object.get("capabilities").?;
+            return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
+        }
+    };
+    const loading_version = try Version.read(&workbench, &out);
+    probe.hold_queries.store(false, .release);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(1);
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
+    const ready = (try workbench.selectSkillScope(.composer, scope)).?.available;
+    try std.testing.expect(ready.skills.len > 0);
+    _ = try workbench.selectSkillScope(.composer, null);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+    _ = try workbench.selectSkillScope(.management, null);
+    try std.testing.expectEqual(.uninitialized, (try workbench.workspaceCatalog(workspace_id)).availability);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.catalog_releases);
+    try std.testing.expectEqual(.loading, (try workbench.selectSkillScope(.composer, scope)).?.available.availability);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(2);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+
+    // Leave while an acquisition is still in flight. A later visit must not
+    // install that abandoned generation even when the root and epoch match.
+    _ = try workbench.selectSkillScope(.composer, null);
+    probe.hold_queries.store(true, .release);
+    _ = try workbench.selectSkillScope(.composer, scope);
+    _ = try workbench.selectSkillScope(.composer, null);
+    _ = try workbench.selectSkillScope(.composer, scope);
+    probe.hold_queries.store(false, .release);
+    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try probe.expectQueries(4);
+    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+}
+
 test "new accepted input does not inherit an abandoned direct Run preparation" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
@@ -7157,7 +7583,9 @@ test "Task model selection during a Run persists intent for the next explicit ad
     try expectFakeSessionModel(0, "fixture-model-2");
     try std.testing.expectEqual(epoch, task.durable.binding_epoch);
     try std.testing.expectEqual(profile, task.durable.permission_profile);
+    const order_before = task.durable.recent_order;
     _ = try product_control.TestSupport.retryTaskSessionClose(&workbench, id);
+    try std.testing.expectEqual(order_before, task.durable.recent_order);
     var detached = false;
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
@@ -7492,14 +7920,14 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
 }
 
 test "custom schedule creates updates and launches manual and timed Tasks through source authority" {
-    try testScheduledSourceAuthority(.{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 300 } });
+    try testScheduledSourceAuthority(.{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 300 } }, .completed);
 }
 
 test "calendar schedule launches manual and timed Tasks through the same durable source authority" {
-    try testScheduledSourceAuthority(.{ .calendar = .{ .start_at_unix_seconds = 2_000, .timezone = .@"Asia/Shanghai", .frequency = .daily } });
+    try testScheduledSourceAuthority(.{ .calendar = .{ .start_at_unix_seconds = 2_000, .timezone = .@"Asia/Shanghai", .frequency = .daily } }, .failed);
 }
 
-fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence) !void {
+fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence, timed_outcome: enum { completed, failed }) !void {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
     defer {
@@ -7560,12 +7988,37 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"kind\":\"calendar\"") != null);
         try std.testing.expectEqual(@as(u64, 2), try workbench.scheduledTaskEpoch(id));
     }
+    const previous_order = workbench.testTaskConst(first).?.durable.recent_order;
+    fake_core.setNextPlan(switch (timed_outcome) {
+        .completed => .controlled,
+        .failed => .model_error_controlled,
+    });
+    defer fake_core.releaseControlled();
     schedule.now = 2_000;
     workbench.onScheduledTaskTimer();
     const occurrence = workbench.schedule.store.find(id).?.last_occurrence.?;
     try std.testing.expectEqual(@as(u64, 2_000), occurrence.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(u64, 2), occurrence.task_id);
     try std.testing.expect(first != occurrence.task_id);
+    const timed = workbench.testTaskConst(occurrence.task_id).?;
+    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    const running_order = timed.durable.recent_order;
+    fake_core.releaseControlled();
+    for (0..10_000) |_| {
+        try workbench.drainAgentEvents();
+        if (task_state.productTerminalFacts(&timed.durable.runs[0].?)) |terminal| {
+            try std.testing.expectEqual(switch (timed_outcome) {
+                .completed => task_state.RunOutcome.completed,
+                .failed => task_state.RunOutcome.failed,
+            }, terminal.outcome);
+            break;
+        }
+        std.Thread.yield() catch {};
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(running_order + 1, timed.durable.recent_order);
+    try std.testing.expectEqual(previous_order + 1, running_order);
+    // The first Task was created, explicitly started with Run now, and completed.
+    try std.testing.expectEqual(@as(u64, 3), previous_order);
     for ([_]u64{ first, occurrence.task_id }) |task_id| {
         const execution = workbench.testTaskConst(task_id).?.runtime.executionConst().?;
         try std.testing.expectEqualStrings("custom_provider:" ++ TaskModelsVault.slot, execution.provider_id);
@@ -7907,6 +8360,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
     defer fake_core.releaseCatalogQuery();
     try installControlExecution(&workbench);
 
+    _ = try workbench.selectSkillScope(.management, .personal);
     for (0..10_000) |_| {
         try workbench.drainAgentEvents();
         const personal = workbench.skillCatalog();
@@ -7917,10 +8371,12 @@ test "Workspace reauthorization reschedules the latest catalog query" {
     fake_core.setCatalogPlan(.controlled);
 
     const workspace_id = try workbench.openWorkspace(productControlTaskInput());
+    try chooseWorkspaceSkills(&workbench, workspace_id);
     fake_core.waitCatalogQueryEntered();
     try workbench.removeWorkspace(workspace_id);
     const reauthorized_id = try workbench.openWorkspace(productControlTaskInput());
     try std.testing.expectEqual(workspace_id, reauthorized_id);
+    try chooseWorkspaceSkills(&workbench, workspace_id);
     try std.testing.expectEqual(
         product_control.CatalogAvailability.loading,
         (try workbench.workspaceCatalog(workspace_id)).availability,
@@ -8020,7 +8476,8 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
     fake_core.lock();
     const catalog_releases = fake_core.catalog_releases;
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 3), catalog_releases);
+    // The chooser and the new Run each acquired a workspace catalog.
+    try std.testing.expectEqual(@as(usize, 2), fake_core.catalog_queries);
     try std.testing.expectEqual(fake_core.catalog_queries, catalog_releases);
 }
 
@@ -8580,7 +9037,9 @@ test "Product Control manual compact uses the active operation lane and appends 
     // for every lease. Compact when the Task offers it, as a user would.
     const compact_offered = "\"compactBlocker\":null";
     try waitControlSnapshot(&workbench, compact_offered);
+    const before_compact = workbench.testTask(task_id).?.durable.recent_order;
     _ = try workbench.compactTaskAtBinding(task_id, 1);
+    try std.testing.expectEqual(before_compact, workbench.testTask(task_id).?.durable.recent_order);
     clock_ms += 37;
     try waitControlSnapshot(&workbench, "\"phase\":\"compacted\"");
     try waitControlSnapshot(&workbench, compact_offered);
@@ -8946,7 +9405,9 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try installControlExecution(&workbench);
     const blocker_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
     const target_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const order_before = workbench.testTask(target_id).?.durable.recent_order;
     try workbench.renameTask(target_id, "queued cancellation target");
+    try std.testing.expectEqual(order_before, workbench.testTask(target_id).?.durable.recent_order);
     fake_core.setSessionPlan(.controlled);
     _ = try runPreparedTask(&workbench, blocker_id, .{ .text = "occupy the worker" });
     try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
@@ -8954,7 +9415,9 @@ test "Product Control coverage saves queued Run cancellation before and after th
     const task = workbench.testTask(target_id).?;
     const run = task_state.findRun(task.durable.runs, run_id).?;
     persistence.watch(&workbench, target_id, run_id, false);
+    const queued_order = task.durable.recent_order;
     try workbench.cancel(target_id, run_id);
+    try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try persistence.expect(0, "running", .pending);
     try std.testing.expect(run.terminal_observed);
     try std.testing.expect(!run.event_stream_finalized);
@@ -8966,6 +9429,7 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try workbench.drainAgentEvents();
     try std.testing.expect(persistence.count > commits_after_cancel);
     try persistence.expect(persistence.count - 1, "cancelled", .excluded);
+    try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try std.testing.expect(run.event_stream_finalized);
     const commits_after_drain = persistence.count;
     try workbench.drainAgentEvents();
@@ -12675,7 +13139,9 @@ test "an approval mode change across the full access boundary keeps queued input
             try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
             continue;
         }
+        const order_before = task.durable.recent_order;
         const accepted = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-batch");
+        try std.testing.expect(task.durable.recent_order > order_before);
         try std.testing.expectEqual(.accepted, accepted.outcome);
         try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
         try std.testing.expect(source.additional_inputs[0].?.retried_as != null);
@@ -12986,7 +13452,9 @@ test "Task message acceptance synchronously submits ready text without duplicati
     fake_core.adopt_input_before_receipt = true;
     const task = scenario.control.testTask(scenario.task_id).?;
     const run_id = task.runtime.active_run_id;
+    const order_before = task.durable.recent_order;
     const accepted = try scenario.control.sendInput("accepted-ready", scenario.task_id, .{ .text = "new constraint fixture-secret" });
+    try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try std.testing.expect(accepted.reason == null);
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);

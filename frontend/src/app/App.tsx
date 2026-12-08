@@ -134,6 +134,7 @@ import {
 } from "../features/approvals/response-state.ts";
 import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
+import { useSkillScope } from "../features/skills/useSkillScope.ts";
 import { SkillsPage } from "../features/skills/SkillsPage.tsx";
 import { McpPage } from "../features/mcp/McpPage.tsx";
 import {
@@ -179,7 +180,7 @@ import {
 import {
   MediaLightbox,
   type MediaViewerTarget,
-} from "../features/media/MediaLightbox.tsx";
+} from "../components/MediaLightbox.tsx";
 import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
@@ -501,6 +502,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchHostQuery, searchOpen, searchQuery]);
 
+  const [skillsDirectory, setSkillsDirectory] = useState("");
   const [skillsQuery, setSkillsQuery] = useState("");
   const cancelMcpInstallation = useEventCallback(
     (id: string, revision: string) =>
@@ -601,8 +603,9 @@ export default function App() {
     },
     [],
   );
-  const [attachmentViewer, setAttachmentViewer] =
-    useState<MediaViewerTarget | null>(null);
+  const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
+    import("../bridge/contracts.ts").MediaTarget
+  > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
   const attachmentOperation = useRef<{
@@ -1218,8 +1221,10 @@ export default function App() {
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = workbench.activeTaskId;
+  const panelFocusFrame = useRef(0);
   function focusTaskPanelTab(tabId: string) {
-    window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(panelFocusFrame.current);
+    panelFocusFrame.current = window.requestAnimationFrame(() => {
       const tab = [
         ...document.querySelectorAll<HTMLButtonElement>(
           "[data-task-panel-tab-id]",
@@ -1233,8 +1238,12 @@ export default function App() {
     });
   }
   const loadRunTools = useCallback(
-    (taskId: string, runId: string, afterOrder: string) =>
-      client.readRunProcess(taskId, runId, afterOrder),
+    (
+      taskId: string,
+      runId: string,
+      afterOrder: string,
+      throughOrder?: string,
+    ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
     [client],
   );
   function openFilePreview(
@@ -1594,6 +1603,10 @@ export default function App() {
     previewTabIds,
     loadFilePreview,
   );
+  const activePreview =
+    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
+      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
+      : undefined;
   const workspaceFilesAvailable = Boolean(
     panelTask &&
     panelTask.lifecycle === "open" &&
@@ -2005,16 +2018,36 @@ export default function App() {
     : snapshot.capabilities.automaticWorkspaces;
   const personalComposerCatalog =
     newTaskDraftActive && draftDirectoryId === null;
-  const skillCatalog = (personalComposerCatalog
-    ? snapshot.skillCatalog
-    : composerWorkspace?.skillCatalog) ?? {
-    availability: "unavailable" as const,
-    redacted: false,
-    revision: null,
-    selectionRevision: null,
-    skills: [],
-    issues: [],
-  };
+  const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
+  const composerSkills = useSkillScope(
+    client,
+    "composer",
+    bridgeGeneration,
+    snapshot.securityEpoch,
+    snapshot.capabilities.composerSkillVersion,
+    canReadSkills &&
+      route === "workbench" &&
+      (personalComposerCatalog ||
+        composerWorkspace?.authorization === "available"),
+    composerWorkspace,
+  );
+  const skillDirectories = snapshot.workspaces.filter(
+    (workspace) =>
+      workspace.kind === "manual" && workspace.authorization === "available",
+  );
+  const managementWorkspace = skillDirectories.find(
+    (workspace) => workspace.id === skillsDirectory,
+  );
+  const managementSkills = useSkillScope(
+    client,
+    "management",
+    bridgeGeneration,
+    snapshot.securityEpoch,
+    snapshot.capabilities.managementSkillVersion,
+    canReadSkills && route === "skills",
+    managementWorkspace,
+  );
+  const skillCatalog = composerSkills.catalog;
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
   useEffect(() => {
     inputHistoryReader.clear();
@@ -4556,7 +4589,12 @@ export default function App() {
     setSkillRefreshRequest({ busy: true, error: null });
     let failure: string | null = null;
     try {
-      const result = await client.refreshSkillCatalog();
+      const result = managementWorkspace
+        ? await client.refreshWorkspaceSkillCatalog(
+            managementWorkspace.id,
+            managementWorkspace.epoch,
+          )
+        : await client.refreshSkillCatalog();
       if (!result.accepted) failure = t("skills.catalog_refresh_failed");
       await refreshCommittedView();
     } catch {
@@ -4578,14 +4616,20 @@ export default function App() {
       await refreshCommittedView();
     }
   }
-  async function setPersonalSkillEnabled(
+  async function setScopedSkillEnabled(
     skillPolicyKey: string,
-    state: "enabled" | "disabled",
+    state: "enabled" | "disabled" | "inherit",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ): Promise<SkillEnablementResult> {
     const result = await client.setSkillEnabled(
-      { scope: "personal" },
+      managementWorkspace
+        ? {
+            scope: "project",
+            workspaceId: managementWorkspace.id,
+            expectedWorkspaceEpoch: managementWorkspace.epoch,
+          }
+        : { scope: "personal" },
       skillPolicyKey,
       state,
       expectedCatalogRevision,
@@ -5418,6 +5462,23 @@ export default function App() {
         selectedTaskSummary.deletionStatus === "deleting" ||
         selectedTaskSummary.lifecycle === "closing")),
   );
+  function skillReadFailure(scope: typeof composerSkills) {
+    return (
+      scope.error && (
+        <div role="alert" className="projection-note">
+          {t("skills.read_failed")} {t(scope.error)}{" "}
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={scope.retry}
+          >
+            {t("skills.retry")}
+          </Button>
+        </div>
+      )
+    );
+  }
   const composerFooter = (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
@@ -5514,6 +5575,7 @@ export default function App() {
           )}
         </div>
       )}
+      {skillReadFailure(composerSkills)}
       <ComposerFooter
         onOpenConnectors={() => openWorkbenchPage("mcp")}
         contextHeader={
@@ -5686,6 +5748,7 @@ export default function App() {
               Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
           ...projects.map((workspace) => ({
+            path: workspace.redacted ? undefined : workspace.canonicalRoot,
             id: workspace.id,
             label: workspace.displayName || workspace.canonicalRoot,
             authorization: workspace.authorization,
@@ -5869,10 +5932,6 @@ export default function App() {
       />
     </>
   );
-  const activePreview =
-    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
-      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
-      : undefined;
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
@@ -5941,6 +6000,11 @@ export default function App() {
     },
     install: async (version) => {
       const result = await client.prepareUpdateInstall(version);
+      await refreshSnapshot();
+      return result.outcome === "accepted";
+    },
+    cancel: async (version) => {
+      const result = await client.cancelUpdateInstall(version);
       await refreshSnapshot();
       return result.outcome === "accepted";
     },
@@ -6433,6 +6497,10 @@ export default function App() {
               previewMatchesTarget &&
               filePreviewViewState ? (
               <FilePreviewView
+                key={JSON.stringify([
+                  activePreview?.tabId,
+                  activePreview?.requestGeneration,
+                ])}
                 state={filePreviewViewState}
                 file={
                   taskPanel.activeTab
@@ -6790,8 +6858,40 @@ export default function App() {
             pluginNavigation={
               <PluginNavigation active="skills" onChange={openWorkbenchPage} />
             }
-            management={snapshot.skillManagement}
-            personalCatalog={snapshot.skillCatalog}
+            key={
+              managementWorkspace
+                ? [managementWorkspace.id, managementWorkspace.epoch].join("/")
+                : "personal"
+            }
+            scope={managementSkills.target ?? { kind: "personal" }}
+            scopeLabel={
+              managementWorkspace?.displayName ?? t("skills.scope.personal")
+            }
+            scopeSelector={
+              <>
+                {skillReadFailure(managementSkills)}
+                <select
+                  aria-label={t("skills.scope_label")}
+                  value={managementWorkspace?.id ?? ""}
+                  onChange={(event) => setSkillsDirectory(event.target.value)}
+                >
+                  <option value="">{t("skills.scope.personal")}</option>
+                  {skillDirectories.map((directory) => (
+                    <option key={directory.id} value={directory.id}>
+                      {directory.canonicalRoot || directory.displayName}
+                    </option>
+                  ))}
+                </select>
+              </>
+            }
+            management={
+              managementSkills.view?.management ?? {
+                ...snapshot.skillManagement,
+                assets: [],
+              }
+            }
+            sourceDiscovery={managementSkills.view?.sourceDiscovery ?? null}
+            catalog={managementSkills.catalog}
             query={skillsQuery}
             refreshRequest={skillRefreshRequest}
             disabled={bridgeUnavailable}
@@ -6800,7 +6900,7 @@ export default function App() {
               setMcpQuery(query);
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
-            onSetEnabled={setPersonalSkillEnabled}
+            onSetEnabled={setScopedSkillEnabled}
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }

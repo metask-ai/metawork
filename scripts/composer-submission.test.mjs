@@ -1,5 +1,6 @@
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -141,7 +142,6 @@ async function renderSubmissionApp(
     removeEventListener() {},
   });
   globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
-  const { readFile } = await import("node:fs/promises");
   const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const snapshot = JSON.parse(
@@ -209,7 +209,22 @@ async function renderSubmissionApp(
     connect: async () => String(++connectionGeneration),
     disconnect: async () => {},
     ping: async () => {},
-    fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    fetchSnapshot: async (scope) => {
+      const { personalSkills, ...view } = snapshot;
+      return productStateFixture(view, scope);
+    },
+    readSkillScope: async (_generation, _epoch, _reader, target) =>
+      target
+        ? {
+            available: true,
+            catalog:
+              target.kind === "personal" && snapshot.personalSkills
+                ? snapshot.personalSkills
+                : task.skillCatalog,
+            sourceDiscovery: null,
+            management: null,
+          }
+        : null,
     createTask: (...args) => {
       creations += 1;
       createRequests.push(args);
@@ -351,7 +366,8 @@ test("App sends a selected Skill and its message from the first unscoped draft",
     maxValues: 1,
     enabled,
   });
-  fixture.snapshot.skillCatalog = {
+  fixture.snapshot.capabilities.composerSkillVersion = "1";
+  fixture.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
     revision: "personal-catalog",
@@ -565,7 +581,8 @@ async function renderSkillAttachmentApp(ctx) {
     accepted: true,
     reason: null,
   }));
-  f.snapshot.skillCatalog = {
+  f.snapshot.capabilities.composerSkillVersion = "1";
+  f.snapshot.personalSkills = {
     availability: "ready",
     redacted: false,
     revision: "personal-catalog",
@@ -1067,6 +1084,284 @@ test("App unknown creation retains identity and never implicitly creates another
   assert.ok(screen.getByText("Unknown first instruction"));
 });
 
+test("Composer shows loading on a cold directory switch, then uses that directory's Skill", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { newTask: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const fresh = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  const pending = Promise.withResolvers();
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _securityEpoch, reader, target) => {
+      if (!target) return null;
+      if (reader === "composer" && target.workspaceId === "2")
+        return pending.promise;
+      return {
+        available: true,
+        catalog: f.task.skillCatalog,
+        sourceDiscovery: null,
+        management: null,
+      };
+    },
+  );
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "refreshWorkspaceSkillCatalog",
+    async () => ({ accepted: true, reason: null }),
+  );
+  f.snapshot.workspaces.push({
+    ...structuredClone(f.snapshot.workspaces[0]),
+    id: "2",
+    displayName: "Cold directory",
+    canonicalRoot: "/cold",
+  });
+  await f.publish();
+  const user = userEvent.setup({ document });
+  await user.click(
+    await screen.findByRole("button", {
+      name: "New conversation in “Cold directory”",
+    }),
+  );
+  await user.type(f.textarea, "/");
+  await screen.findByText("Skills are still loading. Text remains available.");
+  await act(async () =>
+    pending.resolve({
+      available: true,
+      catalog: fresh,
+      sourceDiscovery: null,
+      management: null,
+    }),
+  );
+  const skill = await screen.findByRole("option", { name: /Review/ });
+  assert.ok(skill);
+  assert.equal(
+    screen.queryByText("Skills are still loading. Text remains available."),
+    null,
+  );
+});
+
+test("streaming task revisions keep the Skill reader quiet and failed scoped reads explain themselves without error codes", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  let reads = 0;
+  let failure = "QueueFull";
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, target) => {
+      if (!target || reader !== "composer") return null;
+      reads++;
+      if (failure) throw new Error(failure);
+      return {
+        available: true,
+        catalog: f.task.skillCatalog,
+        sourceDiscovery: null,
+        management: null,
+      };
+    },
+  );
+  for (let i = 0; i < 12; i++) {
+    f.task.runs[0].output.response += " stream";
+    await f.publish();
+  }
+  assert.equal(reads, 0);
+  f.snapshot.capabilities.composerSkillVersion = "42";
+  await f.publish();
+  const capacity = await screen.findByText(/Could not read Skills/);
+  assert.match(capacity.textContent, /not enough processing capacity/);
+  assert.doesNotMatch(capacity.textContent, /QueueFull/);
+  assert.equal(reads, 1);
+  // A name the Renderer does not know reads generically, never verbatim.
+  failure = "CatalogReaderLost";
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() => assert.equal(reads, 2));
+  const generic = await screen.findByText(/Could not read Skills/);
+  await waitFor(() =>
+    assert.match(generic.textContent, /Something went wrong/),
+  );
+  assert.doesNotMatch(generic.textContent, /CatalogReaderLost/);
+  failure = null;
+  await user.click(screen.getByRole("button", { name: "Retry", exact: true }));
+  await waitFor(() =>
+    assert.equal(screen.queryByText(/Could not read Skills/), null),
+  );
+  assert.equal(reads, 3);
+});
+
+test("a restarted Automatic task opens both Skill pickers using its Workspace catalog", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, {
+    workspace: { kind: "automatic", projectEntry: false, recentOrder: "0" },
+  });
+  Object.assign(f.task, {
+    projectId: null,
+    continuationAvailable: false,
+    continuationUnavailableReason: "session_recovery_required",
+    continuationRecoveryAvailable: true,
+  });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const catalog = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  const workspace = f.snapshot.workspaces[0];
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, scope) => {
+      if (!scope) return null;
+      assert.equal(reader, "composer");
+      assert.equal(scope.workspaceId, workspace.id);
+      return {
+        available: true,
+        catalog,
+        management: null,
+        sourceDiscovery: null,
+      };
+    },
+  );
+  const refresh = ctx.mock.method(
+    BridgeClient.prototype,
+    "refreshWorkspaceSkillCatalog",
+    async (id, epoch) => {
+      assert.deepEqual([id, epoch], [workspace.id, workspace.epoch]);
+      return { accepted: true, reason: null };
+    },
+  );
+  f.snapshot.capabilities.composerSkillVersion = "2";
+  await f.publish();
+  const user = userEvent.setup({ document });
+  await user.type(f.textarea, "/");
+  await screen.findByRole("option", { name: /Review/ });
+  await user.clear(f.textarea);
+  await user.click(screen.getByRole("button", { name: "Add to message" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add Skill" }));
+  await user.click(await screen.findByRole("menuitem", { name: /Review/ }));
+  assert.equal(refresh.mock.callCount(), 2);
+  assert.equal(
+    screen.queryByText("This workspace is no longer available."),
+    null,
+  );
+});
+
+test("an unavailable composer Skill scope shows no failure and rereads when its version moves", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const ready = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  let readable = false;
+  let reads = 0;
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, target) => {
+      if (!target || reader !== "composer") return null;
+      reads++;
+      return readable
+        ? {
+            available: true,
+            catalog: ready,
+            sourceDiscovery: null,
+            management: null,
+          }
+        : {
+            available: false,
+            catalog: null,
+            sourceDiscovery: null,
+            management: null,
+          };
+    },
+  );
+  f.snapshot.capabilities.composerSkillVersion = "42";
+  await f.publish();
+  await waitFor(() => assert.equal(reads, 1));
+  await userEvent.setup({ document }).type(f.textarea, "/");
+  await screen.findByText("Skills are unavailable in this context.");
+  assert.equal(screen.queryByText(/Could not read Skills/), null);
+  readable = true;
+  f.snapshot.capabilities.composerSkillVersion = "43";
+  await f.publish();
+  assert.ok(await screen.findByRole("option", { name: /Review/ }));
+  assert.equal(reads, 2);
+  assert.equal(screen.queryByText(/Could not read Skills/), null);
+});
+
+test("directory picker lists, expands and searches only the sidebar projects in sidebar order", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, { newTask: true });
+  for (let id = 2; id <= 14; id++)
+    f.snapshot.workspaces.push({
+      ...f.snapshot.workspaces[0],
+      id: String(id),
+      recentOrder: String(id),
+      displayName: "Project " + id,
+      canonicalRoot: "/projects/path-" + id,
+    });
+  f.snapshot.workspaces.push(
+    {
+      ...f.snapshot.workspaces[0],
+      id: "15",
+      recentOrder: "15",
+      displayName: "Removed project",
+      canonicalRoot: "/projects/path-2-removed",
+      projectEntry: false,
+    },
+    {
+      ...f.snapshot.workspaces[0],
+      id: "16",
+      recentOrder: "8",
+      displayName: "Registered directory",
+      canonicalRoot: "/projects/path-2-registered",
+      projectEntry: false,
+    },
+  );
+  await f.publish();
+  const user = userEvent.setup({ document });
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll(".task-project-heading").length, 14),
+  );
+  const sidebarProjects = Array.from(
+    document.querySelectorAll(".task-project-heading"),
+    (heading) => heading.textContent,
+  );
+  const choices = () =>
+    within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map(
+        (option) =>
+          option.querySelector(".selection-menu-item-copy").textContent,
+      );
+  const footer = ["Open local folder", "No working directory"];
+  const picker = screen.getByRole("combobox", {
+    name: "Choose working directory",
+  });
+  await user.click(picker);
+  await screen.findByRole("listbox");
+  assert.deepEqual(choices(), [...sidebarProjects.slice(0, 8), ...footer]);
+  await user.click(
+    screen.getByRole("button", { name: "Show all directories" }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(choices(), [...sidebarProjects, ...footer]),
+  );
+  await user.type(screen.getByLabelText("Search directories"), "path-2");
+  await waitFor(() => assert.deepEqual(choices(), ["Project 2", ...footer]));
+  await user.click(
+    screen.getByRole("option", { name: "Project 2", exact: true }),
+  );
+  assert.equal(picker.textContent, "Project 2");
+});
+
 test("App old creation rejection cannot unlock a newer pending creation", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
@@ -1541,7 +1836,6 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   fixture.snapshot.tasks = [fixture.task];
   await fixture.publish();
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  const { readFile } = await import("node:fs/promises");
   const run = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
@@ -1851,7 +2145,7 @@ test("App explains Workspace selection failures below the Composer and preserves
   await user.type(fixture.textarea, "Keep my draft");
   await chooseFolder();
   const capacity = await screen.findByText(
-    /The working directory limit is reached/,
+    /Adding this directory would exceed the directory list size limit/,
     { selector: ".composer-workspace-notice > p" },
   );
   assert.ok(capacity.closest(".composer-workspace-notice"));
@@ -3080,11 +3374,17 @@ test("a working directory opened outside the project list becomes a project only
   assert.equal(picker.title, directory.canonicalRoot);
   await user.click(picker);
   await screen.findByRole("option", { name: project.displayName, exact: true });
-  assert.equal(
-    screen.queryByRole("option", { name: directory.displayName }),
-    null,
+  assert.deepEqual(
+    within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map(
+        (option) =>
+          option.querySelector(".selection-menu-item-copy").textContent,
+      ),
+    [project.displayName, "Open local folder", "No working directory"],
   );
   await user.keyboard("{Escape}");
+  assert.equal(picker.textContent, directory.displayName);
   assert.equal(fixture.textarea.value, "Work for P in C");
   assert.equal(screen.queryByRole("combobox", { name: "Project" }), null);
   assert.equal(screen.queryByText("No project", { exact: true }), null);
@@ -3123,6 +3423,18 @@ test("a working directory opened outside the project list becomes a project only
   assert.equal(created.workspaceId, "2");
   assert.equal(created.projectId, "2");
   await fixture.settle();
+  await user.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await user.click(
+    screen.getByRole("combobox", { name: "Choose working directory" }),
+  );
+  assert.ok(
+    await screen.findByRole("option", {
+      name: directory.displayName,
+      exact: true,
+    }),
+  );
 });
 
 test("returning to a project draft consumes the original pending creation", async (ctx) => {

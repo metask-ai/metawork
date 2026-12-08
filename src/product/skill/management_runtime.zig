@@ -75,12 +75,13 @@ pub fn previewArchive(
         .{ .follow_symlinks = false },
     ) catch return error.SourceUnavailable;
     defer archive.close(context.io);
-    const inspection = try package.inspectArchive(
+    var inspection = try package.inspectArchive(
         context.io,
         context.allocator,
         archive,
         .{},
     );
+    defer inspection.deinit();
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
@@ -97,7 +98,7 @@ pub fn previewArchive(
         .iterate = true,
     }) catch return error.PersistenceFailed;
     defer scratch.close(context.io);
-    try package.extractArchive(context.io, archive, scratch);
+    try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,
@@ -256,12 +257,13 @@ pub fn installArchive(
         .follow_symlinks = false,
     }) catch return error.InvalidAsset;
     defer archive.close(context.io);
-    const inspection = try package.inspectArchive(
+    var inspection = try package.inspectArchive(
         context.io,
         context.allocator,
         archive,
         .{},
     );
+    defer inspection.deinit();
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
@@ -278,7 +280,7 @@ pub fn installArchive(
         .iterate = true,
     }) catch return error.PersistenceFailed;
     defer scratch.close(context.io);
-    try package.extractArchive(context.io, archive, scratch);
+    try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,
@@ -329,12 +331,13 @@ pub fn reimportArchive(
         .follow_symlinks = false,
     }) catch return error.InvalidAsset;
     defer archive.close(context.io);
-    const inspection = try package.inspectArchive(
+    var inspection = try package.inspectArchive(
         context.io,
         context.allocator,
         archive,
         .{},
     );
+    defer inspection.deinit();
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
@@ -351,7 +354,7 @@ pub fn reimportArchive(
         .iterate = true,
     }) catch return error.PersistenceFailed;
     defer scratch.close(context.io);
-    try package.extractArchive(context.io, archive, scratch);
+    try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,

@@ -15,8 +15,11 @@ export const enUS = {
     "Could not change the project. Refresh and try again.",
   "task.draft_preserved":
     "Your original draft was kept. You are viewing the destination project’s draft.",
+  "workspace.search": "Search directories",
+  "workspace.show_all": "Show all directories",
+  "workspace.no_matches": "No matching directories",
   "workspace.directory_capacity":
-    "The working directory limit is reached. Choose a previously registered directory.",
+    "Adding this directory would exceed the directory list size limit. Choose a previously registered directory.",
   "mutation.reason.schedule_persistence_unavailable":
     "Schedule storage is unavailable. Open Scheduled tasks to recover it before trying again.",
   "mutation.reason.handoff_changed":
@@ -487,7 +490,8 @@ export const enUS = {
   "updates.check_failed": "Couldn’t check for updates. Try again later.",
   "updates.last_known":
     "This check failed. This is the last confirmed version.",
-  "updates.download": "Download update",
+  "updates.download": "Download in browser",
+  "updates.cancel_download": "Cancel download",
   "updates.preparing": "Checking the download link…",
   "updates.browser_opened": "Sent to your browser. Check the download there.",
   "updates.package_missing":
@@ -508,8 +512,10 @@ export const enUS = {
   "updates.restart_to_install": "Restart to update",
   "updates.installing_download":
     "Downloading the new version in the background…",
+  "updates.install_unavailable":
+    "In-app updates are unavailable here. Download the latest version in your browser.",
   "updates.install_ready":
-    "The new version is downloaded and verified. Restart to finish updating; running tasks will be interrupted.",
+    "The new version is downloaded and verified. Restart now to update, which interrupts running tasks, or install on your next normal quit.",
   "updates.install_launching": "Restarting to finish the update…",
   "updates.install_download_failed":
     "The new version could not be downloaded. Try again or download it from the website.",
@@ -988,7 +994,7 @@ export const enUS = {
   "mcp.confirm.delete.body":
     "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
   "mcp.confirm.delete.action": "Delete connector",
-  "skills.subtitle": "Manage your personal Skills in MetaWork.",
+  "skills.subtitle": "Manage Skills for your account or working directory.",
   "skills.import": "Import Skill",
   "skills.import.action": "Import",
   "skills.import_first": "Import your first Skill",
@@ -996,10 +1002,18 @@ export const enUS = {
   "skills.reimport": "Reimport",
   "skills.export": "Export",
   "skills.uninstall": "Uninstall",
+  "skills.read_failed": "Could not read Skills.",
+  "skills.read_error.capacity":
+    "There is not enough processing capacity right now. Try again later.",
+  "skills.read_error.generic": "Something went wrong. Try again.",
   "skills.retry": "Retry",
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
+  "skills.enablement.inherit": "Use personal setting",
+  "skills.scope_label": "Skill scope",
+  "skills.source_directory_error":
+    "Could not check the Skill directory: {reason}.",
   "skills.scope.personal": "Personal",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",
@@ -1371,6 +1385,11 @@ export const enUS = {
   "attachment.selected": "Selected attachments",
   "attachment.remove": "Remove {name}",
   "attachment.open": "Preview {name}",
+  "image_view.controls": "Image controls",
+  "image_view.zoom_out": "Zoom out",
+  "image_view.zoom_in": "Zoom in",
+  "image_view.actual_size": "Actual size (1:1)",
+  "image_view.fit": "Fit to window",
   "attachment.close_preview": "Close image preview",
   "attachment.type.image": "Image",
   "attachment.type.file": "File",

@@ -75,7 +75,7 @@ pub const Target = struct {
         const bundle = switch (builtin.os.tag) {
             .macos => try bundleUnder(root, pathname),
             .windows => blk: {
-                const expected = try std.fmt.bufPrint(&buffer, "{s}\\bin\\metawork.exe", .{root});
+                const expected = try std.fmt.bufPrint(&buffer, "{s}\\app\\bin\\metawork.exe", .{root});
                 if (!std.ascii.eqlIgnoreCase(pathname, expected)) return error.InvalidTarget;
                 break :blk "";
             },
@@ -803,9 +803,9 @@ test "single-instance installation rechecks the file and bundle the user confirm
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const mac = builtin.os.tag == .macos;
-    const directory = if (mac) "MetaWork.app/Contents/MacOS" else "bin";
+    const directory = if (mac) "MetaWork.app/Contents/MacOS" else "app/bin";
     try tmp.dir.createDirPath(io, directory);
-    const name = if (mac) "MetaWork.app/Contents/MacOS/metawork" else "bin/metawork.exe";
+    const name = if (mac) "MetaWork.app/Contents/MacOS/metawork" else "app/bin/metawork.exe";
     const file = try tmp.dir.createFile(io, name, .{ .permissions = if (mac) .fromMode(0o700) else .default_file });
     file.close(io);
     const plist = "MetaWork.app/Contents/Info.plist";

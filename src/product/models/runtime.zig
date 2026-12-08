@@ -3293,7 +3293,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
     credentials.set("principal-a", "other-lease");
     try std.testing.expectEqualStrings("fresh-lease", candidate.input().bearer);
     try std.testing.expectEqual(@as(u64, 17), candidate.credential_generation);
-    try std.testing.expectEqualStrings("gemini-3.1-flash-image-preview", candidate.input().selection.model_id);
+    try std.testing.expectEqualStrings("qwen-image-3.0-pro", candidate.input().selection.model_id);
     try std.testing.expectEqualStrings(contract.metask_images_generations_url, candidate.input().endpoint);
     const bytes = (try runtime.store.?.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(bytes);

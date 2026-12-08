@@ -57,7 +57,7 @@ npm test
 
 需要针对 PR 的合并候选额外补跑时，可添加 `full-native` 或 `unsigned-package` 标签触发对应作业。合并候选更新后如果还需手动验证，移除对应标签再重新添加。普通 PR 检查、手动 Native 和手动打包各自取消同类旧运行。
 
-无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 Inno Setup 7，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。该作业只证明打包路径在当次提交上可以执行到无签名产物为止，不证明签名、公证、DMG、交互安装、安装后启动或更新；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
+无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 NSIS，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。Windows 安装器相关 PR 和发布标签还在同一 x64 作业验证真实 Inno 安装迁移、跨卷 profile、进程占用、快捷方式与卸载，并从注册表验证安装 Host；向导预选目录和交互重试由创建者最后确认。生产签名、公证和 DMG 由发布机验证；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 
 Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-abi-v1.md#11-官方发布来源与手动更新)，按 resolved target 检查已安装版本。校验或安装失败使对应作业失败。
 
@@ -334,6 +334,8 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 目标平台真实 WebView 压测须覆盖持续输出、实际并发上限、历史加载、切换、管理异步结果、断连和恢复；同时观察控制动作响应、event pump 结果与 Run 终态。结构测试、内存 fixture 和 serializer 计时不能替代这条真实桌面验收。
 
 ## Office Skill 与私有环境验证
+
+`zig build test-read-office` 通过 Product 附件暂存、真实 AgentCore 和本地 Provider 检查 DOCX、XLSX、PPTX 的分页内容、位置和末页游标。读取不依赖 Office Skill、解释器、在线模型或 Office 应用。
 
 完整资源一致性由 `node --test scripts/office-resources.test.mjs` 和 `node scripts/build-office-skills.mjs --check` 验证；有界附件 ZIP helper 的行为回归继续使用 `python scripts/check-office-archives.py`。发布单测覆盖无解释器发布及损坏来源拒绝，应用层另验发布失败不阻止启动。
 

@@ -115,6 +115,10 @@ import {
   type PersistenceRecoveryOutcome,
   type SkillCatalogView,
   type SkillManagementView,
+  type SkillManagementSummary,
+  type SkillReadScope,
+  type SkillReader,
+  type SkillScopeView,
   type SkillEnablementResult,
   skillSourceCheckStates,
   skillSourceCheckReasons,
@@ -875,17 +879,15 @@ function decodeSkillCatalog(value: unknown, path: string): SkillCatalogView {
     issues,
   };
 }
-function decodeSkillManagement(
-  value: unknown,
+const skillSummaryFields = [
+  "availability",
+  "enablementAvailability",
+  "importOperation",
+];
+function skillSummary(
+  item: Record<string, unknown>,
   path: string,
-): SkillManagementView {
-  const item = object(value, path, [
-    "availability",
-    "enablementAvailability",
-    "personalSourceDiscovery",
-    "importOperation",
-    "assets",
-  ]);
+): SkillManagementSummary {
   const availability = enumValue(item.availability, `${path}.availability`, [
     "unavailable",
     "ready",
@@ -906,6 +908,28 @@ function decodeSkillManagement(
       "outcome_unknown",
     ] as const,
   );
+  return {
+    availability,
+    enablementAvailability,
+    importOperation:
+      item.importOperation === null
+        ? null
+        : decodeSkillImportOperation(
+            item.importOperation,
+            path + ".importOperation",
+          ),
+  };
+}
+function decodeSkillManagementSummary(value: unknown, path: string) {
+  return skillSummary(object(value, path, skillSummaryFields), path);
+}
+function decodeSkillManagement(
+  value: unknown,
+  path: string,
+): SkillManagementView {
+  const item = object(value, path, [...skillSummaryFields, "assets"]);
+  const summary = skillSummary(item, path);
+  const { availability } = summary;
   const assets = arrayValue(
     item.assets,
     `${path}.assets`,
@@ -1087,23 +1111,55 @@ function decodeSkillManagement(
     if (asset.scope.kind === "personal" && asset.enablementState === "inherit")
       fail(path, "personal assets cannot inherit enablement");
   }
+  return { ...summary, assets };
+}
+export function decodeSkillScope(
+  value: unknown,
+  scope: SkillReadScope,
+  reader: SkillReader,
+): SkillScopeView {
+  const item = object(value, "$", [
+    "available",
+    "catalog",
+    "sourceDiscovery",
+    "management",
+  ]);
+  if (!booleanValue(item.available, "$.available")) {
+    for (const field of ["catalog", "sourceDiscovery", "management"] as const)
+      if (item[field] !== null)
+        fail(`$.${field}`, "an unavailable scope carries no view");
+    return {
+      available: false,
+      catalog: null,
+      sourceDiscovery: null,
+      management: null,
+    };
+  }
+  const management =
+    reader === "management"
+      ? decodeSkillManagement(item.management, "$.management")
+      : null;
+  if (!management && item.management !== null)
+    fail("$.management", "unexpected management inventory");
+  if (
+    management?.assets.some(
+      (asset) =>
+        asset.scope.kind !== scope.kind ||
+        (scope.kind === "project" &&
+          asset.scope.workspaceId !== scope.workspaceId),
+    )
+  )
+    fail("$.management.assets", "asset belongs to another scope");
   return {
-    availability,
-    enablementAvailability,
-    personalSourceDiscovery: decodeSkillSourceDiscovery(
-      item.personalSourceDiscovery,
-      `${path}.personalSourceDiscovery`,
-      "personal",
+    available: true,
+    catalog: decodeSkillCatalog(item.catalog, "$.catalog"),
+    sourceDiscovery: decodeSkillSourceDiscovery(
+      item.sourceDiscovery,
+      "$.sourceDiscovery",
+      scope.kind,
     ),
-    importOperation:
-      item.importOperation === null
-        ? null
-        : decodeSkillImportOperation(
-            item.importOperation,
-            `${path}.importOperation`,
-          ),
-    assets,
-  } as SkillManagementView;
+    management,
+  };
 }
 function decodeSkillOrigin(
   value: unknown,
@@ -4881,8 +4937,6 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     "redacted",
     "authorization",
     "lastRemovalFailure",
-    "skillCatalog",
-    "skillSourceDiscovery",
     "recentOrder",
     "signals",
   ]);
@@ -4904,23 +4958,6 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     ["task_close_failed"] as const,
   );
   const recentOrder = wireId(item.recentOrder, `${path}.recentOrder`);
-  const skillSourceDiscovery = decodeSkillSourceDiscovery(
-    item.skillSourceDiscovery,
-    `${path}.skillSourceDiscovery`,
-    "project",
-  );
-  if (
-    (kind !== "manual" || authorization !== "available") &&
-    skillSourceDiscovery !== null
-  )
-    fail(
-      `${path}.skillSourceDiscovery`,
-      "source discovery requires an authorized Manual Workspace",
-    );
-  const skillCatalog = decodeSkillCatalog(
-    item.skillCatalog,
-    `${path}.skillCatalog`,
-  );
   if (kind === "manual" && recentOrder === "0")
     fail(`${path}.recentOrder`, "manual Workspace requires recent order");
   if (
@@ -4944,8 +4981,6 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     redacted: booleanValue(item.redacted, `${path}.redacted`),
     authorization,
     lastRemovalFailure,
-    skillCatalog,
-    skillSourceDiscovery,
     recentOrder,
     signals: {
       running: nonNegativeNumber(signals.running, `${path}.signals.running`),
@@ -6339,7 +6374,6 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     "newTaskAdmission",
     "metaskStopTargets",
     "automaticWorkspaceRoot",
-    "skillCatalog",
     "mcpInstallation",
   ]);
   const metaskStopTargets = root.metaskStopTargets;
@@ -6478,6 +6512,8 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     "backgroundScheduleWake",
     "localSkillManagement",
     "skillManagementHealth",
+    "composerSkillVersion",
+    "managementSkillVersion",
     "customProviderManagement",
     "customProviderSecretCapture",
     "customModelTest",
@@ -6582,6 +6618,14 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     localSkillManagement: booleanValue(
       capabilityItem.localSkillManagement,
       "$.capabilities.localSkillManagement",
+    ),
+    composerSkillVersion: u64WireInteger(
+      capabilityItem.composerSkillVersion,
+      "$.capabilities.composerSkillVersion",
+    ),
+    managementSkillVersion: u64WireInteger(
+      capabilityItem.managementSkillVersion,
+      "$.capabilities.managementSkillVersion",
     ),
     skillManagementHealth: enumValue(
       capabilityItem.skillManagementHealth,
@@ -6973,7 +7017,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
   }
   const skillManagement =
     scope.management === "skills"
-      ? decodeSkillManagement(management.value, "$.management.value")
+      ? decodeSkillManagementSummary(management.value, "$.management.value")
       : null;
   const scheduledTasks =
     scope.management === "schedules"
@@ -7090,7 +7134,6 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
       root.mcpInstallation,
       "$.context.mcpInstallation",
     ),
-    skillCatalog: decodeSkillCatalog(root.skillCatalog, "$.skillCatalog"),
     skillManagement,
     mcp,
     workspaces,

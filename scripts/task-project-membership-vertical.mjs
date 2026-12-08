@@ -7,6 +7,7 @@ import { fixtureModelSelection } from "./test-support/fixture-model-selection.mj
 // Real Application, Bridge, SQL history and canonical Core. Only the Provider
 // and credential vault are controlled fixtures, shared with the desktop harness.
 export async function runTaskProjectMembershipVertical({
+  readSkills,
   invoke,
   snapshot,
   poll,
@@ -30,8 +31,9 @@ export async function runTaskProjectMembershipVertical({
   const personal = await poll(
     async () => {
       const current = await snapshot();
-      return ["ready", "degraded"].includes(current.skillCatalog.availability)
-        ? current
+      const { catalog } = await readSkills(null, current);
+      return ["ready", "degraded"].includes(catalog.availability)
+        ? { current, catalog }
         : null;
     },
     20_000,
@@ -41,9 +43,9 @@ export async function runTaskProjectMembershipVertical({
     const created = await invoke("metawork.tasks.create", {
       projectId,
       workspace: { kind: "automatic" },
-      modelSelection: fixtureModelSelection(personal),
-      expectedSkillCatalogRevision: personal.skillCatalog.revision,
-      expectedSkillSelectionRevision: personal.skillCatalog.selectionRevision,
+      modelSelection: fixtureModelSelection(personal.current),
+      expectedSkillCatalogRevision: personal.catalog.revision,
+      expectedSkillSelectionRevision: personal.catalog.selectionRevision,
       approvalMode: "full_access",
     });
     assert.equal(created.accepted, true, JSON.stringify(created));

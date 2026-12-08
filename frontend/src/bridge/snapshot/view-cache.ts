@@ -35,7 +35,6 @@ const decodedFields: Record<
     "inbox",
     "models",
     "newTaskAdmission",
-    "skillCatalog",
   ],
   workspaces: ["workspaces"],
   taskIndex: ["taskIndex"],

@@ -95,6 +95,7 @@ export const Select = {
   }: ComponentProps<typeof BaseSelect.Positioner>) => (
     <BaseSelect.Positioner
       className={cn("z-[120] outline-none", className)}
+      alignItemWithTrigger={false}
       sideOffset={4}
       {...props}
     />

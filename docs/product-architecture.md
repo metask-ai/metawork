@@ -143,7 +143,7 @@ Workspace 是 Product Control-owned 产品对象；产品语义和用户操作�
 
 Manual Workspace 的项目入口状态由 Workspace owner 独立持有，并进入 Product history；它不具有执行授权语义。入口使用正向 `project_entry`，满足有入口必有目录登记；已登记目录可以没有入口。目录登记与显式添加项目共用 canonical identity，但目录选择不建立或恢复入口。移除入口不改变 Workspace epoch、授权或 Task/Session；撤销目录授权则沿实际 Workspace 收口 Session，成功时在同一次状态转换中移除登记与入口，失败保持当时有效状态。未登记 Manual record 不投影，引用只保护 Host 内的稳定身份。
 
-Task owner 独立持有 nullable `project_id`，非空时引用 Manual record，实际执行、目录 Skill、权限和恢复继续使用 `workspace_id`。整理按主线程接纳顺序后写生效，不改执行绑定、排序或完成提醒；入口移除、目录撤销和归档都保留归属。创建在同一 Task candidate 中同时建立归属与实际 Workspace。按工作目录建立项目的请求校验 Workspace authority，并由 Workspace owner 复用或建立入口；新增入口与 Task 进入同一历史候选，创建回滚时一并撤下新增入口。归属变化先登记 history dirty，再进入普通 best-effort 提交，后台旧候选只能收口自身操作，后续提交从当前 Task 重建。Workspace 退休必须同时检查 Task 的实际目录与项目引用，不能因记录未投影而复用其身份。新增 Manual 目录受登记额度约束，保留的身份继续受实际存储与资源约束。升级保留超出当前额度的合法登记，达到额度时拒绝新的登记，撤销已有目录可释放名额。准入额度用于估算新建记录所需的内部预算，恢复后的 Snapshot 按实编码并检查各区块的字节上限。
+Task owner 独立持有 nullable `project_id`，非空时引用 Manual record，实际执行、目录 Skill、权限和恢复继续使用 `workspace_id`。整理按主线程接纳顺序后写生效，不改执行绑定、排序或完成提醒；入口移除、目录撤销和归档都保留归属。创建在同一 Task candidate 中同时建立归属与实际 Workspace。按工作目录建立项目的请求校验 Workspace authority，并由 Workspace owner 复用或建立入口；新增入口与 Task 进入同一历史候选，创建回滚时一并撤下新增入口。归属变化先登记 history dirty，再进入普通 best-effort 提交，后台旧候选只能收口自身操作，后续提交从当前 Task 重建。Workspace 退休必须同时检查 Task 的实际目录与项目引用，不能因记录未投影而复用其身份。Manual 目录登记在持久化前按快照编码器计量整个 workspaces 块，包含本次新增或恢复可见的摘要。身份、目录名和路径按实际 JSON 编码计量，并为已有行的版本、排序、项目标记、脱敏标记、授权、移除失败原因及任务信号预留可增长的编码宽度。达到登记预算后，移除项目入口、重选原目录或更新任务状态仍可发布完整快照。超出区块字节上限时回滚本次登记。已有目录、项目关系和 Task 继续可用。
 
 Manual Workspace 与 Automatic Workspace 共用一个 registry 和 Task 引用关系，`kind` 在 record 生命周期内不可改变。Manual intent 必须重新校验 Workspace identity、epoch 与 authorization；Automatic intent 必须取得 Workspace Runtime 当前已安装的 automatic-root capability。Renderer 不提交物理路径、automatic root 或目录授权 token。已严格恢复的可见 Manual record 保留用户先前的目录选择：Workspace owner 重新解析精确 canonical root 并打开目录验证实际可用性，成功恢复为 available，失败保留 record 为不可用供重新选择；不把重启本身视为撤销选择，不恢复已移除记录的可见性、不改变 epoch，也不接受路径已重定向的目录。此检查不代表后续文件访问永久成功，执行仍遵循既有准入和实际 I/O 结果。
 
@@ -234,11 +234,13 @@ Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + 
 
 Product Skill aggregate 拥有本地资产 inventory、management transaction、enablement policy、Workspace catalog authority 与其持久化健康。Agent 拥有 AgentCore catalog acquisition、opaque lease 与运行时 catalog identity；Application 只注入 FileStore、受限文件能力、原生 picker 和经过验证的内置 Skill 根。Product Control 负责 Workspace/Task authority、shared Executor admission、全局 revision 与完整 snapshot，不读取 Skill 内部 state 或拼装物理路径。
 
+Manual Workspace 登记和启动恢复只建立目录身份与授权记录。工作台快照的目录行只承担摘要展示。Composer 或管理页选中一个范围时，Control 使用该范围的 CatalogJob 在共享 Executor 上取得结果。同一范围和查询代的消费者共用一次扫描。最后一个消费者离开时释放 current snapshot 与 Agent lease，再次进入从 loading 开始。Run 准备和资产验证可以独立持有该范围至操作收口。Task 已绑定的执行快照依其自身生命周期释放。启用设置按目录身份保存，读写均以文件的实际编码字节为界。
+
 本地导入准备由 Skill aggregate 有界持有一份：来源 locator、解析后的唯一 root、源摘要、元数据、目标 scope/epoch、目标 inventory identity 与实际内容摘要，以及单调 revision。准备、改选目标和放弃均不修改 canonical 文件或 durable inventory；准备允许已有 Task 运行，只投影正式提交的当前 blocker。改选 scope 必须复核来源并重新观察目标，产生新 revision；提交仅接受该 revision 与明确的 create、managed update 或未登记目录替换确认。managed update 保留 install identity，不能通过同名重新安装建立第二条记录。
 
 正式提交由 Product Control 先同步生命周期并验证 scope、Task 静止与 Skill mutation admission，再由 Bridge 消费连接授权，在同一 owner 调用中交给 Skill 原有 transaction。Skill 重新核对来源 root/摘要和目标 identity/内容；变化必须重新准备，不能把旧确认应用到新字节或新目标。准备的连接撤销、替换或进程结束释放其临时资源；已经发布的 transaction 继续沿现有精确 catalog reconciliation 和恢复规则收口。当前/最近导入结果是进程内有界事实，读取只投影，不推进验证、恢复或重放导入，也不改变持久化 schema。
 
-内置来源根与可选的组件 source lifetime 在 owner 线程作为一对输入捕获到 catalog job，排队前复制路径并保留引用。之后替换来源只影响后续捕获，不能让旧 job 使用新版本的 lifetime。查询期间由 job 保留资源，成功后由 [Agent catalog lease](agentcore-integration.md#skill-catalog-ownership) 接续；排队拒绝、取消、检查失败、stale completion 和 shutdown 都必须释放各自拥有的引用。旧组件的文件删除不能依据 Task 历史或绝对路径文本推断引用；只有进程内引用静止后才能回收。 来源切换由 Product owner 线程接收已验证的根与同一个 lifetime；切换前检查 shutdown、相关 request generation 容量及未完成的资产 reconciliation，拒绝时保留旧输入。成功时同时推进 personal 和已授权 Workspace 的查询 generation，使旧 completion 失去提交资格，并合并后续发现 intent；不修改已有 Task 的 pinned authority，不重放工具。Application 保留旧 current 引用到该 handoff 成功后再退休。
+内置来源根与可选的组件 source lifetime 在 owner 线程作为一对输入捕获到 catalog job，排队前复制路径并保留引用。之后替换来源只影响后续捕获，不能让旧 job 使用新版本的 lifetime。查询期间由 job 保留资源，成功后由 [Agent catalog lease](agentcore-integration.md#skill-catalog-ownership) 接续；排队拒绝、取消、检查失败、stale completion 和 shutdown 都必须释放各自拥有的引用。旧组件的文件删除不能依据 Task 历史或绝对路径文本推断引用；只有进程内引用静止后才能回收。 来源切换由 Product owner 线程接收已验证的根与同一个 lifetime；切换前检查 shutdown、相关 request generation 容量及未完成的资产 reconciliation，拒绝时保留旧输入。成功时推进正在使用的 personal 和已授权 Workspace 的查询 generation，使旧 completion 失去提交资格，并合并后续发现 intent；不修改已有 Task 的 pinned authority，不重放工具。Application 保留旧 current 引用到该 handoff 成功后再退休。
 
 Skill 持久记录只按 Workspace id 归属；`skill-enablement.json` 与 `skill-management.json` 保持唯一 canonical `schema_version = 1`，格式原地硬切，不持久化 Workspace epoch，严格解码当前格式，不存在旧格式 fallback、折叠、迁移、quarantine 或恢复动作。能读取但无法按当前格式解码的数据直接失去 authority，store 从空状态继续，并在同次启动中以 atomic replace 写入空的当前格式；替换成功才是 `ready`，任何替换失败均为 `corrupt`，文件读取失败为 `read_failed`。Workspace epoch 只做 command、job 与 completion 的 freshness 校验，移除开始时推进、不回退；任何路径都不得用 epoch 推断记录归属。身份连续性由 Workspace identity allocator 保证：启动时 allocator 必须高于有效 Skill 记录引用的最大 id；两个 Skill store 只要有一个是 `read_failed`、`corrupt` 或 `outcome_unknown`，就不能证明 canonical 中哪些 id 仍有 authority，此时禁止分配任何新的 Workspace id（Manual 与 Automatic），`newTaskAdmission` 与 `automaticWorkspaces` capability 同步发布不可用，只允许重新授权已存在的 record，直到后续启动严格读取或替换成功。普通 mutation 的 `write_failed` 仍保留已知的内存与 canonical id authority，不阻止分配新 id。记录只在隐藏 record 被 slot 复用、id 永久退出 registry 时退休：复用前 Control 先确认两个 Skill store 均为 `ready` 或 `unavailable` 且该 id 没有 durable transaction，否则保留隐藏 record 并按既有容量规则拒绝新增。退休只删 policy/inventory 记录，不触碰目录；各 store 独立提交，失败按各自 health 规则冻结。没有已注册 owner 的记录不可管理，也不做任何启动时的归属推断或清理。
 
@@ -248,7 +250,7 @@ Enablement mutation 先构造受影响 authority 的完整 candidate，再提交
 
 交互 Task 的 Skill authority 在每个新 Run 的准备边界自动更新。Product Control 在消息接收、必要的 Conversation 恢复或模型切换完成后，以 owning Workspace 的 root/home/epoch 查询当前目录并应用 committed policy；只有 Session 空闲、原 Run 等共享 Session 的 operation 已收口时才原子绑定 catalog 和 grants，再创建 Run。已经接纳的 Run 与其插话保留原绑定；排队输入和自动接续形成新 Run 时重新准备。相同 catalog/selection 不重复绑定。Conversation recovery 不以 Skill readiness 为资格，恢复事务保持原有能力上限，新的运行准备在恢复安装完成后独立进行。Schedule 不因此取得 Skill 或启动 catalog job。
 
-Composer 的下一轮候选来自 owning Workspace current authority。未选工作目录的新任务草稿使用 personal current authority 发现候选。带 Skill 版本对的 Automatic Task 创建请求先校验该 personal 版本对，再分配工作区。Task 仅在进程内保留该版本对，首条接纳的消息消耗它。匹配该版本对的首条 Skill 消息以当前 personal catalog 验真并捕获逻辑选择，随后按已有 Run 准备流程在 owning Workspace 下查询、重新校验并绑定执行授权。Session 的 pinned snapshot 只表示当前安装的执行绑定，不要求用户手动推进。显式 Skill 消息（含带所选 Skill 的附件消息）先按用户看到的 revision pair 和 concrete identity 验证，再捕获 Core 提供的逻辑 policy key、参数定义与 owned 参数；附件消息不带参数，参数定义变化不阻止它执行。运行准备从当前 resolved winners 编译该逻辑选择，不根据显示名称或文件路径猜测。内容更新或无关目录变化可自动跟随；参数定义改变须保留输入并要求检查，禁用、删除或冲突不得执行。历史 Run 保存实际执行的身份与 revision，不重写旧历史，也不恢复或重放未执行的原文。
+Composer 的下一轮候选来自 owning Workspace current authority。个人 Skill 安装或卸载后，当前 Composer 订阅的范围自动重查，其他空闲 Workspace 在下次读取或准备 Run 时重查。未选工作目录的新任务草稿使用 personal current authority 发现候选。带 Skill 版本对的 Automatic Task 创建请求先校验该 personal 版本对，再分配工作区。Task 仅在进程内保留该版本对，首条接纳的消息消耗它。匹配该版本对的首条 Skill 消息以当前 personal catalog 验真并捕获逻辑选择，随后按已有 Run 准备流程在 owning Workspace 下查询、重新校验并绑定执行授权。Session 的 pinned snapshot 只表示当前安装的执行绑定，不要求用户手动推进。显式 Skill 消息（含带所选 Skill 的附件消息）先按用户看到的 revision pair 和 concrete identity 验证，再捕获 Core 提供的逻辑 policy key、参数定义与 owned 参数；附件消息不带参数，参数定义变化不阻止它执行。运行准备从当前 resolved winners 编译该逻辑选择，不根据显示名称或文件路径猜测。内容更新或无关目录变化可自动跟随；参数定义改变须保留输入并要求检查，禁用、删除或冲突不得执行。历史 Run 保存实际执行的身份与 revision，不重写旧历史，也不恢复或重放未执行的原文。
 
 每条待执行输入只登记一次有界准备，按 Task/binding、Workspace epoch、来源与 policy 代次接纳查询完成；过期结果只释放。查询失败不能把 last-good 绑定当成更新成功：显式 Skill 输入（含带所选 Skill 的 multimodal）失败并保留安全展示，普通 Text/multimodal 只有在可靠撤去 Skill grants 后才可继续；Session mutation 的合同失败按其真实生命周期收口。空 grants 是授权收缩，不伪造查询成功的空 catalog。停止、删除与 shutdown 撤销准备意图并收口 jobs/leases，不分配虚假 Run identity。
 
@@ -262,7 +264,7 @@ Product Skill 只授权标准 `.agents/skills` 与内置来源，不发现 Claud
 
 本地开发内置来源由 Application 从 `METAWORK_LOCAL_SKILL_ROOT` 开发启动配置取得并 canonicalize，release artifact 不消费该入口；Product Skill 以固定 source instance ID `metawork.builtin`、个人归属的 additional source 参与 personal 管理查询和已授权 Workspace 查询。该根不属于管理 inventory，不复制到用户 Skill 目录，不授予 import/reimport/uninstall 文件权限；同名冲突与 Workspace 优先级仍由 AgentCore 裁决。Application 保持借用路径到 Product shutdown 完成，catalog job 在排队前复制根路径并独立持有；配置的根缺失、不可读或不满足 canonical directory 约束时整个查询失去 authority，不发布部分 catalog。未配置时不推断安装路径或启用其他来源；该开发入口不形成 release 安装包承诺。
 
-Automatic 的 Skill query authority 来自 owning interactive Task 的可用 Session，不来自 Manual 选择器的 visible 标记。它只消费个人标准根与内置根，按 User policy 编译 resolved winners；workspace-local winner 或未知 provenance 必须禁用，不能选取被它遮蔽的个人候选。工作文件、ZIP 解压目录和其中的 SKILL.md 都不构成 Skill 授权；Automatic 不开放项目 policy override 或安装/卸载管理权限。初始准备、显式 refresh 和 job completion 都重新核验 owner、epoch、来源根、policy 与投影容量。删除撤销查询 authority，并等待 catalog job、Session 与 Task worker 静止后才提交 Workspace record 退休和 Task 专用原件/artifact 目录删除；Automatic 的实际工作目录继续遵守既有保留合同；shutdown 先停止 admission、join jobs，再释放全部 catalog lease。
+Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task 尚未进入删除流程时，可由 Composer 查询或刷新其 Workspace 的 Skill 目录，包括重启后尚待恢复 Session 的历史 Task。发送时由输入队列推进 Session 恢复，再按 Run 准备流程校验并绑定 Skill。它只消费个人标准根与内置根，按 User policy 编译 resolved winners；workspace-local winner 或未知 provenance 必须禁用，不能选取被它遮蔽的个人候选。工作文件、ZIP 解压目录和其中的 SKILL.md 都不构成 Skill 授权；Automatic 不开放项目 policy override 或安装/卸载管理权限。初始准备、显式 refresh 和 job completion 都重新核验 owner、epoch、来源根、policy 与投影容量。删除撤销查询 authority，并等待 catalog job、Session 与 Task worker 静止后才提交 Workspace record 退休和 Task 专用原件/artifact 目录删除；Automatic 的实际工作目录继续遵守既有保留合同；shutdown 先停止 admission、join jobs，再释放全部 catalog lease。
 
 每个查询 scope 至多保留一个 job 与一个 latest reschedule intent。内置来源替换时即推进 request generation；旧 generation 或 Workspace epoch 的结果只释放，不得因 A→B→A 恢复同值而发布。shared Executor 的 QueueFull 保留 intent，沿既有 completion/wake 与 Control sync 有界轮转重试；其他错误结束该次准备，后续显式输入或重查可以重新请求，不增加 timer、watcher 或无限自动重试。管理发布只验证精确资产 scope，并标记依赖它的 current authority 需要重新查询；个人变更不能遗漏已授权项目，也不主动重扫全部项目。选择器打开和新 Run 准备通过同一 query 路径发现外部文件变化；普通查询不得完成管理 transaction。
 
@@ -275,6 +277,8 @@ Automatic 的 Skill query authority 来自 owning interactive Task 的可用 Ses
 组件保存在产品私有数据目录。单实例取得所有权后、Session 启动前收拾未提交的 staging，并清理带产品归属标记且已退役的代次。Shell 启动的解释器仍在使用旧代次，或宿主无法确认代次空闲时，须保留整个目录到后续启动。恢复时按需在 worker 校验已安装文件清单、内容摘要及额外文件，确认后才返回 ready。下载地址、解释器路径、文件内容均由 Host 持有。
 
 #### 内置 Office Skill
+
+普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。
 
 Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本；发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
 
@@ -422,7 +426,7 @@ Attachment staging 是 Product Control 内部候选资源 owner，原件存储�
 
 每张图片的模型输入最多 1,400,000 B，缩略图最多 160 KiB（163,840 B），合计 1,563,840 B。单条消息最多 8 张，合计 12,510,720 B；全局 128 个共享槽位全部持有图片时，条目中的派生字节合计最多 200,171,520 B（约 190.9 MiB）。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
 
-staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。含非图片文件时用户指令必须非空，选了 Skill 也一样。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，不增加 AgentCore ABI、host tool 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
+staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。含非图片文件时用户指令必须非空，选了 Skill 也一样。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，Office 文件可使用固定的 ReadOffice 工具，不增加 AgentCore ABI 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
 
 已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
 
@@ -456,11 +460,11 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 ### 2.8 版本提醒与下载交接
 
-Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。Application 只执行注入的 HTTP、timer、独立有界 worker 与系统 handler effect。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
+Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。本版 macOS 和 Windows 分发构建均通过浏览器清单检查版本。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
 
-官方 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
+浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
 
-后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。请求本身失败才有证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
+后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。浏览器清单请求本身失败才有传输证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。浏览器清单请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
 
 下载命令必须绑定用户看到的版本；Host 重新校验当前 release/目标/URL，不能改投较新版本。用户点击授权一次有界 HEAD 预检及随后系统浏览器交接：2xx 可交接，404/410 为明确失效，405/501 仅表示 HEAD 不支持、仍可按原授权交接；其他 HTTP、网络与超时保留暂时不可用的真实原因。预检不读取安装包正文，也不证明随后 GET 成功。已被答复但判定为失效或网络原因的预检，同样以 typed 事实（状态码、判定结果）留下一条日志记录，不含下载地址。打开前再次校验版本和 URL，预检结果只能消费一次。系统 handler 受理不等于下载完成或安装；失败只提示显式官网动作，绝不自动换目标、跳官网或重放 effect。
 
@@ -468,19 +472,19 @@ Update aggregate 独占正式版本比较、官方 manifest 接受规则、进�
 
 #### 应用内安装（Windows）
 
-manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`；为空时不提供应用内安装，只保留浏览器下载。当前该文件为空：Windows 与 macOS 的应用内安装都已关闭，只保留浏览器下载，后续基于 Native SDK 的更新器重新设计。
+浏览器 manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`，与 macOS feed 共用；为空或 manifest 没有本目标条目时不提供应用内安装，只保留浏览器下载。
 
-`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 先清空数据目录下的 `updates`，再把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。
+`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。`cancelInstall` 只取消同一版本的在途下载，取消后状态回到 `idle`，不报告错误，可再次准备。
 
-`restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。
+`restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。两端始终提供独立的「在浏览器下载」，没有可交接的目标或预检失败时，由用户点击打开固定下载网站。
 
 #### 应用内安装（macOS）
 
-manifest 可选的 `installers.macos.<arm64|x64>` 使用 Native SDK 原生的 `{ payload, signature }` 签名 envelope，每项不超过 32 KiB；`payload` 是标准 base64 编码的 SDK Release JSON，`signature` 是对解码后的 payload 的 Ed25519 签名。公钥与 Windows 共用唯一产品输入。Application worker 先通过 SDK 核验签名，再核对 Bundle ID、当前构建架构、用户确认的精确版本、官方 HTTPS 下载地址和安装包大小上限，任何一项不符都不得下载或暂存。没有本目标条目时保留浏览器下载。
+本版暂时关闭 SDK 更新引擎接入。macOS 正式版从 `manifest.json` 检查更新，发现新版时提醒用户，点击下载并通过预检后由系统浏览器打开当前架构的 DMG。
 
-macOS Application 直接消费 SDK 公开 updater backend 的 stage、discard 与 prepare_restart 能力，不配置另一套自动检查或 SDK 退出安装策略。SDK 负责下载 ZIP、核对大小与 SHA-256、检查候选应用的 Bundle ID、版本和签名团队，并将 `.app` 暂存在当前应用旁。不可写目录、App Translocation 或非 `.app` 运行明确返回不可用，不提权、不换安装位置。worker 只有完成 SDK 校验且未取消才向 Product 报告 ready；SDK 下载取消与 worker join 纳入同一个 shutdown。
+重新启用引擎后，主实例取得 lease 时 SDK runner 才会从 macOS 分发配置初始化 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
 
-两平台共用版本绑定和用户两次确认：先显式准备，再确认重启。macOS 重启前还须核对 SDK 当前暂存版本；SDK helper 启动失败不关闭应用。helper 成功启动后，Application 按正常退出路径停止执行进程，再由 SDK 等当前进程退出、替换应用并重新打开；替换或启动失败由 SDK 恢复旧应用。普通退出不启动 helper，并在 worker 结束后丢弃暂存包；启动时也清理上次未消费的暂存包。没有用户确认不得因普通退出安装更新。
+SDK 回调复制有界状态并唤醒主线程。Application 在主线程完成 Product 检查、排期和安装投影。发现更高版本后后台下载，取消后可手动重试。下载就绪后提示重启会中断运行中的任务。用户选择重启时，SDK 准备 helper，Application 收到退出请求后走正常关闭路径，helper 安装并重开；用户稍后正常退出时，runner 的 `finish` 交接就绪包并保持应用关闭。Application 在释放宿主资源前取消在途下载并 `join`。
 
 ### 2.9 用户指令
 
@@ -781,7 +785,11 @@ Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须
 
 `.skill` 是 MetaWork 对外可交换的 ZIP envelope。规范 archive root 必须直接包含精确大小写的 `SKILL.md` 及同一 Skill 的相对资源；本地目录和 ZIP-compatible 安装包导入只允许所选根本身或唯一的一层 wrapper directory 成为候选 Skill root。排除平台 metadata 后，整个候选只允许一个精确 `SKILL.md`；多个定义（包括嵌套示例）、多个候选根、更深 wrapper 或缺少 root 均失败。预览与提交共用根解析规则，提交仍重新检查源摘要，不把预览当作可绕过源变化检查的安装快照。
 
-导入必须在目标 root 之外 materialize 为 staged tree，并拒绝 absolute、drive/UNC、空、`.`、`..`、NUL、非 UTF-8、重复归一化、Windows 保留名和尾随点/空格路径；symlink、hardlink、device、socket、FIFO 与其他特殊 entry 一律拒绝。Importer 只读取或复制 regular bytes，不执行脚本、不解析远程链接、不访问网络。
+带 UTF-8 标记的 ZIP 条目名始终按 UTF-8 严格解码。整包只用无标记且含非 ASCII 字节的条目名判断其余名称的编码。若这些名称全部是合法 UTF-8，且各自的创建方均非 FAT、NTFS 或 VFAT（`version made by` 高字节分别为 0、11、14），则按 UTF-8 读取。否则，Windows 按系统 OEM 代码页严格解码包内全部无标记名称，转换失败则拒绝；macOS 直接拒绝该包。纯 ASCII 名称不参与判定，因此只含 ASCII 名称的 DOS 包也能跨平台导入。
+
+解码后将反斜杠统一为 `/`，预检和解包使用同一相对路径。非 Unix 创建方写入的条目，若名称以 `/` 结尾、展开大小为零且外部属性为零，按目录解包。目录位已设置的条目仍须以分隔符结尾。
+
+导入必须在目标 root 之外 materialize 为 staged tree，并拒绝 absolute、drive/UNC、空、`.`、`..`、NUL、无效 UTF-8 路径、重复归一化、Windows 保留名和尾随点/空格路径；symlink、hardlink、device、socket、FIFO 与其他特殊 entry 一律拒绝。Importer 只读取或复制 regular bytes，不执行脚本、不解析远程链接、不访问网络。
 
 稳定资源上限为：
 
@@ -794,4 +802,4 @@ Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须
 
 目录与归档从候选中排除 `.git`、`__MACOSX`、`.DS_Store`、`Thumbs.db` 和 AppleDouble `._*` metadata。排除不豁免原始归档的路径、entry 类型、重复路径、压缩方式和输入/展开容量校验，不授予 metadata 中的链接或特殊文件任何访问能力。
 
-export 服从同一文件、定义唯一性和路径边界，使用稳定相对路径顺序，不包含绝对路径、provenance store、credential 或上述 metadata。成功导出的 `.skill` 必须能通过同一 importer 的机械检查，输出大小包含 ZIP header 和目录开销，超过压缩输入上限明确失败，不能只按展开总量判断。具体 ZIP library、staging 目录、hash 实现和文件事务 helper 由代码与测试拥有；上述 envelope、拒绝规则和容量属于稳定 artifact 合同。
+export 服从同一文件、定义唯一性和路径边界，使用稳定相对路径顺序，不包含绝对路径、provenance store、credential 或上述 metadata。非 ASCII 条目名使用 UTF-8，并在 ZIP local header 和 central header 中设置 bit 11。成功导出的 `.skill` 必须能通过同一 importer 的机械检查，输出大小包含 ZIP header 和目录开销，超过压缩输入上限明确失败，不能只按展开总量判断。具体 ZIP library、staging 目录、hash 实现和文件事务 helper 由代码与测试拥有；上述 envelope、拒绝规则和容量属于稳定 artifact 合同。

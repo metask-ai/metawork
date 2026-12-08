@@ -10,6 +10,7 @@ import {
   withToolSummaries,
   withToolSummary,
 } from "./test-support/run-tools-fixture.mjs";
+import { processGroupRefreshMs } from "../frontend/src/features/tasks/run-tools.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -254,12 +255,14 @@ function RunProcess(props) {
         synchronized,
       }),
     segment &&
-      (!presentation.active || segment.failed > 0) &&
       createElement(ProcessGroup, {
         expandedToolIds: new Set(),
         onToolExpandedChange() {},
         ...props,
         terminal: !presentation.active,
+        onExpandedChange: presentation.active
+          ? props.onExpandedChange
+          : undefined,
       }),
     presentation.active &&
       createElement(RunStage, {
@@ -2396,65 +2399,95 @@ test("Markdown file links follow Workspace availability without remounting outpu
   ]);
 });
 
-test("live commentary replaces the one-line tool action", () => {
-  const activeRun = run({
-    phase: "running",
-    terminal: null,
-    activity: { kind: "executing_tools", inFlight: "1" },
-    output: {
-      commentary: [],
-      response: "",
-      responseKind: null,
-      provisional: "",
-      redacted: false,
-      provisionalRedacted: false,
-    },
-    tools: [
-      technicalTool({
-        name: "Bash",
-        bash: { description: "Inspect the structure", result: null },
-        state: "running",
-        elapsedMs: "0",
-      }),
-    ],
-  });
-  const activeTask = task({
-    currentRunId: "9",
-    currentRunPhase: "running",
-    runs: [activeRun],
-  });
-  const view = render(taskContentElement(activeTask));
-  assert.ok(document.querySelector(".run-stage"));
-  assert.ok(screen.getByText("Running Inspect the structure"));
-  assert.equal(screen.queryByRole("button", { name: /^Running/ }), null);
-
-  view.rerender(
-    taskContentElement(
-      {
-        ...activeTask,
-        runs: [
-          {
-            ...activeRun,
-            activity: { kind: "executing_tools", inFlight: "1" },
-            output: {
-              ...activeRun.output,
-              commentary: [
-                "I will inspect the structure.",
-                "The structure is clear; now updating it.",
-              ],
-            },
-          },
-        ],
+test("a running group reads its records only while it is open, at the throttled rate", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const activeRun = (progress) =>
+    run({
+      phase: "running",
+      terminal: null,
+      activity: { kind: "executing_tools", inFlight: "1" },
+      output: {
+        commentary: ["I will run the tests."],
+        response: "",
+        responseKind: null,
+        provisional: "",
+        redacted: false,
+        provisionalRedacted: false,
       },
-      "2",
-    ),
+      tools: [
+        technicalTool({
+          presentation: { kind: "read", target: "package.json" },
+        }),
+        technicalTool({
+          id: "tool-2",
+          order: "2",
+          name: "Bash",
+          bash: { description: "npm test", result: null },
+          progress,
+          state: "running",
+          elapsedMs: "0",
+        }),
+      ],
+    });
+  let current = activeRun("");
+  const reads = [];
+  const loadRunTools = async (...request) => {
+    reads.push(request);
+    return runToolsLoaderFor([current])(...request);
+  };
+  const runToolsCache = runToolsCacheFor(null);
+  const element = (revision) =>
+    taskContentElement(
+      task({ currentRunId: "9", currentRunPhase: "running", runs: [current] }),
+      revision,
+      { runToolsCache, loadRunTools },
+    );
+  const view = render(element("1"));
+  await act(async () => {});
+  const header = screen.getByRole("button", { name: "2 calls · 1 running" });
+  assert.equal(header.getAttribute("aria-expanded"), "false");
+  assert.equal(
+    document.querySelector(".run-stage").textContent,
+    "Running npm test",
   );
+  assert.equal(reads.length, 0);
 
-  assert.equal(document.querySelectorAll(".run-process").length, 0);
-  assert.equal(document.querySelector(".run-stage"), null);
-  assert.equal(document.querySelectorAll(".run-commentary-item").length, 2);
-  assert.ok(screen.getByText("The structure is clear; now updating it."));
-  assert.equal(screen.queryByText("Running Inspect the structure"), null);
+  // Opening the group reads its calls, the running one by action and object.
+  await user.click(header);
+  assert.equal(header.getAttribute("aria-expanded"), "true");
+  const group = document.querySelector(".run-process-group");
+  const rows = await waitFor(() => {
+    const items = group.querySelectorAll(".run-process-tools > li");
+    assert.equal(items.length, 2);
+    return items;
+  });
+  assert.ok(within(rows[0]).getByText("package.json"));
+  assert.equal(rows[1].dataset.state, "running");
+  assert.ok(within(rows[1]).getByText("Running"));
+  assert.ok(within(rows[1]).getByText("npm test"));
+  assert.equal(reads.length, 1);
+
+  // A newer revision waits out the refresh interval, keeping the rows.
+  current = activeRun("12 tests passed so far");
+  view.rerender(element("2"));
+  await act(async () => {});
+  assert.equal(reads.length, 1);
+  assert.equal(group.querySelectorAll(".run-process-tools > li").length, 2);
+  await waitFor(() => assert.equal(reads.length, 2), {
+    timeout: processGroupRefreshMs * 4,
+  });
+
+  // A closed group stops reading.
+  await user.click(header);
+  assert.equal(header.getAttribute("aria-expanded"), "false");
+  assert.ok(!group.querySelector(".run-process-tools"));
+  current = activeRun("24 tests passed so far");
+  view.rerender(element("3"));
+  await act(
+    () =>
+      new Promise((resolve) => setTimeout(resolve, processGroupRefreshMs * 2)),
+  );
+  assert.equal(reads.length, 2);
 });
 
 test("discarded provisional output disappears on the next Snapshot revision", () => {
@@ -3652,6 +3685,13 @@ test("a failed tool keeps its exact inline troubleshooting details", async () =>
     ],
   });
   render(taskContentElement(value));
+  // The running group stays closed and still shows why its call failed.
+  assert.equal(
+    screen
+      .getByRole("button", { name: "1 call · 1 failed" })
+      .getAttribute("aria-expanded"),
+    "false",
+  );
   assert.ok(screen.getByText("Operation failed"));
   await user.click(
     screen.getByRole("button", { name: "Show or hide details for Bash" }),
@@ -4875,7 +4915,10 @@ test("typed Run activity uses safe localized labels", () => {
       }),
     ],
   });
-  assert.match(renderTaskContent(writingTask, "zh-CN"), />正在输出内容</);
+  // Streaming text is its own progress: no action line beneath it.
+  const writingContent = renderTaskContent(writingTask, "zh-CN");
+  assert.doesNotMatch(writingContent, />正在输出内容</);
+  assert.doesNotMatch(writingContent, /run-stage/);
 
   for (const [activity, expected] of [
     [{ kind: "starting" }, "正在准备"],
@@ -4991,7 +5034,8 @@ test("tool activity describes open calls without inferring execution from Tool r
         ),
       );
       assert.equal(
-        view.container.querySelector(".run-process-heading strong").textContent,
+        view.container.querySelector(".run-stage .run-process-heading strong")
+          .textContent,
         names.length ? groupLabel(names, locale) : expected,
       );
       view.rerender(
@@ -10488,11 +10532,31 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
 
 test("a committed Skill mutation is not reported as failed when the follow-up refresh fails", async (ctx) => {
   let uninstalls = 0;
+  let assets = [];
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,
     1440,
     {},
     {
+      readSkillScope: async (_generation, _epoch, reader, target) =>
+        target
+          ? {
+              available: true,
+              catalog: {
+                availability: "ready",
+                redacted: false,
+                revision: "review",
+                selectionRevision: "1",
+                skills: [],
+                issues: [],
+              },
+              sourceDiscovery: null,
+              management:
+                reader === "management"
+                  ? { ...snapshot.skillManagement, assets }
+                  : null,
+            }
+          : null,
       skillDetail: async () => ({ available: false }),
       uninstallSkill: async () => {
         uninstalls++;
@@ -10512,7 +10576,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     fireEvent.click(sidebarToggle);
   await findRecentTaskButton(/First task/);
   snapshot.skillManagement.availability = "ready";
-  snapshot.skillManagement.assets = [
+  assets = [
     {
       installId: "aabbccdd",
       sourceKind: "local_package",
@@ -10938,6 +11002,180 @@ test("a reply shows each of its files once, before what supplements it, and repe
 function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
+
+async function replyImageGesture(ctx) {
+  const { previews } = await renderAppFixture(ctx, 1440, {
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          {
+            id: "generated-image",
+            title: "",
+            displayPath: "generated-images/scene.png",
+            generatedImage: true,
+            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+          },
+        ],
+      }),
+    ],
+  });
+  await selectRecentTask(/First task/);
+  const reply = await screen.findByRole("button", {
+    name: "Preview generated-images/scene.png",
+  });
+  const panel = document.querySelector(".app-window");
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  return {
+    reply,
+    panel,
+    previews,
+    requests: () =>
+      previews.filter((request) => request.options.priority === "interactive"),
+    tick: (ms) => act(() => ctx.mock.timers.tick(ms)),
+    click: (detail, target = reply) =>
+      fireEvent.click(target, { detail, clientX: 768, clientY: 347 }),
+  };
+}
+
+test("reply image single click opens the panel only after 300 ms", async (ctx) => {
+  const { click, tick, panel, requests } = await replyImageGesture(ctx);
+  click(1);
+  tick(299);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  assert.equal(requests().length, 0);
+  tick(1);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
+  assert.equal(requests().length, 1);
+  assert.equal(screen.queryByRole("dialog"), null);
+});
+
+for (const initiallyOpen of [false, true]) {
+  test(`reply image fast double click leaves the ${initiallyOpen ? "open" : "closed"} panel untouched and owns its original`, async (ctx) => {
+    const { reply, click, tick, panel, requests } =
+      await replyImageGesture(ctx);
+    if (initiallyOpen)
+      fireEvent.click(
+        document.querySelector('button[aria-controls="task-panel"]'),
+      );
+    const selectedTab = () =>
+      document.querySelector('#task-panel [role="tab"][aria-selected="true"]');
+    const previous = selectedTab();
+    click(1);
+    tick(200);
+    click(2);
+    tick(300);
+    const dialog = screen.getByRole("dialog", { name: "scene.png" });
+    assert.ok(within(dialog).getByText("Loading preview…"));
+    assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
+    assert.equal(selectedTab(), previous);
+    assert.equal(
+      document.querySelector("#task-panel .task-panel-resource-view"),
+      null,
+    );
+    assert.equal(requests().length, 1);
+    const original = requests()[0];
+    assert.equal(original.target.fileReferenceId, "generated-image");
+    const image = previewImageFixture(generatedPng);
+    const release = ctx.mock.fn();
+    await act(async () =>
+      original.resolve({
+        state: "ready",
+        image,
+        content: "",
+        truncated: false,
+        redacted: false,
+        release,
+      }),
+    );
+    assert.equal(
+      within(dialog).getByRole("img", { name: "scene.png" }).src,
+      image.src,
+    );
+    if (initiallyOpen) {
+      await act(async () => image.dispose());
+      assert.equal(within(dialog).queryByRole("img"), null);
+      assert.ok(within(dialog).getByText("File preview failed"));
+    }
+    ctx.mock.timers.reset();
+    await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+    await userEvent.setup({ document }).keyboard("{Escape}");
+    await waitFor(() => assert.equal(document.activeElement, reply));
+    assert.equal(screen.queryByRole("dialog"), null);
+    assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
+    assert.equal(original.options.signal.aborted, true);
+    assert.equal(release.mock.callCount(), 1);
+    assert.equal(requests().length, 1);
+  });
+}
+
+test("reply image viewer shows the Host size limit even when the thumbnail falls back to a card", async (ctx) => {
+  const { click, previews, requests, panel } = await replyImageGesture(ctx);
+  click(1);
+  click(2);
+  const limited = {
+    state: "unsupported",
+    reason: "image_limit",
+    content: "",
+    truncated: false,
+    redacted: false,
+  };
+  await act(async () => {
+    previews
+      .find((request) => request.options.priority === "prefetch")
+      .resolve(limited);
+    requests()[0].resolve(limited);
+  });
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
+  assert.equal(within(dialog).queryByRole("img"), null);
+  assert.match(dialog.textContent, /too large|limit/i);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("reply image slow double click after reflow leaves the panel open and reads a separate original", async (ctx) => {
+  const { reply, click, tick, panel, requests } = await replyImageGesture(ctx);
+  click(1);
+  tick(350);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(requests().length, 1);
+  click(2, reply.closest(".reply-media"));
+  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+  assert.equal(requests().length, 2);
+  assert.deepEqual(requests()[0].target, requests()[1].target);
+  ctx.mock.timers.reset();
+  await userEvent.setup({ document }).keyboard("{Escape}");
+  await waitFor(() => assert.equal(document.activeElement, reply));
+  assert.equal(requests()[0].options.signal.aborted, false);
+  assert.equal(requests()[1].options.signal.aborted, true);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  const release = ctx.mock.fn();
+  await act(async () =>
+    requests()[1].resolve({
+      state: "ready",
+      image: previewImageFixture(generatedPng),
+      content: "",
+      truncated: false,
+      redacted: false,
+      release,
+    }),
+  );
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test("Enter on a reply image opens the panel without advancing the clock", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx);
+  reply.focus();
+  const enter = userEvent.setup({ document, delay: null }).keyboard("{Enter}");
+  // Flush Testing Library's zero-delay async wrapper without advancing time.
+  await new Promise((resolve) => setImmediate(resolve));
+  ctx.mock.timers.tick(0);
+  await enter;
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(requests().length, 1);
+  assert.equal(screen.queryByRole("dialog"), null);
+});
 
 test("generated image loads only its reference and opens the existing preview", async () => {
   const calls = [];
@@ -11918,7 +12156,7 @@ test("a tool started after final remains visible after the answer without an ear
       Node.DOCUMENT_POSITION_FOLLOWING,
   );
 });
-test("only the current tool action or quiet thinking stage appears without commentary", () => {
+test("running groups keep their summaries while the last active tool is the current action", () => {
   const groups = [1, 21].map((n) => ({
     ...thoughtGroup,
     firstOrder: String(n),
@@ -11942,10 +12180,18 @@ test("only the current tool action or quiet thinking stage appears without comme
   const view = render(
     taskContentElement(task({ currentRunId: r.id, runs: [r] })),
   );
+  const shown = view.container.querySelectorAll(".run-process-group");
+  assert.equal(shown.length, 2);
+  for (const group of shown) {
+    const header = within(group).getByRole("button", {
+      name: "20 calls · 1 running",
+    });
+    assert.equal(header.getAttribute("aria-expanded"), "false");
+    assert.ok(!group.querySelector(".run-process-tools"));
+  }
   assert.equal(view.container.querySelectorAll(".run-stage").length, 1);
   assert.ok(screen.getByText("Reading active-21"));
   assert.equal(screen.queryByText("Reading active-1"), null);
-  assert.equal(view.container.querySelector(".run-process-group"), null);
   const quiet = runWithProcess([thoughtGroup], {
     phase: "running",
     terminal: null,
@@ -11978,8 +12224,123 @@ test("only the current tool action or quiet thinking stage appears without comme
     view.container.querySelector(".run-stage").textContent,
     "正在思考",
   );
-  assert.equal(view.container.querySelector(".run-process-group"), null);
+  // A thinking-only segment takes no place in the flow.
+  assert.ok(!view.container.querySelector(".run-process-group"));
   assert.equal(screen.queryByText("Considering both options"), null);
+});
+test("a long tool run after commentary keeps its group and action line, then folds behind the answer", () => {
+  const commentary = "I will run the full test suite.";
+  const answer = "All 12 tests passed.";
+  const live = {
+    ...thoughtGroup,
+    afterOutputCount: 1,
+    firstOrder: "1",
+    lastOrder: "2",
+    thinking: 0,
+    tools: { read: 1, bash: 1 },
+    firstTool: { kind: "read", target: "package.json" },
+    runningCount: 1,
+    running: {
+      order: "2",
+      kind: "bash",
+      target: "npm test",
+      startedAtMs: null,
+    },
+  };
+  const finished = { ...live, runningCount: 0, running: null };
+  const output = {
+    commentary: [commentary],
+    response: "",
+    responseKind: null,
+    provisional: "",
+    redacted: false,
+    provisionalRedacted: false,
+  };
+  let reads = 0;
+  const element = (r, revision) =>
+    taskContentElement(
+      task({ currentRunId: r.id, currentRunPhase: r.phase, runs: [r] }),
+      revision,
+      {
+        runToolsCache: runToolsCacheFor(null),
+        loadRunTools: async () => {
+          reads += 1;
+          throw new Error("A closed group does not read its records");
+        },
+      },
+    );
+  const working = (minute) => {
+    const r = runWithProcess([live], {
+      phase: "running",
+      terminal: null,
+      activity: { kind: "executing_tools", inFlight: "1" },
+      elapsedMs: String(minute * 60000),
+      output,
+    });
+    r.process.revision = String(10 + minute);
+    return r;
+  };
+
+  // Minutes of tool progress after the commentary: every revision shows the
+  // commentary, the group's summary row and, below them, the current action.
+  const view = render(element(working(1), "1"));
+  for (let minute = 1; minute <= 4; minute += 1) {
+    if (minute > 1) view.rerender(element(working(minute), String(minute)));
+    const said = screen.getByText(commentary);
+    const group = view.container.querySelector(".run-process-group");
+    assert.ok(group);
+    assert.equal(group.textContent, "2 calls · 1 running");
+    assert.equal(
+      within(group).getByRole("button").getAttribute("aria-expanded"),
+      "false",
+    );
+    const stage = view.container.querySelector(".run-stage");
+    assert.ok(stage);
+    assert.equal(stage.textContent, "Running npm test");
+    assert.ok(
+      said.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    assert.ok(
+      group.compareDocumentPosition(stage) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  }
+
+  // While the answer streams, the text is the progress: no action line.
+  view.rerender(
+    element(
+      runWithProcess([finished], {
+        phase: "running",
+        terminal: null,
+        activity: { kind: "writing_response" },
+        output: { ...output, provisional: answer },
+      }),
+      "5",
+    ),
+  );
+  assert.ok(screen.getByText(answer));
+  assert.ok(screen.getByText("1 file read · 1 command run"));
+  assert.ok(!view.container.querySelector(".run-stage"));
+
+  // The finished Run folds the commentary and the group behind the answer.
+  view.rerender(
+    element(
+      runWithProcess([finished], {
+        output: { ...output, response: answer, responseKind: "final" },
+      }),
+      "6",
+    ),
+  );
+  assert.ok(!view.container.querySelector(".run-stage"));
+  const fold = screen.getByRole("button", { name: /^Completed/ });
+  assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.ok(!view.container.querySelector(".run-process-group"));
+  assert.equal(screen.queryByText(commentary), null);
+  const reply = screen.getByText(answer);
+  assert.ok(!fold.closest(".run-process-fold").contains(reply));
+  assert.ok(
+    fold.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(reads, 0);
 });
 test("stopped, interrupted and failed runs summarize unfinished tool groups", () => {
   for (const phase of ["stopped", "interrupted", "failed"]) {

@@ -1,6 +1,6 @@
 //! Stateless Product Workspace projection.
-//! View borrows Registry facts plus callback-scoped Task signals, Skill
-//! catalog and credential-aware text writers. It owns no aggregate state or
+//! View borrows Registry facts plus callback-scoped Task signals and
+//! credential-aware text writers. It owns no aggregate state or
 //! external capability.
 
 const std = @import("std");
@@ -29,8 +29,6 @@ pub const Provider = struct {
     signals_fn: *const fn (*const anyopaque, u64) workspace.Signals,
     contains_sensitive_fn: *const fn (*const anyopaque, []const u8) bool,
     write_json_fn: *const fn (*const anyopaque, *std.Io.Writer, []const u8) Error!void,
-    write_catalog_fn: *const fn (*const anyopaque, *std.Io.Writer, u64, u64) Error!void,
-    write_skill_source_discovery_fn: *const fn (*const anyopaque, *std.Io.Writer, u64, u64) Error!void,
 
     fn signals(self: Provider, workspace_id: u64) workspace.Signals {
         return self.signals_fn(self.context, workspace_id);
@@ -42,20 +40,6 @@ pub const Provider = struct {
 
     fn writeJson(self: Provider, writer: *std.Io.Writer, value: []const u8) Error!void {
         return self.write_json_fn(self.context, writer, value);
-    }
-
-    fn writeCatalog(
-        self: Provider,
-        writer: *std.Io.Writer,
-        workspace_id: u64,
-        workspace_epoch: u64,
-    ) Error!void {
-        return self.write_catalog_fn(
-            self.context,
-            writer,
-            workspace_id,
-            workspace_epoch,
-        );
     }
 };
 
@@ -102,6 +86,19 @@ pub fn writeProjectionList(
     runtime: *const workspace.Runtime,
     provider: Provider,
 ) Error!void {
+    return writeList(writer, runtime, provider);
+}
+
+/// Charge the encoded identity and projected text of each visible row plus room
+/// for its mutable fields. Subsequent task or directory changes need no admission.
+pub fn registrationBytes(runtime: *const workspace.Runtime) Error!usize {
+    var buffer: [512]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&buffer);
+    try writeList(&counter.writer, runtime, null);
+    return @intCast(counter.fullCount());
+}
+
+fn writeList(writer: *std.Io.Writer, runtime: *const workspace.Runtime, provider: ?Provider) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
     var count: usize = 0;
     for (0..runtime.slotCount()) |index| {
@@ -116,23 +113,38 @@ pub fn writeProjectionList(
 
 fn writeObject(
     writer: *std.Io.Writer,
-    fact: workspace.Facts,
-    provider: Provider,
+    current: workspace.Facts,
+    provider: ?Provider,
 ) Error!void {
-    const signals = provider.signals(fact.id);
+    var fact = current;
+    var signals: workspace.Signals = undefined;
+    var redacted = false;
+    if (provider) |live| {
+        signals = live.signals(fact.id);
+        redacted = fact.projection_redacted or live.containsSensitive(fact.display_name) or live.containsSensitive(fact.projected_root);
+    } else {
+        fact.epoch = std.math.maxInt(u64);
+        fact.recent_order = std.math.maxInt(u64);
+        fact.project_entry = false; // Longer JSON boolean.
+        fact.authorization = comptime longestTag(workspace.Authorization);
+        fact.last_removal_failure = comptime longestTag(workspace.RemovalFailure);
+        signals = .{
+            .running = std.math.maxInt(u32),
+            .attention = std.math.maxInt(u32),
+            .failed_or_interrupted = std.math.maxInt(u32),
+        };
+    }
     writer.print("{{\"id\":\"{d}\",\"epoch\":\"{d}\",\"kind\":\"{s}\",\"displayName\":", .{
         fact.id,
         fact.epoch,
         @tagName(fact.kind),
     }) catch return error.SnapshotTooLarge;
-    try provider.writeJson(writer, fact.display_name);
+    try writeText(provider, writer, fact.display_name);
     writer.writeAll(",\"canonicalRoot\":") catch return error.SnapshotTooLarge;
-    try provider.writeJson(writer, fact.projected_root);
+    try writeText(provider, writer, fact.projected_root);
     writer.print(",\"projectEntry\":{},\"redacted\":{},\"authorization\":\"{s}\",\"lastRemovalFailure\":", .{
         fact.project_entry,
-        fact.projection_redacted or
-            provider.containsSensitive(fact.display_name) or
-            provider.containsSensitive(fact.projected_root),
+        redacted,
         @tagName(fact.authorization),
     }) catch return error.SnapshotTooLarge;
     if (fact.last_removal_failure == .none)
@@ -140,14 +152,25 @@ fn writeObject(
     else
         writer.print("\"{s}\"", .{@tagName(fact.last_removal_failure)}) catch
             return error.SnapshotTooLarge;
-    writer.writeAll(",\"skillCatalog\":") catch return error.SnapshotTooLarge;
-    try provider.writeCatalog(writer, fact.id, fact.epoch);
-    writer.writeAll(",\"skillSourceDiscovery\":") catch return error.SnapshotTooLarge;
-    try provider.write_skill_source_discovery_fn(provider.context, writer, fact.id, fact.epoch);
     writer.print(",\"recentOrder\":\"{d}\",\"signals\":{{\"running\":{},\"attention\":{},\"failedOrInterrupted\":{}}}}}", .{
         fact.recent_order,
         signals.running,
         signals.attention,
         signals.failed_or_interrupted,
     }) catch return error.SnapshotTooLarge;
+}
+
+fn longestTag(comptime E: type) E {
+    const tags = std.enums.values(E);
+    var longest = tags[0];
+    for (tags) |tag| if (@tagName(tag).len > @tagName(longest).len) {
+        longest = tag;
+    };
+    return longest;
+}
+
+fn writeText(provider: ?Provider, writer: *std.Io.Writer, value: []const u8) Error!void {
+    if (provider) |live| return live.writeJson(writer, value);
+    // Credential masking only shortens the stored text and its JSON escapes.
+    std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
 }

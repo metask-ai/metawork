@@ -193,7 +193,13 @@ export function AccountIdentity({
                 }}
               >
                 <Icon name="download" />
-                <span>{t("updates.badge")}</span>
+                <span>
+                  {t(
+                    updates.installState === "ready"
+                      ? "updates.restart_to_install"
+                      : "updates.badge",
+                  )}
+                </span>
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Positioner side="right">

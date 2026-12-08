@@ -2050,7 +2050,7 @@ test("Product Workspace owns the bounded registry without owning the shared comm
   assert.match(workspaceView, /context: \*const anyopaque/);
   assert.match(workspaceView, /pub fn copyProjections/);
   assert.match(workspaceView, /pub fn writeProjectionList/);
-  assert.match(workspaceView, /skillCatalog/);
+  assert.doesNotMatch(workspaceView, /skillCatalog|skillSourceDiscovery/);
   assert.doesNotMatch(
     workspaceView,
     /@import\("(?:metawork_product_control|metawork_product_task|metawork_product_skill|metawork_product_mcp|metawork_product_schedule|metawork_agent|metawork_app|metawork_bridge|metawork_account)"\)|std\.Thread|FileStore|Executor|\*Runtime|\*Control/,
@@ -2079,7 +2079,7 @@ test("Product Workspace owns the bounded registry without owning the shared comm
   assert.match(control, /workspace\.taskRunAuthority/);
   assert.match(control, /workspace\.recoveryAuthority/);
   assert.match(control, /workspace\.filePreviewAuthorized/);
-  assert.match(control, /workspace\.availableManualBindingAt/);
+  assert.match(control, /workspace\.facts\(project\.workspace_id\)/);
   assert.match(control, /product_workspace\.copyProjections/);
   assert.match(control, /product_workspace\.writeProjectionList/);
   assert.doesNotMatch(
@@ -2431,14 +2431,14 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   assert.match(view, /@import\("product_skill_state"\)/);
   assert.doesNotMatch(view, /@import\("metawork_agent"\)/);
   assert.match(view, /pub const TextProjection = struct/);
-  assert.match(view, /pub const WorkspaceCatalogs = struct/);
+  assert.match(view, /workspace_catalog: \?ScopedCatalog/);
   assert.match(view, /pub fn writeCatalogProjection/);
   assert.match(view, /pub fn writeManagementProjection/);
   assert.doesNotMatch(
     view,
     /Workbench|WorkspaceView|TaskView|product_control_executor|std\.Thread|CatalogJob|Agent Runtime|Session|FileStore|credential|bumpRevision|projection_bytes/,
   );
-  assert.match(projection, /fn skillWorkspaceCatalog/);
+  assert.match(projection, /fn readSkillScope/);
   assert.doesNotMatch(projection, /fn skillManagementInput|\.skill\.state/);
   assert.doesNotMatch(
     projection,
@@ -4007,9 +4007,11 @@ test("Application arbitrates single-instance ownership before business owners", 
     /pub fn activateMainWindow\([\s\S]*?window\.showMainWindow\(runtime_value\);/u,
   );
 
-  const explicitQuit = app.match(
-    /if \(result == \.quit_requested\) \{[\s\S]*?\n\s*\}/u,
-  )?.[0];
+  assert.match(
+    app,
+    /if \(result == \.quit_requested\) try self\.quitFromWindow\(\);/u,
+  );
+  const explicitQuit = app.match(/fn quitFromWindow\([\s\S]*?\n    \}/u)?.[0];
   assert.ok(explicitQuit, "explicit quit lifecycle must remain explicit");
   assert.ok(explicitQuit.indexOf("coordinator.stopIngress();") >= 0);
   assert.ok(explicitQuit.indexOf("platform.requestExplicitQuit();") >= 0);

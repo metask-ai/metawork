@@ -441,7 +441,7 @@ test("legacy images follow Run text and precede details and old or new continuat
         response: "ANSWER1",
         responseKind: "final",
       }),
-      additionalInputs: [input("1", 1)],
+      additionalInputs: [{ ...input("1", 1), state: "adopted" }],
       media: pictures,
     });
     const next = projectedRun("8", {
@@ -476,6 +476,112 @@ test("legacy images follow Run text and precede details and old or new continuat
   }
 });
 
+function processSegment(order, anchor) {
+  return {
+    firstOrder: order,
+    lastOrder: order,
+    afterOutputCount: anchor,
+    tools: { read: 1 },
+    firstTool: { kind: "read", target: null },
+    failed: 0,
+    unfinished: 0,
+    thinking: 0,
+    thinkingElapsedMs: "0",
+    running: null,
+    runningCount: 0,
+  };
+}
+function workedRun(extra = {}) {
+  const value = projectedRun("7", {
+    output: output({
+      commentary: ["Checking", "Working"],
+      response: "Answer",
+      responseKind: "final",
+    }),
+    ...extra,
+  });
+  value.process.segments = [processSegment("1", 1), processSegment("3", 2)];
+  return value;
+}
+
+test("a message queued while a Run worked reads after that Run's answer", () => {
+  // Sent before the answer had text, with an attachment, so it waited and
+  // became the next Run's root instead of joining this one.
+  const next = projectedRun("8", {
+    submission: {
+      operationId: "queued",
+      anchorRunId: "7",
+      afterOutputCount: 1,
+      presentationOrder: "4",
+      receivedAtUnixMs: null,
+    },
+  });
+  const plan = deriveTaskReadingPlan({
+    runs: [workedRun(), next],
+    inputSubmissions: [],
+  });
+  assert.deepEqual(
+    plan.runs[0].flow.map((entry) => entry.kind),
+    ["fold", "assistant", "supplement", "submission"],
+  );
+  assert.equal(plan.runs[0].flow[1].parts.at(-1).content, "Answer");
+  assert.equal(plan.runs[1].showRoot, false);
+});
+
+test("a follow-up moved to a new Run reads after the previous answer", () => {
+  const moved = {
+    ...positionedInput("1", 2, "4"),
+    sequence: 1,
+    state: "transferred",
+    transferredToRunId: "8",
+  };
+  const plan = deriveTaskReadingPlan({
+    runs: [
+      workedRun({ additionalInputs: [moved] }),
+      projectedRun("8", {
+        submission: moved.submission,
+        output: output({ response: "Short answer", responseKind: "final" }),
+      }),
+    ],
+    inputSubmissions: [],
+  });
+  assert.deepEqual(
+    plan.runs[0].flow.map((entry) => entry.kind),
+    ["fold", "assistant", "supplement", "input"],
+  );
+});
+
+test("an interjection the Run took in stays where it happened", () => {
+  const adopted = { ...positionedInput("1", 1, "2"), state: "adopted" };
+  const { flow } = deriveTaskReadingPlan({
+    runs: [workedRun({ additionalInputs: [adopted] })],
+    inputSubmissions: [],
+  }).runs[0];
+  assert.deepEqual(
+    flow.map((entry) => entry.kind),
+    ["input", "fold", "assistant", "supplement"],
+  );
+});
+
+test("folded commentary has its own identity, so only the answer carries the reply footer", () => {
+  const solo = projectedRun("9", {
+    output: output({
+      commentary: ["Long summary"],
+      response: "Short",
+      responseKind: "final",
+    }),
+  });
+  solo.process.segments = [];
+  const { flow } = deriveTaskReadingPlan({
+    runs: [solo],
+    inputSubmissions: [],
+  }).runs[0];
+  const fold = flow.find((entry) => entry.kind === "fold");
+  const answer = flow.find((entry) => entry.kind === "assistant");
+  assert.ok(fold && answer);
+  assert.notEqual(fold.entries[0].identity, answer.identity);
+});
+
 test("legacy image-only Runs place the image and details before trailing input", () => {
   const plan = deriveTaskReadingPlan({
     inputSubmissions: [],
@@ -501,7 +607,7 @@ test("a user interjection stays visible before the single completed fold", () =>
       response: "Ready",
       responseKind: "final",
     }),
-    additionalInputs: [positionedInput("1", 1, "2")],
+    additionalInputs: [{ ...positionedInput("1", 1, "2"), state: "adopted" }],
   });
   const segment = (order, anchor) => ({
     firstOrder: order,

@@ -1038,7 +1038,7 @@ test "GenerateImage fixture initializer uses the same fixed tool as product init
     }
     try std.testing.expect(fake_core.image_tool_seen);
     const session = try openSession(runtime);
-    try std.testing.expectEqual(@as(usize, 15), fake_core.last_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 16), fake_core.last_allowed_tool_count);
     try std.testing.expectEqualStrings("GenerateImage", std.mem.sliceTo(&fake_core.last_allowed_tool_names[10], 0));
     const run_id = try session.prepareRun(.{ .text = "ordinary text remains available" });
     var run = try session.beginRun(run_id);
@@ -2252,21 +2252,24 @@ test "malformed compact result poisons Session and queued compact can be cancell
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    const session = try openSession(runtime);
-    const cancelled_id = try session.prepareCompact();
-    try session.cancelPreparedCompact(cancelled_id);
-    try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
-    fake_core.makeNextCompactResultMalformed();
-    const operation_id = try session.prepareCompact();
-    var terminal = try session.executePreparedCompact(operation_id);
-    defer terminal.deinit();
-    try std.testing.expectEqual(
-        @as(?lifecycle.TerminalFailure, .dependency_contract),
-        terminal.failure,
-    );
-    try std.testing.expectEqual(lifecycle.SessionDisposition.poisoned, terminal.session_disposition_at_completion);
-    try std.testing.expectEqual(lifecycle.SessionState.poisoned, session.snapshot().state);
-    try closeSession(session, .session_close);
+    inline for (.{ .size, .threshold, .transcript }) |field| {
+        const session = try openSession(runtime);
+        const cancelled_id = try session.prepareCompact();
+        try session.cancelPreparedCompact(cancelled_id);
+        try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
+        fake_core.makeNextCompactResultMalformed(field);
+        const operation_id = try session.prepareCompact();
+        var terminal = try session.executePreparedCompact(operation_id);
+        defer terminal.deinit();
+        try std.testing.expectEqual(
+            @as(?lifecycle.TerminalFailure, .dependency_contract),
+            terminal.failure,
+        );
+        try std.testing.expectEqual(lifecycle.SessionDisposition.poisoned, terminal.session_disposition_at_completion);
+        try std.testing.expectEqual(lifecycle.SessionState.poisoned, session.snapshot().state);
+        try closeSession(session, .session_close);
+        try runtime.releaseClosedSession(session);
+    }
 }
 
 test "Runtime rejects missing required ABI tables and entries" {
@@ -2335,6 +2338,26 @@ test "Runtime rejects missing required ABI tables and entries" {
             &api,
             .{ .max_sessions = 1 },
         ));
+    }
+    inline for (.{
+        .{ "session_control", .{ "set_reasoning_effort", "set_route", "set_additional_directories", "poll_events", "append_input" } },
+        .{ "team", .{"take_spawn"} },
+        .{ "mcp", .{"connect_configured"} },
+        .{ "transcript", .{ "delete_session", "export_session" } },
+        .{ "jobs", .{ "list_tasks", "stop_all" } },
+    }) |group| {
+        inline for (group[1]) |entry| {
+            var table = @field(fake_api, group[0]).?.*;
+            @field(table, entry) = null;
+            api = fake_api;
+            @field(api, group[0]) = &table;
+            try std.testing.expectError(error.UnsupportedAbi, lifecycle.Runtime.initWithApi(
+                std.testing.io,
+                std.testing.allocator,
+                &api,
+                .{ .max_sessions = 1 },
+            ));
+        }
     }
     session_api = fake_api.session.?.*;
     session_api.run_input = null;
@@ -3709,7 +3732,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "DeliverFile", "InstallMcpServer", "GenerateVideo", "ViewImage",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "DeliverFile", "InstallMcpServer", "GenerateVideo", "ViewImage", "ReadOffice",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {
@@ -4457,6 +4480,8 @@ test "UI request validates identity and close wakes a suspended callback" {
     try std.testing.expectEqual(std.meta.Tag(sdk.UiRequest).permission, std.meta.activeTag(decoded.value));
     try std.testing.expectError(error.StaleUiResponse, answered.respondPermission(run_id + 1, request_id, .allow_once));
     try std.testing.expectError(error.StaleUiResponse, answered.respondPermission(run_id, request_id + 1, .allow_once));
+    try std.testing.expectError(error.InvalidUiResponse, answered.respondPermission(run_id, request_id, .allow_tool));
+    try std.testing.expectError(error.InvalidUiResponse, answered.respondPermission(run_id, request_id, .deny_tool));
     try answered.respondPermission(run_id, request_id, .allow_session);
     try std.testing.expectError(error.StaleUiResponse, answered.respondPermission(run_id, request_id, .allow_once));
     fake_core.releaseControlled();
@@ -5004,6 +5029,7 @@ test "status is validated before RunResult and invalid results poison the Sessio
         .{ .plan = .unknown_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = 42 },
         .{ .plan = .budget_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = wire.STOP_BUDGET },
         .{ .plan = .backgrounded_stop_result, .expected_status = wire.STATUS_OK, .expected_stop = wire.STOP_BACKGROUNDED },
+        .{ .plan = .unexpected_transcript_write, .expected_status = wire.STATUS_OK, .expected_stop = null },
         .{ .plan = .invalid_result_layout, .expected_status = wire.STATUS_OK, .expected_stop = null },
         .{ .plan = .invalid_checkpoint_outcome, .expected_status = wire.STATUS_OK, .expected_stop = null },
         .{ .plan = .invalid_result_flags, .expected_status = wire.STATUS_OK, .expected_stop = null },

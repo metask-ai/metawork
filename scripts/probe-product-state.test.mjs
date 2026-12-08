@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { readProbeProductState } from "./probe-product-state.mjs";
+import {
+  readProbeProductState,
+  readProbeSkillScope,
+} from "./probe-product-state.mjs";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 const fixture = JSON.parse(
   readFileSync(
@@ -92,6 +95,28 @@ function host(state, { toolPageSize = 64, toolRevision = () => "1" } = {}) {
     },
   };
 }
+test("desktop Skill probes switch scopes without replacing the live composer subscription", async () => {
+  const workspace = fixture.workspaces[0];
+  const state = { securityEpoch: "1", workspaces: [workspace] };
+  const reads = [];
+  const invoke = async (command, payload) => {
+    assert.equal(command, "metawork.skills.readScope");
+    reads.push([payload.reader, payload.scope, payload.workspaceId]);
+    return {
+      available: true,
+      catalog: fixture.tasks[0].skillCatalog,
+      sourceDiscovery: null,
+      management: { ...fixture.skillManagement, assets: [] },
+    };
+  };
+  await readProbeSkillScope(invoke, "1", state, null);
+  await readProbeSkillScope(invoke, "1", state, workspace.id);
+  assert.deepEqual(reads, [
+    ["management", "personal", null],
+    ["management", "workspace", workspace.id],
+  ]);
+});
+
 test("desktop verification uses bounded scopes and current strict decoding", async () => {
   const state = structuredClone(fixture);
   const second = structuredClone(state.tasks[0]);

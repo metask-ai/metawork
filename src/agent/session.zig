@@ -102,6 +102,7 @@ pub const McpInstallationInput = mcp_install.Input;
 pub const McpInstallationRequest = mcp_install.OwnedRequest;
 pub const McpInstallationResult = mcp_install.Result;
 pub const max_mcp_installation_bytes = mcp_install.max_bytes;
+pub const read_office = contract.read_office;
 pub const view_image = @import("agent_contract").view_image;
 pub const FileDeliveryInput = deliver_file.Input;
 pub const FileDeliveryInspection = deliver_file.Inspection;
@@ -525,6 +526,8 @@ pub const Session = struct {
     image_receipts: [image_generation.production_limits.sends_per_run]?image_generation.Receipt = @splat(null),
     matched_image_receipts: [image_generation.production_limits.sends_per_run]?[tool_route_digest_bytes]u8 = @splat(null),
     image_calls: [image_generation.max_active_calls]?*image_generation.Call = @splat(null),
+    run_office: ?read_office.Input = null,
+    office_calls: [2]?*std.atomic.Value(bool) = @splat(null),
     run_vision: ?view_image.Input = null,
     vision_usage: view_image.Usage = .{},
     vision_calls: [2]?*contract.CompletionCancellation = @splat(null),
@@ -652,7 +655,7 @@ pub const Session = struct {
             };
         };
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, null, null, null, null);
+        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null);
     }
 
     /// Freeze the Host-resolved tool inputs with the Run. A null input
@@ -669,6 +672,10 @@ pub const Session = struct {
     }
 
     pub fn prepareRunWithVision(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
+        return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
+    }
+
+    pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
         if (video_input) |video| video.validate() catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
@@ -676,10 +683,10 @@ pub const Session = struct {
             .transport = value.transport,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision);
+        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -734,6 +741,7 @@ pub const Session = struct {
         self.image_sends = 0;
         @memset(&self.image_receipts, null);
         @memset(&self.matched_image_receipts, null);
+        self.run_office = office;
         self.run_vision = vision;
         self.vision_usage = .{};
         self.run_delivery = delivery;
@@ -955,6 +963,10 @@ pub const Session = struct {
                 self.dependency_contract_failure = true;
             } else if (status == .ok) {
                 if (result.struct_size != @sizeOf(wire.CompactResultV1) or
+                    result.window_tokens == 0 or result.window_tokens > std.math.maxInt(u32) or
+                    result.manual_compact_threshold != result.window_tokens / 2 or
+                    result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or
+                    result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE or
                     !allZero(&result.reserved))
                 {
                     self.dependency_contract_failure = true;
@@ -1813,6 +1825,7 @@ pub const Session = struct {
             else => return error.InvalidUiResponse,
         };
         const rule_id = switch (choice) {
+            .allow_tool, .deny_tool => return error.InvalidUiResponse,
             .allow_once, .deny_once => null,
             .allow_session, .deny_session => session_rule: {
                 const candidate = permission_request.candidate orelse
@@ -2330,8 +2343,10 @@ pub const Session = struct {
                 self.first_host_failure == null and self.controlled_callback_close == null)
                 setTerminationSignalLocked(self, .{ .callback_failure = .event });
 
-            // Counts are defined on every known status, including failed Runs.
-            if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count)) {
+            // Admission counts and transcript results are defined even on failed Runs.
+            if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count) or
+                result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE)
+            {
                 self.dependency_contract_failure = true;
                 failure = .dependency_contract;
                 self.state = .poisoned;
@@ -2765,6 +2780,7 @@ pub const Session = struct {
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         if (self.run_image) |*image| image.deinit(self.agent_runtime.allocator);
         self.run_image = null;
+        self.run_office = null;
         self.run_vision = null;
         self.run_delivery = null;
         self.run_mcp_installation = null;
@@ -2823,11 +2839,18 @@ pub const Session = struct {
             image_generation.Failure, image_generation.OutputFailure.Code => generate_image.name,
             generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
+            read_office.Failure => read_office.name,
             deliver_file.Failure => deliver_file.name,
             std.meta.Tag(mcp_install.Result) => mcp_install.name,
             else => @compileError("unclassified host tool failure"),
         };
         const origin: log.Origin = switch (T) {
+            read_office.Failure => switch (reason) {
+                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .invalid_cursor, .cancelled => .user,
+                .source_changed, .read_failed => .environment,
+                .unavailable => .unknown,
+                .capacity => .internal,
+            },
             image_generation.Failure => switch (reason) {
                 .invalid_arguments, .cancelled => .user,
                 .capacity => .internal,
@@ -3158,6 +3181,47 @@ pub const Session = struct {
     const DeliveryResultHeader = struct { allocation_len: usize };
     const delivery_capacity_result = "{\"status\":\"capacity\"}";
 
+    pub fn executeOffice(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        const result = out orelse return wire.HOST_FATAL;
+        result.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
+        const bytes = switch (outcome) {
+            .page => |page| page,
+            .failed => |reason| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = reason }, .{}) catch return wire.HOST_FATAL,
+        };
+        result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
+        return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
+    }
+
+    fn performOffice(self: *Session, raw: []const u8) read_office.Outcome {
+        if (raw.len > 32 * 1024) return .{ .failed = .invalid_arguments };
+        const allocator = self.agent_runtime.allocator;
+        const args = std.json.parseFromSlice(read_office.Arguments, allocator, raw, .{}) catch return .{ .failed = .invalid_arguments };
+        defer args.deinit();
+        if (!args.value.valid()) return .{ .failed = .invalid_arguments };
+        self.lock();
+        defer self.unlock();
+        if (self.state == .closed or self.state == .closing or self.termination_signal != null) return .{ .failed = .cancelled };
+        const input = self.run_office orelse return .{ .failed = .unavailable };
+        const slot = for (&self.office_calls) |*call| {
+            if (call.* == null) break call;
+        } else return .{ .failed = .capacity };
+        var cancel: std.atomic.Value(bool) = .init(false);
+        slot.* = &cancel;
+        self.unlock();
+        const result = input.read_fn(input.context, allocator, args.value, &cancel);
+        self.lock();
+        slot.* = null;
+        if (cancel.load(.acquire)) {
+            if (result == .page) allocator.free(result.page);
+            return .{ .failed = .cancelled };
+        }
+        return result;
+    }
+
     pub fn executeVision(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
@@ -3209,7 +3273,7 @@ pub const Session = struct {
         return if (cancel.isRequested()) .{ .failed = .cancelled } else outcome;
     }
 
-    pub fn releaseVisionResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+    pub fn releaseReadResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result = out orelse return;
         if (result.ptr) |ptr| runtime.allocator.free(ptr[0..result.len]);
@@ -3630,6 +3694,7 @@ pub const Session = struct {
             self.recordTerminationSignal(.{ .event_pump_failure = switch (err) {
                 error.EventTooLarge => .event_too_large,
                 error.InvalidIdentity,
+                error.DisabledEvent,
                 error.InvalidLimits,
                 => .invalid_event,
                 error.GlobalCapacity,
@@ -3976,6 +4041,7 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     recordHostFailureLocked(self, signal);
     if (self.termination_signal == null) self.termination_signal = signal;
     for (self.image_calls) |call| if (call) |active| active.cancellation.request();
+    for (self.office_calls) |call| if (call) |active| active.store(true, .release);
     for (self.vision_calls) |call| if (call) |active| active.request();
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     if (self.video_cancellation) |active| active.request();
