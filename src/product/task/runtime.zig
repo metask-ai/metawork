@@ -493,17 +493,17 @@ pub const EventDrainStatus = struct {
     }
 };
 
-pub const VisionPreparation = struct {
+pub const FileReaderPreparation = struct {
     pub const Task = task_state.Task;
     pub const Execution = owned_task_execution.OwnedTaskExecution;
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedVision,
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const OperationEffects = struct {
-    vision: ?VisionPreparation = null,
+    file_readers: ?FileReaderPreparation = null,
     /// Main-thread borrowed view used only while accepting a Skill selection.
     input_catalog: ?product_skill.catalog.CatalogProjection = null,
     /// Catalog-recompiled queued input, borrowed only by prepareRun.
@@ -3831,9 +3831,9 @@ pub const Runtime = struct {
         errdefer if (rewound) if (task.runtime.attached()) |attached| {
             attached.health = .session_poisoned;
         };
-        var vision = if (effects.vision) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
-        defer if (vision) |*value| value.deinit();
-        const run_id = try access.prepareRunWithVision(agent_input, image, delivery, mcp_installation, video, if (vision) |value| value.input else null);
+        var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
+        defer if (readers) |*value| value.deinit();
+        const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
         var prepared = true;
         errdefer if (prepared)
             task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -3843,8 +3843,8 @@ pub const Runtime = struct {
         var record_owned = true;
         errdefer if (record_owned) discardRun(self, task, slot, effects.release);
         const run_record = &task.durable.runs[slot].?;
-        run_record.vision = vision;
-        vision = null;
+        run_record.file_readers = readers;
+        readers = null;
         run_record.id = run_id;
         run_record.instructions = instructions_used;
         run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
@@ -10573,9 +10573,9 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         video.deinit();
         run.video_execution = null;
     }
-    if (run.vision) |*v| {
+    if (run.file_readers) |*v| {
         v.deinit();
-        run.vision = null;
+        run.file_readers = null;
     }
     if (run.file_delivery) |*delivery| {
         delivery.deinit();
@@ -11328,7 +11328,7 @@ fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.prepared_input = null;
     clean.image_execution = null;
     clean.video_execution = null;
-    clean.vision = null;
+    clean.file_readers = null;
     clean.file_delivery = null;
     clean.mcp_installation = null;
     return clean;

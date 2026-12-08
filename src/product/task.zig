@@ -52,8 +52,8 @@ pub const MediaCredentialGeneration = state.MediaCredentialGeneration;
 pub const MediaCredentials = state.MediaCredentials;
 /// Why Product stops a Run or a compaction.
 pub const PendingInterruption = state.PendingInterruption;
-pub const OwnedVision = state.OwnedVision;
-pub const VisionPreparation = runtime.VisionPreparation;
+pub const OwnedFileReaders = state.OwnedFileReaders;
+pub const FileReaderPreparation = runtime.FileReaderPreparation;
 pub const OwnedFileDelivery = state.OwnedFileDelivery;
 pub const RunError = runtime.RunError;
 pub const EditError = runtime.EditError;
