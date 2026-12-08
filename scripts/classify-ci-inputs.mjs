@@ -33,14 +33,36 @@ const packagingInputs = new Set([
   "frontend/package.json",
 ]);
 
+const windowsInputs = new Set([
+  "scripts/ci/windows-migration.ps1",
+  "scripts/ci/windows-migration-hooks.nsi",
+  "scripts/ci/install-nsis.ps1",
+  "scripts/package-windows.mjs",
+  "scripts/sign-windows-file.mjs",
+  "src/app/single_instance_coordinator.zig",
+  "src/native_sdk_compat/app_single_instance/windows.zig",
+]);
+
+export function selectsWindowsMigration(file) {
+  return (
+    sharedInputs.has(file) ||
+    windowsInputs.has(file) ||
+    file.startsWith("packaging/windows/") ||
+    file.startsWith("assets/icons/") ||
+    (packagingInputs.has(file) && !file.includes("macos"))
+  );
+}
+
 export function classifyChangedPaths(paths) {
   const native = [];
   const packaging = [];
   for (const file of paths) {
     const shared = sharedInputs.has(file);
-    if (shared || file === "scripts/run-tests.mjs") native.push(file);
+    if (shared || windowsInputs.has(file) || file === "scripts/run-tests.mjs")
+      native.push(file);
     if (
       shared ||
+      windowsInputs.has(file) ||
       packagingInputs.has(file) ||
       file.startsWith("packaging/") ||
       file.startsWith("assets/icons/")
@@ -114,6 +136,8 @@ if (
       "\n" +
       "packaging=" +
       (checks.packaging.length > 0) +
+      "\nmigration=" +
+      paths.some(selectsWindowsMigration) +
       "\n",
   );
 }

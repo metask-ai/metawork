@@ -26,10 +26,17 @@ export const Dialog = {
       {...props}
     />
   ),
-  Popup: ({ className, ...props }: ComponentProps<typeof BaseDialog.Popup>) => (
+  Popup: ({
+    className,
+    fullscreen = false,
+    ...props
+  }: ComponentProps<typeof BaseDialog.Popup> & { fullscreen?: boolean }) => (
     <BaseDialog.Popup
       className={cn(
-        "fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto rounded-[12px] border border-(--ui-border) bg-(--ui-surface-panel) p-6 text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none transition-[scale,opacity] motion-reduce:transition-none data-ending-style:scale-95 data-ending-style:opacity-0 data-starting-style:scale-95 data-starting-style:opacity-0",
+        "fixed z-50 outline-none motion-reduce:transition-none data-ending-style:opacity-0 data-starting-style:opacity-0",
+        fullscreen
+          ? "inset-0 overflow-hidden transition-opacity"
+          : "top-1/2 left-1/2 flex max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto rounded-[12px] border border-(--ui-border) bg-(--ui-surface-panel) p-6 text-(--ui-content-primary) shadow-(--ui-shadow-overlay) transition-[scale,opacity] data-ending-style:scale-95 data-starting-style:scale-95",
         className,
       )}
       {...props}

@@ -34,7 +34,7 @@ pub const project_instructions_id = "host:user-instructions-project";
 
 /// After every kernel section: the user's instructions are the last word on
 /// how to do the work, below everything that says what may be done. The
-/// highest kernel order measured is `metacodes:env` (9000); the probe asserts
+/// highest kernel order measured is `metacodes:skills` (9200); the probe asserts
 /// the rendered position against the real manifest rather than this number.
 /// The project section renders after the global one, which is also the
 /// precedence both headers state.
@@ -245,9 +245,9 @@ test "instruction sections follow every base section and keep the user's text ve
         try std.testing.expectEqual(wire.PROMPT_OP_ADD, section.op_code);
         try std.testing.expectEqual(@as(u32, 0), section.interpolate);
         try std.testing.expectEqualStrings(id, try sdk.borrowedBytes(section.id));
-        // Every kernel order measured is at most 9000, and every host
+        // Every kernel order measured is at most 9200, and every host
         // guidance section sits below the instructions too.
-        try std.testing.expect(section.order > 9000);
+        try std.testing.expect(section.order > 9200);
         for (base_sections) |base| try std.testing.expect(section.order > base.order);
         const text = try sectionText(section);
         try std.testing.expect(std.unicode.utf8ValidateSlice(text));

@@ -235,7 +235,7 @@ fn successful(mode: []const u8, expected: usize) !void {
     }
     var sink: Sink = .{ .dir = tmp.dir };
     const session = try open(runtime, root, &fixture, .full_access);
-    try session.configureImageGenerationForTesting(.{ .endpoint = fixture.endpoint, .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = sink.output() });
+    try session.configureImageGenerationForTesting(.{ .endpoint = fixture.endpoint, .source = "custom_provider:fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = sink.output() });
     try execute(session);
     try std.testing.expectEqual(expected, sink.saved);
     const png = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, options.png_path, std.testing.allocator, .limited(1024));
@@ -252,6 +252,7 @@ fn successful(mode: []const u8, expected: usize) !void {
     try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
     try std.testing.expectEqual(expected, count(trace, "\\\"status\\\":\\\"saved\\\""));
     try std.testing.expectEqual(expected, count(trace, "\"credentialMatched\":true"));
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "\"watermark\":"));
     for (0..expected) |i| {
         var path: [96]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, trace, try std.fmt.bufPrint(&path, "\\\"path\\\":\\\"image-{d}.png\\\"", .{i + 1})) != null);
@@ -1920,6 +1921,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"watermark\":true"));
     try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
     try std.testing.expectEqual(!cancelled, std.mem.indexOf(u8, trace, "\\\"status\\\":\\\"saved\\\"") != null);
     const format: agent.ImageGenerationFormat = if (std.mem.eql(u8, mode, "jpeg")) .jpeg else if (std.mem.eql(u8, mode, "webp")) .webp else .png;

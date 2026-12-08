@@ -111,7 +111,7 @@ node scripts/run-agentcore-restore-probe.mjs
 
 - [发布流程](docs/release.md)：版本标签、正式产物与更新清单发布
 - [macOS 分发](docs/macos-distribution.md)：本地签名、Developer ID、DMG 与公证
-- [Windows 分发](docs/windows-distribution.md)：Inno Setup、Authenticode 与安装验证
+- [Windows 分发](docs/windows-distribution.md)：NSIS、Authenticode 与安装验证
 - [Agent 工作约束](AGENTS.md)：仓库内执行规则和不可绕过的 Gate
 
 ## 许可证

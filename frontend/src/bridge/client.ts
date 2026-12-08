@@ -7,7 +7,12 @@ import {
 } from "./office-component.ts";
 import { MetaWorkError } from "./metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
-import type { SkillImportTarget, SkillImportEffect } from "./contracts.ts";
+import type {
+  SkillReadScope,
+  SkillReader,
+  SkillImportTarget,
+  SkillImportEffect,
+} from "./contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "./wire-codec.ts";
@@ -21,6 +26,7 @@ import {
   type FeedbackResult,
 } from "./feedback.ts";
 import {
+  decodeSkillScope,
   decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
@@ -397,6 +403,11 @@ export class BridgeClient {
       await this.invoke(commands.updatesPrepareInstall, { expectedVersion }),
     );
   }
+  async cancelUpdateInstall(expectedVersion: string) {
+    return decodeUpdateCommandResult(
+      await this.invoke(commands.updatesCancelInstall, { expectedVersion }),
+    );
+  }
   async restartToInstallUpdate(expectedVersion: string) {
     return decodeUpdateCommandResult(
       await this.invoke(commands.updatesRestartToInstall, { expectedVersion }),
@@ -748,13 +759,15 @@ export class BridgeClient {
     }
   }
   /**
-   * One page of a Run's Tool records after `afterOrder`. The response must
-   * answer this connection and request; the caller compares its security epoch.
+   * One page of a Run's Tool records after `afterOrder`, ending at
+   * `throughOrder` when given. The response must answer this connection and
+   * request; the caller compares its security epoch.
    */
   async readRunProcess(
     taskId: string,
     runId: string,
     afterOrder: string,
+    throughOrder?: string,
   ): Promise<RunProcessPage> {
     const connection = this.attachmentConnection;
     if (!connection) throw new Error("Host connection is unavailable");
@@ -770,6 +783,7 @@ export class BridgeClient {
         taskId,
         runId,
         afterOrder,
+        ...(throughOrder === undefined ? {} : { throughOrder }),
       }),
       afterOrder,
     );
@@ -1664,6 +1678,36 @@ export class BridgeClient {
       taskId,
       operationId,
     );
+  }
+  private skillReads: Partial<Record<SkillReader, Promise<unknown>>> = {};
+  readSkillScope(
+    generation: string,
+    securityEpoch: string,
+    reader: SkillReader,
+    scope: SkillReadScope | null,
+  ) {
+    // Release, switch and acquire in renderer order, including across async SDK invocations.
+    const next = (this.skillReads[reader] ?? Promise.resolve()).then(
+      async () => {
+        if (this.attachmentConnection?.generation !== generation) return null;
+        const result = await this.invoke(commands.readSkillScope, {
+          generation,
+          securityEpoch,
+          reader,
+          scope:
+            scope?.kind === "project" ? "workspace" : (scope?.kind ?? "closed"),
+          workspaceId: scope?.kind === "project" ? scope.workspaceId : null,
+          expectedWorkspaceEpoch:
+            scope?.kind === "project" ? scope.workspaceEpoch : null,
+        });
+        return scope ? decodeSkillScope(result, scope, reader) : null;
+      },
+    );
+    this.skillReads[reader] = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
   }
   async refreshWorkspaceSkillCatalog(
     workspaceId: string,

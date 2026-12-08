@@ -94,8 +94,7 @@ const assets = [
 const readyManagement = {
   availability: "ready",
   enablementAvailability: "ready",
-  personalSourceDiscovery: null,
-  assets,
+  assets: assets.filter((asset) => asset.scope.kind === "personal"),
 };
 function render(props = {}) {
   return renderToStaticMarkup(
@@ -110,7 +109,10 @@ function render(props = {}) {
       },
       createElement(SkillsPage, {
         management: readyManagement,
-        personalCatalog: {
+        scope: { kind: "personal" },
+        scopeLabel: "Personal",
+        sourceDiscovery: null,
+        catalog: {
           revision: "personal-catalog-1",
           availability: "ready",
           issues: [],
@@ -183,7 +185,7 @@ function render(props = {}) {
 test("Skills center renders a compact local management surface", () => {
   const markup = render();
   assert.match(markup, /<h1[^>]*tabindex="-1"[^>]*>Skills<\/h1>/);
-  assert.match(markup, /Manage your personal Skills in MetaWork/);
+  assert.match(markup, /Manage Skills for your account or working directory/);
   assert.match(markup, /aria-label="Search skills"/);
   assert.match(markup, />Import</);
   assert.match(markup, /Review code changes/);
@@ -312,7 +314,7 @@ test("Skills route uses canonical management and enablement commands", async () 
     join(process.cwd(), "frontend/src/features/skills/SkillsPage.tsx"),
     "utf8",
   );
-  assert.match(app, /management=\{snapshot\.skillManagement\}/);
+  assert.match(app, /managementSkills\.view\?\.management/);
   assert.match(app, /commitSkillMutation/);
   for (const command of [
     "chooseImport",
@@ -322,6 +324,7 @@ test("Skills route uses canonical management and enablement commands", async () 
     "retry",
     "export",
     "detail",
+    "readScope",
     "refreshCatalog",
     "setEnabled",
   ]) {

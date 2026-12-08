@@ -177,7 +177,7 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 - Application 拥有有界的 v2 请求和回执。请求携带命名空间、数据根摘要、产品版本、构建提交、构建类型、可执行路径、交互性、期限及 argv/cwd。同构建在主线程激活窗口。不同构建仅在交互启动且目标为安装版时允许询问切换。SDK 接收主窗口提示后即可回复，用户选择由主实例处理。同版本号的不同提交分别标识。平台传输每次连接只交换一个请求和回执。Application 负责协议语义、主线程唤醒和 Native SDK Runtime 调用。
 - 保留 v1 帧头及 revision 位置。旧主实例的 v1 incompatible 回执只证明协议代际。新主实例向旧客户端发送其可读的 incompatible 回执；
 - 竞争 lease 和连接共享单调时钟期限。仅在端点未就绪或主实例明确处于 stopping 时重新竞争。已连接后的传输失败或超时终止该次请求。listener 将决定交给主线程，超期的未消费请求撤销；关闭时先唤醒等待者，再 join listener；
-- 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 Inno 安装根内的 `bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
+- 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 SDK 卸载项 InstallLocation 内的 `app\bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
 - 确认后先启动带 `--after-exit <pid>` 的指定目标，再请求正常退出。Windows 直接启动程序，macOS 以精确 bundle 路径向 Launch Services 请求新进程。目标有界等待原进程退出，核对本次退出已提交，再竞争同一 lease。原进程拒绝退出时撤销本次切换并保留转交服务。
 
 `macos_icon_composer_package` 是分发期而非 Runtime compatibility。它只能在 Native SDK 生成未签名应用后、唯一 Developer ID 签名前把 canonical `.icon` 编译成等价系统资源，不得建立第二个应用 packager或修改 executable。精确资源、签名、公证和视觉验收见[macOS 分发](macos-distribution.md)。
@@ -229,7 +229,7 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 ## 5. 部署、状态与故障域
 
-Product 在 Renderer 生命周期之外拥有产品状态。WebView reload 通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只能经用户显式恢复事务重建。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
+Product 在 Renderer 生命周期之外拥有产品状态。主视图进程丢失时，Application 决定自动重载或提示人工恢复，Bridge 撤销旧页面连接。后台 Run 继续执行，新页面连接后通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只能经用户显式恢复事务重建。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
 
 | 模型                      | 故障隔离                       | 架构地位                           |
 | ------------------------- | ------------------------------ | ---------------------------------- |

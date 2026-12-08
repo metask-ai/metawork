@@ -191,6 +191,7 @@ pub const UpdatesHost = struct {
     cancel_fn: *const fn (*anyopaque) void,
     install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
     restart_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
+    cancel_install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
 };
 
 /// Application-owned MetaTeam inbox effects. The coordinator answers the
@@ -543,6 +544,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.updates_open_download, .function = openUpdateDownload },
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
             .{ .name = commands.updates_prepare_install, .function = prepareUpdateInstall },
+            .{ .name = commands.updates_cancel_install, .function = cancelUpdateInstall },
             .{ .name = commands.updates_restart_to_install, .function = restartToInstallUpdate },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
@@ -555,6 +557,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_automatic_workspace_root, .function = retryAutomaticWorkspaceRoot },
             .{ .name = commands.read_global_instructions, .function = readGlobalInstructions },
             .{ .name = commands.save_global_instructions, .function = saveGlobalInstructions },
+            .{ .name = commands.read_skill_scope, .function = readSkillScope },
             .{ .name = commands.refresh_workspace_skill_catalog, .function = refreshWorkspaceSkillCatalog },
             .{ .name = commands.refresh_skill_catalog, .function = refreshSkillCatalog },
             .{ .name = commands.set_skill_enabled, .function = setSkillEnabled },
@@ -713,6 +716,7 @@ pub const Dispatcher = struct {
     }
 
     pub fn detachProductControl(self: *Dispatcher) void {
+        if (self.control) |control| control.clearSkillReaders();
         if (self.control) |control| control.cancelSnapshot();
         self.mcp_management_host = null;
         self.control = null;
@@ -736,6 +740,7 @@ pub const Dispatcher = struct {
     }
 
     fn disconnectDelivery(self: *Dispatcher) void {
+        if (self.control) |control| control.clearSkillReaders();
         if (self.delivery.connectedGeneration()) |generation|
             self.recordDisconnect(generation, self.delivery.connectedWindow().?);
         self.delivery.breakConnection(self.transport());
@@ -994,6 +999,7 @@ pub const Dispatcher = struct {
         self.settleDialogs();
         self.cancelFileActionConnection();
         const previous = self.delivery.connectedGeneration();
+        if (self.control) |control| control.clearSkillReaders();
         const generation = try self.delivery.connect(invocation.source.window_id, self.transport());
         if (previous) |old| self.recordDisconnect(old, invocation.source.window_id);
         self.deliverNotificationTask() catch {};
@@ -1278,12 +1284,17 @@ pub const Dispatcher = struct {
         return self.installCommand(invocation, output, .prepare);
     }
 
+    fn cancelUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.installCommand(invocation, output, .cancel);
+    }
+
     fn restartToInstallUpdate(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         return self.installCommand(invocation, output, .restart);
     }
 
-    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, restart }) anyerror![]const u8 {
+    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, cancel, restart }) anyerror![]const u8 {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireManagementAuthority(invocation.source.window_id);
@@ -1292,6 +1303,7 @@ pub const Dispatcher = struct {
         _ = try update.Version.parse(parsed.value.expectedVersion);
         const result: update.CommandOutcome = if (self.updates_host) |host| switch (step) {
             .prepare => host.install_fn(host.context, parsed.value.expectedVersion),
+            .cancel => host.cancel_install_fn(host.context, parsed.value.expectedVersion),
             .restart => host.restart_fn(host.context, parsed.value.expectedVersion),
         } else .unavailable;
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
@@ -1877,11 +1889,13 @@ pub const Dispatcher = struct {
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         const run_id = try handlers.parseWireId(parsed.value.runId);
         const after_order = try handlers.parseWireId(parsed.value.afterOrder);
+        const through_order: ?u64 = if (parsed.value.throughOrder) |raw| try handlers.parseWireId(raw) else null;
         if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
+        if (through_order) |end| if (end <= after_order) return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
         const page_buffer = try self.allocator.alloc(u8, run_process_page_bytes);
         defer self.allocator.free(page_buffer);
-        const page = try control.writeProcessPage(page_buffer, task_id, run_id, after_order);
+        const page = try control.writeProcessPage(page_buffer, task_id, run_id, after_order, through_order);
         const result = try self.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
         defer self.allocator.free(result);
         var writer = std.Io.Writer.fixed(result);
@@ -4946,6 +4960,39 @@ pub const Dispatcher = struct {
         );
     }
 
+    fn readSkillScope(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        const Payload = struct {
+            generation: []const u8,
+            securityEpoch: []const u8,
+            reader: product_control.Runtime.SkillReader,
+            scope: enum { personal, workspace, closed },
+            workspaceId: ?[]const u8,
+            expectedWorkspaceEpoch: ?[]const u8,
+        };
+        var parsed = try handlers.parsePayload(Payload, invocation.request.payload);
+        defer parsed.deinit();
+        const p = parsed.value;
+        try self.delivery.validateConnection(try handlers.parseWireId(p.generation), invocation.source.window_id);
+        const control = try self.requireProductControl();
+        const epoch = try handlers.parseWireId(p.securityEpoch);
+        if (epoch == 0) return error.InvalidBridgePayload;
+        if ((p.scope == .workspace) != (p.workspaceId != null) or (p.workspaceId == null) != (p.expectedWorkspaceEpoch == null)) return error.InvalidBridgePayload;
+        if (p.scope == .closed) {
+            control.closeSkillReader(p.reader, epoch);
+            return "null";
+        }
+        if (epoch != control.projectionSecurityEpoch()) return error.InvalidBridgePayload;
+        return control.readSkillScope(p.reader, switch (p.scope) {
+            .closed => unreachable,
+            .personal => .personal,
+            .workspace => .{ .project = .{ .workspace_id = try handlers.parseWireId(p.workspaceId.?), .workspace_epoch = try handlers.parseWireId(p.expectedWorkspaceEpoch.?) } },
+        }, output);
+    }
+
     fn refreshWorkspaceSkillCatalog(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -6928,7 +6975,6 @@ fn skillMutationRejection(err: anyerror) ?[]const u8 {
         error.ProjectionCapacity,
         error.QueueFull,
         error.WorkspaceCapacity,
-        error.SkillCapacity,
         error.RevisionExhausted,
         error.StoreTooLarge,
         error.StoreEncodeFailed,
@@ -9147,7 +9193,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .refresh_catalog_fn = Harness.refreshModels,
         .reset_store_fn = Harness.resetModels,
     });
-    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
+    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
@@ -10802,6 +10848,27 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     defer std.testing.allocator.free(response);
     const connected = native.dispatch("{\"id\":\"c\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, response);
     try std.testing.expect(std.mem.indexOf(u8, connected, "\"accepted\":true") != null);
+    var scope_request: [384]u8 = undefined;
+    for ([_][]const u8{ "personal", "workspace", "closed" }) |scope| {
+        const identity = if (std.mem.eql(u8, scope, "workspace")) "\"999\"" else "null";
+        const request = try std.fmt.bufPrint(&scope_request, "{{\"id\":\"skills\",\"command\":\"metawork.skills.readScope\",\"payload\":{{\"reader\":\"management\",\"scope\":\"{s}\",\"generation\":\"{d}\",\"securityEpoch\":\"{d}\",\"workspaceId\":{s},\"expectedWorkspaceEpoch\":{s}}}}}", .{ scope, dispatcher.delivery.connectedGeneration().?, control.projectionSecurityEpoch(), identity, identity });
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(request, source, response), .{});
+        defer parsed.deinit();
+        const value = parsed.value.object.get("result") orelse return error.MissingScopedSkillResponse;
+        if (std.mem.eql(u8, scope, "closed")) {
+            try std.testing.expect(value == .null);
+        } else if (std.mem.eql(u8, scope, "workspace")) {
+            // A Workspace the Host cannot read now is an answer, not a command failure.
+            try std.testing.expect(!value.object.get("available").?.bool);
+            for ([_][]const u8{ "catalog", "sourceDiscovery", "management" }) |field|
+                try std.testing.expect(value.object.get(field).? == .null);
+        } else {
+            try std.testing.expect(value.object.get("available").?.bool);
+            try std.testing.expect(value.object.contains("catalog"));
+            try std.testing.expect(value.object.contains("sourceDiscovery"));
+            try std.testing.expect(value.object.get("management").?.object.contains("assets"));
+        }
+    }
     const begin = "{\"id\":\"s\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
     var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(begin, source, response), .{});
     defer descriptor.deinit();

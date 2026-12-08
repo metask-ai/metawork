@@ -992,8 +992,6 @@ pub const PreparedCompact = struct {
     job: *task_execution.CompactJob,
     effects: OperationEffects,
     previous_active_operation: task_state.ActiveOperation,
-    previous_recent_order: u64,
-    previous_next_recent_order: u64,
     active: bool = true,
 
     pub fn id(self: *const PreparedCompact) u64 {
@@ -1008,8 +1006,6 @@ pub const PreparedCompact = struct {
         );
         self.job.destroy();
         self.task.runtime.active_operation = self.previous_active_operation;
-        self.task.durable.recent_order = self.previous_recent_order;
-        self.runtime.next_recent_order = self.previous_next_recent_order;
         discardCompact(self.runtime, self.task, self.slot, self.effects.release);
         self.active = false;
     }
@@ -1071,8 +1067,6 @@ pub const PreparedUiResponse = struct {
     previous_pending_request_id: u64,
     previous_pending_order: u64,
     previous_activity_order: u64,
-    previous_recent_order: u64,
-    previous_next_recent_order: u64,
     history_inserted: bool,
     active: bool = true,
 
@@ -1089,9 +1083,7 @@ pub const PreparedUiResponse = struct {
                 self.previous_pending_request_id,
                 self.previous_pending_order,
                 self.previous_activity_order,
-                self.previous_recent_order,
             );
-            self.runtime.next_recent_order = self.previous_next_recent_order;
         } else {
             self.task.runtime.pending_ui_request_id = self.previous_pending_request_id;
             self.task.runtime.pending_ui_order = self.previous_pending_order;
@@ -3723,10 +3715,11 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
         input: RunInput,
+        trigger: RunTrigger,
         workspace: WorkspaceOrderEffect,
         effects: OperationEffects,
     ) RunError!PreparedRun {
-        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .manual);
+        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .direct = trigger });
     }
 
     pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
@@ -3743,7 +3736,8 @@ pub const Runtime = struct {
         return self.prepareRun(task_id, binding_epoch, input, workspace, effects, .continuation);
     }
 
-    const RunInputOrigin = union(enum) { manual, queued: usize, continuation };
+    const RunTrigger = enum { user, timer };
+    const RunInputOrigin = union(enum) { direct: RunTrigger, queued: usize, continuation };
 
     fn prepareRun(
         self: *Runtime,
@@ -3759,7 +3753,7 @@ pub const Runtime = struct {
             expected_binding_epoch != task.durable.binding_epoch)
             return error.BindingEpochMismatch;
         _ = try taskExecutionInput(task);
-        if (origin == .manual and hasWaitingInputs(task)) return error.TaskBusy;
+        if (origin == .direct and hasWaitingInputs(task)) return error.TaskBusy;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task_policy.hasActiveOperation(task) or
             checkpointMutationPending(task, effects.worker.checkpoint.store_health))
@@ -3942,7 +3936,8 @@ pub const Runtime = struct {
         task.runtime.active_run_id = run_id;
         task.runtime.active_operation = .{ .run = run_id };
         task.runtime.cancel_requested = false;
-        task.durable.recent_order = self.takeRecentOrder();
+        // Queued input moved at submission. A timer launch moved at Task creation.
+        if (origin == .direct and origin.direct == .user) task.durable.recent_order = self.takeRecentOrder();
         workspace.apply();
         job.access = access.take();
         access_live = false;
@@ -4053,10 +4048,7 @@ pub const Runtime = struct {
             .model = task.durable.execution_model,
         };
         const previous_active_operation = task.runtime.active_operation;
-        const previous_recent_order = task.durable.recent_order;
-        const previous_next_recent_order = self.next_recent_order;
         task.runtime.active_operation = .{ .compact = operation_id };
-        task.durable.recent_order = self.takeRecentOrder();
         job.access = access.take();
         access_live = false;
         prepared = false;
@@ -4070,8 +4062,6 @@ pub const Runtime = struct {
             .job = job,
             .effects = effects,
             .previous_active_operation = previous_active_operation,
-            .previous_recent_order = previous_recent_order,
-            .previous_next_recent_order = previous_next_recent_order,
         };
     }
 
@@ -4139,7 +4129,7 @@ pub const Runtime = struct {
             task.durable.compacts,
             operation_id,
         ) orelse return error.NoSuchCompact;
-        return cancelCompactRecord(self, task, compact, origin, effects);
+        return cancelCompactRecord(task, compact, origin, effects);
     }
 
     fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
@@ -4196,7 +4186,6 @@ pub const Runtime = struct {
                 },
             };
             task.runtime.cancel_requested = identity_collision;
-            task.durable.recent_order = self.takeRecentOrder();
             return true;
         }
         const stopping = dispatchStops(dispatch, .pending_stops);
@@ -4209,7 +4198,6 @@ pub const Runtime = struct {
         };
         task.runtime.cancel_requested = true;
         _ = task_state.setActivePhase(run_record, .stopping);
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -4246,15 +4234,10 @@ pub const Runtime = struct {
         const previous_pending_request_id = task.runtime.pending_ui_request_id;
         const previous_pending_order = task.runtime.pending_ui_order;
         const previous_activity_order = run_record.next_activity_order;
-        const previous_recent_order = task.durable.recent_order;
-        const previous_next_recent_order = self.next_recent_order;
         const previous_review_state = task.runtime.permission_review;
         const insertion = pushUiRecord(task, record);
         switch (insertion) {
-            .inserted => {
-                task.runtime.permission_review.settle(request_id, .{});
-                task.durable.recent_order = self.takeRecentOrder();
-            },
+            .inserted => task.runtime.permission_review.settle(request_id, .{}),
             .already_resolved => {},
             .identity_collision => {
                 failUiRequestIdentityCollision(task, &access, run_id);
@@ -4277,8 +4260,6 @@ pub const Runtime = struct {
             .previous_pending_request_id = previous_pending_request_id,
             .previous_pending_order = previous_pending_order,
             .previous_activity_order = previous_activity_order,
-            .previous_recent_order = previous_recent_order,
-            .previous_next_recent_order = previous_next_recent_order,
             .history_inserted = insertion == .inserted,
         };
     }
@@ -4748,7 +4729,6 @@ pub const Runtime = struct {
                 compact_id,
             ) orelse return error.NoSuchCompact;
             _ = try cancelCompactRecord(
-                self,
                 task,
                 compact,
                 .session_close,
@@ -4809,7 +4789,6 @@ pub const Runtime = struct {
             .identity_collision => if (observation_access) |*access|
                 failUiRequestIdentityCollision(task, access, record.run_id),
         };
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -4878,9 +4857,27 @@ pub const Runtime = struct {
         return task.durable.permission_interaction;
     }
 
+    pub fn taskDeletionState(self: *const Runtime, task_id: u64) ?task_deletion.State {
+        const task = self.findConst(task_id) orelse return null;
+        return task.deletion;
+    }
+
     pub fn taskWorkspaceEpoch(self: *const Runtime, task_id: u64) ?u64 {
         const task = self.findConst(task_id) orelse return null;
         return task.durable.workspace_epoch;
+    }
+
+    /// Preparation tickets borrow current authority until admission completes.
+    /// A Task's installed catalog owns its own lease independently.
+    pub fn needsCurrentSkillCatalog(self: *const Runtime, workspace_id: ?u64) bool {
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            if (workspace_id) |id| {
+                if (task.durable.workspace_id == id and (task.skill_preparation != null or
+                    (task.initial_catalog_preparation == .loading and task.runtime.pinnedCatalogConst() == null))) return true;
+            } else if (task.initial_personal_catalog != null) return true;
+        }
+        return false;
     }
 
     pub fn taskCountInWorkspace(self: *const Runtime, workspace_id: u64) usize {
@@ -5633,7 +5630,6 @@ pub const Runtime = struct {
         if (!std.mem.eql(u8, previous_title, projected.value)) self.noteSearchChange();
         task.durable.title = projected.value;
         task.durable.title_redacted = projected.redacted;
-        task.durable.recent_order = self.takeRecentOrder();
         text.discardPrevious(previous_title);
         markAutomaticTitleUserOverride(task);
     }
@@ -5657,7 +5653,6 @@ pub const Runtime = struct {
             acknowledgeLatestCompletion(task);
         }
         if (task.deletion == .failed) task.deletion = .idle;
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -6420,7 +6415,6 @@ pub const Runtime = struct {
         {
             target_run.file_change_observation = task_state.finalizedFileChangeObservation(target_run);
         }
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -6482,17 +6476,13 @@ pub const Runtime = struct {
     ) bool {
         const task = self.findByRouteId(route_id) orelse return false;
         const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
-        if (!task_state.recordEventProjectionFailure(run)) return false;
-        task.durable.recent_order = self.takeRecentOrder();
-        return true;
+        return task_state.recordEventProjectionFailure(run);
     }
 
     pub fn recordEventPipelineFailure(self: *Runtime, route_id: u64, run_id: u64) bool {
         const task = self.findByRouteId(route_id) orelse return false;
         const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
-        if (!task_state.recordEventPipelineFailure(run)) return false;
-        task.durable.recent_order = self.takeRecentOrder();
-        return true;
+        return task_state.recordEventPipelineFailure(run);
     }
 
     /// Main-loop-only diagnostic consumption. The first owner-local fact is
@@ -6614,13 +6604,16 @@ pub const Runtime = struct {
             for (task.durable.runs) |*slot| {
                 const run = &(slot.* orelse continue);
                 if (!task_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, finished_at_ms, finished_at_unix_ms)) continue;
+                switch (task_state.productTerminalFacts(run).?.outcome) {
+                    .completed, .failed, .dependency_contract_failure => task.durable.recent_order = self.takeRecentOrder(),
+                    .stopped, .cancelled, .interrupted => {},
+                }
                 self.recordFinishedRun(task, run, .live);
                 finalized = true;
             }
             if (!finalized) continue;
             self.noteSearchChange();
             _ = self.settleActiveRunTerminal(task);
-            task.durable.recent_order = self.takeRecentOrder();
             changed = true;
         }
         return changed;
@@ -7539,6 +7532,8 @@ pub const Runtime = struct {
         task_id: u64,
         run_id: u64,
         after_order: u64,
+        /// The last activity order the caller wants; the page ends there.
+        through_order: ?u64,
         source_budget: usize,
     ) task_view.Error!ProcessPage {
         const task = self.findConst(task_id) orelse return .{ .state = .missing };
@@ -7556,6 +7551,8 @@ pub const Runtime = struct {
         var previous_order = after_order;
         for (entries.items) |entry| {
             if (entry.order() <= after_order) continue;
+            // A bounded read stops at its range: nothing after it is read or sent.
+            if (through_order) |end| if (entry.order() > end) break;
             if (written != 0 and source_bytes >= source_budget) {
                 next_after_order = previous_order;
                 break;
@@ -8218,6 +8215,26 @@ pub const Runtime = struct {
         postprocess.lease = null;
     }
 
+    fn noteUserWait(self: *Runtime, task: *task_state.Task) bool {
+        if (task.runtime.pending_ui_request_id == 0 or task.runtime.pending_ui_ranked or
+            task.runtime.cancel_requested or task.runtime.close_requested or task.deletion != .idle) return false;
+        const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id) orelse return false;
+        if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return false;
+        // Delegated requests may be observed before the reviewer has even started.
+        if (reviewTaskEligible(task) and task.permissionReviewPhase() != .needs_user) return false;
+        task.durable.recent_order = self.takeRecentOrder();
+        task.runtime.pending_ui_ranked = true;
+        return true;
+    }
+
+    pub fn noteReviewedUserWaits(self: *Runtime) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            if (entry) |task| changed = self.noteUserWait(task) or changed;
+        }
+        return changed;
+    }
+
     /// Reconciles Task-owned Session observations and immutable Run/Compact
     /// terminal facts. It performs no cross-owner effect and does not touch
     /// persistence, revision publication, Workspace, Skill or MCP authority.
@@ -8263,6 +8280,7 @@ pub const Runtime = struct {
                         previous_run.noteProcessBoundary();
                 }
                 task.runtime.pending_ui_request_id = pending_request_id;
+                task.runtime.pending_ui_ranked = false;
                 task.runtime.pending_ui_order = 0;
                 if (pending) |observation| {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
@@ -8325,6 +8343,10 @@ pub const Runtime = struct {
                 .queued, .starting => .queued,
                 .running, .finishing => .running,
             };
+            if (next_phase == .waiting_ui and self.noteUserWait(task)) {
+                result.changed = true;
+                result.durable_changed = true;
+            }
             if (run.active_phase != next_phase and
                 task_state.setActivePhase(run, next_phase))
                 result.changed = true;
@@ -11823,7 +11845,6 @@ fn closeWorker(
 }
 
 fn cancelCompactRecord(
-    self: *Runtime,
     task: *task_state.Task,
     compact: *task_state.CompactRecord,
     pending: task_state.PendingInterruption,
@@ -11840,10 +11861,7 @@ fn cancelCompactRecord(
     );
     if (task_state.compactTerminalPayload(compact) != null)
         return .already_terminal;
-    if (effects.executor.cancel(compact)) {
-        task.durable.recent_order = self.takeRecentOrder();
-        return .queued_aborted;
-    }
+    if (effects.executor.cancel(compact)) return .queued_aborted;
     var access = task.runtime.acquireAccess() catch return .session_closing;
     defer access.deinit();
     access.requestCompactCancellation(
@@ -11860,7 +11878,6 @@ fn cancelCompactRecord(
         // established.
         error.DependencyUnreachable => return .session_closing,
     };
-    task.durable.recent_order = self.takeRecentOrder();
     return if (prior == null) .requested else .already_requested;
 }
 
@@ -12326,7 +12343,6 @@ fn rollbackUiRecord(
     previous_request_id: u64,
     previous_pending_order: u64,
     previous_activity_order: u64,
-    previous_recent_order: u64,
 ) void {
     task.durable.ui_history[history_slot] = previous_record;
     task.durable.ui_history_next = previous_next;
@@ -12334,7 +12350,6 @@ fn rollbackUiRecord(
     task.runtime.pending_ui_request_id = previous_request_id;
     task.runtime.pending_ui_order = previous_pending_order;
     run_record.next_activity_order = previous_activity_order;
-    task.durable.recent_order = previous_recent_order;
 }
 
 fn permissionChoice(choice: PermissionChoice) agent.PermissionChoice {

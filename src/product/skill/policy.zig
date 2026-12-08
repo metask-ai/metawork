@@ -279,8 +279,6 @@ test "managed contribution correlation requires known provenance rather than inv
 test "catalog compilation applies user and Workspace enablement policy" {
     const allocator = std.testing.allocator;
     var store = try enablement.Store.init(allocator, .{
-        .max_workspaces = 2,
-        .max_policy_keys = 4,
         .max_policy_key_bytes = 64,
     });
     defer store.deinit();

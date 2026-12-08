@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 
-type UpdateAction = "check" | "download" | "install" | "restart" | "website";
+type UpdateAction =
+  "check" | "download" | "install" | "cancel" | "restart" | "website";
 
 export type UpdateControls = {
   disabled: boolean;
@@ -10,6 +11,7 @@ export type UpdateControls = {
   check: () => Promise<boolean>;
   download: (expectedVersion: string) => Promise<boolean>;
   install: (expectedVersion: string) => Promise<boolean>;
+  cancel: (expectedVersion: string) => Promise<boolean>;
   restart: (expectedVersion: string) => Promise<boolean>;
   website: () => Promise<boolean>;
 };
@@ -60,11 +62,13 @@ export function useUpdateActions(
           ? await updateControls.check()
           : action === "download"
             ? await updateControls.download(version!)
-            : action === "install"
-              ? await updateControls.install(version!)
-              : action === "restart"
-                ? await updateControls.restart(version!)
-                : await openWebsite();
+            : action === "cancel"
+              ? await updateControls.cancel(version!)
+              : action === "install"
+                ? await updateControls.install(version!)
+                : action === "restart"
+                  ? await updateControls.restart(version!)
+                  : await openWebsite();
       if (request.current === current && !accepted)
         setActionError(action === "website" ? "browser" : "unavailable");
     } catch {
@@ -146,5 +150,12 @@ export function useUpdateActions(
     busy,
     checking,
     checkDisabled,
+    downloadInBrowser: () =>
+      act(
+        updates.downloadAvailable && updates.downloadState !== "failed"
+          ? "download"
+          : "website",
+      ),
+    browserDisabled: updateControls.disabled || pending !== null,
   };
 }

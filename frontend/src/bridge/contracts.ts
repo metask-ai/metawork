@@ -1786,6 +1786,8 @@ export type WorkbenchSnapshot = {
     scheduledTaskRecoveryAvailable: boolean;
     backgroundScheduleWake: boolean;
     localSkillManagement: boolean;
+    composerSkillVersion: string;
+    managementSkillVersion: string;
     skillManagementHealth:
       | "unavailable"
       | "ready"
@@ -1820,8 +1822,7 @@ export type WorkbenchSnapshot = {
   newTaskAdmission: NewTaskAdmissionView;
   /** Tasks whose Metask Run or compaction signing out would stop now. */
   metaskStopTargets: number;
-  skillCatalog: SkillCatalogView;
-  skillManagement: SkillManagementView | null;
+  skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
   mcpInstallation: McpInstallation;
   workspaces: WorkspaceView[];
@@ -1893,8 +1894,6 @@ export type WorkspaceView = {
   redacted: boolean;
   authorization: "available" | "removing" | "reauthorization_required";
   lastRemovalFailure: "task_close_failed" | null;
-  skillCatalog: SkillCatalogView;
-  skillSourceDiscovery: SkillSourceDiscovery;
   recentOrder: string;
   signals: {
     running: number;
@@ -1950,11 +1949,34 @@ export type SkillSourceDiscovery =
       reason: (typeof skillSourceCheckReasons)[number] | null;
     }[]
   | null;
+export type SkillReadScope = Extract<
+  SkillImportTarget,
+  { kind: "project" | "personal" }
+>;
+export type SkillReader = "composer" | "management";
+// The Host alone decides whether a scope is readable now. An unavailable
+// scope is an answer, not a failure; the reader version changes when it is.
+export type SkillScopeView =
+  | {
+      available: true;
+      catalog: SkillCatalogView;
+      sourceDiscovery: SkillSourceDiscovery;
+      management: SkillManagementView | null;
+    }
+  | {
+      available: false;
+      catalog: null;
+      sourceDiscovery: null;
+      management: null;
+    };
+export type SkillManagementSummary = Pick<
+  SkillManagementView,
+  "availability" | "enablementAvailability" | "importOperation"
+>;
 export type SkillManagementView = {
   importOperation: SkillImportOperation | null;
   availability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
   enablementAvailability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
-  personalSourceDiscovery: SkillSourceDiscovery;
   assets: {
     installId: string | null;
     sourceKind: "local_package" | "local_directory" | "builtin" | "external";

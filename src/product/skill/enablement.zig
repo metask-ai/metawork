@@ -9,8 +9,6 @@ pub const file_name = "skill-enablement.json";
 pub const max_store_bytes: usize = 512 * 1024;
 
 pub const Limits = struct {
-    max_workspaces: usize,
-    max_policy_keys: usize,
     max_policy_key_bytes: usize,
 };
 
@@ -20,8 +18,6 @@ pub const Error = std.mem.Allocator.Error || error{
     InvalidPolicyKey,
     DuplicateWorkspace,
     DuplicatePolicyKey,
-    WorkspaceCapacity,
-    SkillCapacity,
     RevisionMismatch,
     RevisionExhausted,
     StoreEmpty,
@@ -201,8 +197,6 @@ pub const Store = struct {
             self.allocator.free(self.user.disabled_skill_policy_keys.items[index]);
             _ = self.user.disabled_skill_policy_keys.orderedRemove(index);
         } else {
-            if (self.user.disabled_skill_policy_keys.items.len == self.limits.max_policy_keys)
-                return error.SkillCapacity;
             const copy = try self.allocator.dupe(u8, mutation.skill_policy_key);
             errdefer self.allocator.free(copy);
             try self.user.disabled_skill_policy_keys.append(self.allocator, copy);
@@ -234,7 +228,6 @@ pub const Store = struct {
             policy,
             mutation.skill_policy_key,
             mutation.state,
-            self.limits.max_policy_keys,
         );
         self.last_revision = next_revision;
         policy.policy_revision = next_revision;
@@ -247,8 +240,6 @@ pub const Store = struct {
     ) Error!*WorkspacePolicy {
         if (!validIdentity(identity)) return error.InvalidWorkspace;
         if (self.find(identity)) |policy| return policy;
-        if (self.policies.items.len == self.limits.max_workspaces)
-            return error.WorkspaceCapacity;
         try self.policies.append(self.allocator, .{
             .workspace_id = identity.workspace_id,
             .policy_revision = self.user.policy_revision,
@@ -413,6 +404,14 @@ const WorkspaceWire = struct {
 };
 
 pub fn encode(output: []u8, store: *const Store) Error![]const u8 {
+    const capacity = @min(output.len, max_store_bytes);
+    return encodeBounded(output[0..capacity], store) catch |err| {
+        if (capacity == max_store_bytes and err == error.StoreEncodeFailed) return error.StoreTooLarge;
+        return err;
+    };
+}
+
+fn encodeBounded(output: []u8, store: *const Store) Error![]const u8 {
     if (output.len == 0) return error.StoreEncodeFailed;
     var writer = std.Io.Writer.fixed(output);
     writer.print(
@@ -449,9 +448,7 @@ pub fn encode(output: []u8, store: *const Store) Error![]const u8 {
         writer.writeAll("]}") catch return error.StoreEncodeFailed;
     }
     writer.writeAll("]}") catch return error.StoreEncodeFailed;
-    const bytes = writer.buffered();
-    if (bytes.len > max_store_bytes) return error.StoreTooLarge;
-    return bytes;
+    return writer.buffered();
 }
 
 pub fn decode(
@@ -472,9 +469,7 @@ pub fn decode(
     if ((parsed.value.schema != 1 and parsed.value.schema != schema_version) or
         parsed.value.last_revision == 0 or
         parsed.value.user.policy_revision == 0 or
-        parsed.value.user.policy_revision > parsed.value.last_revision or
-        parsed.value.user.disabled_skill_policy_keys.len > limits.max_policy_keys or
-        parsed.value.workspaces.len > limits.max_workspaces)
+        parsed.value.user.policy_revision > parsed.value.last_revision)
         return error.StoreCorrupt;
     var result = try Store.init(allocator, limits);
     errdefer result.deinit();
@@ -490,8 +485,6 @@ pub fn decode(
         // One policy per Workspace id; a repeated id is corrupt, never merged.
         if (wire.workspace_id == 0 or wire.policy_revision == 0 or
             wire.policy_revision > parsed.value.last_revision or
-            wire.enabled_override_skill_policy_keys.len > limits.max_policy_keys or
-            wire.disabled_override_skill_policy_keys.len > limits.max_policy_keys or
             result.findIndex(wire.workspace_id) != null)
             return error.StoreCorrupt;
         try result.policies.append(allocator, .{
@@ -548,7 +541,6 @@ fn setOverride(
     policy: *WorkspacePolicy,
     skill_policy_key: []const u8,
     state: OverrideState,
-    max_policy_keys: usize,
 ) Error!void {
     const enabled_index = findPolicyKey(policy.enabled_override_skill_policy_keys.items, skill_policy_key);
     const disabled_index = findPolicyKey(policy.disabled_override_skill_policy_keys.items, skill_policy_key);
@@ -558,7 +550,6 @@ fn setOverride(
         .disabled => &policy.disabled_override_skill_policy_keys,
     };
     if (target) |list| {
-        if (list.items.len == max_policy_keys) return error.SkillCapacity;
         try list.ensureUnusedCapacity(allocator, 1);
         const copy = try allocator.dupe(u8, skill_policy_key);
         errdefer allocator.free(copy);
@@ -618,9 +609,7 @@ fn deinitPolicyKeys(
 }
 
 fn validLimits(limits: Limits) bool {
-    return limits.max_workspaces > 0 and
-        limits.max_policy_keys > 0 and
-        limits.max_policy_key_bytes > 0;
+    return limits.max_policy_key_bytes > 0;
 }
 
 fn validIdentity(identity: WorkspaceIdentity) bool {
@@ -660,8 +649,6 @@ fn privateFilePermissions() std.Io.File.Permissions {
 
 test "User defaults stamp every Workspace with one global revision" {
     var store = try Store.init(std.testing.allocator, .{
-        .max_workspaces = 4,
-        .max_policy_keys = 8,
         .max_policy_key_bytes = 64,
     });
     defer store.deinit();
@@ -711,8 +698,6 @@ test "User defaults stamp every Workspace with one global revision" {
 
 test "Skill enablement ownership is keyed by Workspace id and a repeated id is corrupt" {
     const limits: Limits = .{
-        .max_workspaces = 4,
-        .max_policy_keys = 8,
         .max_policy_key_bytes = 64,
     };
     var store = try Store.init(std.testing.allocator, limits);
@@ -754,8 +739,6 @@ test "Skill enablement ownership is keyed by Workspace id and a repeated id is c
 
 test "Skill enablement codec is strict and retirement removes a Workspace id" {
     const limits: Limits = .{
-        .max_workspaces = 4,
-        .max_policy_keys = 8,
         .max_policy_key_bytes = 64,
     };
     var store = try Store.init(std.testing.allocator, limits);
@@ -800,8 +783,6 @@ test "Skill enablement codec is strict and retirement removes a Workspace id" {
 
 test "Skill enablement clone isolates failed candidates" {
     var store = try Store.init(std.testing.allocator, .{
-        .max_workspaces = 2,
-        .max_policy_keys = 2,
         .max_policy_key_bytes = 64,
     });
     defer store.deinit();
@@ -821,6 +802,59 @@ test "Skill enablement clone isolates failed candidates" {
         .{ .workspace_id = 1, .workspace_epoch = 1 },
         "review",
     ));
+}
+
+test "enablement capacity counts JSON escaping in the serialized file" {
+    const a = std.testing.allocator;
+    var store = try Store.init(a, .{ .max_policy_key_bytes = 8192 });
+    defer store.deinit();
+    const output = try a.alloc(u8, max_store_bytes);
+    defer a.free(output);
+    var key: [8192]u8 = @splat(0);
+    for (0..10) |id| {
+        key[0] = @intCast('A' + id);
+        _ = try store.applyUser(.{ .skill_policy_key = &key, .enabled = false, .expected_revision = store.userRevision() });
+    }
+    try std.testing.expect((try encode(output, &store)).len < max_store_bytes);
+    key[0] = 'K';
+    _ = try store.applyUser(.{ .skill_policy_key = &key, .enabled = false, .expected_revision = store.userRevision() });
+    try std.testing.expectError(error.StoreTooLarge, encode(output, &store));
+}
+
+test "workspace overrides survive reopening a file with hundreds of directories" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .max_policy_key_bytes = 64 };
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    {
+        var file = try FileStore.init(std.testing.io, path);
+        defer file.deinit();
+        var store = try Store.init(a, limits);
+        defer store.deinit();
+        for (1..202) |id| _ = try store.applyWorkspace(.{
+            .identity = .{ .workspace_id = id, .workspace_epoch = 1 },
+            .skill_policy_key = "review",
+            .state = .disabled,
+            .expected_revision = 1,
+        });
+        const output = try a.alloc(u8, max_store_bytes);
+        defer a.free(output);
+        try file.commit(try encode(output, &store));
+    }
+    var file = try FileStore.init(std.testing.io, path);
+    defer file.deinit();
+    const bytes = (try file.loadAlloc(a)).?;
+    defer a.free(bytes);
+    var restored = try decode(a, bytes, limits);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 201), restored.items().len);
+    for (1..202) |id| {
+        const identity: WorkspaceIdentity = .{ .workspace_id = id, .workspace_epoch = 1 };
+        try std.testing.expectEqual(OverrideState.disabled, restored.workspaceOverride(identity, "review"));
+        try std.testing.expectEqual(id + 1, restored.revision(identity));
+    }
 }
 
 test "Skill enablement file store atomically restores committed bytes" {

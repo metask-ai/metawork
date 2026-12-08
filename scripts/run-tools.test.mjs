@@ -137,9 +137,11 @@ test("expanding a group reads only its range across pages, including thinking", 
   const cache = new RunToolsCache(),
     calls = [];
   const thought = { kind: "thinking", order: "22", text: "reason" };
+  const bounds = [];
   await cache.read(
-    async (t, r, cursor) => {
+    async (t, r, cursor, through) => {
       calls.push(cursor);
+      bounds.push(through);
       return cursor === "20"
         ? page([tool(21), thought], { nextAfterOrder: "22" })
         : page([tool(40), tool(41)]);
@@ -151,6 +153,8 @@ test("expanding a group reads only its range across pages, including thinking", 
     "4",
   );
   assert.deepEqual(calls, ["20", "22"]);
+  // Every read asks the Host to stop at the group's last order.
+  assert.deepEqual(bounds, ["40", "40"]);
   assert.deepEqual(
     cache.get(groupKey).entries.map((x) => x.order),
     ["21", "22", "40"],
@@ -189,6 +193,103 @@ test("a page from a different process revision cannot restore withdrawn content"
   await cache.read(async () => page([tool(21)]), "1", "1", "1", range, "5");
   assert.equal(cache.get(groupKey).status, "error");
   assert.deepEqual(cache.get(groupKey).entries, []);
+});
+
+test("a newer process revision is kept as the latest content", async () => {
+  const cache = new RunToolsCache();
+  await cache.read(
+    async () => page([tool(21)], { revision: "6" }),
+    "1",
+    "1",
+    "1",
+    range,
+    "5",
+  );
+  assert.equal(cache.get(groupKey).status, "ready");
+  assert.equal(cache.get(groupKey).revision, "6");
+});
+test("refreshing keeps the last ready entries until the newer page arrives", async () => {
+  const cache = new RunToolsCache();
+  await cache.read(async () => page([tool(21)]), "1", "1", "1", range, "4");
+  let settle;
+  const pending = cache.read(
+    () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    "1",
+    "1",
+    "1",
+    range,
+    "5",
+  );
+  assert.equal(cache.get(groupKey).status, "ready");
+  assert.equal(cache.get(groupKey).refreshing, true);
+  assert.deepEqual(
+    cache.get(groupKey).entries.map((x) => x.order),
+    ["21"],
+  );
+  settle(page([tool(21), tool(22)], { revision: "5" }));
+  await pending;
+  assert.equal(cache.get(groupKey).revision, "5");
+  assert.equal(cache.get(groupKey).refreshing, undefined);
+  assert.deepEqual(
+    cache.get(groupKey).entries.map((x) => x.order),
+    ["21", "22"],
+  );
+});
+test("a failed refresh keeps the last entries and does not retry that revision by itself", async () => {
+  const cache = new RunToolsCache();
+  await cache.read(async () => page([tool(21)]), "1", "1", "1", range, "4");
+  let calls = 0;
+  const failing = async () => {
+    calls++;
+    throw new Error("offline");
+  };
+  await cache.read(failing, "1", "1", "1", range, "5");
+  assert.equal(cache.get(groupKey).status, "ready");
+  assert.equal(cache.get(groupKey).revision, "4");
+  assert.deepEqual(
+    cache.get(groupKey).entries.map((x) => x.order),
+    ["21"],
+  );
+  await cache.read(failing, "1", "1", "1", range, "5");
+  assert.equal(calls, 1);
+  await cache.read(failing, "1", "1", "1", range, "5", true);
+  assert.equal(calls, 2);
+});
+test("a streaming Run keeps an open group's rows on screen and refreshes it at most once per interval", async () => {
+  const cache = new RunToolsCache();
+  let calls = 0;
+  let latest = 4;
+  const loader = async () => {
+    calls++;
+    return page([tool(21, "failed")], { revision: String(latest) });
+  };
+  const source = (revision) => ({
+    cache,
+    taskId: "1",
+    runId: "1",
+    securityEpoch: "1",
+    revision: String(revision),
+    loader,
+  });
+  const view = renderHook(
+    ({ revision }) => useProcessGroup(source(revision), range, true),
+    { initialProps: { revision: 4 } },
+  );
+  await waitFor(() => assert.equal(view.result.current.page?.status, "ready"));
+  for (let revision = 5; revision <= 14; revision++) {
+    latest = revision;
+    view.rerender({ revision });
+    assert.equal(view.result.current.page?.status, "ready");
+    assert.equal(view.result.current.page?.entries.length, 1);
+  }
+  assert.equal(calls, 1);
+  await waitFor(() => assert.equal(cache.get(groupKey).revision, "14"), {
+    timeout: 2000,
+  });
+  assert.equal(calls, 2);
 });
 
 test("changing Task or security epoch drops pending pages", async () => {

@@ -19,6 +19,9 @@ const ArtifactOption = enum {
     automation,
 };
 
+// Enable when macOS distributions publish a signed feed again.
+const enable_macos_sdk_updates = false;
+
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
         b.graph.io = windows_build_spawn.serialize(b.graph.io, b.allocator);
@@ -138,6 +141,15 @@ pub fn build(b: *std.Build) void {
     const component_test_step = b.step("test-office-component", "Exercise the Office component installation lifecycle");
     component_test_step.dependOn(&component_tests.step);
     artifacts.tests.step.dependOn(&component_tests.step);
+    const installed_host = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-installed-host",
+        .root_module = test_modules.app,
+        .filters = &.{"single-instance registry resolves"},
+    }));
+    installed_host.has_side_effects = true; // Reads the current user's real installation.
+    const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
+    installed_host_step.dependOn(&installed_host.step);
+
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
     b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
@@ -282,6 +294,16 @@ pub fn build(b: *std.Build) void {
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
     const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    const distribution_updates = b.createModule(.{
+        .root_source_file = b.path("tests/integration/distribution_updates.zig"),
+        .target = modules.app.resolved_target,
+        .optimize = modules.app.optimize,
+    });
+    distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
+    distribution_updates.addImport("metawork_app", modules.app);
+    distribution_updates.addImport("product_identity", existingImport(modules.app, "metawork_product_identity"));
+    b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
     if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const receipt_module = b.createModule(.{
             .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
@@ -494,8 +516,15 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
-        if (spec.root_module == test_modules.product_control_runtime)
+        if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
+            const audit = b.addTest(.{
+                .name = "workspace-boundary-audit",
+                .root_module = spec.root_module,
+                .filters = &.{"workspace byte boundary audit"},
+            });
+            b.step("workspace-boundary-audit", "Verify the production workspace snapshot limit").dependOn(&b.addRunArtifact(audit).step);
+        }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)
@@ -1702,6 +1731,18 @@ fn wireAgentCore(
     root_module.resolved_target = target;
 
     const runner = existingImport(root_module, "runner");
+    // The SDK runner configures the engine before App.start. Only the macOS
+    // distribution gets installation authority, including when a test feed is selected.
+    if (enable_macos_sdk_updates and target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
+        const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
+        const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
+        const updates = b.fmt(
+            ".updates = .{{ .mode = \"app\", .channels = .{{ \"stable\", \"beta\" }}, .feed_url = \"https://metawork.metask-ai.com/updates/{{channel}}/{{target}}/native-update.json\", .public_key = \"{s}\" }},",
+            .{public_key},
+        );
+        const manifest = b.addWriteFiles().add("macos-app.zon", b.fmt(".{{{s}{s}", .{ updates, fields }));
+        runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+    }
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);

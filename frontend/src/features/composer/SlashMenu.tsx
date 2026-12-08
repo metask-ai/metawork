@@ -1,4 +1,11 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent,
+} from "react";
 
 import type { SkillCatalogView } from "../../bridge/contracts.ts";
 import { SkillOptionContent } from "./SkillOptionContent.tsx";
@@ -30,6 +37,10 @@ const disabledReasonMessageIds: Record<SlashCommandDisabledReason, MessageId> =
     no_history: "slash.disabled_no_history",
     unavailable: "slash.disabled_unavailable",
   };
+
+export function slashOptionId(key: string) {
+  return `slash-option-${key.replaceAll(":", "-")}`;
+}
 
 export function SlashMenu({
   input,
@@ -63,6 +74,21 @@ export function SlashMenu({
     [catalog, commands, input, skillsOnly],
   );
   const [pointerInside, setPointerInside] = useState(false);
+  const pointerPosition = useRef<{ x: number; y: number } | null>(null);
+
+  function handleHover(event: PointerEvent<HTMLDivElement>) {
+    const option = (event.target as Element).closest<HTMLElement>(
+      "[data-candidate-key]",
+    );
+    setPointerInside(Boolean(option));
+    // Scrolling can retarget both pointerover and pointermove at a stationary pointer.
+    const { clientX: x, clientY: y } = event;
+    if (pointerPosition.current?.x === x && pointerPosition.current.y === y)
+      return;
+    pointerPosition.current = { x, y };
+    const key = option?.dataset.candidateKey;
+    if (key && key !== activeKey && !option.dataset.disabled) onActiveKey(key);
+  }
 
   useEffect(() => {
     if (activeKey && candidates.some((item) => item.key === activeKey)) return;
@@ -100,9 +126,10 @@ export function SlashMenu({
         : candidate.description;
     return (
       <button
-        id={`slash-option-${candidate.key.replaceAll(":", "-")}`}
+        id={slashOptionId(candidate.key)}
         key={candidate.key}
         className="slash-option focus-ring"
+        data-candidate-key={candidate.key}
         data-kind={candidate.kind}
         type="button"
         role="option"
@@ -111,11 +138,6 @@ export function SlashMenu({
         aria-disabled={!candidate.enabled}
         data-active={activeKey === candidate.key}
         data-disabled={!candidate.enabled || undefined}
-        onPointerEnter={() => {
-          setPointerInside(true);
-          if (candidate.enabled) onActiveKey(candidate.key);
-        }}
-        onPointerLeave={() => setPointerInside(false)}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           if (candidate.enabled) onChoose(candidate);
@@ -156,6 +178,12 @@ export function SlashMenu({
       id="composer-slash-menu"
       aria-labelledby={headingId}
       data-pointer-inside={pointerInside || undefined}
+      onPointerOver={handleHover}
+      onPointerMove={handleHover}
+      onPointerLeave={() => {
+        pointerPosition.current = null;
+        setPointerInside(false);
+      }}
     >
       <span id={headingId} className="sr-only">
         {t("slash.title")}

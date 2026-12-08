@@ -437,7 +437,7 @@ test("checking for updates closes the menu and reports progress, retry and the r
   );
   requests[1](true);
   await screen.findByText("当前已是最新版本。");
-  assert.equal(dialog.querySelectorAll("button").length, 1);
+  assert.ok(screen.getByRole("button", { name: "在浏览器下载" }));
   await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => assertFocused(trigger));
   await user.click(trigger);
@@ -471,13 +471,13 @@ test("the update dialog offers an explicit download or website handoff", async (
     name: /Check for updates/,
   });
   assert.equal(
-    screen.queryByRole("menuitem", { name: "Download update" }),
+    screen.queryByRole("menuitem", { name: "Download in browser" }),
     null,
   );
   await user.click(check);
   await screen.findByText("Version 0.2.10 is available");
   assert.deepEqual(handoffs, []);
-  await user.click(screen.getByRole("button", { name: "Download update" }));
+  await user.click(screen.getByRole("button", { name: "Download in browser" }));
   view.rerender(
     identityElement({
       updates: { ...updateAvailable, downloadState: "opened" },
@@ -494,7 +494,7 @@ test("the update dialog offers an explicit download or website handoff", async (
   await screen.findByText(translate("en-US", "updates.package_missing"));
   await user.click(
     screen.getByRole("button", {
-      name: translate("en-US", "updates.website"),
+      name: translate("en-US", "updates.download"),
     }),
   );
   assert.deepEqual(handoffs, ["0.2.10", "website"]);
@@ -823,7 +823,7 @@ test("new version uses a separate corner button without a dropdown arrow or acci
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   assert.match(dialog.textContent, /Version 0.2.10 is available/u);
   assert.equal(download, undefined);
-  await user.click(screen.getByRole("button", { name: "Download update" }));
+  await user.click(screen.getByRole("button", { name: "Download in browser" }));
   await waitFor(() => assert.equal(download, "0.2.10"));
   await user.keyboard("{Escape}");
   await waitFor(() => assertFocused(updateTrigger));
@@ -854,8 +854,69 @@ test("invalid download offers an explicit website action without automatically o
     /download link is unavailable/iu,
   );
   assert.equal(websites, 0);
-  await user.click(screen.getByRole("button", { name: "Download website" }));
+  await user.click(screen.getByRole("button", { name: "Download in browser" }));
   await waitFor(() => assert.equal(websites, 1));
+});
+
+test("browser download stays usable after feed and archive failures and during background download", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  for (const patch of [
+    {
+      checkState: "failed",
+      checkError: "invalid_manifest",
+      installAvailable: false,
+    },
+    {
+      installAvailable: true,
+      installState: "failed",
+      installError: "verification_failed",
+    },
+    { installAvailable: true, installState: "failed", installError: "network" },
+    { installAvailable: true, installState: "downloading" },
+    { installAvailable: false, downloadAvailable: true },
+  ]) {
+    const calls = [];
+    renderIdentity({
+      updates: { ...updateAvailable, downloadAvailable: false, ...patch },
+      updateControls: {
+        ...updateControls,
+        website: async () => {
+          calls.push("website");
+          return true;
+        },
+        download: async (version) => {
+          calls.push(version);
+          return true;
+        },
+        cancel: async (version) => {
+          calls.push("cancel " + version);
+          return true;
+        },
+      },
+    });
+    await user.click(
+      screen.getByRole("button", { name: "View new version 0.2.10" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Download in browser" }),
+    );
+    assert.deepEqual(calls, [patch.downloadAvailable ? "0.2.10" : "website"]);
+    if (!patch.installAvailable) {
+      assert.equal(
+        screen.queryByRole("button", { name: "Download and install" }),
+        null,
+      );
+      assert.equal(
+        screen.queryByRole("button", { name: "Restart to update" }),
+        null,
+      );
+    }
+    if (patch.installState === "downloading") {
+      await user.click(screen.getByRole("button", { name: "Cancel download" }));
+      assert.equal(calls.at(-1), "cancel 0.2.10");
+    }
+    cleanup();
+  }
 });
 
 test("update statuses distinguish a missing package, last confirmed release and browser handoff", async () => {
@@ -881,12 +942,7 @@ test("update statuses distinguish a missing package, last confirmed release and 
       dialog.textContent,
       /download complete|installed|up to date/iu,
     );
-    assert.ok(screen.getByRole("button", { name: "Download website" }));
-    if (patch.downloadAvailable === false)
-      assert.equal(
-        screen.queryByRole("button", { name: "Download update" }),
-        null,
-      );
+    assert.ok(screen.getByRole("button", { name: "Download in browser" }));
     cleanup();
   }
 });
@@ -1014,7 +1070,9 @@ test(
     await user.click(
       screen.getByRole("button", { name: "View new version 0.2.10" }),
     );
-    await user.click(screen.getByRole("button", { name: "Download update" }));
+    await user.click(
+      screen.getByRole("button", { name: "Download in browser" }),
+    );
     await user.keyboard("{Escape}");
     await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
     await user.click(
@@ -1057,10 +1115,9 @@ test("update entry works signed out in Chinese and never depends on account comm
   await user.click(screen.getByRole("button", { name: "查看新版本 0.2.10" }));
   assert.match(screen.getByRole("dialog").textContent, /新版本 0.2.10 可用/u);
   assert.equal(
-    screen.getByRole("button", { name: "下载新版" }).disabled,
+    screen.getByRole("button", { name: "在浏览器下载" }).disabled,
     false,
   );
-  assert.ok(screen.getByRole("button", { name: "官网下载" }));
 });
 
 test("a failed check keeps one sentence and hides the technical detail behind a disclosure", async () => {

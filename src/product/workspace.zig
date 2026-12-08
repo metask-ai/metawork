@@ -32,6 +32,7 @@ pub const Projection = view_impl.Projection;
 pub const ViewProvider = view_impl.Provider;
 pub const ViewError = view_impl.Error;
 pub const copyProjections = view_impl.copyProjections;
+pub const registrationBytes = view_impl.registrationBytes;
 pub const writeProjectionList = view_impl.writeProjectionList;
 pub const AutomaticRoot = runtime_impl.AutomaticRoot;
 pub const AutomaticRootChange = runtime_impl.AutomaticRootChange;

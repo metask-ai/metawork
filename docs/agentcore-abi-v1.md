@@ -6,7 +6,9 @@ Metask AgentCore 是外部依赖，官方 bundle 的 header、typed SDK 和 mani
 
 MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/zig` 和静态库。支持 macOS 与 Windows MSVC 的 arm64、x64 目标。仓库根 `package.json` 指定 SDK 精确版本，`package-lock.json` 固定各平台包的版本和完整性。
 
-MetaWork 接受 ABI v1 revision 30。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
+MetaWork 接受 ABI v1 revision 31。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
+
+执行进程使用应用数据目录下的专用 `agentcore/` 作为 `METACODES_HOME`。Host 在每次启动该子进程前原子写入只有说明注释的 `models.toml`，使上下文窗口只取 Host 声明和协议默认值。目录或文件准备失败时终止本次启动。
 
 ### 1.1 官方发布来源与手动更新
 

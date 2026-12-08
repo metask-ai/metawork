@@ -1854,7 +1854,7 @@ fn runningActivity(run: *const RunRecord) RunActivity {
     const phase = run.agent_phase orelse
         return if (run.assistant_output_kind != null) .finalizing else .starting;
     return switch (phase) {
-        .starting => .starting,
+        .starting, .waiting => .starting,
         .generating => if (run.assistant_output_kind != null) .finalizing else modelActivity(run),
         .executing_tools => .{ .executing_tools = .{
             .in_flight = if (run.agent_in_flight_tools == 0) null else run.agent_in_flight_tools,
@@ -2440,7 +2440,8 @@ pub fn applyEvent(
     var durable_boundary = false;
     switch (event) {
         .prompt_manifest, .model_error => return .unchanged,
-        .goal_updated => return .unknown,
+        // The Agent boundary rejects unopened event families before projection.
+        else => return .unknown,
         .input_adopted => |input| {
             var found = false;
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {

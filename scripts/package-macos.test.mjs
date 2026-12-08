@@ -10,8 +10,12 @@ import { readNativePackageManifest } from "./package-metadata.mjs";
 
 import {
   buildDeveloperIdRequirement,
-  buildDmgFinderLayoutScript,
-  isDeveloperIdApplicationIdentityName,
+  compareAppTrees,
+  findDistributionIdentity,
+  nativePackageArgs,
+  verifyDmgRoot,
+  prepareArchives,
+  stageMacosInputs,
   localPackageMetadata,
   localProductIdentity,
   macosDistributionForAgentCoreTarget,
@@ -19,14 +23,8 @@ import {
   parseDeveloperIdCertificateReport,
   parseMacosPackageArguments,
   parseNativePackageMetadata,
-  parseNotarySubmission,
   parseTeamIdentifier,
-  isTimestampServiceFailure,
-  timestampRetryPlan,
   requireSingleMacosExecutableArchitecture,
-  selectDistributionCodeSigningIdentity,
-  stageMacosTrayIcon,
-  stageMacosMinimumSystemVersion,
   verifyMacosMinimumSystemVersion,
 } from "./package-macos.mjs";
 
@@ -44,6 +42,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.deepEqual(localProductIdentity, manifest.identity);
   assert.deepEqual(macosDistributionForAgentCoreTarget("aarch64-macos"), {
     artifact: "arm64",
+    sdkDiskImageName: `${artifactStem}-macos-aarch64-ReleaseSafe.dmg`,
     diskImageName: `${artifactStem}-macos-arm64.dmg`,
     diskImagePath: fileURLToPath(
       new URL(
@@ -63,6 +62,10 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").diskImageName,
     `${artifactStem}-macos-x64.dmg`,
+  );
+  assert.equal(
+    macosDistributionForAgentCoreTarget("x86_64-macos").sdkDiskImageName,
+    `${artifactStem}-macos-x86_64-ReleaseSafe.dmg`,
   );
   assert.throws(
     () => macosDistributionForAgentCoreTarget("x86_64-windows-msvc"),
@@ -142,70 +145,54 @@ test("macOS packaging signs unless asked not to", () => {
   );
 });
 
-test("an unsigned macOS package stops at the verified app bundle", () => {
-  const packageScript = readFileSync(
-    new URL("./package-macos.mjs", import.meta.url),
-    "utf8",
-  );
-  // The identity is read only for a signed package. Resolving it ahead of
-  // every build step is what kept this path off any machine without the
-  // certificate, so no macOS packaging ran in CI at all.
-  assert.match(
-    packageScript,
-    /signing === "required" \? resolveDistributionIdentity\(\) : null/u,
-  );
-  assert.equal(
-    packageScript.match(/resolveDistributionIdentity\(\)/gu).length,
-    2,
-  );
-  const unsignedStart = packageScript.indexOf("  if (identity === null) {");
-  assert.notEqual(unsignedStart, -1);
-  const unsigned = packageScript.slice(
-    unsignedStart,
-    packageScript.indexOf("const ripgrepPath", unsignedStart),
-  );
-  // It reaches a built and structurally verified .app, and stops: everything
-  // past this point either needs the certificate or signs something.
-  assert.match(unsigned, /verifyMacosExecutableSections\(/u);
-  assert.match(unsigned, /verifyPackagedMacosAppContents\(appIconArtifact\)/u);
-  assert.match(unsigned, /return \{ executableSections \};/u);
-  for (const forbidden of [
-    /signWithDeveloperId/u,
-    /verifyDeveloperIdSignature/u,
-    /createDistributionDiskImage/u,
-    /notarizeDiskImage/u,
-    /stapler/u,
-    /spctl/u,
-    /hdiutil/u,
-  ]) {
-    assert.doesNotMatch(unsigned, forbidden);
+test("the SDK owns distribution signing and credentials-free ad hoc packaging", () => {
+  const args = [
+    "package",
+    "--manifest",
+    "app.zon",
+    "--target",
+    "macos",
+    "--optimize",
+    "ReleaseSafe",
+    "--assets",
+    "frontend/dist",
+  ];
+  assert.deepEqual(nativePackageArgs(null), [...args, "--signing", "adhoc"]);
+  assert.deepEqual(nativePackageArgs({ fingerprint }), [
+    ...args,
+    "--signing",
+    "identity",
+    "--identity",
+    fingerprint,
+    "--notarize",
+    "--notary-profile",
+    "metawork-notary",
+    "--archive",
+  ]);
+});
+
+test("DMG root permits only the required items", async () => {
+  const mount = await mkdtemp(path.join(tmpdir(), "metawork-dmg-root-"));
+  try {
+    for (const entry of [
+      ".DS_Store",
+      ".background",
+      "Applications",
+      "MetaWork.app",
+    ])
+      mkdirSync(path.join(mount, entry));
+    const check = () => verifyDmgRoot(mount, "MetaWork.app");
+    check();
+    mkdirSync(path.join(mount, ".fseventsd"));
+    assert.throws(check, /unexpected DMG root/u);
+  } finally {
+    rmSync(mount, { recursive: true, force: true });
   }
-  // The checks an unsigned run does perform are the same calls a signed run
-  // makes, not a reduced copy of them.
-  assert.equal(
-    packageScript.match(/verifyPackagedMacosAppContents\(/gu).length,
-    3,
-  );
-  // An unsigned architecture reports and moves on, never reaching the disk
-  // image, notarization and stapling that follow for a signed one.
-  const packaging = packageScript.slice(
-    packageScript.indexOf("async function packageMacos("),
-  );
-  const unsignedReport = packaging.indexOf("built unsigned ${distribution");
-  assert.notEqual(unsignedReport, -1);
-  assert.ok(unsignedReport < packaging.indexOf("createDistributionDiskImage("));
-  assert.ok(unsignedReport < packaging.indexOf("notarizeDiskImage("));
-  assert.match(
-    packaging.slice(unsignedReport),
-    /^[^;]*;\s*\)?;?\s*continue;/su,
-  );
 });
 
 test(
-  "packaged minimum macOS version replaces the SDK default and rejects drift",
-  {
-    skip: process.platform !== "darwin",
-  },
+  "the Mach-O and Info.plist must both require macOS 13.0",
+  { skip: process.platform !== "darwin" },
   async () => {
     const appPath = await mkdtemp(path.join(tmpdir(), "metawork-minimum-os-"));
     try {
@@ -232,26 +219,27 @@ test(
         plistPath,
         '<?xml version="1.0"?><plist version="1.0"><dict><key>LSMinimumSystemVersion</key><string>11.0</string><key>CFBundleName</key><string>MetaWork</string></dict></plist>',
       );
-      assert.equal(stageMacosMinimumSystemVersion(appPath), "13.0");
-      assert.equal(verifyMacosMinimumSystemVersion(appPath), "13.0");
-      assert.equal(
-        execFileSync(
-          "/usr/bin/plutil",
-          ["-extract", "CFBundleName", "raw", "-o", "-", plistPath],
-          { encoding: "utf8" },
-        ).trim(),
-        "MetaWork",
-      );
-      execFileSync("/usr/bin/plutil", [
-        "-replace",
-        "LSMinimumSystemVersion",
-        "-string",
-        "11.0",
-        plistPath,
-      ]);
       assert.throws(
         () => verifyMacosMinimumSystemVersion(appPath),
-        /LSMinimumSystemVersion is 11\.0, expected 13\.0/u,
+        /LSMinimumSystemVersion is 11.0/u,
+      );
+      writeFileSync(
+        plistPath,
+        readFileSync(plistPath, "utf8").replace("11.0", "13.0"),
+      );
+      assert.equal(verifyMacosMinimumSystemVersion(appPath), "13.0");
+      executable.writeUInt32LE(14 << 16, 44);
+      writeFileSync(
+        path.join(
+          appPath,
+          "Contents/MacOS",
+          localProductIdentity.executableName,
+        ),
+        executable,
+      );
+      assert.throws(
+        () => verifyMacosMinimumSystemVersion(appPath),
+        /Mach-O minos is 14.0, expected 13.0/u,
       );
     } finally {
       rmSync(appPath, { recursive: true, force: true });
@@ -292,178 +280,130 @@ test("macOS package architecture gate rejects mislabeled and universal executabl
   );
 });
 
-test("macOS packaging stages the tray icon at its runtime-relative bundle path", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "metawork-tray-icon-"));
-  try {
-    const source = new URL("../assets/icons/tray-icon.png", import.meta.url);
-    const target = path.join(
-      root,
-      "MetaWork.app",
-      "Contents",
-      "Resources",
-      "assets",
-      "icons",
-      "tray-icon.png",
+test("stage each target from its installed bundle and preserve the trimmed key", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "macos-stage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const key = path.join(root, "key");
+  const stage = path.join(root, "stage");
+  writeFileSync(key, "  public-key\r\n");
+  for (const arch of ["arm64", "x64"]) {
+    const bundle = {
+      root: path.join(root, arch),
+      manifest: { target: { os: "macos" } },
+    };
+    mkdirSync(path.join(bundle.root, "bin"), { recursive: true });
+    for (const name of ["rg", "ripgrep-LICENSE-MIT"])
+      writeFileSync(path.join(bundle.root, "bin", name), arch + name);
+    await stageMacosInputs(bundle, stage, key);
+    assert.equal(readFileSync(path.join(stage, "rg"), "utf8"), arch + "rg");
+    assert.equal(
+      readFileSync(path.join(stage, "ripgrep-LICENSE-MIT"), "utf8"),
+      arch + "ripgrep-LICENSE-MIT",
     );
-    assert.equal(stageMacosTrayIcon(source, target), target);
-    assert.deepEqual(readFileSync(target), readFileSync(source));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+    assert.equal(
+      readFileSync(path.join(stage, "native-update.keys"), "utf8"),
+      "public-key",
+    );
+    rmSync(path.join(bundle.root, "bin/rg"));
+    await assert.rejects(stageMacosInputs(bundle, stage, key), /ENOENT/);
   }
 });
-
-test("macOS packaging has one public owner and signs only after resource staging", () => {
-  const packageScript = readFileSync(
-    new URL("./package-macos.mjs", import.meta.url),
-    "utf8",
-  );
-  const packageJson = JSON.parse(
-    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-  );
-  assert.equal(
-    packageJson.scripts["package:macos"],
-    "node scripts/package-macos.mjs",
-  );
-  assert.match(
-    packageScript,
-    /runNode\(\s*"scripts\/build\.mjs",\s*\[\s*"release",\s*distribution\.targetId,\s*"--automatic-update-check",?\s*\],\s*\{ env \},?\s*\)/u,
-  );
-  assert.match(packageScript, /"--signing",\s*\n\s*"none"/u);
-  const appIconStagingIndex = packageScript.indexOf(
-    "stageMacosAppIcon(appIconArtifact, packagedAppPath);",
-  );
-  const minimumVersionStagingIndex = packageScript.indexOf(
-    "stageMacosMinimumSystemVersion(packagedAppPath);",
-  );
-  const stagingIndex = packageScript.indexOf("stageMacosTrayIcon();");
-  const agentCoreStagingIndex = packageScript.indexOf(
-    "await stageAgentCoreRuntimeAssets(",
-  );
-  const agentCoreVerificationIndex = packageScript.indexOf(
-    "await verifyAgentCoreRuntimeAssets(",
-  );
-  const licenseResourceIndex = packageScript.indexOf(
-    '"Resources",\n      "licenses",',
-  );
-  const ripgrepSigningIndex = packageScript.indexOf(
-    "signWithDeveloperId(ripgrepPath",
-  );
-  const architectureIndex = packageScript.indexOf(
-    "verifyPackagedMacosExecutableArchitecture(distribution.executable);",
-  );
-  const signingIndex = packageScript.indexOf(
-    "signWithDeveloperId(packagedAppPath",
-  );
-  const sectionCaptureIndex = packageScript.indexOf(
-    "const executableSections = macosExecutableSections(",
-  );
-  const sectionVerificationIndex = packageScript.indexOf(
-    "  verifyMacosExecutableSections(",
-    signingIndex,
-  );
-  assert.notEqual(appIconStagingIndex, -1);
-  assert.notEqual(stagingIndex, -1);
-  assert.notEqual(agentCoreStagingIndex, -1);
-  assert.notEqual(agentCoreVerificationIndex, -1);
-  assert.notEqual(licenseResourceIndex, -1);
-  assert.notEqual(ripgrepSigningIndex, -1);
-  assert.notEqual(architectureIndex, -1);
-  assert.notEqual(signingIndex, -1);
-  assert.notEqual(minimumVersionStagingIndex, -1);
-  assert.ok(minimumVersionStagingIndex < signingIndex);
-  assert.notEqual(sectionCaptureIndex, -1);
-  assert.notEqual(sectionVerificationIndex, -1);
-  assert.ok(sectionCaptureIndex < appIconStagingIndex);
-  assert.ok(signingIndex < sectionVerificationIndex);
-  assert.ok(
-    sectionVerificationIndex <
-      packageScript.indexOf("    ...verifyPackagedMacosApp("),
-  );
-  assert.ok(appIconStagingIndex < stagingIndex);
-  assert.ok(stagingIndex < agentCoreStagingIndex);
-  assert.ok(licenseResourceIndex < agentCoreStagingIndex);
-  assert.ok(agentCoreStagingIndex < agentCoreVerificationIndex);
-  assert.ok(agentCoreVerificationIndex < ripgrepSigningIndex);
-  assert.ok(ripgrepSigningIndex < signingIndex);
-  assert.ok(appIconStagingIndex < architectureIndex);
-  assert.ok(appIconStagingIndex < signingIndex);
-  assert.ok(stagingIndex < signingIndex);
-  assert.ok(stagingIndex < architectureIndex);
-  assert.ok(architectureIndex < signingIndex);
-  assert.doesNotMatch(packageScript, /previewMacosPackage|legacyPackage/u);
+test("ZIP and DMG comparison rejects different bytes under identical names", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "macos-archive-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const a = path.join(root, "archive"),
+    b = path.join(root, "image");
+  for (const dir of [a, b]) {
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, "signed-executable"), "bytes");
+  }
+  compareAppTrees(a, b);
+  writeFileSync(path.join(b, "signed-executable"), "bytEs");
+  assert.throws(() => compareAppTrees(a, b), /bundle file differs/);
 });
 
-test("final DMG verification preserves the original build section baseline", () => {
-  const packageScript = readFileSync(
-    new URL("./package-macos.mjs", import.meta.url),
-    "utf8",
-  );
-  const diskImageVerification = packageScript.slice(
-    packageScript.indexOf("function verifyDistributionDiskImage("),
-    packageScript.indexOf("function notarizeDiskImage("),
-  );
-  assert.match(diskImageVerification, /"attach",\s*"-readonly"/u);
-  assert.match(
-    diskImageVerification,
-    /verifyMacosExecutableSections\(\s*executableSections,\s*readFileSync\(\s*path\.join\(\s*mountPoint,/u,
-  );
-  assert.match(
-    diskImageVerification,
-    /verifyMacosMinimumSystemVersion\(path\.join\(mountPoint, expectedAppName\)\)/u,
-  );
-  assert.match(
-    packageScript,
-    /verifyDistributionDiskImage\(\s*identity,\s*distributionDiskImagePath,\s*executableSections,/u,
-  );
-  assert.match(
-    packageScript,
-    /notarizeDiskImage\(\s*identity,\s*distribution\.diskImagePath,\s*signature\.executableSections,/u,
-  );
-});
+test(
+  "rename the SDK archive per architecture and preserve the app in the update ZIP",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "macos-dmg-zip-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const app = path.join(root, "metawork.app"),
+      sdk = path.join(root, "sdk.dmg");
+    mkdirSync(app);
+    for (const target of macosPackageTargetIds("all")) {
+      const { diskImageName, updateArchivePath } =
+        macosDistributionForAgentCoreTarget(target);
+      const dmg = path.join(root, diskImageName),
+        zip = path.join(root, path.basename(updateArchivePath));
+      writeFileSync(sdk, target);
+      writeFileSync(path.join(app, "payload"), target);
+      prepareArchives(sdk, dmg, app, zip);
+      assert.equal(readFileSync(dmg, "utf8"), target);
+      assert.throws(() => readFileSync(sdk), /ENOENT/);
+      const unpack = path.join(root, target);
+      execFileSync("/usr/bin/ditto", ["-x", "-k", zip, unpack]);
+      compareAppTrees(app, path.join(unpack, "metawork.app"));
+    }
+  },
+);
 
-test("distribution DMG Finder layout presents left-to-right installation", () => {
-  const script = buildDmgFinderLayoutScript('/tmp/layout "target"');
-  assert.match(script, /set targetWindow to front window/u);
-  assert.equal(
-    script.match(/bounds of targetWindow to \{100, 100, 700, 440\}/gu)?.length,
-    2,
-  );
-  assert.match(script, /bounds of targetWindow to \{100, 100, 700, 440\}/u);
-  assert.match(script, /position of item "MetaWork\.app".*\{165, 135\}/u);
-  assert.match(script, /position of item "Applications".*\{435, 135\}/u);
-  assert.match(script, /POSIX file "\/tmp\/layout \\"target\\""/u);
-  assert.throws(
-    () => buildDmgFinderLayoutScript("/tmp/invalid\0path"),
-    /contains NUL/u,
-  );
-});
+const developerId = `1) ${fingerprint} "${distributionIdentityName}"`;
+const otherIdentity = `2) ${secondFingerprint} "Apple Distribution: Developer Name (${teamId})"`;
+const secondDeveloperId = `2) ${secondFingerprint} "Developer ID Application: Second Developer (${teamId})"`;
 
-test("distribution signing selects only one Developer ID Application identity", () => {
-  const output = `
-  1) ${secondFingerprint} "${distributionIdentityName}"
-     1 valid identities found
-`;
-  assert.equal(
-    isDeveloperIdApplicationIdentityName(distributionIdentityName),
-    true,
-  );
-  assert.deepEqual(selectDistributionCodeSigningIdentity(output), {
-    fingerprint: secondFingerprint,
-    name: distributionIdentityName,
+function signingPreflight(status, identities) {
+  const keychain = "/fixture/login.keychain-db";
+  return findDistributionIdentity(keychain, (command, args) => {
+    if (command === "/usr/bin/xcrun") {
+      assert.deepEqual(args, [
+        "swift",
+        "packaging/macos/keychain-status.swift",
+        keychain,
+      ]);
+      return { stdout: status + "\n" };
+    }
+    assert.equal(status, "unlocked", "checked identities in a locked keychain");
+    assert.equal(command, "/usr/bin/security");
+    assert.deepEqual(args, [
+      "find-identity",
+      "-v",
+      "-p",
+      "codesigning",
+      keychain,
+    ]);
+    return { stdout: identities };
   });
+}
+
+test("signing preflight rejects a locked keychain before looking for identities", () => {
   assert.throws(
-    () =>
-      selectDistributionCodeSigningIdentity(
-        `1) ${fingerprint} "Apple Distribution: Developer Name (${teamId})"`,
-      ),
+    () => signingPreflight("locked"),
+    /signing keychain is locked/u,
+  );
+});
+
+test("signing preflight rejects a keychain without a Developer ID Application identity", () => {
+  assert.throws(
+    () => signingPreflight("unlocked", otherIdentity),
     /Developer ID Application.*found 0/u,
   );
+});
+
+test("signing preflight rejects multiple Developer ID Application identities", () => {
   assert.throws(
-    () =>
-      selectDistributionCodeSigningIdentity(
-        `${output}\n3) ${fingerprint} "Developer ID Application: Second Developer (${teamId})"`,
-      ),
-    /found 2/u,
+    () => signingPreflight("unlocked", developerId + "\n" + secondDeveloperId),
+    /Developer ID Application.*found 2/u,
+  );
+});
+
+test("signing preflight selects the unique Developer ID Application identity", () => {
+  assert.deepEqual(
+    signingPreflight("unlocked", developerId + "\n" + otherIdentity),
+    {
+      fingerprint,
+      name: distributionIdentityName,
+    },
   );
 });
 
@@ -477,107 +417,6 @@ test("Developer ID certificate metadata binds the selected fingerprint and Team 
   assert.throws(
     () => parseDeveloperIdCertificateReport("subject=CN=missing metadata"),
     /did not contain/u,
-  );
-});
-
-test("a lost Apple timestamp is retried and anything else is not", () => {
-  // What the 0.2.13 release actually saw. The connection to Apple's RFC 3161
-  // service never completed - SYN retransmitted to port 80 until a ~15s
-  // timeout, no HTTP request sent - and codesign reported it as this, so this
-  // is the text the retry has to recognise.
-  const observed =
-    "codesign --force --sign 0123 --timestamp MetaWork.app failed with exit code 1\nMetaWork.app: A timestamp was expected but was not found.";
-  assert.ok(isTimestampServiceFailure(observed));
-  for (const transient of [
-    "MetaWork.app: The timestamp service is not available.",
-    "metawork.dmg: errSecCSTimestampServiceNotAvailable",
-    "metawork.dmg: errSecCSTimestampRejection",
-    "productsign: error -67882",
-  ]) {
-    assert.ok(isTimestampServiceFailure(transient), transient);
-  }
-  // A certificate, keychain, policy or entitlement failure is a real problem.
-  // Retrying it would only reach the same refusal more slowly, and would hide
-  // it behind minutes of waiting at the one point a release cannot afford to
-  // be ambiguous.
-  for (const fatal of [
-    "MetaWork.app: code object is not signed at all",
-    "The specified item could not be found in the keychain.",
-    "MetaWork.app: resource fork, Finder information, or similar detritus not allowed",
-    "user interaction is not allowed",
-    "Warning: unable to build chain to self-signed root for signer",
-    "errSecInternalComponent",
-    "error: The operation could not be completed. Invalid argument -67881234",
-  ]) {
-    assert.ok(!isTimestampServiceFailure(fatal), fatal);
-    assert.equal(timestampRetryPlan(1, fatal), null);
-  }
-
-  // Bounded, with growing waits: four retries after the first attempt, then
-  // the failure surfaces. A service still refusing after that is an outage to
-  // report, not something to hold the release machine in front of.
-  assert.deepEqual(
-    [1, 2, 3, 4].map(
-      (attempt) => timestampRetryPlan(attempt, observed).delaySeconds,
-    ),
-    [10, 20, 40, 80],
-  );
-  assert.equal(timestampRetryPlan(1, observed).attempts, 5);
-  assert.equal(timestampRetryPlan(5, observed), null);
-  assert.equal(timestampRetryPlan(6, observed), null);
-});
-
-test("no timestamped signature bypasses the retry", () => {
-  const packageScript = readFileSync(
-    new URL("./package-macos.mjs", import.meta.url),
-    "utf8",
-  );
-  // Both signing sites - the application and its disk image - go through the
-  // retrying runner, and nothing hands --timestamp straight to run().
-  assert.equal(
-    packageScript.match(/runTimestampedCodesign\(/gu).length,
-    3,
-    "one definition and both signing sites",
-  );
-  for (const call of packageScript.match(
-    /run\("\/usr\/bin\/codesign",[\s\S]{0,400}/gu,
-  ) ?? []) {
-    assert.doesNotMatch(call.slice(0, call.indexOf(");") + 2), /--timestamp/u);
-  }
-  assert.equal(packageScript.match(/"--timestamp"/gu).length, 2);
-  // Classification needs the failure text, so the signing call captures its
-  // output instead of inheriting it.
-  assert.match(
-    packageScript,
-    /run\("\/usr\/bin\/codesign", args, \{ capture: true \}\)/u,
-  );
-});
-
-test("notary submission parser accepts only a typed terminal result", () => {
-  const id = "12345678-1234-4abc-8def-1234567890ab";
-  assert.deepEqual(
-    parseNotarySubmission(
-      JSON.stringify({
-        id,
-        message: "Processing complete",
-        status: "Accepted",
-      }),
-    ),
-    { id, status: "Accepted" },
-  );
-  assert.deepEqual(
-    parseNotarySubmission(JSON.stringify({ id, status: "Invalid" })),
-    { id, status: "Invalid" },
-  );
-  assert.throws(() => parseNotarySubmission("not json"), /not valid JSON/u);
-  assert.throws(
-    () =>
-      parseNotarySubmission(JSON.stringify({ id: "bad", status: "Accepted" })),
-    /invalid shape/u,
-  );
-  assert.throws(
-    () => parseNotarySubmission(JSON.stringify({ id, status: "Unknown" })),
-    /invalid shape/u,
   );
 });
 

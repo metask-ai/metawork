@@ -25,8 +25,8 @@ import {
 
 const leftPreference = "metawork.panel.workspaces";
 const leftWidthPreference = "metawork.panel.workspaces.width";
-const defaultLeftWidth = 320;
 const minimumLeftWidth = 240;
+const defaultLeftWidth = minimumLeftWidth;
 const maximumLeftWidth = 480;
 const leftWidthStep = 16;
 const primaryNavigationWidth = 64;
@@ -501,6 +501,7 @@ export function AppShell({
       }}
       onKeyDown={(event) => {
         if (
+          event.key !== "Escape" ||
           isInputMethodKey(
             event.nativeEvent,
             compositionTarget.current !== null,
@@ -509,10 +510,14 @@ export function AppShell({
           return;
         const target = event.target as HTMLElement;
         if (
-          target.closest('[role="dialog"], [role="menu"], [role="alertdialog"]')
+          target.closest(
+            '[role="dialog"], [role="menu"], [role="alertdialog"]',
+          ) ||
+          // The modal can mount one frame before it receives initial focus.
+          document.querySelector('[role="dialog"][data-open]')
         )
           return;
-        if (drawerOpen && event.key === "Escape" && !event.defaultPrevented) {
+        if (drawerOpen && !event.defaultPrevented) {
           event.preventDefault();
           dismissDrawer();
           return;

@@ -216,6 +216,10 @@ const App = struct {
     mcp_candidate_turn: bool = false,
     log_deadline: ?std.Io.Clock.Timestamp = null,
     exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
+    last_auto_reload_ns: ?u64 = null,
+    recovery_pending: bool = false,
+    recovery_dialog: ?native_sdk.platform.DialogRequestId = null,
+    recovery_deferred: ?enum { hidden, busy, unsupported } = null,
     window_logged: bool = false,
     exit_logged: bool = false,
     single_instance: ?*app_single_instance.Coordinator = null,
@@ -254,6 +258,7 @@ const App = struct {
             }),
             .source_fn = source,
             .start_fn = start,
+            .handles_webview_process_gone = true,
             .event_fn = event,
             .stop_fn = stop,
         };
@@ -388,6 +393,7 @@ const App = struct {
         const runtime = self.platform.native_runtime orelse return error.RuntimeUnavailable;
         try runtime.showWindow(app_window.main_window_id);
         try runtime.focusWindow(app_window.main_window_id);
+        self.promptRecovery(runtime);
         logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(product_identity.version), .peer_commit = log.BuildCommit.init(product_identity.commit), .peer_build_type = product_identity.build_kind });
     }
 
@@ -626,12 +632,10 @@ const App = struct {
                 .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
                 .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
                 .installer_directory = self.installer_directory,
-                .receipt_directory = std.fs.path.dirname(self.installer_directory),
-                .running_release = if (product_identity.artifact_kind == .release) product_identity.version else null,
-                .macos = if (builtin.os.tag == .macos) native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version) else null,
+                .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
             };
-            self.updates.?.start(product_identity.automatic_update_checks);
-            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .restart_fn = requestUpdateRestart });
+            startUpdateChecks(&self.updates.?);
+            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
             self.startInbox(control_storage, native_runtime.app_active);
 
@@ -660,6 +664,11 @@ const App = struct {
             self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
+        coordinator.sdk_updates = product_identity.sdk_updates;
+        coordinator.start(product_identity.automatic_update_checks);
     }
 
     fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
@@ -701,6 +710,10 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestInstall(expected_version) else .unavailable;
     }
+    fn cancelUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.updates) |*coordinator| coordinator.cancelInstall(expected_version) else .unavailable;
+    }
     fn requestUpdateRestart(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestRestart(expected_version) else .unavailable;
@@ -715,6 +728,12 @@ const App = struct {
             .stderr = .ignore,
         });
     }
+    fn quitFromWindow(self: *App) !void {
+        self.exit_reason = .user_quit;
+        if (self.single_instance) |coordinator| coordinator.stopIngress();
+        try self.platform.requestExplicitQuit();
+    }
+
     fn quitForUpdate(context: ?*anyopaque) anyerror!void {
         const self: *App = @ptrCast(@alignCast(context.?));
         const previous = self.exit_reason;
@@ -789,6 +808,8 @@ const App = struct {
 
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        self.recovery_dialog = null;
+        self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
         // The SDK can terminate the process as soon as this callback returns.
         // It delivers a generic shutdown for both session end and normal quit.
@@ -925,6 +946,137 @@ const App = struct {
         return false;
     }
 
+    fn webViewGone(self: *App, runtime: *native_sdk.Runtime, gone: native_sdk.platform.WebViewProcessGoneEvent) void {
+        if (gone.window_id != app_window.main_window_id or !std.mem.eql(u8, gone.label, "main")) return;
+        if (self.dispatcher) |dispatcher| {
+            if (dispatcher.connectedWindow() == gone.window_id) dispatcher.breakConnection();
+        }
+        const elapsed: ?u64 = if (self.last_auto_reload_ns) |last| gone.timestamp_ns -| last else null;
+        const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
+        var failure: ?anyerror = null;
+        if (attempt) {
+            self.cancelRecoveryDialog(runtime);
+            self.recovery_deferred = null;
+            self.last_auto_reload_ns = gone.timestamp_ns;
+            runtime.reloadWindows(self.app()) catch |err| {
+                failure = err;
+            };
+        }
+        self.recovery_pending = !attempt or failure != null;
+        const decision: enum { reload_requested, gave_up, reload_failed } = if (!attempt) .gave_up else if (failure != null) .reload_failed else .reload_requested;
+        if (logging.sink()) |sink| sink.record(if (self.recovery_pending) .@"error" else .warn, .@"app.webview_process_gone", .{
+            .window_id = gone.window_id,
+            .process = gone.process,
+            .reason = gone.reason,
+            .platform_code = gone.platform_code,
+            .since_last_auto_ms = if (elapsed) |ns| @as(?u64, ns / std.time.ns_per_ms) else null,
+            .decision = decision,
+            .@"error" = failure,
+            .origin = if (failure) |err| reloadFailureOrigin(err) else switch (gone.reason) {
+                .unknown => log.Origin.unknown,
+                .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
+            },
+        });
+        self.promptRecovery(runtime);
+    }
+
+    fn cancelRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) void {
+        const id = self.recovery_dialog orelse return;
+        self.recovery_dialog = null;
+        runtime.cancelDialog(id);
+    }
+
+    fn settleRecoveryIfConnected(self: *App, runtime: *native_sdk.Runtime) void {
+        if (!self.recovery_pending) return;
+        const dispatcher = self.dispatcher orelse return;
+        if (dispatcher.connectedWindow() != app_window.main_window_id) return;
+        self.recovery_pending = false;
+        self.recovery_deferred = null;
+        self.cancelRecoveryDialog(runtime);
+    }
+
+    fn promptRecovery(self: *App, runtime: *native_sdk.Runtime) void {
+        self.settleRecoveryIfConnected(runtime);
+        if (!self.recovery_pending or self.recovery_dialog != null) return;
+        var windows: [1]native_sdk.WindowInfo = undefined;
+        const list = runtime.listWindows(&windows);
+        const deferred: @TypeOf(self.recovery_deferred) = if (list.len == 0 or !list[0].open or list[0].hidden)
+            .hidden
+        else if (!self.platform.supportsAsyncDialogs())
+            .unsupported
+        else if (runtime.pendingDialogCount() != 0)
+            .busy
+        else
+            null;
+        if (deferred) |reason| {
+            if (self.recovery_deferred != reason) {
+                if (logging.sink()) |sink| sink.record(if (reason == .unsupported) .warn else .info, .@"app.webview_recovery_dialog", .{
+                    .result = reason,
+                    .origin = @as(?log.Origin, if (reason == .unsupported) .environment else null),
+                });
+            }
+            self.recovery_deferred = reason;
+            return;
+        }
+        self.recovery_deferred = null;
+        self.requestRecoveryDialog(runtime) catch |err| {
+            logging.warn(.@"app.webview_recovery_dialog", .{ .result = .request_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
+        };
+    }
+
+    fn requestRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) !void {
+        try runtime.focusWindow(app_window.main_window_id);
+        const zh = systemChinese();
+        self.recovery_dialog = try runtime.requestMessageDialog(.{
+            .title = "MetaWork",
+            .style = .warning,
+            .message = if (zh) "界面意外退出，自动恢复已停止。重新加载不会中断正在运行的任务。退出 MetaWork 会中断这些任务。" else "The interface closed unexpectedly and automatic recovery has stopped. Reloading keeps running tasks active. Quitting MetaWork interrupts them.",
+            .primary_button = if (zh) "重新加载" else "Reload",
+            .secondary_button = if (zh) "退出 MetaWork" else "Quit MetaWork",
+        }, app_window.main_window_id, .{ .context = self, .on_result = recoveryChoice });
+    }
+
+    fn recoveryChoice(context: *anyopaque, runtime: *native_sdk.Runtime, _: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(context));
+        self.settleRecoveryIfConnected(runtime);
+        if (self.recovery_dialog != result.id) {
+            logging.record(.@"app.webview_recovery_dialog", .{ .result = .superseded, .request_id = result.id });
+            return;
+        }
+        self.recovery_dialog = null;
+        switch (result.outcome) {
+            .cancelled => logging.record(.@"app.webview_recovery_dialog", .{ .result = .dismissed, .request_id = result.id, .origin = .unknown }),
+            .failed => logging.warn(.@"app.webview_recovery_dialog", .{ .result = .failed, .request_id = result.id, .origin = .unknown }),
+            .selected => switch (result.button) {
+                .primary => {
+                    logging.record(.@"app.webview_recovery_dialog", .{ .result = .reload, .request_id = result.id, .origin = .user });
+                    self.last_auto_reload_ns = null;
+                    runtime.reloadWindows(self.app()) catch |err| {
+                        if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
+                        self.promptRecovery(runtime);
+                        return;
+                    };
+                    self.recovery_pending = false;
+                    logging.record(.@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_requested, .origin = .user });
+                },
+                .secondary => {
+                    logging.record(.@"app.webview_recovery_dialog", .{ .result = .quit, .request_id = result.id, .origin = .user });
+                    try self.quitFromWindow();
+                    self.recovery_pending = false;
+                },
+                .tertiary => logging.warn(.@"app.webview_recovery_dialog", .{ .result = .unexpected_button, .request_id = result.id, .origin = .internal }),
+            },
+        }
+    }
+
+    fn reloadFailureOrigin(err: anyerror) log.Origin {
+        return switch (err) {
+            error.OutOfMemory, error.AccessDenied => .environment,
+            error.WebViewLayerNotBuilt, error.FrontendAssetsNotFound => .internal,
+            else => .unknown,
+        };
+    }
+
     fn event(
         context: *anyopaque,
         native_runtime: *native_sdk.Runtime,
@@ -932,12 +1084,17 @@ const App = struct {
     ) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         var windows: [1]native_sdk.WindowInfo = undefined;
+        self.settleRecoveryIfConnected(native_runtime);
         if (value == .lifecycle and value.lifecycle == .start and native_runtime.listWindows(&windows).len != 0 and windows[0].id == app_window.main_window_id and windows[0].open) {
             logging.record(.@"app.window_created", .{ .window_id = app_window.main_window_id });
             self.window_logged = true;
         }
         switch (value) {
+            .webview_process_gone => |gone| self.webViewGone(native_runtime, gone),
             .effects_wake => {
+                // The SDK adopts dialog results before this wake, so a
+                // dialog that kept the prompt busy may have settled now.
+                if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
@@ -1035,14 +1192,12 @@ const App = struct {
                 if (command.source == .tray) {
                     const result = self.platform.handleTrayCommand(command.tray_item_id);
                     logging.record(.@"app.tray_command", .{ .item_id = command.tray_item_id, .result = result });
-                    if (result == .quit_requested) {
-                        self.exit_reason = .user_quit;
-                        if (self.single_instance) |coordinator| coordinator.stopIngress();
-                        try self.platform.requestExplicitQuit();
-                    }
+                    if (result == .quit_requested) try self.quitFromWindow();
+                    if (command.tray_item_id == app_window.tray_open_id) self.promptRecovery(native_runtime);
                 } else if (command.source == .notification and command.window_id == app_window.main_window_id) {
                     if (app_window.notificationTaskId(command.name)) |task_id| {
                         self.platform.activateMainWindow();
+                        self.promptRecovery(native_runtime);
                         if (self.dispatcher) |dispatcher| try dispatcher.openTaskFromNotification(task_id);
                     }
                 }
@@ -1051,7 +1206,10 @@ const App = struct {
             .lifecycle => |phase| if (phase == .activate or phase == .deactivate) {
                 // OS URL opens activate the existing process on macOS. Restore
                 // its main window as well, including a tray-hidden window.
-                if (phase == .activate) self.platform.activateMainWindow();
+                if (phase == .activate) {
+                    self.platform.activateMainWindow();
+                    self.promptRecovery(native_runtime);
+                }
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
@@ -1430,6 +1588,7 @@ pub fn run(init: std.process.Init) !void {
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
@@ -1653,6 +1812,10 @@ pub fn run(init: std.process.Init) !void {
     const mode = frontend.mode(init.environ_map);
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Read the previous install receipt under the primary lease before the
+    // runner configures the SDK engine (which also consumes that receipt).
+    if (builtin.os.tag == .macos and product_identity.build_kind == .distribution) if (logging.sink()) |sink|
+        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version), paths_state.dataDir(), product_identity.version, sink);
     try runner.runWithOptions(app.app(), .{
         .app_name = "MetaWork",
         .window_title = "MetaWork",
@@ -1698,6 +1861,24 @@ test "Application canonical paths test roots" {
 test "Windows window chrome Application test roots" {
     _ = app_window;
     _ = app_platform;
+}
+
+test "single-instance registry resolves the installed Windows Host" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const root = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_TEST_INSTALLED_ROOT") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(root);
+    const host = try std.fs.path.join(std.testing.allocator, &.{ root, "app", "bin", "metawork.exe" });
+    defer std.testing.allocator.free(host);
+    const build: @import("app/single_instance.zig").Build = .{ .kind = .distribution, .commit = "a" ** 40 };
+    _ = try app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = host });
+    for ([_][]const u8{ "metawork.exe", "bin\\metawork.exe" }) |relative| {
+        const other = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
+        defer std.testing.allocator.free(other);
+        try std.testing.expectError(error.InvalidTarget, app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = other }));
+    }
 }
 
 test "main-loop wake Application test roots" {
@@ -1965,6 +2146,10 @@ test "quitting closes Product Control before releasing the Account it reads" {
     // that just closed. Releasing Account first makes that a read of freed
     // memory, which fails Account's main-thread assertion.
     try std.testing.expect(!composition.closeAfterRunner(account_runtime));
+}
+
+pub fn testDistributionBrowserDownload() !void {
+    try update_coordinator.testDistributionBrowserDownload(App.startUpdateChecks);
 }
 
 test "MCP Application composition imports the startup owner" {
@@ -2689,4 +2874,261 @@ test "single-instance secondary file contains only header and legacy result" {
         try std.testing.expect(std.mem.indexOf(u8, result, field) != null);
     try std.testing.expect(lines.next() == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ui.log", .{}));
+}
+
+test "SDK consumption WebView recovery owns the interval, delayed prompt and user choices" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    try std.testing.expect(app.handles_webview_process_gone);
+    const Spy = struct {
+        var loads: usize = 0;
+        var fail = false;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            loads += 1;
+            if (fail) return error.AccessDenied;
+        }
+    };
+    Spy.loads = 0;
+    Spy.fail = false;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    const ns = std.time.ns_per_s;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    logging.install(.ui, .{ .directory = path, .session = logging.newSession(io) });
+    defer logging.close(logging.deadline(io, 1000));
+
+    try App.event(&host, runtime, .{ .webview_process_gone = .{ .window_id = 1, .label = "child", .process = .content, .reason = .unknown, .timestamp_ns = 0 } });
+    try std.testing.expectEqual(0, Spy.loads);
+    try runtime.hideWindow(1);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 0));
+    try std.testing.expectEqual(1, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 20 * ns));
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expectEqual(@as(?u64, 0), host.last_auto_reload_ns);
+    var windows: [1]native_sdk.WindowInfo = undefined;
+    try std.testing.expect(runtime.listWindows(&windows)[0].hidden);
+    try runtime.dispatchCommand(app, .{ .source = .tray, .name = "metawork.tray.open", .tray_item_id = app_window.tray_open_id });
+    const first = host.recovery_dialog.?;
+    try App.event(&host, runtime, .{ .lifecycle = .activate });
+    try std.testing.expectEqual(first, host.recovery_dialog.?);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(first, .cancelled, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try App.event(&host, runtime, .{ .lifecycle = .activate });
+    const second = host.recovery_dialog.?;
+    try std.testing.expect(first != second);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 45 * ns));
+    runtime.adoptDialogResults();
+    try std.testing.expect(!host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expectEqual(2, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 75 * ns));
+    try std.testing.expectEqual(3, Spy.loads);
+    try runtime.dispatchPlatformEvent(app, .{ .webview_process_gone = .{ .window_id = 1, .label = "main", .process = .browser, .reason = .launch_failed, .platform_code = -42, .timestamp_ns = 76 * ns } });
+    try std.testing.expectEqual(3, Spy.loads);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .failed, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.recovery_pending);
+    try host.instanceHandoff();
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.last_auto_reload_ns == null and !host.recovery_pending);
+    try std.testing.expectEqual(4, Spy.loads);
+    Spy.fail = true;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 77 * ns));
+    try std.testing.expectEqual(5, Spy.loads);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(6, Spy.loads);
+    try std.testing.expect(host.recovery_pending);
+    // Other native UI owns the parent. Opening while busy must not queue another dialog.
+    const other = try runtime.requestMessageDialog(.{ .title = "Other", .message = "Other" }, 1, .{ .context = &host, .on_result = App.dismissSwitchError });
+    try host.instanceHandoff();
+    try std.testing.expect(host.recovery_dialog == null);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try harness.null_platform.finishDialog(other, .cancelled, "", .primary);
+    runtime.adoptDialogResults();
+
+    // Reject request admission itself, before a dialog ID is allocated.
+    const original_allocator = runtime.owned_allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    runtime.owned_allocator = failing.allocator();
+    host.promptRecovery(runtime);
+    runtime.owned_allocator = original_allocator;
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    // Force an error preparing the request. The next open can try again.
+    const services = &runtime.options.platform.services;
+    const cancel = services.cancel_dialog_fn;
+    services.cancel_dialog_fn = null;
+    host.promptRecovery(runtime);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    services.cancel_dialog_fn = cancel;
+    const focus = services.focus_window_fn;
+    services.focus_window_fn = null;
+    host.promptRecovery(runtime);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    services.focus_window_fn = focus;
+    try App.event(&host, runtime, .{ .command = .{ .source = .notification, .name = "metawork.schedule.open.1", .window_id = 1 } });
+    try std.testing.expect(host.recovery_dialog != null);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .secondary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(.user_quit, host.exit_reason);
+    try std.testing.expectEqual(0, harness.null_platform.webview_reload_count);
+
+    logging.flush(logging.deadline(io, 2000));
+    const bytes = try tmp.dir.readFileAlloc(io, "ui.log", allocator, .limited(64 * 1024));
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(6, std.mem.count(u8, bytes, "\"event\":\"app.webview_process_gone\""));
+    const rows: []const []const []const u8 = &.{
+        &.{ "app.webview_process_gone", "warn", "reload_requested", "\"since_last_auto_ms\":null", "\"platform_code\":null", "\"origin\":\"unknown\"" },
+        &.{ "app.webview_process_gone", "error", "gave_up", "\"since_last_auto_ms\":20000", "\"process\":\"content\"", "\"reason\":\"unknown\"" },
+        &.{ "app.webview_process_gone", "error", "gave_up", "launch_failed", "\"platform_code\":-42", "\"origin\":\"environment\"" },
+        &.{ "app.webview_process_gone", "error", "reload_failed", "AccessDenied", "environment" },
+        &.{ "app.webview_recovery_dialog", "info", "hidden" },
+        &.{ "app.webview_recovery_dialog", "info", "busy" },
+        &.{ "app.webview_recovery_dialog", "warn", "unsupported", "environment" },
+        &.{ "app.webview_recovery_dialog", "warn", "request_failed", "OutOfMemory", "environment" },
+        &.{ "app.webview_recovery_dialog", "info", "dismissed", "unknown" },
+        &.{ "app.webview_recovery_dialog", "info", "superseded", "request_id" },
+        &.{ "app.webview_recovery_dialog", "warn", "failed", "unknown" },
+        &.{ "app.webview_recovery_dialog", "warn", "request_failed", "UnsupportedService" },
+        &.{ "app.webview_recovery_dialog", "info", "\"result\":\"reload\"", "user" },
+        &.{ "app.webview_recovery_dialog", "info", "\"result\":\"quit\"", "user" },
+        &.{ "app.webview_manual_reload", "info", "dialog", "reload_requested", "user" },
+        &.{ "app.webview_manual_reload", "error", "dialog", "reload_failed", "environment" },
+    };
+    for (rows) |fields| {
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.object.get("event").?.string, fields[0]) or
+                !std.mem.eql(u8, parsed.value.object.get("level").?.string, fields[1])) continue;
+            for (fields[2..]) |field| {
+                if (!std.mem.containsAtLeast(u8, line, 1, field)) break;
+            } else break;
+        } else {
+            std.debug.print("missing recovery log with {s} / {s} / {s}\n", .{ fields[0], fields[1], fields[2] });
+            return error.MissingRecoveryLog;
+        }
+    }
+}
+
+test "SDK consumption WebView recovery re-prompts once a busy dialog settles" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    const Spy = struct {
+        var fail = false;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            if (fail) return error.AccessDenied;
+        }
+    };
+    Spy.fail = false;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    const ns = std.time.ns_per_s;
+
+    // A second loss inside the interval shows the recovery dialog.
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 0));
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 20 * ns));
+    try std.testing.expect(host.recovery_dialog != null);
+    const cancelled = host.recovery_dialog.?;
+    // A later loss may reload again, so MetaWork cancels its dialog; the
+    // reload then fails at once. The SDK holds the cancelled request until
+    // the platform's result is adopted on the next wake.
+    Spy.fail = true;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 50 * ns));
+    try std.testing.expectEqual(1, harness.null_platform.dialog_cancel_count);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expect(host.recovery_deferred != null and host.recovery_deferred.? == .busy);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+
+    // The platform posts the cancellation's wake; the SDK adopts the result
+    // and then dispatches `.effects_wake` to MetaWork.
+    var wakes: usize = 0;
+    while (harness.null_platform.takeWake()) |event| {
+        wakes += 1;
+        try runtime.dispatchPlatformEvent(app, event);
+    }
+    try std.testing.expect(wakes != 0);
+    try std.testing.expect(host.recovery_dialog != null);
+    const reprompted = host.recovery_dialog.?;
+    try std.testing.expect(reprompted != cancelled);
+    try std.testing.expect(host.recovery_pending and host.recovery_deferred == null);
+    try std.testing.expectEqual(1, runtime.pendingDialogCount());
+    try std.testing.expect(harness.null_platform.findPresentedDialog(reprompted) != null);
+
+    // Reload is chosen but fails at once. The choice is still being
+    // delivered, so the prompt waits as busy until the next wake.
+    try harness.null_platform.finishDialog(reprompted, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expect(host.last_auto_reload_ns == null);
+    try std.testing.expect(host.recovery_pending and host.recovery_dialog == null);
+    try std.testing.expect(host.recovery_deferred != null and host.recovery_deferred.? == .busy);
+    try std.testing.expectEqual(0, runtime.pendingDialogCount());
+    wakes = 0;
+    while (harness.null_platform.takeWake()) |event| {
+        wakes += 1;
+        try runtime.dispatchPlatformEvent(app, event);
+    }
+    try std.testing.expect(wakes != 0);
+    try std.testing.expect(host.recovery_dialog != null);
+    const after_reload = host.recovery_dialog.?;
+    try std.testing.expect(after_reload != reprompted);
+    try std.testing.expect(host.recovery_pending and host.recovery_deferred == null);
+    try std.testing.expect(harness.null_platform.findPresentedDialog(after_reload) != null);
+}
+
+test "SDK consumption WebView loss revokes the connected generation once" {
+    const allocator = std.testing.allocator;
+    const h = try native_sdk.TestHarness().create(allocator, .{});
+    defer h.destroy(allocator);
+    _ = try h.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    var platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    try platform.start(&h.runtime);
+    defer platform.stop(&h.runtime);
+    const control = try allocator.create(product_control.Runtime);
+    defer allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, "/tmp/metawork-recovery-test");
+    defer control.deinit();
+    var dispatcher = try bridge_api.Dispatcher.init(allocator, control, undefined, undefined, platform.dispatcherPlatform(), .{}, 1);
+    defer dispatcher.deinit();
+    h.runtime.options.bridge = dispatcher.register(bridge_api.policy.product(.release));
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = platform, .dispatcher = &dispatcher };
+    const app = host.app();
+    const connect = "{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}";
+    const handshake: native_sdk.platform.Event = .{ .bridge_message = .{ .bytes = connect, .origin = "zero://app", .window_id = 1 } };
+    try h.runtime.dispatchPlatformEvent(app, handshake);
+    const old = dispatcher.productDelivery().connectedGeneration().?;
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(1, "main", 0));
+    try std.testing.expect(dispatcher.connectedWindow() == null);
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(1, "main", 1));
+    try std.testing.expect(dispatcher.connectedWindow() == null);
+    try h.runtime.dispatchPlatformEvent(app, handshake);
+    try std.testing.expect(dispatcher.productDelivery().connectedGeneration().? > old);
+    host.promptRecovery(&h.runtime);
+    try std.testing.expect(!host.recovery_pending and host.recovery_dialog == null);
 }
