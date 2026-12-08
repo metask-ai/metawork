@@ -179,7 +179,7 @@ import {
 import {
   MediaLightbox,
   type MediaViewerTarget,
-} from "../features/media/MediaLightbox.tsx";
+} from "../components/MediaLightbox.tsx";
 import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
@@ -602,8 +602,9 @@ export default function App() {
     },
     [],
   );
-  const [attachmentViewer, setAttachmentViewer] =
-    useState<MediaViewerTarget | null>(null);
+  const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
+    import("../bridge/contracts.ts").MediaTarget
+  > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
   const attachmentOperation = useRef<{

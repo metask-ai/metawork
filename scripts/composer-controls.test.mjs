@@ -113,7 +113,7 @@ const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
 const { MediaLightbox } = await vite.ssrLoadModule(
-  "/src/features/media/MediaLightbox.tsx",
+  "/src/components/MediaLightbox.tsx",
 );
 const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(

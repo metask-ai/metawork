@@ -1,24 +1,27 @@
 import { useEffect, useState } from "react";
-import type {
-  FilePreview,
-  FilePreviewLoadOptions,
-  MediaTarget,
-  FileTarget,
-} from "../../bridge/contracts.ts";
-import { ImageFileActions, type MenuFile } from "../../components/FileMenu.tsx";
-import { previewImageCopy } from "../../components/preview-image-copy.ts";
-import { Dialog } from "../../components/ui/dialog.tsx";
-import { ImageLightboxPopup } from "../../components/ImageLightboxPopup.tsx";
-import { useI18n } from "../../i18n/context.ts";
+import { ImageFileActions, type MenuFile } from "./FileMenu.tsx";
+import { previewImageCopy, type CopyableImage } from "./preview-image-copy.ts";
+import { Dialog } from "./ui/dialog.tsx";
+import { ImageLightboxPopup } from "./ImageLightboxPopup.tsx";
+import { useI18n, type MessageId } from "../i18n/context.ts";
 
-type ImageTarget = MediaTarget | FileTarget;
-export type MediaViewerTarget<T extends ImageTarget = MediaTarget> = {
+// The view only needs a displayable state, the resource and its release handle.
+type PreviewState<Id> = Id extends `file_preview.state.${infer State}`
+  ? State
+  : never;
+type OriginalPreview = {
+  state: "ready" | PreviewState<MessageId>;
+  reason?: PreviewState<MessageId>;
+  image?: CopyableImage;
+  release?: () => void;
+};
+export type MediaViewerTarget<T> = {
   media: T;
   name: string;
 };
 
 /** Reads and owns the original independently of thumbnails and panel tabs. */
-export function MediaLightbox<T extends ImageTarget>({
+export function MediaLightbox<T>({
   target,
   load,
   securityEpoch,
@@ -27,7 +30,10 @@ export function MediaLightbox<T extends ImageTarget>({
   onClose,
 }: {
   target: MediaViewerTarget<T> | null;
-  load?: (target: T, options?: FilePreviewLoadOptions) => Promise<FilePreview>;
+  load?: (
+    target: T,
+    options: { signal: AbortSignal; priority: "interactive" },
+  ) => Promise<OriginalPreview>;
   file?: MenuFile;
   finalFocus?: React.RefObject<HTMLElement | null>;
   /// The security epoch the original is shown under. A newer one revokes it,
@@ -38,14 +44,14 @@ export function MediaLightbox<T extends ImageTarget>({
   const { t } = useI18n();
   const [result, setResult] = useState<{
     key: string;
-    value: FilePreview;
+    value: OriginalPreview;
   } | null>(null);
   const key = target ? JSON.stringify(target.media) : null;
   const preview = result?.key === key ? result.value : null;
 
   useEffect(() => {
     let current = true;
-    let owned: FilePreview | undefined;
+    let owned: OriginalPreview | undefined;
     const controller = new AbortController();
     setResult(null);
     if (!key || !load) return;
@@ -67,9 +73,6 @@ export function MediaLightbox<T extends ImageTarget>({
             key,
             value: {
               state: "error",
-              content: "",
-              truncated: false,
-              redacted: false,
             },
           });
       },
@@ -109,9 +112,6 @@ export function MediaLightbox<T extends ImageTarget>({
                   key,
                   value: {
                     state: "error",
-                    content: "",
-                    truncated: false,
-                    redacted: false,
                   },
                 }
               : null,
