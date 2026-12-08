@@ -496,6 +496,7 @@ pub const FakeCore = struct {
     // Retired handles remain address-stable for stale-handle assertions.
     sessions: [128]FakeSession = [_]FakeSession{.{}} ** 128,
     next_plan: Plan = .immediate,
+    expected_state_dir: ?[]const u8 = null,
     runtime_created: usize = 0,
     runtime_destroyed: usize = 0,
     runtime_destroy_busy_attempts: usize = 0,
@@ -1148,9 +1149,14 @@ pub fn runtimeCreate(
     std.debug.assert(config.?.enable_teams == 0);
     std.debug.assert(config.?.preview == 0);
     std.debug.assert(config.?.progress_updates == 0);
-    std.debug.assert(config.?.settings == null);
     fake_core.lock();
     defer fake_core.unlock();
+    if (fake_core.expected_state_dir) |expected| {
+        const settings = config.?.settings orelse return wire.STATUS_INVALID_ARGUMENT;
+        const path = sdk.borrowedBytes(settings.state_dir) catch return wire.STATUS_INVALID_ARGUMENT;
+        if (settings.struct_size != @sizeOf(wire.RuntimeSettingsV1) or !std.mem.eql(u8, expected, path))
+            return wire.STATUS_INVALID_ARGUMENT;
+    } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
     fake_core.image_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[0] else null;
     fake_core.delivery_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[1] else null;
