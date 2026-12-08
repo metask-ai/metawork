@@ -1,3 +1,4 @@
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -344,6 +345,7 @@ export function verifyWindowsRuntimeStage(
   distribution,
   manifest = packageManifest,
 ) {
+  verifyOfficeSkill(path.join(stagePath, "resources"));
   const executablePath = path.join(
     stagePath,
     "bin",

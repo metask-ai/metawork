@@ -719,7 +719,7 @@ test "Office component task requests fence superseded runs, other tasks and decl
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
     var local: TestDownload = .{};
-    var c = try Coordinator.init(a, std.testing.io, path, @embedFile("office_component_manifest"), @import("metawork_product_identity").version, local.transport(), null);
+    var c = try Coordinator.init(a, std.testing.io, path, @embedFile("office_input_lock"), local.transport(), null);
     defer c.deinit();
 
     const background = try c.dependencies(a, 1, 1, false);

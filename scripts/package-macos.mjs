@@ -1,3 +1,4 @@
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -643,6 +644,9 @@ function verifyApp(check, app, identity, distribution, sections) {
   });
   check("minimum system version", () => verifyMacosMinimumSystemVersion(app));
   check("Info.plist identity and icon names", () => verifyPlist(app));
+  check("Office Skill and format references", () =>
+    verifyOfficeSkill(path.join(app, "Contents/Resources")),
+  );
   check("compiled icons", () => verifyIconFiles(app));
   check("Renderer file set and digests", () => verifyRenderer(app));
   check("tray icon", () => verifyTrayIcon(app));

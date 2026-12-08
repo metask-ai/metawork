@@ -1,6 +1,6 @@
-import { copyFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const source = fileURLToPath(
   new URL("../src/product/skill/builtin/office/", import.meta.url),
@@ -11,17 +11,6 @@ const files = [
   "references/pptx.md",
   "references/xlsx.md",
 ];
-
-export function stageOfficeSkill(builtResources, packagedResources) {
-  const output = path.join(packagedResources, "skills", "office");
-  mkdirSync(path.join(output, "references"), { recursive: true });
-  for (const name of files)
-    copyFileSync(
-      path.join(builtResources, "skills", "office", name),
-      path.join(output, name),
-    );
-  verifyOfficeSkill(packagedResources);
-}
 
 export function verifyOfficeSkill(resourceRoot) {
   const root = path.join(resourceRoot, "skills", "office");
@@ -37,4 +26,14 @@ export function verifyOfficeSkill(resourceRoot) {
       )
     )
       throw new Error(`Packaged Office Skill differs: ${name}`);
+}
+
+if (
+  process.argv[1] &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
+) {
+  verifyOfficeSkill(process.argv[2]);
+  console.log(
+    "Verified installed Office Skill and DOCX, PPTX, XLSX references against source",
+  );
 }

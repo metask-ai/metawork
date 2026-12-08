@@ -9,6 +9,7 @@
         .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
     },
     .resources = .{
+        .{ .path = "src/product/skill/builtin/office", .target = "skills/office" },
         .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT", .platforms = .{"macos"} },
         .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys", .platforms = .{"macos"} },
         .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png", .platforms = .{"macos"} },
