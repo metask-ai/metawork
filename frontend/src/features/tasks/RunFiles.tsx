@@ -42,11 +42,7 @@ export function RunFiles({
   describe?: FileDescriber;
   load?: FilePreviewLoader;
   /** Absent while the Workspace cannot be browsed. */
-  onOpen?: (
-    displayPath: string,
-    opener: HTMLButtonElement,
-    enlarge?: boolean,
-  ) => void;
+  onOpen?: (displayPath: string, opener: HTMLButtonElement) => void;
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
@@ -176,9 +172,6 @@ export function RunFiles({
           load={load}
           describe={describe}
           onOpen={onOpen && ((opener) => onOpen(output.displayPath, opener))}
-          onEnlarge={
-            onOpen && ((opener) => onOpen(output.displayPath, opener, true))
-          }
         />,
       );
       continue;

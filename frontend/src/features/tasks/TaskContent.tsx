@@ -573,7 +573,6 @@ type TaskContentProps = {
     runId: string,
     reference: FileReferenceView,
     opener: HTMLButtonElement,
-    enlarge?: boolean,
   ) => void;
   /** Reads a Run's Tool records page by page for its execution details. */
   loadRunTools?: RunToolsLoader;
@@ -589,7 +588,6 @@ type TaskContentProps = {
     taskId: string,
     path: string,
     opener: HTMLButtonElement,
-    enlarge?: boolean,
   ) => void;
   onShowOutputs?: (taskId: string, opener: HTMLButtonElement) => void;
   onReviewFileChanges: (
@@ -1974,9 +1972,6 @@ const RunExchange = memo(function RunExchange({
           onOpen={(opener) =>
             onPreviewFile(taskId, run.id, entry.reference, opener)
           }
-          onEnlarge={(opener) =>
-            onPreviewFile(taskId, run.id, entry.reference, opener, true)
-          }
         />
         {entry.identity === lastDeliveryEntry && outputsEntry}
         {entry.identity === responseInfoAt && responseFooter}
@@ -2025,8 +2020,8 @@ const RunExchange = memo(function RunExchange({
                 load={loadFilePreview}
                 onOpen={
                   onPreviewWorkspaceFile &&
-                  ((path, opener, enlarge) =>
-                    onPreviewWorkspaceFile(taskId, path, opener, enlarge))
+                  ((path, opener) =>
+                    onPreviewWorkspaceFile(taskId, path, opener))
                 }
               />
             )}

@@ -197,6 +197,7 @@ export function AppShell({
   rightPanelOpen,
   onDismissRightPanel,
   onToggleRightPanel,
+  onEnlargeReplyImage,
   rightPanelToggleRef,
   onTaskStageExposureChange,
   overlay,
@@ -222,6 +223,7 @@ export function AppShell({
   rightPanelOpen: boolean;
   onDismissRightPanel: (restoreFocus?: boolean) => void;
   onToggleRightPanel: (opener: HTMLButtonElement) => void;
+  onEnlargeReplyImage?: (opener: HTMLButtonElement) => boolean;
   rightPanelToggleRef?: Ref<HTMLButtonElement>;
   onTaskStageExposureChange?: (exposed: boolean) => void;
   overlay?: ReactNode;
@@ -286,6 +288,12 @@ export function AppShell({
       current = false;
     };
   }, [rightPanelOpen]);
+  const firstImageClick = useRef<{
+    opener: HTMLButtonElement;
+    openedPanel: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
   const blankStagePress = useRef<{
     target: EventTarget;
     x: number;
@@ -501,6 +509,7 @@ export function AppShell({
       }}
       onKeyDown={(event) => {
         if (
+          event.key !== "Escape" ||
           isInputMethodKey(
             event.nativeEvent,
             compositionTarget.current !== null,
@@ -509,10 +518,14 @@ export function AppShell({
           return;
         const target = event.target as HTMLElement;
         if (
-          target.closest('[role="dialog"], [role="menu"], [role="alertdialog"]')
+          target.closest(
+            '[role="dialog"], [role="menu"], [role="alertdialog"]',
+          ) ||
+          // The modal can mount one frame before it receives initial focus.
+          document.querySelector('[role="dialog"][data-open]')
         )
           return;
-        if (drawerOpen && event.key === "Escape" && !event.defaultPrevented) {
+        if (drawerOpen && !event.defaultPrevented) {
           event.preventDefault();
           dismissDrawer();
           return;
@@ -701,7 +714,51 @@ export function AppShell({
         />
       </WindowTitlebar>
 
-      <div className="app-columns" inert={overlay ? true : undefined}>
+      <div
+        className="app-columns"
+        inert={overlay ? true : undefined}
+        onClickCapture={(event) => {
+          const first = firstImageClick.current;
+          firstImageClick.current = null;
+          if (
+            !onEnlargeReplyImage ||
+            !(event.target instanceof Element) ||
+            !event.currentTarget.contains(event.target) ||
+            event.button !== 0 ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            event.shiftKey
+          )
+            return;
+          const image = event.target.closest<HTMLButtonElement>(
+            ".task-stage button.reply-image-open",
+          );
+          if (event.detail === 1 && image) {
+            firstImageClick.current = {
+              opener: image,
+              openedPanel: !effectiveRightPanelOpen,
+              x: event.clientX,
+              y: event.clientY,
+            };
+          }
+          // Opening the panel can move or cover the original button between
+          // clicks. The browser's click count still identifies the gesture.
+          if (
+            event.detail === 2 &&
+            first?.opener.isConnected &&
+            effectiveRightPanelOpen &&
+            (image === first.opener ||
+              (first.openedPanel &&
+                Math.hypot(event.clientX - first.x, event.clientY - first.y) <=
+                  5)) &&
+            onEnlargeReplyImage(first.opener)
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+      >
         {(leftAvailable || navigationVisible) && (
           <aside
             id="workspace-sidebar"

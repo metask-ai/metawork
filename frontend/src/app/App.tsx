@@ -1249,23 +1249,11 @@ export default function App() {
     generation: number;
     opener: HTMLButtonElement;
   } | null>(null);
-  function presentPreview(
-    tabId: string,
-    generation: number,
-    opener: HTMLButtonElement,
-    enlarge: boolean,
-  ) {
-    if (enlarge) {
-      window.cancelAnimationFrame(panelFocusFrame.current);
-      setEnlargedPreview({ tabId, generation, opener });
-    } else focusTaskPanelTab(tabId);
-  }
   function openFilePreview(
     taskId: string,
     runId: string,
     reference: FileReferenceView,
     opener: HTMLButtonElement,
-    enlarge = false,
   ) {
     const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
     const run = task?.runs.find((candidate) => candidate.id === runId);
@@ -1278,8 +1266,8 @@ export default function App() {
     taskPanelOpeners.current.set(tab.tabId, opener);
     retainTaskHistory(taskId, runId);
     taskPanel.openPreview(taskId, runId, selected);
-    const generation = filePreviewTabs.open(taskId, runId, selected);
-    presentPreview(tab.tabId, generation, opener, enlarge);
+    filePreviewTabs.open(taskId, runId, selected);
+    focusTaskPanelTab(tab.tabId);
   }
   function refreshFilePreview() {
     const active = taskPanel.activeTab;
@@ -1677,11 +1665,7 @@ export default function App() {
       [client],
     ),
   );
-  function openWorkspaceFile(
-    path: string,
-    opener: HTMLButtonElement,
-    enlarge = false,
-  ) {
+  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
     if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return;
     const tab = createTaskPanelWorkspaceTab(
       panelTask.id,
@@ -1696,13 +1680,13 @@ export default function App() {
       panelWorkspace.epoch,
       path,
     );
-    const generation = filePreviewTabs.openWorkspace(
+    filePreviewTabs.openWorkspace(
       panelTask.id,
       panelWorkspace.id,
       panelWorkspace.epoch,
       path,
     );
-    presentPreview(tab.tabId, generation, opener, enlarge);
+    focusTaskPanelTab(tab.tabId);
   }
   function workspaceTreeFile(path: string): MenuFile | null {
     if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return null;
@@ -1721,11 +1705,10 @@ export default function App() {
     taskId: string,
     path: string,
     opener: HTMLButtonElement,
-    enlarge = false,
   ) {
     if (activeTaskIdRef.current !== taskId || panelTask?.id !== taskId) return;
     setRightPanelOpen(true);
-    openWorkspaceFile(path, opener, enlarge);
+    openWorkspaceFile(path, opener);
   }
   const taskPanelViews = useTaskPanelViewStates(taskPanelTabIds);
   useEffect(() => {
@@ -6479,6 +6462,21 @@ export default function App() {
       rightPanelToggleRef={taskPanelToggle}
       onTaskStageExposureChange={setTaskStageExposed}
       onToggleRightPanel={toggleRightPanel}
+      onEnlargeReplyImage={(opener) => {
+        if (
+          !previewMatchesTarget ||
+          !activePreview ||
+          taskPanelOpeners.current.get(activePreview.tabId) !== opener
+        )
+          return false;
+        window.cancelAnimationFrame(panelFocusFrame.current);
+        setEnlargedPreview({
+          tabId: activePreview.tabId,
+          generation: activePreview.requestGeneration,
+          opener,
+        });
+        return true;
+      }}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
         !settingsOpen && !inboxOpen ? (
