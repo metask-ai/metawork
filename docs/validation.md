@@ -321,6 +321,10 @@ Windows x86_64 的已授权正式请求取得可完整解码的 JPEG。临时探
 
 这关闭该 Windows x86_64 fixture 下的矛盾 report 缺口，不证明 macOS、Windows arm64、正式图片服务或既有数据的完整图片迁移验收。相同升级另通过上一版 exact Core 导出的非空原始 checkpoint 恢复及后续实际 Run、SDK/Host 四协议 Provider probes 和权限 probe；原始日志与 checkpoint 保存在本地 `.zig-cache/agentcore-inspect-9c2f68671198/`。当前 Windows x86_64 完整 desktop 验收尚未闭合，历史执行与后续失败见 [E-WIN-AGENTCORE-R24-20261021](#e-win-agentcore-r24-20261021)。未使用本地 SDK patch、fallback、伪造 report 或重放产品命令；非法 report 继续由原 SDK/Host 校验拒绝。发布条件仍由 [AgentCore 集成契约](agentcore-integration.md#host-tools) 定义。
 
+## 会话预算的验证
+
+调整 checkpoint 限额时，用锁定版本的 Core 和文件型 sink/source 分别测量直连及独立执行。记录制备参数、导出字节数与分块、SHA-256、冷恢复与再导出耗时、各进程峰值 RSS。用同一产物比较旧分段上限，并在完整生产预算下核对两次冷恢复的逻辑 Session、Run、压缩位置、消息数与可识别内容。恢复后的显式压缩或续跑另记结果。自然 Run 首次触发压缩时记录 Core 事件和测试 provider 实收的请求大小；用较小结果预留生成接近累计上限的构造样本时注明其制备条件。
+
 ## 产品视图与执行隔离验收
 
 ProductDelivery 可达查询必须以行为测试证明没有业务推进副作用；固定输入和事件轨迹下，有无 Renderer、不同读取频率、版本重试和重连不得改变必要的 Run 接纳、权限或终态结果。主线程事件消费、Task 队列推进与执行不能等待 Renderer 读取或绘制。展示负载与 event pump 的容量/队列背压是不同机制：验收必须证明展示压力不造成额外 capacity 终止，不能以提高队列或超时通过。
