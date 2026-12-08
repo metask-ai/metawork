@@ -3842,6 +3842,10 @@ pub const Runtime = struct {
     }
 
     fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+        if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
+            if (self.skillScopeReadable(.composer, reader.scope))
+                self.skill.requestObservedReconciliation(reader.scope);
+        }
         return self.skill.sync(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -3938,7 +3942,7 @@ pub const Runtime = struct {
 
     /// The only rule for whether a reader may read a scope now. A missing or
     /// replaced Workspace is not readable; an Automatic one is readable only
-    /// by the Composer of its interactive Task while that Task can continue.
+    /// by the Composer of its owning interactive Task until deletion starts.
     fn skillScopeReadable(self: *Runtime, reader: SkillReader, scope: SkillReadScope) bool {
         const project = switch (scope) {
             .personal => return true,
@@ -3950,8 +3954,15 @@ pub const Runtime = struct {
             .manual => workspaceSkillCatalogAuthorized(facts),
             .automatic => facts.authorization == .available and reader == .composer and
                 self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) == .interactive and
-                self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())),
+                self.task_runtime.taskDeletionState(facts.automatic_task_id) == .idle,
         };
+    }
+
+    /// Materialize query authority only after the reader's scope was checked.
+    fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
+        try self.bindSkillWorkspace(facts.id);
+        if (facts.kind == .automatic)
+            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -3971,8 +3982,7 @@ pub const Runtime = struct {
         errdefer self.closeSkillReader(reader, null);
         if (scope == .project) {
             const facts = self.workspace.facts(scope.project.workspace_id).?;
-            try self.bindSkillWorkspace(facts.id);
-            if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+            try self.bindReadableSkillWorkspace(facts);
         }
         const projection = switch (scope) {
             .personal => blk: {
@@ -4127,12 +4137,9 @@ pub const Runtime = struct {
             return error.UnknownWorkspace;
         if (workspace.epoch != expected_workspace_epoch)
             return error.WorkspaceEpochMismatch;
-        if ((workspace.kind == .manual and !workspace.visible) or workspace.authorization != .available)
+        if (!self.skillScopeReadable(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = expected_workspace_epoch } }))
             return error.WorkspaceUnavailable;
-        if (workspace.kind == .automatic and (self.task_runtime.taskPermissionInteraction(workspace.automatic_task_id) != .interactive or
-            !self.task_runtime.continuationAvailable(workspace.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText()))))
-            return error.WorkspaceUnavailable;
-        try self.bindSkillWorkspace(workspace.id);
+        try self.bindReadableSkillWorkspace(workspace);
         try self.skill.refreshWorkspace(workspace.id, workspace.epoch);
         self.bumpRevision();
     }

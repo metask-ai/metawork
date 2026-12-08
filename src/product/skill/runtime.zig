@@ -539,6 +539,19 @@ pub const Runtime = struct {
         return catalogAuthority(&workspace.control, workspace.job != null or workspace.reschedule_pending);
     }
 
+    /// Reconciliation reserves a fresh generation for each affected Workspace.
+    /// Schedule the visible one even when its previous result is still held.
+    pub fn requestObservedReconciliation(self: *Runtime, scope: ManagementScope) void {
+        const project = switch (scope) {
+            .personal => return, // Already queried by personal asset verification.
+            .project => |project| project,
+        };
+        const workspace = self.findWorkspace(project.workspace_id) orelse return;
+        if (workspace.epoch == project.workspace_epoch and workspace.authorized and workspace.control.needs_query and
+            workspace.control.request_generation != workspace.control.completed_generation and workspace.job == null)
+            workspace.reschedule_pending = true;
+    }
+
     pub fn ensureWorkspaceCatalog(
         self: *Runtime,
         id: u64,
@@ -548,7 +561,8 @@ pub const Runtime = struct {
         const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
         if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
         if (!workspace.authorized) return;
-        if (workspace.reschedule_pending or workspace.control.slot != .uninitialized) return;
+        if (workspace.reschedule_pending) return;
+        if (workspace.control.slot != .uninitialized and !workspace.control.needs_query) return;
         if (workspace.job) |job| {
             workspace.reschedule_pending = job.request_generation != workspace.control.request_generation;
             return;
@@ -1924,7 +1938,8 @@ pub const Runtime = struct {
         scope: management.Scope,
     ) MutationError!void {
         // Personal management verification cannot stand in for a Workspace
-        // query. Dependent scopes refresh lazily at selection/Run preparation.
+        // query. The subscribed Composer schedules its Workspace generation on
+        // lifecycle sync. Other idle Workspaces query on selection or Run preparation.
         for (self.workspaces) |*entry| {
             const workspace = &(entry.* orelse continue);
             if (scope == .project and scope.project.workspace_id != workspace.id) continue;
