@@ -2,6 +2,7 @@ import type {
   TaskCreateResult,
   TaskRunInput,
   SendInputResult,
+  InputSizeLimit,
   TaskView,
   TaskCreateReason,
   SendInputReason,
@@ -11,7 +12,12 @@ export const maxLocalTaskSubmissions = 64;
 
 export type TaskSubmissionResult =
   | { kind: "accepted"; taskId: string }
-  | { kind: "rejected"; taskId: string; reason: SendInputReason }
+  | {
+      kind: "rejected";
+      taskId: string;
+      reason: SendInputReason;
+      inputSize?: InputSizeLimit;
+    }
   | { kind: "unknown"; taskId: string | null }
   | {
       kind: "create_rejected";
@@ -121,7 +127,12 @@ export class TaskSubmissionSession {
       if (!this.options.current()) return { kind: "unknown", taskId };
       return result.outcome === "accepted"
         ? { kind: "accepted", taskId }
-        : { kind: "rejected", taskId, reason: result.reason };
+        : {
+            kind: "rejected",
+            taskId,
+            reason: result.reason,
+            ...(result.inputSize ? { inputSize: result.inputSize } : {}),
+          };
     } catch {
       return { kind: "unknown", taskId: this.taskId };
     } finally {

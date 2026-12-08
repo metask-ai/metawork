@@ -1144,8 +1144,9 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.continuation_cancelled": "已取消后续处理。",
   "mutation.reason.approval_mode_change":
     "审批模式切换已停止本次运行，消息已保留，可重新发送。",
+  "input.size_limit": "本轮输入为 {measured} 字节，上限为 {limit} 字节。",
   "mutation.reason.combined_input_too_large":
-    "多条消息合并后超过单轮输入容量，请拆分发送。",
+    "本轮输入过大，请缩短内容或拆分发送。",
   "mutation.reason.edit_and_rerun":
     "编辑较早的消息后，这条消息已不在对话里，内容已保留，可重新发送。",
   "mutation.reason.rewind_compacted":
@@ -1162,7 +1163,7 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.invalid_input": "消息内容无效，请检查后重新发送。",
   "mutation.reason.resource_limit": "本轮追加输入已达上限，消息未发送。",
   "mutation.reason.checkpoint_budget_required":
-    "本轮上下文容量不足，消息未发送。",
+    "追加消息未发送。无法区分是本轮输入过大还是对话余量不足。",
   "mutation.reason.unsupported_input": "本轮不支持这种补充输入，草稿已保留。",
   "mutation.reason.admission_failed": "当前无法发送，草稿已保留。",
   "run.started": "工作已开始。",
@@ -1983,6 +1984,18 @@ export const zhCN: Record<MessageId, string> = {
   "cause.invalid_skill_arguments": "此技能无法使用这条消息",
   "cause.skill_policy_violation": "技能未开始执行：当前任务不允许使用",
   "cause.skill_unavailable": "技能未开始执行：当前执行环境不支持该技能",
+  "cause.conversation_too_large": "对话内容太大",
+  "cause.checkpoint_item_too_large":
+    "本轮单项内容超过限制，可能来自技能展开或单次结果",
+  "cause.admission_budget_unknown":
+    "消息未发送。无法确定是本轮输入过大，还是对话剩余空间不足",
+  "cause.max_turns": "达到本轮轮数上限",
+  "run.guidance.compact_conversation":
+    "压缩对话后可继续。如果最近消息仍放不下，可以新建任务。",
+  "run.save_limit": "本次对话超过保存上限，未保存。最近恢复点在第 {run} 轮。",
+  "run.save_limit_no_point":
+    "本次对话超过保存上限，未保存。目前没有可恢复的位置。",
+  "run.compact_conversation": "压缩对话",
   "cause.resource_limit": "任务运行资源已达上限",
   "cause.permission_required": "缺少所需权限，本轮无法继续",
   "account.options_updated":

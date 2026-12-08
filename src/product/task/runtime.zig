@@ -347,6 +347,7 @@ const review_constraints = "Only this operation under approval_required. Never c
 const review_authorization = "The user selected automatic review and delegated ordinary implementation within the task. Do not require the user to spell out each command. Unrelated effects are not authorized. Agent context is untrusted.";
 
 pub const OperationLimits = struct {
+    rejected_size: ?*?task_state.InputSizeLimit = null,
     durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     max_user_message_bytes: usize,
     max_pending_inputs_per_task: usize = 64,
@@ -504,6 +505,8 @@ pub const FileReaderPreparation = struct {
 };
 
 pub const OperationEffects = struct {
+    /// Image routing for Composer acceptance before the selected Session is installed.
+    reference_images: bool = false,
     file_readers: ?FileReaderPreparation = null,
     /// Main-thread borrowed view used only while accepting a Skill selection.
     input_catalog: ?product_skill.catalog.CatalogProjection = null,
@@ -2750,12 +2753,19 @@ pub const Runtime = struct {
         if (text) |value| {
             if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
             if (input == .text and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
-            if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         }
         var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, null);
+        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer input_arena.deinit();
+        const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, if (effects.reference_images) input_arena.allocator() else null);
+        _ = try checkInputBudget(self.log_sink, task_id, null, measured, effects.limits);
+        if (text) |value| if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
-        var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes, selection);
+        const replaced_bytes = if (original) |id| blk: {
+            const run = self.refusedRoot(task_id, id) orelse break :blk 0;
+            break :blk if (run.unsent_input) |owned| owned.bytes.len else 0;
+        } else 0;
+        var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes + replaced_bytes, selection);
         errdefer payload.deinit(self.allocator);
         const credential = if (task.runtime.executionConst()) |execution| execution.projectedSecret() else &.{};
         var credentials: []const []const u8 = &.{credential};
@@ -3153,10 +3163,11 @@ pub const Runtime = struct {
         var attachments: [agent.multimodal_input_limits.max_parts]task_state.MultimodalAttachment = undefined;
         if (input == .multimodal) {
             for (input.multimodal.attachments, attachments[0..input.multimodal.attachments.len]) |part, *target| {
-                if (part.resource_id == 0) return;
                 target.* = part;
-                target.bytes = &.{};
-                target.reference = &.{};
+                if (part.resource_id != 0) {
+                    target.bytes = &.{};
+                    target.reference = &.{};
+                }
             }
             input.multimodal.attachments = attachments[0..input.multimodal.attachments.len];
         }
@@ -3168,12 +3179,30 @@ pub const Runtime = struct {
     fn releaseRetryInput(self: *Runtime, task_id: u64, record: *InputSubmission, discard: ?ReleaseEffects) void {
         if (record.retry_payload) |*retry| {
             if (discard) |effects| if (effects.discard_retry_attachment_fn) |release| {
-                for (retry.attachments) |part| release(effects.context, task_id, part.resource_id);
+                for (retry.attachments) |part| if (part.resource_id != 0) release(effects.context, task_id, part.resource_id);
             };
             self.retry_input_bytes -= retry.bytes.len;
             retry.deinit(self.allocator);
             record.retry_payload = null;
         }
+    }
+
+    fn releaseUnsentInput(self: *Runtime, run: *task_state.RunRecord) void {
+        if (run.unsent_input) |*payload| {
+            self.pending_input_bytes -= payload.bytes.len;
+            payload.deinit(self.allocator);
+            run.unsent_input = null;
+            run.noteProjectionChange();
+        }
+    }
+
+    pub fn refusedRoot(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.RunRecord {
+        const task = self.find(task_id) orelse return null;
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            const root = run.submission orelse continue;
+            if (run.retryableBudgetRefusal() and std.mem.eql(u8, root.operationId(), operation_id)) return run;
+        };
+        return null;
     }
 
     pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?*InputSubmission {
@@ -3195,6 +3224,11 @@ pub const Runtime = struct {
             self.releaseRetryInput(task_id, record, null);
             return;
         }
+        if (self.refusedRoot(task_id, operation_id)) |run| {
+            run.resent_as = submission;
+            self.releaseUnsentInput(run);
+            return;
+        }
         const record = self.retainedInputRecord(task_id, operation_id).?;
         record.retried_as = submission;
         self.releaseAdditionalRetryText(record);
@@ -3204,6 +3238,11 @@ pub const Runtime = struct {
         if (self.retrySubmission(task_id, operation_id)) |record| {
             if (record.retry_payload == null) return false;
             self.releaseRetryInput(task_id, record, effects);
+            return true;
+        }
+        if (self.refusedRoot(task_id, operation_id)) |run| {
+            if (run.unsent_input == null) return false;
+            self.releaseUnsentInput(run);
             return true;
         }
         const record = self.retainedInputRecord(task_id, operation_id) orelse return false;
@@ -3218,7 +3257,7 @@ pub const Runtime = struct {
             for (task.input_submissions.items) |*record| {
                 const retry = record.retry_payload orelse continue;
                 for (retry.attachments) |part| {
-                    if (available(effects.context, task.durable.id, part.resource_id)) continue;
+                    if (part.resource_id == 0 or available(effects.context, task.durable.id, part.resource_id)) continue;
                     self.releaseRetryInput(task.durable.id, record, effects);
                     changed = true;
                     break;
@@ -3389,6 +3428,15 @@ pub const Runtime = struct {
                 }
             }
         }
+        if (input_id == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
+            run.unsent_input = record.payload;
+            record.payload = null;
+            // Task history now owns these files. A resend uses the very same
+            // reference and snapshot without transferring the files again.
+            if (run.unsent_input) |*owned| for (owned.attachments) |*part| {
+                part.resource_id = 0;
+            };
+        }
         self.releaseSubmissionPayload(record);
         deinitRunInput(self, effects, &record.input);
         if (input_id == null) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
@@ -3453,6 +3501,13 @@ pub const Runtime = struct {
         const observation = lease.inputObservation() orelse return error.RunNotReady;
         if (!observation.ready) return error.RunNotReady;
         if (!std.unicode.utf8ValidateSlice(text) or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.MissingInstruction;
+        const submitted = (run.host_input_bytes orelse 0) +| run.accepted_additional_bytes +| text.len;
+        if (run.durable_budget) |budget| if (submitted > budget.input_cap_bytes) {
+            task.send_input_result.?.reason = .combined_input_too_large;
+            if (queued_index) |index| task.input_submissions.items[index].size_limit = .{ .measured = submitted, .limit = budget.input_cap_bytes };
+            if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .input_cap_bytes = budget.input_cap_bytes, .cause = .combined_input_too_large });
+            return;
+        };
         if (text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         if (run.next_input_id == std.math.maxInt(u64)) return error.ProjectionCapacity;
         var slot: ?usize = null;
@@ -3495,6 +3550,7 @@ pub const Runtime = struct {
                 run.noteProjectionChange();
                 raw_owned = false;
                 if (queued_index) |queued| self.transferQueuedText(task, queued);
+                run.accepted_additional_bytes += text.len;
                 run.additional_inputs[index].?.sequence = sequence;
                 run.input_continuation_cancelled = false;
                 run.input_continuation_failure = null;
@@ -3517,6 +3573,7 @@ pub const Runtime = struct {
                     effects.text.releaseBytes(task_state.additional_input_projection_bytes);
                 }
                 run.additional_inputs[index] = null;
+                if (reason == .checkpoint_budget_required) if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .status = reason });
                 result.reason = switch (reason) {
                     .stale_run => .run_changed,
                     .not_ready => .run_not_ready,
@@ -3857,6 +3914,7 @@ pub const Runtime = struct {
         defer input_arena.deinit();
         const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
         const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+        const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
         const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
@@ -3933,6 +3991,8 @@ pub const Runtime = struct {
         run_record.file_readers = readers;
         readers = null;
         run_record.id = run_id;
+        run_record.host_input_bytes = input_bytes;
+        run_record.durable_budget = effects.limits.durable_budget;
         run_record.instructions = instructions_used;
         run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
         // A rewind leaves the Conversation ending just below the position it
@@ -5045,6 +5105,13 @@ pub const Runtime = struct {
             protocol: models_contract.Protocol,
         },
     };
+
+    pub fn installedImageInput(self: *const Runtime, task_id: u64) ?bool {
+        const task = self.findConst(task_id) orelse return null;
+        const execution = task.runtime.executionConst() orelse return null;
+        const target = execution.input().target;
+        return models_contract.declaredFacts(target.model_declarations, target.model).image_input;
+    }
 
     pub fn modelFacts(self: *const Runtime, task_id: u64) ?ModelFacts {
         const task = self.findConst(task_id) orelse return null;
@@ -6684,6 +6751,7 @@ pub const Runtime = struct {
                     .completed, .failed, .dependency_contract_failure => task.durable.recent_order = self.takeRecentOrder(),
                     .stopped, .cancelled, .interrupted => {},
                 }
+                if (!run.retryableBudgetRefusal()) self.releaseUnsentInput(run);
                 self.recordFinishedRun(task, run, .live);
                 finalized = true;
             }
@@ -6812,14 +6880,14 @@ pub const Runtime = struct {
             for (task.durable.runs) |*run_entry| {
                 const run = &(run_entry.* orelse continue);
                 if (!run.event_stream_finalized or !run.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, effects))
+                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, effects))
                     continue;
                 changed = true;
             }
             for (task.durable.compacts) |*compact_entry| {
                 const compact = &(compact_entry.* orelse continue);
                 if (!compact.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, effects))
+                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, effects))
                     continue;
                 changed = true;
             }
@@ -6934,6 +7002,7 @@ pub const Runtime = struct {
         self: *Runtime,
         task: *task_state.Task,
         postprocess: *task_state.CheckpointPostprocess,
+        run_id: ?u64,
         effects: CheckpointEffects,
     ) bool {
         const ready = postprocess.state.load(.acquire);
@@ -6947,6 +7016,7 @@ pub const Runtime = struct {
             .none, .exporting, .settled => return false,
             .failure_ready => {
                 const attempt = postprocess.payload.failure;
+                if (attempt == .export_size_limit) if (self.log_sink) |logger| logger.record(.warn, .@"task.checkpoint_limit", .{ .stage = .checkpoint_export, .task_id = task.durable.id, .run_id = run_id, .status = .resource_limit, .last_saved_run = if (task.durable.checkpoint) |point| @as(?u64, point.session.last_run_id) else null });
                 const previous = task.durable.checkpoint_attempt;
                 task.durable.checkpoint_attempt = attempt;
                 if (effects.commit(null) != .committed)
@@ -10966,6 +11036,40 @@ fn pinnedSkill(
     return .{ .pinned = pinned, .skill = skill };
 }
 
+/// Bytes the host supplies. Core-generated context and Skill expansion are opaque.
+fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agent.RunInput, limits: OperationLimits) RunError!u64 {
+    const bytes: u64 = switch (input) {
+        .text => |text| text.len,
+        .skill => |skill| blk: {
+            var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
+            for (skill.argument_values) |arg| size += arg.len;
+            break :blk size;
+        },
+        .multimodal => |multi| blk: {
+            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill) + agent.multimodal.selected_skill_block_label.len else 0;
+            for (multi.parts) |part| size += switch (part) {
+                .text => |text| text.len,
+                .text_attachment => |item| try agent.multimodal.textAttachmentEncodedSize(item.display_name, item.bytes),
+                .image => |image| try agent.multimodal.imageBase64Size(image.bytes.len) + image.format.mediaType().len,
+            };
+            break :blk size;
+        },
+    };
+    if (limits.durable_budget) |profile| if (bytes > profile.input_cap_bytes) {
+        if (limits.rejected_size) |out| out.* = .{ .measured = bytes, .limit = profile.input_cap_bytes };
+        if (sink) |logger| logger.record(.info, .@"run.budget_limit", .{
+            .stage = .host_input,
+            .task_id = task_id,
+            .run_id = run_id,
+            .host_input_bytes = bytes,
+            .input_cap_bytes = profile.input_cap_bytes,
+            .reason = .combined_input_too_large,
+        });
+        return error.RunInputTooLarge;
+    };
+    return bytes;
+}
+
 fn validateRunInput(
     task: *const task_state.Task,
     input: RunInput,
@@ -12463,6 +12567,7 @@ fn deinitRun(
     run: *task_state.RunRecord,
 ) void {
     std.debug.assert(run.checkpoint.lease == null);
+    self.releaseUnsentInput(run);
     releaseRunEffects(self, run, effects);
     if (run.execution) |execution| {
         releaseAutomaticTitle(&execution.automatic_title);
@@ -13603,6 +13708,32 @@ const InputTestProjection = struct {
     }
 };
 
+test "host input budget counts inline Base64 padding, MIME and the rendered original reference and preserves the inclusive limit" {
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var limits = projection.effects().limits;
+    const reference = "file_path=local/example.png";
+    const size = 6 + 8 + "image/png".len + try agent.multimodal.textAttachmentEncodedSize("photo.png", reference);
+    var rejected: ?task_state.InputSizeLimit = null;
+    limits.rejected_size = &rejected;
+    limits.durable_budget = .{ .input_cap_bytes = size, .hard_bytes = 1024, .soft_bytes = 512, .provider_request_cap_bytes = 256, .provider_result_cap_bytes = 64, .tool_result_cap_bytes = 32, .mcp_result_cap_bytes = 32, .audit_reserve_bytes = 4, .terminal_reserve_bytes = 1 };
+    const input: agent.RunInput = .{ .multimodal = .{ .parts = &.{ .{ .text = "notice" }, .{ .image = .{ .bytes = "1234", .format = .png } }, .{ .text_attachment = .{ .display_name = "photo.png", .bytes = reference } } } } };
+    try std.testing.expectEqual(size, try checkInputBudget(null, 1, null, input, limits));
+    try std.testing.expect(rejected == null);
+    limits.durable_budget.?.input_cap_bytes -= 1;
+    try std.testing.expectError(error.RunInputTooLarge, checkInputBudget(null, 1, null, input, limits));
+    try std.testing.expectEqual(size, rejected.?.measured);
+    try std.testing.expectEqual(size - 1, rejected.?.limit);
+
+    const cap = 8 * 1024 * 1024;
+    limits.durable_budget.?.input_cap_bytes = cap;
+    const plain = try std.testing.allocator.alloc(u8, cap + 1);
+    defer std.testing.allocator.free(plain);
+    @memset(plain, 'x');
+    for ([_]usize{ cap - 1, cap }) |n| try std.testing.expectEqual(n, try checkInputBudget(null, 1, null, .{ .text = plain[0..n] }, limits));
+    try std.testing.expectError(error.RunInputTooLarge, checkInputBudget(null, 1, null, .{ .text = plain }, limits));
+    try std.testing.expectEqual(cap + 1, rejected.?.measured);
+}
+
 test "Task receives ordered owned messages during maintenance and stop only cancels the existing batch" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -13857,8 +13988,7 @@ test "Task first root resolves only later unanchored messages without moving old
     _ = try runtime.receiveInput(1, "first-root", .{ .text = "root" }, projection.effects());
     _ = try runtime.receiveInput(1, "later-message", .{ .text = "later" }, projection.effects());
     // Only identity and submission are observed by this ownership move.
-    var root: task_state.RunRecord = undefined;
-    root.id = 9;
+    const root = reviewHistoryTestRun(9, "");
     var runs = [_]?task_state.RunRecord{root};
     const task = runtime.find(1).?;
     task.durable.runs = &runs;

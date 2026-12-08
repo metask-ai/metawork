@@ -178,6 +178,7 @@ pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
         error.SkillNotFound => .skill_not_found,
         error.SkillUnavailable => .skill_unavailable,
         error.InvalidSkillArguments => .invalid_skill_arguments,
+        error.RunInputTooLarge => .combined_input_too_large,
         error.MissingInstruction => .missing_instruction,
         error.RewindCompacted => .rewind_compacted,
         error.RewindPositionRejected => .rewind_position_rejected,
@@ -5341,7 +5342,7 @@ pub const Runtime = struct {
         defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .send, result.reason.?, rejection_error);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
-        self.receiveTaskInput(task_id, operation_id, input, null) catch |err| {
+        self.receiveTaskInput(task_id, operation_id, input, null, &result.size_limit) catch |err| {
             rejection_error = err;
             result.reason = sendInputRejection(err);
             return result;
@@ -5404,7 +5405,7 @@ pub const Runtime = struct {
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, false);
-        var effects = self.taskRuntimeOperationEffects();
+        var effects = self.inputOperationEffects(task_id);
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
         _ = try self.task_runtime.receiveEditedInput(task_id, operation_id, run_id, task_input, effects);
         if (staged.borrow) |*borrow| {
@@ -5427,6 +5428,7 @@ pub const Runtime = struct {
         var ids: [product_attachment.max_files_per_message]u64 = undefined;
         var retried_as: ?task_runtime.Submission = null;
         var retained_input: ?TaskRunInput = null;
+        var history_input: ?task_runtime.RunInput = null;
         if (self.task_runtime.retrySubmission(task_id, original)) |record| {
             retried_as = record.retried_as;
             if (record.retry_payload) |retained| retained_input = switch (retained.input) {
@@ -5438,10 +5440,14 @@ pub const Runtime = struct {
                     .argument_values = skill.argument_values,
                 } },
                 .multimodal => |media| blk: {
+                    if (media.attachments[0].resource_id == 0) history_input = retained.input;
                     for (media.attachments, 0..) |part, index| ids[index] = part.resource_id;
                     break :blk .{ .multimodal = .{ .text = media.text, .attachment_ids = ids[0..media.attachments.len], .skill = media.skill } };
                 },
             };
+        } else if (self.task_runtime.refusedRoot(task_id, original)) |run| {
+            retried_as = run.resent_as;
+            if (run.unsent_input) |owned| history_input = owned.input;
         } else if (self.task_runtime.retainedInputForRetry(task_id, original)) |retained| {
             // A batch a Task mutation retired resends through the same surface.
             retried_as = retained.retried_as;
@@ -5454,7 +5460,7 @@ pub const Runtime = struct {
             result.outcome = .accepted;
             return result;
         }
-        const input = retained_input orelse return result;
+        if (retained_input == null and history_input == null) return result;
         if (self.task_runtime.inputRetryBlockedByClose(task_id)) {
             result.reason = .session_releasing;
             return result;
@@ -5466,7 +5472,11 @@ pub const Runtime = struct {
             result.reason = reason;
             return result;
         };
-        self.receiveTaskInput(task_id, operation_id, input, original) catch |err| {
+        const received = if (history_input) |input|
+            self.receiveHistoryInput(task_id, operation_id, input, original, &result.size_limit)
+        else
+            self.receiveTaskInput(task_id, operation_id, retained_input.?, original, &result.size_limit);
+        received catch |err| {
             self.pruneInputRetries();
             rejection_error = err;
             result.reason = sendInputRejection(err);
@@ -5480,13 +5490,42 @@ pub const Runtime = struct {
         return result;
     }
 
+    /// Measure the same representation the next binding will send, including a
+    /// model selected while the previous Session is still installed.
+    fn inputOperationEffects(self: *Runtime, task_id: u64) task_runtime.OperationEffects {
+        var effects = self.taskRuntimeOperationEffects();
+        const capability = switch (self.taskBindingPlan(task_id, self.metaskUse())) {
+            .keep, .renew => self.task_runtime.installedImageInput(task_id),
+            else => selected: {
+                const target = self.task_runtime.committedModelRef(task_id) orelse break :selected null;
+                break :selected switch (self.custom_providers.lookup(target, .current)) {
+                    .present => |found| found.target.declared.image_input,
+                    else => null,
+                };
+            },
+        };
+        effects.reference_images = capability == false;
+        return effects;
+    }
+
     pub fn discardTaskInputRetry(self: *Runtime, task_id: u64, original: []const u8) bool {
         if (!self.task_runtime.discardRetrySubmission(task_id, original, self.taskRuntimeReleaseEffects())) return false;
         self.bumpRevision();
         return true;
     }
 
-    fn receiveTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: TaskRunInput, original: ?[]const u8) Error!void {
+    fn receiveHistoryInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: task_runtime.RunInput, original: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
+        _ = try self.workspace.taskRunAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
+        var effects = self.inputOperationEffects(task_id);
+        effects.limits.rejected_size = rejected_size;
+        effects.input_catalog = try self.workspaceCatalog(workspace_id);
+        const submitted = try self.task_runtime.receiveInputReplacingRetry(task_id, operation_id, input, effects, original);
+        self.task_runtime.finishRetrySubmission(task_id, original, submitted);
+    }
+
+    fn receiveTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: TaskRunInput, original: ?[]const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
@@ -5494,7 +5533,8 @@ pub const Runtime = struct {
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, original != null);
-        var effects = self.taskRuntimeOperationEffects();
+        var effects = self.inputOperationEffects(task_id);
+        effects.limits.rejected_size = rejected_size;
         const selected_skill = input.skillReference();
         effects.input_catalog = if (selected_skill != null and self.task_runtime.matchesInitialPersonalCatalog(
             task_id,
@@ -23868,7 +23908,12 @@ test "Product view shares Run feedback and navigation with the index, manifest a
         offer: bool,
     }{
         .{ .outcome = .stopped, .cause = .tool_failure, .guidance = "review_changes", .offer = true },
-        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "revise_instruction", .offer = true },
+        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "none", .offer = false },
+        .{ .outcome = .stopped, .cause = .checkpoint_item_too_large, .guidance = "revise_instruction", .offer = false },
+        .{ .outcome = .stopped, .cause = .max_turns, .guidance = "none", .offer = false },
+        .{ .outcome = .stopped, .cause = .conversation_too_large, .guidance = "compact_conversation", .offer = false },
+        .{ .outcome = .failed, .cause = .conversation_too_large, .guidance = "compact_conversation", .signal = "failed", .offer = false },
+        .{ .outcome = .failed, .cause = .admission_budget_unknown, .guidance = "compact_conversation", .signal = "failed", .offer = false },
         .{ .outcome = .stopped, .cause = .permission_required, .guidance = "review_permissions", .offer = false },
         .{ .outcome = .cancelled, .cause = .timeout, .guidance = "prepare_retry", .offer = true },
         .{ .outcome = .cancelled, .cause = .user_cancel, .guidance = "none", .offer = false },

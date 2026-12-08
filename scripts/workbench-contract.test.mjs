@@ -864,6 +864,58 @@ test("model error details accept the Host fixture and reject malformed or author
   assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
 });
 
+test("budget feedback and measured input refusals decode only with the matching evidence", () => {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  Object.assign(task, {
+    activeOperation: null,
+    currentRunId: "0",
+    currentRunPhase: null,
+  });
+  const run = task.runs[0];
+  Object.assign(run, {
+    phase: "failed",
+    activity: null,
+    terminal: terminal("failed", "admission_budget_unknown"),
+  });
+  run.terminal.feedback = {
+    guidance: "compact_conversation",
+    reason: null,
+    offerInputPreparation: false,
+    retryUnsent: true,
+  };
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  run.terminal.feedback.offerInputPreparation = true;
+  assert.throws(() => decodeWorkbenchSnapshot(value), /budget guidance/);
+  run.terminal.cause = "max_turns";
+  assert.throws(() => decodeWorkbenchSnapshot(value), /budget-refused/);
+
+  const response = {
+    taskId: "3",
+    operationId: "budget",
+    outcome: "rejected",
+    reason: "combined_input_too_large",
+    inputSize: { measured: "8388609", limit: "8388608" },
+  };
+  assert.deepEqual(
+    decodeSendInputResult(response, "3").inputSize,
+    response.inputSize,
+  );
+  assert.throws(
+    () =>
+      decodeSendInputResult({ ...response, reason: "capacity_reached" }, "3"),
+    /Unexpected input size/,
+  );
+  assert.throws(
+    () =>
+      decodeSendInputResult(
+        { ...response, inputSize: { measured: "8", limit: "8" } },
+        "3",
+      ),
+    /exceed/,
+  );
+});
+
 test("settings guidance names only the page that can fix the model error's source and category", () => {
   const detail = JSON.parse(
     readFileSync(
