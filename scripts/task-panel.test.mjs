@@ -11003,7 +11003,7 @@ function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
 
-test("double-clicking a reply image enlarges its panel request and returns focus to the reply", async (ctx) => {
+test("double-clicking a reply image opens its panel, enlarges its pending request and returns focus to the reply", async (ctx) => {
   const ref = {
     id: "generated-image",
     title: "",
@@ -11019,13 +11019,12 @@ test("double-clicking a reply image enlarges its panel request and returns focus
     name: "Preview generated-images/scene.png",
   });
   const user = userEvent.setup({ document });
-  await user.click(reply);
-  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
+  assert.equal(screen.queryByRole("tab", { name: /scene.png/ }), null);
   assert.equal(screen.queryByRole("dialog"), null);
   const panelRequests = () =>
     previews.filter((request) => request.options.priority === "interactive");
-  assert.equal(panelRequests().length, 1);
   await user.dblClick(reply);
+  assert.equal(panelRequests().length, 1);
   const dialog = await screen.findByRole("dialog", { name: "scene.png" });
   assert.ok(within(dialog).getByText("Loading preview…"));
   const image = previewImageFixture(generatedPng);

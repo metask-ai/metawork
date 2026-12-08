@@ -18,7 +18,7 @@ export async function allocateWebViewTestPort() {
 
 export async function connectTestWebView(
   port,
-  { requestTimeoutMs = 5000 } = {},
+  { requestTimeoutMs = 5000, origin = "https://native-sdk-app.localhost" } = {},
 ) {
   let page;
   const deadline = Date.now() + 10_000;
@@ -29,8 +29,7 @@ export async function connectTestWebView(
     if (response?.ok) {
       page = (await response.json()).find(
         (candidate) =>
-          candidate.type === "page" &&
-          new URL(candidate.url).origin === "https://native-sdk-app.localhost",
+          candidate.type === "page" && new URL(candidate.url).origin === origin,
       );
     }
     if (!page) await new Promise((resolve) => setTimeout(resolve, 50));
