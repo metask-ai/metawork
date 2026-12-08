@@ -4460,27 +4460,6 @@ test("Office file drafts are sendable with an explicit instruction", () => {
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, false);
 });
 
-test("ZIP file drafts quietly require an explicit user instruction", () => {
-  renderComposer({
-    attachmentsEnabled: true,
-    canSubmit: false,
-    draft: {
-      kind: "multimodal",
-      text: " \n",
-      attachments: [
-        {
-          token: "a".repeat(48),
-          kind: "file",
-          displayName: "archive.zip",
-          sizeBytes: "128",
-        },
-      ],
-    },
-  });
-  assert.equal(screen.queryByRole("status"), null);
-  assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
-});
-
 test("file size rejection displays the Host limit and preserves ready chips", () => {
   renderComposer({
     attachmentsEnabled: true,

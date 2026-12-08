@@ -4012,6 +4012,23 @@ test("App adds a conversation file once however often the same file is chosen", 
   assert.equal(app.fixture.inputs.length, 0);
 });
 
+test("App enables Send when a file is added to an empty message", async (ctx) => {
+  const app = await renderReferenceApp(ctx);
+  const send = () => screen.getByRole("button", { name: "Send", exact: true });
+  await waitFor(() => assert.equal(send().disabled, true));
+  await app.reference();
+  await waitFor(() => assert.equal(send().disabled, false));
+  fireEvent.click(send());
+  await waitFor(() => assert.equal(app.fixture.inputs.length, 1));
+  assert.deepEqual(app.fixture.inputs[0][2], {
+    kind: "multimodal",
+    text: "",
+    attachmentTokens: ["d".repeat(48)],
+    skill: null,
+  });
+  await app.fixture.settle();
+});
+
 test("App keeps the whole draft when a referenced file fails its check before sending", async (ctx) => {
   const app = await renderReferenceApp(ctx);
   await app.reference();

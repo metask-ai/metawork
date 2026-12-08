@@ -2037,7 +2037,7 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.skill_not_found": "所选技能已不在当前任务目录中。",
   "mutation.reason.skill_unavailable": "所选技能已在当前任务中禁用。",
   "mutation.reason.invalid_skill_arguments": "请检查消息内容或更换技能后重试。",
-  "mutation.reason.missing_instruction": "请说明希望 Agent 如何处理所附文本。",
+  "mutation.reason.missing_instruction": "消息文字为空。",
   "mutation.reason.unsupported_attachment": "附件已不可用或无效。",
   "mutation.reason.capacity_reached":
     "MetaWork 当前容量已满，请结束部分工作后重试。",

@@ -10895,7 +10895,6 @@ fn validateRunInput(
             }
             if (multimodal.attachments.len > parts.len - part_count)
                 return error.RunInputTooLarge;
-            var requires_instruction = false;
             for (multimodal.attachments) |item| {
                 if (part_count >= parts.len) return error.RunInputTooLarge;
                 if (item.kind == .image) {
@@ -10920,7 +10919,6 @@ fn validateRunInput(
                     } },
                     .file => text: {
                         if (item.format != null) return error.InvalidRunInput;
-                        requires_instruction = true;
                         break :text .{ .text_attachment = .{
                             .display_name = item.display_name,
                             .bytes = item.bytes,
@@ -10934,9 +10932,6 @@ fn validateRunInput(
                     part_count += 1;
                 }
             }
-            if (requires_instruction and
-                std.mem.trim(u8, multimodal.text, " \t\r\n").len == 0)
-                return error.MissingInstruction;
             // The Agent renders the selection as the Run's one context block
             // from these two pinned catalog facts, never from caller text.
             const selected_skill: ?agent.SelectedSkill = if (multimodal.skill) |reference| selected: {
