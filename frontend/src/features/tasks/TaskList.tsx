@@ -536,9 +536,7 @@ export function TaskList({
         </button>
       </div>
       <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
-        {visibleTasks
-          .filter((task) => !pinnedTasks.has(task.id))
-          .map((task) => renderTask(task, true))}
+        {visibleTasks.map((task) => renderTask(task, true))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
             {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}

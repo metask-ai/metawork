@@ -2730,7 +2730,7 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   );
 });
 
-test("pinning a conversation moves its recent entry, preserves the draft and can be undone", async (ctx) => {
+test("pinning a project conversation retains its recent entry and order, preserves the draft and can be undone", async (ctx) => {
   const app = await renderApp(ctx);
   const editor = document.querySelector(".ai-composer textarea");
   fireEvent.change(editor, {
@@ -2746,6 +2746,15 @@ test("pinning a conversation moves its recent entry, preserves the draft and can
   );
   const taskIn = (group) => group.querySelector('[data-task-id="3"]');
   assert.ok(taskIn(recent));
+  const recentRows = () =>
+    [...recent.querySelectorAll("[data-task-id]")].map(
+      (row) => row.dataset.taskId,
+    );
+  const originalOrder = recentRows();
+  const project =
+    document.querySelector(".task-project[data-workspace-id]") ??
+    document.querySelector(".task-project");
+  assert.ok(taskIn(project));
   fireEvent.contextMenu(taskIn(recent));
   await app.user.click(
     await screen.findByRole("menuitem", {
@@ -2754,7 +2763,9 @@ test("pinning a conversation moves its recent entry, preserves the draft and can
     }),
   );
   await waitFor(() => assert.ok(taskIn(pinned)));
-  assert.equal(taskIn(recent), null);
+  assert.ok(taskIn(recent));
+  assert.ok(taskIn(project));
+  assert.deepEqual(recentRows(), originalOrder);
   assert.deepEqual(
     JSON.parse(window.localStorage.getItem("metawork.panel.tasks.pinned")),
     ["3"],
