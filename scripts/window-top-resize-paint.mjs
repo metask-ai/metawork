@@ -18,14 +18,10 @@ export async function allocateWebViewTestPort() {
 
 export async function connectTestWebView(
   port,
-  {
-    requestTimeoutMs = 5000,
-    connectTimeoutMs = 10_000,
-    origin = "https://native-sdk-app.localhost",
-  } = {},
+  { requestTimeoutMs = 5000 } = {},
 ) {
   let page;
-  const deadline = Date.now() + connectTimeoutMs;
+  const deadline = Date.now() + 10_000;
   while (!page && Date.now() < deadline) {
     const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
       signal: AbortSignal.timeout(1000),
@@ -33,7 +29,8 @@ export async function connectTestWebView(
     if (response?.ok) {
       page = (await response.json()).find(
         (candidate) =>
-          candidate.type === "page" && new URL(candidate.url).origin === origin,
+          candidate.type === "page" &&
+          new URL(candidate.url).origin === "https://native-sdk-app.localhost",
       );
     }
     if (!page) await new Promise((resolve) => setTimeout(resolve, 50));
