@@ -31,6 +31,10 @@ const disabledReasonMessageIds: Record<SlashCommandDisabledReason, MessageId> =
     unavailable: "slash.disabled_unavailable",
   };
 
+export function slashOptionId(key: string) {
+  return `slash-option-${key.replaceAll(":", "-")}`;
+}
+
 export function SlashMenu({
   input,
   commands,
@@ -100,7 +104,7 @@ export function SlashMenu({
         : candidate.description;
     return (
       <button
-        id={`slash-option-${candidate.key.replaceAll(":", "-")}`}
+        id={slashOptionId(candidate.key)}
         key={candidate.key}
         className="slash-option focus-ring"
         data-kind={candidate.kind}
