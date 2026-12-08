@@ -1488,9 +1488,21 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     _ = try control.selectTaskModel(task_id, .{ .expected_selection_revision = task.durable.model_intent.?.revision, .target = .{ .source_id = provider_id, .model_id = "fixture-vision" }, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation });
     const next = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "继续" });
     try expectVisionRun(&control, task_id, next, .completed);
-    const direct = try control.stageAttachments(&.{.{ .display_name = "direct.png", .bytes = control_api.TestSupport.attachment_images.png }}, &staged);
-    const third = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Direct image", .attachment_ids = &.{direct[0].id} } });
-    try expectVisionRun(&control, task_id, third, .completed);
+    const large = try std.testing.allocator.alloc(u8, 3_750_001);
+    defer std.testing.allocator.free(large);
+    @memset(large, 0);
+    const png = control_api.TestSupport.attachment_images.png;
+    @memcpy(large[0..png.len], png);
+    var batch = [_]control_api.AttachmentCandidate{.{ .display_name = "direct.png", .bytes = control_api.TestSupport.attachment_images.png }} ** 8;
+    batch[0] = .{ .display_name = "oversized.png", .bytes = large };
+    for (0..2) |_| {
+        var descriptors: [batch.len]control_api.AttachmentDescriptor = undefined;
+        const images = try control.stageAttachments(&batch, &descriptors);
+        var ids: [batch.len]u64 = undefined;
+        for (images, &ids) |image, *id| id.* = image.id;
+        const run = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Direct image", .attachment_ids = &ids } });
+        try expectVisionRun(&control, task_id, run, .completed);
+    }
     const limited = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = "Inspect without a question" });
     try expectVisionRun(&control, task_id, limited, .completed);
     const limited_record = image_product.task_api.testing.state_module.findRun(task.durable.runs, limited).?;
@@ -1519,7 +1531,9 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "vision_request"));
-    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "direct_image", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled", "text_model_history" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
+    for ([_][]const u8{ "fixture_vision_answer", "continued_history", "vision_thinking_only", "empty_description_rejected", "invalid_arguments_reported", "vision_hold", "vision_cancelled", "text_model_history" }) |marker| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, marker));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "direct_reference"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "read_view_copy"));
     control.stopCustomProviders();
     providers = false;
     control.shutdownExecutor();

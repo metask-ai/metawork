@@ -1115,6 +1115,13 @@ pub const AttachmentWire = struct {
     media: ?AttachmentMediaWire = null,
     referenced: ?bool = null,
     original_name: ?[]const u8 = null,
+    view_copy: ?AttachmentViewCopyWire = null,
+};
+
+pub const AttachmentViewCopyWire = struct {
+    name: []const u8,
+    format: []const u8,
+    size_bytes: u32,
 };
 
 /// The logical identity of an accepted image's Product-owned bytes. These are
@@ -1569,6 +1576,7 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
                 .redacted = item.redacted,
                 .referenced = if (item.referenced) true else null,
                 .original_name = if (item.original_name) |*name| name else null,
+                .view_copy = if (item.view_copy) |*view| .{ .name = &view.name, .format = @tagName(view.format), .size_bytes = view.size_bytes } else null,
                 .media = if (item.media) |*media| .{
                     .original_name = &media.original_name,
                     .thumbnail_name = &media.thumbnail_name,
@@ -2586,6 +2594,14 @@ fn restoreRunInput(
                 try restoreAttachmentMedia(kind, wire_media)
             else
                 null;
+            const view_copy: ?task_state.AttachmentViewCopy = if (wire_item.view_copy) |view| copy: {
+                if (kind != .image or view.size_bytes == 0 or view.size_bytes > task_state.attachment_view_max_bytes) return error.TaskStoreCorrupt;
+                break :copy .{
+                    .name = task_state.decodeMediaName(view.name) catch return error.TaskStoreCorrupt,
+                    .format = parseEnum(task_state.AttachmentFormat, view.format) orelse return error.TaskStoreCorrupt,
+                    .size_bytes = view.size_bytes,
+                };
+            } else null;
             if (media != null and wire_item.original_name != null) return error.TaskStoreCorrupt;
             const original_name = if (wire_item.original_name) |name| task_state.decodeMediaName(name) catch return error.TaskStoreCorrupt else null;
             // Writing records a reference as true and leaves the field out
@@ -2602,6 +2618,7 @@ fn restoreRunInput(
                 .redacted = wire_item.redacted,
                 .media = media,
                 .original_name = original_name,
+                .view_copy = view_copy,
                 .referenced = wire_item.referenced orelse false,
             };
             initialized += 1;
@@ -6211,7 +6228,7 @@ const accepted_media_wire: AttachmentMediaWire = .{
 
 test "accepted image and file attachments keep their original identities across a restore" {
     var attachments = [_]AttachmentWire{
-        .{ .kind = "image", .format = "jpeg", .display_name = "shot.jpg", .size_bytes = 4096, .redacted = false, .media = accepted_media_wire },
+        .{ .kind = "image", .format = "jpeg", .display_name = "shot.jpg", .size_bytes = 4096, .redacted = false, .media = accepted_media_wire, .view_copy = .{ .name = "00112233445566778899aabbccddeeff", .format = "png", .size_bytes = 100 } },
         .{ .kind = "file", .format = null, .display_name = "notes.txt", .size_bytes = 12, .redacted = false, .original_name = "10101010101010101010101010101010" },
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -6228,6 +6245,10 @@ test "accepted image and file attachments keep their original identities across 
     try std.testing.expectEqual(@as(u32, 171), media.thumbnail_height);
     // A file attachment never carries one, and the identity never reaches the
     // projection as text, so there is nothing to redact in it.
+    try std.testing.expectEqualStrings(attachments[0].view_copy.?.name, &items[0].view_copy.?.name);
+    try std.testing.expectEqual(.png, items[0].view_copy.?.format);
+    try std.testing.expectEqual(@as(u32, 100), items[0].view_copy.?.size_bytes);
+    try std.testing.expect(items[1].view_copy == null);
     try std.testing.expect(items[1].media == null);
     try std.testing.expectEqualStrings(attachments[1].original_name.?, &items[1].original_name.?);
     attachments[0].original_name = attachments[1].original_name;

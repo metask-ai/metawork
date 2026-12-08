@@ -332,7 +332,8 @@ comptime {
     // History accepts a persisted derivative only within its own copy of these
     // ceilings. Product Control owns both sides of that boundary, so it is the
     // one place that can prove the two agree.
-    if (task_runtime.attachment_media_max_thumbnail_bytes != max_attachment_thumbnail_bytes or
+    if (task_runtime.attachment_view_max_bytes != max_attachment_preview_bytes or
+        task_runtime.attachment_media_max_thumbnail_bytes != max_attachment_thumbnail_bytes or
         task_runtime.attachment_media_max_thumbnail_side != max_attachment_thumbnail_side or
         task_runtime.attachment_media_name_bytes != product_attachment.store.name_text_bytes)
         @compileError("Task history attachment media facts must match the deriving aggregate");
@@ -5721,19 +5722,14 @@ pub const Runtime = struct {
                             .resource_id = image.id,
                             .original_name = if (self.attachments.acceptedMedia(image.id) == null) self.attachments.acceptedName(image.id) else null,
                             .kind = .image,
-                            .format = switch (image.format) {
-                                .png => .png,
-                                .jpeg => .jpeg,
-                                .webp => .webp,
-                            },
+                            .format = @enumFromInt(@intFromEnum(descriptor.format.?)),
                             .display_name = descriptor.display_name,
-                            .bytes = image.bytes,
-                            .reference = image.reference,
+                            .bytes = image.reference,
                             .size_bytes = descriptor.size_bytes,
-                            .source_format = switch (descriptor.format.?) {
-                                .png => .png,
-                                .jpeg => .jpeg,
-                                .webp => .webp,
+                            .view_copy = .{
+                                .name = image.file.name,
+                                .format = @enumFromInt(@intFromEnum(image.format)),
+                                .size_bytes = @intCast(image.file.size),
                             },
                             // The logical identity of the bytes this Task is
                             // accepting, captured while the batch is borrowed.
@@ -22538,8 +22534,12 @@ test "attachment chip thumbnails are refused when the derived pixels carry a kno
     const model = (try control.borrowTaskInput(3, command, &task_input, false)).multimodal.attachments[0];
     defer task_input.borrow.?.rollback();
     try std.testing.expectEqual(.image, model.kind);
-    try std.testing.expectEqual(.png, model.format);
-    try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
+    try std.testing.expectEqual(.jpeg, model.format);
+    const view = model.view_copy.?;
+    try std.testing.expectEqual(.png, view.format);
+    const pixels = try store.readAlloc(std.testing.allocator, .{ .name = view.name, .size = view.size_bytes, .task_id = 3, .extension = try product_attachment.store.Extension.fromSuffix("png") });
+    defer std.testing.allocator.free(pixels);
+    try std.testing.expect(std.mem.indexOf(u8, pixels, "SECRET-KEY") == null);
 }
 
 test "attachment file preview reads the staged original and loses authority with the draft" {
@@ -22693,16 +22693,19 @@ test "workspace attachment reference sends visual input and the workspace origin
     try std.testing.expectEqualStrings("Revise this picture", input.text);
     const image = input.attachments[0];
     try std.testing.expectEqual(.image, image.kind);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, image.bytes);
+    const copy = image.view_copy.?;
+    const stored = try store.readAlloc(std.testing.allocator, .{ .name = copy.name, .size = copy.size_bytes, .task_id = 3, .extension = try product_attachment.store.Extension.fromSuffix("jpg") });
+    defer std.testing.allocator.free(stored);
+    try std.testing.expectEqualSlices(u8, staged_jpeg, stored);
     // The Agent's file tools take absolute paths: the reference names the
     // Workspace file itself, and says the pixels are a snapshot of it.
     const absolute = try std.fs.path.join(std.testing.allocator, &.{ root, "image.jpg" });
     defer std.testing.allocator.free(absolute);
     const quoted = try std.json.Stringify.valueAlloc(std.testing.allocator, absolute, .{});
     defer std.testing.allocator.free(quoted);
-    try std.testing.expect(std.mem.indexOf(u8, image.reference, quoted) != null);
-    try std.testing.expect(std.mem.indexOf(u8, image.reference, "snapshot taken when the user referenced it") != null);
-    try std.testing.expect(std.mem.indexOf(u8, image.reference, "retained locally") == null);
+    try std.testing.expect(std.mem.indexOf(u8, image.bytes, quoted) != null);
+    try std.testing.expect(std.mem.indexOf(u8, image.bytes, "snapshot taken when the user referenced it") != null);
+    try std.testing.expect(std.mem.indexOf(u8, image.bytes, "retained locally") == null);
 }
 
 test "a Workspace attachment reference that is not an image is not copied and is sent by its absolute path" {
@@ -22870,6 +22873,15 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
         renders: usize = 0,
         worker: product_attachment.RenderPort,
 
+        fn viewBytes(store: *AttachmentFileStore, part: task_runtime.MultimodalAttachment) ![]u8 {
+            const view = part.view_copy.?;
+            return store.readAlloc(std.testing.allocator, .{
+                .task_id = 3,
+                .name = view.name,
+                .size = view.size_bytes,
+                .extension = try product_attachment.store.Extension.fromSuffix(product_attachment.originalExtension(@enumFromInt(@intFromEnum(view.format)))),
+            });
+        }
         fn read(context: ?*anyopaque, file: std.Io.File, buffers: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
             _ = reads.fetchAdd(1, .monotonic);
             return std.testing.io.vtable.fileReadPositional(context, file, buffers, offset);
@@ -22916,9 +22928,9 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     try std.testing.expectEqual(.accepted, sent.outcome);
     const task = control.testTask(3).?;
     const first = task.input_submissions.items[0].payload.?.attachments;
-    const original = try std.testing.allocator.dupe(u8, first[0].bytes);
+    const original = try Probe.viewBytes(&store, first[0]);
     defer std.testing.allocator.free(original);
-    const converted = try std.testing.allocator.dupe(u8, first[1].bytes);
+    const converted = try Probe.viewBytes(&store, first[1]);
     defer std.testing.allocator.free(converted);
     try std.testing.expectEqualSlices(u8, staged_jpeg, original);
     try std.testing.expectEqual(product_attachment.Format.png, product_attachment.detectFormat(converted).?);
@@ -22936,8 +22948,12 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     }
     const resent = task.input_submissions.items[1].payload.?.attachments;
     try std.testing.expectEqual(2, resent.len);
-    try std.testing.expectEqualSlices(u8, original, resent[0].bytes);
-    try std.testing.expectEqualSlices(u8, converted, resent[1].bytes);
+    for (resent, [_][]const u8{ original, converted }) |part, expected| {
+        try std.testing.expect(std.mem.indexOf(u8, part.bytes, "view_path=") != null);
+        const bytes = try Probe.viewBytes(&store, part);
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, expected, bytes);
+    }
 }
 
 test "a resent Workspace attachment reference is refused by the Host once its file is gone" {

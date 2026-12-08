@@ -414,8 +414,51 @@ const server = createServer(async (request, response) => {
             protocolTextSse("anthropic", "Inspection failed."),
           );
         }
-        if (image) {
-          trace({ kind: "direct_image" });
+        if (text.includes("Direct image")) {
+          const parts = payload.messages.at(-1).content;
+          const refs = parts.filter(
+            (part) => part.type === "text" && part.text.includes("view_path="),
+          );
+          if (refs.length === 0) {
+            const lastTool = payload.messages.findLastIndex(
+              (message) => message.role === "assistant",
+            );
+            const reply = payload.messages
+              .slice(lastTool + 1)
+              .flatMap((message) => message.content);
+            const result = reply.find((part) => part.type === "tool_result");
+            const imageParts = reply.flatMap((part) =>
+              part.type === "tool_result" && Array.isArray(part.content)
+                ? part.content
+                : [part],
+            );
+            if (
+              !result ||
+              !imageParts.some(
+                (part) =>
+                  part.type === "image" &&
+                  part.source.media_type === "image/png",
+              )
+            )
+              throw Error("Read did not return the model-sized PNG");
+            trace({ kind: "read_view_copy" });
+          } else {
+            if (parts.some((part) => part.type !== "text"))
+              throw Error("image attached inline");
+            if (refs.length !== 8)
+              throw Error("expected eight viewing references");
+            const path = /view_path=("(?:[^"\\]|\\.)*")/.exec(refs[0].text);
+            if (!path || !refs[0].text.includes("size=3750001 bytes"))
+              throw Error(
+                "missing oversized original and its viewing reference",
+              );
+            trace({ kind: "direct_reference" });
+            return response.end(
+              protocolToolSse("anthropic", payload.messages.length, "Read", {
+                file_path: JSON.parse(path[1]),
+              }),
+            );
+          }
         } else {
           if (!text.includes("继续")) throw Error("continuation");
           trace({ kind: "continued_history" });
@@ -431,11 +474,9 @@ const server = createServer(async (request, response) => {
         if (
           payload.model !== "claude-sonnet-4-20250514" ||
           image ||
-          !JSON.stringify(original?.content ?? "").includes(
-            "[an image from an earlier message was omitted: this model does not support image input]",
-          )
+          !JSON.stringify(original?.content ?? "").includes("view_path=")
         )
-          throw Error("text model lost the historical image placeholder");
+          throw Error("text model lost the historical image reference");
         trace({ kind: "text_model_history" });
         return response.end(
           protocolTextSse("anthropic", "Text turn completed."),
@@ -443,7 +484,9 @@ const server = createServer(async (request, response) => {
       }
       if (
         image ||
-        !text.includes("这是一张图片，你无法直接查看") ||
+        !text.includes(
+          "这是一张图片，内容没有随消息发送。需要查看时，用 Read 读取上面的 view_path；如果你不能直接看图，改用 ViewImage，传入 view_path 和你的问题。",
+        ) ||
         !payload.tools.some((t) => t.name === "ViewImage")
       )
         throw Error("unsupported primary received wrong input");
@@ -477,8 +520,8 @@ const server = createServer(async (request, response) => {
           protocolTextSse("anthropic", "The heading is Orchid."),
         );
       }
-      const match = /file_path=("(?:[^"\\]|\\.)*")/.exec(text);
-      if (!match) throw Error("original reference");
+      const match = /view_path=("(?:[^"\\]|\\.)*")/.exec(text);
+      if (!match) throw Error("missing view_path");
       return response.end(
         protocolToolSse("anthropic", payload.messages.length, "ViewImage", {
           path: JSON.parse(match[1]),
@@ -813,10 +856,13 @@ const server = createServer(async (request, response) => {
     response.end(body);
   } catch (error) {
     trace({ kind: "fixture_error", message: error.message });
-    if (mode === "read-office") {
+    if (mode === "read-office" || mode === "view-image") {
       // End this turn so the test can report its missing verification record.
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      return response.end(protocolTextSse("anthropic", "Fixture assertion failed."));
+      if (!response.headersSent)
+        response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        protocolTextSse("anthropic", "Fixture assertion failed."),
+      );
     }
     response.writeHead(500);
     response.end("fixture assertion failed");

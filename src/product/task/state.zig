@@ -503,18 +503,24 @@ pub const SelectedSkillRecord = struct {
     display_name: []u8,
 };
 
+pub const attachment_view_max_bytes: u32 = 1_400_000;
+pub const AttachmentViewCopy = struct {
+    name: [attachment_media_name_bytes]u8,
+    format: AttachmentFormat,
+    size_bytes: u32,
+};
+
 pub const MultimodalAttachment = struct {
     resource_id: u64 = 0,
     kind: AttachmentKind,
     format: ?AttachmentFormat,
     display_name: []const u8,
     bytes: []const u8,
-    reference: []const u8 = &.{},
     size_bytes: ?u64 = null,
-    source_format: ?AttachmentFormat = null,
     referenced: bool = false,
     original_name: ?[attachment_media_name_bytes]u8 = null,
     media: ?AttachmentMedia = null,
+    view_copy: ?AttachmentViewCopy = null,
 };
 
 /// The Skill a multimodal message names (#201): the same exact selection a
@@ -595,7 +601,7 @@ pub const OwnedRunInput = struct {
             .multimodal => |media| {
                 length = media.text.len;
                 for (media.attachments) |part| {
-                    for ([_][]const u8{ part.display_name, part.bytes, part.reference }) |value|
+                    for ([_][]const u8{ part.display_name, part.bytes }) |value|
                         length = std.math.add(usize, length, value.len) catch return error.ProjectionCapacity;
                 }
                 if (media.skill) |skill|
@@ -624,7 +630,6 @@ pub const OwnedRunInput = struct {
                     target.* = part;
                     target.display_name = copy(bytes, &offset, part.display_name);
                     target.bytes = copy(bytes, &offset, part.bytes);
-                    target.reference = copy(bytes, &offset, part.reference);
                 }
                 const skill: ?SkillReference = if (media.skill) |value| .{
                     .skill_id = copy(bytes, &offset, value.skill_id),
@@ -881,6 +886,7 @@ pub const AttachmentRecord = struct {
     original_name: ?[attachment_media_name_bytes]u8 = null,
     /// Present when an accepted image has a stored thumbnail.
     media: ?AttachmentMedia = null,
+    view_copy: ?AttachmentViewCopy = null,
 
     pub fn retainedOriginal(self: AttachmentRecord) ?[attachment_media_name_bytes]u8 {
         return self.original_name orelse if (self.media) |image| image.original_name else null;

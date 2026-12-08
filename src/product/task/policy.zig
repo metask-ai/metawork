@@ -357,7 +357,8 @@ pub fn classifyAgentTerminal(
                 .skill_policy_violation => .skill_policy_violation,
                 .skill_unavailable => .skill_unavailable,
                 .resource_limit, .checkpoint_budget_required => .resource_limit,
-                .image_input_unsupported, .image_input_capability_unknown => .image_input_unsupported,
+                // Product supplies text references for every attachment.
+                .image_input_unsupported, .image_input_capability_unknown => return contract_failure,
                 else => null,
             }
         else
@@ -1251,8 +1252,8 @@ test "Agent terminal facts map into Product Task outcomes" {
     try std.testing.expectEqual(
         TerminalDecision{
             .phase = .failed,
-            .outcome = .failed,
-            .cause = .image_input_unsupported,
+            .outcome = .dependency_contract_failure,
+            .cause = .dependency_contract_failure,
         },
         classifyAgentTerminal(&terminal),
     );

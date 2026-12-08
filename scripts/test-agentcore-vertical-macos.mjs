@@ -3124,16 +3124,9 @@ async function assertMultimodalProviderRequest(payload, text) {
   const lastUser = payload.messages
     ?.filter((message) => message.role === "user")
     .at(-1);
-  assert.equal(lastUser?.content?.length, 7);
-  const [
-    context,
-    instruction,
-    png,
-    pngReference,
-    jpeg,
-    jpegReference,
-    logReference,
-  ] = lastUser.content;
+  assert.equal(lastUser?.content?.length, 5);
+  const [context, instruction, pngReference, jpegReference, logReference] =
+    lastUser.content;
   assert.equal(context.type, "text");
   assert.match(
     context.text,
@@ -3144,15 +3137,16 @@ async function assertMultimodalProviderRequest(payload, text) {
     /Today's date is \d{4}-\d{2}-\d{2} \([A-Za-z]+\)\. (?:Time zone:|The date is in UTC;)/,
   );
   assert.deepEqual(instruction, { type: "text", text });
-  assert.equal(jpeg.type, "image");
-  assert.equal(jpeg.source.media_type, "image/jpeg");
+  const viewPath = (reference) => {
+    const match = /view_path=("(?:[^"\\]|\\.)*")\./.exec(reference.text);
+    assert.ok(match, "missing model-sized copy");
+    return JSON.parse(match[1]);
+  };
   assert.deepEqual(
-    Buffer.from(jpeg.source.data, "base64"),
+    await readFile(viewPath(jpegReference)),
     attachmentJpegBytes,
   );
-  assert.equal(png.type, "image");
-  assert.equal(png.source.media_type, "image/png");
-  const bytes = Buffer.from(png.source.data, "base64");
+  const bytes = await readFile(viewPath(pngReference));
   assert.ok(
     bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")),
   );
@@ -3160,8 +3154,8 @@ async function assertMultimodalProviderRequest(payload, text) {
   assert.ok(bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(16) < 1200);
   assert.ok(bytes.readUInt32BE(20) > 0 && bytes.readUInt32BE(20) < 900);
   assert.ok(
-    png.source.data.length > 1024 * 1024,
-    "fixture did not exercise the larger checkpoint string budget",
+    bytes.length > 750_000,
+    "fixture did not exercise a large model-sized copy",
   );
   const references = [pngReference, jpegReference, logReference];
   const originalPaths = references.map((reference, index) => {

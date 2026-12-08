@@ -480,7 +480,7 @@ test "history schema preserves null empty and nonterminal history variants" {
                         .thumbnail_size_bytes = 2048,
                         .thumbnail_width = 256,
                         .thumbnail_height = 171,
-                    } },
+                    }, .view_copy = .{ .name = "00112233445566778899aabbccddeeff", .format = "png", .size_bytes = 1024 } },
                 });
                 run.input = .{ .kind = "multimodal", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .attachments = attachments, .redacted = false };
                 run.file_change_observation = "complete";

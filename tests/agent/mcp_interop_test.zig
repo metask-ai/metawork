@@ -4147,8 +4147,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     const current_policy = try control.workspaceCatalog(workspace);
     try std.testing.expectError(error.SkillUnavailable, control.runTask(task_id, .{ .skill = .{ .skill_id = retained.skill_id, .catalog_revision = current_policy.revision, .selection_revision = current_policy.selection_revision.?, .argument_values = &.{} } }));
     try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the revoked echo tool." }, .allow_session));
-    // A checkpoint's cached image cannot substitute for retaining the user's
-    // original file in the Product Task namespace.
+    // The original and the model-sized snapshot survive the checkpoint switch.
     var task_directory_name: [32]u8 = undefined;
     const task_directory = try std.fmt.bufPrint(&task_directory_name, "{d}", .{task_id});
     var original_directory = try originals.root.openDir(std.testing.io, task_directory, .{ .iterate = true });
@@ -4161,7 +4160,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
         try std.testing.expectEqualSlices(u8, png[0..png_len], original_bytes);
         original_count += 1;
     };
-    try std.testing.expectEqual(@as(usize, 1), original_count);
+    try std.testing.expectEqual(@as(usize, 2), original_count);
     const durable_bytes = (try history.loadAlloc(std.testing.allocator)) orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(durable_bytes);
     try std.testing.expect(std.mem.indexOf(u8, durable_bytes, "synthetic-key-for-gpt-4o") == null);
@@ -4170,7 +4169,8 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     const trace_target = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, trace_b, std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(trace_target);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, "ORIGINAL_TASK_CONTEXT") != null);
-    try std.testing.expect(std.mem.indexOf(u8, trace_target, task_switch_png_base64) != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_target, "view_path=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_target, task_switch_png_base64) == null);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, "\"credentialMatched\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, "PINNED_PRODUCT_SKILL") != null);
     try std.testing.expectEqual(@as(usize, if (manual) 2 else 4), std.mem.count(u8, trace_source, "\"method\":\"tools/call\""));

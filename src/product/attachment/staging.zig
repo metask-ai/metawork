@@ -741,7 +741,9 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
     var indices: [1]usize = undefined;
     var borrowed = try rt.borrow(&.{h.passthrough_id}, &parts, &indices, 1);
     try std.testing.expectEqual(attachment.Format.webp, parts[0].image.format);
-    try std.testing.expectEqualSlices(u8, attachment.testing.webp, parts[0].image.bytes);
+    const stored = try rt.file_store.?.readAlloc(std.testing.allocator, parts[0].image.file);
+    defer std.testing.allocator.free(stored);
+    try std.testing.expectEqualSlices(u8, attachment.testing.webp, stored);
     borrowed.consume();
 
     // Invalidate a batch after its render job finishes but before its result

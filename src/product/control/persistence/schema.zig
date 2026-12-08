@@ -21,6 +21,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 16, .name = "run_cause_account_logout", .sql = @embedFile("migrations/0016_run_cause_account_logout.sql") },
     .{ .version = 17, .name = "attachment_original_identity", .sql = @embedFile("migrations/0017_attachment_original_identity.sql") },
     .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
+    .{ .version = 19, .name = "attachment_view_copy", .sql = @embedFile("migrations/0019_attachment_view_copy.sql") },
 };
 
 pub const codec = @import("codec.zig");

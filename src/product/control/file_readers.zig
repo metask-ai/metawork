@@ -18,6 +18,7 @@ pub const Effects = struct {
     open_file: Open,
 };
 
+const Names = std.StringHashMapUnmanaged([]const u8);
 const Files = struct {
     office_reader: OfficeReader,
     open_file: Open,
@@ -25,7 +26,8 @@ const Files = struct {
     io: std.Io,
     workspace: []const u8,
     store: ?[]const u8,
-    originals: std.StringHashMapUnmanaged([]const u8) = .empty,
+    originals: Names = .empty,
+    view_copies: Names = .empty,
     limit: usize,
     decoder: attachment.ImagePreparation,
     credential: ?*Preparation.Credential,
@@ -39,12 +41,12 @@ const Files = struct {
         allocator.destroy(self);
     }
 
-    fn add(self: *Files, owner: *attachment.Runtime, id: u64, name: ?[attachment.store.name_text_bytes]u8, format: anytype, display: []const u8, size: u64) !void {
+    fn add(self: *Files, names: *Names, owner: *attachment.Runtime, id: u64, name: ?[attachment.store.name_text_bytes]u8, format: ?attachment.Format, display: []const u8, size: u64) !void {
         var scratch: [attachment.store.max_relative_bytes]u8 = undefined;
-        const kept = owner.retainedOriginal(name orelse return, id, if (format) |f| @enumFromInt(@intFromEnum(f)) else null, display, size, &scratch) orelse return;
-        if (!self.originals.contains(kept.relative)) {
+        const kept = owner.retainedOriginal(name orelse return, id, format, display, size, &scratch) orelse return;
+        if (!names.contains(kept.relative)) {
             const a = self.arena.allocator();
-            try self.originals.put(a, try a.dupe(u8, kept.relative), try a.dupe(u8, display));
+            try names.put(a, try a.dupe(u8, kept.relative), try a.dupe(u8, display));
         }
     }
 
@@ -55,7 +57,8 @@ const Files = struct {
         if (path.len > normalized.len) return null;
         @memcpy(normalized[0..path.len], path);
         const absolute = normalizeAbsolute(normalized[0..path.len]) orelse return null;
-        return self.originals.get(under(store, absolute) orelse return null);
+        const relative = under(store, absolute) orelse return null;
+        return self.originals.get(relative) orelse self.view_copies.get(relative);
     }
 
     fn readCredential(ctx: *anyopaque, buffer: []u8) ?usize {
@@ -94,18 +97,18 @@ const Files = struct {
         if (cancel.load(.acquire)) return .{ .failed = .cancelled };
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
-        const file = self.open(scratch.allocator(), args.path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .capacity else .path_denied };
+        const file = self.open(scratch.allocator(), args.path, .office) catch |err| return .{ .failed = if (err == error.OutOfMemory) .capacity else .path_denied };
         defer file.close(self.io);
         return self.office_reader(self.io, allocator, file, args, self.cursor_key, cancel);
     }
 
-    fn open(self: *Files, a: Allocator, path: []const u8) !std.Io.File {
+    fn open(self: *Files, a: Allocator, path: []const u8, reader: enum { office, vision }) !std.Io.File {
         const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
         const normalized = normalizeAbsolute(try absolute) orelse return error.PathDenied;
         var root = self.workspace;
         const relative = allowed: {
             if (self.store) |store| if (under(store, normalized)) |rel| {
-                if (!self.originals.contains(rel)) return error.PathDenied;
+                if (!self.originals.contains(rel) and !(reader == .vision and self.view_copies.contains(rel))) return error.PathDenied;
                 root = store;
                 break :allowed rel;
             };
@@ -120,7 +123,7 @@ const Files = struct {
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const file = self.open(a, path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
+        const file = self.open(a, path, .vision) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
         defer file.close(self.io);
         const stat = file.stat(self.io) catch return .{ .failed = .path_denied };
         if (stat.kind != .file) return .{ .failed = .path_denied };
@@ -176,11 +179,14 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
     for (record.durable.runs) |*slot| if (slot.*) |*run| {
         if (run.input != .multimodal) continue;
         for (run.input.multimodal.attachments) |item| {
-            if (!item.redacted) try self.add(&control.attachments, record.durable.id, item.retainedOriginal(), item.format, item.display_name, item.size_bytes);
+            if (item.redacted) continue;
+            if (item.view_copy) |view| try self.add(&self.view_copies, &control.attachments, record.durable.id, view.name, @enumFromInt(@intFromEnum(view.format)), item.display_name, view.size_bytes);
+            try self.add(&self.originals, &control.attachments, record.durable.id, item.retainedOriginal(), if (item.format) |f| @enumFromInt(@intFromEnum(f)) else null, item.display_name, item.size_bytes);
         }
     };
     if (input == .multimodal) for (input.multimodal.attachments) |item| {
-        try self.add(&control.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
+        if (item.view_copy) |view| try self.add(&self.view_copies, &control.attachments, record.durable.id, view.name, @enumFromInt(@intFromEnum(view.format)), item.display_name, view.size_bytes);
+        try self.add(&self.originals, &control.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, if (item.format) |f| @enumFromInt(@intFromEnum(f)) else null, item.display_name, item.size_bytes orelse item.bytes.len);
     };
     return .{
         .office = .{ .context = self, .read_fn = Files.readOffice },

@@ -239,6 +239,7 @@ pub const AttachmentFormat = task_state.AttachmentFormat;
 pub const MultimodalAttachment = task_state.MultimodalAttachment;
 pub const AttachmentMedia = task_state.AttachmentMedia;
 pub const attachment_media_name_bytes = task_state.attachment_media_name_bytes;
+pub const attachment_view_max_bytes = task_state.attachment_view_max_bytes;
 pub const attachment_media_max_thumbnail_bytes = task_state.attachment_media_max_thumbnail_bytes;
 pub const attachment_media_max_thumbnail_side = task_state.attachment_media_max_thumbnail_side;
 pub const RunInput = task_state.RunInput;
@@ -2669,7 +2670,7 @@ pub const Runtime = struct {
             if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         }
         var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, null);
+        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog);
         const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
         var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes, selection);
         errdefer payload.deinit(self.allocator);
@@ -3071,7 +3072,6 @@ pub const Runtime = struct {
                 if (part.resource_id == 0) return;
                 target.* = part;
                 target.bytes = &.{};
-                target.reference = &.{};
             }
             input.multimodal.attachments = attachments[0..input.multimodal.attachments.len];
         }
@@ -3766,10 +3766,7 @@ pub const Runtime = struct {
         const instructions_used = try applyInstructions(self.log_sink, task, &access, effects);
         const execution = try taskExecutionInput(task);
         var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer input_arena.deinit();
-        const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
-        const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+        const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null);
         const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
@@ -10882,7 +10879,6 @@ fn validateRunInput(
     limits: OperationLimits,
     parts: *[agent.multimodal_input_limits.max_parts]agent.InputPart,
     input_catalog: ?product_skill.catalog.CatalogProjection,
-    image_reference_allocator: ?std.mem.Allocator,
 ) RunError!agent.RunInput {
     return switch (input) {
         .text => |value| .{ .text = value },
@@ -10896,41 +10892,10 @@ fn validateRunInput(
             if (multimodal.attachments.len > parts.len - part_count)
                 return error.RunInputTooLarge;
             for (multimodal.attachments) |item| {
-                if (part_count >= parts.len) return error.RunInputTooLarge;
-                if (item.kind == .image) {
-                    if (image_reference_allocator) |allocator| {
-                        const reference = if (item.reference.len != 0)
-                            try std.mem.concat(allocator, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
-                        else
-                            "这是一张图片，缺少原件路径。";
-                        parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = reference } };
-                        part_count += 1;
-                        continue;
-                    }
-                }
-                parts[part_count] = switch (item.kind) {
-                    .image => .{ .image = .{
-                        .format = switch (item.format orelse return error.InvalidRunInput) {
-                            .png => .png,
-                            .jpeg => .jpeg,
-                            .webp => .webp,
-                        },
-                        .bytes = item.bytes,
-                    } },
-                    .file => text: {
-                        if (item.format != null) return error.InvalidRunInput;
-                        break :text .{ .text_attachment = .{
-                            .display_name = item.display_name,
-                            .bytes = item.bytes,
-                        } };
-                    },
-                };
+                if ((item.kind == .image) != (item.format != null) or item.bytes.len == 0)
+                    return error.InvalidRunInput;
+                parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = item.bytes } };
                 part_count += 1;
-                if (item.reference.len != 0) {
-                    if (part_count >= parts.len) return error.RunInputTooLarge;
-                    parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = item.reference } };
-                    part_count += 1;
-                }
             }
             // The Agent renders the selection as the Run's one context block
             // from these two pinned catalog facts, never from caller text.
@@ -11031,11 +10996,12 @@ fn copyRunInput(
                 record.* = .{
                     .resource_id = item.resource_id,
                     .kind = item.kind,
-                    .format = item.source_format orelse item.format,
+                    .format = item.format,
                     .display_name = display.value,
                     .size_bytes = item.size_bytes orelse item.bytes.len,
                     .redacted = display.redacted,
                     .media = item.media,
+                    .view_copy = if (display.redacted) null else item.view_copy,
                     .referenced = item.referenced,
                     .original_name = if (display.redacted) null else item.original_name,
                 };
@@ -13714,18 +13680,17 @@ test "Task owned input preserves Skill and media slices across caller release an
         fn run(allocator: std.mem.Allocator) !void {
             var argument = "argument".*;
             var policy_key = "policy".*;
-            var bytes = "image bytes".*;
+            var bytes = "Task-owned reference".*;
             var skill = try task_state.OwnedRunInput.cloneSelected(allocator, .{ .skill = .{ .skill_id = "skill", .catalog_revision = "revision", .selection_revision = 3, .argument_values = &.{&argument} } }, 1024, .{ .policy_key = &policy_key, .argument_shape = @splat(7) });
             defer skill.deinit(allocator);
-            var image = try task_state.OwnedRunInput.clone(allocator, .{ .multimodal = .{ .text = "describe", .attachments = &.{.{ .kind = .image, .format = .png, .display_name = "image.png", .bytes = &bytes, .reference = "Task-owned reference" }} } }, 1024);
+            var image = try task_state.OwnedRunInput.clone(allocator, .{ .multimodal = .{ .text = "describe", .attachments = &.{.{ .kind = .image, .format = .png, .display_name = "image.png", .bytes = &bytes }} } }, 1024);
             defer image.deinit(allocator);
             @memset(&argument, 'x');
             @memset(&policy_key, 'x');
             @memset(&bytes, 'x');
             try std.testing.expectEqualStrings("argument", skill.input.skill.argument_values[0]);
             try std.testing.expectEqualStrings("policy", skill.skill_selection.?.policy_key);
-            try std.testing.expectEqualStrings("image bytes", image.input.multimodal.attachments[0].bytes);
-            try std.testing.expectEqualStrings("Task-owned reference", image.input.multimodal.attachments[0].reference);
+            try std.testing.expectEqualStrings("Task-owned reference", image.input.multimodal.attachments[0].bytes);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Checks.run, .{});
