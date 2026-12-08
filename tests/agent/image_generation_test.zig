@@ -1493,7 +1493,20 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     @memset(large, 0);
     const png = control_api.TestSupport.attachment_images.png;
     @memcpy(large[0..png.len], png);
-    var batch = [_]control_api.AttachmentCandidate{.{ .display_name = "direct.png", .bytes = control_api.TestSupport.attachment_images.png }} ** 8;
+    // Seven passthrough PNGs would exceed Core's per-turn ceiling when
+    // Base64 encoded. Give the tiny fixture a valid, CRC-checked text chunk.
+    const text_size = 1_000_000;
+    const padded = try std.testing.allocator.alloc(u8, png.len + text_size + 12);
+    defer std.testing.allocator.free(padded);
+    const iend = png.len - 12;
+    @memcpy(padded[0..iend], png[0..iend]);
+    const chunk = padded[iend..][0 .. text_size + 12];
+    std.mem.writeInt(u32, chunk[0..4], text_size, .big);
+    @memcpy(chunk[4..16], "tEXtComment\\x00");
+    @memset(chunk[16..][0 .. text_size - 8], 'a');
+    std.mem.writeInt(u32, chunk[8 + text_size ..][0..4], std.hash.Crc32.hash(chunk[4 .. 8 + text_size]), .big);
+    @memcpy(padded[padded.len - 12 ..], png[iend..]);
+    var batch = [_]control_api.AttachmentCandidate{.{ .display_name = "direct.png", .bytes = padded }} ** 8;
     batch[0] = .{ .display_name = "oversized.png", .bytes = large };
     for (0..2) |_| {
         var descriptors: [batch.len]control_api.AttachmentDescriptor = undefined;
