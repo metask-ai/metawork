@@ -4787,7 +4787,14 @@ test("existing conversation approval selection is Host-controlled and restores k
     }),
   );
   assert.match(trigger.textContent, /Automatic approval/);
-  result.rerender(
+  await user.keyboard("{Enter}{Escape}");
+  assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
     approvalElement(
       {
         ...approvalTask,
@@ -4802,10 +4809,12 @@ test("existing conversation approval selection is Host-controlled and restores k
     screen.getByRole("status").textContent,
     /checked when the run ends/,
   );
-  await user.click(trigger);
-  await user.click(screen.getByRole("option", { name: /Manual approval/ }));
-  assert.deepEqual(selected, ["auto_review", "manual"]);
-  await user.keyboard("{Enter}{Escape}");
+  const trigger = screen.getByRole("combobox", { name: "Approval mode" });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /Manual approval/ });
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
   assert.equal(document.activeElement, trigger);
 });
 
