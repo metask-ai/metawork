@@ -157,6 +157,17 @@ const effects = {
       ),
     },
   },
+  ...Object.fromEntries(
+    ["live_mode", "live_mode_round_trip"].map((name) => [
+      name,
+      Array.from({ length: 3 }, () => ({
+        tool: "Bash",
+        arguments: {
+          command: createFileCommand(path.join(workspace, name + ".txt")),
+        },
+      })),
+    ]),
+  ),
   session_grant: {
     tool: "Write",
     arguments: {
@@ -625,7 +636,7 @@ pub fn build(b: *std.Build) void {
       `spaced_colon_grep did not search exactly ${spellingTarget}: ${spacedColon.text}`,
     );
   // Restored Runs verify scope, tool admission and both requested permission modes.
-  const expectedRequestCount = process.platform === "win32" ? 96 : 100;
+  const expectedRequestCount = process.platform === "win32" ? 104 : 108;
   if (requestCount !== expectedRequestCount)
     throw new Error(
       `permission probe observed ${requestCount} provider requests instead of ${expectedRequestCount}`,
@@ -640,6 +651,8 @@ pub fn build(b: *std.Build) void {
     "restored-changed-content",
   );
 
+  for (const name of ["live_mode", "live_mode_round_trip"])
+    assert.equal(await exists(path.join(workspace, name + ".txt")), true);
   const expectedPresent = [
     path.join(workspace, "accept-inside.txt"),
     path.join(outside, "accept-outside.txt"),

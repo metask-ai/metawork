@@ -424,6 +424,8 @@ pub const FakeSession = struct {
     permission_mode_code: u32 = wire.PERMISSION_DEFAULT,
     policy_generation: u64 = 1,
     forced_permission_mode_status: ?u32 = null,
+    pending_permission_mode_code: ?u32 = null,
+    reject_terminal_permission_publication: bool = false,
     model: [256]u8 = [_]u8{0} ** 256,
     model_len: usize = 0,
     /// Observe the immutable credential supplied at the ABI boundary without
@@ -2680,6 +2682,14 @@ pub fn sessionRunInput(
         !session.allow_finish and !session.abort_requested)
         session.wait();
     const aborted = session.abort_requested;
+    if (session.pending_permission_mode_code) |mode| {
+        if (!session.reject_terminal_permission_publication) {
+            session.permission_mode_code = mode;
+            session.policy_generation += 1;
+            session.permission_session_granted = false;
+        }
+        session.pending_permission_mode_code = null;
+    }
     session.running = false;
     session.broadcast();
     session.unlock();
@@ -3201,7 +3211,11 @@ pub fn sessionUpdatePermissionMode(handle: ?*wire.SessionHandle, code: u32, out_
     session.lock();
     defer session.unlock();
     if (!session.in_use or session.destroyed) return wire.STATUS_INVALID_STATE;
-    if (session.running or session.compacting) return wire.STATUS_BUSY;
+    if (session.compacting) return wire.STATUS_BUSY;
+    if (session.running) {
+        session.pending_permission_mode_code = if (code == session.permission_mode_code) null else code;
+        return wire.STATUS_OK;
+    }
     if (session.forced_permission_mode_status) |status| {
         session.forced_permission_mode_status = null;
         return status;

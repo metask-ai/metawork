@@ -122,6 +122,11 @@ const control_vtable: port.RunControl.VTable = .{
             return blockOf(context).session.submitControlledInput(run_id, generation, input_id, text);
         }
     }.call,
+    .update_permission_mode = struct {
+        fn call(context: ?*anyopaque, run_id: u64, generation: u64, target: session_control.PermissionMode) session_control.LivePermissionUpdate {
+            return blockOf(context).session.updateRunPermissionMode(run_id, generation, target);
+        }
+    }.call,
     .input_observation = struct {
         // In process the observation is always made; the optional exists for
         // the half that may not be there.

@@ -2844,6 +2844,13 @@ fn controlSubmitInput(context: ?*anyopaque, run_id: u64, generation: u64, input_
     return reply.answer.ok;
 }
 
+fn controlUpdatePermissionMode(context: ?*anyopaque, run_id: u64, generation: u64, target: control.PermissionMode) control.LivePermissionUpdate {
+    const remote = remoteOf(context);
+    var reply = call(remote.generation, .run_update_permission_mode, remote.handle, .{ .run_id = run_id, .generation = generation, .target = target }) orelse return .unavailable;
+    defer reply.deinit();
+    return reply.answer.ok;
+}
+
 fn controlInputObservation(context: ?*anyopaque, run_id: u64, generation: u64) ?control.InputObservation {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .run_input_observation, remote.handle, .{
@@ -2870,6 +2877,7 @@ const control_vtable: port.RunControl.VTable = .{
     .release = controlRelease,
     .submit_input = controlSubmitInput,
     .input_observation = controlInputObservation,
+    .update_permission_mode = controlUpdatePermissionMode,
     .request_termination = controlRequestTermination,
 };
 

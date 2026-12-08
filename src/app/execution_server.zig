@@ -987,6 +987,10 @@ fn answerSession(
                 request.text,
             ));
         },
+        .run_update_permission_mode => updated: {
+            const control = self.registry.controlOf(entry) orelse break :updated reply(self, method, .busy);
+            break :updated reply(self, method, control.vtable.?.update_permission_mode(control.context, request.run_id, request.generation, request.target));
+        },
         .run_input_observation => observed: {
             const control = self.registry.controlOf(entry) orelse self.fail(.protocol_violation);
             break :observed reply(self, method, control.vtable.?.input_observation(

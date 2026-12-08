@@ -578,6 +578,8 @@ pub const Session = struct {
     input_calls_in_progress: usize = 0,
     input_ready: bool = false,
     input_window_started: bool = false,
+    live_permission_target: ?PermissionMode = null,
+    permission_update_in_progress: bool = false,
     submitted_inputs: session_control.SubmittedInputs = .{},
     input_counts: ?InputCounts = null,
     run_done: bool = true,
@@ -1236,6 +1238,57 @@ pub const Session = struct {
         return error.CredentialUpdateContract;
     }
 
+    /// The lease pins the control block. Register the call before releasing the
+    /// lock so Run return cannot race the final permission observation.
+    pub fn updateRunPermissionMode(self: *Session, run_id: u64, generation: u64, target: PermissionMode) session_control.LivePermissionUpdate {
+        self.lock();
+        if (self.active_run_id != run_id or self.active_run_generation != generation or
+            !self.core_call_in_progress or self.run_done or
+            (self.state != .running and self.state != .waiting_ui) or self.permission_update_in_progress)
+        {
+            self.unlock();
+            return .busy;
+        }
+        self.permission_update_in_progress = true;
+        const pending: ?u64 = if (self.ui_active) self.ui_request_id else null;
+        self.unlock();
+        const status = self.callPermissionMutator(target);
+        self.lock();
+        defer self.unlock();
+        self.permission_update_in_progress = false;
+        self.broadcast();
+        return switch (status orelse return .unavailable) {
+            .ok => accepted: {
+                self.live_permission_target = target;
+                break :accepted .{ .accepted = pending orelse if (self.ui_active) self.ui_request_id else null };
+            },
+            .busy => .busy,
+            .invalid_argument, .out_of_memory, .resource_limit, .checkpoint_budget_required => .rejected,
+            else => .unavailable,
+        };
+    }
+
+    fn callPermissionMutator(self: *Session, target: PermissionMode) ?sdk.Status {
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &diagnostic);
+        const code = self.agent_runtime.api.sessionControl().updatePermissionMode()(self.raw, permissionModeCode(target), &diagnostic);
+        return sdk.Status.fromCode(code) catch null;
+    }
+
+    /// Called after the synchronous Run returns and before releasing its
+    /// Session to the checkpoint worker. Core can silently undo publication.
+    fn verifyRunPermissionLocked(self: *Session, target: PermissionMode) session_control.PermissionVerification {
+        if (self.state != .idle) return .unavailable;
+        const before = self.permissionObservationLocked() catch return .unavailable;
+        if (before.mode == target) return .matched;
+        _ = self.updateObservedPermissionLocked(before, target) catch {
+            if (self.state != .idle) return .unavailable;
+            const actual = self.permissionObservationLocked() catch return .unavailable;
+            return if (actual.mode == target) .matched else .{ .mismatch = actual.mode };
+        };
+        return .matched;
+    }
+
     /// Product owns persistence; this changes only idle Core authority.
     pub fn updatePermissionMode(self: *Session, expected: PermissionMode, target: PermissionMode) Error!PermissionModeUpdate {
         self.lock();
@@ -1251,10 +1304,11 @@ pub const Session = struct {
             return error.SessionNotIdle;
         const before = try self.permissionObservationLocked();
         if (before.mode != expected) return self.failPermissionModeContract();
-        var diagnostic = emptyOwnedBytes();
-        const code = self.agent_runtime.api.sessionControl().updatePermissionMode()(self.raw, permissionModeCode(target), &diagnostic);
-        releaseOwned(self.agent_runtime.api, &diagnostic);
-        const status = sdk.Status.fromCode(code) catch return self.failPermissionModeContract();
+        return self.updateObservedPermissionLocked(before, target);
+    }
+
+    fn updateObservedPermissionLocked(self: *Session, before: PermissionObservation, target: PermissionMode) Error!PermissionModeUpdate {
+        const status = self.callPermissionMutator(target) orelse return self.failPermissionModeContract();
         switch (status) {
             .ok => {},
             .busy => return error.SessionNotIdle,
@@ -1266,7 +1320,7 @@ pub const Session = struct {
         // A failure after OK must close admission: Product restores its old
         // confirmed checkpoint instead of reversing a grant-revoking change.
         const after = self.permissionObservationLocked() catch return self.poisonPermissionModeUpdate();
-        const changed = expected != target;
+        const changed = before.mode != target;
         const generation = if (changed)
             std.math.add(u64, before.policy_generation, 1) catch return self.failPermissionModeContract()
         else
@@ -2318,7 +2372,7 @@ pub const Session = struct {
         self.lock();
         self.core_call_in_progress = false;
         self.input_ready = false;
-        while (self.input_calls_in_progress != 0) self.wait();
+        while (self.input_calls_in_progress != 0 or self.permission_update_in_progress) self.wait();
         if (self.active_callback_refs != 0) {
             self.recordCallbackRejectionLocked(.{ .boundary = .core_return, .reason = .callbacks_in_flight });
             self.failCoreIdentityLocked();
@@ -2451,7 +2505,12 @@ pub const Session = struct {
         self.run_started = false;
         self.run_done = true;
         if (self.state != .closing and self.state != .poisoned) self.state = .idle;
-        const terminal = self.takeTerminalResultLocked(
+        const verification = if (self.live_permission_target) |target| self.verifyRunPermissionLocked(target) else null;
+        self.live_permission_target = null;
+        if (verification) |value| if (value == .unavailable and self.state == .idle) {
+            self.state = .poisoned;
+        };
+        var terminal = self.takeTerminalResultLocked(
             typed_status,
             status,
             stop_reason,
@@ -2459,6 +2518,7 @@ pub const Session = struct {
             failure,
             durable_budget,
         );
+        terminal.permission_verification = verification;
         self.broadcast();
         self.unlock();
         _ = self.agent_runtime.notifyEventConsumer();

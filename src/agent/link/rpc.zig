@@ -89,6 +89,7 @@ pub const Method = enum(u16) {
     refresh_skill_catalog = 41,
     skill_policy_matches = 42,
     set_instructions = 43,
+    run_update_permission_mode = 44,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -464,6 +465,7 @@ fn MethodRequest(comptime method: Method) type {
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
+        .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
         .run_submit_input => struct { run_id: u64, generation: u64, input_id: u64, text: []const u8 },
         .run_request_termination => struct { run_id: u64, generation: u64, signal: control.TerminationSignal },
         .activate_mcp, .capture_restore_inputs => Empty,
@@ -515,6 +517,7 @@ fn MethodResponse(comptime method: Method) type {
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
+        .run_update_permission_mode => control.LivePermissionUpdate,
         .run_submit_input => control.InputSubmission,
         .run_input_observation => ?control.InputObservation,
         .run_request_termination => control.TerminationRequestResult,
