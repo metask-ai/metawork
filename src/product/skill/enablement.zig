@@ -881,7 +881,7 @@ test "legacy Office denials survive combined catalog and cold reload" {
     const input =
         \\{"schema":1,"last_revision":1,"user":{"policy_revision":1,"disabled_skill_policy_keys":["docx","review"]},"workspaces":[{"workspace_id":7,"policy_revision":1,"enabled_override_skill_policy_keys":["xlsx"],"disabled_override_skill_policy_keys":["pptx"]},{"workspace_id":8,"policy_revision":1,"enabled_override_skill_policy_keys":["docx","xlsx","pptx"],"disabled_override_skill_policy_keys":[]}]}
     ;
-    const limits: Limits = .{ .max_workspaces = 4, .max_policy_keys = 8, .max_policy_key_bytes = 64 };
+    const limits: Limits = .{ .max_policy_key_bytes = 64 };
     var old = try decode(std.testing.allocator, input, limits);
     defer old.deinit();
     var out: [2048]u8 = undefined;
