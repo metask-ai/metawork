@@ -175,6 +175,7 @@ pub const Plan = enum {
     /// A held Run that has already reported a tool in flight.
     controlled_executing_tools,
     ui_wait,
+    ui_then_complete,
     ui_wait_twice,
     ui_wait_repeated,
     ask_question,
@@ -2534,7 +2535,7 @@ pub fn sessionRunInput(
 
     const ui_request_count: usize = if (plan == .ui_wait_repeated) fake_core.repeated_permission_count else 1;
     for (0..ui_request_count) |_| {
-        if ((plan == .ui_wait or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
+        if ((plan == .ui_wait or plan == .ui_then_complete or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
             !(plan == .ui_wait_twice and session.permission_session_granted) or
             plan == .malformed_ui_callback or
             plan == .wrong_ui_request_run_id or plan == .wrong_ui_request_session_id or

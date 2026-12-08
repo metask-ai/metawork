@@ -882,7 +882,7 @@ test "a live approval update crosses the execution link with Run identity and re
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
-    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--complete-after-approval" }, fixture_message_limits, null);
     defer owner.deinit();
     var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
     defer control.deinit();
@@ -909,9 +909,8 @@ test "a live approval update crosses the execution link with Run identity and re
     }
     try control.drainAgentEvents();
     try std.testing.expectEqual(run_id, task.runtime.active_operation.run);
-    // The fixture holds this Run until the user explicitly stops it.
-    try control.stopTask(task_id);
-    try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+    try control.respondUi(task_id, run_id, 1, .{ .permission = .deny_once });
+    try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
     try std.testing.expect(run.permission_verification.? == .matched);
 }
 
