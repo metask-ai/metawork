@@ -31,7 +31,7 @@ const mcp_bridge_adapter = @import("app/mcp_bridge_adapter.zig");
 const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
-const office_skills = @import("app/office_skills.zig");
+const office_skills = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const app_single_instance = @import("app/single_instance_coordinator.zig");
@@ -177,6 +177,8 @@ const FrozenFileDelivery = struct {
     }
 };
 
+const office_component = @import("app/office_component.zig");
+
 const App = struct {
     env_map: *std.process.Environ.Map,
     io: std.Io,
@@ -226,6 +228,8 @@ const App = struct {
     interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
+    office_python: ?office_component.Coordinator = null,
+    component_transport: ?update_http.Adapter = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
@@ -469,6 +473,19 @@ const App = struct {
                     mcp_management_host.confirmation_available,
             },
         };
+        if (product_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
+            self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
+            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
+                if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
+                break :unavailable null;
+            };
+            if (self.office_python) |*coordinator| {
+                coordinator.wake_context = configuration.change_notifier.context;
+                coordinator.wake_fn = configuration.change_notifier.wake;
+                configuration.office_host = coordinator.host();
+                self.dispatcher.?.component_host = configuration.office_host;
+            }
+        }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
             self.io,
@@ -676,6 +693,11 @@ const App = struct {
         self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
     }
 
+    fn queryOfficeDependencies(ctx: *anyopaque, a: std.mem.Allocator, task: u64, run_id: u64, interactive: bool) ?[]u8 {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        if (self.office_python) |*c| return c.dependencies(a, task, run_id, interactive) catch null;
+        return null;
+    }
     fn requestUpdateCheck(context: *anyopaque) product_update.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.updates) |*coordinator| coordinator.requestCheck() else .unavailable;
@@ -864,6 +886,10 @@ const App = struct {
         if (self.control) |control| {
             control.syncLifecycle();
             control.relinquishAgentSessionsAfterRuntimeShutdown();
+        }
+        if (self.office_python) |*c| {
+            c.deinit();
+            self.office_python = null;
         }
         // Tasks have stopped, so none waits on a renewal while Account gives
         // one underway its own close wait.
@@ -1202,6 +1228,8 @@ const App = struct {
     fn drainAgentEvents(self: *@This()) void {
         const control = self.control orelse return;
         self.agent_events.drain(control.agentEventConsumer());
+        control.syncOfficeRequest();
+        if (self.office_python) |*c| c.discardDeletedTasks(&control.task_runtime);
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.
         if (self.execution) |owner| {
@@ -1575,8 +1603,8 @@ pub fn run(init: std.process.Init) !void {
     app.execution = execution_owner;
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
-        office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
-            logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
+        office_skills.resolve(std.heap.c_allocator, init.io) catch |failure| failed: {
+            logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = if (failure == error.OutOfMemory) log.Origin.internal else log.Origin.environment });
             break :failed null;
         }
     else
@@ -1672,7 +1700,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
-        .file_readers = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
+        .file_readers = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read, .dependencies = .{ .context = &app, .query_fn = App.queryOfficeDependencies } },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{
@@ -2142,6 +2170,7 @@ test {
     std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);
     std.testing.refAllDecls(inbox_coordinator);
+    std.testing.refAllDecls(office_component);
     std.testing.refAllDecls(models_automation_vault);
     std.testing.refAllDecls(models_coordinator);
     std.testing.refAllDecls(attachment_images);
@@ -2526,17 +2555,6 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectEqual(0, records.count);
     try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
-}
-
-fn officeSkillFailureOrigin(failure: anyerror) log.Origin {
-    return if (std.mem.startsWith(u8, @errorName(failure), "SkillArchive")) .internal else .unknown;
-}
-
-test "startup classifies Office Skill failures" {
-    for ([_]anyerror{ error.SkillArchiveCorrupt, error.SkillArchiveBudget, error.SkillArchivePath }) |err|
-        try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(err));
-    for ([_]anyerror{ error.AccessDenied, error.OutOfMemory }) |err|
-        try std.testing.expectEqual(log.Origin.unknown, officeSkillFailureOrigin(err));
 }
 
 test "startup reports an unclean previous exit without disclosing the report" {

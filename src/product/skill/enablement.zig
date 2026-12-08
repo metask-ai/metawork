@@ -4,7 +4,7 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
-pub const schema_version: u8 = 1;
+pub const schema_version: u8 = 2;
 pub const file_name = "skill-enablement.json";
 pub const max_store_bytes: usize = 512 * 1024;
 
@@ -466,7 +466,7 @@ pub fn decode(
     else
         error.StoreCorrupt;
     defer parsed.deinit();
-    if (parsed.value.schema != schema_version or
+    if ((parsed.value.schema != 1 and parsed.value.schema != schema_version) or
         parsed.value.last_revision == 0 or
         parsed.value.user.policy_revision == 0 or
         parsed.value.user.policy_revision > parsed.value.last_revision)
@@ -508,7 +508,32 @@ pub fn decode(
             if (findPolicyKey(policy.disabled_override_skill_policy_keys.items, key) != null)
                 return error.StoreCorrupt;
     }
+    if (parsed.value.schema == 1) {
+        _ = try migrateOfficeKeys(allocator, &result.user.disabled_skill_policy_keys, 1);
+        for (result.policies.items) |*policy| {
+            const disabled = try migrateOfficeKeys(allocator, &policy.disabled_override_skill_policy_keys, 1);
+            _ = try migrateOfficeKeys(allocator, &policy.enabled_override_skill_policy_keys, 3);
+            if (disabled) removePolicyKey(allocator, &policy.enabled_override_skill_policy_keys, findPolicyKey(policy.enabled_override_skill_policy_keys.items, "office"));
+        }
+    }
     return result;
+}
+
+// One former denial covers the combined Skill. Only an explicit grant for
+// every former format can enable all of them in a Workspace.
+fn migrateOfficeKeys(a: std.mem.Allocator, keys: *std.ArrayList([]u8), minimum: usize) Error!bool {
+    var count: usize = 0;
+    for ([_][]const u8{ "docx", "pptx", "xlsx" }) |legacy| {
+        if (findPolicyKey(keys.items, legacy)) |i| {
+            removePolicyKey(a, keys, i);
+            count += 1;
+        }
+    }
+    if (findPolicyKey(keys.items, "office") != null) return true;
+    if (count < minimum) return false;
+    keys.appendAssumeCapacity(try a.dupe(u8, "office"));
+    sortPolicyKeys(keys.items);
+    return true;
 }
 
 fn setOverride(
@@ -699,7 +724,7 @@ test "Skill enablement ownership is keyed by Workspace id and a repeated id is c
     var output: [max_store_bytes]u8 = undefined;
     const encoded = try encode(&output, &store);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "workspace_epoch") == null);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"schema\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"schema\":2") != null);
     try std.testing.expect(store.retire(7));
     try std.testing.expect(!store.retire(7));
     try std.testing.expectEqual(@as(usize, 0), store.items().len);
@@ -708,7 +733,7 @@ test "Skill enablement ownership is keyed by Workspace id and a repeated id is c
     inline for (.{
         prefix ++ "{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]},{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}",
         prefix ++ "{\"workspace_id\":7,\"workspace_epoch\":3,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}",
-        "{\"schema\":2,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
+        "{\"schema\":3,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
     }) |bytes| try std.testing.expectError(error.StoreCorrupt, decode(std.testing.allocator, bytes, limits));
 }
 
@@ -850,4 +875,19 @@ test "Skill enablement file store atomically restores committed bytes" {
         return error.TestExpectedEqual;
     defer std.testing.allocator.free(restored);
     try std.testing.expectEqualStrings(expected, restored);
+}
+
+test "legacy Office denials survive combined catalog and cold reload" {
+    const input =
+        \\{"schema":1,"last_revision":1,"user":{"policy_revision":1,"disabled_skill_policy_keys":["docx","review"]},"workspaces":[{"workspace_id":7,"policy_revision":1,"enabled_override_skill_policy_keys":["xlsx"],"disabled_override_skill_policy_keys":["pptx"]},{"workspace_id":8,"policy_revision":1,"enabled_override_skill_policy_keys":["docx","xlsx","pptx"],"disabled_override_skill_policy_keys":[]}]}
+    ;
+    const limits: Limits = .{ .max_policy_key_bytes = 64 };
+    var old = try decode(std.testing.allocator, input, limits);
+    defer old.deinit();
+    var out: [2048]u8 = undefined;
+    var cold = try decode(std.testing.allocator, try encode(&out, &old), limits);
+    defer cold.deinit();
+    try std.testing.expect(!cold.isUserEnabled("office") and !cold.isUserEnabled("review"));
+    try std.testing.expectEqual(OverrideState.disabled, cold.workspaceOverride(.{ .workspace_id = 7, .workspace_epoch = 1 }, "office"));
+    try std.testing.expectEqual(OverrideState.enabled, cold.workspaceOverride(.{ .workspace_id = 8, .workspace_epoch = 1 }, "office"));
 }

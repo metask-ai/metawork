@@ -1334,6 +1334,7 @@ pub const RecoveryAdmissionEffects = struct {
 };
 
 pub const ProjectionEffects = struct {
+    office_request_fn: ?*const fn (*anyopaque, *std.Io.Writer, u64) error{SnapshotTooLarge}!void = null,
     now_ms: ?u64 = null,
     checkpoint_health: checkpoint_store.Health = .unavailable,
     max_pending_inputs_per_task: usize = 64,
@@ -4888,6 +4889,17 @@ pub const Runtime = struct {
         return count;
     }
 
+    pub fn officeRequestCurrent(self: *const Runtime, task_id: u64, run_id: u64, continuation: bool) bool {
+        const task = self.findConst(task_id) orelse return false;
+        if (!modelIntentEditable(task) or task_policy.taskLifecycle(task) != .open or task_policy.runHistoryHighWater(task) != run_id) return false;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return false;
+        if (task_state.productTerminalFacts(run)) |terminal| {
+            if (terminal.outcome != .completed) return false;
+        } else if (continuation) return false;
+        for (task.input_submissions.items) |input| if (input.state == .waiting) return false;
+        return !continuation or task.runtime.active_operation == .none;
+    }
+
     pub fn taskBindingEpoch(self: *const Runtime, task_id: u64) ?u64 {
         const task = self.findConst(task_id) orelse return null;
         return task.durable.binding_epoch;
@@ -7649,6 +7661,8 @@ pub const Runtime = struct {
         if (bounds.next_before_run_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"runManifest\":") catch return error.SnapshotTooLarge;
         try task_view.writeRunManifest(writer, effects.text, task);
+        writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
+        if (effects.office_request_fn) |write| try write(effects.context, writer, task_id) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"task\":") catch return error.SnapshotTooLarge;
         try task_view.writeProjection(writer, .{
             .task = task,

@@ -1986,6 +1986,50 @@ test("App late send result preserves another Task's draft and focus", async (ctx
   assert.equal(document.activeElement, next);
 });
 
+test("App follows the selected Task's Office request through snapshot updates", async (ctx) => {
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const query = ctx.mock.method(
+    BridgeClient.prototype,
+    "describeOfficeTask",
+    () => {
+      throw new Error("Unexpected metawork.components.taskCard query");
+    },
+  );
+  const fixture = await renderSubmissionApp(ctx);
+  const card = {
+    requestId: "0123456789abcdef0123456789abcdef",
+    component: {
+      phase: "not_installed",
+      revision: 1,
+      reason: null,
+      version: "0.3.3",
+      python: "3.13",
+      bytes: 200,
+      installedBytes: 500,
+      received: 0,
+    },
+    canContinue: false,
+  };
+  fixture.snapshot.taskPage = { task: fixture.task, officeRequest: card };
+  await fixture.publish();
+  await screen.findByRole("button", { name: "Download and continue" });
+  card.component.phase = "ready";
+  card.component.revision++;
+  card.canContinue = true;
+  await fixture.publish();
+  assert.equal(
+    (await screen.findByRole("button", { name: "Continue", exact: true }))
+      .disabled,
+    false,
+  );
+  fixture.snapshot.taskPage.officeRequest = null;
+  await fixture.publish();
+  await waitFor(() =>
+    assert.ok(!screen.queryByRole("button", { name: "Continue", exact: true })),
+  );
+  assert.equal(query.mock.callCount(), 0);
+});
+
 test("App composes MCP installation cards only into their owning Task and Run", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");

@@ -705,3 +705,9 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 `metawork.inbox.listPeople` 是异步 command，request 精确为 `{ generation, binding, requestId }`，Renderer 在打开消息页或显式重试成员读取时调用。response result 精确为 `{ binding, requestId, state, people }`，`state = ready | stale_binding | superseded | unavailable | forbidden | not_found | failed`，`people[]` 为 `{ peerId, username, name }`，排除该 MetaTeam 连接绑定的账号本人，`peerId` 不重复，`username` 可为 null，非 ready 时为空；新请求让未完成的旧请求以 `superseded` 结束。
 
 inbox 的 command 都要求绑定窗口与主线程；格式错误、多余字段、连接代不符、零 `requestId`、非法 `page`、`anchorId` 或 `sinceRevision` 与 `page` 不配、id 为点段、空文本或非法 `requestKey` 时返回 handler failure，不透露消息。Bridge 连接断开或重连时，Host 立即以 `superseded` 回答所有未决的请求，之后到达的结果不再发送。
+
+## Office 组件设置
+
+当前管理窗口通过 `metawork.components.describe` 读取本机的组件状态、原因、版本、精确下载和展开字节，以及已接收字节和 revision。此读取不发起下载。用户点击时，`metawork.components.change` 只接受当前连接 generation、所见 revision 和 `install | repair | reinstall | cancel`。过期或状态不适用的动作返回 `accepted: false`，调用方重新读取状态。窗口打开或重连后从 Host 取回当前进度。
+
+当前 Task 的 Product snapshot 在 `taskPage.officeRequest` 投影待处理请求，空值表示无卡片。Renderer 首次挂载和重挂载均从该快照恢复。请求建立、组件状态或进度变化、请求消费会使任务页重新发布。`metawork.components.taskAction` 携带连接代次、Task ID、请求标识、组件修订和用户动作。Host 校验受信窗口与任务归属。Renderer 只接收组件状态、请求标识和继续按钮可用性。解释器路径仅通过绑定 Run 的 Host 工具返回。

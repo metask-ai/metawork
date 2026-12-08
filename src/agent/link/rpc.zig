@@ -141,6 +141,7 @@ pub const Callback = enum(u16) {
     video_commit = 12,
     vision_read = 13,
     office_read = 14,
+    office_dependencies = 15,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -400,6 +401,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
         .mcp_close, .mcp_release, .mcp_install_wake => Empty,
         .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+        .office_dependencies => struct { run_id: u64 },
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
@@ -416,6 +418,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_notify => ?mcp_connector.Failure,
         .mcp_close, .mcp_release, .mcp_install_wake => void,
         .mcp_install_put => contract.McpInstallationResult,
+        .office_dependencies => ?[]const u8,
         .office_read => contract.read_office.Outcome,
         .vision_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,

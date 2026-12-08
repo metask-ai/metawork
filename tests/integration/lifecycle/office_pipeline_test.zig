@@ -7,6 +7,8 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const options = @import("office_pipeline_options");
+const component_model = @import("component_model");
+const component_fixture = @import("component_fixture");
 const builtin = @import("builtin");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
@@ -24,7 +26,7 @@ const Provider = struct {
         const trace = try std.fs.path.join(std.testing.allocator, &.{ root, "trace.jsonl" });
         defer std.testing.allocator.free(trace);
         var child = try std.process.spawn(std.testing.io, .{
-            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.office_archive },
+            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.component_host },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -203,7 +205,8 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
     const task = control.testTask(task_id).?;
     var answered: ?u64 = null;
     var cancelled = false;
-    for (0..15000) |_| {
+    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter")) 90000 else 15000;
+    for (0..attempts) |_| {
         try control.drainAgentEvents();
         const run = state.findRun(task.durable.runs, id).?;
         if (std.mem.eql(u8, mode, "cancel") and !cancelled and run.output_segment.list.items.len != 0) {
@@ -262,8 +265,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expectEqual(!std.mem.eql(u8, mode, "bash-search"), answered != null);
                 try std.testing.expect(run.commentary_count > 0);
                 try std.testing.expect(run.assistant_output_kind == .final);
-                const tool_failed = std.mem.eql(u8, mode, "nonzero") or std.mem.eql(u8, mode, "missing-environment") or
-                    std.mem.eql(u8, mode, "stale-entry") or std.mem.eql(u8, mode, "unreachable-preparation") or std.mem.eql(u8, mode, "deny");
+                const tool_failed = std.mem.eql(u8, mode, "nonzero") or std.mem.eql(u8, mode, "deny");
                 try std.testing.expectEqualStrings(if (tool_failed)
                     "Checking the requested operation. The controlled tool failed as expected."
                 else
@@ -456,11 +458,10 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
             try std.testing.expect(std.mem.indexOf(u8, trace, "Controlled fixture assertion") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
-        if (std.mem.eql(u8, mode, "missing-environment")) {
-            const message = if (builtin.os.tag == .windows) "Office environment missing." else "Office environment missing or unavailable";
-            try std.testing.expect(std.mem.indexOf(u8, trace, message) != null);
+        if (std.mem.eql(u8, mode, "managed-interpreter")) {
+            const start = std.mem.indexOf(u8, trace, "{\"kind\":\"generation-restart\"") orelse return error.MissingRestartEvidence;
+            std.debug.print("{s}\n", .{std.mem.sliceTo(trace[start..], '\n')});
         }
-        if (std.mem.eql(u8, mode, "unreachable-preparation")) try std.testing.expect(std.mem.indexOf(u8, trace, "preparation-cleanup") != null);
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
             const saved = (try history.loadAlloc(std.testing.allocator)).?;
             defer std.testing.allocator.free(saved);
@@ -475,18 +476,17 @@ fn qualify(mode: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, encoded, "office-pipeline-synthetic-key") == null);
 }
 
+test "Office component production Bash reads its retired generation across primary Host restart" {
+    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_INPUT_DIR")) return error.SkipZigTest;
+    try qualify("managed-interpreter");
+}
+
 test "Bash file changes and approvals reach their owning Product Run" {
     for ([_][]const u8{ "bash-search", "bash-write", "bash-background" }) |mode| try qualify(mode);
 }
 
 test "Office canonical Product pipeline tools, legitimate failures, denial and multi-run" {
-    for ([_][]const u8{ "success", "nonzero", "missing-environment", "deny", "multi-run" }) |mode| try qualify(mode);
-}
-
-test "Office macOS original preparation errors remain ordinary tool results" {
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
-    try qualify("stale-entry");
-    try qualify("unreachable-preparation");
+    for ([_][]const u8{ "success", "nonzero", "deny", "multi-run" }) |mode| try qualify(mode);
 }
 
 test "Office canonical Product pipeline retries and closes streaming cancellation" {
@@ -521,95 +521,268 @@ fn awaitPersonalCatalog(control: *control_api.Runtime) !void {
     return error.SkillCatalogTimeout;
 }
 
-// Same canonical runtime, Product executor and local Provider infrastructure;
-// the asset is the issue's relative-only definition, imported through Product.
 test "Skill resource context reads a managed import through tool and typed inputs" {
     for ([_][]const u8{ "skill-resource-tool", "skill-resource-typed" }) |mode| {
-        var temporary = std.testing.tmpDir(.{ .iterate = true });
-        defer temporary.cleanup();
-        const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-        defer std.testing.allocator.free(root);
-        for ([_][]const u8{ "source", "stage", "work" }) |dir| try temporary.dir.createDir(std.testing.io, dir, .default_dir);
-        const source = try std.fs.path.join(std.testing.allocator, &.{ root, "source" });
-        defer std.testing.allocator.free(source);
-        const stage = try std.fs.path.join(std.testing.allocator, &.{ root, "stage" });
-        defer std.testing.allocator.free(stage);
-        const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
-        defer std.testing.allocator.free(work);
-        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = "---\nname: qa-resource-context\ndescription: QA-only marker\n---\n" ++
-            "When explicitly invoked, read the bundled qa-reference.txt, then reply exactly QA_SKILL_OK_7429 followed by its reference marker. Do not modify files or access links.\n" });
-        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/qa-reference.txt", .data = "QA028_DIRECTORY_REFERENCE_7429" });
-        var provider = try Provider.start(root, mode);
-        defer provider.deinit();
-        const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
-        defer {
-            runtime.shutdown() catch unreachable;
-            runtime.deinit();
+        try checkSkillReference(mode, null, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429");
+    }
+}
+
+test "Skill resource context reads each Office format reference on demand" {
+    try checkSkillReference("skill-resource-docx", "Create a Word document using the office Skill.", "# Word paragraphs and tables");
+    try checkSkillReference("skill-resource-pptx", "Edit a PowerPoint deck using the office Skill.", "# PowerPoint layouts and shapes");
+    try checkSkillReference("skill-resource-xlsx", "Create an Excel workbook using the office Skill.", "# Excel formulas and cell types");
+}
+
+fn checkSkillReference(mode: []const u8, office_prompt: ?[]const u8, expected: []const u8) !void {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    for ([_][]const u8{ "stage", "work" }) |dir| try temporary.dir.createDir(std.testing.io, dir, .default_dir);
+    const stage = try std.fs.path.join(std.testing.allocator, &.{ root, "stage" });
+    defer std.testing.allocator.free(stage);
+    const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
+    defer std.testing.allocator.free(work);
+    var provider = try Provider.start(root, mode);
+    defer provider.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var vault: Vault = .{};
+    defer std.crypto.secureZero(u8, &vault.key);
+    var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    var configuration = f.productControlConfiguration();
+    if (office_prompt != null) configuration.builtin_skill_root = options.office_builtin_root;
+    configuration.directories.canonical_user_home = root;
+    configuration.run_clock.now_unix_ms_fn = struct {
+        fn now(_: ?*anyopaque) ?u64 {
+            return 1_800_000_000_000;
         }
-        var vault: Vault = .{};
-        defer std.crypto.secureZero(u8, &vault.key);
-        var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var configuration = f.productControlConfiguration();
-        configuration.directories.canonical_user_home = root;
-        configuration.run_clock.now_unix_ms_fn = struct {
-            fn now(_: ?*anyopaque) ?u64 {
-                return 1_800_000_000_000;
-            }
-        }.now;
-        configuration.skill_management = .{ .file_store = &store, .staging_root = stage };
-        configuration.skill_enablement = .{ .file_store = &enablement };
-        var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
-            .worker_count = 1,
-            .queue_capacity = 4,
-            .max_tasks = 1,
-            .max_runs_per_task = 2,
-        }, configuration);
-        defer control.deinit();
-        try control.startCustomProviders(root, vault.capability());
-        defer control.stopCustomProviders();
-        try configureProvider(&control, provider.endpoint);
-        try awaitPersonalCatalog(&control);
-        const preparation = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
+    }.now;
+    configuration.skill_management = .{ .file_store = &store, .staging_root = stage };
+    configuration.skill_enablement = .{ .file_store = &enablement };
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try control.startCustomProviders(root, vault.capability());
+    defer control.stopCustomProviders();
+    try configureProvider(&control, provider.endpoint);
+    try awaitPersonalCatalog(&control);
+    if (office_prompt == null) {
+        const preparation = try control.prepareSkillImport(options.neutral_skill, .local_directory, .{ .scope = .personal });
         try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
         _ = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
         try awaitPersonalCatalog(&control);
-        const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
-        const task = control.testTask(task_id).?;
-        const workspace_id = task.durable.workspace_id;
-        _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
-        for (0..5000) |_| {
-            try control.drainAgentEvents();
-            const available = try control.workspaceCatalog(workspace_id);
-            if (available.availability == .ready or available.availability == .degraded) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillCatalogTimeout;
-        const catalog = try control.workspaceCatalog(workspace_id);
-        try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
-        const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
-            .skill_id = catalog.skills[0].skill_id,
-            .catalog_revision = catalog.revision,
-            .selection_revision = catalog.selection_revision.?,
-            .argument_values = &.{},
-        } } else .{ .text = "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
-        const id = try f.runPreparedTask(&control, task_id, input);
-        for (0..10000) |_| {
-            try control.drainAgentEvents();
-            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillResourceTimeout;
-        const run = state.findRun(task.durable.runs, id).?;
-        const terminal = state.productTerminalFacts(run).?;
-        try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
-        try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429") != null);
-        try std.testing.expect(run.event_stream_finalized);
-        const trace = try temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
-        defer std.testing.allocator.free(trace);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
     }
+    const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    const workspace_id = task.durable.workspace_id;
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
+    for (0..5000) |_| {
+        try control.drainAgentEvents();
+        const available = try control.workspaceCatalog(workspace_id);
+        if (available.availability == .ready or available.availability == .degraded) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillCatalogTimeout;
+    const catalog = try control.workspaceCatalog(workspace_id);
+    try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
+    const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{},
+    } } else .{ .text = office_prompt orelse "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
+    const id = try f.runPreparedTask(&control, task_id, input);
+    for (0..10000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillResourceTimeout;
+    const run = state.findRun(task.durable.runs, id).?;
+    const terminal = state.productTerminalFacts(run).?;
+    try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, expected) != null);
+    try std.testing.expect(run.event_stream_finalized);
+    const trace = try temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"skill-resource-path\""));
+    try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(std.testing.io, "resources", .{}));
 }
 
 test "canonical saturated stream and slow history return to the main loop for Stop" {
     try qualify("slow-stop");
+}
+
+test "Office dependency card waits for explicit Continue in default automatic approval" {
+    const host = component_fixture;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const input_dir = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer a.free(input_dir);
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    const root = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var local: host.component.TestDownload = .{ .input_dir = input_dir };
+    var component = try host.component.Coordinator.init(a, io, root, host.input_lock, local.transport(), null);
+    defer component.deinit();
+    var provider = try Provider.start(root, "office-dependencies");
+    defer provider.deinit();
+    const runtime = try agent.Runtime.init(io, a, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var config = f.productControlConfiguration();
+    config.office_host = component.host();
+    config.file_readers = .{
+        .transport = f.fakeCompletionTransport(),
+        .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+        .open_file = @import("app_output_file").openImageSource,
+        .office_reader = @import("office_reader").read,
+        .dependencies = .{ .context = &component, .query_fn = struct {
+            fn query(ctx: *anyopaque, alloc: std.mem.Allocator, task: u64, run: u64, interactive: bool) ?[]u8 {
+                const c: *host.component.Coordinator = @ptrCast(@alignCast(ctx));
+                return c.dependencies(alloc, task, run, interactive) catch null;
+            }
+        }.query },
+    };
+    var control = try control_api.Runtime.init(a, io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1, .max_runs_per_task = 3 }, config);
+    defer control.deinit();
+    var vault: Vault = .{};
+    defer std.crypto.secureZero(u8, &vault.key);
+    try control.startCustomProviders(root, vault.capability());
+    defer control.stopCustomProviders();
+    try configureProvider(&control, provider.endpoint);
+    const task = try control.createTask(.{ .workspace_root = root, .trust = .explicitly_trusted, .approval_mode = .auto_review }, try control_api.TestSupport.fixtureModelSelection(&control));
+    const snapshot_buffer = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(snapshot_buffer);
+    const empty = try control.writeViewFixture(snapshot_buffer, .{ .task_id = task });
+    try std.testing.expect(std.mem.indexOf(u8, empty, "\"officeRequest\":null") != null);
+    const run = try f.runPreparedTask(&control, task, .{ .text = "Create an Office document." });
+    try awaitOfficeReply(&control, task, run, "awaiting_confirmation");
+    try std.testing.expectEqual(@as(usize, 0), local.calls.load(.acquire));
+    const card = component.taskCard(task).?;
+    try std.testing.expectEqual(run, card.run);
+    try std.testing.expect(control.task_runtime.officeRequestCurrent(task, run, true));
+    try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, card.component.revision, .@"continue")));
+    try restoreOfficeCard(&control, &component, &local, temp.dir, root, snapshot_buffer, task, card, .install);
+    try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, card.component.revision, .install)));
+    for (0..30000) |_| {
+        const phase = component.snapshot().phase;
+        if (phase == .ready) break;
+        if (phase == .failed) return error.InstallFailed;
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    } else return error.InstallTimeout;
+    try control.drainAgentEvents();
+    const ready = component.taskCard(task).?;
+    try std.testing.expectEqualStrings(&card.ticket, &ready.ticket);
+    try std.testing.expectEqual(component.spec.inputs.len, local.calls.load(.acquire));
+    const record = control.testTask(task).?;
+    try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
+    try restoreOfficeCard(&control, &component, &local, temp.dir, root, snapshot_buffer, task, ready, .@"continue");
+    try std.testing.expect(!(try control.actOnOfficeRequest(component.host(), task, &card.ticket, ready.component.revision, .@"continue")));
+    for (0..10000) |_| {
+        try control.drainAgentEvents();
+        if (record.durable.next_run_generation == 2) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.NoContinuation;
+    const continuation_run = for (record.durable.runs) |slot| {
+        if (slot) |r| if (r.id != run) break r.id;
+    } else return error.NoContinuation;
+    try awaitOfficeReply(&control, task, continuation_run, "ready");
+    // Draining Core events replaces Run projections. Inspect the settled
+    // records after the drain, without retaining a borrowed Run across it.
+    const settled = control.testTask(task).?;
+    var subsequent_inputs: usize = 0;
+    for (settled.durable.runs) |slot| if (slot) |r| {
+        if (r.id != run) {
+            const submission = r.submission orelse return error.MissingContinuationInput;
+            try std.testing.expectEqualStrings(&card.ticket, submission.operationId());
+            subsequent_inputs += 1;
+        }
+        for (r.additional_inputs) |input| try std.testing.expect(input == null);
+    };
+    try std.testing.expectEqual(@as(usize, 1), subsequent_inputs);
+    try std.testing.expectEqual(@as(u64, 2), settled.durable.next_run_generation);
+    try std.testing.expect(component.taskCard(task) == null);
+    const cleared = try control.writeViewFixture(snapshot_buffer, .{ .task_id = task });
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "\"officeRequest\":null") != null);
+    try std.testing.expectEqual(component.spec.inputs.len, local.calls.load(.acquire));
+}
+
+// Render twice against independently captured snapshots, then dispatch the
+// action actually returned by the mounted button through Product admission.
+fn restoreOfficeCard(
+    control: *control_api.Runtime,
+    component: *component_fixture.component.Coordinator,
+    local: *component_fixture.component.TestDownload,
+    dir: std.Io.Dir,
+    root: []const u8,
+    buffer: []u8,
+    task: u64,
+    card: component_model.TaskCard,
+    action: component_model.TaskAction,
+) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const transfers: usize = if (action == .install) 0 else component.spec.inputs.len;
+    const record = control.testTask(task).?;
+    for ([_][]const u8{ "mounted.json", "remounted.json" }) |file| {
+        const bytes = try control.writeViewFixture(buffer, .{ .task_id = task });
+        try dir.writeFile(io, .{ .sub_path = file, .data = bytes });
+        try std.testing.expectEqual(transfers, local.calls.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
+    }
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ options.node_path, "--test-name-pattern=Office request recovers", options.renderer_test, root, @tagName(action) },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(90), .clock = .awake } },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("Office Renderer regression: {s}\n{s}\n", .{ result.stdout, result.stderr });
+        return error.OfficeRendererFailure;
+    }
+    try std.testing.expectEqual(transfers, local.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
+    const output = try dir.readFileAlloc(io, "office-action.json", a, .limited(1024));
+    defer a.free(output);
+    const command = try std.json.parseFromSlice(struct { taskId: []const u8, requestId: []const u8, revision: u32, action: component_model.TaskAction }, a, output, .{});
+    defer command.deinit();
+    const req = command.value;
+    try std.testing.expectEqual(task, try std.fmt.parseInt(u64, req.taskId, 10));
+    try std.testing.expectEqualStrings(&card.ticket, req.requestId);
+    try std.testing.expectEqual(action, req.action);
+    try std.testing.expectEqual(card.component.revision, req.revision);
+    try std.testing.expect(try control.actOnOfficeRequest(component.host(), task, req.requestId, req.revision, req.action));
+}
+
+fn awaitOfficeReply(control: *control_api.Runtime, task: u64, run: u64, answer: []const u8) !void {
+    for (0..15000) |_| {
+        try control.drainAgentEvents();
+        const record = control.testTask(task).?;
+        const r = state.findRun(record.durable.runs, run).?;
+        if (record.runtime.active_operation == .none and !record.runtime.worker_leases.hasLive()) {
+            try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(r).?.outcome);
+            try std.testing.expect(std.mem.indexOf(u8, r.assistant.list.items, answer) != null);
+            return;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.OfficeReplyTimeout;
 }

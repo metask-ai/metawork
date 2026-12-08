@@ -1,3 +1,10 @@
+import {
+  decodeOfficeComponent,
+  decodeOfficeTaskCard,
+  type OfficeTaskAction,
+  decodeComponentChange,
+  type ComponentAction,
+} from "./office-component.ts";
 import { MetaWorkError } from "./metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
 import type {
@@ -341,6 +348,45 @@ export class BridgeClient {
       scope,
       this.viewCache,
     );
+  }
+  async describeOfficeTask(taskId: string) {
+    return decodeOfficeTaskCard(
+      await this.invoke(commands.componentsTaskCard, { taskId }),
+    );
+  }
+  async changeOfficeTask(
+    generation: string,
+    taskId: string,
+    requestId: string,
+    revision: number,
+    action: OfficeTaskAction,
+  ) {
+    return decodeComponentChange(
+      await this.invoke(commands.componentsTaskAction, {
+        generation,
+        taskId,
+        requestId,
+        revision,
+        action,
+      }),
+    );
+  }
+  async describeOfficeComponent() {
+    return decodeOfficeComponent(
+      await this.invoke(commands.componentsDescribe, {}),
+    );
+  }
+  async changeOfficeComponent(
+    generation: string,
+    revision: number,
+    action: ComponentAction,
+  ) {
+    const value = await this.invoke(commands.componentsChange, {
+      generation,
+      revision,
+      action,
+    });
+    return decodeComponentChange(value);
   }
   async checkUpdates() {
     return decodeUpdateCommandResult(

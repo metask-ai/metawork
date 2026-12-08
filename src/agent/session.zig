@@ -2831,6 +2831,10 @@ pub const Session = struct {
     /// raw_run has passed retainHostCallback; its Run ID is the one Product
     /// submitted. Never take tool arguments, receipts or diagnostics as fields.
     fn toolFailed(self: *Session, run_id: u64, reason: anytype) u32 {
+        return self.reportToolFailure(run_id, reason, false);
+    }
+
+    fn reportToolFailure(self: *Session, run_id: u64, reason: anytype, comptime office_dependencies: bool) u32 {
         const log = @import("metawork_log_contract");
         const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
         const T = @TypeOf(reason);
@@ -2839,7 +2843,7 @@ pub const Session = struct {
             image_generation.Failure, image_generation.OutputFailure.Code => generate_image.name,
             generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
-            read_office.Failure => read_office.name,
+            read_office.Failure => if (office_dependencies) read_office.dependencies.name else read_office.name,
             deliver_file.Failure => deliver_file.name,
             std.meta.Tag(mcp_install.Result) => mcp_install.name,
             else => @compileError("unclassified host tool failure"),
@@ -3182,26 +3186,40 @@ pub const Session = struct {
     const delivery_capacity_result = "{\"status\":\"capacity\"}";
 
     pub fn executeOffice(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeOfficeTool(context, raw_run, arguments, out, false);
+    }
+
+    pub fn executeOfficeDependencies(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeOfficeTool(context, raw_run, arguments, out, true);
+    }
+
+    fn executeOfficeTool(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1, dependencies: bool) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
         result.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
         defer self.releaseCoreCallback();
-        const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
+        const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL, if (dependencies) raw_run.?.run_id else null);
         const bytes = switch (outcome) {
             .page => |page| page,
             .failed => |reason| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = reason }, .{}) catch return wire.HOST_FATAL,
         };
         result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
-        return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
+        if (outcome == .failed) return if (dependencies) self.reportToolFailure(raw_run.?.run_id, outcome.failed, true) else self.toolFailed(raw_run.?.run_id, outcome.failed);
+        return wire.HOST_OK;
     }
 
-    fn performOffice(self: *Session, raw: []const u8) read_office.Outcome {
+    fn performOffice(self: *Session, raw: []const u8, dependencies_run: ?u64) read_office.Outcome {
         if (raw.len > 32 * 1024) return .{ .failed = .invalid_arguments };
         const allocator = self.agent_runtime.allocator;
-        const args = std.json.parseFromSlice(read_office.Arguments, allocator, raw, .{}) catch return .{ .failed = .invalid_arguments };
-        defer args.deinit();
-        if (!args.value.valid()) return .{ .failed = .invalid_arguments };
+        const args = if (dependencies_run == null) std.json.parseFromSlice(read_office.Arguments, allocator, raw, .{}) catch return .{ .failed = .invalid_arguments } else null;
+        defer if (args) |parsed| parsed.deinit();
+        if (args) |parsed| {
+            if (!parsed.value.valid()) return .{ .failed = .invalid_arguments };
+        } else {
+            const empty = std.json.parseFromSlice(struct {}, allocator, raw, .{}) catch return .{ .failed = .invalid_arguments };
+            empty.deinit();
+        }
         self.lock();
         defer self.unlock();
         if (self.state == .closed or self.state == .closing or self.termination_signal != null) return .{ .failed = .cancelled };
@@ -3212,7 +3230,10 @@ pub const Session = struct {
         var cancel: std.atomic.Value(bool) = .init(false);
         slot.* = &cancel;
         self.unlock();
-        const result = input.read_fn(input.context, allocator, args.value, &cancel);
+        const result: read_office.Outcome = if (dependencies_run) |id| deps: {
+            const query = input.dependencies_fn orelse break :deps .{ .failed = .unavailable };
+            break :deps .{ .page = query(input.context, allocator, id, &cancel) orelse break :deps .{ .failed = .unavailable } };
+        } else input.read_fn(input.context, allocator, args.?.value, &cancel);
         self.lock();
         slot.* = null;
         if (cancel.load(.acquire)) {

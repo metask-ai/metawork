@@ -17,6 +17,7 @@ pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace
     if (namespace != .host) return null;
     const office = @import("read_office.zig");
     if (std.mem.eql(u8, name, office.name)) return office.description;
+    if (std.mem.eql(u8, name, office.dependencies.name)) return office.dependencies.description;
     const vision = @import("view_image.zig");
     if (std.mem.eql(u8, name, vision.name)) return vision.description;
     if (std.mem.eql(u8, name, generate_image.name)) return generate_image.description;

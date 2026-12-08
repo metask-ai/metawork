@@ -89,6 +89,8 @@ function Check-Installed($Root, $WithDesktop, $WithPin = $false) {
     foreach ($file in @('bin\rg.exe','bin\ripgrep-LICENSE-MIT','assets\icons\app-icon.ico','assets\icons\tray-icon.ico')) {
         Check ((Get-FileHash "$stage\$file").Hash -eq (Get-FileHash "$Root\app\$file").Hash) "Installed bytes differ: $file"
     }
+    node "$PSScriptRoot\..\office-skill-assets.mjs" "$Root\app\resources"
+    Check ($LASTEXITCODE -eq 0) 'Installed Office Skill differs from source'
     Check-Data
 }
 function Uninstall-New($Root) {

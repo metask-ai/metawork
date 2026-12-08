@@ -83,13 +83,18 @@ pub fn build(b: *std.Build) void {
     // Reserve space so that the new load command cannot overwrite __text.
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
+    const installed_skills = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills";
+    const skills = b.addInstallDirectory(.{
+        .source_dir = b.path("src/product/skill/builtin"),
+        .install_dir = .prefix,
+        .install_subdir = installed_skills,
+    });
+    b.getInstallStep().dependOn(&skills.step);
     const target_id = agentCoreTargetId(app_target);
     const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
-    const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
     for (bundle.runtime_files) |file| {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
         b.getInstallStep().dependOn(&install.step);
-        office_skill_shell_step.dependOn(&install.step);
     }
     const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
     var code: u8 = 0;
@@ -128,6 +133,14 @@ pub fn build(b: *std.Build) void {
         log_step.dependOn(check);
         artifacts.tests.step.dependOn(check);
     }
+    const component_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-office-component",
+        .root_module = test_modules.app,
+        .filters = &.{"Office component"},
+    }));
+    const component_test_step = b.step("test-office-component", "Exercise the Office component installation lifecycle");
+    component_test_step.dependOn(&component_tests.step);
+    artifacts.tests.step.dependOn(&component_tests.step);
     const installed_host = b.addRunArtifact(b.addTest(.{
         .name = "metawork-installed-host",
         .root_module = test_modules.app,
@@ -151,19 +164,6 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_publish_tests = b.addTest(.{
-        .name = "metawork-office-resource-publish",
-        .root_module = existingImport(test_modules.app, "metawork_office_resource_publish_compat"),
-    });
-    artifacts.tests.step.dependOn(&b.addRunArtifact(office_publish_tests).step);
-    const office_app_tests = b.addTest(.{
-        .name = "metawork-office-resources",
-        .root_module = test_modules.app,
-        .filters = &.{"full Office resources"},
-    });
-    const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_publish_tests).step);
-    office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
@@ -171,18 +171,45 @@ pub fn build(b: *std.Build) void {
         test_modules.app.linkFramework("AppKit", .{});
     }
     const lifecycle_fixture = createLifecycleFixture(b, test_modules, bundle.link_libc);
+    const office_host_module = b.createModule(.{
+        .root_source_file = b.path("src/app/office_component_test_host.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = true,
+    });
+    for ([_][]const u8{ "metawork_app_single_instance_compat", "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_product_identity", "metawork_http_transport", "metawork_product_update", "office_input_lock" }) |name|
+        office_host_module.addImport(name, existingImport(test_modules.app, name));
+    if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        office_host_module.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
+    }
+    const office_host = b.addExecutable(.{ .name = "office-component-test-host", .root_module = office_host_module });
+    b.step("build-office-component-test-host", "Build the isolated component acceptance host").dependOn(&b.addInstallArtifact(office_host, .{}).step);
     const office_pipeline_options = b.addOptions();
+    office_pipeline_options.addOption([]const u8, "renderer_test", b.pathFromRoot("scripts/office-component-settings.test.mjs"));
+    office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
-    office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
+    office_pipeline_options.addOption([]const u8, "neutral_skill", b.pathFromRoot("tests/fixtures/skills/qa-resource-context"));
+    office_pipeline_options.addOption([]const u8, "office_builtin_root", b.getInstallPath(.prefix, installed_skills));
+    office_pipeline_options.step.dependOn(&skills.step);
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
         .link_libc = bundle.link_libc,
     });
+    office_pipeline_cases.addImport("component_model", existingImport(test_modules.app, "metawork_product_office_component"));
+    office_pipeline_cases.addImport("component_fixture", office_host_module);
+    office_pipeline_cases.addImport("office_reader", existingImport(test_modules.app, "office_reader"));
+    office_pipeline_cases.addImport("app_output_file", test_modules.output_file);
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
+    const managed_shell_test = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-component-shell", .root_module = office_pipeline_cases, .filters = &.{"Office component production Bash"} }));
+    managed_shell_test.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    component_test_step.dependOn(&managed_shell_test.step);
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
     office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
@@ -191,7 +218,8 @@ pub fn build(b: *std.Build) void {
         .root_module = office_pipeline_cases,
         .filters = &.{"Skill resource context"},
     }));
-    b.step("test-skill-resource-context", "Verify managed Skill resource reads through both canonical Core inputs").dependOn(&skill_resource_tests.step);
+    skill_resource_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    b.step("test-skill-resource-context", "Verify managed and built-in Skill resource reads through canonical Core").dependOn(&skill_resource_tests.step);
     artifacts.tests.step.dependOn(&office_pipeline_tests.step);
     const instructions_options = b.addOptions();
     instructions_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the instructions provider fixture"));
@@ -207,15 +235,6 @@ pub fn build(b: *std.Build) void {
     const instructions_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-instructions-pipeline", .root_module = instructions_cases }));
     b.step("test-instructions-pipeline", "Run canonical Core and Product user instruction delivery against a local provider").dependOn(&instructions_tests.step);
     artifacts.tests.step.dependOn(&instructions_tests.step);
-    const office_skill_shell = b.addExecutable(.{ .name = "office-skill-shell", .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/office_skill_shell.zig"),
-        .target = test_modules.app.resolved_target,
-        .optimize = test_modules.app.optimize,
-        .link_libc = bundle.link_libc,
-    }) });
-    office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
-    office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
-
     // The default Agent contract root already runs the media and MCP cases.
     const image_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_image.zig"),
@@ -1751,12 +1770,6 @@ fn wireAgentCore(
         output_browser_handoff.linkFramework("CoreFoundation", .{});
         output_browser_handoff.linkFramework("CoreServices", .{});
     }
-    const office_resource_publish_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/office_resource_publish.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -2087,6 +2100,11 @@ fn wireAgentCore(
     app_execution_client.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
     app_execution_client.addImport("metawork_agent_link", agent_link);
     app_execution_client.addImport("app_execution_host", app_execution_host);
+    const office_component = b.createModule(.{
+        .root_source_file = b.path("src/product/office_component.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const product_update = b.createModule(.{
         .root_source_file = b.path("src/product/update.zig"),
         .target = target,
@@ -3046,6 +3064,7 @@ fn wireAgentCore(
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
+    product_control_runtime.addImport("metawork_product_office_component", office_component);
     product_control_runtime.addImport("metawork_product_update", product_update);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
     product_control_runtime.addImport("metawork_product_identity", product_identity);
@@ -3146,6 +3165,7 @@ fn wireAgentCore(
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
+    bridge.addImport("metawork_product_office_component", office_component);
     bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
     bridge.addImport("metawork_product_feedback", product_feedback);
@@ -3280,6 +3300,10 @@ fn wireAgentCore(
     app.addImport("app_execution_client", app_execution_client);
     app.addImport("app_execution_server", app_execution_server);
     app.addImport("event_pump", event_pump);
+    app.addImport("metawork_product_office_component", office_component);
+    if (target.result.os.tag == .macos)
+        app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
+    app.addAnonymousImport("office_input_lock", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
     app.addImport("metawork_product_update", product_update);
     app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);
@@ -3321,7 +3345,6 @@ fn wireAgentCore(
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_product_identity", product_identity);
-    app.addImport("metawork_office_resource_publish_compat", office_resource_publish_compat);
     app.addImport("metawork_output_browser_handoff", output_browser_handoff);
     app.addImport(
         "metawork_app_single_instance_compat",

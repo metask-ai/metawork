@@ -878,7 +878,7 @@ fn answerSession(
                 installation,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
-                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.officeDependencies } else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -1403,6 +1403,16 @@ const RunEffects = struct {
             .transport = .{ .context = &self.video_side, .perform_fn = perform },
             .output = .{ .context = self, .commit_fn = commitVideo },
         };
+    }
+
+    fn officeDependencies(ctx: *anyopaque, allocator: std.mem.Allocator, id: u64, cancel: *const std.atomic.Value(bool)) ?[]u8 {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        if (id != self.run_id) return null;
+        var answer = callBack(self.server, .office_dependencies, self.handle, .{ .run_id = id }, .flag(cancel)) orelse return null;
+        defer answer.deinit();
+        const value = answer.value orelse return null;
+        if (value.len > 16384) return null;
+        return allocator.dupe(u8, value) catch null;
     }
 
     fn readOffice(ctx: *anyopaque, allocator: std.mem.Allocator, args: contract.read_office.Arguments, cancel: *const std.atomic.Value(bool)) contract.read_office.Outcome {

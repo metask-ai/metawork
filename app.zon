@@ -9,6 +9,7 @@
         .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
     },
     .resources = .{
+        .{ .path = "src/product/skill/builtin/office", .target = "skills/office" },
         .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT", .platforms = .{"macos"} },
         .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys", .platforms = .{"macos"} },
         .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png", .platforms = .{"macos"} },
@@ -37,6 +38,10 @@
     },
     .bridge = .{
         .commands = .{
+            .{ .name = "metawork.components.taskCard", .origins = .{"zero://app"} },
+            .{ .name = "metawork.components.taskAction", .origins = .{"zero://app"} },
+            .{ .name = "metawork.components.describe", .origins = .{"zero://app"} },
+            .{ .name = "metawork.components.change", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.check", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.openDownload", .origins = .{"zero://app"} },
             .{ .name = "metawork.updates.openWebsite", .origins = .{"zero://app"} },

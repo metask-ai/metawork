@@ -41,7 +41,7 @@ fn Text(comptime capacity: usize) type {
         bytes: [capacity]u8 = undefined,
         len: usize = 0,
 
-        fn init(value: []const u8) error{InvalidManifest}!@This() {
+        pub fn init(value: []const u8) error{InvalidManifest}!@This() {
             if (value.len == 0 or value.len > capacity) return error.InvalidManifest;
             var result: @This() = .{ .len = value.len };
             @memcpy(result.bytes[0..value.len], value);
