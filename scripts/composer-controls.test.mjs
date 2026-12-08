@@ -3787,6 +3787,51 @@ for (const [scenario, from, action, to, before, after] of [
   });
 }
 
+test("Slash menu keeps keyboard selection under a stationary pointer until it moves", (t) => {
+  const { textarea } = renderSkillComposer({
+    draft: { kind: "text", text: "/" },
+    slashCommands: [
+      { name: "new", enabled: true, disabledReason: null },
+      { name: "compact", enabled: true, disabledReason: null },
+    ],
+  });
+  const menu = screen.getByRole("listbox");
+  const options = within(menu).getAllByRole("option");
+  Object.defineProperty(menu, "clientHeight", { value: 100 });
+  for (const [index, option] of options.entries()) {
+    t.mock.method(option, "getBoundingClientRect", () =>
+      dom.window.DOMRect.fromRect({
+        y: 10 + index * 56 - menu.scrollTop,
+        height: 56,
+      }),
+    );
+  }
+  function assertSelection(option, scrollTop) {
+    assert.equal(document.activeElement, textarea);
+    assert.equal(textarea.getAttribute("aria-activedescendant"), option.id);
+    assert.equal(within(menu).getByRole("option", { selected: true }), option);
+    assert.equal(menu.scrollTop, scrollTop);
+  }
+  const point = { clientX: 100, clientY: 38 };
+  textarea.focus();
+  fireEvent.pointerOver(options[0], point);
+  fireEvent.pointerMove(options[0], point);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[1], 22);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[2], 78);
+
+  // Scrolling puts the second row under the same point. WebKit also sends a move.
+  fireEvent.pointerOut(options[0], { ...point, relatedTarget: options[1] });
+  fireEvent.pointerOver(options[1], { ...point, relatedTarget: options[0] });
+  assertSelection(options[2], 78);
+  fireEvent.pointerMove(options[1], point);
+  assertSelection(options[2], 78);
+
+  fireEvent.pointerMove(options[1], { ...point, clientX: point.clientX + 1 });
+  assertSelection(options[1], 78);
+});
+
 test("Slash dismisses on pointer down in the Composer gutter and preserves the draft", () => {
   const { textarea, submissions } = renderComposer({
     draft: { kind: "text", text: "/" },
