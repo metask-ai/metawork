@@ -136,11 +136,10 @@ FunctionEnd
       mw_retry:
       Delete "$PLUGINSDIR\migration.started"
       Delete "$PLUGINSDIR\migration.ready"
-      ClearErrors
-      ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR"' $0
-      IfErrors mw_ps_unavailable
-      ${IfNot} ${FileExists} "$PLUGINSDIR\migration.started"
-        mw_ps_unavailable:
+      nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR"'
+      Pop $0
+      ${If} $0 == "error"
+      ${OrIfNot} ${FileExists} "$PLUGINSDIR\migration.started"
         Push "$(MWPowerShell)"
         Call MetaWorkLog
         MessageBox MB_ICONSTOP|MB_OK "$(MWPowerShell)" /SD IDOK
