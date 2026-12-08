@@ -3718,6 +3718,120 @@ test("Slash menu is an IME-safe combobox and consumes Command Enter locally", ()
   assert.equal(composer.submissions(), 0);
 });
 
+for (const [scenario, from, action, to, before, after] of [
+  ["scrolls down past the bottom edge", 0, "ArrowDown", 1, 0, 24],
+  ["scrolls up past the top edge", 2, "ArrowUp", 1, 88, 56],
+  ["wraps from last to first", 2, "ArrowDown", 0, 88, 24],
+  ["wraps from first to last", 0, "ArrowUp", 2, 0, 88],
+  ["keeps a fully visible option in place", 0, "ArrowDown", 1, 24, 24],
+  ["keeps the scroll position on hover", 1, "hover", 2, 70, 70],
+]) {
+  test(`Slash menu ${scenario}`, (t) => {
+    const { textarea } = renderSkillComposer({
+      draft: { kind: "text", text: "/" },
+      slashCommands: [
+        { name: "new", enabled: true, disabledReason: null },
+        { name: "compact", enabled: true, disabledReason: null },
+      ],
+    });
+    const menu = screen.getByRole("listbox");
+    const options = within(menu).getAllByRole("option");
+    const [commands, skills] = within(menu).getAllByRole("group");
+    Object.defineProperties(menu, {
+      clientHeight: { value: 64 },
+      clientTop: { value: 1 },
+    });
+    t.mock.method(menu, "getBoundingClientRect", () =>
+      dom.window.DOMRect.fromRect({ y: 200, height: 66 }),
+    );
+    // Each group has a 24px heading followed by 32px options.
+    Object.defineProperty(commands, "offsetTop", { value: 0 });
+    Object.defineProperty(skills, "offsetTop", { value: 96 });
+    for (const [i, option] of options.entries()) {
+      Object.defineProperties(option, {
+        offsetTop: { value: i === 1 ? 56 : 24 },
+        offsetHeight: { value: 32 },
+      });
+      t.mock.method(option, "getBoundingClientRect", () =>
+        dom.window.DOMRect.fromRect({
+          y:
+            menu.getBoundingClientRect().top +
+            menu.clientTop +
+            option.parentElement.offsetTop +
+            option.offsetTop -
+            menu.scrollTop,
+          height: option.offsetHeight,
+        }),
+      );
+    }
+
+    function assertActive(index) {
+      assert.equal(document.activeElement, textarea);
+      assert.equal(
+        textarea.getAttribute("aria-activedescendant"),
+        options[index].id,
+      );
+      assert.equal(options[index].getAttribute("aria-selected"), "true");
+    }
+    textarea.focus();
+    assertActive(0);
+    for (let i = 1; i <= from; i++) {
+      fireEvent.keyDown(textarea, { key: "ArrowDown" });
+      assertActive(i);
+    }
+    menu.scrollTop = before;
+    if (action === "hover") fireEvent.pointerOver(options[to]);
+    else fireEvent.keyDown(textarea, { key: action });
+    assertActive(to);
+    assert.equal(menu.scrollTop, after);
+  });
+}
+
+test("Slash menu keeps keyboard selection under a stationary pointer until it moves", (t) => {
+  const { textarea } = renderSkillComposer({
+    draft: { kind: "text", text: "/" },
+    slashCommands: [
+      { name: "new", enabled: true, disabledReason: null },
+      { name: "compact", enabled: true, disabledReason: null },
+    ],
+  });
+  const menu = screen.getByRole("listbox");
+  const options = within(menu).getAllByRole("option");
+  Object.defineProperty(menu, "clientHeight", { value: 100 });
+  for (const [index, option] of options.entries()) {
+    t.mock.method(option, "getBoundingClientRect", () =>
+      dom.window.DOMRect.fromRect({
+        y: 10 + index * 56 - menu.scrollTop,
+        height: 56,
+      }),
+    );
+  }
+  function assertSelection(option, scrollTop) {
+    assert.equal(document.activeElement, textarea);
+    assert.equal(textarea.getAttribute("aria-activedescendant"), option.id);
+    assert.equal(within(menu).getByRole("option", { selected: true }), option);
+    assert.equal(menu.scrollTop, scrollTop);
+  }
+  const point = { clientX: 100, clientY: 38 };
+  textarea.focus();
+  fireEvent.pointerOver(options[0], point);
+  fireEvent.pointerMove(options[0], point);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[1], 22);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[2], 78);
+
+  // Scrolling puts the second row under the same point. WebKit also sends a move.
+  fireEvent.pointerOut(options[0], { ...point, relatedTarget: options[1] });
+  fireEvent.pointerOver(options[1], { ...point, relatedTarget: options[0] });
+  assertSelection(options[2], 78);
+  fireEvent.pointerMove(options[1], point);
+  assertSelection(options[2], 78);
+
+  fireEvent.pointerMove(options[1], { ...point, clientX: point.clientX + 1 });
+  assertSelection(options[1], 78);
+});
+
 test("Slash dismisses on pointer down in the Composer gutter and preserves the draft", () => {
   const { textarea, submissions } = renderComposer({
     draft: { kind: "text", text: "/" },
