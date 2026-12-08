@@ -1618,6 +1618,23 @@ export default function App() {
     previewTabIds,
     loadFilePreview,
   );
+  const activePreview =
+    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
+      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
+      : undefined;
+  const expandedFrom =
+    enlargedPreview &&
+    activePreview &&
+    enlargedPreview.tabId === activePreview.tabId &&
+    enlargedPreview.generation === activePreview.requestGeneration &&
+    rightPanelOpen &&
+    !settingsOpen &&
+    !inboxOpen
+      ? enlargedPreview.opener
+      : null;
+  useEffect(() => {
+    if (enlargedPreview && !expandedFrom) setEnlargedPreview(null);
+  }, [expandedFrom, enlargedPreview]);
   const workspaceFilesAvailable = Boolean(
     panelTask &&
     panelTask.lifecycle === "open" &&
@@ -5948,23 +5965,6 @@ export default function App() {
       />
     </>
   );
-  const activePreview =
-    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
-      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
-      : undefined;
-  const expandedFrom =
-    enlargedPreview &&
-    activePreview &&
-    enlargedPreview.tabId === activePreview.tabId &&
-    enlargedPreview.generation === activePreview.requestGeneration &&
-    rightPanelOpen &&
-    !settingsOpen &&
-    !inboxOpen
-      ? enlargedPreview.opener
-      : null;
-  useEffect(() => {
-    if (enlargedPreview && !expandedFrom) setEnlargedPreview(null);
-  }, [expandedFrom, enlargedPreview]);
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
