@@ -1502,7 +1502,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     @memcpy(padded[0..iend], png[0..iend]);
     const chunk = padded[iend..][0 .. text_size + 12];
     std.mem.writeInt(u32, chunk[0..4], text_size, .big);
-    @memcpy(chunk[4..16], "tEXtComment\\x00");
+    @memcpy(chunk[4..16], "tEXtComment\x00");
     @memset(chunk[16..][0 .. text_size - 8], 'a');
     std.mem.writeInt(u32, chunk[8 + text_size ..][0..4], std.hash.Crc32.hash(chunk[4 .. 8 + text_size]), .big);
     @memcpy(padded[padded.len - 12 ..], png[iend..]);
