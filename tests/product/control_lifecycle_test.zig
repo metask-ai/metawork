@@ -1994,7 +1994,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     }
 }
 
-test "Automatic catalog uses personal discovery after creation and waits for Session recovery" {
+test "Automatic catalog refresh uses personal discovery before and after restart" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
@@ -2063,12 +2063,12 @@ test "Automatic catalog uses personal discovery after creation and waits for Ses
             try std.testing.expectEqual(@as(usize, 1), pinned.skills.len);
             try std.testing.expect(!pinned.skills[0].enabled);
         }
-        if (restore_workspace)
-            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id)))
-        else {
-            try workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id));
-            try settleWorkspaceSkillQueries(&workbench, workspace_id);
-        }
+        const epoch = try workbench.workspaceEpoch(workspace_id);
+        try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+        try chooseWorkspaceSkills(&workbench, workspace_id);
+        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        try expectReadyComposerSkills(&workbench, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
+        try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
     }
 }
 
@@ -2111,9 +2111,18 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
     const workspace_id = try workbench.taskWorkspaceId(id);
     const root = try std.testing.allocator.dupe(u8, workbench.workspace.facts(workspace_id).?.canonical_root);
     defer std.testing.allocator.free(root);
+    const epoch = try workbench.workspaceEpoch(workspace_id);
+    const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
     try workbench.setTaskArchived(id, true);
+    try std.testing.expect((try workbench.selectSkillScope(.composer, scope)).? == .available);
+    const subscribed = try composerSkillVersion(&workbench);
     try workbench.deleteTask(id);
     try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(id));
+    try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
+    var out: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
+    try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
+    try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
     var retained = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{});
     retained.close(std.testing.io);
     probe.hold_queries.store(false, .release);
@@ -5179,7 +5188,7 @@ fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product
     try std.testing.expect(std.mem.eql(u8, availability, "ready") or std.mem.eql(u8, availability, "degraded"));
 }
 
-test "Composer Skill read of a restarted Automatic Task waits for continuation instead of failing" {
+test "Automatic catalog read of a restarted Task precedes Session recovery" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);
     var tmp = std.testing.tmpDir(.{});
@@ -5251,23 +5260,13 @@ test "Composer Skill read of a restarted Automatic Task waits for continuation i
     try installControlExecutionGeneration(&restored, 2);
     try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
 
-    // The Renderer reads as soon as the Workspace is authorized. Until the
-    // Task can continue, the Host answers unavailable instead of failing.
-    const unavailable = "{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}";
     const workspace_id = try restored.taskWorkspaceId(task_id);
     const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try restored.workspaceEpoch(workspace_id) } };
-    var read_storage: [128 * 1024]u8 = undefined;
-    try std.testing.expectEqualStrings(unavailable, try restored.readSkillScope(.composer, scope, &read_storage));
-    const waiting = try composerSkillVersion(&restored);
-    try std.testing.expectEqual(waiting, try composerSkillVersion(&restored));
-
-    // The kept subscription announces the scope once it becomes readable.
-    _ = try restored.restoreTaskConversation(task_id, try restored.taskBindingEpoch(task_id));
-    try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationAvailable\":true");
-    try std.testing.expect(try composerSkillVersion(&restored) != waiting);
-    _ = try restored.readSkillScope(.composer, scope, &read_storage);
+    try std.testing.expect((try restored.selectSkillScope(.composer, scope)).? == .available);
     try settleWorkspaceSkillQueries(&restored, workspace_id);
     try expectReadyComposerSkills(&restored, scope);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    try std.testing.expectEqual(0, fake_core.session_created);
     restored.shutdownExecutor();
 }
 

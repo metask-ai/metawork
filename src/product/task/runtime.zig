@@ -4856,6 +4856,11 @@ pub const Runtime = struct {
         return task.durable.permission_interaction;
     }
 
+    pub fn taskDeletionState(self: *const Runtime, task_id: u64) ?task_deletion.State {
+        const task = self.findConst(task_id) orelse return null;
+        return task.deletion;
+    }
+
     pub fn taskWorkspaceEpoch(self: *const Runtime, task_id: u64) ?u64 {
         const task = self.findConst(task_id) orelse return null;
         return task.durable.workspace_epoch;
