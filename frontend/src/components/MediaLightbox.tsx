@@ -1,0 +1,133 @@
+import { useEffect, useState } from "react";
+import { ImageFileActions, type MenuFile } from "./FileMenu.tsx";
+import { previewImageCopy, type CopyableImage } from "./preview-image-copy.ts";
+import { Dialog } from "./ui/dialog.tsx";
+import { ImageLightboxPopup } from "./ImageLightboxPopup.tsx";
+import { useI18n, type MessageId } from "../i18n/context.ts";
+
+// The view only needs a displayable state, the resource and its release handle.
+type PreviewState<Id> = Id extends `file_preview.state.${infer State}`
+  ? State
+  : never;
+type OriginalPreview = {
+  state: "ready" | PreviewState<MessageId>;
+  reason?: PreviewState<MessageId>;
+  image?: CopyableImage;
+  release?: () => void;
+};
+export type MediaViewerTarget<T> = {
+  media: T;
+  name: string;
+};
+
+/** Reads and owns the original independently of thumbnails and panel tabs. */
+export function MediaLightbox<T>({
+  target,
+  load,
+  securityEpoch,
+  file,
+  finalFocus,
+  onClose,
+}: {
+  target: MediaViewerTarget<T> | null;
+  load?: (
+    target: T,
+    options: { signal: AbortSignal; priority: "interactive" },
+  ) => Promise<OriginalPreview>;
+  file?: MenuFile;
+  finalFocus?: React.RefObject<HTMLElement | null>;
+  /// The security epoch the original is shown under. A newer one revokes it,
+  /// so the viewer asks for it again in place.
+  securityEpoch?: string;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [result, setResult] = useState<{
+    key: string;
+    value: OriginalPreview;
+  } | null>(null);
+  const key = target ? JSON.stringify(target.media) : null;
+  const preview = result?.key === key ? result.value : null;
+
+  useEffect(() => {
+    let current = true;
+    let owned: OriginalPreview | undefined;
+    const controller = new AbortController();
+    setResult(null);
+    if (!key || !load) return;
+    void load(JSON.parse(key) as T, {
+      signal: controller.signal,
+      priority: "interactive",
+    }).then(
+      (value) => {
+        if (!current) {
+          value.release?.();
+          return;
+        }
+        owned = value;
+        setResult({ key, value });
+      },
+      () => {
+        if (current)
+          setResult({
+            key,
+            value: {
+              state: "error",
+            },
+          });
+      },
+    );
+    return () => {
+      current = false;
+      controller.abort();
+      owned?.release?.();
+    };
+  }, [key, load, securityEpoch]);
+
+  const image = preview?.state === "ready" ? preview.image : undefined;
+  const failure = preview?.state === "ready" ? "unsupported" : preview?.state;
+  return (
+    <Dialog.Root
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <ImageLightboxPopup
+        name={target?.name ?? ""}
+        image={image}
+        finalFocus={finalFocus}
+        fileActions={
+          file &&
+          image && (
+            <ImageFileActions
+              file={{ ...file, copyImage: previewImageCopy(image, true) }}
+            />
+          )
+        }
+        onFailure={() =>
+          setResult(
+            key
+              ? {
+                  key,
+                  value: {
+                    state: "error",
+                  },
+                }
+              : null,
+          )
+        }
+      >
+        {!image && (
+          <p className="media-lightbox-state" aria-live="polite">
+            {preview?.reason
+              ? t(`file_preview.state.${preview.reason}`)
+              : failure
+                ? t(`file_preview.state.${failure}`)
+                : t("file_preview.loading")}
+          </p>
+        )}
+      </ImageLightboxPopup>
+    </Dialog.Root>
+  );
+}

@@ -113,7 +113,7 @@ const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
 const { MediaLightbox } = await vite.ssrLoadModule(
-  "/src/features/media/MediaLightbox.tsx",
+  "/src/components/MediaLightbox.tsx",
 );
 const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
@@ -2660,6 +2660,58 @@ test("the open viewer reads the original again under a newer security epoch", as
   view.rerender(viewer("2"));
   await waitFor(() => assert.equal(calls.loads, 2));
   assert.equal(calls.releases, 1);
+});
+
+test("the attachment viewer names the dialog and offers only image controls", async () => {
+  const image = {
+    id: "attachment",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: {
+          media: { kind: "draftAttachment", token: "c".repeat(48) },
+          name: "shot.png",
+        },
+        load: async () => ({ state: "ready", image }),
+        onClose() {},
+      }),
+    ),
+  );
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "shot.png" }),
+  );
+  assert.ok(
+    dialog
+      .getByRole("heading", { name: "shot.png" })
+      .classList.contains("sr-only"),
+  );
+  const img = await dialog.findByRole("img");
+  img.decode = async () => {};
+  Object.defineProperties(img, {
+    naturalWidth: { value: 120 },
+    naturalHeight: { value: 80 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.deepEqual(
+    dialog.getAllByRole("button").map((b) => b.getAttribute("aria-label")),
+    ["Close image preview", "Zoom out", "Zoom in", "Actual size (1:1)"],
+  );
+  assert.equal(dialog.getByRole("status").textContent, "100%");
 });
 
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {

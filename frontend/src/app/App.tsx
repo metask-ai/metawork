@@ -179,7 +179,7 @@ import {
 import {
   MediaLightbox,
   type MediaViewerTarget,
-} from "../features/media/MediaLightbox.tsx";
+} from "../components/MediaLightbox.tsx";
 import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
@@ -602,8 +602,9 @@ export default function App() {
     },
     [],
   );
-  const [attachmentViewer, setAttachmentViewer] =
-    useState<MediaViewerTarget | null>(null);
+  const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
+    import("../bridge/contracts.ts").MediaTarget
+  > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
   const attachmentOperation = useRef<{
@@ -1219,8 +1220,10 @@ export default function App() {
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = workbench.activeTaskId;
+  const panelFocusFrame = useRef(0);
   function focusTaskPanelTab(tabId: string) {
-    window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(panelFocusFrame.current);
+    panelFocusFrame.current = window.requestAnimationFrame(() => {
       const tab = [
         ...document.querySelectorAll<HTMLButtonElement>(
           "[data-task-panel-tab-id]",
@@ -1599,6 +1602,10 @@ export default function App() {
     previewTabIds,
     loadFilePreview,
   );
+  const activePreview =
+    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
+      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
+      : undefined;
   const workspaceFilesAvailable = Boolean(
     panelTask &&
     panelTask.lifecycle === "open" &&
@@ -5924,10 +5931,6 @@ export default function App() {
       />
     </>
   );
-  const activePreview =
-    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
-      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
-      : undefined;
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
@@ -6493,6 +6496,10 @@ export default function App() {
               previewMatchesTarget &&
               filePreviewViewState ? (
               <FilePreviewView
+                key={JSON.stringify([
+                  activePreview?.tabId,
+                  activePreview?.requestGeneration,
+                ])}
                 state={filePreviewViewState}
                 file={
                   taskPanel.activeTab
