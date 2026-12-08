@@ -2,10 +2,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 
-export function componentHost(executable, data, archive) {
-  const child = spawn(executable, [data, ...(archive ? [archive] : [])], {
-    stdio: ["pipe", "pipe", "inherit"],
-  });
+export function componentHost(executable, data, inputDirectory) {
+  const child = spawn(
+    executable,
+    [data, ...(inputDirectory ? [inputDirectory] : [])],
+    {
+      stdio: ["pipe", "pipe", "inherit"],
+    },
+  );
   const lines = createInterface({ input: child.stdout })[
     Symbol.asyncIterator
   ]();
@@ -13,7 +17,8 @@ export function componentHost(executable, data, archive) {
   return {
     async request(request) {
       child.stdin.write(
-        (request === "snapshot" ? request : JSON.stringify(request)) + "\n",
+        (typeof request === "string" ? request : JSON.stringify(request)) +
+          "\n",
       );
       const line = await lines.next();
       if (line.done) throw new Error("Component host exited before replying");

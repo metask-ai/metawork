@@ -153,4 +153,4 @@ SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可�
 
 ## Office Skill 与私有依赖
 
-macOS 安装包随附 `Contents/Resources/skills/office` 中的 Skill 定义和三份参考。打包时逐文件核对内容。主包内不含 Office 解释器或文档库。Office Python 按应用版本与本机架构单独下载，安装前校验正式清单的长度和 SHA-256。正式组件须验证 Developer ID 签名、公证和带下载隔离标记的 Gatekeeper 评估，在该包中实际导入原生扩展。 [组件构建与发布](release.md#office-python-组件)
+安装包随附 `Contents/Resources/skills/office` 中的 Skill 定义和三份格式参考，安装包验收逐文件核对内容。应用按架构从锁定上游输入组装独立的 Office Python 代次。[组件锁与站点缓存](release.md#更新锁和站点缓存)

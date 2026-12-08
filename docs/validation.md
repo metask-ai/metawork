@@ -337,7 +337,7 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 
 `zig build test-read-office` 验证离线原生分页和上限；`zig build test-office-pipeline test-skill-resource-context` 验证生产 Core 的工具权限、事件、取消、历史、按需读取三份格式参考及中性 fixture 两条入口。桌面目录探针覆盖内置 `office` 的首次发现、刷新、冷启动和资源不可用时的独立降级，并检查持久化的交付回执。
 
-在本机将 `METAWORK_OFFICE_COMPONENT_ARCHIVE` 指向与开发清单匹配的归档，运行 `zig build test-office-pipeline test-office-component`。默认自动审批下，真实 Core 发起组件请求。测试在点击确认前、安装完成后各取两次当前 Task 的 Product 快照，用两份快照分别挂载、重挂载 Renderer，并禁止独立的任务卡查询。确认前两次均应显示「下载并继续」，传输数为 0；安装完成后均应对同一请求显示「继续」，传输数为 1。两个阶段的 Run 数均为 1。双击「继续」后，核对 Product 中仅有一条与请求标识匹配的后续输入，Run 总数为 2。
+在本机将 `METAWORK_OFFICE_INPUT_DIR` 指向已校验的上游原文件目录，运行 `zig build test-office-pipeline test-office-component`。默认自动审批下，真实 Core 发起组件请求。测试在点击确认前、安装完成后各取两次当前 Task 的 Product 快照，用两份快照分别挂载、重挂载 Renderer，并禁止独立的任务卡查询。确认前两次均应显示「下载并继续」，传输数为 0；安装完成后均应对同一请求显示「继续」，传输数等于该目标锁定文件数。两个阶段的 Run 数均为 1。双击「继续」后，核对 Product 中仅有一条与请求标识匹配的后续输入，Run 总数为 2。
 
 正式源首次创作须另在干净安装上执行，先只读附件并确认零下载，再确认组件、等待就绪、点击继续、重开回读并交付。真实模型以三个格式分别新建、修改，共六个新 Task，记录提交、模型、平台、结果及未验证的视觉或公式行为。历史版本证据见[Office 实测记录](#office-实测记录)。
 
@@ -786,6 +786,6 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 
 ## Office Python 组件验收
 
-运行 `zig build test-office-component` 验证用户确认、并发、取消、完整性失败、磁盘空间不足及崩溃遗留清理。设置 `METAWORK_OFFICE_COMPONENT_ARCHIVE` 为本机目标、与内嵌清单匹配的归档绝对路径，可在同一入口实际安装解释器，删除解释器后冷启动修复，并通过生产 Bash 工具保持旧解释器运行：新单实例宿主启动后由该解释器读取同代清单，退出后的下一次启动必须回收该目录。运行 `zig build build-office-component-test-host`，将生成的测试宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs` 可通过干净设置页验收正式 HTTPS 安装。自建 CI 包可将其记录组成 JSON 数组，通过 `METAWORK_OFFICE_COMPONENT_MANIFEST` 绑定测试构建。
+运行 `zig build test-office-component` 验证用户确认、并发、取消、摘要失败、磁盘空间不足及崩溃清理。将 `METAWORK_OFFICE_INPUT_DIR` 指向按锁校验的原文件目录，可实测安装、冷启动修复和生产 Shell 跨重启读取旧代次。
 
-用 `node --test scripts/office-component-settings.test.mjs` 验证设置页点击前只读、下载进度与取消。各目标用 `python scripts/office-component/test_package.py <目标记录>` 执行最终包。macOS 分别记录 Developer ID 完整签名、公证票据、带隔离属性的 Gatekeeper 评估和扩展加载结果。[正式包验收](release.md#office-python-组件)
+运行 `zig build build-office-component-test-host`，将宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs`。在干净目录从设置页安装，用该代次的解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。

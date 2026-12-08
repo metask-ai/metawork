@@ -474,7 +474,7 @@ fn qualify(mode: []const u8) !void {
 }
 
 test "Office component production Bash reads its retired generation across primary Host restart" {
-    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_COMPONENT_ARCHIVE")) return error.SkipZigTest;
+    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_INPUT_DIR")) return error.SkipZigTest;
     try qualify("managed-interpreter");
 }
 
@@ -623,17 +623,17 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     const host = component_fixture;
     const io = std.testing.io;
     const a = std.testing.allocator;
-    const archive = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_COMPONENT_ARCHIVE") catch |err| switch (err) {
+    const input_dir = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
-    defer a.free(archive);
+    defer a.free(input_dir);
     var temp = std.testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     const root = try temp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
-    var local: host.component.TestDownload = .{ .archive = archive };
-    var component = try host.component.Coordinator.init(a, io, root, host.manifest, host.app_version, local.transport(), null);
+    var local: host.component.TestDownload = .{ .input_dir = input_dir };
+    var component = try host.component.Coordinator.init(a, io, root, host.input_lock, local.transport(), null);
     defer component.deinit();
     var provider = try Provider.start(root, "office-dependencies");
     defer provider.deinit();
@@ -686,7 +686,7 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     try control.drainAgentEvents();
     const ready = component.taskCard(task).?;
     try std.testing.expectEqualStrings(&card.ticket, &ready.ticket);
-    try std.testing.expectEqual(@as(usize, 1), local.calls.load(.acquire));
+    try std.testing.expectEqual(component.spec.inputs.len, local.calls.load(.acquire));
     const record = control.testTask(task).?;
     try std.testing.expectEqual(@as(u64, 1), record.durable.next_run_generation);
     try restoreOfficeCard(&control, &component, &local, temp.dir, root, snapshot_buffer, task, ready, .@"continue");
@@ -717,7 +717,7 @@ test "Office dependency card waits for explicit Continue in default automatic ap
     try std.testing.expect(component.taskCard(task) == null);
     const cleared = try control.writeViewFixture(snapshot_buffer, .{ .task_id = task });
     try std.testing.expect(std.mem.indexOf(u8, cleared, "\"officeRequest\":null") != null);
-    try std.testing.expectEqual(@as(usize, 1), local.calls.load(.acquire));
+    try std.testing.expectEqual(component.spec.inputs.len, local.calls.load(.acquire));
 }
 
 // Render twice against independently captured snapshots, then dispatch the
@@ -735,7 +735,7 @@ fn restoreOfficeCard(
 ) !void {
     const io = std.testing.io;
     const a = std.testing.allocator;
-    const transfers: usize = if (action == .install) 0 else 1;
+    const transfers: usize = if (action == .install) 0 else component.spec.inputs.len;
     const record = control.testTask(task).?;
     for ([_][]const u8{ "mounted.json", "remounted.json" }) |file| {
         const bytes = try control.writeViewFixture(buffer, .{ .task_id = task });

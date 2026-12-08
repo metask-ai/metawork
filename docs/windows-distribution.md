@@ -76,4 +76,4 @@ signed path 使用 `/sha1` 在默认的当前用户个人证书库中精确选�
 
 ## Office Skill 与私有依赖
 
-Windows 安装包随附 `resources/skills/office` 中的 Skill 定义和三份参考。打包时逐文件核对内容。主包内不含 Office 解释器或文档库。Office Python 按应用版本与本机架构单独下载，安装前校验正式清单的长度和 SHA-256。分别验证 x64、ARM64 原生解释器与扩展导入。 [组件构建与发布](release.md#office-python-组件)
+安装包随附 `resources/skills/office` 中的 Skill 定义和三份格式参考，安装包验收逐文件核对内容。应用按架构从锁定上游输入组装独立的 Office Python 代次。[组件锁与站点缓存](release.md#更新锁和站点缓存)

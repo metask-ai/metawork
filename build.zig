@@ -177,7 +177,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "metawork_app_single_instance_compat", "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_product_identity", "metawork_http_transport", "metawork_product_update", "office_component_manifest" }) |name|
+    for ([_][]const u8{ "metawork_app_single_instance_compat", "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_product_identity", "metawork_http_transport", "metawork_product_update", "office_input_lock" }) |name|
         office_host_module.addImport(name, existingImport(test_modules.app, name));
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
@@ -3303,11 +3303,7 @@ fn wireAgentCore(
     app.addImport("metawork_product_office_component", office_component);
     if (target.result.os.tag == .macos)
         app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
-    const component_manifest: std.Build.LazyPath = if (b.graph.environ_map.get("METAWORK_OFFICE_COMPONENT_MANIFEST")) |path|
-        .{ .cwd_relative = path }
-    else
-        b.path("build_support/office-python-packages.json");
-    app.addAnonymousImport("office_component_manifest", .{ .root_source_file = component_manifest });
+    app.addAnonymousImport("office_input_lock", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
     app.addImport("metawork_product_update", product_update);
     app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);

@@ -23,7 +23,7 @@ export async function prepareRestart(executable, workspace) {
     componentHost(
       executable,
       data,
-      process.env.METAWORK_OFFICE_COMPONENT_ARCHIVE,
+      process.env.METAWORK_OFFICE_INPUT_DIR,
     );
   let host = launch();
   async function install(action) {
@@ -46,7 +46,7 @@ export async function prepareRestart(executable, workspace) {
   const win = process.platform === "win32";
   const python = join(
     directory,
-    win ? "python/python.exe" : "OfficePython.app/Contents/MacOS/python3.13",
+    win ? "python/python.exe" : "python/bin/python3.13",
   );
   const script = join(workspace, "read-generation.py");
   writeFileSync(

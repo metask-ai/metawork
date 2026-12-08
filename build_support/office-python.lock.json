@@ -1,24 +1,24 @@
 {
   "inputs": {
-    "cpython-3.13.15+20260901-aarch64-apple-darwin-install_only.tar.gz": {
-      "bytes": 25293188,
-      "sha256": "b9054a9d3d54f4cb5573d44907fddb29874b08909bde73f29f2868cf872223ee",
-      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-aarch64-apple-darwin-install_only.tar.gz"
+    "cpython-3.13.15+20260901-aarch64-apple-darwin-install_only_stripped.tar.gz": {
+      "bytes": 25147663,
+      "sha256": "d3904bd6a072246e07aa0bdadee9a14e80521e42a943c0848059feb16a2816dc",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-aarch64-apple-darwin-install_only_stripped.tar.gz"
     },
-    "cpython-3.13.15+20260901-aarch64-pc-windows-msvc-install_only.tar.gz": {
-      "bytes": 43801216,
-      "sha256": "ce87247378f43f88e0202a0fa6d3cdb5f5fb246a3bc61b2fb604bd49b7862508",
-      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-aarch64-pc-windows-msvc-install_only.tar.gz"
+    "cpython-3.13.15+20260901-aarch64-pc-windows-msvc-install_only_stripped.tar.gz": {
+      "bytes": 20657679,
+      "sha256": "8b31e1ddae9ebd339eae0549049546aa54484dbf92c81694b1e7510fee869413",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-aarch64-pc-windows-msvc-install_only_stripped.tar.gz"
     },
-    "cpython-3.13.15+20260901-x86_64-apple-darwin-install_only.tar.gz": {
-      "bytes": 25037769,
-      "sha256": "49f0d97f506b855eed60b74a8ac138595c5b39799a6aa5e0d7ca8abe1019a4d4",
-      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-x86_64-apple-darwin-install_only.tar.gz"
+    "cpython-3.13.15+20260901-x86_64-apple-darwin-install_only_stripped.tar.gz": {
+      "bytes": 24912286,
+      "sha256": "f712a9143c8a5d248438ec7921a0b48d548bca4f1337d33c690d28c2d0504137",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-x86_64-apple-darwin-install_only_stripped.tar.gz"
     },
-    "cpython-3.13.15+20260901-x86_64-pc-windows-msvc-install_only.tar.gz": {
-      "bytes": 47042104,
-      "sha256": "9bcc038a0bf180612ed56dec93d4977d035e80b8d9320ef51a38c287baf134b7",
-      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-x86_64-pc-windows-msvc-install_only.tar.gz"
+    "cpython-3.13.15+20260901-x86_64-pc-windows-msvc-install_only_stripped.tar.gz": {
+      "bytes": 21936514,
+      "sha256": "63d263ab0162f34a241a56dc5b283c22d6e131f5516117e6a921350c69ba7d4f",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.13.15%2B20260901-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
     },
     "defusedxml-0.7.1-py2.py3-none-any.whl": {
       "bytes": 25604,
@@ -97,10 +97,12 @@
     }
   },
   "python": "3.13.15",
-  "schema": 1,
+  "schema": 2,
   "targets": {
     "macos-aarch64": {
-      "runtime": "cpython-3.13.15+20260901-aarch64-apple-darwin-install_only.tar.gz",
+      "indexSha256": "41bb4e2772603c4240e3e0189f1a3b90b9405f06b244ff36b9c51a79c0d98f96",
+      "installedBytes": 102211378,
+      "runtime": "cpython-3.13.15+20260901-aarch64-apple-darwin-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
         "python_pptx-1.0.2-py3-none-any.whl",
@@ -114,7 +116,9 @@
       ]
     },
     "macos-x86_64": {
-      "runtime": "cpython-3.13.15+20260901-x86_64-apple-darwin-install_only.tar.gz",
+      "indexSha256": "6fabb611a5e5fe4ac19dd1b1361778565088fd6e372c600cd637c0da522489ca",
+      "installedBytes": 94737138,
+      "runtime": "cpython-3.13.15+20260901-x86_64-apple-darwin-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
         "python_pptx-1.0.2-py3-none-any.whl",
@@ -128,7 +132,9 @@
       ]
     },
     "windows-aarch64": {
-      "runtime": "cpython-3.13.15+20260901-aarch64-pc-windows-msvc-install_only.tar.gz",
+      "indexSha256": "86fdd7bb22fc8f0e56a5f47eb142cf3f4047693c24b85314aae000b265105c58",
+      "installedBytes": 82539146,
+      "runtime": "cpython-3.13.15+20260901-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
         "python_pptx-1.0.2-py3-none-any.whl",
@@ -142,7 +148,9 @@
       ]
     },
     "windows-x86_64": {
-      "runtime": "cpython-3.13.15+20260901-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "indexSha256": "13101bd70409d3c6e2a8b799b3498c84136ea16497e70e3c4cc84415c5c8c847",
+      "installedBytes": 91212653,
+      "runtime": "cpython-3.13.15+20260901-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
         "python_pptx-1.0.2-py3-none-any.whl",
