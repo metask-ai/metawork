@@ -1206,6 +1206,8 @@ export const enUS = {
   "task.signal.archived": "Archived",
   "task.actions": "Task actions",
   "task.actions_for": "Actions for “{title}”",
+  "task.pin": "Pin conversation",
+  "task.unpin": "Unpin conversation",
   "task.rename": "Rename",
   "task.rename_title": "Rename task",
   "task.rename_name": "Task name",

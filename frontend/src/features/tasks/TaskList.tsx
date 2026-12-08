@@ -142,6 +142,21 @@ export function TaskList({
   const openingDialog = useRef(false);
   const visibleTasks = orderedTasks(tasks);
   const visibleTaskCount = visibleTasks.length;
+  const [pinnedTasks, setPinnedTasks] = useState(() =>
+    readCollapsedProjects("metawork.panel.tasks.pinned"),
+  );
+  function togglePinnedTask(task: TaskSummary) {
+    setPinnedTasks((current) => {
+      const next = new Set(current);
+      if (next.has(task.id)) next.delete(task.id);
+      else next.add(task.id);
+      writeLocalPreference(
+        "metawork.panel.tasks.pinned",
+        JSON.stringify([...next]),
+      );
+      return next;
+    });
+  }
   const [pinnedProjects, setPinnedProjects] = useState(() =>
     readCollapsedProjects("metawork.panel.workspaces.pinnedProjects"),
   );
@@ -431,6 +446,9 @@ export function TaskList({
           </button>
         </div>
         <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
+          {visibleTasks
+            .filter((task) => pinnedTasks.has(task.id))
+            .map((task) => renderTask(task, true))}
           {projects
             .filter((workspace) => pinnedProjects.has(pinKey(workspace)))
             .map(renderProject)}
@@ -518,7 +536,9 @@ export function TaskList({
         </button>
       </div>
       <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
-        {visibleTasks.map((task) => renderTask(task, true))}
+        {visibleTasks
+          .filter((task) => !pinnedTasks.has(task.id))
+          .map((task) => renderTask(task, true))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
             {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}
@@ -677,6 +697,20 @@ export function TaskList({
                   >
                     <Icon name="edit" />
                     {t("task.rename")}
+                  </Menu.Item>
+                  <Menu.Item
+                    disabled={
+                      menuTask.archived ||
+                      menuTask.deletionStatus === "deleting"
+                    }
+                    onClick={() => togglePinnedTask(menuTask)}
+                  >
+                    <Icon
+                      name={pinnedTasks.has(menuTask.id) ? "pin-off" : "pin"}
+                    />
+                    {t(
+                      pinnedTasks.has(menuTask.id) ? "task.unpin" : "task.pin",
+                    )}
                   </Menu.Item>
                   <Menu.Item
                     disabled={archiveDisabled(menuTask)}

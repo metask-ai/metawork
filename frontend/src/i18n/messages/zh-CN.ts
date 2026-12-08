@@ -1063,6 +1063,8 @@ export const zhCN: Record<MessageId, string> = {
   "task.signal.archived": "已归档",
   "task.actions": "任务操作",
   "task.actions_for": "任务“{title}”的操作",
+  "task.pin": "置顶",
+  "task.unpin": "取消置顶",
   "task.rename": "重命名",
   "task.rename_title": "重命名任务",
   "task.rename_name": "任务名称",
