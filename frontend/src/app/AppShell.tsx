@@ -25,8 +25,8 @@ import {
 
 const leftPreference = "metawork.panel.workspaces";
 const leftWidthPreference = "metawork.panel.workspaces.width";
-const defaultLeftWidth = 320;
 const minimumLeftWidth = 240;
+const defaultLeftWidth = minimumLeftWidth;
 const maximumLeftWidth = 480;
 const leftWidthStep = 16;
 const primaryNavigationWidth = 64;
