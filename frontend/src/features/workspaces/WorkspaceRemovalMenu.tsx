@@ -23,6 +23,8 @@ import { WorkspaceOpenFailureNotice } from "./WorkspaceOpenFailureNotice.tsx";
 
 export function WorkspaceRemovalMenu({
   workspace,
+  pinned = false,
+  onTogglePin,
   onOpen,
   openDisabled,
   onNewTask,
@@ -30,6 +32,8 @@ export function WorkspaceRemovalMenu({
   children,
 }: {
   children: ReactNode;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   workspace: WorkspaceView;
   onOpen: () => Promise<WorkspaceOpenResult>;
   openDisabled: boolean;
@@ -168,6 +172,17 @@ export function WorkspaceRemovalMenu({
                 <Icon name="folder-open" />
                 {t("workspace.open")}
               </Menu.Item>
+              {onTogglePin && (
+                <Menu.Item
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onTogglePin();
+                  }}
+                >
+                  <Icon name={pinned ? "pin-off" : "pin"} />
+                  {t(pinned ? "workspace.unpin" : "workspace.pin")}
+                </Menu.Item>
+              )}
               <Menu.Item
                 ref={removeItem}
                 onClick={() => {

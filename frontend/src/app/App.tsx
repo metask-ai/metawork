@@ -501,7 +501,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchHostQuery, searchOpen, searchQuery]);
 
-  const [skillsDirectory, setSkillsDirectory] = useState("");
   const [skillsQuery, setSkillsQuery] = useState("");
   const cancelMcpInstallation = useEventCallback(
     (id: string, revision: string) =>
@@ -2023,13 +2022,6 @@ export default function App() {
         composerWorkspace?.authorization === "available"),
     composerWorkspace,
   );
-  const skillDirectories = snapshot.workspaces.filter(
-    (workspace) =>
-      workspace.kind === "manual" && workspace.authorization === "available",
-  );
-  const managementWorkspace = skillDirectories.find(
-    (workspace) => workspace.id === skillsDirectory,
-  );
   const managementSkills = useSkillScope(
     client,
     "management",
@@ -2037,7 +2029,7 @@ export default function App() {
     snapshot.securityEpoch,
     snapshot.capabilities.managementSkillVersion,
     canReadSkills && route === "skills",
-    managementWorkspace,
+    undefined,
   );
   const skillCatalog = composerSkills.catalog;
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
@@ -4581,12 +4573,7 @@ export default function App() {
     setSkillRefreshRequest({ busy: true, error: null });
     let failure: string | null = null;
     try {
-      const result = managementWorkspace
-        ? await client.refreshWorkspaceSkillCatalog(
-            managementWorkspace.id,
-            managementWorkspace.epoch,
-          )
-        : await client.refreshSkillCatalog();
+      const result = await client.refreshSkillCatalog();
       if (!result.accepted) failure = t("skills.catalog_refresh_failed");
       await refreshCommittedView();
     } catch {
@@ -4615,13 +4602,7 @@ export default function App() {
     expectedSelectionRevision: string,
   ): Promise<SkillEnablementResult> {
     const result = await client.setSkillEnabled(
-      managementWorkspace
-        ? {
-            scope: "project",
-            workspaceId: managementWorkspace.id,
-            expectedWorkspaceEpoch: managementWorkspace.epoch,
-          }
-        : { scope: "personal" },
+      { scope: "personal" },
       skillPolicyKey,
       state,
       expectedCatalogRevision,
@@ -6397,8 +6378,10 @@ export default function App() {
                             </p>
                           ) : undefined
                         }
-                        renderWorkspaceHeading={(workspace, heading) => (
+                        renderWorkspaceHeading={(workspace, heading, pin) => (
                           <WorkspaceRemovalMenu
+                            pinned={pin.pinned}
+                            onTogglePin={pin.onToggle}
                             workspace={workspace}
                             openDisabled={workbenchMutationDisabled}
                             onNewTask={() => {
@@ -6843,32 +6826,9 @@ export default function App() {
             pluginNavigation={
               <PluginNavigation active="skills" onChange={openWorkbenchPage} />
             }
-            key={
-              managementWorkspace
-                ? [managementWorkspace.id, managementWorkspace.epoch].join("/")
-                : "personal"
-            }
             scope={managementSkills.target ?? { kind: "personal" }}
-            scopeLabel={
-              managementWorkspace?.displayName ?? t("skills.scope.personal")
-            }
-            scopeSelector={
-              <>
-                {skillReadFailure(managementSkills)}
-                <select
-                  aria-label={t("skills.scope_label")}
-                  value={managementWorkspace?.id ?? ""}
-                  onChange={(event) => setSkillsDirectory(event.target.value)}
-                >
-                  <option value="">{t("skills.scope.personal")}</option>
-                  {skillDirectories.map((directory) => (
-                    <option key={directory.id} value={directory.id}>
-                      {directory.canonicalRoot || directory.displayName}
-                    </option>
-                  ))}
-                </select>
-              </>
-            }
+            scopeLabel={t("skills.scope.personal")}
+            scopeSelector={skillReadFailure(managementSkills)}
             management={
               managementSkills.view?.management ?? {
                 ...snapshot.skillManagement,

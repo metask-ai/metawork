@@ -1353,7 +1353,8 @@ test("Task list shows tasks from different workspaces without workspace controls
   assert.match(markup, /Beta task/);
   assert.doesNotMatch(markup, /Archived task/);
   assert.doesNotMatch(markup, /aria-label="Archived"/);
-  assert.doesNotMatch(markup, /<section|<h3/);
+  assert.match(markup, /task-pinned-projects/);
+  assert.doesNotMatch(markup, /<h3/);
   assert.doesNotMatch(markup, /workspace-card|workspace-picker|>Add</);
 });
 

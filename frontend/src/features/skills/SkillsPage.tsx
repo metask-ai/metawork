@@ -193,9 +193,6 @@ function SkillRow({
             <strong title={asset.displayName || asset.invocationName}>
               {asset.displayName || asset.invocationName}
             </strong>
-            {asset.sourceKind === "builtin" && (
-              <span className="skill-row-builtin">{t("skills.builtin")}</span>
-            )}
           </span>
           <span
             className="skill-row-description"
@@ -329,10 +326,19 @@ export function SkillsPage({
     name: string;
   } | null>(null);
 
+  const [source, setSource] = useState<"system" | "personal">("personal");
   const scopeAssets = management.assets;
+  const sourceAssets = useMemo(
+    () =>
+      scopeAssets.filter((asset) => {
+        const system = asset.sourceKind === "builtin";
+        return source === "system" ? system : !system;
+      }),
+    [scopeAssets, source],
+  );
   const visibleAssets = useMemo(
-    () => filterSkills(scopeAssets, query),
-    [scopeAssets, query],
+    () => filterSkills(sourceAssets, query),
+    [sourceAssets, query],
   );
   const attention = visibleAssets.filter(
     (asset) =>
@@ -556,6 +562,7 @@ export function SkillsPage({
       // Committed work continues in Host; closing never cancels a transaction.
       previewRef.current = null;
       setPreview(null);
+      setSource("personal");
       closeDialog();
     } catch {
       if (audience === importAudience.current) {
@@ -668,7 +675,7 @@ export function SkillsPage({
     (check) => check.state === "error",
   )?.reason;
   const unavailable = management.availability !== "ready";
-  const empty = scopeAssets.length === 0;
+  const empty = sourceAssets.length === 0;
   const noResults = !empty && visibleAssets.length === 0;
   const refreshLabel = t(refreshing ? "skills.refreshing" : "skills.refresh");
 
@@ -721,8 +728,27 @@ export function SkillsPage({
             />
           </div>
         </header>
-        {pluginNavigation}
         {scopeSelector}
+        <div className="skills-navigation-row">
+          {pluginNavigation}
+          <div
+            className="skill-source-filters"
+            role="group"
+            aria-label={t("skills.source_filter")}
+          >
+            {(["system", "personal"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="focus-ring"
+                aria-pressed={source === value}
+                onClick={() => setSource(value)}
+              >
+                {t(`skills.source.${value}`)}
+              </button>
+            ))}
+          </div>
+        </div>
 
         {visibleOperation && (
           <p className="skill-dialog-notice" role="status">
@@ -808,16 +834,20 @@ export function SkillsPage({
             </span>
             <h2>
               {t(
-                catalog.issues.length
-                  ? "skills.no_available_title"
-                  : "skills.empty_title",
+                source === "system"
+                  ? "skills.system_empty_title"
+                  : catalog.issues.length
+                    ? "skills.no_available_title"
+                    : "skills.empty_title",
               )}
             </h2>
             <p>
               {t(
-                catalog.issues.length
-                  ? "skills.catalog_issues_help"
-                  : "skills.empty_body",
+                source === "system"
+                  ? "skills.system_empty_body"
+                  : catalog.issues.length
+                    ? "skills.catalog_issues_help"
+                    : "skills.empty_body",
               )}
             </p>
             <ImportMenu

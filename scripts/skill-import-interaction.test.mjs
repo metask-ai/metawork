@@ -508,6 +508,15 @@ async function fixture(ctx, configure = () => {}) {
     await screen.findByRole("button", { name: "Plugins", exact: true }),
   );
   await screen.findByRole("heading", { name: "Plugins", level: 1 });
+  if (
+    snapshot.skillManagement.assets.length &&
+    !snapshot.skillManagement.assets.some(
+      (asset) => asset.sourceKind !== "builtin",
+    )
+  )
+    fireEvent.click(
+      screen.getByRole("button", { name: "System", exact: true }),
+    );
   return { snapshot, refreshes };
 }
 
@@ -533,7 +542,7 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   );
 });
 
-test("Management switches between personal and directory policies using the displayed revisions", async (ctx) => {
+test("Management shows personal skills without a scope switch and uses personal policies", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
@@ -547,6 +556,7 @@ test("Management switches between personal and directory policies using the disp
   );
   await fixture(ctx, (snapshot) => {
     snapshot.workspaces[1].skillCatalog.revision = "project-revision";
+    snapshot.workspaces[1].canonicalRoot = "/Demo/projects/b";
     snapshot.skillManagement.assets = [
       builtin,
       {
@@ -556,28 +566,64 @@ test("Management switches between personal and directory policies using the disp
       },
     ];
   });
-  const selector = await screen.findByRole("combobox", { name: "Skill scope" });
-  await screen.findByRole("button", { name: /docx/ });
-  fireEvent.change(selector, { target: { value: "99" } });
-  const projectSkill = await screen.findByRole("button", {
-    name: /Project Skill/,
-  });
-  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
-  fireEvent.click(projectSkill);
-  const detail = within(
-    await screen.findByRole("dialog", { name: "Project Skill" }),
-  );
+  const personalSkill = await screen.findByRole("button", { name: /docx/ });
+  assert.equal(screen.queryByRole("combobox", { name: "Skill scope" }), null);
+  assert.equal(screen.queryByText("Personal skills"), null);
+  assert.equal(screen.queryByRole("button", { name: /Project Skill/ }), null);
+  fireEvent.click(personalSkill);
+  const detail = within(await screen.findByRole("dialog", { name: /docx/ }));
   fireEvent.click(detail.getByRole("button", { name: "Disable" }));
   await waitFor(() =>
     assert.deepEqual(change.mock.calls[0].arguments, [
-      { scope: "project", workspaceId: "99", expectedWorkspaceEpoch: "8" },
+      { scope: "personal" },
       builtin.skillPolicyKey,
       "disabled",
-      "project-revision",
+      "personal",
       builtin.selectionRevision,
     ]),
   );
 });
+test("Personal imports remain separate from system skills and search follows the selected source", async (ctx) => {
+  const builtin = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillCatalog.issues = [];
+    snapshot.skillManagement.assets = [
+      builtin,
+      {
+        ...builtin,
+        sourceKind: "local_directory",
+        installId: "personal-demo",
+        skillId: "personal-demo",
+        skillPolicyKey: "personal-demo",
+        invocationName: "weekly",
+        displayName: "Weekly report",
+        managementState: "ready",
+      },
+    ];
+  });
+  assert.equal(
+    screen
+      .getByRole("button", { name: "Personal", exact: true })
+      .getAttribute("aria-pressed"),
+    "true",
+  );
+  await screen.findByRole("button", { name: /Weekly report/ });
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  const search = screen.getByRole("searchbox");
+  fireEvent.change(search, { target: { value: "Weekly" } });
+  fireEvent.click(screen.getByRole("button", { name: "System", exact: true }));
+  assert.equal(screen.queryByRole("button", { name: /Weekly report/ }), null);
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  fireEvent.change(search, { target: { value: "" } });
+  await screen.findByRole("button", { name: /docx/ });
+  assert.equal(screen.queryByRole("button", { name: /Weekly report/ }), null);
+});
+
 test("The standard personal directory still reports a root error after removing compatibility controls", async (ctx) => {
   await fixture(ctx, (snapshot) => {
     snapshot.skillManagement.personalSourceDiscovery = [

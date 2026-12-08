@@ -1943,6 +1943,12 @@ test("project removal menu and confirmation can be operated with the keyboard", 
   });
   await waitFor(() => assertFocused(open));
   await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
+    ),
+  );
+  await user.keyboard("{ArrowDown}");
   const remove = await screen.findByRole("menuitem", {
     name: "Remove project",
     exact: true,
@@ -1975,7 +1981,7 @@ test("project ellipsis shares the heading context menu without selecting a Task 
   const trigger = screen.getByRole("button", {
     name: "Project actions for metawork-test",
   });
-  const expected = ["Open project folder", "Remove project"];
+  const expected = ["Open project folder", "Pin project", "Remove project"];
   await user.click(heading);
   assert.equal(screen.queryByRole("menu"), null);
   await user.click(trigger);
@@ -2040,6 +2046,12 @@ test("project ellipsis anchors its menu, supports keyboard navigation and restor
   await waitFor(() => assertFocused(open));
   await waitFor(() =>
     assert.deepEqual(contextMenuPosition(), { x: 250, y: 134 }),
+  );
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
+    ),
   );
   await user.keyboard("{ArrowDown}");
   await waitFor(() =>

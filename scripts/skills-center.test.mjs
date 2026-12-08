@@ -198,7 +198,7 @@ test("Skills center renders a compact local management surface", () => {
   assert.doesNotMatch(markup, />\/<|installed/i);
 });
 
-test("Skills center labels only Host-identified built-in skills", () => {
+test("Skills center does not repeat source badges beside skill names", () => {
   const builtin = {
     ...assets[0],
     installId: null,
@@ -218,11 +218,8 @@ test("Skills center labels only Host-identified built-in skills", () => {
   const markup = render({
     management: { ...readyManagement, assets: [assets[0], builtin, external] },
   });
-  assert.match(
-    markup,
-    /Built-in document editor<\/strong><span class="skill-row-builtin">Built-in<\/span>/,
-  );
-  assert.equal((markup.match(/class="skill-row-builtin"/g) ?? []).length, 1);
+  assert.match(markup, /External document editor/);
+  assert.doesNotMatch(markup, /skill-row-builtin|>Built-in<\/span>/);
 });
 
 test("Skills center distinguishes physical recovery from catalog verification", () => {
