@@ -46,6 +46,7 @@ export function ReplyImage(props: {
   load?: FilePreviewLoader;
   describe?: FileDescriber;
   onOpen?: (opener: HTMLButtonElement) => void;
+  onEnlarge?: (opener: HTMLButtonElement) => void;
   thumbnail?: boolean;
 }) {
   return (
@@ -67,6 +68,7 @@ function ReplyImageContent({
   load,
   describe,
   onOpen,
+  onEnlarge,
   thumbnail,
 }: Parameters<typeof ReplyImage>[0]) {
   const root = useRef<HTMLElement | null>(null);
@@ -172,6 +174,7 @@ function ReplyImageContent({
       size={size}
       enabled={enabled}
       onOpen={onOpen}
+      onEnlarge={onEnlarge}
       thumbnail={thumbnail}
       onFailure={() => {
         preview?.release?.();
@@ -198,6 +201,7 @@ function ImageFigure({
   size,
   enabled,
   onOpen,
+  onEnlarge,
   thumbnail,
   onFailure,
   onRetry,
@@ -209,6 +213,7 @@ function ImageFigure({
   size?: { width: number; height: number };
   enabled: boolean;
   onOpen?: (opener: HTMLButtonElement) => void;
+  onEnlarge?: (opener: HTMLButtonElement) => void;
   thumbnail?: boolean;
   onFailure: () => void;
   onRetry: () => void;
@@ -254,7 +259,12 @@ function ImageFigure({
           className="reply-image-open focus-ring"
           style={natural && imageBox(natural, thumbnail)}
           aria-label={t("file_preview.open", { path: displayPath })}
-          onClick={(event) => onOpen(event.currentTarget)}
+          onClick={(event) => {
+            if (!onEnlarge || event.detail < 2) onOpen(event.currentTarget);
+          }}
+          onDoubleClick={
+            onEnlarge && ((event) => onEnlarge(event.currentTarget))
+          }
           {...trigger}
         >
           {content}

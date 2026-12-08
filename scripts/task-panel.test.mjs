@@ -11003,6 +11003,60 @@ function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
 
+test("double-clicking a reply image enlarges its panel request and returns focus to the reply", async (ctx) => {
+  const ref = {
+    id: "generated-image",
+    title: "",
+    displayPath: "generated-images/scene.png",
+    generatedImage: true,
+    presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+  };
+  const { previews } = await renderAppFixture(ctx, 1440, {
+    tools: [technicalTool({ name: "GenerateImage", fileRefs: [ref] })],
+  });
+  await selectRecentTask(/First task/);
+  const reply = await screen.findByRole("button", {
+    name: "Preview generated-images/scene.png",
+  });
+  const user = userEvent.setup({ document });
+  await user.click(reply);
+  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
+  assert.equal(screen.queryByRole("dialog"), null);
+  const panelRequests = () =>
+    previews.filter((request) => request.options.priority === "interactive");
+  assert.equal(panelRequests().length, 1);
+  await user.dblClick(reply);
+  const dialog = await screen.findByRole("dialog", { name: "scene.png" });
+  assert.ok(within(dialog).getByText("Loading preview…"));
+  const image = previewImageFixture(generatedPng);
+  await act(async () =>
+    panelRequests()[0].resolve({
+      state: "ready",
+      image,
+      truncated: false,
+      redacted: false,
+      content: "",
+    }),
+  );
+  const enlarged = await within(dialog).findByRole("img", {
+    name: "scene.png",
+  });
+  await waitFor(() => assert.equal(enlarged.src, image.src));
+  assert.equal(panelRequests().length, 1);
+  await waitFor(() =>
+    assert.ok(
+      dialog.contains(document.activeElement),
+      document.activeElement?.outerHTML.slice(0, 180),
+    ),
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.equal(document.activeElement, reply));
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(
+    screen.getByRole("button", { name: "Enlarge generated-images/scene.png" }),
+  );
+});
+
 test("generated image loads only its reference and opens the existing preview", async () => {
   const calls = [];
   const opened = [];

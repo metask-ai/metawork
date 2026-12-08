@@ -1729,7 +1729,7 @@ test("the panel enlarges its decoded original and restores focus after closing",
     clientY: 58,
   });
   fireEvent.pointerMove(frame, { pointerId: 1, clientX: 400, clientY: 58 });
-  assert.equal(frame.style.transform, "translate(25px, 0px)");
+  assert.equal(frame.style.transform, "translate(193px, 0px)");
   fireEvent.lostPointerCapture(frame, { pointerId: 1 });
   for (let i = 0; i < 20; i++) fireEvent.keyDown(dialog, { key: "+" });
   ratio("800%", "3200px");

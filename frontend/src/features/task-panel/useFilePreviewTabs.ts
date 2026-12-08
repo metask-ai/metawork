@@ -156,9 +156,10 @@ export function useFilePreviewTabs(
           ...resources,
           [tab.tabId]: { ...current, reference },
         }));
-      return;
+      return current.requestGeneration;
     }
     refresh(taskId, runId, reference);
+    return resourcesRef.current[tab.tabId].requestGeneration;
   }
   function close(tabId: string) {
     invalidate(tabId);
@@ -183,6 +184,7 @@ export function useFilePreviewTabs(
     );
     if (!resourcesRef.current[tabId])
       refreshWorkspace(taskId, workspaceId, workspaceEpoch, path);
+    return resourcesRef.current[tabId].requestGeneration;
   }
   function refreshWorkspace(
     taskId: string,

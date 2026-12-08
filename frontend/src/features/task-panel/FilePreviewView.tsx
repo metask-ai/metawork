@@ -61,64 +61,11 @@ function PreviewedVideo({ video }: { video: FilePreviewVideo }) {
     <p role="status">{t("video_preview.failed")}</p>
   );
 }
-function PreviewedImage({
-  image,
-  displayPath,
-  file,
-  onFailure,
-}: {
-  image: FilePreviewImage;
-  displayPath: string;
-  file: MenuFile | null;
-  onFailure: () => void;
-}) {
-  const { t } = useI18n();
-  const [decoded, setDecoded] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const imageFile = file && {
-    ...file,
-    copyImage: previewImageCopy(image, decoded),
-  };
-  const trigger = useFileMenuTrigger(imageFile);
-  return (
-    <Dialog.Root
-      open={expanded}
-      onOpenChange={(open) => {
-        if (!open || (decoded && image.valid() && image.current()))
-          setExpanded(open);
-      }}
-    >
-      <div className="task-panel-preview-image">
-        <Dialog.Trigger
-          className="task-panel-preview-image-open"
-          aria-label={t("file_preview.enlarge_image", { name: displayPath })}
-          aria-disabled={!decoded || undefined}
-          {...trigger}
-        >
-          <PreviewImageView
-            image={image}
-            alt={displayPath}
-            onReady={() => setDecoded(true)}
-            onFailure={() => {
-              setDecoded(false);
-              setExpanded(false);
-              onFailure();
-            }}
-          />
-        </Dialog.Trigger>
-      </div>
-      <ImageLightboxPopup
-        fileActions={imageFile && <ImageFileActions file={imageFile} />}
-        name={displayPath.split("/").at(-1) || displayPath}
-        image={image}
-      />
-    </Dialog.Root>
-  );
-}
-
 export function FilePreviewView({
   state,
   file = null,
+  expandedFrom = null,
+  onDismissExpanded,
   mode,
   scrollTop,
   onModeChange,
@@ -128,6 +75,8 @@ export function FilePreviewView({
 }: {
   state: FilePreviewViewState;
   file?: MenuFile | null;
+  expandedFrom?: HTMLButtonElement | null;
+  onDismissExpanded?: () => void;
   mode: FilePreviewMode;
   scrollTop: number;
   onModeChange: (mode: FilePreviewMode) => void;
@@ -145,6 +94,20 @@ export function FilePreviewView({
     : status && status !== "loading" && status !== "ready"
       ? (`file_preview.state.${status}` as const)
       : "file_preview.state.error";
+  const image = ready ? state.preview?.image : undefined;
+  const [decoded, setDecoded] = useState<FilePreviewImage | null>(null);
+  const [expanded, setExpanded] = useState<FilePreviewImage | null>(null);
+  const returnTo = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (expandedFrom) returnTo.current = expandedFrom;
+  }, [expandedFrom]);
+  const imageFile = file &&
+    image && {
+      ...file,
+      copyImage: previewImageCopy(image, decoded === image),
+    };
+  const trigger = useFileMenuTrigger(imageFile ?? null);
+  const displayPath = state.selected.displayPath;
   useLayoutEffect(() => {
     if (mode !== "preview") return;
     const document = root.current?.querySelector<HTMLElement>(
@@ -192,17 +155,38 @@ export function FilePreviewView({
                 )}
               </div>
             )}
-            {state.preview.image ? (
-              <PreviewedImage
-                key={JSON.stringify([
-                  state.selected.id,
-                  state.preview.image.id,
-                ])}
-                image={state.preview.image}
-                displayPath={state.selected.displayPath}
-                file={file}
-                onFailure={() => state.preview?.release?.()}
-              />
+            {image ? (
+              <div className="task-panel-preview-image">
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  aria-expanded={Boolean(expandedFrom || expanded === image)}
+                  onClick={(event) => {
+                    if (decoded !== image || !image.valid() || !image.current())
+                      return;
+                    returnTo.current = event.currentTarget;
+                    setExpanded(image);
+                  }}
+                  className="task-panel-preview-image-open focus-ring"
+                  aria-label={t("file_preview.enlarge_image", {
+                    name: displayPath,
+                  })}
+                  aria-disabled={decoded !== image || undefined}
+                  {...trigger}
+                >
+                  <PreviewImageView
+                    image={image}
+                    alt={displayPath}
+                    onReady={() => setDecoded(image)}
+                    onFailure={() => {
+                      setDecoded(null);
+                      setExpanded(null);
+                      onDismissExpanded?.();
+                      state.preview?.release?.();
+                    }}
+                  />
+                </button>
+              </div>
             ) : state.preview.video ? (
               <PreviewedVideo
                 key={state.preview.video.src}
@@ -260,6 +244,34 @@ export function FilePreviewView({
           </div>
         )}
       </div>
+      {(image || expandedFrom) && (
+        <Dialog.Root
+          open={Boolean(expandedFrom || (image && expanded === image))}
+          onOpenChange={(open) => {
+            if (!open) {
+              setExpanded(null);
+              onDismissExpanded?.();
+            }
+          }}
+        >
+          <ImageLightboxPopup
+            name={displayPath.split("/").at(-1) || displayPath}
+            image={image}
+            finalFocus={returnTo}
+            fileActions={imageFile && <ImageFileActions file={imageFile} />}
+          >
+            <p className="media-lightbox-state" aria-live="polite">
+              {t(
+                status === "loading"
+                  ? "file_preview.loading"
+                  : status === "ready"
+                    ? "file_preview.state.unsupported"
+                    : failureMessage,
+              )}
+            </p>
+          </ImageLightboxPopup>
+        </Dialog.Root>
+      )}
     </Tabs.Root>
   );
 }

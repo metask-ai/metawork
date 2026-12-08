@@ -14,6 +14,7 @@ type Props = {
   onFailure?: () => void;
   children?: ReactNode;
   fileActions?: ReactNode;
+  finalFocus?: React.RefObject<HTMLElement | null>;
 };
 
 type Size = { width: number; height: number };
@@ -26,7 +27,8 @@ const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
 
 function panLimit(image: number, viewport: number) {
-  return Math.max(0, (image - viewport) / 2);
+  // Keep a reachable strip of the image inside the viewport at either edge.
+  return (image + viewport) / 2 - Math.min(32, image / 2, viewport / 2);
 }
 
 /** Mounted with the portal so each opening starts fitted to the window. */
@@ -45,9 +47,11 @@ function ImageLightboxContent({
   onFailure,
   children,
   fileActions,
+  finalFocus,
 }: Props) {
   const { t } = useI18n();
   const stage = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
   const [natural, setNatural] = useState<Size | null>(null);
   const [view, setView] = useState(fitView);
@@ -82,6 +86,7 @@ function ImageLightboxContent({
   const height = (natural?.height ?? 0) * scale;
   const limitX = panLimit(width, viewport.width);
   const limitY = panLimit(height, viewport.height);
+  const pannable = scale > fit;
   const x = clamp(view.x, -limitX, limitX);
   const y = clamp(view.y, -limitY, limitY);
 
@@ -91,7 +96,7 @@ function ImageLightboxContent({
       const before = previous.scale ?? fit;
       const after = clamp(before * multiplier, minScale, maxScale);
       // Keep the same image pixel under the pointer as its distance from
-      // the center grows, up to the edge of the enlarged image.
+      // the center grows, while keeping the image within reach.
       function offset(
         old: number,
         cursor: number,
@@ -137,6 +142,8 @@ function ImageLightboxContent({
   return (
     <Dialog.Popup
       className="media-lightbox"
+      initialFocus={close}
+      finalFocus={finalFocus}
       onKeyDown={(event) => {
         if (!natural || event.metaKey || event.ctrlKey || event.altKey) return;
         switch (event.key) {
@@ -164,7 +171,7 @@ function ImageLightboxContent({
         {image ? (
           <div
             className="media-lightbox-image"
-            data-pannable={Boolean(limitX || limitY)}
+            data-pannable={pannable}
             style={
               natural
                 ? { width, height, transform: `translate(${x}px, ${y}px)` }
@@ -173,8 +180,7 @@ function ImageLightboxContent({
             onDoubleClick={() => natural && toggleFit()}
             onDragStart={(event) => event.preventDefault()}
             onPointerDown={(event) => {
-              if (event.button !== 0 || drag.current || !(limitX || limitY))
-                return;
+              if (event.button !== 0 || drag.current || !pannable) return;
               drag.current = {
                 id: event.pointerId,
                 x: event.clientX - x,
@@ -213,6 +219,7 @@ function ImageLightboxContent({
         )}
       </div>
       <Dialog.Close
+        ref={close}
         className="media-lightbox-close"
         aria-label={t("attachment.close_preview")}
         title={t("attachment.close_preview")}

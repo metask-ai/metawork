@@ -1219,8 +1219,10 @@ export default function App() {
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = workbench.activeTaskId;
+  const panelFocusFrame = useRef(0);
   function focusTaskPanelTab(tabId: string) {
-    window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(panelFocusFrame.current);
+    panelFocusFrame.current = window.requestAnimationFrame(() => {
       const tab = [
         ...document.querySelectorAll<HTMLButtonElement>(
           "[data-task-panel-tab-id]",
@@ -1242,11 +1244,28 @@ export default function App() {
     ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
     [client],
   );
+  const [enlargedPreview, setEnlargedPreview] = useState<{
+    tabId: string;
+    generation: number;
+    opener: HTMLButtonElement;
+  } | null>(null);
+  function presentPreview(
+    tabId: string,
+    generation: number,
+    opener: HTMLButtonElement,
+    enlarge: boolean,
+  ) {
+    if (enlarge) {
+      window.cancelAnimationFrame(panelFocusFrame.current);
+      setEnlargedPreview({ tabId, generation, opener });
+    } else focusTaskPanelTab(tabId);
+  }
   function openFilePreview(
     taskId: string,
     runId: string,
     reference: FileReferenceView,
     opener: HTMLButtonElement,
+    enlarge = false,
   ) {
     const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
     const run = task?.runs.find((candidate) => candidate.id === runId);
@@ -1259,8 +1278,8 @@ export default function App() {
     taskPanelOpeners.current.set(tab.tabId, opener);
     retainTaskHistory(taskId, runId);
     taskPanel.openPreview(taskId, runId, selected);
-    filePreviewTabs.open(taskId, runId, selected);
-    focusTaskPanelTab(tab.tabId);
+    const generation = filePreviewTabs.open(taskId, runId, selected);
+    presentPreview(tab.tabId, generation, opener, enlarge);
   }
   function refreshFilePreview() {
     const active = taskPanel.activeTab;
@@ -1641,7 +1660,11 @@ export default function App() {
       [client],
     ),
   );
-  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
+  function openWorkspaceFile(
+    path: string,
+    opener: HTMLButtonElement,
+    enlarge = false,
+  ) {
     if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return;
     const tab = createTaskPanelWorkspaceTab(
       panelTask.id,
@@ -1656,13 +1679,13 @@ export default function App() {
       panelWorkspace.epoch,
       path,
     );
-    filePreviewTabs.openWorkspace(
+    const generation = filePreviewTabs.openWorkspace(
       panelTask.id,
       panelWorkspace.id,
       panelWorkspace.epoch,
       path,
     );
-    focusTaskPanelTab(tab.tabId);
+    presentPreview(tab.tabId, generation, opener, enlarge);
   }
   function workspaceTreeFile(path: string): MenuFile | null {
     if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return null;
@@ -1681,10 +1704,11 @@ export default function App() {
     taskId: string,
     path: string,
     opener: HTMLButtonElement,
+    enlarge = false,
   ) {
     if (activeTaskIdRef.current !== taskId || panelTask?.id !== taskId) return;
     setRightPanelOpen(true);
-    openWorkspaceFile(path, opener);
+    openWorkspaceFile(path, opener, enlarge);
   }
   const taskPanelViews = useTaskPanelViewStates(taskPanelTabIds);
   useEffect(() => {
@@ -5928,6 +5952,19 @@ export default function App() {
     taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
       ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
       : undefined;
+  const expandedFrom =
+    enlargedPreview &&
+    activePreview &&
+    enlargedPreview.tabId === activePreview.tabId &&
+    enlargedPreview.generation === activePreview.requestGeneration &&
+    rightPanelOpen &&
+    !settingsOpen &&
+    !inboxOpen
+      ? enlargedPreview.opener
+      : null;
+  useEffect(() => {
+    if (enlargedPreview && !expandedFrom) setEnlargedPreview(null);
+  }, [expandedFrom, enlargedPreview]);
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
@@ -6493,6 +6530,12 @@ export default function App() {
               previewMatchesTarget &&
               filePreviewViewState ? (
               <FilePreviewView
+                key={JSON.stringify([
+                  activePreview?.tabId,
+                  activePreview?.requestGeneration,
+                ])}
+                expandedFrom={expandedFrom}
+                onDismissExpanded={() => setEnlargedPreview(null)}
                 state={filePreviewViewState}
                 file={
                   taskPanel.activeTab
