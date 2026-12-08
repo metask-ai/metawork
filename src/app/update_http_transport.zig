@@ -37,17 +37,34 @@ pub const Adapter = struct {
     fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *Cancellation) Error!u16 {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (self.download_consumer == .office_component) {
+            const model = @import("metawork_product_office_component");
+            const source = url.slice();
+            const github = std.mem.startsWith(u8, source, model.runtime_prefix);
+            if (!github and !std.mem.startsWith(u8, source, model.wheel_prefix) and !std.mem.startsWith(u8, source, model.mirror_prefix)) return error.InvalidResponse;
+            var location: ?update.Url = null;
+            const status = try self.streamAt(source, sink, cancellation, .fromSeconds(30 * 60), if (github) &location else null);
+            if (location) |redirect| {
+                if (!std.mem.startsWith(u8, redirect.slice(), "https://release-assets.githubusercontent.com/")) return error.InvalidResponse;
+                return self.downloadAt(redirect.slice(), sink, cancellation, .fromSeconds(30 * 60));
+            }
+            return status;
+        }
         if (!update.validDownloadUrl(url.slice())) return error.InvalidResponse;
         return self.downloadAt(url.slice(), sink, cancellation, .fromSeconds(30 * 60));
     }
 
     fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration) Error!u16 {
+        return self.streamAt(url, sink, cancellation, timeout, null);
+    }
+
+    fn streamAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration, location: ?*?update.Url) Error!u16 {
         const result = self.http.run(.{
             .consumer = self.download_consumer,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
             .cancellation = .atomic(&cancellation.state),
-        }, fetchInto, .{ url, sink });
+        }, fetchInto, .{ url, sink, location });
         cancellation.http_request = result.http_request;
         return switch (result.outcome) {
             .completed => |status| status catch |err| mapError(err),
@@ -55,7 +72,7 @@ pub const Adapter = struct {
         };
     }
 
-    fn fetchInto(operation: *http.Operation, url: []const u8, sink: *std.Io.Writer) http.Error!u16 {
+    fn fetchInto(operation: *http.Operation, url: []const u8, sink: *std.Io.Writer, location: ?*?update.Url) http.Error!u16 {
         const uri = std.Uri.parse(url) catch return operation.fail(error.InvalidRequest);
         var request = try operation.open(.GET, uri, .{ .standard_headers = .{ .accept_encoding = .{ .override = "identity" } }, .headers = &.{
             .{ .name = "Cache-Control", .value = "no-cache" },
@@ -64,6 +81,9 @@ pub const Adapter = struct {
         try request.send(null);
         var response = try request.receiveHead();
         const status: u16 = @intFromEnum(response.head.status);
+        if (location) |out| if (status == 302 or status == 307) {
+            out.* = update.Url.init(response.head.location orelse return operation.fail(error.InvalidResponse)) catch return operation.fail(error.InvalidResponse);
+        };
         if (status != 200) return status;
         if (response.head.content_encoding != .identity) return operation.fail(error.InvalidResponse);
         try request.stream(&response, sink);

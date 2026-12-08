@@ -477,7 +477,7 @@ fn qualify(mode: []const u8) !void {
 }
 
 test "Office component production Bash reads its retired generation across primary Host restart" {
-    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_COMPONENT_ARCHIVE")) return error.SkipZigTest;
+    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_INPUT_DIR")) return error.SkipZigTest;
     try qualify("managed-interpreter");
 }
 

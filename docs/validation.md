@@ -808,6 +808,6 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 
 ## Office Python 组件验收
 
-运行 `zig build test-office-component` 验证用户确认、并发、取消、完整性失败、磁盘空间不足及崩溃遗留清理。设置 `METAWORK_OFFICE_COMPONENT_ARCHIVE` 为本机目标、与内嵌清单匹配的归档绝对路径，可在同一入口实际安装解释器，删除解释器后冷启动修复，并通过生产 Bash 工具保持旧解释器运行：新单实例宿主启动后由该解释器读取同代清单，退出后的下一次启动必须回收该目录。运行 `zig build build-office-component-test-host`，将生成的测试宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs` 可通过干净设置页验收正式 HTTPS 安装。自建 CI 包可将其记录组成 JSON 数组，通过 `METAWORK_OFFICE_COMPONENT_MANIFEST` 绑定测试构建。
+运行 `zig build test-office-component` 验证用户确认、并发、取消、摘要失败、磁盘空间不足及崩溃清理。将 `METAWORK_OFFICE_INPUT_DIR` 指向按锁校验的原文件目录，可实测安装、冷启动修复和生产 Shell 跨重启读取旧代次。
 
-用 `node --test scripts/office-component-settings.test.mjs` 验证设置页点击前只读、下载进度与取消。各目标用 `python scripts/office-component/test_package.py <目标记录>` 执行最终包。macOS 分别记录 Developer ID 完整签名、公证票据、带隔离属性的 Gatekeeper 评估和扩展加载结果。[正式包验收](release.md#office-python-组件)
+运行 `zig build build-office-component-test-host`，将宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs`。在干净目录从设置页安装，用该代次的解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。

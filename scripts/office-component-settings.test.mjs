@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { componentHost } from "../tests/fixtures/office_component_host.mjs";
 import test from "node:test";
@@ -116,13 +118,13 @@ test("component wire rejects an external URL and an impossible progress count", 
 });
 
 test(
-  "clean Settings installs the published component through the native HTTPS transport",
+  "clean Settings installs locked inputs through the native HTTPS transport",
   {
     skip: !process.env.METAWORK_OFFICE_COMPONENT_TEST_HOST,
   },
   async () => {
     const data = mkdtempSync(join(tmpdir(), "office-settings-"));
-    const host = componentHost(
+    let host = componentHost(
       process.env.METAWORK_OFFICE_COMPONENT_TEST_HOST,
       data,
     );
@@ -158,10 +160,12 @@ test(
       });
       assert.equal(latest.phase, "not_installed");
       assert.equal(actions, 0);
+      const before = await host.request("diagnostics");
+      assert.equal(before.mirror + before.upstream, 0);
       fireEvent.click(button);
       await waitFor(
         () => assert.ok(["ready", "failed"].includes(latest.phase)),
-        { timeout: 120000 },
+        { timeout: 360000 },
       );
       const published = existsSync(
         join(data, "components", "office-python", "current"),
@@ -173,6 +177,45 @@ test(
         "ready",
         `${screen.getByRole("status").textContent}; received ${latest.received}/${latest.bytes} B; current=${published}`,
       );
+      const installed = await host.request("diagnostics");
+      assert.ok(installed.mirror > 0 && installed.upstream <= installed.mirror);
+      if (process.env.METAWORK_OFFICE_REQUIRE_MIRROR === "1")
+        assert.equal(installed.upstream, 0);
+      const componentRoot = join(data, "components", "office-python");
+      const generation = () =>
+        readFileSync(join(componentRoot, "current"), "utf8");
+      const first = generation();
+      const python = join(
+        componentRoot,
+        first,
+        process.platform === "win32"
+          ? "python/python.exe"
+          : "python/bin/python3.13",
+      );
+      const smoke = fileURLToPath(
+        new URL("./office-component/smoke.py", import.meta.url),
+      );
+      const result = execFileSync(python, ["-I", "-B", smoke], {
+        cwd: data,
+        encoding: "utf8",
+      });
+      console.log({ ...installed, smoke: result.trim() });
+      const upgraded = process.env.METAWORK_OFFICE_UPGRADED_TEST_HOST;
+      if (upgraded) {
+        await host.close();
+        host = componentHost(upgraded, data);
+        await waitFor(
+          async () =>
+            assert.equal((await host.request("snapshot")).phase, "ready"),
+          { timeout: 60000 },
+        );
+        const reused = await host.request("diagnostics");
+        assert.notEqual(reused.appVersion, installed.appVersion);
+        assert.equal(reused.inputDigest, installed.inputDigest);
+        assert.equal(generation(), first);
+        assert.equal(reused.mirror + reused.upstream, 0);
+        console.log({ upgraded: reused });
+      }
     } finally {
       cleanup();
       try {

@@ -476,7 +476,7 @@ const App = struct {
         };
         if (product_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
             self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
-            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_component_manifest"), product_identity.version, self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
+            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                 break :unavailable null;
             };

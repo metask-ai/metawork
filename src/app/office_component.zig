@@ -28,10 +28,10 @@ pub const Coordinator = struct {
     observe_owner: bool = false,
     started: ?Io.Timestamp = null,
 
-    pub fn init(a: Allocator, io: Io, data_dir: []const u8, manifest: []const u8, version: []const u8, transport: http.Transport, sink: ?log.Sink) !Coordinator {
+    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, transport: http.Transport, sink: ?log.Sink) !Coordinator {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
-        const spec = try model.Spec.selected(arena.allocator(), manifest, version);
+        const spec = try model.Spec.selected(arena.allocator(), input_lock);
         const path = try std.fs.path.join(arena.allocator(), &.{ data_dir, "components", "office-python" });
         const root = try Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
         errdefer root.close(io);
@@ -325,12 +325,6 @@ pub const Coordinator = struct {
         const a = self.arena.child_allocator;
         const exe = try std.fs.path.join(a, &.{ self.root_path, directory, self.spec.executable });
         defer a.free(exe);
-        if (builtin.os.tag == .macos and self.spec.notarized) {
-            const app = try std.fs.path.join(a, &.{ self.root_path, directory, "OfficePython.app" });
-            defer a.free(app);
-            if (!try self.run(&.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", app }) or
-                !try self.run(&.{ "/usr/sbin/spctl", "--assess", "--type", "execute", app })) return error.Signature;
-        }
         if (!try self.run(&.{ exe, "-I", "-B", "-c", "import docx, pptx, openpyxl, lxml.etree, PIL._imaging" })) return error.ImportFailed;
     }
     fn run(self: *Coordinator, argv: []const []const u8) !bool {
@@ -353,7 +347,13 @@ pub const Coordinator = struct {
             var buf: [128]u8 = undefined;
             if (self.root.readFile(self.io, "current", &buf)) |pointer| {
                 if (generation(pointer)) |gen| {
-                    if (self.verifyGeneration(&gen)) |_| {
+                    const owner = self.root.openDir(self.io, &gen, .{ .follow_symlinks = false }) catch null;
+                    const matches = if (owner) |d| matched: {
+                        defer d.close(self.io);
+                        var mark: [64]u8 = undefined;
+                        break :matched std.mem.eql(u8, d.readFile(self.io, "owner.sha256", &mark) catch "", self.spec.sha256);
+                    } else false;
+                    if (matches) if (self.verifyGeneration(&gen)) |_| {
                         try self.stage(.ready);
                         return;
                     } else |err| if (err == error.Cancelled) return err;
@@ -366,27 +366,45 @@ pub const Coordinator = struct {
         var dir = try self.root.openDir(self.io, "staging", .{ .follow_symlinks = false });
         defer dir.close(self.io);
         try dir.createDir(self.io, "payload", .default_dir);
-        {
-            const file = try dir.createFile(self.io, "download", .{ .exclusive = true, .read = true });
+        const a = self.arena.child_allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const payload_path = try dir.realPathFileAlloc(self.io, "payload", tmp);
+        const staging_path = try dir.realPathFileAlloc(self.io, ".", tmp);
+        const runtime_path = try std.fs.path.join(tmp, &.{ payload_path, self.spec.executable });
+        var payload = try dir.openDir(self.io, "payload", .{ .follow_symlinks = false });
+        defer payload.close(self.io);
+        var completed: u64 = 0;
+        for (self.spec.inputs) |input| {
+            const file = try dir.createFile(self.io, input.name, .{ .exclusive = true, .read = true });
             defer file.close(self.io);
-            var sink_buffer: [65536]u8 = undefined;
-            var sink = Download{ .interface = .{ .vtable = &.{ .drain = Download.drain }, .buffer = &sink_buffer }, .owner = self, .file = file };
-            const status = self.transport.download_fn(self.transport.context, try updates.Url.init(self.spec.url), &sink.interface, &self.cancellation) catch |err| return sink.failure orelse switch (err) {
-                error.Cancelled => error.Cancelled,
-                else => error.Network,
+            self.fetch(input, input.mirror, file, completed) catch |err| switch (err) {
+                error.Network, error.Checksum => {
+                    try self.checkCancel();
+                    try file.setLength(self.io, 0);
+                    self.received.store(completed, .release);
+                    try self.fetch(input, input.upstream, file, completed);
+                },
+                else => return err,
             };
-            if (status != 200) return error.Network;
-            sink.interface.flush() catch return sink.failure orelse error.WriteFailed;
-            try self.stage(.verifying);
-            if (sink.count != self.spec.bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(sink.sha.finalResult(), .lower), self.spec.sha256)) return error.Checksum;
-            try self.stage(.installing);
-            var payload = try dir.openDir(self.io, "payload", .{ .follow_symlinks = false });
-            defer payload.close(self.io);
-            try self.unpack(file, payload);
-            try self.verifyGeneration("staging/payload");
-            try self.probe("staging/payload");
-            try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
+            completed += input.bytes;
         }
+        try self.stage(.installing);
+        const runtime_bytes = unpacked: {
+            const runtime = try dir.openFile(self.io, self.spec.inputs[0].name, .{});
+            defer runtime.close(self.io);
+            break :unpacked try self.unpack(runtime, payload);
+        };
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(tmp, &.{ runtime_path, "-I", "-B", "-S", "-c", @embedFile("office_wheels.py"), payload_path, self.spec.site, try std.fmt.allocPrint(tmp, "{d}", .{self.spec.installedBytes - runtime_bytes}) });
+        for (self.spec.inputs[1..]) |wheel| try argv.append(tmp, try std.fs.path.join(tmp, &.{ staging_path, wheel.name }));
+        if (!try self.run(argv.items)) return error.BadArchive;
+        try self.stage(.verifying);
+        try self.verifyGeneration("staging/payload");
+        try self.checkCancel();
+        try self.probe("staging/payload");
+        try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
         var nonce: [16]u8 = undefined;
         self.io.random(&nonce);
         var gen: Gen = undefined;
@@ -405,7 +423,19 @@ pub const Coordinator = struct {
         self.transition(.ready, null);
     }
 
-    fn unpack(self: *Coordinator, file: Io.File, dir: Dir) !void {
+    fn fetch(self: *Coordinator, input: model.Input, url: []const u8, file: Io.File, completed: u64) !void {
+        var buffer: [65536]u8 = undefined;
+        var sink = Download{ .interface = .{ .vtable = &.{ .drain = Download.drain }, .buffer = &buffer }, .owner = self, .file = file, .limit = input.bytes, .completed = completed };
+        const status = self.transport.download_fn(self.transport.context, try updates.Url.init(url), &sink.interface, &self.cancellation) catch |err| return sink.failure orelse switch (err) {
+            error.Cancelled => error.Cancelled,
+            else => error.Network,
+        };
+        if (status != 200) return error.Network;
+        sink.interface.flush() catch return sink.failure orelse error.WriteFailed;
+        if (sink.count != input.bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(sink.sha.finalResult(), .lower), input.sha256)) return error.Checksum;
+    }
+
+    fn unpack(self: *Coordinator, file: Io.File, dir: Dir) !u64 {
         var input_buffer: [16384]u8 = undefined;
         var input = file.reader(self.io, &input_buffer);
         var window: [std.compress.flate.max_window_len]u8 = undefined;
@@ -418,7 +448,11 @@ pub const Coordinator = struct {
         while (it.next() catch return error.BadArchive) |entry| {
             try self.checkCancel();
             files += 1;
-            if (files > 16384 or entry.kind != .file or entry.link_name.len != 0 or entry.size > self.spec.installedBytes - bytes) return error.BadArchive;
+            if (files > 16384) return error.BadArchive;
+            // The pinned distributions contain convenience aliases. Only
+            // materialize regular files below the private interpreter root.
+            if (entry.kind == .directory or entry.kind == .sym_link) continue;
+            if (entry.kind != .file or entry.link_name.len != 0 or !std.mem.startsWith(u8, entry.name, "python/") or entry.size > self.spec.installedBytes - bytes) return error.BadArchive;
             const path = entry.name;
             if (path.len == 0 or std.mem.indexOfAny(u8, path, "\\:\x00") != null) return error.BadArchive;
             var parts = std.mem.splitScalar(u8, path, '/');
@@ -439,7 +473,7 @@ pub const Coordinator = struct {
             it.unread_file_bytes = 0;
             bytes += entry.size;
         }
-        if (bytes != self.spec.installedBytes) return error.BadArchive;
+        return bytes;
     }
 };
 
@@ -448,15 +482,17 @@ const Download = struct {
     owner: *Coordinator,
     file: Io.File,
     count: u64 = 0,
+    limit: u64,
+    completed: u64,
     failure: ?anyerror = null,
     sha: Sha256 = Sha256.init(.{}),
     fn consume(self: *Download, data: []const u8) !void {
         try self.owner.checkCancel();
-        if (data.len > self.owner.spec.bytes - self.count) return error.Checksum;
+        if (data.len > self.limit - self.count) return error.Checksum;
         try self.file.writePositionalAll(self.owner.io, data, self.count);
         self.sha.update(data);
         self.count += data.len;
-        self.owner.received.store(self.count, .release);
+        self.owner.received.store(self.completed + self.count, .release);
     }
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *Download = @alignCast(@fieldParentPtr("interface", w));
@@ -478,7 +514,7 @@ const Download = struct {
 };
 
 pub const TestDownload = struct {
-    archive: ?[]const u8 = null,
+    input_dir: ?[]const u8 = null,
     reject: bool = false,
     pause: bool = false,
     full: bool = false,
@@ -490,7 +526,7 @@ pub const TestDownload = struct {
     fn unused(_: *anyopaque, _: http.Request, _: []u8, _: *http.Cancellation, _: *?updates.CheckDiagnostic) http.Error!http.Response {
         return error.InvalidResponse;
     }
-    fn download(ctx: *anyopaque, _: updates.Url, sink: *Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
+    fn download(ctx: *anyopaque, url: updates.Url, sink: *Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
         const self: *TestDownload = @ptrCast(@alignCast(ctx));
         self.calls += 1;
         if (self.pause) {
@@ -506,8 +542,10 @@ pub const TestDownload = struct {
             tryWrite(sink, "incomplete") catch return error.Network;
             return 200;
         }
-        const path = self.archive orelse return error.Network;
-        const file = Dir.cwd().openFile(cancel.io, path, .{}) catch return error.Network;
+        const directory = self.input_dir orelse return error.Network;
+        const dir = Dir.cwd().openDir(cancel.io, directory, .{}) catch return error.Network;
+        defer dir.close(cancel.io);
+        const file = dir.openFile(cancel.io, std.fs.path.basename(url.slice()), .{}) catch return error.Network;
         defer file.close(cancel.io);
         var buffer: [65536]u8 = undefined;
         var reader = file.reader(cancel.io, &buffer);
@@ -536,7 +574,7 @@ test "Office component Settings consent, cancellation, bad digest, storage failu
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
     var download: TestDownload = .{ .pause = true };
-    var c = try Coordinator.init(a, io, path, @embedFile("office_component_manifest"), @import("metawork_product_identity").version, download.transport(), null);
+    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
     defer c.deinit();
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
     try std.testing.expectEqual(0, download.calls);
@@ -562,24 +600,23 @@ test "Office component Settings consent, cancellation, bad digest, storage failu
 test "Office component installs and repairs the real pinned runtime and collects retired generations" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const archive = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_COMPONENT_ARCHIVE") catch |err| switch (err) {
+    const input_dir = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
-    defer a.free(archive);
+    defer a.free(input_dir);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    const manifest = @embedFile("office_component_manifest");
-    const version = @import("metawork_product_identity").version;
-    var download: TestDownload = .{ .archive = archive };
+    const input_lock = @embedFile("office_input_lock");
+    var download: TestDownload = .{ .input_dir = input_dir };
     var old: Coordinator.Gen = undefined;
     {
-        var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+        var c = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
         defer c.deinit();
-        var other_download: TestDownload = .{ .archive = archive };
-        var other = try Coordinator.init(a, io, path, manifest, version, other_download.transport(), null);
+        var other_download: TestDownload = .{ .input_dir = input_dir };
+        var other = try Coordinator.init(a, io, path, input_lock, other_download.transport(), null);
         defer other.deinit();
         try std.testing.expect(c.request(c.snapshot().revision, .install));
         try std.testing.expect(other.request(other.snapshot().revision, .install));
@@ -587,7 +624,7 @@ test "Office component installs and repairs the real pinned runtime and collects
         try awaitTest(&other);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
         try std.testing.expectEqual(model.Phase.ready, other.snapshot().phase);
-        try std.testing.expectEqual(@as(usize, 1), download.calls + other_download.calls);
+        try std.testing.expectEqual(c.spec.inputs.len, download.calls + other_download.calls);
         var buf: [128]u8 = undefined;
         old = Coordinator.generation(try c.root.readFile(io, "current", &buf)).?;
         const name = try std.fs.path.join(a, &.{ &old, c.spec.executable });
@@ -596,14 +633,14 @@ test "Office component installs and repairs the real pinned runtime and collects
     }
     {
         var records: log.testing.Records = .{ .only = .@"component.state_changed" };
-        var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), records.sink());
+        var c = try Coordinator.init(a, io, path, input_lock, download.transport(), records.sink());
         defer c.deinit();
         try awaitTest(&c);
         try records.expect(0, .@"component.state_changed", .warn, .{
             .stage = "repair_required",
             .reason = "checksum",
             .origin = "environment",
-            .version = version,
+            .version = c.spec.version,
             .component = "office-python",
             .target = model.target,
         });
@@ -618,11 +655,11 @@ test "Office component installs and repairs the real pinned runtime and collects
         defer a.free(lease_name);
         const lease = try tmp.dir.createFile(io, lease_name, .{ .read = true, .lock = .shared });
         defer lease.close(io);
-        var held = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+        var held = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
         defer held.deinit();
         try held.root.access(io, &old, .{});
     }
-    var c = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+    var c = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
     defer c.deinit();
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
@@ -654,7 +691,7 @@ test "Office component installs and repairs the real pinned runtime and collects
     var child_buffer: [32]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &child_buffer);
     try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
-    var observer = try Coordinator.init(a, io, path, manifest, version, download.transport(), null);
+    var observer = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
     defer observer.deinit();
     try std.testing.expectEqual(model.Phase.verifying, observer.snapshot().phase);
     try observer.root.access(io, "staging/pending", .{});
