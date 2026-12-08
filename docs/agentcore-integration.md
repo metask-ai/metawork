@@ -170,7 +170,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 ### Host tools
 
-`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处。成功返回描述、模型名和 `truncated`。生成触顶时保留已有正文并标记截断，正文为空时返回 `output_limit`。两种情况均计入服务返回的用量。请求预算、思考控制和服务失败分类见 [Completion 架构](completion-architecture.md)。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
+`ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务登记的原件、模型尺寸副本和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处。成功返回描述、模型名和 `truncated`。生成触顶时保留已有正文并标记截断，正文为空时返回 `output_limit`。两种情况均计入服务返回的用量。请求预算、思考控制和服务失败分类见 [Completion 架构](completion-architecture.md)。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
 
 `ReadOffice(path, cursor?, limit?)` 使用与图片读取相同的 Run 级原件和工作区文件授权。Application 在本机解析 DOCX、XLSX、PPTX。页内条目带段落、表格、工作表/单元格或幻灯片位置，公式与保存值分开。工具结果 JSON 最多 32 KiB，默认 50 条，最多 200 条；长文本按 UTF-8 边界续读。用同一 Task 的路径和工具返回的 `nextCursor` 读下页，末页游标为 null。源文件变化或应用重启后从第一页重读。未通过权限检查、损坏、加密或超过资源上限均返回分类失败。
 
@@ -270,9 +270,9 @@ Compact 的 `Queued / Compacting / Stopping` 不是由 Worker 直接覆盖同一
 
 ### Agent Session 多模态输入
 
-主模型明确声明图片输入为 false 时，Product 将各图片部分替换为原件引用和按需调用 `ViewImage` 的提示。支持或未声明时仍提交图片部分。纯图片首轮同样进入 Conversation。
+Product 向所有主模型提交原件与模型尺寸副本的文本引用，并提示按需用 Read 或 ViewImage 查看副本。纯图片首轮同样进入 Conversation。
 
-Agent 的 `RunInput.multimodal` 接受有序 `InputPart`：非空 UTF-8 文本、带来源名称的非空 UTF-8 文本附件，或带 `ImageFormat` 的非空图片文件字节。图片格式为 PNG、JPEG、GIF、WebP；调用方负责图片文件字节与声明格式相符。允许纯图片及图文交错；既有 Text/Skill 语义保持不变。该入口不接受 document part、URL、路径、file ID、调用方 Base64 或音视频。Product 附件能力只消费其中 PNG、JPEG、WebP 及按[产品输入限制](requirements.md#53-task)接纳的其他文件的有界 UTF-8 原件引用，普通附件原件大小不作为模型输入大小。Product 按[附件准入规则](product-architecture.md#26-文件-attachment-staging)提供通过完整容器检查的静态原图或转换后的 PNG，按实际模型输入字节声明格式，并附 Task 本地原件引用文本，按照 attachment chip 顺序提供各附件的 part。用户提供文字时，其 text part 排在所有附件之前。GIF 与正文内图文交错仍只属于 Agent 公共能力，不据此宣称 Renderer 已开放。
+Agent 的 `RunInput.multimodal` 接受有序 `InputPart`：非空 UTF-8 文本、带来源名称的非空 UTF-8 文本附件，或带 `ImageFormat` 的非空图片文件字节。图片格式为 PNG、JPEG、GIF、WebP；调用方负责图片文件字节与声明格式相符。允许纯图片及图文交错；既有 Text/Skill 语义保持不变。该入口不接受 document part、URL、路径、file ID、调用方 Base64 或音视频。Product 以有界 UTF-8 引用提交按[产品输入限制](requirements.md#53-task)接纳的图片和其他文件，普通附件原件大小不作为模型输入大小。Product 按[附件准入规则](product-architecture.md#26-文件-attachment-staging)保存通过完整容器检查的静态原图或转换后的 PNG，按照 chip 顺序为每个附件提供一个文本引用 part。用户提供文字时，其 text part 排在所有附件之前。GIF 与正文内图文交错仍只属于 Agent 公共能力，不据此宣称 Renderer 已开放。
 
 调用方只需保证输入 slice 和字节活到 `prepareRun` 返回。Agent 直接从 borrowed 图片字节编码到 owned 标准 Base64，不额外持有一份 raw 副本；文本附件则在同一次 owned allocation 中加入固定的不可信资料声明、经校验的来源名称和字节长度，并与用户指令保持独立 `textPart`。全部输入通过官方 `textPart`、`imagePart` 和 `runMultimodal` 传入 Core，普通附件的 Task 原件引用是有界的不可信资料文本，路径指向保留的 Host-owned copy；Agent 按格式选择可用 Skill 或工具处理原件，文本可用既有 built-in Read/Grep 按需取内容。公共输入类型不暴露 SDK wire，也不增加 AgentCore ABI 或 Provider-specific document path。Provider 协议编码和 Core 模型媒体能力判断仍由 AgentCore 负责；Host 不导入 Account 元数据、不猜模型能力，也不丢弃媒体、自动重试或切换模型。
 
@@ -282,7 +282,7 @@ Core 的 Skill 输入不带 parts，用户为一条带附件的消息选择的 S
 
 Models 声明的模型事实（图片输入，以及 metadata 的 `max_input_tokens` / `max_output_tokens`）必须随执行配置冻结，并在 Session create 与 restore 时由 Host 填入 canonical `SessionHostConfigV1.model_capabilities`；不得仅保留在模型目录或 Renderer metadata。声明只覆盖同一 source、protocol 和 endpoint 路由中已经可执行的模型，任一事实已知即列入，图片输入包含明确支持与不支持；未知声明不伪造为支持，`image_input_code` 为 0 表示未声明。token 上限经 `ModelCapabilityV1.profile` 交给 AgentCore：`max_input_tokens` 是 provider 公布的完整上下文窗口，`max_output_tokens` 填入 profile 的 `max_tokens`，AgentCore 据此在窗口内预留输出、计算压缩与本地阻断阈值，Anthropic Messages 请求的 `max_tokens` 也取此值。输出上限只随已知窗口声明：AgentCore 在窗口内预留整份声明的输出，窗口未知时它落在内核默认窗口里（OpenAI 兼容路由为 128,000），输出声明得大就可能把窗口整个预留掉、每个请求都在本地停下，所以窗口未知时输出也交给内核默认。两项都不声明时 profile 为 null，只声明窗口时 `max_tokens` 填 0；超出 AgentCore 的 u32 范围时该项不声明，不夹紧，窗口因此未声明时输出同样不声明；没有任何事实可声明的模型不列入。能力表按 canonical ABI 的数量、模型名与唯一性限制验证，不能静默截断。每个默认 execution 与 Task attachment 持有独立副本；默认能力表变化分配新的 execution generation，既有 Task 保持原副本；同一路由的 `set_model` 使用已安装的表，换凭据本身不比较能力表；已安装的表对当前模型（Custom 要求连接即 source generation 不变）或改选目标的声明与当前声明不同时，通过既有 Session rebind/restore 安装当前表；其他模型的声明变化到下次建会话时生效，不热改在飞 Run。恢复使用当次已解析的路由声明，不根据历史 checkpoint 或模型名重建能力。此表是执行期事实，不新增持久化格式，也不授予工具权限。
 
-`image_input_unsupported` 与 `image_input_capability_unknown` 只在本次 Run 含图片时作为 typed admission 拒绝，均映射为既有 Product cause `image_input_unsupported`；Session 保持 reusable。文本附件最终是普通 text part，不借用该 status。文本-only、Text、Skill 或其他 operation 不因认识该 status 而放行。当前 [ABI 消费合同](agentcore-abi-v1.md)不定义 document part 或文档能力拒绝 status；具体接受的修订由 canonical bundle identity 验证。非 OK result 的可读边界由 ABI 合同规定。附件历史保持由 Core 所有；MetaWork 不解析或重写 opaque checkpoint，不静默扩大 checkpoint 预算，也不删除输入以换取保存成功。Product 必须显式配置能够容纳满额模型图片预览、附件引用以及 Core Read 完整图片 JSON 的 checkpoint 单字符串限额；其余 checkpoint 总量、section 和数量预算继续有界，不能在运行时自动扩容。其他超限仍沿既有 typed failure 返回。
+`image_input_unsupported` 与 `image_input_capability_unknown` 只在本次 Run 含图片时作为 typed admission 拒绝，Session 保持 reusable。新 Product 附件 Run 只有文本引用，这两种状态只在旧历史和 Agent 的直接多模态接口中有意义。文本附件最终是普通 text part，不借用该 status。文本-only、Text、Skill 或其他 operation 不因认识该 status 而放行。当前 [ABI 消费合同](agentcore-abi-v1.md)不定义 document part 或文档能力拒绝 status；具体接受的修订由 canonical bundle identity 验证。非 OK result 的可读边界由 ABI 合同规定。附件历史保持由 Core 所有；MetaWork 不解析或重写 opaque checkpoint，不静默扩大 checkpoint 预算，也不删除输入以换取保存成功。Product 必须显式配置能够容纳满额模型图片预览、附件引用以及 Core Read 完整图片 JSON 的 checkpoint 单字符串限额；其余 checkpoint 总量、section 和数量预算继续有界，不能在运行时自动扩容。其他超限仍沿既有 typed failure 返回。
 
 ### 每 Run 时间上下文
 
@@ -557,7 +557,7 @@ restore 的 checkpoint 损坏、不支持、不兼容、逻辑 Session 冲突或
 
 Agent sink 同时累计 total bytes、chunk count 与实际 streamed bytes 的 SHA-256，前两者必须与 export result 精确一致。产品 content hash 使用本地 streamed bytes 的 SHA-256；SDK 的 opaque `digest` 不解释为内容哈希，也不离开 Agent。
 
-产品 checkpoint 上限由 Product Control 的 `checkpoint_export_limits` 唯一定义，须容纳已接纳输入的有界图片预览、原件引用与封装；符合模型输入预算而原样发送的图片随输入进入 checkpoint，其他附件仅含模型输入及原件引用。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
+产品 checkpoint 上限由 Product Control 的 `checkpoint_export_limits` 唯一定义，须容纳已接纳的附件引用、工具按需返回的图片以及封装。历史 checkpoint 中已内联的用户图片沿原格式显示、恢复。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
 
 `stream_done` 只表示一次模型流结束，不等于整个 Run 完成。只有 ABI status 与 RunResult 映射完成后才能发布 terminal product state。
 
