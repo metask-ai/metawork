@@ -73,6 +73,8 @@ pub const Event = enum {
     @"task.event_rejection",
     @"control.late_terminal_event",
     @"run.finished",
+    @"run.budget_limit",
+    @"task.checkpoint_limit",
     @"run.finished_model_error",
     @"permission.review_finished",
     @"permission.answered",

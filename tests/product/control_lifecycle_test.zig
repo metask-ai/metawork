@@ -13328,6 +13328,125 @@ test "checkpoint health follows execution terminal in either completion order" {
     }
 }
 
+test "checkpoint size refusal preserves the prior blob and terminal cause across a restart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var history: TaskPersistenceProbe = .{ .storage = bytes };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const scenario = try ReviewScenario.initApproval(configuration, 2, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
+    defer scenario.deinit();
+    try settleInputScenario(scenario);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const previous = task.durable.checkpoint.?.blob;
+    fake_core.setSessionPlan(.checkpoint_resource_limit);
+    fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
+    _ = try runPreparedTask(&scenario.control, scenario.task_id, .{ .text = "another turn" });
+    try waitControlSnapshot(&scenario.control, "\"checkpointLimitAtRun\":\"1\"");
+    try settleInputScenario(scenario);
+    const saved = try std.testing.allocator.dupe(u8, bytes[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    configuration.task_persistence = history.capabilityRestored(saved);
+    var restarted = try product_control.Runtime.init(std.testing.allocator, std.testing.io, scenario.runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 2 }, configuration);
+    defer restarted.deinit();
+    const recovered = restarted.testTask(scenario.task_id).?;
+    try std.testing.expectEqual(.export_size_limit, recovered.durable.checkpoint_attempt);
+    try std.testing.expectEqual(previous, recovered.durable.checkpoint.?.blob);
+    try std.testing.expectEqual(.checkpoint_item_too_large, task_state.productTerminalFacts(&recovered.durable.runs[1].?).?.cause.?);
+    var cancelled = std.atomic.Value(bool).init(false);
+    var source = try store.openVerified(previous, &cancelled);
+    source.deinit();
+}
+
+test "budget refusal of active additional input leaves the Run active" {
+    const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 2, .controlled, true);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run = &task.durable.runs[0].?;
+    run.host_input_bytes = run.durable_budget.?.input_cap_bytes - 1;
+    const first = try scenario.control.testSendInput("fits", scenario.task_id, task.durable.binding_epoch, .{ .run = run.id }, .{ .text = "a" });
+    try std.testing.expectEqual(.submitted, first.outcome);
+    const second = try scenario.control.testSendInput("too-large", scenario.task_id, task.durable.binding_epoch, .{ .run = run.id }, .{ .text = "b" });
+    try std.testing.expectEqual(.combined_input_too_large, second.reason.?);
+    try std.testing.expectEqual(run.id, task.runtime.active_operation.run);
+    try std.testing.expectEqual(@as(u64, 1), run.accepted_additional_bytes);
+}
+
+test "budget refusal preserves the original for one explicit resend using only supported observations" {
+    const profile = product_control.durable_budget;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, home);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.attachment_store = &store;
+    for ([_]u64{ 4096, profile.hard_bytes - profile.provider_result_cap_bytes }, [_]task_state.RunCause{ .admission_budget_unknown, .conversation_too_large }) |usage, expected| {
+        fake_core.reset();
+        fake_core.setNextPlan(.checkpoint_budget_required);
+        fake_core.refused_usage = usage;
+        fake_core.refused_required = profile.hard_bytes + 1;
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 3 }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const original = "  keep the original exactly  ";
+        try waitInitialTaskCatalog(&control, task_id);
+        try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(task_id));
+        const with_files = expected == .conversation_too_large;
+        var ids: [2]u64 = undefined;
+        if (with_files) {
+            var descriptors: [2]product_control.AttachmentDescriptor = undefined;
+            const ready = try control.stageAttachments(&.{ .{ .display_name = "a.pdf", .bytes = "one" }, .{ .display_name = "b.pdf", .bytes = "two" } }, &descriptors);
+            ids = .{ ready[0].id, ready[1].id };
+        }
+        const accepted = try control.sendInput("original", task_id, if (with_files) .{ .multimodal = .{ .text = original, .attachment_ids = &ids } } else .{ .text = original });
+        try std.testing.expectEqual(.accepted, accepted.outcome);
+        try waitControlSnapshot(&control, "\"retryUnsent\":true");
+        const task = control.testTask(task_id).?;
+        const refused = &task.durable.runs[0].?;
+        try std.testing.expectEqual(expected, task_state.productTerminalFacts(refused).?.cause.?);
+        const payload = refused.unsent_input.?.input;
+        try std.testing.expectEqualStrings(original, if (with_files) payload.multimodal.text else payload.text);
+        if (with_files) for (payload.multimodal.attachments) |attachment| {
+            try std.testing.expectEqual(0, attachment.resource_id);
+            try std.testing.expect(std.mem.indexOf(u8, attachment.bytes, "file_path=") != null);
+        };
+        try std.testing.expectEqual(usage, refused.observed_budget.?.durable_usage_bytes);
+        if (with_files) try std.testing.expect(refused.host_input_bytes.? > original.len) else try std.testing.expectEqual(original.len, refused.host_input_bytes.?);
+        try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+        fake_core.setSessionPlan(.immediate);
+        try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "original", "resent")).outcome);
+        try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+        try std.testing.expect(task.durable.runs[0].?.unsent_input == null);
+        if (with_files) {
+            const first = task.durable.runs[0].?.input.multimodal.attachments;
+            const second = task.durable.runs[1].?.input.multimodal.attachments;
+            try std.testing.expectEqual(first.len, second.len);
+            for (first, second) |a, b| {
+                try std.testing.expectEqualStrings(a.display_name, b.display_name);
+                try std.testing.expectEqual(a.retainedOriginal().?, b.retainedOriginal().?);
+            }
+        }
+        const duplicate = try control.retryTaskInput(task_id, "original", "duplicate");
+        try std.testing.expectEqualStrings("resent", duplicate.operationId());
+        try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+    }
+}
+
 test "active input checkpoint export failure ends continuation without retry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13349,6 +13468,8 @@ test "active input checkpoint export failure ends continuation without retry" {
     try settleInputScenario(scenario);
     try std.testing.expectEqual(.unadopted, source.additional_inputs[0].?.state);
     try std.testing.expectEqual(.checkpoint_failed, source.input_continuation_failure.?);
+    try std.testing.expectEqual(.export_size_limit, task.durable.checkpoint_attempt);
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(source).?.outcome);
     try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
     for (0..5) |_| scenario.control.syncLifecycle();
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);

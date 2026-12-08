@@ -22,6 +22,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 17, .name = "attachment_original_identity", .sql = @embedFile("migrations/0017_attachment_original_identity.sql") },
     .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
     .{ .version = 19, .name = "attachment_view_copy", .sql = @embedFile("migrations/0019_attachment_view_copy.sql") },
+    .{ .version = 20, .name = "run_budget_causes", .sql = @embedFile("migrations/0020_run_budget_causes.sql") },
 };
 
 pub const codec = @import("codec.zig");

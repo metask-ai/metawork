@@ -4277,6 +4277,10 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             "invalid_skill_arguments",
             "skill_policy_violation",
             "skill_unavailable",
+            "conversation_too_large",
+            "checkpoint_item_too_large",
+            "admission_budget_unknown",
+            "max_turns",
             "resource_limit",
         })) return error.Invalid;
         max_generation = @max(max_generation, run.generation);

@@ -543,6 +543,8 @@ type TaskContentProps = {
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
+  onCompact?: () => void;
+  onInspectDraft?: () => void;
   onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
@@ -622,6 +624,8 @@ export function TaskContent({
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
   webLink,
+  onCompact,
+  onInspectDraft,
   onPrepareRetry: onPrepareRetryProp,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
@@ -880,6 +884,37 @@ export function TaskContent({
                   })}
                 </p>
               )}
+              {record.inputSize && (
+                <p className="projection-note">
+                  {t("input.size_limit", record.inputSize)}
+                </p>
+              )}
+              {record.state === "failed" &&
+                record.reason === "checkpoint_budget_required" &&
+                task?.compactBlocker === null &&
+                onCompact && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!synchronized || responseDisabled}
+                    onClick={onCompact}
+                  >
+                    {t("run.compact_conversation")}
+                  </Button>
+                )}
+              {record.state === "failed" &&
+                record.reason === "combined_input_too_large" &&
+                onInspectDraft && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={onInspectDraft}
+                  >
+                    {t("run.review_draft")}
+                  </Button>
+                )}
               {taskId &&
                 record.retryAvailable &&
                 onRetryInput &&
@@ -941,6 +976,10 @@ export function TaskContent({
       t,
       taskId,
       taskTitle,
+      task?.compactBlocker,
+      onCompact,
+      onInspectDraft,
+      responseDisabled,
       retryDisabled,
       synchronized,
       onRetryInput,
@@ -1394,6 +1433,7 @@ export function TaskContent({
               workspaceIdentity={workspaceIdentity}
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
+              onCompact={task.compactBlocker === null ? onCompact : undefined}
               onPrepareRetry={onPrepareRetry}
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
@@ -1427,6 +1467,13 @@ export function TaskContent({
             <p>{t("task.created_empty_body")}</p>
           </div>
         )}
+      {task?.checkpointLimitAtRun !== undefined && (
+        <p role="status" className="projection-note">
+          {task.checkpointLimitAtRun === null
+            ? t("run.save_limit_no_point")
+            : t("run.save_limit", { run: task.checkpointLimitAtRun })}
+        </p>
+      )}
       {plan?.after.map(renderOutside)}
       {!task &&
         localSubmissions?.map((entry) => (
@@ -1451,6 +1498,7 @@ type RunExchangeProps = Pick<
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
+  | "onCompact"
   | "onPrepareRetry"
   | "onRetryInput"
   | "onDiscardInputRetry"
@@ -1501,6 +1549,7 @@ const RunExchange = memo(function RunExchange({
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
+  onCompact,
   onPrepareRetry,
   onRetryInput,
   onDiscardInputRetry,
@@ -1544,6 +1593,8 @@ const RunExchange = memo(function RunExchange({
     wasActive.current = terminal === null;
   }, [terminal]);
   const guidance = terminal?.feedback.guidance;
+  const compact = isCurrent && guidance === "compact_conversation" && onCompact;
+  const unsent = terminal?.feedback.retryUnsent && run.submission;
   const rechargeAction =
     guidance === "recharge" && rechargeAvailable && onRecharge;
   const settingsTarget =
@@ -1750,8 +1801,37 @@ const RunExchange = memo(function RunExchange({
             detail={guidanceText}
             announce={announceTerminal}
             action={
-              primarySettingsAction || canPrepareInput ? (
+              primarySettingsAction || canPrepareInput || compact || unsent ? (
                 <div className="run-terminal-actions">
+                  {compact && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={responseDisabled || !synchronized}
+                      onClick={compact}
+                    >
+                      {t("run.compact_conversation")}
+                    </button>
+                  )}
+                  {unsent && onRetryInput && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={retryDisabled || !synchronized}
+                      onClick={() => onRetryInput(taskId, unsent.operationId)}
+                    >
+                      {t("input.retry_original")}
+                    </button>
+                  )}
+                  {unsent && onDiscardInputRetry && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={retryDisabled || !synchronized}
+                      onClick={() =>
+                        onDiscardInputRetry(taskId, unsent.operationId)
+                      }
+                    >
+                      {t("input.discard_retry")}
+                    </button>
+                  )}
                   {rechargeAction ? (
                     <button
                       className="ai-activity-retry ai-activity-external focus-ring"
@@ -1778,7 +1858,7 @@ const RunExchange = memo(function RunExchange({
                           : "run.model_error.open_models",
                       )}
                     </button>
-                  ) : (
+                  ) : canPrepareInput ? (
                     <button
                       className="ai-activity-retry focus-ring"
                       data-primary={guidance === "prepare_retry"}
@@ -1795,7 +1875,7 @@ const RunExchange = memo(function RunExchange({
                           : "run.prepare_retry",
                       )}
                     </button>
-                  )}
+                  ) : null}
                 </div>
               ) : undefined
             }

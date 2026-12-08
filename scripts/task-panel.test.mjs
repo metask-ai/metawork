@@ -3782,6 +3782,64 @@ test("partial output and terminal failure render one composite notice", () => {
   );
 });
 
+test("budget refusal offers compaction and exact resend, and save pressure has a separate notice", () => {
+  for (const cause of ["conversation_too_large", "admission_budget_unknown"]) {
+    const root = run({
+      phase: "failed",
+      submission: {
+        operationId: "original",
+        receivedAtUnixMs: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+        presentationOrder: "1",
+      },
+      terminal: {
+        ...terminal("failed", cause),
+        feedback: {
+          guidance: "compact_conversation",
+          reason: null,
+          offerInputPreparation: false,
+          retryUnsent: true,
+        },
+      },
+    });
+    const value = task({
+      runs: [root],
+      compactBlocker: null,
+      checkpointLimitAtRun: "7",
+    });
+    for (const locale of ["en-US", "zh-CN"]) {
+      const html = renderTaskContent(value, locale, {
+        onCompact() {},
+        onRetryInput() {},
+        onDiscardInputRetry() {},
+        synchronized: true,
+        retryAvailable: true,
+      });
+      for (const id of [
+        "run.compact_conversation",
+        "input.retry_original",
+        "input.discard_retry",
+      ])
+        assert.ok(html.includes(translate(locale, id)), id);
+      assert.ok(
+        html.includes(translate(locale, "run.save_limit", { run: "7" })),
+      );
+      assert.ok(!html.includes(translate(locale, "run.review_draft")));
+      const blocked = renderTaskContent(
+        { ...value, compactBlocker: "task_busy" },
+        locale,
+        { onCompact() {} },
+      );
+      assert.ok(
+        !blocked.includes(
+          ">" + translate(locale, "run.compact_conversation") + "<",
+        ),
+      );
+    }
+  }
+});
+
 test("typed Agent failures render accurate recovery guidance", () => {
   for (const [cause, guidance] of [
     ["tool_failure", "review_changes"],

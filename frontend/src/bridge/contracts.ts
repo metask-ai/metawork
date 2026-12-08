@@ -952,6 +952,10 @@ export const runCauses = [
   "invalid_skill_arguments",
   "skill_policy_violation",
   "skill_unavailable",
+  "conversation_too_large",
+  "checkpoint_item_too_large",
+  "admission_budget_unknown",
+  "max_turns",
   "resource_limit",
 ] as const;
 export type RunCause = (typeof runCauses)[number];
@@ -989,6 +993,7 @@ export const runGuidances = [
   "review_changes",
   "review_permissions",
   "review_image_input",
+  "compact_conversation",
   "none",
 ] as const;
 export const runProviderReasons = [
@@ -999,6 +1004,7 @@ export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
   offerInputPreparation: boolean;
+  retryUnsent?: true;
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1419,6 +1425,7 @@ export const sendInputReasons = [
   "schedule_failed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
+export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
   taskId: string;
@@ -1430,6 +1437,7 @@ export type SendInputResult = {
   | {
       outcome: "rejected";
       reason: SendInputReason;
+      inputSize?: InputSizeLimit;
     }
 );
 export type InputSubmission = {
@@ -1440,6 +1448,7 @@ export type InputSubmission = {
   afterOutputCount: number;
 };
 export type WaitingInputView = {
+  inputSize?: InputSizeLimit;
   submission: InputSubmission;
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
@@ -1499,6 +1508,7 @@ export type TaskView = {
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
   compactBlocker: TaskActionBlocker | null;
+  checkpointLimitAtRun?: string | null;
   inputReady: boolean;
   inputAcceptance: {
     available: boolean;

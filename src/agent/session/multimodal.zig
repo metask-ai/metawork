@@ -66,7 +66,7 @@ const selected_skill_text = .{
 /// The block holds only these two catalog facts, never the Skill's author
 /// text or the user's words. Both follow Core's own catalog grammar, so the
 /// text can never carry the `<system-reminder>` tag Core refuses.
-fn selectedSkillTextSize(skill: SelectedSkill) Error!usize {
+pub fn selectedSkillTextSize(skill: SelectedSkill) Error!usize {
     if (!validSkillId(skill.skill_id) or !validInvocationName(skill.invocation_name))
         return error.InvalidRunInput;
     var size: usize = 0;
@@ -249,7 +249,7 @@ const text_attachment_prefix =
     "Filename: ";
 const text_attachment_content_prefix = "\nContent follows:\n";
 
-fn textAttachmentEncodedSize(display_name: []const u8, bytes: []const u8) Error!usize {
+pub fn textAttachmentEncodedSize(display_name: []const u8, bytes: []const u8) Error!usize {
     if (!validTextAttachmentDisplayName(display_name) or
         bytes.len == 0 or !std.unicode.utf8ValidateSlice(bytes) or
         std.mem.indexOfScalar(u8, bytes, 0) != null)

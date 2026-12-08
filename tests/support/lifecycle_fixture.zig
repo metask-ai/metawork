@@ -496,6 +496,8 @@ pub const FakeCore = struct {
     // Retired handles remain address-stable for stale-handle assertions.
     sessions: [128]FakeSession = [_]FakeSession{.{}} ** 128,
     next_plan: Plan = .immediate,
+    refused_usage: u64 = 4096,
+    refused_required: u64 = 8192,
     expected_state_dir: ?[]const u8 = null,
     runtime_created: usize = 0,
     runtime_destroyed: usize = 0,
@@ -2712,8 +2714,8 @@ pub fn sessionRunInput(
                 wire.RUN_CHECKPOINT_BUDGET_REQUIRED
             else
                 wire.RUN_CHECKPOINT_NONE;
-            result.durable_usage_bytes = 4096;
-            result.required_checkpoint_bytes = 8192;
+            result.durable_usage_bytes = fake_core.refused_usage;
+            result.required_checkpoint_bytes = fake_core.refused_required;
         }
         diagnostic(out_error);
         return wire.STATUS_CHECKPOINT_BUDGET_REQUIRED;

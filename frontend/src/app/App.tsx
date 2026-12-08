@@ -389,6 +389,7 @@ type LocalTaskSubmission = {
   reason?: MutationReason;
   blockingTaskId?: string;
   reusableDraft?: boolean;
+  inputSize?: import("../bridge/contracts.ts").InputSizeLimit;
 };
 import {
   ArchiveNotice,
@@ -3931,6 +3932,8 @@ export default function App() {
               ...entry,
               state,
               reusableDraft,
+              inputSize:
+                result.kind === "rejected" ? result.inputSize : undefined,
               reason: "reason" in result ? result.reason : undefined,
               blockingTaskId:
                 "blockingTaskId" in result ? result.blockingTaskId : undefined,
@@ -5322,6 +5325,11 @@ export default function App() {
                 })}
               </p>
             )}
+            {entry.inputSize && (
+              <p className="projection-note">
+                {t("input.size_limit", entry.inputSize)}
+              </p>
+            )}
             {(entry.state === "failed" || entry.state === "cancelled") && (
               <Button
                 type="button"
@@ -5341,9 +5349,14 @@ export default function App() {
                         ),
                       );
                   }
+                  composer.current?.focus();
                 }}
               >
-                {t("run.prepare_retry")}
+                {t(
+                  entry.reason === "combined_input_too_large"
+                    ? "run.review_draft"
+                    : "run.prepare_retry",
+                )}
               </Button>
             )}
           </>
@@ -7233,6 +7246,8 @@ export default function App() {
                 onShowOutputs={(taskId, opener) => {
                   if (panelTask?.id === taskId) showConversationOutputs(opener);
                 }}
+                onCompact={compactTask}
+                onInspectDraft={() => composer.current?.focus()}
                 onPrepareRetry={prepareRetry}
                 onRetryInput={(taskId, operationId) =>
                   void actOnFailedInput(taskId, operationId, false)
