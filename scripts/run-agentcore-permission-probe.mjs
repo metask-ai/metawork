@@ -16,6 +16,7 @@ import path from "node:path";
 import process from "node:process";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { runChild } from "./run-child-process.mjs";
+import { verifyPermissionScopes } from "./probes/agentcore-permission-scopes.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -461,6 +462,7 @@ function finalSse(scenario) {
 
 let requestCount = 0;
 let requestError = null;
+let scopedResponse;
 const server = createServer((request, response) => {
   const chunks = [];
   request.on("data", (chunk) => chunks.push(chunk));
@@ -471,6 +473,13 @@ const server = createServer((request, response) => {
           `unexpected provider route: ${request.method} ${request.url}`,
         );
       const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (scopedResponse) {
+        const body = scopedResponse(payload);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(body);
+        requestCount++;
+        return;
+      }
       const scenario = latestScenario(payload.messages ?? []);
       if (!scenario || !effects[scenario.name])
         throw new Error("provider request omitted a known scenario");
@@ -533,6 +542,16 @@ try {
     );
   });
   const consumerRoot = path.join(scratch, "zig-consumer");
+  await verifyPermissionScopes({
+    workspace,
+    baseUrl: serverRoot,
+    toolSse,
+    finalSse,
+    useResponses: (respond) => (scopedResponse = respond),
+  });
+  scopedResponse = null;
+  const scopeRequests = requestCount;
+  assert.equal(scopeRequests, 26);
   await mkdir(consumerRoot);
   await symlink(
     bundle.root,
@@ -636,7 +655,8 @@ pub fn build(b: *std.Build) void {
       `spaced_colon_grep did not search exactly ${spellingTarget}: ${spacedColon.text}`,
     );
   // Restored Runs verify scope, tool admission and both requested permission modes.
-  const expectedRequestCount = process.platform === "win32" ? 104 : 108;
+  const expectedRequestCount =
+    scopeRequests + (process.platform === "win32" ? 104 : 108);
   if (requestCount !== expectedRequestCount)
     throw new Error(
       `permission probe observed ${requestCount} provider requests instead of ${expectedRequestCount}`,

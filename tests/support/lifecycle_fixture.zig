@@ -581,6 +581,7 @@ pub const FakeCore = struct {
     session_destroy_probe: ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } = null,
     session_destroy_failures: usize = 0,
     permission_mode_updates: usize = 0,
+    after_live_permission_update: ?*const fn () void = null,
     runtime_destroy_failures: usize = 0,
     session_create_failures: usize = 0,
     forced_session_create_status: ?u32 = null,
@@ -3240,6 +3241,7 @@ pub fn sessionUpdatePermissionMode(handle: ?*wire.SessionHandle, code: u32, out_
     if (session.compacting) return wire.STATUS_BUSY;
     if (session.running) {
         session.pending_permission_mode_code = if (code == session.permission_mode_code) null else code;
+        if (fake_core.after_live_permission_update) |after_update| after_update();
         return wire.STATUS_OK;
     }
     if (session.forced_permission_mode_status) |status| {

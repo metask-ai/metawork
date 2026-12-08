@@ -164,6 +164,8 @@ Agent Session 的公开回答入口只有 choice-only `respondPermission`。调�
 
 Manual Task 使用 interactive callback policy；Scheduled occurrence 创建的 Task 使用独立的 noninteractive interaction fact，但仍按定义固定的同一 PermissionProfile 映射 AgentCore mode。noninteractive callback 收到第一个 typed permission request 后不得建立 Renderer pending UI 或等待 response：先提交 Product stop fact，再立即返回 unavailable；canonical Agent event consumer 必须在没有 Renderer 的情况下驱动 Product lifecycle 请求中止当前 Run，最终只由真实 Run 收口提交 `permission_required` 与 Schedule `needs_attention`。若 stop fact 的 consumer required wake 已关闭而不可用，callback 必须 fatal fail closed，使 Run 自行退出且保留先提交的 `permission_required`，不得返回 unavailable 后等待一个无法被 Product 请求的 abort。这不是把 Session mode 替换为 `dont_ask`：后者会在 callback 前直接拒绝代表性 effect，无法提供同一 request/stop 边界，也不能被当作另一个产品 profile。
 
+主 Run 的跨模式发布撤销按参数记忆的 `allow_session`、`deny_session`。显式 Host 工具规则随配置生效；Core 的 `allow_tool`、`deny_tool` 属于当前 Session 的整工具决定，跨模式保留，不写入 checkpoint。桌面审批卡只展示 Host 接受的选项。已启动的 Task 子 agent 和 `context: fork` Skill 在其子调用中沿用创建时的模式，父 Run 下一次权限决定使用新模式。
+
 PermissionProfile 切换只通过官方 mutator；report、describe、policy generation 与实际权限 effect 的验证责任及平台差异见[验证规范](validation.md)，不从旧 artifact 的结果推导当前版本行为。
 
 UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释放；unavailable 交由 Core 按工具语义失败，fatal 终止 Run。每个 Run 最多一个 active UI wait，等待没有 deadline，只由回答、cancel、close 或 shutdown 结束；stale、duplicate、错误 identity/type 的 response 必须拒绝。进程退出后的同步 wait 和 active Run 不恢复。

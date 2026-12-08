@@ -914,6 +914,60 @@ test "a live approval update crosses the execution link with Run identity and re
     try std.testing.expect(run.permission_verification.? == .matched);
 }
 
+test "losing the live approval RPC reply recovers the committed selection without replay" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--hold-runs", "--lose-mode-reply" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    var checkpoints = try lifecycle.product_task.checkpoint_store.FileStore.init(io, home);
+    defer checkpoints.deinit();
+    var history_store = try lifecycle.product_task.history.FileStore.init(io, home);
+    defer history_store.deinit();
+    var history: lifecycle.TypedHistory = .{ .file_store = &history_store };
+    defer history.deinit();
+    var configuration = lifecycle.productControlConfiguration();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.task_persistence = history.capability();
+    configuration.directories.canonical_user_home = home;
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    input.trust = .explicitly_trusted;
+    const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try lifecycle.runPreparedTask(&control, id, .{ .text = "hold this turn" });
+    try waitEvents(&owner, 1);
+    try turn(&control, &owner);
+    const task = control.testTask(id).?;
+    const revision = task.durable.approval_revision;
+    _ = try control.setApprovalMode(id, .full_access, task.durable.binding_epoch, revision);
+    try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
+    try std.testing.expect(task.approval_change.?.unknown_history == null);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    var waited: u64 = 0;
+    while (task.approval_change != null) : (waited += wait_tick_ms) {
+        if (waited >= wait_limit_ms) return error.ApprovalRecoveryTimedOut;
+        try turn(&control, &owner);
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(.outcome_unknown, task.approval_result.?.reason.?);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    try std.testing.expectEqual(.manual, try control.taskApprovalMode(id));
+    try std.testing.expectEqual(.excluded, task.durable.runs[0].?.coverage);
+    try std.testing.expect(task.durable.runs[1] == null);
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    try std.testing.expect(!(try access.updatePermissionMode(.accept_edits, .accept_edits)).changed);
+}
+
 fn waitApproval(wake: *Wake, session: agent.SessionPort, request_id: u64, forwarded: bool) !agent.SessionPort.PendingUiObservation {
     while (true) {
         wake.event.reset();

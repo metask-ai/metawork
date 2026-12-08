@@ -21,6 +21,7 @@
 //!     Session's Run reports that it is executing tools and then waits until
 //!     it is aborted.
 //!   * `--complete-after-approval` -- return naturally after one Host answer.
+//!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
@@ -105,6 +106,7 @@ const Flags = struct {
     hold_runs: bool = false,
     repeated_approval: bool = false,
     complete_after_approval: bool = false,
+    lose_mode_reply: bool = false,
     text_events: bool = false,
     slow_events: bool = false,
     checkpoint_bytes: ?usize = null,
@@ -138,6 +140,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
         if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
+        if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
@@ -205,6 +208,11 @@ const FakeRuntime = struct {
             std.log.warn("fixture grandchild not started: {s}", .{@errorName(err)});
         if (self.flags.hold_runs and self.flags.session_id_floor == 0)
             lifecycle_fixture.fake_core.setNextPlan(.controlled_executing_tools);
+        if (self.flags.lose_mode_reply) lifecycle_fixture.fake_core.after_live_permission_update = struct {
+            fn exitBeforeReply() void {
+                std.process.exit(0);
+            }
+        }.exitBeforeReply;
         if (self.flags.complete_after_approval) {
             lifecycle_fixture.fake_core.setNextPlan(.ui_then_complete);
             lifecycle_fixture.fake_core.input_enabled = true;
