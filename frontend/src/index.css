@@ -25,6 +25,19 @@ html[data-metawork-renderer-window-controls="true"] {
   box-sizing: border-box;
 }
 
+::selection {
+  color: var(--ui-text-selection-content);
+  background-color: var(--ui-text-selection-surface);
+  text-shadow: none;
+}
+
+@media (forced-colors: active) {
+  ::selection {
+    color: HighlightText;
+    background-color: Highlight;
+  }
+}
+
 :is(
   .sidebar-navigation,
   .ai-conversation-viewport,
@@ -8111,6 +8124,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   line-height: 1.3;
   letter-spacing: -0.02em;
   text-align: center;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .new-task-content {

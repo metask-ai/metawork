@@ -49,6 +49,12 @@
   --ui-surface-panel-2: var(--metask-light-panel-2);
   --ui-content-primary: var(--metask-light-text);
   --ui-content-muted: var(--metask-light-text-muted);
+  --ui-text-selection-surface: color-mix(
+    in srgb,
+    var(--metask-primary) 20%,
+    var(--ui-surface-panel)
+  );
+  --ui-text-selection-content: var(--ui-content-primary);
   --ui-border: var(--metask-light-border);
   --ui-control-focus-border: color-mix(
     in srgb,
@@ -127,6 +133,12 @@
   --ui-surface-panel-2: var(--metask-dark-panel-2);
   --ui-content-primary: var(--metask-dark-text);
   --ui-content-muted: var(--metask-dark-text-muted);
+  --ui-text-selection-surface: color-mix(
+    in srgb,
+    var(--metask-primary) 60%,
+    var(--ui-surface-panel)
+  );
+  --ui-text-selection-content: var(--ui-content-primary);
   --ui-border: var(--metask-dark-border);
   --ui-control-focus-border: color-mix(
     in srgb,
