@@ -233,6 +233,8 @@ pub const Coordinator = struct {
     host: Host,
     /// The previous launch's crash summary, offered once to this launch.
     crash: ?[]u8 = null,
+    /// The Task whose Run that crash interrupted.
+    crash_task: ?u64 = null,
     jobs: [max_jobs]?*Job = @splat(null),
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
@@ -245,9 +247,10 @@ pub const Coordinator = struct {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
     }
 
-    pub fn setCrash(self: *Coordinator, summary: []const u8) void {
+    pub fn setCrash(self: *Coordinator, summary: []const u8, task_id: ?u64) void {
         if (summary.len == 0) return;
         self.crash = self.allocator.dupe(u8, summary[0..@min(summary.len, feedback.Limits.crash_bytes)]) catch null;
+        self.crash_task = if (self.crash != null) task_id else null;
     }
 
     pub fn crashSummary(self: *const Coordinator) ?[]const u8 {
@@ -467,6 +470,7 @@ pub const Coordinator = struct {
         };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
+        self.crash_task = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
             staged.bytes.deinit(self.allocator);
             slot.* = null;

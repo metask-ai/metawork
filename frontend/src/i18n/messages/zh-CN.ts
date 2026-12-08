@@ -367,7 +367,7 @@ export const zhCN: Record<MessageId, string> = {
   "report.description_label": "描述",
   "report.description_placeholder": "遇到了什么问题，或者希望有什么改进？",
   "report.description_optional": "补充说明（可选）",
-  "report.attach_session": "附上本次任务的会话",
+  "report.attach_session": "附上任务「{title}」的会话",
   "report.preparing": "正在准备…",
   "report.preview": "预览",
   "report.send": "发送",
@@ -397,6 +397,19 @@ export const zhCN: Record<MessageId, string> = {
   "report.automatic_errors": "自动上报运行错误",
   "report.automatic_errors_help":
     "Run 出错时发送错误类型、错误码、HTTP 状态和请求 ID，以及版本和系统信息。不发送错误消息原文和对话内容。",
+  "report.attach_crash_session": "附上崩溃时正在运行的任务「{title}」的会话",
+  "report.attach_recent_session": "附上一个任务的会话",
+  "report.no_session": "不附会话",
+  "report.session_task": "任务 {id}",
+  "report.session_prompt.title":
+    "要不要把这次任务的会话也发给我们，帮助改进产品？",
+  "report.session_prompt.message": "上传前会先让你预览内容，并再次确认。",
+  "report.session_prompt.attach": "附上会话发送",
+  "report.session_prompt.dismiss": "不用了",
+  "report.session_prompt.never": "不再提示",
+  "report.ask_sessions": "出错后询问是否附上会话",
+  "report.ask_sessions_help":
+    "Run 因模型错误结束时，询问是否把这个任务的会话也发给我们。每个任务最多询问一次。",
   "about.developer": "开发者",
   "about.developer_name": "Metask",
   "about.version": "版本",

@@ -1073,6 +1073,20 @@ pub const Record = struct {
         }
         return output[0..count];
     }
+
+    /// The Task whose Run the fault interrupted: the faulting thread's Run,
+    /// else the most recently started one.
+    pub fn crashedTask(self: *const Record) ?u64 {
+        const fault = self.fault orelse return null;
+        var storage: [breadcrumb_capacity]Breadcrumb = undefined;
+        const interrupted = self.interruptedRuns(&storage);
+        var chosen: ?Breadcrumb = null;
+        for (interrupted) |entry| {
+            if (entry.thread_id == fault.thread_id) return entry.task_id;
+            if (chosen == null or entry.started_at_unix_ms > chosen.?.started_at_unix_ms) chosen = entry;
+        }
+        return if (chosen) |entry| entry.task_id else null;
+    }
 };
 
 pub const DecodeError = error{ Malformed, UnsupportedFormat };
@@ -1589,6 +1603,7 @@ test "a captured fault carries the live Runs and leaves finished ones behind" {
     try std.testing.expectEqual(@as(u64, 2), interrupted[0].run_id);
     try std.testing.expectEqual(@as(u64, 9), interrupted[1].task_id);
     try std.testing.expectEqual(currentThreadId(), interrupted[0].thread_id);
+    try std.testing.expectEqual(@as(?u64, 7), decoded.crashedTask());
     try std.testing.expectEqual(
         BreadcrumbPhase.finished,
         decoded.breadcrumbs[finished].phaseValue(),

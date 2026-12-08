@@ -236,6 +236,8 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
+    /// The Task whose Run the previous launch's crash interrupted.
+    crash_task: ?u64 = null,
     os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
@@ -640,7 +642,7 @@ const App = struct {
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
-            self.feedback.?.setCrash(self.crash_summary);
+            self.feedback.?.setCrash(self.crash_summary, self.crash_task);
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
@@ -768,10 +770,11 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
     }
-    fn feedbackCrash(context: *anyopaque) ?usize {
+    fn feedbackCrash(context: *anyopaque) ?bridge_api.FeedbackCrash {
         const self: *App = @ptrCast(@alignCast(context));
         const coordinator = if (self.feedback) |*value| value else return null;
-        return if (coordinator.crashSummary()) |summary| summary.len else null;
+        const summary = coordinator.crashSummary() orelse return null;
+        return .{ .bytes = summary.len, .task_id = coordinator.crash_task };
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1561,6 +1564,7 @@ pub fn run(init: std.process.Init) !void {
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
     app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
+    app.crash_task = if (previous_run.faultOfLastExit()) |record| record.crashedTask() else null;
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.

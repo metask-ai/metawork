@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { BridgeClient } from "../frontend/src/bridge/client.ts";
-import { utf8Parts } from "../frontend/src/bridge/feedback.ts";
+import {
+  decodeFeedbackDescription,
+  utf8Parts,
+} from "../frontend/src/bridge/feedback.ts";
 import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
 
 const key = "11111111-2222-4333-8444-555555555555";
@@ -197,4 +200,19 @@ test("a report the service refused as too large is exported with the same key an
       ["upload", key, true],
     ],
   );
+});
+
+test("a crash names the Task it interrupted only alongside its summary", () => {
+  assert.deepEqual(
+    decodeFeedbackDescription({ crashBytes: "120", crashTaskId: "7" }),
+    { crashBytes: "120", crashTaskId: "7" },
+  );
+  assert.deepEqual(
+    decodeFeedbackDescription({ crashBytes: null, crashTaskId: null }),
+    { crashBytes: null, crashTaskId: null },
+  );
+  assert.throws(() =>
+    decodeFeedbackDescription({ crashBytes: null, crashTaskId: "7" }),
+  );
+  assert.throws(() => decodeFeedbackDescription({ crashBytes: "120" }));
 });
