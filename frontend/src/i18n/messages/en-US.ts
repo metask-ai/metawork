@@ -1302,8 +1302,10 @@ export const enUS = {
   "mutation.reason.continuation_cancelled": "Further processing was cancelled.",
   "mutation.reason.approval_mode_change":
     "The approval mode change stopped this run. The message was kept so you can resend it.",
+  "input.size_limit":
+    "This input uses {measured} bytes. The limit is {limit} bytes.",
   "mutation.reason.combined_input_too_large":
-    "The combined messages exceed the input limit. Send them separately.",
+    "This input exceeds the limit for one run. Shorten it or send it in parts.",
   "mutation.reason.edit_and_rerun":
     "Editing an earlier message took this one out of the conversation. It was kept so you can resend it.",
   "mutation.reason.rewind_compacted":
@@ -1328,7 +1330,7 @@ export const enUS = {
   "mutation.reason.resource_limit":
     "This run’s additional input limit was reached. The message was not sent.",
   "mutation.reason.checkpoint_budget_required":
-    "This run has insufficient context capacity. The message was not sent.",
+    "The additional message was not sent. The run input or the remaining conversation space may be the limit.",
   "mutation.reason.unsupported_input":
     "This additional input is unsupported. Your draft is preserved.",
   "mutation.reason.admission_failed":
@@ -2250,6 +2252,19 @@ export const enUS = {
     "Skill execution did not start because it is not allowed in this task",
   "cause.skill_unavailable":
     "Skill execution did not start because it is unavailable in the current execution environment",
+  "cause.conversation_too_large": "Conversation size limit reached",
+  "cause.checkpoint_item_too_large":
+    "One item exceeded the limit during this run, such as an expanded skill or a single result",
+  "cause.admission_budget_unknown":
+    "Message not sent. Either the input is too large or the conversation has too little space left",
+  "cause.max_turns": "Maximum turns reached for this run",
+  "run.guidance.compact_conversation":
+    "Compact the conversation to continue. Start a new task if recent messages still do not fit.",
+  "run.save_limit":
+    "The conversation exceeded the save limit. The last recovery point is run {run}.",
+  "run.save_limit_no_point":
+    "The conversation exceeded the save limit. No recovery point is available.",
+  "run.compact_conversation": "Compact conversation",
   "cause.resource_limit": "Task runtime resource limit reached",
   "cause.permission_required":
     "The run could not continue without the required permission",

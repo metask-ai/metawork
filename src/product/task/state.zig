@@ -144,6 +144,10 @@ pub const RunCause = enum {
     invalid_skill_arguments,
     skill_policy_violation,
     skill_unavailable,
+    conversation_too_large,
+    checkpoint_item_too_large,
+    admission_budget_unknown,
+    max_turns,
     resource_limit,
     dependency_contract_failure,
 };
@@ -663,6 +667,7 @@ pub const OwnedRunInput = struct {
 };
 
 pub const InputSubmission = struct {
+    size_limit: ?InputSizeLimit = null,
     submission: Submission,
     input: RunInputRecord,
     payload: ?OwnedRunInput,
@@ -799,7 +804,10 @@ pub const SendInputResult = struct {
     }
 };
 
+pub const InputSizeLimit = struct { measured: u64, limit: u64 };
+
 pub const InputAcceptance = struct {
+    size_limit: ?InputSizeLimit = null,
     task_id: u64,
     operation_id: [64]u8 = @splat(0),
     operation_id_len: u8,
@@ -927,6 +935,7 @@ pub const CheckpointAnchor = enum {
 
 pub const CheckpointAttempt = enum {
     none,
+    export_size_limit,
     export_failed,
     describe_failed,
     cancelled,
@@ -1145,6 +1154,16 @@ pub const TrackedOutput = struct {
 };
 
 pub const RunRecord = struct {
+    // Stays charged to the pending-input pool until Core accepts the root or
+    // the user resends/discards a budget-refused root. Never enters history.
+    unsent_input: ?OwnedRunInput = null,
+    resent_as: ?Submission = null,
+    host_input_bytes: ?u64 = null,
+    accepted_additional_bytes: u64 = 0,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
+    observed_budget: ?agent.control.DurableBudgetObservation = null,
+    budget_status: ?agent.Status = null,
+    budget_stop: ?agent.StopReason = null,
     execution: ?*RunExecution = null,
     /// Projection invalidation only; never persisted or supplied to AgentCore.
     projection_content_version: u64 = 1,
@@ -1302,6 +1321,11 @@ pub const RunRecord = struct {
     agent_handoff: std.atomic.Value(AgentHandoffState) = .init(.queued),
     pending_termination: std.atomic.Value(PendingInterruption) = .init(.none),
     checkpoint: CheckpointPostprocess = .{},
+
+    pub fn retryableBudgetRefusal(self: *const RunRecord) bool {
+        const terminal = productTerminalFacts(self) orelse return false;
+        return terminal.outcome == .failed and (terminal.cause == .admission_budget_unknown or terminal.cause == .conversation_too_large);
+    }
 
     pub fn processRevision(self: *const RunRecord) u64 {
         return self.tool_revision +% self.process_state_revision;
@@ -1816,6 +1840,7 @@ pub fn finalizedFileChangeObservation(run: *const RunRecord) FileChangeObservati
         .skill_policy_violation,
         .skill_unavailable,
         => true,
+        .conversation_too_large, .checkpoint_item_too_large, .admission_budget_unknown, .max_turns => true,
         .resource_limit => terminal.phase == .stopped,
         .user_cancel,
         .approval_mode_change,
