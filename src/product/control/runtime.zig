@@ -64,7 +64,7 @@ const view_read = @import("view_read.zig");
 pub const projection_step_bytes = view_plan.max_step_bytes;
 pub const SnapshotRead = view_read.Status;
 
-pub const TaskMcpAuthorityAtCreation = product_task.McpAuthorityAtCreation;
+pub const TaskMcpAuthority = product_task.McpAuthority;
 
 pub const SendInputResult = product_task.InputAcceptance;
 pub const SendInputReason = task_runtime.SendInputReason;
@@ -954,11 +954,6 @@ fn createMcpAdmissionSelection(
     return runtime.createMcpAdmissionSelection(activation, allowlists);
 }
 
-fn prepareMcpRestoreSelection(context: *anyopaque, original: *const lifecycle.McpRestoreSelection, activation: *const lifecycle.McpActivation, ceiling: []const lifecycle.McpActivationTool) mcp_ports.CatalogError!*lifecycle.McpSelection {
-    const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
-    return runtime.prepareMcpRestoreSelection(original, activation, ceiling);
-}
-
 fn mcpExecutorPort(executor: *executor_impl.Executor) mcp_ports.Executor {
     return .{
         .context = executor,
@@ -972,7 +967,6 @@ fn mcpCatalogPort(runtime: *lifecycle.RuntimePort) mcp_ports.Catalog {
         .context = runtime,
         .activate_fn = activateMcpCatalog,
         .create_admission_selection_fn = createMcpAdmissionSelection,
-        .prepare_restore_selection_fn = prepareMcpRestoreSelection,
     };
 }
 
@@ -4235,6 +4229,92 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
+    fn taskMcpTarget(self: *Runtime) Error!mcp_runtime.TaskTarget {
+        if (self.mcp) |*mcp| return mcp.taskTarget();
+        return .{ .available = false, .selection = null, .digest = mcp_runtime.emptyMembershipDigest() };
+    }
+
+    fn taskMcpAuthorityFor(target: mcp_runtime.TaskTarget) product_task.McpAuthority {
+        if (!target.available) return .unavailable;
+        return if (target.selection == null) .ready_without_selection else .ready_with_selection;
+    }
+
+    fn markTaskMcpRunStarting(self: *Runtime, task_id: u64) void {
+        if (self.mcp) |*mcp| mcp.markTaskRunStarting(task_id);
+    }
+
+    /// Before each Run the Task's Session takes the MCP membership a Task
+    /// created now would receive; the Run in progress never changes. An
+    /// unchanged membership makes no call. A replacement that only adds may
+    /// fail without stopping the Run, which keeps what the Session holds. One
+    /// that removes anything never lets the Run start on the old set: it
+    /// waits out a refresh, falls back to no MCP tool, or refuses the Run.
+    fn prepareTaskMcp(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
+        const held = try self.task_runtime.mcpUpdateFacts(task_id, binding_epoch);
+        const target = try self.taskMcpTarget();
+        const authority = taskMcpAuthorityFor(target);
+        if (held.digest) |digest| if (std.mem.eql(u8, &digest, &target.digest)) {
+            if (held.authority != authority) {
+                self.task_runtime.noteTaskMcp(task_id, target.digest, authority);
+                self.bumpRevision();
+            }
+            return self.markTaskMcpRunStarting(task_id);
+        };
+        const removes = if (held.digest == null)
+            true
+        else if (self.mcp) |*mcp|
+            mcp.replacementRemoves(task_id, target.selection)
+        else
+            false;
+        var prepared = if (self.mcp) |*mcp| try mcp.prepareTaskReference(task_id, target.selection) else null;
+        var prepared_live = true;
+        defer if (prepared_live) if (prepared) |*value| value.deinit();
+        self.task_runtime.updateTaskMcp(task_id, binding_epoch, target.selection, target.digest, authority) catch |err|
+            return self.settleTaskMcpRefusal(task_id, binding_epoch, removes, err);
+        prepared_live = false;
+        if (self.mcp) |*mcp| mcp.installTaskReference(task_id, prepared);
+        self.bumpRevision();
+        self.markTaskMcpRunStarting(task_id);
+    }
+
+    fn settleTaskMcpRefusal(self: *Runtime, task_id: u64, binding_epoch: u64, removes: bool, err: anyerror) Error!void {
+        switch (err) {
+            // A refresh or apply is in flight, or published a generation
+            // this admission has not installed yet. Both pass shortly.
+            error.McpRefreshInProgress, error.StaleMcpSelection => {
+                if (removes) return error.CatalogLoading;
+                return self.markTaskMcpRunStarting(task_id);
+            },
+            // Core refused this selection and kept the previous one.
+            error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
+                    self.recoverExpiredMcpCatalogNoFail();
+                if (!removes) return self.markTaskMcpRunStarting(task_id);
+                self.task_runtime.updateTaskMcp(task_id, binding_epoch, null, mcp_runtime.emptyMembershipDigest(), .unavailable) catch |fallback| switch (fallback) {
+                    error.McpRefreshInProgress, error.StaleMcpSelection => return error.CatalogLoading,
+                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => return error.McpSelectionUpdateFailed,
+                    error.SessionNotIdle => return error.TaskBusy,
+                    else => |other| return other,
+                };
+                if (self.mcp) |*mcp| mcp.installTaskReference(task_id, null);
+                self.bumpRevision();
+                return self.markTaskMcpRunStarting(task_id);
+            },
+            error.SessionNotIdle => return error.TaskBusy,
+            else => return @errorCast(err),
+        }
+    }
+
+    fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
+        const mcp = if (self.mcp) |*value| value else return false;
+        return mcp.syncTaskRuns(.{ .context = self, .running_fn = taskRunInProgress });
+    }
+
+    fn taskRunInProgress(context: *const anyopaque, task_id: u64) bool {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.taskRunInProgress(task_id);
+    }
+
     /// One fresh query per new Run, shared by waiting consumers of a scope.
     /// A failed query withdraws grants before ordinary text can proceed.
     fn prepareTaskSkills(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
@@ -4398,7 +4478,19 @@ pub const Runtime = struct {
     pub fn removeProjectAtEpoch(self: *Runtime, workspace_id: u64, expected_workspace_epoch: u64) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const previous = try self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false);
-        errdefer _ = self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, previous) catch unreachable;
+        errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
+        try self.commitTaskStateBestEffort();
+        self.bumpRevision();
+    }
+
+    /// Pins or unpins a project entry. The pin is the user's organization
+    /// fact; it never reorders Workspaces or moves Tasks between projects.
+    pub fn setProjectPinnedAtEpoch(self: *Runtime, workspace_id: u64, expected_workspace_epoch: u64, pinned: bool) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const previous = try self.workspace.setProjectPinned(workspace_id, expected_workspace_epoch, pinned);
+        if (previous.pinned == pinned) return;
+        errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
+        self.approval_history_dirty = true;
         try self.commitTaskStateBestEffort();
         self.bumpRevision();
     }
@@ -4749,14 +4841,8 @@ pub const Runtime = struct {
             .workspace = &self.workspace,
             .preparation = &order_preparation,
         };
-        const mcp_admission: mcp_runtime.NewTaskAdmission = if (self.mcp) |*mcp|
-            mcp.selectionForNewTask()
-        else
-            .{ .available = false, .selection = null };
-        var mcp_authority: product_task.McpAuthorityAtCreation = if (mcp_admission.available)
-            if (mcp_admission.selection == null) .ready_without_selection else .ready_with_selection
-        else
-            .unavailable;
+        const mcp_admission = try self.taskMcpTarget();
+        var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
             .conversation = self.new_task_conversation,
@@ -4786,6 +4872,7 @@ pub const Runtime = struct {
             .granted_skill_ids = granted_skill_ids.items,
             .mcp_selection = mcp_admission.selection,
             .mcp_authority = mcp_authority,
+            .mcp_digest = mcp_admission.digest,
             .pinned_catalog = &pinned_catalog,
             .max_workspace_bytes = self.limits.max_workspace_bytes,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -4817,6 +4904,7 @@ pub const Runtime = struct {
                 mcp_authority = .unavailable;
                 task_input.mcp_selection = null;
                 task_input.mcp_authority = mcp_authority;
+                task_input.mcp_digest = mcp_runtime.emptyMembershipDigest();
                 break :retry self.task_runtime.openTask(task_input) catch |retry_err| switch (retry_err) {
                     error.SessionCapacity => return self.sessionPressureError(null),
                     else => return retry_err,
@@ -4970,9 +5058,14 @@ pub const Runtime = struct {
             defer self.allocator.free(ids);
             skill = try self.agent_runtime.narrowSkillRestoreInputs(captured, .{ .granted_skill_ids = ids });
         }
-        if (original.mcp) |captured| {
-            const mcp = if (self.mcp) |*value| value else return error.RecoveryUnavailable;
-            var authority = try mcp.restoreAuthorityForTask(task_id, captured);
+        // A restore passes what a Task created now would receive. Core keeps
+        // its intersection with the checkpoint, and the next Run's admission
+        // replaces the rest. Without a current set the restore carries none.
+        if (self.mcp) |*mcp| {
+            var authority = mcp.recoveryAuthority() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .skill = skill, .mcp = null, .mcp_catalog_generation = null },
+            };
             const selection = authority.selection;
             authority.selection = null;
             const generation = authority.catalog_generation;
@@ -5632,11 +5725,20 @@ pub const Runtime = struct {
         return self.task_runtime.taskBindingEpoch(task_id) orelse error.UnknownTask;
     }
 
+    /// Null until this process creates the Session or a Run replaces its
+    /// selection.
     pub fn taskMcpAuthority(
         self: *const Runtime,
         task_id: u64,
-    ) Error!product_task.McpAuthorityAtCreation {
-        return self.task_runtime.taskMcpAuthority(task_id) orelse error.UnknownTask;
+    ) Error!?product_task.McpAuthority {
+        return self.task_runtime.taskMcpAuthority(task_id);
+    }
+
+    /// The MCP step of a Run's admission, without the Run.
+    pub fn testPrepareTaskMcp(self: *Runtime, task_id: u64) Error!void {
+        std.debug.assert(builtin.is_test);
+        const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse return error.UnknownTask;
+        return self.prepareTaskMcp(task_id, binding_epoch);
     }
 
     pub fn testRestoreCancellationRequested(
@@ -5871,6 +5973,7 @@ pub const Runtime = struct {
         };
         try self.prepareTaskSkills(task_id, binding_epoch);
         defer self.task_runtime.skillAdmissionScope(task_id).deinit();
+        try self.prepareTaskMcp(task_id, binding_epoch);
         var staged: StagedTaskInput = .{};
         var acceptance_context: AttachmentRunAcceptanceContext = undefined;
         defer if (staged.borrow) |*borrow| borrow.rollback();
@@ -6149,6 +6252,22 @@ pub const Runtime = struct {
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) Error!?u64 {
         return self.task_runtime.taskProjectId(task_id);
+    }
+
+    pub fn taskPinned(self: *const Runtime, task_id: u64) Error!bool {
+        return self.task_runtime.taskPinned(task_id);
+    }
+
+    /// Pins or unpins a Task. Like project membership this only organizes
+    /// navigation: recent order, project and execution stay as they are.
+    pub fn setTaskPinned(self: *Runtime, task_id: u64, pinned: bool) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        if (try self.task_runtime.setPinned(task_id, pinned)) {
+            self.approval_history_dirty = true;
+            self.commitTaskStateNoFail();
+            self.bumpRevision();
+        }
     }
 
     pub fn setTaskProject(self: *Runtime, task_id: u64, project_id: ?u64) Error!void {
@@ -6662,6 +6781,8 @@ pub const Runtime = struct {
             },
         });
         changed = task_sync.changed or changed;
+        // A member only an ended Run kept can now be released.
+        changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
         // Reconciled Task facts can in turn unblock an approval transition.
         changed = self.syncApprovalChanges() or changed;
@@ -6856,6 +6977,16 @@ pub const Runtime = struct {
                 // Keep the continuation's owned payload until fresh Skill
                 // preparation finishes; catalog waits are not failed Runs.
                 self.prepareTaskSkills(task_id, batch.binding_epoch) catch |err| switch (err) {
+                    error.CatalogLoading, error.TaskBusy => return false,
+                    else => {
+                        _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
+                        self.bumpRevision();
+                        return true;
+                    },
+                };
+                // The same for MCP: a removal waiting out a refresh is not a
+                // failed Run. Admission then finds the membership current.
+                self.prepareTaskMcp(task_id, batch.binding_epoch) catch |err| switch (err) {
                     error.CatalogLoading, error.TaskBusy => return false,
                     else => {
                         _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
@@ -9040,6 +9171,7 @@ pub const Runtime = struct {
                 .display_name = workspace.display_name,
                 .visible = workspace.visible,
                 .project_entry = workspace.project_entry,
+                .project_pinned = workspace.project_pinned,
                 .recent_order = workspace.recent_order,
             }, self.workspaceStorage()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -9173,6 +9305,7 @@ pub const Runtime = struct {
                 .display_name = workspace.display_name,
                 .visible = workspace.visible,
                 .project_entry = workspace.project_entry,
+                .project_pinned = workspace.project_pinned,
                 .recent_order = workspace.recent_order,
             };
             workspace_index += 1;
@@ -27688,6 +27821,136 @@ test "Task project membership is last-writer-wins and keeps execution and hidden
     try std.testing.expectError(error.ProjectUnavailable, control.setTaskProject(3, project));
     try std.testing.expectEqual(@as(?u64, null), try control.taskProjectId(3));
     try std.testing.expectEqual(recent_order, task.durable.recent_order);
+}
+
+test "Task pins only organize navigation and survive restart" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    var id: u64 = 0;
+    {
+        var control = try testRuntimeWith(.{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        const task = control.testTaskSlots()[0].?;
+        id = task.durable.id;
+        const recent_order = task.durable.recent_order;
+        const project = task.durable.project_id;
+        const workspace = task.durable.workspace_id;
+        try std.testing.expectError(error.UnknownTask, control.setTaskPinned(id + 100, true));
+        const before = control.currentRevision();
+        const commits = persistence.commits;
+        try control.setTaskPinned(id, true);
+        try std.testing.expect(try control.taskPinned(id));
+        try std.testing.expect(control.currentRevision() > before);
+        try std.testing.expect(persistence.commits > commits);
+        const settled = control.currentRevision();
+        try control.setTaskPinned(id, true); // A repeated target changes nothing.
+        try std.testing.expectEqual(settled, control.currentRevision());
+        try std.testing.expectEqual(recent_order, task.durable.recent_order);
+        try std.testing.expectEqual(project, task.durable.project_id);
+        try std.testing.expectEqual(workspace, task.durable.workspace_id);
+
+        task.deletion = .deleting;
+        try std.testing.expectError(error.TaskBusy, control.setTaskPinned(id, false));
+        task.deletion = .idle;
+        try std.testing.expect(try control.taskPinned(id));
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{ .task_persistence = persistence.capability(persistence.storage[0..persistence.len]) });
+    defer restored.deinit();
+    try std.testing.expect(try restored.taskPinned(id));
+}
+
+test "archiving a pinned Task keeps the pin for when it returns" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTaskSlots()[0].?;
+    _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
+    finalizeTestTerminalEvents(&control);
+    try control.setTaskPinned(3, true);
+    try control.setTaskArchived(3, true);
+    try std.testing.expect(try control.taskPinned(3));
+    var wire = try control.buildTaskStateWire();
+    defer wire.deinit();
+    try std.testing.expect(wire.state.tasks[0].pinned and wire.state.tasks[0].archived);
+    try control.setTaskArchived(3, false);
+    try std.testing.expect(try control.taskPinned(3));
+}
+
+test "project pins need the project entry and leave with it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var control = try testRuntime();
+    defer control.deinit();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    const epoch = control.workspace.facts(id).?.epoch;
+    const recent_order = control.workspace.facts(id).?.recent_order;
+    try std.testing.expectError(error.WorkspaceEpochMismatch, control.setProjectPinnedAtEpoch(id, epoch + 1, true));
+    const before = control.currentRevision();
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try std.testing.expect(control.workspace.facts(id).?.project_pinned);
+    try std.testing.expect(control.currentRevision() > before);
+    const settled = control.currentRevision();
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try std.testing.expectEqual(settled, control.currentRevision());
+    try std.testing.expectEqual(recent_order, control.workspace.facts(id).?.recent_order);
+    {
+        var wire = try control.buildTaskStateWire();
+        defer wire.deinit();
+        for (wire.state.workspaces) |workspace| try std.testing.expectEqual(workspace.id == id, workspace.project_pinned);
+    }
+
+    // Removing the project entry drops its pin; adding the project back
+    // does not bring the pin back.
+    try control.removeProjectAtEpoch(id, epoch);
+    try std.testing.expect(!control.workspace.facts(id).?.project_pinned);
+    try std.testing.expectError(error.UnknownWorkspace, control.setProjectPinnedAtEpoch(id, epoch, true));
+    try control.setProjectPinnedAtEpoch(id, epoch, false);
+    try std.testing.expectEqual(id, try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expect(control.workspace.facts(id).?.project_entry);
+    try std.testing.expect(!control.workspace.facts(id).?.project_pinned);
+
+    // Revoking the directory drops it too; a Task pin is not the project's.
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try control.setTaskProject(3, id);
+    try control.setTaskPinned(3, true);
+    try control.removeWorkspaceAtEpoch(id, epoch);
+    const revoked = control.workspace.facts(id).?;
+    try std.testing.expect(!revoked.visible and !revoked.project_entry and !revoked.project_pinned);
+    try std.testing.expectError(error.UnknownWorkspace, control.setProjectPinnedAtEpoch(id, revoked.epoch, true));
+    try std.testing.expect(try control.taskPinned(3));
+}
+
+test "restored project pins come back with their project entry" {
+    const Restore = struct {
+        fn restore(context: ?*anyopaque) anyerror!?task_persistence.RecoveredState {
+            const self: *TestTaskPersistence = @ptrCast(@alignCast(context.?));
+            const recovered = try task_persistence.decodeRecovering(std.testing.allocator, self.fixture_restore.?, persistenceLimits(.{}, 16));
+            // The framed test store has no project pins; SQL carries them.
+            for (recovered.value.workspaces) |*workspace| workspace.project_pinned = workspace.project_entry;
+            return recovered;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    const limits: Limits = .{ .max_tasks = 1 };
+    {
+        var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    }
+    var capability = persistence.capability(persistence.storage[0..persistence.len]);
+    capability.restore_fn = Restore.restore;
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{ .task_persistence = capability });
+    defer restored.deinit();
+    const workspace = restored.workspace.facts(1).?;
+    try std.testing.expect(workspace.project_entry and workspace.project_pinned);
 }
 
 test "revoking a project directory releases directory quota without projecting its retained identity" {

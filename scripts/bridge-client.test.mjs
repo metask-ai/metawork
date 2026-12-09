@@ -1413,6 +1413,40 @@ for (const [method, command] of [
     }
   });
 
+test("pin commands send exact targets and decode strict Host results", async () => {
+  const calls = [];
+  let response = { applied: true, taskId: "3", pinned: true, reason: null };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return response;
+    }),
+  });
+  assert.deepEqual(await client.setTaskPinned("3", true), response);
+  response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
+  assert.deepEqual(await client.setProjectPinned("1", "7", false), response);
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.setPinned",
+      payload: { taskId: "3", pinned: true },
+    },
+    {
+      command: "metawork.workspaces.setProjectPinned",
+      payload: { workspaceId: "1", expectedWorkspaceEpoch: "7", pinned: false },
+    },
+  ]);
+  response = { applied: true, taskId: "4", pinned: true, reason: null };
+  await assert.rejects(
+    client.setTaskPinned("3", true),
+    /Invalid Host contract/,
+  );
+  response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };
+  await assert.rejects(
+    client.setProjectPinned("1", "7", true),
+    /Invalid Host contract/,
+  );
+});
+
 test("MCP installation cancellation carries exact identity and strict results", async () => {
   const calls = [];
   let result = { outcome: "saved", desiredGeneration: "9" };

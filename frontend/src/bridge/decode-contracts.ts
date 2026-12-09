@@ -1,4 +1,9 @@
-import type { SearchCursor, TaskProjectResult } from "./contracts.ts";
+import type {
+  ProjectPinResult,
+  SearchCursor,
+  TaskPinnedResult,
+  TaskProjectResult,
+} from "./contracts.ts";
 import {
   skillMutationReasons,
   skillImportEffects,
@@ -158,6 +163,7 @@ import {
   type SkillDetailResult,
   type SkillCatalogRefreshResult,
   type TaskView,
+  type TaskMcpAuthority,
   type TaskCreateResult,
   type TaskCompactResult,
   type TaskRestoreResult,
@@ -488,6 +494,7 @@ const taskRunReasons = [
   "invalid_skill_arguments",
   "missing_instruction",
   "unsupported_attachment",
+  "mcp_update_failed",
   "capacity_reached",
   "shutting_down",
 ] as const;
@@ -4277,7 +4284,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
 function decodeTaskMcpAuthority(
   value: unknown,
   path: string,
-): TaskView["mcpAuthority"] {
+): TaskMcpAuthority {
   const item = object(value, path, ["kind", "selection"]);
   const kind = enumValue(item.kind, `${path}.kind`, [
     "ready",
@@ -4461,10 +4468,10 @@ function decodeTask(
       "task_unavailable",
     ] as const,
   );
-  const mcpAuthority = decodeTaskMcpAuthority(
-    item.mcpAuthority,
-    `${path}.mcpAuthority`,
-  );
+  const mcpAuthority =
+    item.mcpAuthority === null
+      ? null
+      : decodeTaskMcpAuthority(item.mcpAuthority, `${path}.mcpAuthority`);
   const runs = arrayValue(item.runs, `${path}.runs`, decodeRun);
   if (new Set(runs.map((run) => run.id)).size !== runs.length)
     fail(path, "duplicate loaded Run");
@@ -5022,6 +5029,7 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     "epoch",
     "kind",
     "projectEntry",
+    "projectPinned",
     "displayName",
     "canonicalRoot",
     "redacted",
@@ -5037,6 +5045,12 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
   ]);
   const kind = enumValue(item.kind, `${path}.kind`, workspaceKinds);
   const projectEntry = booleanValue(item.projectEntry, `${path}.projectEntry`);
+  const projectPinned = booleanValue(
+    item.projectPinned,
+    `${path}.projectPinned`,
+  );
+  if (projectPinned && !projectEntry)
+    fail(`${path}.projectPinned`, "only a project entry can be pinned");
   const authorization = enumValue(
     item.authorization,
     `${path}.authorization`,
@@ -5066,6 +5080,7 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     epoch: positiveWireId(item.epoch, `${path}.epoch`),
     kind,
     projectEntry,
+    projectPinned,
     displayName: stringValue(item.displayName, `${path}.displayName`),
     canonicalRoot: stringValue(item.canonicalRoot, `${path}.canonicalRoot`),
     redacted: booleanValue(item.redacted, `${path}.redacted`),
@@ -6122,6 +6137,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "workspaceId",
     "projectId",
     "archived",
+    "pinned",
     "lifecycle",
     "deletionStatus",
     "historyReadOnly",
@@ -6164,6 +6180,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
         : positiveWireId(item.projectId, `${path}.projectId`),
     workspaceId: positiveWireId(item.workspaceId, `${path}.workspaceId`),
     archived: booleanValue(item.archived, `${path}.archived`),
+    pinned: booleanValue(item.pinned, `${path}.pinned`),
     lifecycle: enumValue(item.lifecycle, `${path}.lifecycle`, taskLifecycles),
     deletionStatus: enumValue(item.deletionStatus, `${path}.deletionStatus`, [
       "idle",
@@ -8397,6 +8414,29 @@ export function decodeWorkspaceRemovalResult(
   return { accepted, workspaceId, reason };
 }
 
+export function decodeProjectPinResult(
+  value: unknown,
+  expectedIdentity: string,
+): ProjectPinResult {
+  const item = object(value, "$", ["accepted", "workspaceId", "reason"]);
+  const accepted = booleanValue(item.accepted, "$.accepted");
+  const workspaceId = positiveWireId(item.workspaceId, "$.workspaceId");
+  if (workspaceId !== expectedIdentity)
+    fail("$.workspaceId", "response identity mismatch");
+  const reason =
+    item.reason === null
+      ? null
+      : enumValue(item.reason, "$.reason", [
+          "workspace_unavailable",
+          "workspace_changed",
+          "workspace_removing",
+          "capacity_reached",
+        ] as const);
+  if (accepted !== (reason === null))
+    fail("$", "accepted and reason must agree");
+  return { accepted, workspaceId, reason };
+}
+
 export function decodeCatalogRefreshResult<
   Identity extends "workspaceId" | "taskId",
 >(
@@ -8971,6 +9011,36 @@ export function decodeSendInputResult(
   if (item.reason !== null)
     fail(path, "accepted input cannot have a refusal reason");
   return { taskId, operationId, outcome, reason: null };
+}
+
+export function decodeTaskPinnedResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskPinnedResult {
+  const item = object(value, "$", ["applied", "taskId", "pinned", "reason"]);
+  const applied = booleanValue(item.applied, "$.applied");
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (applied) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return {
+      applied,
+      taskId,
+      pinned: booleanValue(item.pinned, "$.pinned"),
+      reason: null,
+    };
+  }
+  if (item.pinned !== null) fail("$.pinned", "expected null");
+  return {
+    applied,
+    taskId,
+    pinned: null,
+    reason: enumValue(item.reason, "$.reason", [
+      "task_missing",
+      "task_unavailable",
+      "shutting_down",
+    ] as const),
+  };
 }
 
 export function decodeTaskProjectResult(

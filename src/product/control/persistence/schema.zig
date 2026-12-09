@@ -23,7 +23,8 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
     .{ .version = 19, .name = "live_profile_run", .sql = @embedFile("migrations/0019_live_profile_run.sql") },
     .{ .version = 20, .name = "run_budget_causes", .sql = @embedFile("migrations/0020_run_budget_causes.sql") },
-    .{ .version = 21, .name = "task_saved_session", .sql = @embedFile("migrations/0021_task_saved_session.sql") },
+    .{ .version = 21, .name = "task_project_pinning", .sql = @embedFile("migrations/0021_task_project_pinning.sql") },
+    .{ .version = 22, .name = "task_saved_session", .sql = @embedFile("migrations/0022_task_saved_session.sql") },
 };
 
 pub const codec = @import("codec.zig");

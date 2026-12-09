@@ -256,8 +256,8 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     try writeActionBlocker(writer, "deleteBlocker", delete_blocker);
     writer.writeAll(",\"projectId\":") catch return error.SnapshotTooLarge;
     if (task.durable.project_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
-        task.durable.workspace_id, task.durable.archived, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
+    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"pinned\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
+        task.durable.workspace_id, task.durable.archived, task.durable.pinned, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
     }) catch return error.SnapshotTooLarge;
     if (task_policy.currentRunProjection(task)) |current| {
         jsonValue(writer, @tagName(current.phase)) catch return error.SnapshotTooLarge;
@@ -630,7 +630,9 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"mcpAuthority\":") catch return error.SnapshotTooLarge;
-    switch (task.runtime.mcp_authority_at_creation) {
+    // Null until this process creates the Session or a Run replaces its
+    // selection; a cold restore says nothing about MCP before its first Run.
+    if (task.runtime.mcp_authority) |authority| switch (authority) {
         .ready_with_selection => writer.writeAll(
             "{\"kind\":\"ready\",\"selection\":\"selected\"}",
         ) catch return error.SnapshotTooLarge,
@@ -640,7 +642,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         .unavailable => writer.writeAll(
             "{\"kind\":\"unavailable\",\"selection\":null}",
         ) catch return error.SnapshotTooLarge,
-    }
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"skillCatalog\":") catch return error.SnapshotTooLarge;
     try input.catalog.write(writer, catalogProjection(task));
     writer.print(",\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"continuationAvailable\":{},\"continuationUnavailableReason\":", .{

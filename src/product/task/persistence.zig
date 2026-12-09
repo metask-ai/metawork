@@ -711,6 +711,7 @@ pub const WorkspaceWire = struct {
     visible: bool,
     recent_order: u64,
     project_entry: bool = false,
+    project_pinned: bool = false,
 };
 
 const LegacyWorkspaceWire = struct {
@@ -743,6 +744,7 @@ pub const TaskWire = struct {
     title: []const u8,
     title_redacted: bool,
     archived: bool,
+    pinned: bool = false,
     permission_profile: []const u8,
     permission_interaction: []const u8,
     permission_review_delegated: bool = false,
@@ -1509,6 +1511,7 @@ pub fn projectTask(
         .title = task.durable.title,
         .title_redacted = task.durable.title_redacted,
         .archived = task.durable.archived,
+        .pinned = task.durable.pinned,
         .permission_profile = @tagName(task.durable.permission_profile),
         .permission_interaction = @tagName(task.durable.permission_interaction),
         .permission_review_delegated = task.durable.permission_review_delegated,
@@ -2227,6 +2230,7 @@ pub fn restoreTask(
             .title = title,
             .title_redacted = wire.title_redacted,
             .archived = wire.archived,
+            .pinned = wire.pinned,
             .runs = runs,
             .compacts = compacts,
             .next_run_generation = wire.next_run_generation,
@@ -3962,6 +3966,7 @@ fn validate(state: *const StateWire, limits: Limits) !void {
             !validText(workspace.display_name, limits.max_workspace_bytes, false))
             return error.Invalid;
         if (workspace.project_entry and (!workspace.visible or !std.mem.eql(u8, workspace.kind, "manual"))) return error.Invalid;
+        if (workspace.project_pinned and !workspace.project_entry) return error.Invalid;
         for (state.workspaces[0..index]) |previous|
             if (previous.id == workspace.id or
                 std.mem.eql(u8, previous.canonical_root, workspace.canonical_root))
@@ -4753,6 +4758,61 @@ test "task store preserves history bound to an older Workspace epoch" {
     defer parsed.deinit();
     try std.testing.expectEqual(@as(u64, 2), parsed.value.workspaces[0].epoch);
     try std.testing.expectEqual(@as(u64, 1), parsed.value.tasks[0].workspace_epoch);
+}
+
+test "framed imports arrive unpinned and a project pin needs its entry" {
+    var workspaces = [_]WorkspaceWire{.{
+        .id = 1,
+        .epoch = 1,
+        .kind = "manual",
+        .canonical_root = "/tmp/repo",
+        .display_name = "repo",
+        .visible = true,
+        .recent_order = 1,
+        .project_entry = true,
+    }};
+    var tasks = [_]TaskWire{.{
+        .id = 1,
+        .recent_order = 1,
+        .project_id = 1,
+        .workspace_id = 1,
+        .workspace_epoch = 1,
+        .workspace_root = "/tmp/repo",
+        .title = "task",
+        .title_redacted = false,
+        .archived = false,
+        .permission_profile = "approval_required",
+        .permission_interaction = "interactive",
+        .binding = .{ .epoch = 1, .execution_generation = 1, .protocol = "openai_chat_completions", .model = "m" },
+        .next_run_generation = 0,
+        .active_operation = null,
+        .runs = &.{},
+        .compacts = &.{},
+        .ui_history = &.{},
+    }};
+    var state: StateWire = .{
+        .next_workspace_id = 2,
+        .next_workspace_recent_order = 2,
+        .next_task_id = 2,
+        .next_task_recent_order = 2,
+        .workspaces = &workspaces,
+        .tasks = &tasks,
+    };
+    var bytes: [64 * 1024]u8 = undefined;
+    const encoded = try encode(&bytes, state, testLimits());
+    var recovered = try decodeRecovering(std.testing.allocator, encoded, testLimits());
+    defer recovered.deinit();
+    try std.testing.expect(!recovered.value.tasks[0].pinned);
+    try std.testing.expect(recovered.value.workspaces[0].project_entry);
+    try std.testing.expect(!recovered.value.workspaces[0].project_pinned);
+
+    tasks[0].pinned = true;
+    workspaces[0].project_pinned = true;
+    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
+    workspaces[0].project_entry = false;
+    try std.testing.expect(validateCandidate(&state, testLimits()) != null);
+    state.workspaces[0].project_pinned = false;
+    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
 }
 
 test "damaged metadata does not block valid Task recovery" {

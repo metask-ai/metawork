@@ -448,7 +448,7 @@ test("MCP toggles a server from the list without opening details", async () => {
   );
   assert.ok(
     screen.getByText(
-      "Server disabled for new tasks. Open tasks keep their current access.",
+      "Server disabled. Tasks stop using it from their next turn.",
     ),
   );
 });
@@ -820,7 +820,7 @@ test("MCP keeps choosing tools as the final setup step", () => {
   assert.ok(within(dialog).getByRole("button", { name: "Choose tools" }));
   assert.ok(
     within(dialog).getByText(
-      "2 tools were discovered. Choose which ones new tasks may use.",
+      "2 tools were discovered. Choose which ones tasks may use.",
     ),
   );
   assert.ok(within(dialog).getByRole("heading", { name: "Tool permissions" }));
@@ -1680,7 +1680,7 @@ test("MCP tool allowlist mutation sends exact desired tools and generation", asy
 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   fireEvent.click(
-    screen.getByRole("checkbox", { name: /Allow create_issue for new tasks/ }),
+    screen.getByRole("checkbox", { name: /Allow tasks to use create_issue/ }),
   );
   await waitFor(() => assert.equal(calls.length, 1));
   assert.deepEqual(calls[0], ["7", "github-binding", ["search_repositories"]]);
@@ -1836,7 +1836,7 @@ test("MCP keeps approved enable intent separate from authentication readiness", 
   });
   assert.ok(
     confirmation.textContent.includes(
-      "this restores the previous tool access (1 selected) for new tasks",
+      "this restores the previous tool access (1 selected). Tasks can use them from their next turn.",
     ),
   );
   fireEvent.click(
@@ -2431,20 +2431,20 @@ test("MCP shows retained members after deletion and keeps disabled edits dormant
     servers: [],
   };
   const view = render(pageElement(management));
-  assert.ok(screen.getByText(/Services kept for existing tasks: 1/));
+  assert.ok(screen.getByText(/still connected for tasks in progress: 1/));
   view.rerender(
     pageElement({
       ...management,
       servers: [{ ...servers[2], taskReferenceCount: 2 }],
     }),
   );
-  assert.ok(screen.getByText("Task references: 2"));
+  assert.ok(screen.getByText("Tasks in progress: 2"));
   const row = screen.getByRole("button", { name: /Filesystem/ });
   assert.equal(row.closest("li")?.dataset.status, "disabled");
   fireEvent.click(row);
   assert.ok(
     within(screen.getByRole("dialog")).getByText(
-      /Existing tasks keep the applied configuration/,
+      /A task in progress keeps the applied configuration/,
     ),
   );
   assert.equal(
@@ -2644,7 +2644,7 @@ test("MCP explains the global connection wait during browser authorization", () 
   );
   assert.ok(
     screen.getByText(
-      "New server connections wait until authorization finishes. Existing tasks keep their current tools.",
+      "Until authorization finishes, this service is not offered to tasks. Other services are not affected.",
     ),
   );
 });

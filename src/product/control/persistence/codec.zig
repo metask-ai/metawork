@@ -656,6 +656,7 @@ fn writeWorkspace(batch: *Batch, v: wire.WorkspaceWire) !void {
         .display_name = b(v.display_name),
         .visible = boolean(v.visible),
         .project_entry = boolean(v.project_entry),
+        .project_pinned = boolean(v.project_pinned),
         .recent_order = try batch.u(v.recent_order),
     });
 }
@@ -669,6 +670,7 @@ fn readWorkspace(row: Record) !wire.WorkspaceWire {
     v.display_name = try row.b("display_name");
     v.visible = try row.boolean("visible");
     v.project_entry = try row.boolean("project_entry");
+    v.project_pinned = try row.boolean("project_pinned");
     v.recent_order = try row.u("recent_order");
     return v;
 }
@@ -691,6 +693,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .title = b(v.title),
         .title_redacted = boolean(v.title_redacted),
         .archived = boolean(v.archived),
+        .pinned = boolean(v.pinned),
         .permission_profile = t(v.permission_profile),
         .permission_interaction = t(v.permission_interaction),
         .permission_review_delegated = boolean(v.permission_review_delegated),
@@ -738,6 +741,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.title = try row.b("title");
     v.title_redacted = try row.boolean("title_redacted");
     v.archived = try row.boolean("archived");
+    v.pinned = try row.boolean("pinned");
     v.permission_profile = try row.t("permission_profile");
     v.permission_interaction = try row.t("permission_interaction");
     v.permission_review_delegated = try row.boolean("permission_review_delegated");
@@ -966,8 +970,8 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
 comptime {
     if (std.meta.fields(wire.StateWire).len != 9) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
-    if (std.meta.fields(wire.WorkspaceWire).len != 8) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 32) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 33) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error is a nullable typed JSON value read and written with its Run.
     if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");

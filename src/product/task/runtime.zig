@@ -743,7 +743,8 @@ pub const CreateCandidate = struct {
     saved_session_id: ?agent.SavedSessionId = null,
     execution: owned_task_execution.OwnedTaskExecution,
     pinned_catalog: ?product_skill.catalog.Snapshot,
-    mcp_authority: task_attachment.McpAuthorityAtCreation,
+    mcp_authority: task_attachment.McpAuthority,
+    mcp_digest: [32]u8,
 };
 
 pub const CreateWorkspaceTrust = union(enum) {
@@ -782,7 +783,9 @@ pub const CreateTaskInput = struct {
     skill_catalog: ?*agent.CatalogLease,
     granted_skill_ids: []const []const u8,
     mcp_selection: ?*const agent.McpSelection,
-    mcp_authority: task_attachment.McpAuthorityAtCreation,
+    mcp_authority: task_attachment.McpAuthority,
+    /// Membership digest of `mcp_selection`, from Product MCP.
+    mcp_digest: [32]u8,
     pinned_catalog: *?product_skill.catalog.Snapshot,
     max_workspace_bytes: usize,
     max_title_bytes: usize,
@@ -2642,6 +2645,7 @@ pub const Runtime = struct {
             .execution = execution.take(),
             .pinned_catalog = pinned,
             .mcp_authority = input.mcp_authority,
+            .mcp_digest = input.mcp_digest,
         };
         model_live = false;
         intent_live = false;
@@ -2729,7 +2733,8 @@ pub const Runtime = struct {
                 .ui_history = ui_history,
             },
             .runtime = .{
-                .mcp_authority_at_creation = owned.mcp_authority,
+                .mcp_authority = owned.mcp_authority,
+                .mcp_digest = owned.mcp_digest,
                 .attachment = .{ .attached = .{
                     .binding = owned.binding.take(),
                     .execution = owned.execution.take(),
@@ -5076,12 +5081,63 @@ pub const Runtime = struct {
         return task.durable.binding_epoch;
     }
 
+    /// Null when this process has no fact yet (a cold restore before its
+    /// first Run).
     pub fn taskMcpAuthority(
         self: *const Runtime,
         task_id: u64,
-    ) ?task_attachment.McpAuthorityAtCreation {
-        const task = self.findConst(task_id) orelse return null;
-        return task.runtime.mcp_authority_at_creation;
+    ) error{UnknownTask}!?task_attachment.McpAuthority {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        return task.runtime.mcp_authority;
+    }
+
+    pub fn taskRunInProgress(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return task.runtime.active_operation == .run;
+    }
+
+    pub const McpUpdateFacts = struct {
+        digest: ?[32]u8,
+        authority: ?task_attachment.McpAuthority,
+    };
+
+    /// What the Task's Session holds, read under the same conditions as a
+    /// Skill catalog refresh: the Task is open and has no operation.
+    pub fn mcpUpdateFacts(
+        self: *const Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+    ) CatalogRefreshError!McpUpdateFacts {
+        _ = try self.catalogRefreshFacts(task_id, expected_binding_epoch);
+        const task = self.findConst(task_id).?;
+        return .{ .digest = task.runtime.mcp_digest, .authority = task.runtime.mcp_authority };
+    }
+
+    /// Records a membership the Session already holds; no Core call.
+    pub fn noteTaskMcp(self: *Runtime, task_id: u64, digest: [32]u8, authority: task_attachment.McpAuthority) void {
+        const task = self.find(task_id) orelse return;
+        task.runtime.mcp_digest = digest;
+        task.runtime.mcp_authority = authority;
+    }
+
+    /// Replaces the idle Session's MCP selection. The digest and authority
+    /// change only once the Session has taken the replacement; a refusal
+    /// leaves both, as Core leaves the previous selection and its grants.
+    pub fn updateTaskMcp(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        selection: ?*const agent.McpSelection,
+        digest: [32]u8,
+        authority: task_attachment.McpAuthority,
+    ) (CatalogRefreshError || agent.Error || std.mem.Allocator.Error)!void {
+        _ = try self.catalogRefreshFacts(task_id, expected_binding_epoch);
+        const task = self.find(task_id).?;
+        var access = task.runtime.acquireAccess() catch return error.TaskClosing;
+        defer access.deinit();
+        try access.updateMcpSelection(selection);
+        task.runtime.mcp_digest = digest;
+        task.runtime.mcp_authority = authority;
     }
 
     pub fn taskExecutionIdentity(
@@ -5767,6 +5823,20 @@ pub const Runtime = struct {
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) MutationError!?u64 {
         return (self.findConst(task_id) orelse return error.UnknownTask).durable.project_id;
+    }
+
+    pub fn taskPinned(self: *const Runtime, task_id: u64) MutationError!bool {
+        return (self.findConst(task_id) orelse return error.UnknownTask).durable.pinned;
+    }
+
+    /// Same admission as project membership: both only organize navigation.
+    pub fn setPinned(self: *Runtime, task_id: u64, pinned: bool) MutationError!bool {
+        const task = self.find(task_id) orelse return error.UnknownTask;
+        if (task.read_only_history != null) return error.TaskReadOnly;
+        if (task.deletion == .deleting or task.runtime.close_requested) return error.TaskBusy;
+        if (task.durable.pinned == pinned) return false;
+        task.durable.pinned = pinned;
+        return true;
     }
 
     pub fn setProject(self: *Runtime, task_id: u64, project_id: ?u64) MutationError!bool {
@@ -7997,10 +8067,8 @@ pub const Runtime = struct {
         const parked = task.runtime.parked_capabilities orelse return null;
         var original = parked;
         original.skill = null;
-        original.mcp = null;
         errdefer original.release() catch {};
         if (parked.skill) |skill| original.skill = try parked.agent.cloneSkillRestoreInputs(skill);
-        if (parked.mcp) |mcp| original.mcp = try mcp.clone(self.allocator);
         return original;
     }
 
@@ -9340,6 +9408,9 @@ pub const Runtime = struct {
                     record.deinit(self.allocator);
                 }
                 if (install_candidate) {
+                    // Core restores the checkpoint's selection intersected
+                    // with the one passed in; the next Run replaces it.
+                    task.runtime.mcp_digest = null;
                     task.runtime.credential_update_failed = false;
                     task.runtime.credential_failed_generation = 0;
                     task.runtime.credential_renewal_deferred = false;
@@ -9379,7 +9450,7 @@ pub const Runtime = struct {
                         };
                         task.initial_catalog_preparation = .unavailable;
                     } else {
-                        task.runtime.mcp_authority_at_creation = .unavailable;
+                        task.runtime.mcp_authority = null;
                         task.initial_catalog_preparation = .uninitialized;
                     }
                     task.runtime.attachment = .{ .attached = .{
@@ -15042,7 +15113,6 @@ test "restore filters that could not be borrowed are not unchanged filters" {
         .original = .{
             .agent = agent.RuntimePort.testUnreachableBorrow(),
             .skill = inputs,
-            .mcp = null,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
             .permission_interaction = .interactive,

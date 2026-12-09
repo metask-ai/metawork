@@ -13,6 +13,13 @@ export const enUS = {
   "task.change_project": "Change project",
   "task.project_change_failed":
     "Could not change the project. Refresh and try again.",
+  "task.pin_failed": "Could not update the pin. Refresh and try again.",
+  "task.pin_not_confirmed":
+    "The pin change is not confirmed. Refresh to check whether it is pinned.",
+  "workspace.pin_failed":
+    "Could not update the project pin. Refresh and try again.",
+  "workspace.pin_not_confirmed":
+    "The project pin change is not confirmed. Refresh to check whether it is pinned.",
   "task.draft_preserved":
     "Your original draft was kept. You are viewing the destination project’s draft.",
   "workspace.search": "Search directories",
@@ -682,6 +689,11 @@ export const enUS = {
   "task.list": "Tasks",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
+  "task.pinned": "Pinned",
+  "task.expand_pinned": "Expand pinned",
+  "task.collapse_pinned": "Collapse pinned",
+  "workspace.pin": "Pin project",
+  "workspace.unpin": "Unpin project",
   "task.expand_recent": "Expand recent conversations",
   "task.collapse_recent": "Collapse recent conversations",
   "task.recent": "Recent",
@@ -704,7 +716,7 @@ export const enUS = {
   "skills.system_empty_title": "No system skills",
   "skills.system_empty_body": "Skills provided by the system will appear here.",
   "mcp.title": "Connectors",
-  "mcp.subtitle": "Connect external tools and choose what new tasks can use.",
+  "mcp.subtitle": "Connect external tools and choose what tasks can use.",
   "mcp.clear_search": "Clear search",
   "mcp.search_placeholder": "Search connectors and tools",
   "mcp.section.attention": "Needs attention",
@@ -721,7 +733,7 @@ export const enUS = {
   "mcp.transport.streamable_http": "Remote · HTTP",
   "mcp.access.not_allowed": "Not allowed",
   "mcp.access.restart_required": "Connecting",
-  "mcp.access.unavailable": "Unavailable to new tasks",
+  "mcp.access.unavailable": "Unavailable to tasks",
   "mcp.banner.applying.title": "Connecting to services",
   "mcp.banner.applying.body":
     "Launching connections, checking the MCP handshake, and discovering tools.",
@@ -743,7 +755,7 @@ export const enUS = {
     "The last known configuration is shown, but changes are paused until recovery completes.",
   "mcp.banner.outcome_unknown.title": "The last save result is unknown",
   "mcp.banner.outcome_unknown.body":
-    "MetaWork has hidden the unconfirmed configuration and paused connector access for new tasks until recovery is complete.",
+    "MetaWork has hidden the unconfirmed configuration and paused connector access for tasks until recovery is complete.",
   "mcp.banner.runtime_unavailable.title":
     "Connector tools are currently unavailable",
   "mcp.banner.runtime_unavailable.body":
@@ -762,15 +774,14 @@ export const enUS = {
   "mcp.detail.advanced": "Advanced settings",
   "mcp.detail.display_name": "Display name",
   "mcp.detail.diagnostic": "Needs attention",
-  "mcp.detail.tool_help":
-    "Newly discovered tools are off by default for new tasks.",
+  "mcp.detail.tool_help": "Newly discovered tools are off by default.",
   "mcp.detail.allowed_count": "Allowed {allowed}/{total}",
   "mcp.detail.no_tools": "This server has not published any usable tools.",
   "mcp.redacted": "MetaWork removed sensitive text from this catalog.",
   "mcp.desired.enabled": "Enabled",
   "mcp.desired.disabled": "Disabled",
   "mcp.existing_tasks_note":
-    "Existing tasks cannot gain newly added tools. Revoked permissions restrict future access.",
+    "Changes apply to every task from its next turn. A turn in progress keeps its current tools.",
   "mcp.add.action": "Add manually",
   "mcp.add.title": "Add a connector",
   "mcp.edit.title": "Edit connection settings",
@@ -858,7 +869,7 @@ export const enUS = {
   "mcp.install.phase.ready":
     "Installation completed. The tools discovered during installation were authorized.",
   "mcp.install.phase.no_tools":
-    "Connected. There are currently no tools available to new tasks.",
+    "Connected. There are currently no tools available to tasks.",
   "mcp.install.phase.failed": "Configuration failed.",
   "mcp.install.phase.cancelled": "Installation cancelled.",
   "mcp.install.phase.cancelling":
@@ -923,13 +934,13 @@ export const enUS = {
   "mcp.next.apply_failed.body":
     "The settings are saved. The server has not loaded.",
   "mcp.next.retry_connection.body":
-    "Retry the saved connection to update tools and new-task access.",
+    "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
   "mcp.next.invalid_catalog.body":
     "This tool catalog cannot be used. Remove the server and add it again.",
   "mcp.next.choose_tools.title": "Choose tools",
   "mcp.next.choose_tools.body":
-    "{count} tools were discovered. Choose which ones new tasks may use.",
+    "{count} tools were discovered. Choose which ones tasks may use.",
   "mcp.next.choose_tools.action": "Choose tools",
   "mcp.mutation.unchanged": "No configuration change was needed.",
   "mcp.mutation.saved": "Connector settings saved.",
@@ -939,16 +950,16 @@ export const enUS = {
     "The configuration changed elsewhere. The latest saved state was reloaded.",
   "mcp.mutation.rejected": "MetaWork could not apply this change.",
   "mcp.mutation.indeterminate":
-    "The save result is unknown. MetaWork has paused connector access for new tasks.",
+    "The save result is unknown. MetaWork has paused connector access for tasks.",
   "mcp.mutation.failed":
     "The change could not be completed. The last confirmed state is unchanged.",
   "mcp.mutation.enabled":
-    "Server enabled for new tasks. Open tasks keep their current access.",
+    "Server enabled. Tasks can use it from their next turn.",
   "mcp.mutation.disabled":
-    "Server disabled for new tasks. Open tasks keep their current access.",
+    "Server disabled. Tasks stop using it from their next turn.",
   "mcp.tool.not_discovered": "Not in current catalog",
   "mcp.tool.allowed_not_available": "Currently unavailable",
-  "mcp.tool.toggle": "Allow {name} for new tasks",
+  "mcp.tool.toggle": "Allow tasks to use {name}",
   "mcp.detail.allow_all": "Allow all {count}",
   "mcp.confirm.allow_all.title": "Allow every discovered tool?",
   "mcp.confirm.allow_all.body":
@@ -959,18 +970,18 @@ export const enUS = {
     "Credential submission is temporarily unavailable. An existing selection can be preserved.",
   "mcp.confirm.enable.title": "Enable this server?",
   "mcp.confirm.enable.body":
-    "When the connection is ready, this restores the previous tool access ({count} selected) for new tasks. Open tasks keep their current access.",
+    "When the connection is ready, this restores the previous tool access ({count} selected). Tasks can use them from their next turn.",
   "mcp.confirm.enable.action": "Enable server",
   "mcp.enablement.label": "{server} enabled",
   "mcp.enablement.connection_unavailable":
     "Connection settings are unavailable. Open details to review recovery options.",
   "mcp.enablement.approval_required":
     "Open details and finish connecting this server first.",
-  "mcp.tasks.count": "Task references: {count}",
+  "mcp.tasks.count": "Tasks in progress: {count}",
   "mcp.retained.summary":
-    "Services kept for existing tasks: {count}. They are unavailable to new tasks.",
+    "Disabled or deleted services still connected for tasks in progress: {count}. They disconnect when that turn ends.",
   "mcp.retained.disabled_body":
-    "Existing tasks keep the applied configuration. Changes apply when this service is enabled again.",
+    "A task in progress keeps the applied configuration until its turn ends. Changes apply when this service is enabled again.",
   "mcp.apply_status.pending": "Waiting to connect",
   "mcp.apply_status.rejected": "Change rejected",
   "mcp.apply_status.failed": "Change not applied",
@@ -984,10 +995,10 @@ export const enUS = {
   "mcp.banner.runtime_unknown.body":
     "Connector changes, tool refresh, and authorization are paused. Restart MetaWork to check the connection state.",
   "mcp.confirm.delete.oauth_body":
-    "Renewal stops after deletion. Existing tasks lose access when the current authorization expires.",
+    "Renewal stops after deletion. A turn in progress loses access when the current authorization expires.",
   "mcp.confirm.delete.title": "Delete this connector?",
   "mcp.confirm.delete.body":
-    "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
+    "This removes the configuration. Tasks stop using this service from their next turn; a turn in progress can use it until it ends.",
   "mcp.confirm.delete.action": "Delete connector",
   "skills.subtitle": "Keep useful ways of working close at hand.",
   "skills.import": "Import Skill",
@@ -1225,6 +1236,8 @@ export const enUS = {
   "task.signal.archived": "Archived",
   "task.actions": "Task actions",
   "task.actions_for": "Actions for “{title}”",
+  "task.pin": "Pin conversation",
+  "task.unpin": "Unpin conversation",
   "task.rename": "Rename",
   "task.rename_title": "Rename task",
   "task.rename_name": "Task name",
@@ -1734,7 +1747,7 @@ export const enUS = {
   "task.rail.label": "Conversation navigation",
   "task.rail.turn": "Turn {turn}",
   "task.rail.separator": ", ",
-  "inspector.mcp_authority": "Connectors at creation",
+  "inspector.mcp_authority": "Connectors in the latest turn",
   "inspector.mcp_selected": "Tools selected",
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
@@ -2358,6 +2371,8 @@ export const enUS = {
   "mutation.reason.missing_instruction": "The message text is empty.",
   "mutation.reason.unsupported_attachment":
     "The attachment is no longer available or valid.",
+  "mutation.reason.mcp_update_failed":
+    "Connectors could not be updated, so this turn did not start. Try again.",
   "mutation.reason.capacity_reached":
     "MetaWork is at capacity. Finish or close some work, then try again.",
   "mutation.reason.shutting_down":
@@ -2580,7 +2595,7 @@ export const enUS = {
     "Authorization will be recovered before this connection is retried automatically.",
   "mcp.banner.authorization.title": "Authorization in progress",
   "mcp.banner.authorization.body":
-    "New server connections wait until authorization finishes. Existing tasks keep their current tools.",
+    "Until authorization finishes, this service is not offered to tasks. Other services are not affected.",
   "mcp.authorization.busy": "Another OAuth authorization is in progress.",
   "mcp.authorization.started": "OAuth authorization started.",
   "mcp.authorization.rejected": "OAuth authorization could not start.",

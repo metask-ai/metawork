@@ -76,6 +76,7 @@ export function taskSummary(task) {
   const { archiveBlocker, deleteBlocker } = taskActionBlockers(task);
   summary.archiveBlocker = archiveBlocker;
   summary.deleteBlocker = deleteBlocker;
+  summary.pinned = task.pinned === true;
   summary.historyReadOnly =
     task.continuationUnavailableReason === "history_read_only";
   summary.activeCompactPhase =
@@ -181,7 +182,10 @@ export function productViewFixture(
           excerpt: run.excerpt ?? runExcerpt(run.input),
         })),
         task: {
-          ...selected,
+          // A pin is a Task index fact; the page does not publish it.
+          ...Object.fromEntries(
+            Object.entries(selected).filter(([key]) => key !== "pinned"),
+          ),
           compactBlocker: deriveTaskActions
             ? taskActionBlockers(selected).compactBlocker
             : selected.compactBlocker,

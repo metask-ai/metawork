@@ -11168,7 +11168,7 @@ for (const initiallyOpen of [false, true]) {
     ctx.mock.timers.reset();
     await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
     await userEvent.setup({ document }).keyboard("{Escape}");
-    await waitFor(() => assert.equal(document.activeElement, reply));
+    await waitFor(() => assert.ok(document.activeElement === reply));
     assert.equal(screen.queryByRole("dialog"), null);
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(original.options.signal.aborted, true);
@@ -11207,12 +11207,15 @@ test("reply image slow double click after reflow leaves the panel open and reads
   assert.equal(panel.dataset.rightPanelOpen, "true");
   assert.equal(requests().length, 1);
   click(2, reply.closest(".reply-media"));
-  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
   assert.equal(requests().length, 2);
   assert.deepEqual(requests()[0].target, requests()[1].target);
   ctx.mock.timers.reset();
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
   await userEvent.setup({ document }).keyboard("{Escape}");
-  await waitFor(() => assert.equal(document.activeElement, reply));
+  // A focus check that misses is retried. Comparing the nodes in assert
+  // would format both whole DOM and React trees on every miss.
+  await waitFor(() => assert.ok(document.activeElement === reply));
   assert.equal(requests()[0].options.signal.aborted, false);
   assert.equal(requests()[1].options.signal.aborted, true);
   assert.equal(panel.dataset.rightPanelOpen, "true");

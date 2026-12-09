@@ -226,6 +226,10 @@ pub const Access = struct {
         return self.get().skillPolicyMatches(lease, policy);
     }
 
+    pub fn updateMcpSelection(self: *Access, selection: ?*const agent.McpSelection) !void {
+        return self.get().updateMcpSelection(selection);
+    }
+
     pub fn captureRestoreInputs(self: *Access) !agent.SessionRestoreInputs {
         return self.get().captureRestoreInputs();
     }

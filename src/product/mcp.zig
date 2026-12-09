@@ -13,6 +13,9 @@ pub const Runtime = runtime_module.Runtime;
 pub const InstallationObservation = Runtime.InstallationObservation;
 pub const InstallationRetryCandidate = Runtime.InstallationRetryCandidate;
 pub const NewTaskAdmission = runtime_module.NewTaskAdmission;
+pub const TaskTarget = runtime_module.Runtime.TaskTarget;
+/// The membership digest of no MCP tool.
+pub const emptyMembershipDigest = runtime_module.emptyMembershipDigest;
 pub const Startup = runtime_module.Startup;
 pub const Error = runtime_module.Error;
 pub const Capabilities = runtime_module.Capabilities;

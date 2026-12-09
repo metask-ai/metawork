@@ -550,6 +550,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
+            .{ .name = commands.set_project_pinned, .function = setProjectPinned },
             .{ .name = commands.open_workspace, .function = openWorkspaceDirectory },
             .{ .name = commands.reset_automatic_workspace_root, .function = resetAutomaticWorkspaceRoot },
             .{ .name = commands.retry_automatic_workspace_root, .function = retryAutomaticWorkspaceRoot },
@@ -624,6 +625,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.respond_ui, .function = respondUi },
             .{ .name = commands.rename_task, .function = renameTask },
             .{ .name = commands.set_task_project, .function = setTaskProject },
+            .{ .name = commands.set_task_pinned, .function = setTaskPinned },
             .{ .name = commands.archive_task, .function = archiveTask },
             .{ .name = commands.mark_task_completion_seen, .function = markTaskCompletionSeen },
             .{ .name = commands.delete_task, .function = deleteTask },
@@ -4075,6 +4077,31 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
     }
 
+    fn setProjectPinned(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WorkspaceProjectPin, invocation.request.payload);
+        defer parsed.deinit();
+        const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
+        const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
+        if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
+        const workbench = try self.requireProductControl();
+        workbench.setProjectPinnedAtEpoch(workspace_id, expected_epoch, parsed.value.pinned) catch |err| {
+            const reason: []const u8 = switch (err) {
+                error.UnknownWorkspace => "workspace_unavailable",
+                error.WorkspaceEpochMismatch => "workspace_changed",
+                error.WorkspaceRemovalInProgress => "workspace_removing",
+                error.ProjectionCapacity => "capacity_reached",
+                else => return err,
+            };
+            return std.fmt.bufPrint(output, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"{s}\"}}", .{ workspace_id, reason });
+        };
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
+    }
+
     fn removeWorkspace(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -6187,6 +6214,29 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"applied\":true,\"taskId\":\"{d}\",\"projectId\":{s},\"reason\":null}}", .{ task_id, project });
     }
 
+    fn setTaskPinned(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskSetPinned, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const control = try self.requireProductControl();
+        control.setTaskPinned(task_id, parsed.value.pinned) catch |err| {
+            const reason: []const u8 = switch (err) {
+                error.UnknownTask => "task_missing",
+                error.ExecutorShuttingDown => "shutting_down",
+                error.TaskReadOnly, error.TaskBusy, error.TaskClosing => "task_unavailable",
+                else => return err,
+            };
+            return std.fmt.bufPrint(output, "{{\"applied\":false,\"taskId\":\"{d}\",\"pinned\":null,\"reason\":\"{s}\"}}", .{ task_id, reason });
+        };
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"applied\":true,\"taskId\":\"{d}\",\"pinned\":{},\"reason\":null}}", .{ task_id, try control.taskPinned(task_id) });
+    }
+
     fn renameTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -6717,6 +6767,7 @@ fn taskRunRejection(err: anyerror) ?[]const u8 {
         error.InvalidSkillArguments => "invalid_skill_arguments",
         error.MissingInstruction => "missing_instruction",
         error.UnsupportedType => "unsupported_attachment",
+        error.McpSelectionUpdateFailed => "mcp_update_failed",
         error.RunCapacity, error.QueueFull, error.ProjectionCapacity => "capacity_reached",
         error.ExecutorShuttingDown => "shutting_down",
         else => null,
@@ -6958,7 +7009,7 @@ fn encodeTaskCreateResult(
     accepted: bool,
     task_id: ?u64,
     binding_epoch: ?u64,
-    mcp_authority: ?product_control.TaskMcpAuthorityAtCreation,
+    mcp_authority: ?product_control.TaskMcpAuthority,
     reason: ?[]const u8,
     blocking_task_id: ?u64,
     project_id: ?u64,
@@ -11462,6 +11513,111 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try tmp.dir.deleteTree(std.testing.io, "project");
     const missing = "{\"id\":\"remove\",\"command\":\"metawork.workspaces.remove\",\"payload\":{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"3\"}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(missing, source, &output), accepted) != null);
+}
+
+test "Task and project pin Bridge receipts follow the Product owner" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"pin\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+    const epoch = control.workspace.facts(workspace_id).?.epoch;
+    try std.testing.expect(control.workspace.facts(workspace_id).?.project_entry);
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+
+    const pin_task = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"pinned\":true}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), "handler_failed"));
+    _ = Host.dispatch(native, source, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+    try std.testing.expect(Host.contains(Host.dispatch(native, .{ .origin = "zero://app", .window_id = 4 }, &output, commands.set_task_pinned, pin_task), "handler_failed"));
+    for ([_][]const u8{
+        "{\"taskId\":\"0\",\"pinned\":true}",
+        "{\"taskId\":\"1\",\"pinned\":\"true\"}",
+        "{\"taskId\":\"1\",\"pinned\":true,\"recentOrder\":\"9\"}",
+        "{\"taskId\":\"1\"}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, invalid), "handler_failed"));
+    try std.testing.expect(!try control.taskPinned(task_id));
+    const recent_order = control.testTask(task_id).?.durable.recent_order;
+    const pinned_receipt = try std.fmt.allocPrint(std.testing.allocator, "{{\"applied\":true,\"taskId\":\"{d}\",\"pinned\":true,\"reason\":null}}", .{task_id});
+    defer std.testing.allocator.free(pinned_receipt);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), pinned_receipt));
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), pinned_receipt));
+    try std.testing.expect(try control.taskPinned(task_id));
+    try std.testing.expectEqual(recent_order, control.testTask(task_id).?.durable.recent_order);
+    try std.testing.expect(Host.contains(
+        Host.dispatch(native, source, &output, commands.set_task_pinned, "{\"taskId\":\"99\",\"pinned\":false}"),
+        "{\"applied\":false,\"taskId\":\"99\",\"pinned\":null,\"reason\":\"task_missing\"}",
+    ));
+
+    const pin_project = try std.fmt.bufPrint(&buffer, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true}}", .{ workspace_id, epoch });
+    const stale_project = try std.fmt.allocPrint(std.testing.allocator, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true}}", .{ workspace_id, epoch + 1 });
+    defer std.testing.allocator.free(stale_project);
+    const extra_project = try std.fmt.allocPrint(std.testing.allocator, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true,\"path\":\"/outside\"}}", .{ workspace_id, epoch });
+    defer std.testing.allocator.free(extra_project);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, extra_project), "handler_failed"));
+    const changed = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"workspace_changed\"}}", .{workspace_id});
+    defer std.testing.allocator.free(changed);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, stale_project), changed));
+    try std.testing.expect(!control.workspace.facts(workspace_id).?.project_pinned);
+    const accepted = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
+    defer std.testing.allocator.free(accepted);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, pin_project), accepted));
+    try std.testing.expect(control.workspace.facts(workspace_id).?.project_pinned);
+
+    // Without its project entry a project cannot be pinned.
+    try control.removeProjectAtEpoch(workspace_id, epoch);
+    const unavailable = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"workspace_unavailable\"}}", .{workspace_id});
+    defer std.testing.allocator.free(unavailable);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, pin_project), unavailable));
+    try std.testing.expect(try control.taskPinned(task_id));
 }
 
 test "add debt stock exceeds a message and saturation preserves existing associations" {
