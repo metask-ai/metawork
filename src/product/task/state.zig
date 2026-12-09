@@ -1595,6 +1595,9 @@ pub const DurableTaskRecord = struct {
     title: []u8,
     title_redacted: bool = false,
     archived: bool = false,
+    /// The user pinned this Task. Kept while archived; navigation decides
+    /// where an archived Task shows, not this fact.
+    pinned: bool = false,
     runs: []?RunRecord,
     compacts: []?CompactRecord,
     /// The highest `compact_boundary` this Task has observed, read with the

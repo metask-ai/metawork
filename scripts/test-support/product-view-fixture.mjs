@@ -76,6 +76,7 @@ export function taskSummary(task) {
   const { archiveBlocker, deleteBlocker } = taskActionBlockers(task);
   summary.archiveBlocker = archiveBlocker;
   summary.deleteBlocker = deleteBlocker;
+  summary.pinned = task.pinned === true;
   summary.historyReadOnly =
     task.continuationUnavailableReason === "history_read_only";
   summary.activeCompactPhase =

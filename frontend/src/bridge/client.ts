@@ -24,6 +24,7 @@ import {
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
+  decodeTaskPinnedResult,
   decodeTaskProjectResult,
 } from "./decode-contracts.ts";
 import {
@@ -90,6 +91,7 @@ import {
   decodeInboxPeople,
   decodeExecutionCommandResult,
   decodeCatalogRefreshResult,
+  decodeProjectPinResult,
   decodeWorkspaceRemovalResult,
   decodeSkillCatalogRefreshResult,
   decodeHostSignalEvent,
@@ -827,6 +829,12 @@ export class BridgeClient {
       await this.bridge().invoke(commands.addProject, {}),
     );
   }
+  async setTaskPinned(taskId: string, pinned: boolean) {
+    return decodeTaskPinnedResult(
+      await this.invoke(commands.setTaskPinned, { taskId, pinned }),
+      taskId,
+    );
+  }
   async setTaskProject(taskId: string, projectId: string | null) {
     return decodeTaskProjectResult(
       await this.invoke(commands.setTaskProject, { taskId, projectId }),
@@ -855,6 +863,20 @@ export class BridgeClient {
       await this.invoke(commands.removeProject, {
         workspaceId,
         expectedWorkspaceEpoch,
+      }),
+      workspaceId,
+    );
+  }
+  async setProjectPinned(
+    workspaceId: string,
+    expectedWorkspaceEpoch: string,
+    pinned: boolean,
+  ) {
+    return decodeProjectPinResult(
+      await this.invoke(commands.setProjectPinned, {
+        workspaceId,
+        expectedWorkspaceEpoch,
+        pinned,
       }),
       workspaceId,
     );
