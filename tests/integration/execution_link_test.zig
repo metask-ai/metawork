@@ -1595,6 +1595,7 @@ const RecordingTransport = struct {
     opens: u32 = 0,
     closes: u32 = 0,
     notified: u32 = 0,
+    lost: u32 = 0,
     saw_cancellation: bool = false,
     destroyed: bool = false,
     messages: std.ArrayList([]u8) = .empty,
@@ -1607,6 +1608,7 @@ const RecordingTransport = struct {
             .tool_request_fn = request,
             .notify_fn = notify,
             .close_fn = close,
+            .connection_lost = .{ .context = self, .notify_fn = connectionLost },
         }, destroy);
     }
 
@@ -1656,6 +1658,13 @@ const RecordingTransport = struct {
         defer self.mutex.unlock(io);
         if (std.mem.eql(u8, bytes, "notified")) self.notified += 1;
         return null;
+    }
+
+    fn connectionLost(context: *anyopaque) void {
+        const self: *RecordingTransport = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.lost += 1;
     }
 
     fn close(context: *anyopaque) void {
@@ -1717,6 +1726,9 @@ test "an MCP server's transport stays in the UI half, and the execution process 
         try std.testing.expectEqual(@as(u32, 1), recorder.opens);
         try std.testing.expectEqual(@as(u32, 1), recorder.closes);
         try std.testing.expectEqual(@as(u32, 1), recorder.notified);
+        // The execution half's lost connection reaches this half's transport
+        // through `mcp_connection_lost`.
+        try std.testing.expectEqual(@as(u32, 1), recorder.lost);
         try std.testing.expect(recorder.saw_cancellation);
 
         // A new process is given the same servers, through the same
@@ -1735,6 +1747,7 @@ test "an MCP server's transport stays in the UI half, and the execution process 
         try recorder.expectMessages(&(exercised ++ exercised));
         try std.testing.expectEqual(@as(u32, 2), recorder.opens);
         try std.testing.expectEqual(@as(u32, 2), recorder.closes);
+        try std.testing.expectEqual(@as(u32, 2), recorder.lost);
         // Still applied, so still held.
         try std.testing.expect(!recorder.destroyed);
     }
