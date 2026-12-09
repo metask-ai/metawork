@@ -8975,10 +8975,15 @@ test "Product Control cancel of a completed Run is an idempotent no-op" {
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
     // Terminal publication precedes automatic-title completion and lease release.
     // Observe quiescence before attributing any revision change to cancellation.
+    // The worker releases its leases last and then wakes Control, which
+    // publishes the release on its next lifecycle pass. Seen here only after
+    // the last drain, that pass would be the one inside `cancel`, and its
+    // revision not the cancellation's: the release is seen before a drain.
     const task = workbench.testTask(task_id).?;
     for (0..5000) |_| {
+        const released = !task.runtime.worker_leases.hasLive();
         try workbench.drainAgentEvents();
-        if (!task.runtime.worker_leases.hasLive() and
+        if (released and
             (task.durable.runs[0].?.execution == null or task.durable.runs[0].?.execution.?.automatic_title.state.load(.acquire) == .settled)) break;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.RunDidNotSettle;
