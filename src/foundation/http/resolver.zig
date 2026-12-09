@@ -2,6 +2,7 @@
 //! resolver thread, including the Io used by std lookup, belongs to it or
 //! to the process. No Engine allocator, task stack or application Io escapes.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Host = Io.net.HostName;
 const Address = Io.net.IpAddress;
@@ -47,6 +48,7 @@ pub const Query = struct {
     result: Addresses = .{},
 
     pub fn subscribe(host: Host, lane: usize, limit: usize, lookup: Lookup) error{ DnsFailed, OutOfMemory }!*Query {
+        if (host.bytes.len == 0 or host.bytes.len > Host.max_len) return error.DnsFailed;
         const io = threaded.io();
         lock.lockUncancelable(io);
         defer lock.unlock(io);
@@ -69,13 +71,11 @@ pub const Query = struct {
         q.* = .{ .name = undefined, .len = host.bytes.len, .lane = lane, .lookup = lookup, .queue = .init(&q.buffer) };
         @memcpy(q.name[0..q.len], host.bytes);
         if (!draining) {
-            const drain_thread = std.Thread.spawn(.{ .stack_size = stack_size }, drainOverflow, .{}) catch return error.DnsFailed;
-            drain_thread.detach();
+            try spawnNative(drainWorker, null);
             draining = true;
         }
-        const worker = std.Thread.spawn(.{ .stack_size = stack_size }, run, .{q}) catch return error.DnsFailed;
+        try spawnNative(lookupWorker, q);
         pending.append(&q.node);
-        worker.detach();
         return q;
     }
 
@@ -124,10 +124,38 @@ pub const Query = struct {
     }
 };
 
+const Win = struct {
+    const Entry = *const fn (?*anyopaque) callconv(.winapi) u32;
+    extern "kernel32" fn CreateThread(?*anyopaque, usize, Entry, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?std.os.windows.HANDLE;
+};
+
+fn spawnNative(comptime function: fn (?*Query) void, query: ?*Query) error{DnsFailed}!void {
+    if (builtin.os.tag == .windows) {
+        // Thread.spawn in Zig 0.16 passes the initial commit to NtCreateThreadEx
+        // and inherits the image's reservation. Bound the reservation itself.
+        const Wrapper = struct {
+            fn start(raw: ?*anyopaque) callconv(.winapi) u32 {
+                function(@ptrCast(@alignCast(raw)));
+                return 0;
+            }
+        };
+        const stack_size_param_is_a_reservation = 0x00010000;
+        const handle = Win.CreateThread(null, stack_size, Wrapper.start, query, stack_size_param_is_a_reservation, null) orelse return error.DnsFailed;
+        std.os.windows.CloseHandle(handle);
+    } else {
+        const thread = std.Thread.spawn(.{ .stack_size = stack_size }, function, .{query}) catch return error.DnsFailed;
+        thread.detach();
+    }
+}
+
+fn lookupWorker(query: ?*Query) void {
+    query.?.run();
+}
+
 // One helper for all producers. Normal answers fit in the queue and the
 // producer publishes them immediately. Overflow must be drained even after
 // every subscriber has left, or a completed lookup could keep its slot forever.
-fn drainOverflow() void {
+fn drainWorker(_: ?*Query) void {
     const io = threaded.io();
     while (true) {
         lock.lockUncancelable(io);
@@ -198,7 +226,26 @@ test "system resolver returns on the configured native stack" {
     // Exercise the OS branch, including DnsQueryEx on Windows (localhost is
     // handled by std itself there). Either an address or a negative answer is
     // valid. The worker itself must return, not merely the subscriber.
-    const query = try Query.subscribe(.{ .bytes = "metawork-resolver-stack-check.invalid." }, 0, 1, systemLookup);
+    const Probe = struct {
+        extern "c" fn pthread_get_stacksize_np(std.c.pthread_t) usize;
+        extern "kernel32" fn GetCurrentThreadStackLimits(*usize, *usize) callconv(.winapi) void;
+        var measured: usize = 0;
+
+        fn lookup(ctx: ?*anyopaque, host: Host, q: *Queue, options: Host.LookupOptions) Host.LookupError!void {
+            switch (builtin.os.tag) {
+                .macos => measured = pthread_get_stacksize_np(std.c.pthread_self()),
+                .windows => {
+                    var low: usize = undefined;
+                    var high: usize = undefined;
+                    GetCurrentThreadStackLimits(&low, &high);
+                    measured = high - low;
+                },
+                else => {},
+            }
+            return systemLookup(ctx, host, q, options);
+        }
+    };
+    const query = try Query.subscribe(.{ .bytes = "metawork-resolver-stack-check.invalid." }, 0, 1, Probe.lookup);
     defer query.release();
     const io = std.testing.io;
     const end: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(30), .clock = .boot });
@@ -207,4 +254,12 @@ test "system resolver returns on the configured native stack" {
         else => return err,
     };
     try std.testing.expect(query.done.isSet());
+    if (builtin.os.tag == .macos or builtin.os.tag == .windows) {
+        std.debug.print("DNS stack on {s}: requested {d}, reported {d} bytes ({s})\n", .{
+            @tagName(builtin.os.tag),                                                  stack_size, Probe.measured,
+            if (builtin.os.tag == .macos) "getaddrinfo" else "synchronous DnsQueryEx",
+        });
+        // pthread can include padding to the next native page boundary.
+        try std.testing.expect(Probe.measured >= stack_size and Probe.measured <= stack_size + std.heap.pageSize());
+    }
 }
