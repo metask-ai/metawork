@@ -635,15 +635,16 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
-        // A user refresh starts automatic reconnection over, and proves it.
-        const proof = self.nextRefreshGeneration();
+        // A user refresh starts automatic reconnection over.
         for (self.state.connection_losses.items) |*loss| {
+            if (loss.exhausted) self.markChanged();
             loss.attempts = 0;
-            loss.stopped = false;
+            loss.exhausted = false;
             loss.next_attempt_ms = null;
-            loss.proof_generation = proof;
         }
-        return self.queueRefresh(.user, invalidate_admission, true);
+        const queued = try self.queueRefresh(.user, invalidate_admission, true);
+        _ = self.driveConnectionRecovery();
+        return queued;
     }
 
     /// AgentCore retired `server_id`'s connection: its tools fail until a
@@ -659,7 +660,7 @@ pub const Runtime = struct {
     pub fn observeConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
         if (self.shutting_down) return false;
         if (!self.memberLoaded(server_id, &source)) return false;
-        const proof = self.nextRefreshGeneration();
+        const reported_after = self.nextRefreshGeneration();
         const losses = &self.state.connection_losses;
         const existing = for (losses.items) |*loss| {
             if (std.mem.eql(u8, loss.server_id, server_id)) break loss;
@@ -667,11 +668,11 @@ pub const Runtime = struct {
         if (existing) |loss| {
             if (std.mem.eql(u8, &loss.source, &source)) return false;
             // Another source of the same id is another member's loss.
-            loss.* = .{ .server_id = loss.server_id, .source = source, .proof_generation = proof, .stopped = self.state.refresh_paused };
+            loss.* = .{ .server_id = loss.server_id, .source = source, .reported_after = reported_after };
         } else {
             try losses.ensureUnusedCapacity(self.allocator, 1);
             const owned = try self.allocator.dupe(u8, server_id);
-            losses.appendAssumeCapacity(.{ .server_id = owned, .source = source, .proof_generation = proof, .stopped = self.state.refresh_paused });
+            losses.appendAssumeCapacity(.{ .server_id = owned, .source = source, .reported_after = reported_after });
         }
         if (self.ports.log_sink) |sink| sink.record(.warn, .@"mcp.connection_lost", .{
             .mcp_server_id = log.OpaqueId.mcpServer(server_id),
@@ -700,52 +701,67 @@ pub const Runtime = struct {
         return self.state.refresh_request_generation +| 1;
     }
 
-    /// Queues the refresh that can prove a waiting loss recovered. A
-    /// running refresh may have opened its connections before the loss, so
-    /// its completion drives again. Returns whether a refresh was queued.
+    /// The refresh running, or else the one queued to start.
+    fn comingRefreshGeneration(self: *const Runtime) ?u64 {
+        if (self.refresh_job) |job| return job.request_generation;
+        if (self.state.refresh_pending != null) return self.state.refresh_request_generation;
+        return null;
+    }
+
+    /// Gives each loss due for an attempt a refresh that opens its
+    /// connections after the loss: one already coming, or a new one. A
+    /// running refresh that started before the loss cannot stand in for an
+    /// attempt; its completion drives again. A paused catalog refreshes
+    /// nothing, so the losses wait and carry on once a refresh or an apply
+    /// lifts the pause. Returns whether a refresh was queued.
     fn driveConnectionRecovery(self: *Runtime) bool {
         if (self.shutting_down or self.state.connection_losses.items.len == 0) return false;
-        if (self.state.refresh_paused) {
-            self.stopConnectionRecovery();
-            return false;
-        }
+        if (self.state.refresh_paused) return false;
         const now_ms = self.ports.timer.now();
-        const coming: ?u64 = if (self.refresh_job) |job|
-            job.request_generation
-        else if (self.state.refresh_pending != null)
-            self.state.refresh_request_generation
-        else
-            null;
+        const coming = self.comingRefreshGeneration();
         var needs_refresh = false;
         for (self.state.connection_losses.items) |*loss| {
-            if (loss.stopped) continue;
+            if (loss.exhausted) continue;
+            if (loss.recovery_generation) |generation| {
+                if (coming == generation) continue;
+                // Its refresh will not run: an apply or a pause dropped it,
+                // or shutdown cancelled it. That is no attempt.
+                loss.recovery_generation = null;
+            }
             if (loss.next_attempt_ms) |due| {
                 const now = now_ms orelse continue;
                 if (now < due) continue;
                 loss.next_attempt_ms = null;
-                loss.proof_generation = self.nextRefreshGeneration();
             }
-            if (coming) |generation| if (generation >= loss.proof_generation) continue;
+            if (coming) |generation| if (generation >= loss.reported_after) {
+                loss.recovery_generation = generation;
+                continue;
+            };
             needs_refresh = true;
         }
         if (!needs_refresh or self.refresh_job != null) return false;
-        return self.queueRefresh(.connection_lost, false, false) catch false;
+        _ = self.queueRefresh(.connection_lost, false, false) catch return false;
+        const queued = self.comingRefreshGeneration() orelse return false;
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.exhausted or loss.recovery_generation != null or loss.next_attempt_ms != null) continue;
+            if (queued >= loss.reported_after) loss.recovery_generation = queued;
+        }
+        return true;
     }
 
-    /// Settles the losses a completed refresh can prove: a ready server is
-    /// reconnected; otherwise the next attempt waits, and after the last one
-    /// automatic reconnection stops.
+    /// Settles what a completed refresh shows. Any refresh that opened its
+    /// connections after a loss and finds the server ready ends the loss,
+    /// whatever started the refresh and whatever the loss was doing. Only
+    /// the end of the loss's own attempt without the server ready counts:
+    /// the next attempt waits, and after the last one automatic reconnection
+    /// stops. A refresh the catalog made for its own reasons costs nothing.
     fn settleConnectionLosses(self: *Runtime, generation: u64, activation: ?*const agent.McpActivation) void {
         const now_ms = self.ports.timer.now();
         const losses = &self.state.connection_losses;
         var index: usize = 0;
         while (index < losses.items.len) {
             const loss = &losses.items[index];
-            if (loss.stopped or loss.next_attempt_ms != null or loss.proof_generation > generation) {
-                index += 1;
-                continue;
-            }
-            const ready = if (activation) |current| for (current.serverHealth()) |health| {
+            const ready = generation >= loss.reported_after and if (activation) |current| for (current.serverHealth()) |health| {
                 if (std.mem.eql(u8, health.id, loss.server_id)) break health.state == .ready;
             } else false else false;
             if (ready) {
@@ -758,33 +774,28 @@ pub const Runtime = struct {
                 self.markChanged();
                 continue;
             }
-            loss.attempts +|= 1;
-            if (loss.attempts >= ConnectionLoss.max_attempts or now_ms == null) {
-                self.stopConnectionLoss(loss);
-            } else {
-                loss.next_attempt_ms = now_ms.? +| ConnectionLoss.retry_delays_ms[loss.attempts - 1];
+            if (loss.recovery_generation == generation) {
+                loss.recovery_generation = null;
+                loss.attempts +|= 1;
+                if (loss.attempts >= ConnectionLoss.max_attempts or now_ms == null) {
+                    self.exhaustConnectionLoss(loss);
+                } else {
+                    loss.next_attempt_ms = now_ms.? +| ConnectionLoss.retry_delays_ms[loss.attempts - 1];
+                }
             }
-            self.markChanged();
             index += 1;
         }
     }
 
-    fn stopConnectionLoss(self: *Runtime, loss: *ConnectionLoss) void {
-        if (loss.stopped) return;
-        loss.stopped = true;
+    fn exhaustConnectionLoss(self: *Runtime, loss: *ConnectionLoss) void {
+        loss.exhausted = true;
         loss.next_attempt_ms = null;
+        loss.recovery_generation = null;
         if (self.ports.log_sink) |sink| sink.record(.warn, .@"mcp.connection_recovery_stopped", .{
             .mcp_server_id = log.OpaqueId.mcpServer(loss.server_id),
             .attempts = loss.attempts,
         });
-    }
-
-    fn stopConnectionRecovery(self: *Runtime) void {
-        for (self.state.connection_losses.items) |*loss| {
-            if (loss.stopped) continue;
-            self.stopConnectionLoss(loss);
-            self.markChanged();
-        }
+        self.markChanged();
     }
 
     /// A member the Runtime no longer holds, or holds at another source, has
@@ -805,9 +816,10 @@ pub const Runtime = struct {
     }
 
     fn nextConnectionRecoveryMs(self: *const Runtime) ?u64 {
+        if (self.state.refresh_paused) return null;
         var earliest: ?u64 = null;
         for (self.state.connection_losses.items) |loss| {
-            if (loss.stopped) continue;
+            if (loss.exhausted) continue;
             const due = loss.next_attempt_ms orelse continue;
             earliest = @min(earliest orelse due, due);
         }
@@ -2835,7 +2847,9 @@ pub const Runtime = struct {
     fn pauseRefresh(self: *Runtime, reason: PauseReason, origin: log.Origin) void {
         if (self.state.refresh_paused) return;
         self.state.refresh_paused = true;
-        self.stopConnectionRecovery();
+        // Lost connections wait out the pause and show reconnection stopped;
+        // they carry on, with the attempts they had, once it lifts.
+        if (self.state.connection_losses.items.len != 0) self.markChanged();
         if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.refresh_paused", .{
             .reason = reason,
             .failures = self.state.refresh_failures,
@@ -5007,11 +5021,32 @@ const ConnectionLossTest = struct {
     }
 
     fn refresh(self: *ConnectionLossTest, state: agent.mcp.catalog.ActivationServerState) !void {
+        // A fresh hour-long catalog: no TTL refresh unless a test asks.
+        try self.refreshTtl(state, std.time.ms_per_hour);
+    }
+
+    fn refreshTtl(self: *ConnectionLossTest, state: agent.mcp.catalog.ActivationServerState, ttl_ms: u64) !void {
         // Another healthy server keeps the refresh itself a success.
         const health = [_]ActivationServer{ testHealth(test_server_id, state), testHealth("mcp-other", .ready) };
-        // A fresh hour-long catalog: no TTL refresh during these tests.
-        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(ttl_ms)};
         try finishTestRefresh(&self.runtime, &self.harness, .{ .activated = try testActivation(&self.harness, &health, &catalog) });
+    }
+
+    /// The same configuration applied again, as any apply ends.
+    fn reapply(self: *ConnectionLossTest) !void {
+        const allocator = std.testing.allocator;
+        const registry = self.runtime.state.management.?.desiredRegistry().?;
+        var bytes: [8192]u8 = undefined;
+        const encoded = try configuration.encode(&bytes, registry, test_limits);
+        // The apply takes both.
+        var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        try std.testing.expect(try self.runtime.beginConfigurationApply(registry.generation));
+        try std.testing.expect(self.runtime.completeConfigurationApply(registry.generation, &preparation, &installed, null, null, false));
+    }
+
+    fn loss(self: *ConnectionLossTest) *ConnectionLoss {
+        return &self.runtime.state.connection_losses.items[0];
     }
 
     fn parsedProjection(self: *ConnectionLossTest, bytes: []u8) !std.json.Parsed(std.json.Value) {
@@ -5076,13 +5111,14 @@ test "an unreachable server is retried with backoff, then reconnection stops unt
     }
     try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
     try t.expectStatus("disconnected", "stopped");
+    // Time passing starts no further attempt.
     for (0..4) |_| {
         t.harness.now_ms += 10 * std.time.ms_per_min;
         _ = t.runtime.onRefreshTimer();
-        try std.testing.expect(t.harness.queued == null or t.runtime.state.refresh_pending != .connection_lost);
         if (t.harness.queued != null) try t.refresh(.unavailable);
     }
-    try std.testing.expect(t.runtime.state.connection_losses.items[0].stopped);
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expect(t.loss().exhausted);
     try std.testing.expect(t.records.count >= 2);
 
     // The user's refresh starts reconnection over and proves it.
@@ -5102,10 +5138,10 @@ test "reconnection refreshes that each fail their handshake stop at the attempt 
     // go on from, as an SSO page on a compatible-only endpoint does.
     try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
     var refreshes: usize = 0;
-    while (!t.runtime.state.connection_losses.items[0].stopped) : (refreshes += 1) {
+    while (!t.loss().exhausted) : (refreshes += 1) {
         if (refreshes > ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
         if (t.harness.queued == null) {
-            t.harness.now_ms = t.runtime.state.connection_losses.items[0].next_attempt_ms orelse return error.TestUnexpectedResult;
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
             try std.testing.expect(t.runtime.onRefreshTimer());
         }
         try std.testing.expect(t.harness.queued != null);
@@ -5125,6 +5161,89 @@ test "reconnection refreshes that each fail their handshake stop at the attempt 
     try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
     try std.testing.expect(t.harness.queued == null);
     try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+}
+
+test "any later refresh that finds the server ready ends an exhausted loss" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    var attempts: usize = 0;
+    while (!t.loss().exhausted) : (attempts += 1) {
+        if (attempts >= ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        try t.refresh(.unavailable);
+    }
+    try t.expectStatus("disconnected", "stopped");
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // The server comes back, and the catalog's own refresh reaches it.
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try t.expectStatus("ready", null);
+}
+
+test "a refresh the catalog makes for itself costs a waiting loss nothing and can end it" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    // The attempt fails on a catalog whose TTL runs out before the next one.
+    try t.refreshTtl(.unavailable, 2_000);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    const due = t.loss().next_attempt_ms.?;
+    try std.testing.expect(t.runtime.state.refresh_deadline_ms.? < due);
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    // Still down: the catalog's refresh is no attempt.
+    try t.refreshTtl(.unavailable, 2_000);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try t.expectStatus("disconnected", "reconnecting");
+    // Its next refresh, still before the attempt, finds the server back.
+    try std.testing.expect(t.runtime.state.refresh_deadline_ms.? < due);
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.expectStatus("ready", null);
+}
+
+test "a loss waits out a paused catalog and reconnects once an apply lifts the pause" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    t.runtime.pauseRefresh(.consecutive_failures, .unknown);
+    try t.expectStatus("disconnected", "stopped");
+    // A paused catalog starts nothing, even once the attempt falls due.
+    t.harness.now_ms = t.loss().next_attempt_ms.? + 1;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // An apply lifts the pause, and reconnection carries on with its count.
+    try t.reapply();
+    try std.testing.expect(!t.runtime.state.refresh_paused);
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try t.expectStatus("disconnected", "reconnecting");
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
 }
 
 test "a loss during a running refresh waits for a refresh that started after it" {

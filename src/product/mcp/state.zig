@@ -537,19 +537,26 @@ pub fn mcpMembershipDigest(
 pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry, connection_lost };
 
 /// AgentCore retired this member's connection after a FATAL exchange and only
-/// a catalog refresh opens a replacement. Kept until a refresh that started
-/// after the loss shows the server healthy, or the member leaves the Runtime.
+/// a catalog refresh opens a replacement. Kept until a refresh that opened its
+/// connections after the loss shows the server healthy, or the member leaves
+/// the Runtime. Until then, further reports of a lost connection belong to it.
 pub const ConnectionLoss = struct {
     server_id: []u8,
     source: [32]u8,
     /// The request generation of the first refresh that opens connections
-    /// after the loss; only a refresh at least this new can prove recovery.
-    proof_generation: u64,
-    /// Refreshes after the loss that still found the server unhealthy.
+    /// after the loss. Any refresh at least this new that shows the server
+    /// healthy ends the loss, whatever started it and whatever the loss is
+    /// doing: waiting, backing off or exhausted.
+    reported_after: u64,
+    /// The refresh standing in for this loss's next reconnection attempt,
+    /// until it ends. Only its ending without the server healthy counts.
+    recovery_generation: ?u64 = null,
+    /// Reconnection refreshes that ended without the server healthy.
     attempts: u8 = 0,
     next_attempt_ms: ?u64 = null,
-    /// Automatic reconnection gave up; a user refresh starts it again.
-    stopped: bool = false,
+    /// Every attempt failed. Only a user refresh reconnects on its own
+    /// again; any later refresh that finds the server healthy still ends it.
+    exhausted: bool = false,
 
     /// Immediately, then these waits after each failed attempt.
     pub const retry_delays_ms = [_]u64{ 5_000, 30_000, 120_000, 300_000 };

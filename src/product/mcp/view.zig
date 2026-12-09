@@ -323,7 +323,8 @@ fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_c
 fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus) []const u8 {
     if (status != .disconnected) return "null";
     const loss = mcp.connectionLoss(server.id, &mcp_configuration.runtimeDescriptorFingerprint(server)).?;
-    return if (loss.stopped) "\"stopped\"" else "\"reconnecting\"";
+    // A paused catalog refreshes nothing until a refresh or an apply lifts it.
+    return if (loss.exhausted or mcp.refresh_paused) "\"stopped\"" else "\"reconnecting\"";
 }
 
 fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?[]const u8 {
