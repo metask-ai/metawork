@@ -1295,7 +1295,7 @@ test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled ta
     [...navigation.matchAll(/\["([^"]+)", "[^"]+", "[^"]+"\]/g)].map(
       ([, route]) => route,
     ),
-    ["skills", "scheduled-tasks"],
+    ["knowledge", "skills", "scheduled-tasks"],
   );
   const plugins = readFileSync(
     join(process.cwd(), "frontend/src/app/PluginNavigation.tsx"),

@@ -9598,8 +9598,8 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
   assert.equal(
     within(navigation).getAllByRole("button").length,
     snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
-      ? 2
-      : 3,
+      ? 3
+      : 4,
   );
   assert.equal(workbench.textContent, "Workbench");
   assert.equal(

@@ -61,6 +61,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
+import { KnowledgePage } from "../features/knowledge/KnowledgePage.tsx";
 import { AppShell } from "./AppShell.tsx";
 import {
   TaskStopFeedbackController,
@@ -6001,13 +6002,15 @@ export default function App() {
       taskTitle={
         settingsOpen
           ? t("settings.title")
-          : route === "skills"
-            ? t("plugins.title")
-            : route === "mcp"
+          : route === "knowledge"
+            ? t("knowledge.title")
+            : route === "skills"
               ? t("plugins.title")
-              : route === "scheduled-tasks"
-                ? t("scheduled.title")
-                : activeTaskTitle
+              : route === "mcp"
+                ? t("plugins.title")
+                : route === "scheduled-tasks"
+                  ? t("scheduled.title")
+                  : activeTaskTitle
       }
       contextVisible={
         !settingsOpen && route === "workbench" && activeTask !== null
@@ -6211,6 +6214,7 @@ export default function App() {
             )}
             {(
               [
+                ["knowledge", "knowledge.title", "book"],
                 ["skills", "plugins.title", "skills"],
                 ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
               ] as const
@@ -6282,7 +6286,10 @@ export default function App() {
       )}
       leftPanelKind={inboxOpen ? "conversations" : "tasks"}
       left={
-        route === "skills" || route === "mcp" || route === "scheduled-tasks"
+        route === "knowledge" ||
+        route === "skills" ||
+        route === "mcp" ||
+        route === "scheduled-tasks"
           ? null
           : (dismissDrawer) => (
               <div className="sidebar-primary">
@@ -6424,7 +6431,9 @@ export default function App() {
               </div>
             )
       }
-      rightPanelOpen={rightPanelOpen && !settingsOpen && !inboxOpen}
+      rightPanelOpen={
+        rightPanelOpen && !settingsOpen && !inboxOpen && route !== "knowledge"
+      }
       rightPanelToggleRef={taskPanelToggle}
       onTaskStageExposureChange={setTaskStageExposed}
       onToggleRightPanel={toggleRightPanel}
@@ -6792,7 +6801,9 @@ export default function App() {
         ) : null
       }
     >
-      {inboxOpen ? (
+      {route === "knowledge" ? (
+        <KnowledgePage />
+      ) : inboxOpen ? (
         <InboxHandoffProvider
           client={client}
           account={snapshot.inbox.accountScope}

@@ -218,7 +218,15 @@ test("SelectionMenu portals above Settings and supports keyboard selection", asy
   assert.equal(positioner.classList.contains("z-[120]"), true);
   assert.equal(positioner.classList.contains("z-50"), false);
 
-  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+  const alpha = screen.getByRole("option", { name: /Alpha/ });
+  await waitFor(() => assert.ok(document.activeElement === alpha));
+  await user.keyboard("{ArrowDown}{ArrowDown}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement === screen.getByRole("option", { name: /Bravo/ }),
+    ),
+  );
+  await user.keyboard("{Enter}");
   assert.deepEqual(selected, ["bravo"]);
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
@@ -353,6 +361,12 @@ test("SelectionMenu labels the custom group without adding a selectable item or 
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customGroup.querySelectorAll('[role="option"]').length, 2);
   assert.equal(screen.getAllByRole("option").length, 3);
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Official model" }),
+    ),
+  );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["custom-one"]);
 });
@@ -4744,6 +4758,12 @@ test("existing conversation approval selection is Host-controlled and restores k
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
     /Stops the current run/,
   );
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: /Manual approval/ }),
+    ),
+  );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
   assert.match(trigger.textContent, /Manual approval/);
@@ -5254,4 +5274,271 @@ test("Global search distinguishes a pending work page and exposes bounded contin
   assert.equal(more, 1);
   assert.equal(first, 1);
   view.unmount();
+});
+
+test("Model picker previews declared capabilities without selecting or inventing metrics", async () => {
+  const choices = [];
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.imageInput = true;
+  metadata.capabilities.textInput = true;
+  metadata.maxInputTokens = "128000";
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", group: "custom", metadata },
+    ],
+    onSelectModel: (id) => choices.push(id),
+  });
+  const user = userEvent.setup({ document });
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  await screen.findByRole("listbox");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Alpha", exact: true }),
+    ),
+  );
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.keyboard("{ArrowDown}");
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const detail = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  await within(detail).findByRole("heading", { name: "Beta" });
+  assert.ok(within(detail).getByText("Images"));
+  assert.equal(within(detail).queryByText("128,000 tokens"), null);
+  assert.equal(within(detail).queryByText("Video"), null);
+  assert.equal(within(detail).getAllByText("No data").length, 3);
+  assert.deepEqual(choices, []);
+  await user.click(screen.getByRole("button", { name: "Back to models" }));
+  await user.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => assert.deepEqual(choices, ["beta"]));
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, trigger);
+});
+
+const { KnowledgePage } = await vite.ssrLoadModule(
+  "/src/features/knowledge/KnowledgePage.tsx",
+);
+test("Knowledge spaces keep unconnected service actions unavailable", () => {
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(KnowledgePage),
+    ),
+  );
+  assert.ok(
+    screen
+      .getAllByRole("button", { name: "New knowledge space" })
+      .every((button) => button.disabled),
+  );
+  assert.equal(screen.queryByRole("status"), null);
+  assert.equal(screen.getAllByText("—").length, 3);
+});
+test("Knowledge spaces filter shared and personal lists without hiding personal spaces", () => {
+  const initialSpaces = [
+    {
+      id: "own",
+      name: "Design",
+      description: "Principles",
+      owner: "Me",
+      shared: false,
+      files: [{ name: "Research.pdf", size: "2 KB" }],
+      pages: [],
+    },
+    {
+      id: "shared",
+      name: "Team",
+      description: "Handbook",
+      owner: "Team",
+      shared: true,
+      files: [],
+      pages: [],
+    },
+  ];
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(KnowledgePage, { initialSpaces, preview: true }),
+    ),
+  );
+  const nav = within(
+    screen.getByRole("navigation", { name: "Knowledge navigation" }),
+  );
+  fireEvent.click(nav.getByRole("button", { name: /Shared with me/ }));
+  assert.equal(screen.queryByRole("heading", { name: "Design" }), null);
+  assert.ok(screen.getByRole("heading", { name: "Team" }));
+  fireEvent.click(nav.getByRole("button", { name: /Created by me/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Open Design" }));
+  assert.ok(screen.getByRole("heading", { name: "Knowledge Spaces——Design" }));
+  assert.equal(
+    screen.getByRole("button", { name: "Add materials" }).disabled,
+    false,
+  );
+});
+
+test("Knowledge detail tabs include graph and sharing with working keyboard navigation", () => {
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(KnowledgePage, {
+        preview: true,
+        initialSpaces: [
+          {
+            id: "design",
+            name: "Design",
+            description: "",
+            owner: "Me",
+            shared: false,
+            files: [],
+            pages: [
+              { title: "Principles", body: "Keep it clear", topic: "Design" },
+            ],
+            points: [{ term: "Clarity", pages: ["Principles"] }],
+            links: [],
+          },
+        ],
+      }),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open Design" }));
+  assert.equal(screen.getAllByRole("tab").length, 4);
+  fireEvent.click(screen.getByRole("tab", { name: "Graph" }));
+  fireEvent.doubleClick(screen.getByRole("button", { name: "Clarity" }));
+  assert.ok(screen.getByText("Keep it clear"));
+  fireEvent.keyDown(screen.getByRole("tab", { name: "Graph" }), {
+    key: "ArrowRight",
+  });
+  assert.equal(
+    screen
+      .getByRole("tab", { name: "Sharing & links" })
+      .getAttribute("aria-selected"),
+    "true",
+  );
+  const share = screen.getByRole("switch", { name: "Knowledge space sharing" });
+  fireEvent.click(share);
+  assert.equal(share.checked, false);
+  assert.equal(screen.queryByRole("status"), null);
+  fireEvent.click(screen.getByRole("button", { name: "Insights" }));
+  assert.ok(screen.getByRole("button", { name: "Members" }));
+  assert.equal(screen.getAllByText("—").length, 4);
+});
+
+function renderKnowledge(props) {
+  return render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(KnowledgePage, props),
+    ),
+  );
+}
+const readingSpace = {
+  id: "reading",
+  name: "Reference",
+  description: "",
+  owner: "Me",
+  shared: false,
+  files: [
+    {
+      name: "folder/Source.md",
+      size: "2 KB",
+      body: "Source material",
+      status: "ready",
+    },
+  ],
+  pages: [
+    {
+      title: "Overview",
+      body: "Verified finding",
+      references: ["folder/Source.md"],
+      topic: "Research",
+    },
+  ],
+};
+test("Knowledge file and Wiki readers preserve source jumps and collapsible reading panes", () => {
+  renderKnowledge({ preview: true, initialSpaces: [readingSpace] });
+  fireEvent.click(screen.getByRole("button", { name: "Open Reference" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "View file folder/Source.md" }),
+  );
+  assert.ok(screen.getByText("Source material"));
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  assert.equal(
+    screen.getByRole("tab", { name: "Wiki" }).getAttribute("aria-selected"),
+    "true",
+  );
+  assert.ok(screen.getByText("Verified finding"));
+  fireEvent.click(screen.getByRole("button", { name: "Collapse details" }));
+  assert.equal(screen.queryByText("Verified finding"), null);
+  fireEvent.click(screen.getByRole("button", { name: "Expand: Overview" }));
+  fireEvent.click(screen.getByRole("button", { name: /\[1\] Source.md/ }));
+  assert.equal(
+    screen.getByRole("tab", { name: "Files" }).getAttribute("aria-selected"),
+    "true",
+  );
+  assert.ok(screen.getByText("Source material"));
+});
+test("Knowledge materials validate URLs and keep added records available for organizing", () => {
+  renderKnowledge({ preview: true, initialSpaces: [readingSpace] });
+  fireEvent.click(screen.getByRole("button", { name: "Open Reference" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add materials" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Web links" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Web links" }), {
+    target: { value: "javascript:alert(1)" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Extract web pages" }));
+  assert.ok(screen.getByRole("alert"));
+  fireEvent.change(screen.getByRole("textbox", { name: "Web links" }), {
+    target: { value: "https://example.invalid/reference" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Extract web pages" }));
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  assert.ok(
+    screen.getByRole("button", {
+      name: "View file https://example.invalid/reference",
+    }),
+  );
+  assert.equal(
+    screen.getByRole("button", { name: "Start organizing" }).disabled,
+    false,
+  );
 });
