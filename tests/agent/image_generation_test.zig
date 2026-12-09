@@ -1209,7 +1209,7 @@ const image_product = struct {
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const transport = self.network.transport();
-            if (transport.signal_cancellation_fn) |notify| notify(transport.context, cancellation);
+            if (transport.signal_cancellation_fn) |signal_inner| signal_inner(transport.context, cancellation);
         }
         fn catalog(context: *anyopaque, request: catalog_transport.Request, output: []u8) catalog_transport.TransportError!catalog_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
