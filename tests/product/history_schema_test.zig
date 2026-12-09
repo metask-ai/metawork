@@ -273,6 +273,55 @@ test "a store written before the attachment media identity keeps its plain chips
     try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
 }
 
+test "the attachment view copy migration preserves a live profile v19 store" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    try std.testing.expectEqualStrings("live_profile_run", schema.migrations[18].name);
+    try std.testing.expectEqualStrings("attachment_view_copy", schema.migrations[19].name);
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]);
+        defer db.destroy() catch unreachable;
+        try insertAtVersion(a, db.capability(), state, 19);
+    }
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 20), db.schemaVersion());
+        try expectSame(a, db.capability(), state);
+    }
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]));
+}
+
+test "budget causes require the migration after attachment view copies" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const cause: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET cause='conversation_too_large'" } };
+    const attempt: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_attempt='export_size_limit'" } };
+    try std.testing.expectEqualStrings("run_budget_causes", schema.migrations[20].name);
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+        defer db.destroy() catch unreachable;
+        try insertAtVersion(a, db.capability(), state, 20);
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{cause}));
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{attempt}));
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]);
+    defer db.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, 21), db.schemaVersion());
+    try expectSame(a, db.capability(), state);
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{ cause, attempt }));
+}
+
 test "a store written before the selected Skill keeps its multimodal messages plain" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
