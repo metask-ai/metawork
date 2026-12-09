@@ -27,6 +27,7 @@ const Occurrence = state.Occurrence;
 const OccurrenceSource = state.OccurrenceSource;
 pub const TaskOutcome = state.OccurrenceTaskOutcome;
 const OccurrenceTaskOutcome = TaskOutcome;
+pub const TaskCause = state.OccurrenceTaskCause;
 pub const FailureReason = state.FailureReason;
 pub const Health = state.Health;
 pub const TextProjection = view.TextProjection;
@@ -354,6 +355,7 @@ const PendingCompletion = struct {
 const CompletionResolution = struct {
     pending: PendingCompletion,
     outcome: OccurrenceTaskOutcome,
+    cause: ?TaskCause = null,
     permission_failure_profile: ?PermissionProfile = null,
 };
 
@@ -375,6 +377,7 @@ pub const TaskLaunch = struct {
 
 pub const TaskTerminal = struct {
     outcome: TaskOutcome,
+    cause: ?TaskCause = null,
     permission_failure_profile: ?PermissionProfile = null,
 };
 
@@ -1017,6 +1020,7 @@ pub const Runtime = struct {
                     .terminal => |terminal| return .{
                         .pending = pending,
                         .outcome = terminal.outcome,
+                        .cause = terminal.cause,
                         .permission_failure_profile = terminal.permission_failure_profile,
                     },
                 }
@@ -1040,6 +1044,7 @@ pub const Runtime = struct {
             pending.source,
             pending.task_id,
             resolution.outcome,
+            resolution.cause,
             resolution.permission_failure_profile,
         ) catch return false;
         self.commitCandidate(&candidate, redaction) catch return false;

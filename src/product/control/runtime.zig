@@ -8993,6 +8993,7 @@ pub const Runtime = struct {
             return .pending;
         return .{ .terminal = .{
             .outcome = scheduledTaskOutcome(terminal.outcome),
+            .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
             .permission_failure_profile = if (terminal.permission_required) scheduledPermissionProfile(terminal.permission_profile) else null,
         } };
     }
@@ -11991,6 +11992,14 @@ fn scheduledTaskOutcome(
         .interrupted => .interrupted,
         .failed => .failed,
         .dependency_contract_failure => .dependency_contract_failure,
+    };
+}
+
+/// Schedule keeps its own copy of the Task causes; each maps by name, so a
+/// Task cause Schedule does not name fails to compile.
+fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCause {
+    return switch (cause) {
+        inline else => |tag| @field(product_schedule.TaskCause, @tagName(tag)),
     };
 }
 

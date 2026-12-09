@@ -38,6 +38,7 @@ pub const HistoryInput = approval_job.HistoryInput;
 pub const RunOutcome = task_state.RunOutcome;
 pub const TerminalSummary = struct {
     outcome: RunOutcome,
+    cause: ?task_state.RunCause,
     permission_required: bool,
     permission_profile: task_state.PermissionProfile,
 };
@@ -6184,6 +6185,7 @@ pub const Runtime = struct {
         const terminal = task_state.productTerminalFacts(run) orelse return null;
         return .{
             .outcome = terminal.outcome,
+            .cause = terminal.cause,
             .permission_required = terminal.cause == .permission_required,
             .permission_profile = run.permission_profile,
         };

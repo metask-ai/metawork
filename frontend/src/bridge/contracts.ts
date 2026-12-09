@@ -864,6 +864,8 @@ export type ScheduledTaskView = {
       | "dependency_contract_failure"
       | "unavailable"
       | null;
+    /** Why the Task Run ended, by the Task's own cause names. */
+    taskCause: RunCause | null;
   }>;
 };
 export type ScheduledTaskMutation = {

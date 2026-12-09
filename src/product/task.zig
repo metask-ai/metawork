@@ -111,6 +111,7 @@ pub const ApprovalFailureReason = state.ApprovalFailureReason;
 pub const PermissionInteraction = state.PermissionInteraction;
 pub const McpAuthority = attachment.McpAuthority;
 pub const RunOutcome = state.RunOutcome;
+pub const RunCause = state.RunCause;
 pub const FileReferencePosition = state.FileReferencePositionView;
 pub const FileReferenceRange = state.FileReferenceRangeView;
 pub const ProjectionError = view.Error;

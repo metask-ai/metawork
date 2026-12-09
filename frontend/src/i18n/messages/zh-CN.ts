@@ -2170,6 +2170,7 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
   "scheduled.occurrence.failed": "运行失败",
+  "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
   "scheduled.occurrence.skipped": "已跳过",
   "scheduled.occurrence.rejected": "未能开始",

@@ -2471,6 +2471,7 @@ export const enUS = {
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
   "scheduled.occurrence.failed": "Run failed",
+  "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
   "scheduled.occurrence.skipped": "Skipped",
   "scheduled.occurrence.rejected": "Could not start",

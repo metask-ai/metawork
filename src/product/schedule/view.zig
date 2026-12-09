@@ -156,6 +156,13 @@ fn writeItem(
                 return error.SnapshotTooLarge
         else
             writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"taskCause\":") catch
+            return error.SnapshotTooLarge;
+        if (occurrence.task_cause) |cause|
+            writer.print("\"{s}\"", .{@tagName(cause)}) catch
+                return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
     writer.writeAll("]}") catch return error.SnapshotTooLarge;

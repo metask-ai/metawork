@@ -5365,6 +5365,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         "taskId",
         "reason",
         "taskOutcome",
+        "taskCause",
       ]);
       const result = enumValue(last.result, `${occurrencePath}.result`, [
         "claimed",
@@ -5424,6 +5425,16 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
           occurrencePath,
           "rejected occurrence requires a reason and may reference a Task",
         );
+      const taskCause = nullableEnum(
+        last.taskCause,
+        `${occurrencePath}.taskCause`,
+        runCauses,
+      );
+      if (
+        taskCause !== null &&
+        (taskOutcome === null || taskOutcome === "unavailable")
+      )
+        fail(occurrencePath, "a Task cause requires the Task's outcome");
       return {
         plannedAtUnixSeconds: positiveWireId(
           last.plannedAtUnixSeconds,
@@ -5441,6 +5452,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         taskId,
         reason,
         taskOutcome,
+        taskCause,
       };
     },
   );

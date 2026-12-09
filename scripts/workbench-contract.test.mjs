@@ -2149,6 +2149,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
           taskId: "3",
           reason: null,
           taskOutcome: null,
+          taskCause: null,
         },
       ],
     },
@@ -2216,6 +2217,20 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
   const unavailableTask = clone(scheduled);
   unavailableTask.scheduledTasks[0].occurrences[0].taskOutcome = "unavailable";
   assert.deepEqual(decodeWorkbenchSnapshot(unavailableTask), unavailableTask);
+  unavailableTask.scheduledTasks[0].occurrences[0].taskCause = "tool_failure";
+  assert.throws(() => decodeWorkbenchSnapshot(unavailableTask));
+
+  const failedWithCause = clone(scheduled);
+  failedWithCause.scheduledTasks[0].occurrences[0].taskOutcome = "failed";
+  failedWithCause.scheduledTasks[0].occurrences[0].taskCause =
+    "environment_unavailable";
+  assert.deepEqual(decodeWorkbenchSnapshot(failedWithCause), failedWithCause);
+  failedWithCause.scheduledTasks[0].occurrences[0].taskCause = "connector_gone";
+  assert.throws(() => decodeWorkbenchSnapshot(failedWithCause));
+  const causeWithoutOutcome = clone(scheduled);
+  causeWithoutOutcome.scheduledTasks[0].occurrences[0].taskCause =
+    "tool_failure";
+  assert.throws(() => decodeWorkbenchSnapshot(causeWithoutOutcome));
 
   const rejectedAfterTaskCreation = clone(scheduled);
   rejectedAfterTaskCreation.scheduledTasks[0].occurrences[0] = {
