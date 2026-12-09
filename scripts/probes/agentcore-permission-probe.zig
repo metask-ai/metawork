@@ -25,8 +25,28 @@ const RuleFlavor = enum {
     deny_ask_allow_bash,
 };
 
+const LiveControl = struct {
+    api: agentcore.Api,
+    session: *wire.SessionHandle,
+    change_back_before_publication: bool,
+
+    // A Host control call arrives on its own thread while this callback is open.
+    fn update(self: @This(), mode: u32) bool {
+        const Call = struct {
+            fn execute(control: LiveControl, target: u32, status: *u32) void {
+                status.* = control.api.sessionControl().updatePermissionMode()(control.session, target, null);
+            }
+        };
+        var status: u32 = undefined;
+        const thread = std.Thread.spawn(.{}, Call.execute, .{ self, mode, &status }) catch return false;
+        thread.join();
+        return status == wire.STATUS_OK;
+    }
+};
+
 const Probe = struct {
     behavior: UiBehavior,
+    live: ?LiveControl = null,
     ui_calls: u32 = 0,
     ui_releases: u32 = 0,
     provenance: u32 = 0,
@@ -76,6 +96,11 @@ const Probe = struct {
             .permission_provenance => |value| {
                 self.provenance += 1;
                 self.last_source = value.source;
+                if (self.live) |live| {
+                    if (self.provenance == 2 and !live.change_back_before_publication and
+                        !live.update(wire.PERMISSION_ACCEPT_EDITS))
+                        return wire.EVENT_FATAL;
+                }
                 switch (value.source) {
                     .callback => self.callback_sources += 1,
                     .explicit_allow => self.explicit_allow += 1,
@@ -111,6 +136,13 @@ const Probe = struct {
             .permission => |value| value,
             else => return wire.UI_FATAL,
         };
+        if (self.live) |live| {
+            if (self.ui_calls == 1) {
+                if (!live.update(wire.PERMISSION_FULL_ACCESS)) return wire.UI_FATAL;
+                if (live.change_back_before_publication and
+                    !live.update(wire.PERMISSION_ACCEPT_EDITS)) return wire.UI_FATAL;
+            }
+        }
         if (self.asked_path) |asked_path| {
             std.debug.print("permission_request tool={s} arguments_json={s}\n", .{ request.tool.name, request.arguments_json });
             const arguments = std.json.parseFromSlice(
@@ -363,7 +395,7 @@ fn run(
     const prompt = try std.fmt.bufPrint(&prompt_buffer, "scenario:{s}", .{scenario});
     var options = std.mem.zeroes(wire.RunOptionsV1);
     options.struct_size = @sizeOf(wire.RunOptionsV1);
-    options.max_turns = 3;
+    options.max_turns = 4;
     var result = std.mem.zeroes(wire.RunResultV1);
     try expectOk(api, scenario, api.session().runText(
         session,
@@ -595,6 +627,29 @@ fn describeSession(api: agentcore.Api, session: *wire.SessionHandle) !agentcore.
     defer releaseOwned(api, &diagnostic);
     try expectOk(api, "describe_mode", api.sessionControl().describe()(session, &encoded, &diagnostic), &diagnostic);
     return agentcore.decodeSessionDescription(std.heap.c_allocator, try agentcore.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+}
+
+fn runLiveModeMutation(api: agentcore.Api, runtime: *wire.RuntimeHandle, tools: *const [4]wire.BytesViewV1, change_back: bool) !void {
+    const host = makeHost(wire.PERMISSION_ACCEPT_EDITS, wire.SHELL_UNRESTRICTED, null, tools);
+    var probe = Probe{ .behavior = if (change_back) .allow_session else .allow_once };
+    const callbacks = makeCallbacks(&probe);
+    var diagnostic = emptyOwned();
+    defer releaseOwned(api, &diagnostic);
+    const session = try createSession(api, runtime, &host, &callbacks, &diagnostic);
+    defer _ = api.session().destroy()(session, null);
+    probe.live = .{ .api = api, .session = session, .change_back_before_publication = change_back };
+    var before = try describeSession(api, session);
+    defer before.deinit();
+    const stop = try run(api, session, 1, if (change_back) "live_mode_round_trip" else "live_mode", &diagnostic);
+    var after = try describeSession(api, session);
+    defer after.deinit();
+    std.debug.print("live_mode round_trip={} stop={s} decisions={d} ui={d} generation={d}->{d} final={s}\n", .{ change_back, @tagName(stop), probe.provenance, probe.ui_calls, before.value.policy_generation, after.value.policy_generation, @tagName(after.value.permission_mode) });
+    if (stop != .end_turn or probe.provenance != 3 or after.value.permission_mode != .accept_edits) return error.LiveModeNotApplied;
+    if (change_back) {
+        if (probe.ui_calls != 1 or probe.session_allow != 2 or after.value.policy_generation != before.value.policy_generation) return error.LiveGrantLost;
+    } else {
+        if (probe.ui_calls != 2 or probe.callback_sources != 2 or after.value.policy_generation != before.value.policy_generation + 2) return error.LiveGenerationMismatch;
+    }
 }
 
 fn runModeMutation(api: agentcore.Api, runtime: *wire.RuntimeHandle, allowed_tools: *const [4]wire.BytesViewV1, grant: UiBehavior) !void {
@@ -837,6 +892,8 @@ pub fn main() !void {
     try runFresh(api, core_runtime, &builtin_tools, "ask_over_allow_bash", wire.PERMISSION_FULL_ACCESS, wire.SHELL_UNRESTRICTED, .ask_allow_bash, .allow_once, 1, 1, .callback);
     try runFresh(api, core_runtime, &builtin_tools, "deny_over_ask_allow_bash", wire.PERMISSION_FULL_ACCESS, wire.SHELL_UNRESTRICTED, .deny_ask_allow_bash, .unavailable, 0, 1, .explicit_deny);
     try runSessionGrant(api, core_runtime, &builtin_tools);
+    try runLiveModeMutation(api, core_runtime, &builtin_tools, false);
+    try runLiveModeMutation(api, core_runtime, &builtin_tools, true);
     try runModeMutation(api, core_runtime, &builtin_tools, .allow_session);
     try runModeMutation(api, core_runtime, &builtin_tools, .deny_session);
     try runFresh(api, core_runtime, &builtin_tools, "unavailable_accept_write", wire.PERMISSION_ACCEPT_EDITS, wire.SHELL_UNRESTRICTED, .none, .unavailable, 1, 1, .callback);

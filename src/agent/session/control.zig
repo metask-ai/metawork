@@ -304,6 +304,7 @@ pub const TerminalResult = struct {
     /// Validated supplemental observation; only OK + api_error makes it the
     /// explanation of the Run's model failure. Dependency failures suppress it.
     model_error: ?ModelError = null,
+    permission_verification: ?PermissionVerification = null,
 
     pub fn coreWasInvoked(self: *const TerminalResult) bool {
         return self.raw_status_code != null;
@@ -409,6 +410,19 @@ pub const EventReadyNotifier = struct {
     pub fn notify(self: EventReadyNotifier) EventReadyNotification {
         return self.notify_fn(self.context);
     }
+};
+
+pub const LivePermissionUpdate = union(enum) {
+    accepted: ?u64, // permission request already delivered under the old policy
+    busy,
+    rejected,
+    unavailable,
+};
+
+pub const PermissionVerification = union(enum) {
+    matched,
+    mismatch: PermissionMode,
+    unavailable,
 };
 
 pub const PermissionMode = enum {

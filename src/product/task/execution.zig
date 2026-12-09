@@ -647,6 +647,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
     if (!result.receipts.isEmpty() and state.terminalPayload(run) == null)
         run.execution.?.terminal_receipts = result.receipts;
     run.completed_input_counts = result.input_counts;
+    run.permission_verification = result.permission_verification;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;

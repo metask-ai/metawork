@@ -69,6 +69,7 @@ export function ApprovalModeMenu({
 }) {
   const { t } = useI18n();
   const change = task.approvalChange;
+  const verifying = task.approvalResult?.outcome === "verifying";
   const busy = Boolean(change || request);
   const syncRequired =
     request?.phase === "sync_required" || change?.state === "outcome_unknown";
@@ -87,7 +88,7 @@ export function ApprovalModeMenu({
             t(`permission.mode.${mode}.help`) +
             (task.activeOperation?.kind === "run" &&
             (mode === "full_access") !== (task.approvalMode === "full_access")
-              ? ` · ${t("permission.change.stop_help")}`
+              ? ` · ${t("permission.change.live_help")}`
               : ""),
           descriptionKind: "text",
           disabled: !task.availableApprovalModes.includes(mode),
@@ -107,7 +108,7 @@ export function ApprovalModeMenu({
         contentClassName="permission-profile-menu task-approval-menu"
         onValueChange={(mode) => onSelect(mode as ApprovalMode)}
       />
-      {(busy || failed) && (
+      {(busy || failed || verifying) && (
         <span
           className="task-approval-feedback"
           role="status"
@@ -121,7 +122,9 @@ export function ApprovalModeMenu({
                 ? t("permission.change.pending")
                 : failed
                   ? t(`permission.change.failure.${failed.reason}`)
-                  : null}
+                  : verifying
+                    ? t("permission.change.verifying")
+                    : null}
           {syncRequired && (
             <Button
               type="button"

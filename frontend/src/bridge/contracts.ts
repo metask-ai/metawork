@@ -1269,6 +1269,7 @@ export type PendingUi = {
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
     | null;
+  previousPolicy?: true;
   availableChoices: PermissionChoice[];
   policyGeneration: string;
   canonicalArgumentsDigest: string;
@@ -1306,6 +1307,7 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | null;
+  reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
   runId: string;
@@ -1368,7 +1370,7 @@ export type TaskApprovalChange = {
 export type TaskApprovalResult = TaskApprovalResultWire &
   (
     | {
-        outcome: "completed";
+        outcome: "verifying" | "completed";
         reason: null;
       }
     | {

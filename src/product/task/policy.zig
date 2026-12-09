@@ -144,7 +144,7 @@ pub const MutationImpact = struct {
     /// Input already admitted and waiting to drive the next execution.
     /// `held` keeps the batch intact; `resendable` retires it under the stated
     /// reason but hands the text to an explicit resend instead of destroying it.
-    queued_input: union(enum) { held, resendable: task_state.SendInputReason },
+    queued_input: union(enum) { unaffected, held, resendable: task_state.SendInputReason },
     /// Whether the mutation itself calls the model, and therefore requires the
     /// Task to hold the current login's credential.
     model_access: enum { none, required },
@@ -154,15 +154,10 @@ pub const MutationImpact = struct {
 /// compile.
 pub fn mutationImpact(mutation: TaskMutation) MutationImpact {
     return switch (mutation) {
-        .approval_mode => |approval| if (approval.profile_changes) MutationImpact{
-            .execution_config = .changed,
-            .core_quiescence = .required,
-            .queued_input = .{ .resendable = .approval_mode_change },
-            .model_access = .none,
-        } else MutationImpact{
-            .execution_config = .unchanged,
+        .approval_mode => |approval| MutationImpact{
+            .execution_config = if (approval.profile_changes) .changed else .unchanged,
             .core_quiescence = .not_required,
-            .queued_input = .held,
+            .queued_input = .unaffected,
             .model_access = .none,
         },
         .manual_compact => MutationImpact{
@@ -883,7 +878,7 @@ pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
 }
 
 pub fn hasActiveOperation(task: *const task_state.Task) bool {
-    if (task.approval_change != null) return true;
+    if (task.approval_change != null or task.verifying_run_id != null) return true;
     return switch (task.runtime.active_operation) {
         .none => false,
         .run => |id| if (task_state.findRun(task.durable.runs, id)) |run|

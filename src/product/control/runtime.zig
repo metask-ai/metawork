@@ -5109,15 +5109,7 @@ pub const Runtime = struct {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         const revision = try self.task_runtime.beginApprovalChange(task_id, expected_binding_epoch, expected_revision, target, self.taskRuntimeRecoveryAdmissionEffects());
-        const change = self.task_runtime.approvalChangeRun(task_id) orelse return revision;
-        if (change.cancel_run) |run_id| {
-            _ = self.task_runtime.cancelRun(task_id, run_id, .approval_mode_change, self.taskRuntimeOperationEffects()) catch {
-                self.task_runtime.rejectApprovalChange(self.approvalEffects(), task_id, .cancelled, false);
-                self.bumpRevision();
-                return revision;
-            };
-            self.approval_history_dirty = true;
-        }
+        if (expected_revision == revision) return revision;
         // Invalidation happened at admission, before any queued reviewer result
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
@@ -17872,6 +17864,7 @@ test "opaque credential redaction is UTF-8 safe across product inputs and assist
         7,
         1,
         request,
+        false,
     );
     try std.testing.expect(std.unicode.utf8ValidateSlice(pending_writer.buffered()));
     try std.testing.expect(std.mem.indexOf(u8, pending_writer.buffered(), &.{0xa9}) == null);
@@ -20536,6 +20529,7 @@ test "permission UI re-encoding remains inside its concurrent snapshot allowance
         std.math.maxInt(u64),
         std.math.maxInt(u64),
         request,
+        false,
     );
     try std.testing.expect(writer.buffered().len <= allowance);
 }
@@ -20546,7 +20540,7 @@ test "Product view permission presentation preserves deferred string positions a
     const request = testPermissionRequest("Bash", "{\"command\":\"echo \\\"中文\\\" \\u0053ECRET-KEY\",\"description\":\"查看输出\"}");
     var expected_storage: [8192]u8 = undefined;
     var expected = std.Io.Writer.fixed(&expected_storage);
-    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request);
+    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request, false);
     for (1..18) |chunk_size| {
         var plan: view_plan.Plan = .{ .id = 1 };
         defer plan.clear(std.testing.allocator);
@@ -20556,7 +20550,7 @@ test "Product view permission presentation preserves deferred string positions a
             .allocator = std.testing.allocator,
             .source = .{ .frozen = .{ .plan = &plan, .credentials = &.{"SECRET-KEY"}, .max_bytes = 96 * 1024 } },
         };
-        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request, false);
         try plan.seal(std.testing.allocator, 96 * 1024, writer.buffered());
         @memset(&skeleton, 0);
         var output: [8192]u8 = undefined;
@@ -20591,7 +20585,7 @@ test "permission presentation keeps large file targets readable and bounds a leg
         const storage = try std.testing.allocator.alloc(u8, allowance);
         defer std.testing.allocator.free(storage);
         var writer = std.Io.Writer.fixed(storage);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         try std.testing.expect(writer.end <= allowance);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
@@ -20612,7 +20606,7 @@ test "permission oversized presentation still hides an escaped credential in raw
     defer std.testing.allocator.free(arguments);
     var storage: [32 * 1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments));
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments), false);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("presentation").? == .null);
@@ -20634,7 +20628,7 @@ test "permission pending presentation stays bound to built-in arguments and hide
         if (case == 3) request.tool.namespace = .mcp;
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
         const value = parsed.value.object;
@@ -20693,6 +20687,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         with_candidate,
+        false,
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
@@ -20731,7 +20726,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request);
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, false);
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -20739,7 +20734,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/SECRET-KEY/output.txt";
     var private_storage: [4096]u8 = undefined;
     var private_writer = std.Io.Writer.fixed(&private_storage);
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request);
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, false);
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -20757,6 +20752,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         once_only,
+        false,
     );
     const once_json = once_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
@@ -23172,6 +23168,7 @@ test "known Host credentials are removed from assistant, tool, and UI projection
         7,
         1,
         request,
+        false,
     );
 
     var snapshot_storage: [96 * 1024]u8 = undefined;

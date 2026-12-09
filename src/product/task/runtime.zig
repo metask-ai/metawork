@@ -1567,6 +1567,10 @@ pub const Runtime = struct {
             return error.TaskClosing;
         const current = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
         if (current == target) return task.durable.approval_revision;
+        if (task.verifying_run_id) |id| {
+            const run = task_state.findRun(task.durable.runs, id) orelse return error.TaskBusy;
+            if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) != .running) return error.TaskBusy;
+        }
         if (self.permission_reviews_closed or task.runtime.active_operation == .compact or task.runtime.active_operation == .restore)
             return error.TaskBusy;
         if (authority.shutting_down or !authority.task_persistence_ready or
@@ -1613,7 +1617,7 @@ pub const Runtime = struct {
         } });
         task.runtime.permission_review.consecutive_denials = 0;
         task.runtime.permission_review.invalidate();
-        if (target == .manual and task.runtime.pending_ui_request_id != 0) {
+        if (target != .auto_review and task.runtime.pending_ui_request_id != 0) {
             task.runtime.permission_review.phase = .needs_user;
             task.runtime.permission_review.settled_request_id = task.runtime.pending_ui_request_id;
         }
@@ -1863,6 +1867,7 @@ pub const Runtime = struct {
         previous_profile: task_state.PermissionProfile,
         previous_delegated: bool,
         previous_revision: u64,
+        previous_profile_run_id: u64,
         coverage: ?CheckpointCoverageOverlay,
         checkpoint: ?*const checkpoint_record.Record,
 
@@ -1870,6 +1875,7 @@ pub const Runtime = struct {
             self.task.durable.permission_profile = self.previous_profile;
             self.task.durable.permission_review_delegated = self.previous_delegated;
             self.task.durable.approval_revision = self.previous_revision;
+            self.task.durable.last_live_profile_run_id = self.previous_profile_run_id;
             if (self.coverage) |overlay| rollbackCheckpointCoverageOverlay(self.task, overlay);
         }
     };
@@ -1882,10 +1888,12 @@ pub const Runtime = struct {
             .previous_profile = task.durable.permission_profile,
             .previous_delegated = task.durable.permission_review_delegated,
             .previous_revision = task.durable.approval_revision,
+            .previous_profile_run_id = task.durable.last_live_profile_run_id,
             .coverage = null,
             .checkpoint = null,
         };
         if (change.phase == .mode_commit) {
+            if (change.live_run_id) |id| task.durable.last_live_profile_run_id = id;
             task.durable.permission_profile = change.target.profile();
             task.durable.permission_review_delegated = change.target == .auto_review;
             task.durable.approval_revision = change.revision;
@@ -1919,6 +1927,9 @@ pub const Runtime = struct {
         if (task.approval_change.?.candidate) |*record| record.deinit(self.allocator);
         task.approval_change.?.candidate = null;
         if (restore_required) {
+            // Recovery restores the committed mode. This Run's observation
+            // now belongs to an uncommitted (or undelivered) later selection.
+            if (change.live_run_id != null) task.verifying_run_id = null;
             task.approval_change.?.failure = reason;
             task.approval_change.?.phase = .recovering;
         } else {
@@ -1948,6 +1959,7 @@ pub const Runtime = struct {
         }
         if (!task.runtime.hasAttachedSession()) return .detached;
         if (change.phase == .recovering) {
+            if (!self.approvalCoreIdle(task_id)) return .wait;
             if (change.recovery_attempt_id != null and task.runtime.active_operation == .none) {
                 std.debug.assert(change.candidate == null);
                 self.failApprovalChange(task_id, change.failure orelse .mode_update_failed, false);
@@ -1960,7 +1972,36 @@ pub const Runtime = struct {
             change.phase = .mode_commit;
             return .changed;
         }
-        if (impact.core_quiescence == .required and !self.approvalCoreIdle(task_id)) return .wait;
+        if (task.runtime.active_operation == .run) {
+            const run = task_state.findRun(task.durable.runs, task.runtime.active_operation.run) orelse return .wait;
+            if (run.agent_handoff.load(.acquire) != .running or task.runtime.cancel_requested) return .wait;
+            var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
+            defer lease.deinit();
+            const target = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode;
+            switch (lease.updatePermissionMode(target)) {
+                .accepted => |pending_id| {
+                    if (pending_id) |id| run.prior_policy_request_id = id;
+                    if (task.durable.permission_profile == .approval_required)
+                        run.previous_review_delegated = task.durable.permission_review_delegated;
+                    change.live_run_id = run.id;
+                    change.phase = .mode_commit;
+                },
+                .busy => return .wait,
+                .rejected => self.failApprovalChange(task_id, .mode_update_failed, false),
+                .unavailable => {
+                    change.phase = .outcome_unknown;
+                    change.live_run_id = run.id;
+                },
+            }
+            return .changed;
+        }
+        if (!self.approvalCoreIdle(task_id)) return .wait;
+        if (task.verifying_run_id != null) {
+            // Run return won the race with a second live command. Resolve the
+            // previous accepted selection before admitting an idle mutation.
+            self.failApprovalChange(task_id, .busy, false);
+            return .changed;
+        }
         return .{ .checkpoint = change.baseline_confirmed };
     }
 
@@ -2073,7 +2114,13 @@ pub const Runtime = struct {
             task.approval_change.?.baseline_confirmed = true;
             task.approval_change.?.phase = .waiting;
         } else {
-            task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .completed };
+            if (task.approval_change.?.live_run_id) |id| task.verifying_run_id = id;
+            const correction = task.approval_change.?.correcting_mode;
+            task.approval_result = .{
+                .revision = task.durable.approval_revision,
+                .outcome = if (correction) .failed else if (task.verifying_run_id != null) .verifying else .completed,
+                .reason = if (correction) .mode_update_failed else null,
+            };
             task.approval_change = null;
         }
         return old_identity;
@@ -2109,7 +2156,7 @@ pub const Runtime = struct {
         const change = task.approval_change orelse return;
         const rejected = if (change.candidate) |record| record.blob else null;
         const canonical = if (task.durable.checkpoint) |record| record.blob else null;
-        self.failApprovalChange(task_id, reason, restore_required);
+        self.failApprovalChange(task_id, reason, restore_required or change.live_run_id != null or change.correcting_mode);
         // Only a confirmed rejection allows retirement of a noncanonical candidate.
         if (rejected) |identity| {
             if (canonical) |old| if (std.meta.eql(old, identity)) return;
@@ -2124,16 +2171,6 @@ pub const Runtime = struct {
             .{ .task_id = task_id, .record = record, .anchor = .available }
         else
             null);
-    }
-
-    pub fn approvalChangeRun(self: *const Runtime, task_id: u64) ?struct { cancel_run: ?u64 } {
-        const task = self.findConst(task_id) orelse return null;
-        const mutation = task_policy.approvalMutation(task) orelse return null;
-        return .{ .cancel_run = if (task_policy.mutationImpact(mutation).execution_config == .changed and
-            task.runtime.active_operation == .run)
-            task.runtime.active_operation.run
-        else
-            null };
     }
 
     pub fn queueTaskHistoryReadback(self: *Runtime, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
@@ -2256,11 +2293,54 @@ pub const Runtime = struct {
         return changed;
     }
 
+    /// The Run worker publishes its observation before its terminal receipt
+    /// and checkpoint. Consume it only after the latest mode commit finishes.
+    fn finishPermissionVerification(task: *task_state.Task) bool {
+        const run_id = task.verifying_run_id orelse return false;
+        const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
+        if (task_state.terminalPayload(run) == null or task.approval_change != null or
+            task.runtime.worker_leases.hasLive()) return false;
+        task.verifying_run_id = null;
+        const verification = run.permission_verification orelse .unavailable;
+        switch (verification) {
+            .matched => {
+                if (task.approval_result == null or task.approval_result.?.outcome == .verifying)
+                    task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .completed };
+            },
+            .mismatch => |actual| {
+                const target: task_state.ApprovalMode = switch (actual) {
+                    .accept_edits => task_state.ApprovalMode.fromFacts(.approval_required, run.previous_review_delegated),
+                    .full_access => .full_access,
+                    else => {
+                        poisonAttachment(task);
+                        task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .failed, .reason = .dependency_contract };
+                        return true;
+                    },
+                };
+                // Persist the observed facts using the same confirmed history
+                // writer. Advance the revision so an earlier menu cannot authorize
+                // a command against the corrected mode.
+                task.approval_change = .{ .revision = task.durable.approval_revision +| 1, .target = target, .phase = .mode_commit, .correcting_mode = true };
+                task.approval_result = null;
+            },
+            .unavailable => task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .failed, .reason = .recovery_failed },
+        }
+        return true;
+    }
+
     pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
+            changed = finishPermissionVerification(task) or changed;
             const change = task.approval_change orelse continue;
+            // A lost execution RPC has no history token to read. The link
+            // owner settles that Run before recovering the committed profile.
+            if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
+                self.failApprovalChange(task.durable.id, .outcome_unknown, true);
+                changed = true;
+                continue;
+            }
             if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) continue;
             if (effects.shutting_down) continue;
             switch (change.phase) {
@@ -2792,10 +2872,8 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return .none;
         if (task.durable.archived or task.deletion != .idle) return .none;
         if (self.inputContinuation(task_id)) |source| {
-            // A mutation that holds queued input leaves the batch in place; it
-            // must not be consumed while the change is still in flight.
-            if (task_policy.approvalMutation(task)) |mutation|
-                if (task_policy.mutationImpact(mutation).queued_input == .held) return .wait;
+            // A continuation opens a new Run after the durable policy is settled.
+            if (task.approval_change != null or task.verifying_run_id != null) return .wait;
             return .{ .continuation = source.id };
         }
         var next: ?usize = null;
@@ -2805,11 +2883,14 @@ pub const Runtime = struct {
         };
         const index = next orelse return .none;
         if (task.runtime.close_failed) return .{ .fail = .{ .index = index, .reason = .session_close_failed, .blocking_task_id = task_id } };
-        if (task.approval_change != null or task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
+        if (task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
+        if (task.approval_change) |change| {
+            if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return .wait;
+        }
         switch (task.runtime.active_operation) {
             .compact, .restore => return .wait,
             .none => {
-                if (task.runtime.worker_leases.hasLive()) return .wait;
+                if (task.runtime.worker_leases.hasLive() or task.verifying_run_id != null) return .wait;
                 // An edited message has to rewind the Conversation, and that
                 // is idle-only at the Core boundary -- which is stricter than
                 // having no active operation. Its declared impact says
@@ -3396,7 +3477,9 @@ pub const Runtime = struct {
         if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task.read_only_history != null or task.durable.archived or task.runtime.close_requested or task.deletion != .idle) return error.TaskClosing;
-        if (task.approval_change != null) return error.TaskBusy;
+        if (task.approval_change) |change| {
+            if (change.phase == .recovering or change.phase == .outcome_unknown) return error.TaskBusy;
+        }
         switch (task.runtime.active_operation) {
             .run => |id| if (id != run_id) return error.RunChanged,
             else => return error.RunChanged,
@@ -3573,7 +3656,7 @@ pub const Runtime = struct {
     /// in progress call this instead of deciding inline what they may destroy.
     fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
         switch (task_policy.mutationImpact(mutation).queued_input) {
-            .held => {},
+            .held, .unaffected => {},
             .resendable => |reason| _ = self.retainInputContinuationForResend(task_id, reason),
         }
     }
@@ -4335,7 +4418,7 @@ pub const Runtime = struct {
         defer access.deinit();
         const observation = access.pendingUiObservation() orelse return null;
         if (observation.run_id != run.id or task.runtime.pending_ui_request_id != observation.request_id or
-            task.runtime.permission_review.settled_request_id == observation.request_id)
+            run.prior_policy_request_id == observation.request_id or task.runtime.permission_review.settled_request_id == observation.request_id)
             return null;
         if (task.runtime.permission_review.identity) |identity| {
             if (identity.request_id == observation.request_id) return null;
@@ -4613,6 +4696,7 @@ pub const Runtime = struct {
         }
         const record = &task.durable.ui_history[prepared.history_slot].?;
         record.answered_by = .reviewer;
+        record.review_authority = .{ .approval_revision = task.durable.approval_revision, .policy_generation = identity.policy_generation };
         @memcpy(record.review_reason[0..projected.value.len], projected.value);
         record.review_reason_len = projected.value.len;
         record.redacted = record.redacted or projected.redacted;
@@ -8019,6 +8103,7 @@ pub const Runtime = struct {
                 .workspace_kind = input.workspace_kind,
                 .checkpoint = checkpoint_copy,
                 .run_id_floor = task_policy.runHistoryHighWater(task),
+                .last_live_profile_run_id = task.durable.last_live_profile_run_id,
                 .compact_id_floor = task_policy.compactHistoryHighWater(task),
                 .ui_request_id_floor = task_policy.uiRequestHistoryHighWater(task),
                 .workspace = workspace,
@@ -9186,8 +9271,8 @@ pub const Runtime = struct {
                     task.runtime.credential_renewal_deferred = false;
                     task.runtime.last_restore_report = candidate.report;
                     task.runtime.last_restore_permission = if (candidate.report) |report| .{
-                        .restored_rules = report.restored_permission_rules,
-                        .invalidated_rules = report.invalidated_permission_rules,
+                        .restored_rules = if (report.revoked_after_restore) 0 else report.restored_permission_rules,
+                        .invalidated_rules = report.invalidated_permission_rules +| (if (report.revoked_after_restore) report.restored_permission_rules else 0),
                     } else null;
                     var pinned: ?product_skill.catalog.Snapshot = null;
                     if (job.rebind != null and job.rebind.?.capabilities != null) {
@@ -9761,8 +9846,7 @@ fn writePendingUiProjection(
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return;
     }
-    if (task_state.findRun(task.durable.runs, pending.run_id) == null)
-        return error.InvalidUiResponse;
+    const run = task_state.findRun(task.durable.runs, pending.run_id) orelse return error.InvalidUiResponse;
     task_view.writePendingUi(
         writer,
         text_projection,
@@ -9770,6 +9854,7 @@ fn writePendingUiProjection(
         pending.run_id,
         task.runtime.pending_ui_order,
         parsed.value(),
+        run.prior_policy_request_id == pending.request_id,
     ) catch |err| return err;
 }
 
@@ -12223,7 +12308,10 @@ fn prepareUiRecord(
         std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(response.permission)) == null)
         return error.InvalidUiResponse;
     switch (response.permission) {
-        .allow_session, .deny_session => if (request.candidate == null) return error.InvalidUiResponse,
+        .allow_session, .deny_session => {
+            const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
+            if (request.candidate == null or run.prior_policy_request_id == request_id) return error.InvalidUiResponse;
+        },
         .allow_once, .deny_once => {},
     }
     fillUiRecord(&record, request, secrets);

@@ -3122,13 +3122,9 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     /profile capability and available profiles must agree/,
   );
 
-  const mismatchedPermissionProvenance = clone(fixture);
-  mismatchedPermissionProvenance.tasks[0].runs[0].permissionProfile =
-    "full_access";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(mismatchedPermissionProvenance),
-    /permission provenance must match/,
-  );
+  const switchedDuringRun = clone(fixture);
+  switchedDuringRun.tasks[0].runs[0].permissionProfile = "full_access";
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(switchedDuringRun));
 
   const invalidPermissionInteraction = clone(fixture);
   invalidPermissionInteraction.tasks[0].runs[0].permissionInteraction =
@@ -4064,6 +4060,19 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
     ),
   );
   assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  const live = clone(candidate);
+  live.tasks[0].permissionProfile = "full_access";
+  live.tasks[0].approvalMode = "full_access";
+  live.tasks[0].approvalRevision = "2";
+  live.tasks[0].approvalResult = {
+    revision: "2",
+    outcome: "verifying",
+    reason: null,
+  };
+  live.tasks[0].pendingUi.previousPolicy = true;
+  assert.throws(() => decodeWorkbenchSnapshot(live), /one-time choices/);
+  live.tasks[0].pendingUi.availableChoices = ["allow_once", "deny_once"];
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(live));
   candidate.tasks[0].pendingUi.presentation = {
     kind: "write",
     target: "C:/work/output.txt",
@@ -4120,6 +4129,16 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
   });
   assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
   task.runs[0].permissionProfile = "full_access";
+  assert.throws(
+    () => decodeWorkbenchSnapshot(value),
+    /reviewer decisions require/,
+  );
+  task.uiHistory[0].reviewAuthority = {
+    approvalRevision: "2",
+    policyGeneration: "3",
+  };
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  task.uiHistory[0].reviewAuthority.approvalRevision = "3";
   assert.throws(
     () => decodeWorkbenchSnapshot(value),
     /reviewer decisions require/,

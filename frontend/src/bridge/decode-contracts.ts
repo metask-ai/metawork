@@ -3986,6 +3986,9 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   const hasAnchor = Object.hasOwn(record(value, path), "afterOutputCount");
   const item = object(value, path, [
     ...(hasAnchor ? ["afterOutputCount"] : []),
+    ...(Object.hasOwn(record(value, path), "reviewAuthority")
+      ? ["reviewAuthority"]
+      : []),
     "requestId",
     "runId",
     "order",
@@ -4017,6 +4020,32 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "user",
     "reviewer",
   ] as const);
+  let reviewAuthority: UiRecord["reviewAuthority"];
+  if ("reviewAuthority" in item) {
+    const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
+      "approvalRevision",
+      "policyGeneration",
+    ]);
+    reviewAuthority = {
+      approvalRevision: positiveWireId(
+        authority.approvalRevision,
+        path + ".reviewAuthority.approvalRevision",
+      ),
+      policyGeneration: positiveWireId(
+        authority.policyGeneration,
+        path + ".reviewAuthority.policyGeneration",
+      ),
+    };
+    if (
+      answeredBy !== "reviewer" ||
+      (permission &&
+        permission.policyGeneration !== reviewAuthority.policyGeneration)
+    )
+      fail(
+        path,
+        "review authority must match the reviewer and request generation",
+      );
+  }
   const reviewReason =
     item.reviewReason === null
       ? null
@@ -4057,6 +4086,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
     permission,
@@ -4129,6 +4159,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "args",
       "presentation",
       "availableChoices",
+      ...(Object.hasOwn(value, "previousPolicy") ? ["previousPolicy"] : []),
       "policyGeneration",
       "canonicalArgumentsDigest",
       "candidate",
@@ -4138,6 +4169,17 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    if (
+      "previousPolicy" in item &&
+      (item.previousPolicy !== true ||
+        availableChoices.some(
+          (choice) => choice === "allow_session" || choice === "deny_session",
+        ))
+    )
+      fail(
+        path,
+        "a request from the previous policy only accepts one-time choices",
+      );
     if (availableChoices.length === 0)
       fail(
         `${path}.availableChoices`,
@@ -4216,6 +4258,9 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       toolBinding: nonEmptyString(item.toolBinding, `${path}.toolBinding`),
       args: stringValue(item.args, `${path}.args`),
       availableChoices,
+      ...(item.previousPolicy === true
+        ? { previousPolicy: true as const }
+        : {}),
       policyGeneration: positiveWireId(
         item.policyGeneration,
         `${path}.policyGeneration`,
@@ -4272,7 +4317,7 @@ function decodeTaskApprovalResult(
 ): TaskApprovalResult {
   const item = decodeTaskApprovalResultWire(value, path);
   const { revision, outcome, reason } = item;
-  if (outcome === "completed") {
+  if (outcome === "completed" || outcome === "verifying") {
     if (reason !== null) fail(`${path}.reason`, "expected null");
     return { revision, outcome, reason: null };
   }
@@ -4497,7 +4542,8 @@ function decodeTask(
   )
     fail(path, "approval intent must reference the current or next revision");
   if (
-    approvalResult?.outcome === "completed" &&
+    (approvalResult?.outcome === "completed" ||
+      approvalResult?.outcome === "verifying") &&
     approvalResult.revision !== approvalRevision
   )
     fail(path, "completed approval result must match the committed revision");
@@ -4551,16 +4597,6 @@ function decodeTask(
     (approvalMode !== "auto_review" && permissionReviewState !== "idle")
   )
     fail(path, "approval mode must match session execution facts");
-  if (
-    runs.some(
-      (run) =>
-        run.terminal === null && run.permissionProfile !== permissionProfile,
-    )
-  )
-    fail(
-      path,
-      "active Run permission provenance must match the current Task profile",
-    );
   const context = decodeConversationContext(item.context, `${path}.context`);
   const compacts = arrayValue(item.compacts, `${path}.compacts`, decodeCompact);
   const lifecycle = enumValue(
@@ -4837,8 +4873,11 @@ function decodeTask(
       fail(path, "UI history must reference a projected Run");
     if (
       record.answeredBy === "reviewer" &&
-      (manifest.find((run) => run.id === record.runId)?.permissionProfile !==
-        "approval_required" ||
+      ((record.reviewAuthority
+        ? BigInt(record.reviewAuthority.approvalRevision) >
+          BigInt(approvalRevision)
+        : manifest.find((run) => run.id === record.runId)?.permissionProfile !==
+          "approval_required") ||
         manifest.find((run) => run.id === record.runId)
           ?.permissionInteraction !== "interactive")
     )

@@ -4773,7 +4773,7 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /The current run continues/,
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4788,6 +4788,33 @@ test("existing conversation approval selection is Host-controlled and restores k
   );
   assert.match(trigger.textContent, /Automatic approval/);
   await user.keyboard("{Enter}{Escape}");
+  assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+    ),
+  );
+  assert.match(
+    screen.getByRole("status").textContent,
+    /checked when the run ends/,
+  );
+  const trigger = screen.getByRole("combobox", { name: "Approval mode" });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /Manual approval/ });
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
   assert.equal(document.activeElement, trigger);
 });
 

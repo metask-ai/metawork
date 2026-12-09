@@ -955,7 +955,7 @@ New task 与已有 Task 的模式菜单及触发按钮使用同一组图标，�
 
 New task 直接显示 Host 发布的默认审批模式，并允许在发送前修改本次选择；首次默认值、选择记忆、授权与恢复边界由[产品需求](requirements.md#55-审批与输入)定义，不叠加第二个确认 modal 或独立委托开关。New task 的审批选择保持紧凑，不常驻展示模式详情、费用说明或风险说明块；这些呈现变化不改变各模式的实际权限、费用和转人工语义。已有交互式 Task 在 Composer 显示同一三档菜单，Task 信息显示当前模式，不受新 Task 默认值影响。Settings 不提供权限入口。
 
-已有 Task 的菜单只消费 Host `availableApprovalModes`，保留当前模式文字；不具备切换 authority 时只读。切换请求受理后显示忙碌状态并禁用重复选择，直到 canonical Snapshot 确认当前模式及 revision；不能乐观切换。跨完全访问边界且已有 Run 时，目标选项明确“先停止当前运行，再切换；不会自动重启运行”。已排队的消息保留并显示显式重发入口，使用既有重发命令。Renderer 不另建 stop-then-switch 编排，也不重发当前输入。
+已有 Task 的菜单读取 Host 的 availableApprovalModes、当前模式及 revision。提交后等待 canonical Snapshot。运行中切换保留排队消息，已开始的工具继续执行，下一次权限决定采用新模式。快照发布本次 revision 时菜单解锁，核对期间显示「已受理，运行结束后核对」。失败时展示 Host 确认的模式与原因。保留已发出的旧策略卡，注明「这项请求按切换前的规则处理」，只提供允许一次和拒绝一次。
 
 恢复原会话、结果未知与失败各自提供真实状态文字。超时或断连不能呈现成功，结果未确认时提供显式“刷新状态”，只刷新 Snapshot；用户查看最新模式后才可再次选择。菜单使用既有键盘导航、可见 focus 与 Escape/选择后 trigger 焦点恢复，完全访问边界说明保持可读；390px 窄窗控件换行且不得遮挡发送/停止动作。
 
@@ -1516,7 +1516,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。OAuth 尚未完成
 ### 19.7 权限策略
 
 - Host 未发布 permission capability 时不显示模式入口；选择、费用与边界说明、评审状态、只读旧会话以及人工响应符合 §10；
-- 默认 profile 只影响新 Task；Task effective profile 不可变，Run provenance、same-profile fresh/restore、Task archive/delete 和 Scheduled noninteractive 语义一致；已有 Task 不显示伪切换；
+- 默认模式影响新 Task，已有 Task 可单独切换；各 Run 的创建 profile 保留。验证切换前产生的审批卡、终态核对结果和旧停止记录的显示；
 - `full_access` 文案明确保留 AgentCore 核心保护、操作系统权限、服务授权和进程身份边界，不宣称 root、Sandbox 或 Workspace trust；选择动作不再追加第二个确认 modal；
 - 权限卡片只显示当前 request 支持的 once/Session choice，不显示跨 Session 持久授权；
 - 权限卡每次只有一个智能紫主操作：默认为“允许一次”；仅当 request 提供 `allow_session` 时，在该主操作的分裂展开菜单中显示“本会话允许相同参数”。拒绝是视觉中性但语义清晰的独立操作，`deny_session` 如存在放在其自身展开选项中；不得并列多个紫色主按钮；
