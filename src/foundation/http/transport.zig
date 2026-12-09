@@ -373,7 +373,12 @@ pub const Engine = struct {
     pub fn init(self: *Engine, allocator: std.mem.Allocator, io: Io) void {
         self.* = .{ .io = io, .socket_vtable = io.vtable.*, .memory = .{ .backing = allocator }, .reported = .now(io, .boot) };
         self.socket_vtable.netLookup = resolver.numericLookup;
-        self.socket_vtable.random = ConnectRace.handshakeEntropy;
+        // Each race worker already owns exactly one numeric address. Keep
+        // std's nested lookup/connect on that worker (the queues hold one
+        // result), so netConnectIp can observe this specific TLS attempt.
+        self.socket_vtable.async = Io.noAsync;
+        self.socket_vtable.groupAsync = Io.noGroupAsync;
+        self.socket_vtable.netConnectIp = ConnectRace.connectIp;
         for (&self.slots) |*slot| slot.* = .{ .client = .{
             .io = .{ .vtable = &self.socket_vtable, .userdata = io.userdata },
             .allocator = self.memory.allocator(),
@@ -1109,23 +1114,22 @@ const ConnectRace = struct {
         }
     }
 
-    // Zig 0.16 creates the TLS client on the dialing thread after TCP has
-    // connected. Its sole Client.io.random call seeds that handshake before
-    // ClientHello. Observe that boundary and delegate entropy to the real Io.
-    // Nested numeric lookup and TCP tasks need no thread-local context.
-    threadlocal var dialing: ?*Operation = null;
+    threadlocal var dialing: ?*ConnectRace = null;
 
     fn dial(self: *ConnectRace, options: Client.ConnectTcpOptions) Client.ConnectTcpError!*Client.Connection {
         const previous = dialing;
-        dialing = self.operation;
+        dialing = self;
         defer dialing = previous;
         return self.client.connectTcpOptions(options);
     }
 
-    fn handshakeEntropy(_: ?*anyopaque, bytes: []u8) void {
-        const operation = dialing.?;
-        operation.attempts.handshake.store(true, .release);
-        operation.io().random(bytes);
+    fn connectIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        const race = dialing.?;
+        const socket = try race.operation.io().vtable.netConnectIp(userdata, address, options);
+        if (race.criteria.protocol == .tls and !race.stopping()) {
+            race.operation.attempts.handshake.store(true, .release);
+        }
+        return socket;
     }
 
     fn attempt(self: *ConnectRace, io: Io, index: usize) Attempt {
@@ -1305,10 +1309,14 @@ pub const Request = struct {
         if (operation.reused and !operation.retried) operation.stats.head_ms_reused.record(elapsed) else operation.stats.head_ms_new.record(elapsed);
         self.operation.idle_limit = idleLimit(&response.head);
         const status = response.head.status;
-        self.body_complete = self.method == .HEAD or status == .no_content or status == .not_modified or status.class() == .informational;
+        const has_body = self.method != .HEAD and status != .no_content and status != .not_modified and status.class() != .informational;
+        // std may expose a non-final informational response or a 101 upgrade.
+        // Neither can begin another HTTP exchange on this connection.
+        if (status.class() == .informational) self.raw.connection.?.closing = true;
+        self.body_complete = !has_body;
         if (self.body_complete) self.raw.reader.state = .ready;
         self.operation.phase = if (self.body_complete) .complete else .body;
-        return .{ .head = response.head, .request = self };
+        return .{ .head = response.head, .has_body = has_body, .request = self };
     }
 
     pub fn readAll(self: *Request, response: *Response, output: []u8) Error![]u8 {
@@ -1342,9 +1350,10 @@ pub const Request = struct {
 /// keep it at a stable address for the duration of the synchronous consumer.
 pub const Response = struct {
     head: Client.Response.Head,
+    has_body: bool,
     request: *Request,
 
-    pub fn openBody(self: *Response, body: *Body, reader_buffer: []u8) Error!void {
+    pub fn openBody(self: *const Response, body: *Body, reader_buffer: []u8) Error!void {
         body.* = .{
             .request = self.request,
             .reader = .{ .vtable = &.{ .stream = Body.stream }, .buffer = reader_buffer, .seek = 0, .end = 0 },

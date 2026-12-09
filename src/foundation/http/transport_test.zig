@@ -72,7 +72,7 @@ test "HTTP fixed execution closes controls and consumes a real response" {
 }
 
 const Faults = struct {
-    const Mode = enum { first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, stalled_single };
+    const Mode = enum { first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, tls_then_stall, stalled_single };
     var original: Io = undefined;
     var mode: Mode = .first_v4;
     var active: std.atomic.Value(usize) = .init(0);
@@ -154,11 +154,11 @@ const Faults = struct {
             queue.putOne(original, .{ .address = only }) catch return error.Canceled;
             return;
         }
-        if (mode == .tls_then_refused) {
-            // The TLS peer first, then an address that refuses TCP.
+        if (mode == .tls_then_refused or mode == .tls_then_stall) {
+            // One TLS peer, then a TCP refusal or stall.
             queue.putOne(original, .{ .address = .{ .ip4 = .loopback(options.port) } }) catch return error.Canceled;
             var refusing: Io.net.IpAddress = .{ .ip4 = .loopback(options.port) };
-            refusing.ip4.bytes[3] = 4;
+            refusing.ip4.bytes[3] = if (mode == .tls_then_refused) 4 else 2;
             queue.putOne(original, .{ .address = refusing }) catch return error.Canceled;
             return;
         }
@@ -442,28 +442,34 @@ test "HTTP established TCP with a stalled TLS handshake reports tls and not_sent
 }
 
 test "HTTP TLS failure is not replaced by later connection failures or idle lanes" {
-    var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
-    defer threaded.deinit();
-    var vtable: Io.VTable = undefined;
-    const io = faultIo(&threaded, &vtable, .tls_then_refused);
-    var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, io);
-    engine.lookup = Faults.lookup;
-    defer engine.deinit();
-    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try address.listen(std.testing.io, .{});
-    defer listener.deinit(std.testing.io);
-    var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
-    const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
-    const url = try std.fmt.allocPrint(std.testing.allocator, "https://fixture.test:{d}/post", .{listener.socket.address.getPort()});
-    defer std.testing.allocator.free(url);
-    var output: [8]u8 = undefined;
-    const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-    try std.testing.expectError(error.TlsFailed, result.outcome.completed);
-    try std.testing.expectEqual(@as(usize, 2), Faults.attempts.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
+    for ([_]Faults.Mode{ .tls_then_refused, .tls_then_stall }) |mode| {
+        var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
+        defer threaded.deinit();
+        var vtable: Io.VTable = undefined;
+        const io = faultIo(&threaded, &vtable, mode);
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, io);
+        engine.lookup = Faults.lookup;
+        defer engine.deinit();
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(std.testing.io, .{});
+        defer listener.deinit(std.testing.io);
+        var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
+        const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
+        const url = try std.fmt.allocPrint(std.testing.allocator, "https://fixture.test:{d}/post", .{listener.socket.address.getPort()});
+        defer std.testing.allocator.free(url);
+        var output: [8]u8 = undefined;
+        const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake }) } }, fetch, .{ url, "body", &output });
+        thread.join();
+        try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+        if (mode == .tls_then_stall) {
+            try std.testing.expectEqual(error.TlsFailed, result.outcome.failed);
+        } else try std.testing.expectError(error.TlsFailed, result.outcome.completed);
+        try std.testing.expectEqual(contract.Phase.tls, result.diagnostic.?.phase);
+        try std.testing.expectEqual(contract.Send.not_sent, result.send);
+        try std.testing.expectEqual(@as(usize, 2), Faults.attempts.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
+    }
 }
 
 test "HTTP starts later addresses 250 ms apart and caps only attempts with addresses behind them" {
