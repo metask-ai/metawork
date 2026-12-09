@@ -2181,6 +2181,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    agent_http_transport.addImport("metawork_http_contract", metawork_http_contract);
     const metawork_log_contract = b.createModule(.{
         .root_source_file = b.path("src/foundation/log/contract.zig"),
         .target = target,

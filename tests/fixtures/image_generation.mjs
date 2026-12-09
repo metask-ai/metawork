@@ -141,6 +141,14 @@ const server = createServer(async (request, response) => {
         response.writeHead(502);
         return response.end();
       }
+      if (mode === "video-download-short") {
+        response.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": mp4.length + 1024,
+          connection: "close",
+        });
+        return response.end(mp4);
+      }
       if (mode === "video-download-hold") {
         response.writeHead(200, { "content-type": "video/mp4" });
         response.write(mp4);

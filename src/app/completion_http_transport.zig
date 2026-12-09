@@ -17,6 +17,7 @@ pub const Backend = struct {
 
     fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, response_buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *Backend = @ptrCast(@alignCast(context.?));
+        if (request.evidence) |evidence| evidence.* = .{ .send = .not_sent };
         if (request.connect_timeout_ms == 0 or request.idle_timeout_ms == 0) return error.InvalidHttp;
         const result = self.http.run(.{
             .consumer = .completion,
@@ -25,6 +26,7 @@ pub const Backend = struct {
             .budget = .{ .progress = .{ .connect = .fromMilliseconds(request.connect_timeout_ms), .idle = .fromMilliseconds(request.idle_timeout_ms) } },
             .cancellation = .event(&cancellation.event),
         }, fetch, .{ request, response_buffer });
+        if (request.evidence) |evidence| evidence.* = .{ .send = result.send, .diagnostic = result.diagnostic };
         const writing = if (result.diagnostic) |fact| fact.phase == .send else false;
         return switch (result.outcome) {
             .completed => |response| response catch |err| mapError(err, writing),

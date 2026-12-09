@@ -1156,6 +1156,17 @@ fn callBackChecked(
     request: rpc.Request(callback),
     withdrawn: ?Withdrawn,
 ) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
+    return callBackTracked(self, callback, handle, request, withdrawn, null);
+}
+
+fn callBackTracked(
+    self: *Server,
+    comptime callback: rpc.Callback,
+    handle: u64,
+    request: rpc.Request(callback),
+    withdrawn: ?Withdrawn,
+    queued: ?*bool,
+) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
     const bytes = rpc.encodeRequest(callback, self.allocator, handle, request) catch self.fail(.resource_unavailable);
     defer {
         std.crypto.secureZero(u8, bytes);
@@ -1170,6 +1181,7 @@ fn callBackChecked(
         self.callbacks.discardUnsent(correlation);
         return if (submitted == .closed) error.LinkClosed else error.CallbackUnavailable;
     }
+    if (queued) |sent| sent.* = true;
     var withdrawal: Withdrawal = undefined;
     const claimed = if (withdrawn) |value| watched: {
         withdrawal = .{ .server = self, .correlation = correlation, .signal = value };
@@ -1474,7 +1486,8 @@ const RunEffects = struct {
     ) contract.http_transport.Error!contract.http_transport.Response {
         const side = sideOf(context);
         const self = side.effects;
-        var answer = callBack(self.server, .media_perform, self.handle, .{
+        var queued = false;
+        var answer = callBackTracked(self.server, .media_perform, self.handle, .{
             .run_id = self.run_id,
             .tool = side.tool,
             .request = .{
@@ -1489,9 +1502,13 @@ const RunEffects = struct {
                 .source = request.source,
             },
             .response_capacity = response_buffer.len,
-        }, .http(cancellation)) orelse return error.Unexpected;
+        }, .http(cancellation), &queued) catch {
+            if (request.evidence) |facts| facts.* = .{ .send = if (queued) .may_have_been_sent else .not_sent };
+            return error.Unexpected;
+        };
         defer answer.deinit();
-        const response = switch (answer.value) {
+        if (request.evidence) |facts| facts.* = answer.value.evidence;
+        const response = switch (answer.value.outcome) {
             .failure => |failure| return httpError(failure),
             .response => |value| value,
         };

@@ -2857,7 +2857,7 @@ pub const Session = struct {
                 .invalid_arguments, .cancelled => .user,
                 .capacity => .internal,
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
-                .unavailable, .outcome_unknown => .unknown,
+                .unavailable, .not_sent, .outcome_unknown => .unknown,
             },
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
@@ -3100,6 +3100,7 @@ pub const Session = struct {
         defer {
             self.lock();
             self.video_cancellation = null;
+            if (!call.sent) self.video_attempted = false;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };

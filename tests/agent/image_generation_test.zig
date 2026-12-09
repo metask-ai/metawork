@@ -2278,6 +2278,93 @@ fn expectVideoIdentityEncoding(trace: []const u8) !void {
     , observed.written());
 }
 
+test "media create failures carry send evidence through the execution process to both tools" {
+    const Io = std.Io;
+    const Fault = struct {
+        adapter: backend.Backend,
+        kind: enum { dns, tcp, lost },
+        checked: bool = false,
+        fn lookup(_: ?*anyopaque, _: Io.net.HostName, q: *Io.Queue(Io.net.HostName.LookupResult), _: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+            defer q.close(std.testing.io);
+            return error.UnknownHostName;
+        }
+        fn refused(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            return error.ConnectionRefused;
+        }
+        fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const facts = request.evidence orelse return error.Unexpected;
+            if (self.kind == .lost) {
+                // The Host received no answer to a POST it admitted.
+                facts.* = .{ .send = .may_have_been_sent, .diagnostic = .{ .phase = .head, .cause = .read_failed, .elapsed_ms = 1 } };
+                self.checked = request.method == .post;
+                return error.ReadFailed;
+            }
+            var local = request;
+            local.url = if (self.kind == .dns) "http://fixture.invalid/create" else "http://127.0.0.1/create";
+            const result = self.adapter.transport().perform(local, cancellation, output);
+            const expected: @FieldType(@TypeOf(facts.diagnostic.?), "cause") = if (self.kind == .dns) .dns_failed else .connect_failed;
+            self.checked = facts.send == .not_sent and facts.diagnostic != null and facts.diagnostic.?.cause == expected;
+            return result;
+        }
+    };
+    for ([_]bool{ false, true }) |video| {
+        var h: Harness = undefined;
+        try h.init(if (video) "video" else "success", .{});
+        defer h.deinit();
+        var io_table = std.testing.io.vtable.*;
+        io_table.netConnectIp = Fault.refused;
+        var http_engine: @import("metawork_http_transport").Engine = undefined;
+        http_engine.init(std.testing.allocator, .{ .userdata = std.testing.io.userdata, .vtable = &io_table });
+        http_engine.lookup = Fault.lookup;
+        defer http_engine.deinit();
+        var wake: Io.Event = .unset;
+        var execution: @import("app_execution_client").Owner = undefined;
+        try execution.init(std.testing.io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        });
+        defer execution.deinit();
+        const port = execution.runtimePort();
+        var gateway: VideoGateway = .{ .harness = &h };
+        var output = try initVideoOutput(&h);
+        defer output.deinit();
+        for (std.enums.values(@FieldType(Fault, "kind"))) |kind| {
+            const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+            var fault: Fault = .{ .adapter = .{ .http = &http_engine }, .kind = kind };
+            const transport: agent.CompletionTransport = .{ .context = &fault, .perform_fn = Fault.perform };
+            const image_input: agent.ImageGenerationRunInput = .{
+                .binding = .{ .endpoint = "https://fixture.invalid/images", .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
+                .transport = transport,
+            };
+            var video_input = gateway.input(output.port());
+            video_input.transport = transport;
+            const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
+            defer std.testing.allocator.free(before);
+            const id = try route.session.prepareRunWithTools(.{ .text = if (video) video_prompt else "Generate the fixture image." }, if (video) null else image_input, null, null, if (video) video_input else null);
+            {
+                var run = switch (route.session.beginRunOutcome(id)) {
+                    .run => |run| run,
+                    .failure => return error.BeginRunFailed,
+                };
+                defer run.deinit();
+                var terminal = run.execute();
+                defer terminal.deinit();
+                try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+            }
+            try std.testing.expect(fault.checked);
+            const trace = try h.trace();
+            defer std.testing.allocator.free(trace);
+            try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], if (kind == .lost) "outcome_unknown" else "not_sent") != null);
+            try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+            try port.releaseClosedSession(route.session);
+        }
+    }
+}
+
 test "GenerateVideo reports a filesystem output failure when its destination directory is a file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2434,6 +2521,27 @@ test "GenerateVideo reports a failed content request as a download failure" {
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
     try h.evidence(0, 0, "download_failed");
     try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
+}
+
+test "GenerateVideo removes a partial MP4 when the HTTP body ends early" {
+    var h: Harness = undefined;
+    try h.init("video-download-short", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
+    defer run.deinit();
+    var terminal = run.execute();
+    defer terminal.deinit();
+    try h.evidence(0, 0, "download_failed");
+    var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
 }
 
 test "GenerateVideo canonical Core cannot submit a second request after an uncertain outcome" {

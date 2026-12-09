@@ -1,5 +1,12 @@
 const std = @import("std");
 
+const contract = @import("metawork_http_contract");
+
+pub const Evidence = struct {
+    send: contract.Send,
+    diagnostic: ?contract.Diagnostic = null,
+};
+
 pub const Header = struct {
     name: []const u8,
     value: []const u8,
@@ -7,6 +14,8 @@ pub const Header = struct {
 };
 
 pub const HttpRequest = struct {
+    /// Optional synchronous result, also written on transport failure.
+    evidence: ?*Evidence = null,
     url: []const u8,
     headers: []const Header,
     body: []const u8,
@@ -96,6 +105,8 @@ pub const Transport = struct {
         cancellation: *const Cancellation,
         response_buffer: []u8,
     ) Error!Response {
+        // A transport without affirmative evidence cannot rule out delivery.
+        if (request.evidence) |evidence| evidence.* = .{ .send = .may_have_been_sent };
         return self.perform_fn(
             self.context,
             request,

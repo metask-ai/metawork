@@ -90,6 +90,8 @@ perform(http_request, cancellation, response_buffer)
 
 `http_request` 携带必填的 `connect_timeout_ms`，约束 DNS、TCP 与 TLS 建立。`idle_timeout_ms` 由同一消费者提供，约束一次没有 socket 字节进展的等待。两者均计入系统睡眠，取消覆盖整次调用。与输出预算相同，每个消费者显式提供自己的连接预算，不由 codec 或 Application adapter 私设默认值；`Completion.Request` 在 Transport 前拒绝零预算及超过 60 秒的连接预算。`http_request` 同时携带必填的 `source`，即所绑定的 `provider_id`，只用于 Application 的连接复用隔离，不进入 HTTP 请求，codec 从类型上不可见。
 
+调用方可通过同步输出取得每次调用的 `send` 及可选 HTTP 诊断，成功与失败均可读取。Application 从共享 HTTP 引擎取得这些事实。媒体 RPC 将它们与响应或错误一起传给执行进程。
+
 Application 的 Completion adapter 通过共享 HTTP 执行层完成一次请求：
 
 - 响应完整写入有界 caller-owned buffer；
@@ -99,7 +101,7 @@ Application 的 Completion adapter 通过共享 HTTP 执行层完成一次请求
 - 生产 TLS 使用系统 CA，不接受 Completion 自定义证书配置；
 - redirect 不自动跟随。
 
-Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界缓冲的 GET，以及在请求 worker 内借用成功响应 reader 的 GET。视频下载使用流式 GET，reader 和 header 仅在同步回调内有效。视频创建、轮询和下载使用 `require_identity_encoding` 声明需要原始响应字节，由 Application 适配器设置标准请求头。请求返回前须等待读取和回调静止，协议与落盘规则由 [AgentCore 集成契约](agentcore-integration.md#host-tools)定义。
+Completion 使用有界 buffered fetch。共享 HTTP adapter 还支持带有界缓冲的 GET，以及在请求 worker 内借用成功响应 reader 的 GET。视频下载使用流式 GET，reader 仅在同步回调内有效，头部字符串应在开始读正文前消费。读取器在报告 EOF 前校验分帧，回调遇到的读取错误会作为原请求错误返回。视频创建、轮询和下载使用 `require_identity_encoding` 声明需要原始响应字节，由 Application 适配器设置标准请求头。请求返回前须等待读取和回调静止，协议与落盘规则由 [AgentCore 集成契约](agentcore-integration.md#host-tools)定义。
 
 ## 5. Completion 结果
 

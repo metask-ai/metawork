@@ -1453,7 +1453,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .image => if (value.effects.image) |image| image.transport else null,
         .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
-    } else null) orelse return rpc.encodeOk(method, allocator, .{ .failure = .Unexpected });
+    } else null) orelse return rpc.encodeOk(method, allocator, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
     // What one answer can carry, less room for the rest of it.
     const limit = owner.options.message_limits.response -| 64 * 1024;
     var capture: StreamCapture = .{ .allocator = allocator, .limit = limit };
@@ -1464,7 +1464,9 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     callback.watchHttp(&cancellation);
     defer callback.unwatchHttp();
     const wire = request.request;
+    var evidence: contract.http_transport.Evidence = undefined;
     const response = transport.perform(.{
+        .evidence = &evidence,
         .url = wire.url,
         .headers = wire.headers,
         .body = wire.body,
@@ -1478,11 +1480,11 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         const failure: rpc.HttpFailure = switch (err) {
             inline else => |tag| @field(rpc.HttpFailure, @errorName(tag)),
         };
-        return rpc.encodeOk(method, allocator, .{ .failure = failure });
+        return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .failure = failure } });
     };
     if (capture.failed or capture.bytes.len >= limit and capture.received)
-        return rpc.encodeOk(method, allocator, .{ .failure = .ResponseTooLarge });
-    return rpc.encodeOk(method, allocator, .{ .response = .{
+        return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .failure = .ResponseTooLarge } });
+    return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .response = .{
         .status = response.status,
         .body = response.body,
         .stream = if (capture.received) .{
@@ -1490,7 +1492,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
             .content_length = capture.content_length,
             .bytes = capture.bytes,
         } else null,
-    } });
+    } } });
 }
 
 /// The installation capability the Session named by `handle` gave its Runs.

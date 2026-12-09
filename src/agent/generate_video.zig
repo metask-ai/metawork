@@ -76,6 +76,7 @@ pub const Failure = union(enum) {
     unavailable,
     capacity,
     cancelled,
+    not_sent,
     outcome_unknown,
     provider_rejected,
     invalid_response,
@@ -94,7 +95,7 @@ pub const Failure = union(enum) {
                 .link_closed => .unknown,
             },
             .cleanup_incomplete => .environment,
-            .download_failed, .outcome_unknown, .unavailable => .unknown,
+            .download_failed, .outcome_unknown, .not_sent, .unavailable => .unknown,
         };
     }
 };
@@ -182,8 +183,12 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
     std.mem.copyForwards(u8, auth[7..][0..token.len], token);
     @memcpy(auth[0..7], "Bearer ");
     if (call.cancellation.isRequested()) return error.Cancelled;
-    if (body.len != 0) call.sent = true;
+    var evidence: http.Evidence = undefined;
+    defer if (body.len != 0) {
+        call.sent = evidence.send == .may_have_been_sent;
+    };
     return input.transport.perform(.{
+        .evidence = if (body.len != 0) &evidence else null,
         .url = endpoint,
         .require_identity_encoding = true,
         .method = if (body.len == 0) .get else .post,
@@ -224,7 +229,11 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
     }
-    const created = request(input, call, input.endpoint, body, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .unavailable };
+    const created = request(input, call, input.endpoint, body, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
+        error.Cancelled => .cancelled,
+        error.CredentialUnavailable => .unavailable,
+        else => .not_sent,
+    } };
     switch (created.status) {
         200...299 => {},
         400, 401, 403, 404, 422, 429 => return .{ .failed = .provider_rejected },
