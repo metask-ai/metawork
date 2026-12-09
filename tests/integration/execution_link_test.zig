@@ -1741,64 +1741,116 @@ test "an MCP server's transport stays in the UI half, and the execution process 
     try std.testing.expect(recorder.destroyed);
 }
 
+/// A restart clock that moves only when the test moves it.
+const ManualClock = struct {
+    ms: std.atomic.Value(i64) = .init(0),
+
+    fn read(context: ?*anyopaque) i64 {
+        const self: *ManualClock = @ptrCast(@alignCast(context.?));
+        return self.ms.load(.acquire);
+    }
+
+    fn advance(self: *ManualClock, by_ms: i64) void {
+        _ = self.ms.fetchAdd(by_ms, .acq_rel);
+    }
+
+    fn restartClock(self: *ManualClock) execution_client.RestartClock {
+        return .{ .context = self, .now_ms_fn = read };
+    }
+};
+
+/// Asks an owner whose fixture ends right after agreeing on identity, as any
+/// caller asks for a process.
+const DyingStarts = struct {
+    owner: *execution_client.Owner,
+    root: []const u8,
+
+    /// One ask that starts a process, then the death it ends in, counted.
+    fn askAndLose(self: DyingStarts) !void {
+        const counted = self.quickLosses() + 1;
+        if (self.owner.runtimePort().createSessionRoute(plainSessionOptions(self.root))) |_| return error.ProcessServed else |_| {}
+        var waited: u64 = 0;
+        while (self.quickLosses() != counted) : (waited += wait_tick_ms) {
+            if (waited >= wait_limit_ms) return error.LossNeverCounted;
+            try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+        }
+        _ = self.owner.takeLoss();
+        self.owner.sweep();
+    }
+
+    /// Asks a hold answers: none starts a process, so none is lost.
+    fn askHeld(self: DyingStarts, asks: usize) !void {
+        const started = self.owner.started;
+        for (0..asks) |_| {
+            if (self.owner.runtimePort().createSessionRoute(plainSessionOptions(self.root))) |_| return error.ProcessServed else |_| {}
+        }
+        try std.testing.expectEqual(started, self.owner.started);
+        try std.testing.expect(self.owner.takeLoss() == null);
+    }
+
+    fn quickLosses(self: DyingStarts) u32 {
+        self.owner.mutex.lockUncancelable(io);
+        defer self.owner.mutex.unlock(io);
+        return self.owner.quick_losses;
+    }
+};
+
+fn expectStartHeld(holds: *EventRecorder, count: usize, quick_losses: i64, hold_ms: i64) !void {
+    const record = holds.snapshot();
+    try std.testing.expectEqual(count, record.count);
+    try std.testing.expectEqual(.warn, record.level);
+    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
+    defer row.deinit();
+    try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
+    try std.testing.expectEqual(quick_losses, row.value.object.get("quick_losses").?.integer);
+    try std.testing.expectEqual(hold_ms, row.value.object.get("hold_ms").?.integer);
+}
+
 test "a process that dies on every start is not started again on every ask" {
     // Whatever asks for a process -- a catalog refresh after a loss, a
     // schedule, a message -- asks the owner, so the bound has to be there.
     // The caller here asks again as soon as it hears of a loss, which is the
-    // worst any of them does.
+    // worst any of them does. The restart policy reads the test's clock, so a
+    // hold ends when the test moves it, however long a start takes here.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
+    var clock: ManualClock = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--no-runtime" }, fixture_message_limits, null);
     var holds: EventRecorder = .{ .event = .@"execution.start_held" };
     owner.options.log_sink = log.testing.sink(&holds, EventRecorder.collect);
+    owner.options.restart_clock = clock.restartClock();
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    const port = owner.runtimePort();
+    const starts: DyingStarts = .{ .owner = &owner, .root = root };
 
-    const window_ms: i64 = 4_000;
-    const began = std.Io.Timestamp.now(io, .awake);
-    var asks: u32 = 0;
-    while (began.durationTo(.now(io, .awake)).toMilliseconds() < window_ms) : (asks += 1) {
-        if (port.createSessionRoute(.{
-            .task_id = 1,
-            .binding_epoch = 1,
-            .model_binding = .{
-                .target = .{
-                    .provider_id = "fixture-provider",
-                    .protocol = .anthropic_messages,
-                    .base_url = "",
-                    .model = "fixture-model",
-                },
-                .credential = "fixture-secret",
-            },
-            .permission_mode = .default,
-            .shell_policy = .disabled,
-            .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
-            .canonical_user_home = root,
-            .workspace_epoch = "",
-        })) |_| return error.ProcessServed else |_| {}
-        _ = owner.takeLoss();
-        owner.sweep();
-        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    // Unheld, a start follows every ask, and the third quick death in a row
+    // holds the next start for two seconds.
+    for (1..4) |start| {
+        try starts.askAndLose();
+        try std.testing.expectEqual(@as(u32, @intCast(start)), owner.started);
     }
-    // Three quick deaths, then a two-second hold, one more, then a
-    // four-second hold. Unheld, a start follows every ask.
-    try std.testing.expect(owner.started >= 3);
-    try std.testing.expect(owner.started <= 5);
-    try std.testing.expect(asks > 50);
-    const record = holds.snapshot();
-    try std.testing.expect(record.count > 0 and record.count <= owner.started);
-    try std.testing.expectEqual(.warn, record.level);
-    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
-    defer row.deinit();
-    try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
-    try std.testing.expect(row.value.object.get("quick_losses").?.integer >= 3);
-    try std.testing.expect(row.value.object.get("hold_ms").?.integer >= 2000);
+    try expectStartHeld(&holds, 1, 3, 2_000);
+    // Held, no ask starts one until the hold is over, however many come.
+    try starts.askHeld(100);
+    clock.advance(1_999);
+    try starts.askHeld(1);
+    // Over: one start, one more quick death, and a hold twice as long.
+    clock.advance(1);
+    try starts.askAndLose();
+    try std.testing.expectEqual(@as(u32, 4), owner.started);
+    try expectStartHeld(&holds, 2, 4, 4_000);
+    try starts.askHeld(100);
+    clock.advance(3_999);
+    try starts.askHeld(1);
+    clock.advance(1);
+    try starts.askAndLose();
+    try std.testing.expectEqual(@as(u32, 5), owner.started);
+    try expectStartHeld(&holds, 3, 5, 8_000);
 }
 
 // ---------------------------------------------------------------------------
