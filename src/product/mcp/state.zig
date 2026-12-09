@@ -563,6 +563,21 @@ pub const ConnectionLoss = struct {
     pub const max_attempts: u8 = retry_delays_ms.len + 1;
 };
 
+/// The server is connected in `activation` and its catalog is still fresh:
+/// what the MCP page shows as ready.
+pub fn serverReady(activation: *const lifecycle.McpActivation, server_id: []const u8) bool {
+    for (activation.serverHealth()) |health| {
+        if (!std.mem.eql(u8, health.id, server_id)) continue;
+        if (health.state != .ready) return false;
+        const age = activation.catalogAgeMs() orelse return false;
+        for (activation.catalogServers()) |server|
+            if (std.mem.eql(u8, &server.binding_identity, &health.binding_identity))
+                return server.fresh and age < server.ttl_remaining_ms;
+        return false;
+    }
+    return false;
+}
+
 pub const McpProductState = struct {
     preparation: mcp_configuration.Preparation,
     activation: ?*lifecycle.McpActivation,

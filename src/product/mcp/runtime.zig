@@ -211,6 +211,7 @@ pub const Runtime = struct {
     fn installCommittedDesired(self: *Runtime, admission: McpAdmissionAuthority) void {
         self.observeOauthTime();
         policy.installCommittedDesiredState(&self.state, &self.state.management.?, admission);
+        self.pruneConnectionLosses();
         self.finishConvergence();
     }
 
@@ -659,7 +660,7 @@ pub const Runtime = struct {
     /// handshake fails reports too, and must not start its count over.
     pub fn observeConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
         if (self.shutting_down) return false;
-        if (!self.memberLoaded(server_id, &source)) return false;
+        if (!self.connectionRecoverable(server_id, &source)) return false;
         const reported_after = self.nextRefreshGeneration();
         const losses = &self.state.connection_losses;
         const existing = for (losses.items) |*loss| {
@@ -683,14 +684,21 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn memberLoaded(self: *const Runtime, server_id: []const u8, source: *const [32]u8) bool {
+    /// Only a member the Runtime serves at `source`, and that the user has
+    /// enabled at that same source, has a connection to recover. A disabled
+    /// member kept for a Run in progress has none, and neither has one an
+    /// edit or a removal is about to take away.
+    fn connectionRecoverable(self: *const Runtime, server_id: []const u8, source: *const [32]u8) bool {
         const management = if (self.state.management) |*value| value else return false;
         const manifest = if (management.runtime_manifest) |*value| value else return false;
-        for (manifest.entries) |entry| {
-            if (!std.mem.eql(u8, entry.id, server_id)) continue;
-            return entry.state == .loaded and std.mem.eql(u8, &entry.state.loaded, source);
-        }
-        return false;
+        const loaded = for (manifest.entries) |entry| {
+            if (std.mem.eql(u8, entry.id, server_id))
+                break entry.state == .loaded and std.mem.eql(u8, &entry.state.loaded, source);
+        } else false;
+        if (!loaded) return false;
+        const desired = management.desiredRegistry() orelse return false;
+        const server = state_module.findMcpServer(desired.servers, server_id) orelse return false;
+        return server.enabled and std.mem.eql(u8, &configuration.runtimeDescriptorFingerprint(server), source);
     }
 
     /// The request generation the next refresh to open connections will
@@ -761,9 +769,9 @@ pub const Runtime = struct {
         var index: usize = 0;
         while (index < losses.items.len) {
             const loss = &losses.items[index];
-            const ready = generation >= loss.reported_after and if (activation) |current| for (current.serverHealth()) |health| {
-                if (std.mem.eql(u8, health.id, loss.server_id)) break health.state == .ready;
-            } else false else false;
+            // Ready as the MCP page shows it: connected, with a fresh catalog.
+            const ready = generation >= loss.reported_after and
+                if (activation) |current| state_module.serverReady(current, loss.server_id) else false;
             if (ready) {
                 if (self.ports.log_sink) |sink| sink.record(.info, .@"mcp.connection_restored", .{
                     .mcp_server_id = log.OpaqueId.mcpServer(loss.server_id),
@@ -798,14 +806,14 @@ pub const Runtime = struct {
         self.markChanged();
     }
 
-    /// A member the Runtime no longer holds, or holds at another source, has
-    /// no connection left to recover.
+    /// Drops the losses of members with no connection left to recover: no
+    /// longer held, held at another source, disabled, edited or removed.
     fn pruneConnectionLosses(self: *Runtime) void {
         const losses = &self.state.connection_losses;
         var index: usize = 0;
         while (index < losses.items.len) {
             const loss = losses.items[index];
-            if (self.memberLoaded(loss.server_id, &loss.source)) {
+            if (self.connectionRecoverable(loss.server_id, &loss.source)) {
                 index += 1;
                 continue;
             }
@@ -4962,6 +4970,7 @@ test "MCP process observations reject old attempts and changed sources" {
 /// One approved, loaded member, as an apply leaves it, with no catalog yet.
 const ConnectionLossTest = struct {
     harness: TestHarness = .{},
+    effects: OauthTestEffects = .{},
     records: log.testing.Records = .{},
     runtime: Runtime = undefined,
     source: [32]u8 = undefined,
@@ -4993,7 +5002,14 @@ const ConnectionLossTest = struct {
         var empty = (try configuration.RuntimeManifest.candidate(allocator, &.{ .allocator = allocator, .state = .empty })).?;
         var startup = (try Startup.prepare(allocator, .{
             .preparation = &initial,
-            .management = .{ .persistence = .{ .available = true }, .credentials = .{ .available = true }, .limits = test_limits, .runtime_manifest = &empty },
+            .management = .{
+                .persistence = .{ .context = &self.effects, .available = true, .commit_journal_fn = OauthTestEffects.journal, .commit_registry_fn = OauthTestEffects.registry, .clear_journal_fn = OauthTestEffects.clear },
+                .credentials = .{ .context = &self.effects, .available = true, .probe_fn = OauthTestEffects.probe, .create_fn = OauthTestEffects.create, .delete_fn = OauthTestEffects.delete },
+                .locator_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .identity_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .limits = test_limits,
+                .runtime_manifest = &empty,
+            },
         })).?;
         var ports = self.harness.ports();
         ports.log_sink = self.records.sink();
@@ -5244,6 +5260,45 @@ test "a loss waits out a paused catalog and reconnects once an apply lifts the p
     try t.expectStatus("disconnected", "reconnecting");
     try t.refresh(.ready);
     try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+}
+
+test "a ready server whose catalog is already stale has not reconnected" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    // Connected, but with no fresh catalog its tools are not usable yet.
+    try t.refreshTtl(.ready, 0);
+    try std.testing.expectEqual(@as(usize, 1), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try t.expectStatus("disconnected", "reconnecting");
+}
+
+test "disabling, removing or editing a member ends its loss and its reconnection" {
+    const Change = enum { disable, remove, edit };
+    for ([_]Change{ .disable, .remove, .edit }) |change| {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer t.deinit();
+        try t.firstCatalog();
+        try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        try t.refresh(.unavailable);
+        const due = t.loss().next_attempt_ms.?;
+        const generation = t.runtime.state.management.?.desiredRegistry().?.generation;
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, switch (change) {
+            .disable => try t.runtime.setServerEnabled(generation, .{ .server_id = test_server_id, .enabled = false }),
+            .remove => try t.runtime.removeServer(generation, test_server_id),
+            .edit => try t.runtime.updateHttpConnection(generation, .{ .server_id = test_server_id, .display_name = "Fixture", .negotiation = "automatic", .timeout_ms = 2000, .url = "https://example.test/mcp", .auth_mode = .none }),
+        });
+        // The Runtime still serves the old member until an apply, perhaps for
+        // a Run in progress, but nothing is left to reconnect.
+        try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+        try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        t.harness.now_ms = due;
+        _ = t.runtime.onRefreshTimer();
+        try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    }
 }
 
 test "a loss during a running refresh waits for a refresh that started after it" {

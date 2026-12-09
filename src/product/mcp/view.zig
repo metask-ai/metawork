@@ -63,13 +63,7 @@ fn mcpRuntimeServerStatus(
             for (activation.serverHealth()) |health| {
                 if (!std.mem.eql(u8, health.id, server_id)) continue;
                 break :status switch (health.state) {
-                    .ready => fresh: {
-                        const age = activation.catalogAgeMs() orelse break :fresh .not_loaded;
-                        for (activation.catalogServers()) |server|
-                            if (std.mem.eql(u8, &server.binding_identity, &health.binding_identity))
-                                break :fresh if (server.fresh and age < server.ttl_remaining_ms) .ready else .not_loaded;
-                        break :fresh .not_loaded;
-                    },
+                    .ready => if (mcp_state.serverReady(activation, server_id)) .ready else .not_loaded,
                     .degraded => .invalid_catalog,
                     .unavailable => .@"unreachable",
                 };
