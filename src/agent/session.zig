@@ -27,6 +27,7 @@ const ModelBinding = model_binding.ModelBinding;
 // Session remains the composition root for the Session-bound domain object.
 const session_runtime = @import("session/runtime.zig");
 const session_prompt = @import("session/prompt.zig");
+const session_saved = @import("session/saved.zig");
 const session_guidance = @import("session/guidance.zig");
 const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
@@ -41,6 +42,9 @@ pub const max_submitted_inputs = surface.max_submitted_inputs;
 pub const max_submitted_input_bytes = surface.max_submitted_input_bytes;
 pub const PermissionModeUpdate = surface.PermissionModeUpdate;
 pub const ConversationBounds = surface.ConversationBounds;
+pub const SavedSession = surface.SavedSession;
+pub const SavedSessionId = surface.SavedSessionId;
+pub const SavedSessionState = surface.SavedSessionState;
 pub const RewindRefusal = surface.RewindRefusal;
 pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
@@ -607,6 +611,8 @@ pub const Session = struct {
     permission_stop_requested: bool = false,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
     core_session_identity: CoreSessionIdentity = .unbound,
+    /// Whether AgentCore keeps this Session as a saved session.
+    saved: bool = false,
     cancel_requested: bool = false,
     active_refs: usize = 0,
     active_callback_refs: usize = 0,
@@ -965,8 +971,7 @@ pub const Session = struct {
                 if (result.struct_size != @sizeOf(wire.CompactResultV1) or
                     result.window_tokens == 0 or result.window_tokens > std.math.maxInt(u32) or
                     result.manual_compact_threshold != result.window_tokens / 2 or
-                    result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or
-                    result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE or
+                    !transcriptResultValid(self.saved, result.transcript_outcome_code, result.transcript_error_code) or
                     !allZero(&result.reserved))
                 {
                     self.dependency_contract_failure = true;
@@ -1343,6 +1348,49 @@ pub const Session = struct {
             else => return error.SessionNotIdle,
         }
         return self.conversationBoundsLocked();
+    }
+
+    /// Reads what AgentCore holds of this saved Session. Idle-only, for the
+    /// reason `conversationBounds` is: both counts are of a Conversation
+    /// that must not be moving while they are read.
+    pub fn savedSessionState(self: *Session) Error!SavedSessionState {
+        self.lock();
+        defer self.unlock();
+        if (self.agent_runtime.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
+        switch (self.state) {
+            .idle => {},
+            .poisoned => return error.SessionPoisoned,
+            .closing, .closed => return error.SessionClosing,
+            else => return error.SessionNotIdle,
+        }
+        if (!self.saved) return error.SavedSessionStateUnavailable;
+        const bounds = self.conversationBoundsLocked() catch |err| return switch (err) {
+            error.RewindFailed => error.SavedSessionStateUnavailable,
+            else => err,
+        };
+        // The describe above bound the identity or failed.
+        const identity = self.core_session_identity.bound;
+        const session_id = SavedSessionId.parse(identity.bytes[0..identity.len]) orelse {
+            self.dependency_contract_failure = true;
+            self.state = .poisoned;
+            self.broadcast();
+            return error.SavedSessionStateUnavailable;
+        };
+        const raw_runtime = self.agent_runtime.runtime orelse return error.RuntimeShuttingDown;
+        const saved = session_saved.extent(
+            self.agent_runtime.allocator,
+            self.agent_runtime.api,
+            raw_runtime,
+            self.workspace_root,
+            session_id,
+        ) catch return error.SavedSessionStateUnavailable;
+        return .{
+            .session_id = session_id,
+            .message_count = bounds.message_count,
+            .saved_message_count = saved.message_count,
+            .compact_boundary = bounds.compact_boundary,
+            .saved_compact_boundary = saved.compact_boundary,
+        };
     }
 
     /// Drops the user message at `position` and everything after it, so the
@@ -2397,7 +2445,7 @@ pub const Session = struct {
 
             // Admission counts and transcript results are defined even on failed Runs.
             if (!self.submitted_inputs.reconcile(result.input_accepted_count, result.input_adopted_count) or
-                result.transcript_outcome_code != wire.TRANSCRIPT_OUTCOME_NONE or result.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE)
+                !transcriptResultValid(self.saved, result.transcript_outcome_code, result.transcript_error_code))
             {
                 self.dependency_contract_failure = true;
                 failure = .dependency_contract;
@@ -4429,6 +4477,19 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
     };
 }
 
+/// Only a saved Session writes a transcript. It reports each flush, and a
+/// failed one names its error; the saved session then stays behind until a
+/// later flush repairs it, which `savedSessionState` shows.
+fn transcriptResultValid(saved: bool, outcome_code: u32, error_code: u32) bool {
+    return switch (outcome_code) {
+        wire.TRANSCRIPT_OUTCOME_NONE => error_code == wire.TRANSCRIPT_ERROR_NONE,
+        wire.TRANSCRIPT_OUTCOME_WRITTEN => saved and error_code == wire.TRANSCRIPT_ERROR_NONE,
+        wire.TRANSCRIPT_OUTCOME_FAILED => saved and error_code >= wire.TRANSCRIPT_ERROR_PERMISSION_DENIED and
+            error_code <= wire.TRANSCRIPT_ERROR_IO,
+        else => false,
+    };
+}
+
 fn allZero(values: []const u64) bool {
     for (values) |value| if (value != 0) return false;
     return true;
@@ -4603,4 +4664,27 @@ test "delivery attestation claims only the exact successful Host receipt once" {
     try std.testing.expect(tail.delivered_files[1] == null);
     try std.testing.expect(session.takeTerminalReceiptsLocked().isEmpty());
     try std.testing.expect(session.delivery_receipts[1] != null);
+}
+
+test "a transcript write is accepted only from a saved Session and a failed one names its error" {
+    const none = wire.TRANSCRIPT_OUTCOME_NONE;
+    const written = wire.TRANSCRIPT_OUTCOME_WRITTEN;
+    const failed = wire.TRANSCRIPT_OUTCOME_FAILED;
+    const no_error = wire.TRANSCRIPT_ERROR_NONE;
+    const io_error = wire.TRANSCRIPT_ERROR_IO;
+
+    try std.testing.expect(transcriptResultValid(false, none, no_error));
+    try std.testing.expect(!transcriptResultValid(false, written, no_error));
+    try std.testing.expect(!transcriptResultValid(false, failed, io_error));
+
+    try std.testing.expect(transcriptResultValid(true, none, no_error));
+    try std.testing.expect(transcriptResultValid(true, written, no_error));
+    try std.testing.expect(transcriptResultValid(true, failed, wire.TRANSCRIPT_ERROR_PERMISSION_DENIED));
+    try std.testing.expect(transcriptResultValid(true, failed, io_error));
+
+    try std.testing.expect(!transcriptResultValid(true, none, io_error));
+    try std.testing.expect(!transcriptResultValid(true, written, io_error));
+    try std.testing.expect(!transcriptResultValid(true, failed, no_error));
+    try std.testing.expect(!transcriptResultValid(true, failed, io_error + 1));
+    try std.testing.expect(!transcriptResultValid(true, failed + 1, no_error));
 }

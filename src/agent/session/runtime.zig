@@ -3,6 +3,7 @@
 const std = @import("std");
 const multimodal = contract.multimodal;
 const prompt_profile = @import("prompt.zig");
+const saved_session = @import("saved.zig");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const wire = sdk.types;
@@ -123,6 +124,7 @@ pub const Runtime = struct {
     active_catalog_calls: usize = 0,
     active_catalog_leases: usize = 0,
     active_restore_calls: usize = 0,
+    active_transcript_calls: usize = 0,
     mcp_operation: mcp_runtime.OperationState = .{},
     mcp_registry_generation: ?u64,
     mcp_owner_id: u64,
@@ -1072,6 +1074,18 @@ pub const Runtime = struct {
         // User instructions arrive through the idle setter before the first
         // Run; a fresh Session starts from the base profile alone.
         config.prompt_profile = &prompt_profile.base_profile;
+        switch (options.saved_session) {
+            .none => {},
+            .create => config.persist_transcript = 1,
+            .open => |*saved_id| {
+                config.persist_transcript = 1;
+                config.saved_session_id = sdk.bytesView(saved_id.slice());
+                // AgentCore gives the Session the saved id; every later
+                // report of it is held to this one.
+                session.core_session_identity = boundIdentity(saved_id.slice());
+            },
+        }
+        session.saved = options.saved_session != .none;
 
         var diagnostic = emptyOwnedBytes();
         var raw_session: ?*wire.SessionHandle = null;
@@ -1092,6 +1106,21 @@ pub const Runtime = struct {
             return switch (typed_status) {
                 .mcp_not_refreshed => error.McpNotRefreshed,
                 .invalid_mcp_selection => error.InvalidMcpSelection,
+                // Everything else in the config was validated above and is
+                // what a fresh Session is created with, so for an open
+                // these two are about the saved session itself.
+                .invalid_argument => if (options.saved_session == .open)
+                    error.SavedSessionNotFound
+                else
+                    error.CoreCallFailed,
+                .logical_session_conflict => if (options.saved_session == .open)
+                    error.LogicalSessionConflict
+                else
+                    error.CoreCallFailed,
+                .invalid_state => if (options.saved_session != .none)
+                    error.SavedSessionStoreUnavailable
+                else
+                    error.CoreCallFailed,
                 else => error.CoreCallFailed,
             };
         }
@@ -1115,7 +1144,8 @@ pub const Runtime = struct {
         try checkpoint.validateLimits(options.checkpoint_limits);
         model_binding.validate(binding, .optional_sdk_default) catch
             return error.CoreCallFailed;
-        if (!std.mem.eql(u8, binding.target.model, options.expectation.model) or
+        if (session_options.saved_session != .none or
+            !std.mem.eql(u8, binding.target.model, options.expectation.model) or
             options.expectation.logical_session_id.len == 0 or
             options.expectation.logical_session_id.len > max_core_session_id_bytes or
             options.expectation.checkpoint_generation == 0 or
@@ -1240,14 +1270,7 @@ pub const Runtime = struct {
         self.active_restore_calls += 1;
         self.sessions_mutex.unlock(self.io);
 
-        var identity = CoreSessionIdentity{ .bound = .{
-            .len = options.expectation.logical_session_id.len,
-            .bytes = [_]u8{0} ** max_core_session_id_bytes,
-        } };
-        @memcpy(
-            identity.bound.bytes[0..options.expectation.logical_session_id.len],
-            options.expectation.logical_session_id,
-        );
+        const identity = boundIdentity(options.expectation.logical_session_id);
         session.* = .{
             .agent_runtime = self,
             .id = route_id,
@@ -1448,7 +1471,7 @@ pub const Runtime = struct {
         self.last_shutdown_error = null;
         self.shutting_down.store(true, .release);
         while (self.active_catalog_calls != 0 or self.mcp_operation.busy() or
-            self.active_restore_calls != 0)
+            self.active_restore_calls != 0 or self.active_transcript_calls != 0)
             self.shutdown_condition.waitUncancelable(
                 self.io,
                 &self.sessions_mutex,
@@ -1513,6 +1536,39 @@ pub const Runtime = struct {
         self.sessions[session_slot] = null;
         session.deinit();
         self.allocator.destroy(session);
+    }
+
+    pub fn deleteSavedSession(
+        self: *Runtime,
+        workspace_root: []const u8,
+        id: contract.surface.SavedSessionId,
+    ) (Error || std.mem.Allocator.Error)!void {
+        if (!isCanonicalAbsolutePath(workspace_root) or !std.unicode.utf8ValidateSlice(workspace_root))
+            return error.InvalidWorkspace;
+        self.sessions_mutex.lockUncancelable(self.io);
+        if (self.shutting_down.load(.acquire)) {
+            self.sessions_mutex.unlock(self.io);
+            return error.RuntimeShuttingDown;
+        }
+        const raw_runtime = self.runtime orelse {
+            self.sessions_mutex.unlock(self.io);
+            return error.RuntimeShuttingDown;
+        };
+        self.active_transcript_calls += 1;
+        self.sessions_mutex.unlock(self.io);
+        defer {
+            self.sessions_mutex.lockUncancelable(self.io);
+            std.debug.assert(self.active_transcript_calls > 0);
+            self.active_transcript_calls -= 1;
+            if (self.active_transcript_calls == 0 and self.shutting_down.load(.acquire))
+                self.shutdown_condition.broadcast(self.io);
+            self.sessions_mutex.unlock(self.io);
+        }
+        saved_session.delete(self.allocator, self.api, raw_runtime, workspace_root, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SavedSessionStoreUnavailable => return error.SavedSessionStoreUnavailable,
+            error.SavedSessionDeleteFailed => return error.CoreCallFailed,
+        };
     }
 
     /// This Runtime as the Product-facing port. The declarations live in the
@@ -1580,6 +1636,7 @@ pub const Runtime = struct {
         std.debug.assert(self.active_catalog_leases == 0);
         std.debug.assert(!self.mcp_operation.busy());
         std.debug.assert(self.active_restore_calls == 0);
+        std.debug.assert(self.active_transcript_calls == 0);
         for (self.session_reservations) |reserved| std.debug.assert(!reserved);
         for (self.sessions) |entry| {
             if (entry) |session| {
@@ -1729,6 +1786,15 @@ fn allocateMcpOwnerId() Error!u64 {
         } else return current;
     }
     return error.McpRuntimeIdentityExhausted;
+}
+
+fn boundIdentity(session_id: []const u8) CoreSessionIdentity {
+    var identity = CoreSessionIdentity{ .bound = .{
+        .len = session_id.len,
+        .bytes = [_]u8{0} ** max_core_session_id_bytes,
+    } };
+    @memcpy(identity.bound.bytes[0..session_id.len], session_id);
+    return identity;
 }
 
 fn secureZero(bytes: []u8) void {

@@ -6694,3 +6694,102 @@ test "restore installs the base profile whatever instructions the checkpoint fro
     // a checkpoint froze outlives the restore.
     try std.testing.expect(std.meta.eql(base, rawSession(restored.session).prompt_profile));
 }
+
+test "deleteSavedSession removes written sessions, ignores missing ones, and honors the shutdown fence" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer runtime.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const open_options: lifecycle.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = fixtureModelBinding(.anthropic_messages),
+        .permission_mode = .default,
+        .shell_policy = .disabled,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .canonical_user_home = root,
+        .saved_session = .create,
+    };
+    const session = try runtime.createSession(open_options);
+    const saved_id = (try session.savedSessionState()).session_id;
+    try runFixtureTurn(session, "persist one turn");
+    try closeSession(session, .session_close);
+    try runtime.releaseClosedSession(session);
+
+    try runtime.deleteSavedSession(open_options.workspace.canonical_root, saved_id);
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_deletes);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_deleted_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_delete_while_held);
+    fake_core.unlock();
+
+    var reopen = open_options;
+    reopen.saved_session = .{ .open = saved_id };
+    try std.testing.expectError(error.SavedSessionNotFound, runtime.createSession(reopen));
+
+    try runtime.deleteSavedSession(open_options.workspace.canonical_root, saved_id);
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 2), fake_core.saved_session_deletes);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_deleted_count);
+    fake_core.unlock();
+
+    try std.testing.expectError(error.InvalidWorkspace, runtime.deleteSavedSession("relative/workspace", saved_id));
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 2), fake_core.saved_session_deletes);
+    fake_core.forced_delete_saved_session_status = wire.STATUS_INVALID_STATE;
+    fake_core.unlock();
+    try std.testing.expectError(
+        error.SavedSessionStoreUnavailable,
+        runtime.deleteSavedSession(open_options.workspace.canonical_root, saved_id),
+    );
+
+    fake_core.lock();
+    fake_core.hold_saved_session_delete = true;
+    fake_core.unlock();
+    const DeleteThread = struct {
+        fn run(rt: *lifecycle.Runtime, workspace_path: []const u8, id: lifecycle.SavedSessionId, result: *?anyerror) void {
+            rt.deleteSavedSession(workspace_path, id) catch |err| {
+                result.* = err;
+            };
+        }
+    };
+    var delete_err: ?anyerror = null;
+    const delete_thread = try std.Thread.spawn(.{}, DeleteThread.run, .{
+        runtime,
+        open_options.workspace.canonical_root,
+        saved_id,
+        &delete_err,
+    });
+    fake_core.lock();
+    while (!fake_core.saved_session_delete_entered)
+        fake_core.checkpoint_condition.waitUncancelable(std.testing.io, &fake_core.mutex);
+    fake_core.unlock();
+
+    var shutdown_done = std.atomic.Value(bool).init(false);
+    const ShutdownThread = struct {
+        fn run(rt: *lifecycle.Runtime, done: *std.atomic.Value(bool)) void {
+            rt.shutdown() catch unreachable;
+            done.store(true, .release);
+        }
+    };
+    const shutdown_thread = try std.Thread.spawn(.{}, ShutdownThread.run, .{ runtime, &shutdown_done });
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake);
+    try std.testing.expect(!shutdown_done.load(.acquire));
+
+    fake_core.lock();
+    fake_core.allow_saved_session_delete = true;
+    fake_core.checkpoint_condition.broadcast(std.testing.io);
+    fake_core.unlock();
+    delete_thread.join();
+    shutdown_thread.join();
+    try std.testing.expect(delete_err == null);
+    try std.testing.expect(shutdown_done.load(.acquire));
+    try std.testing.expectError(
+        error.RuntimeShuttingDown,
+        runtime.deleteSavedSession(open_options.workspace.canonical_root, saved_id),
+    );
+}

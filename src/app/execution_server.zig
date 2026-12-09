@@ -741,6 +741,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             const outcome = runtime.probeMcp(&input) catch |err| return replyError(self, err);
             return replyActivation(self, method, outcome, arena);
         },
+        .delete_saved_session => return reply(self, method, runtime.deleteSavedSession(request.workspace_root, request.id)),
         else => comptime unreachable,
     }
 }
@@ -844,6 +845,7 @@ fn answerSession(
         .snapshot => reply(self, method, session.snapshot()),
         .update_permission_mode => reply(self, method, session.updatePermissionMode(request.expected, request.target)),
         .conversation_bounds => reply(self, method, session.conversationBounds()),
+        .saved_session_state => reply(self, method, session.savedSessionState()),
         .rewind_to_user_message => reply(self, method, session.rewindToUserMessage(request.position)),
         .set_instructions => reply(self, method, session.setInstructions(request)),
         .update_credential => reply(self, method, session.updateCredential(request.credential)),
@@ -1016,6 +1018,7 @@ fn answerSession(
         .probe_mcp,
         .query_skill_catalog,
         .release_skill_catalog,
+        .delete_saved_session,
         => comptime unreachable,
     };
 }

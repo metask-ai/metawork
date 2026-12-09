@@ -838,6 +838,8 @@ fn postprocessCheckpoint(
     context: state.CheckpointExportContext,
     checkpoint_lease: *?worker_lease.WorkerLease,
 ) bool {
+    if (context.saved_session_id) |saved_session_id|
+        return confirmSavedSession(resources, access, postprocess, context, saved_session_id, checkpoint_lease);
     if (resources.store_health.load(.acquire) != .ready) return false;
     const store = resources.store orelse return false;
     std.debug.assert(postprocess.lease == null);
@@ -900,10 +902,11 @@ fn postprocessCheckpoint(
                 .metrics = .{ .chunk_count = chunk_count, .export_duration_ns = duration_ns },
             };
             outcome = undefined;
+            const exported = candidate.record.blob.?;
             const identity = writer.commit(
-                candidate.record.blob.generation,
-                candidate.record.blob.digest,
-                candidate.record.blob.byte_size,
+                exported.generation,
+                exported.digest,
+                exported.byte_size,
             ) catch |err| {
                 if (err == error.PersistenceOutcomeUnknown) {
                     resources.store_health.store(.outcome_unknown, .release);
@@ -921,6 +924,72 @@ fn postprocessCheckpoint(
             return true;
         },
     }
+}
+
+/// The saved-session side of `postprocessCheckpoint`: nothing is exported,
+/// and the record that lets the main thread mark the operation covered is
+/// made only once the saved session is confirmed to hold it. A saved session
+/// that is behind is an I/O failure, so the operation stays pending and the
+/// next confirmation covers it.
+fn confirmSavedSession(
+    resources: CheckpointResources,
+    access: *agent_session.Access,
+    postprocess: *state.CheckpointPostprocess,
+    context: state.CheckpointExportContext,
+    saved_session_id: agent.SavedSessionId,
+    checkpoint_lease: *?worker_lease.WorkerLease,
+) bool {
+    std.debug.assert(postprocess.lease == null);
+    if (checkpoint_lease.*) |*lease| {
+        postprocess.lease = lease.take();
+    } else unreachable;
+    checkpoint_lease.* = null;
+    postprocess.binding_epoch = context.binding_epoch;
+    postprocess.state.store(.exporting, .release);
+    if (postprocess.cancelled.load(.acquire)) {
+        publishCheckpointFailure(postprocess, .cancelled);
+        return true;
+    }
+    const started = std.Io.Timestamp.now(resources.io, .awake);
+    access.confirmSavedSession(saved_session_id) catch |err| {
+        postprocess.session_disposition = switch (access.sessionState()) {
+            .poisoned => .poisoned,
+            .closing, .closed => .closing,
+            else => .reusable,
+        };
+        publishCheckpointFailure(postprocess, switch (err) {
+            error.SavedSessionBehind => .io_failed,
+            error.SavedSessionChanged => .dependency_contract,
+            error.SavedSessionUnreadable => .describe_failed,
+        });
+        return true;
+    };
+    const finished = std.Io.Timestamp.now(resources.io, .awake);
+    postprocess.session_disposition = .reusable;
+    const record = checkpoint_record.Record.initSavedSession(
+        resources.allocator,
+        saved_session_id.slice(),
+        context.last_run_id,
+        context.last_compact_id,
+        context.model,
+        .{
+            .terminal = switch (context.terminal_kind) {
+                .run => .{ .run = context.terminal_id },
+                .compact => .{ .compact = context.terminal_id },
+                .approval => .{ .approval = context.terminal_id },
+            },
+            .binding_epoch = context.binding_epoch,
+        },
+    ) catch {
+        publishCheckpointFailure(postprocess, .resource_limit);
+        return true;
+    };
+    postprocess.payload = .{ .candidate = .{
+        .record = record,
+        .metrics = .{ .chunk_count = 0, .export_duration_ns = @intCast(started.durationTo(finished).nanoseconds) },
+    } };
+    postprocess.state.store(.candidate_ready, .release);
+    return true;
 }
 
 fn publishCheckpointFailure(postprocess: *state.CheckpointPostprocess, attempt: state.CheckpointAttempt) void {

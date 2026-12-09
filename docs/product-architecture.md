@@ -722,21 +722,25 @@ Task 删除必须等该 Task 的 FileChange read/write job 及 completion 被 ow
 
 AgentCore checkpoint blob 与 Product checkpoint record 是两个提交边界。每个成功收口且 Session 可复用的 Run/compact 可以在 terminal product fact 发布后导出 checkpoint；blob 必须先 durable commit，随后 Product 才能把引用它的 checkpoint record 提交进 Task history。
 
+Task 的 Conversation 有两种保存方式，由 durable Task record 是否持有 AgentCore 已保存会话的 id 区分，创建后不再改变。持有会话 id 的 Task 不导出 checkpoint：AgentCore 在每次 Run、compact 与 rewind 之后自行写入已保存会话，写入失败不改变该 operation 自身的结果。因此在其他 Task 导出 checkpoint 的同一位置（Run/compact postprocess、审批模式变更、重绑定的基线与目标），Product 改为读回已保存会话，确认会话 id 与 Task 记录一致，且已保存的消息数与 compact 边界都不落后于当前 live Conversation；确认成立才形成不含 blob 的 checkpoint record，并沿同一 coverage overlay 提交。已保存内容落后按 I/O 失败处理，operation 保持 `pending`，由下一次成立的确认一并覆盖；会话 id 不一致属于 dependency contract failure。Application 通过 Product Control 的组合输入决定新 Task 采用哪种方式，未指定的组合保持 checkpoint。
+
 Run/compact 的 durable coverage 精确取 `pending | covered | excluded`。`pending` 表示当前 live attachment 仍可能把 operation 纳入后续 checkpoint；`covered` 表示 canonical checkpoint 已知包含它；`excluded` 表示记录保留在 Product history，但不属于恢复后的 Conversation。checkpoint record commit 与其 coverage overlay 是一个 Product transaction：overlay 后 checkpoint 的 last ids 必须分别等于最大 covered Run/compact id，且不能剩余 pending；不满足即拒绝 commit 并记录 dependency contract failure。`excluded` 不得转回 `covered`，跨 attachment 也不存在 pending 继承。
 
 checkpoint record 只保存：
 
-- blob 的 Task/generation/size/digest identity；
-- AgentCore description 中恢复消费者需要的无 secret Session facts；
+- blob 的 Task/generation/size/digest identity；已保存会话 Task 的 record 没有 blob；
+- AgentCore description 中恢复消费者需要的无 secret Session facts；已保存会话 Task 的 logical session id 即会话 id，Run/compact 前沿与模型取自 Product 为该 operation 冻结的事实；
 - Product 提交时的最新 terminal 与 binding anchor。
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
+
+两种 record 不得混用：持有会话 id 的 Task 只接受不含 blob 且指向同一会话的 record，其余 Task 只接受含 blob 的 record；持久化 schema 与读写校验共同拒绝其他组合。不含 blob 的 record 不参与 blob 校验、退役与孤儿清理。删除持有会话 id 的 Task 时，先完成 live Session 关闭释放与全部 worker 收口，待 durable Task history 删除提交成功后，在清理 Automatic Workspace 目录前通过 Agent best-effort 删除 MetaWork 专用 state root 中的对应已保存会话；历史删除失败或结果未知不得删除已保存会话，未持有会话 id 的旧 Task 不触发该清理。
 
 新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
 
 ### 4.6 Conversation attachment recovery
 
-Conversation recovery 是 detached Task 的 attachment 重建事务，不是 transcript 重放、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
+Conversation recovery 是 detached Task 的 attachment 重建事务，不是由 Product 重放 transcript、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
 
 - source Task、binding、checkpoint 与 terminal anchor 未变化；
 - Workspace identity、kind、epoch、root、authorization 与 Automatic owner 精确；
@@ -748,6 +752,8 @@ Conversation recovery 是 detached Task 的 attachment 重建事务，不是 tra
 checkpoint 必须与 covered 前沿精确相等，并且不能存在 pending operation；`checkpoint <= Product history` 不是合法替代。checkpoint 之后允许存在且仅允许存在连续的 excluded 尾部。若历史中出现晚于 checkpoint 的 covered operation、checkpoint 前沿不是最大 covered id、anchor 未 covered/terminal 或存在 pending，恢复必须拒绝。所有新 Session 的 Run/compact allocator 都以各自 Product operation history 高水位为 floor，UI request allocator 则以 durable UI history 高水位为独立 floor；restore expectation 仍只使用 checkpoint 自己的精确 Run/compact ids，任何 allocation floor 都不得替代 expectation。
 
 唯一无 checkpoint 恢复例外是：Task 没有 checkpoint record、covered 前沿均为零且没有 pending operation。此时 Product 可以在原 Task 上 fresh attach 空 Conversation，以完整 Product operation history 和 durable UI history 高水位初始化各自 allocator；全部 excluded 历史继续可见，不进入新上下文，也不自动重放。只要存在 covered 历史，checkpoint 缺失、损坏或 store 不可用都必须 fail closed。
+
+已保存会话 Task 使用同一组资格、同一恢复执行与提交边界，区别只在恢复来源。job 不读取 checkpoint blob，而以 Task 记录的会话 id 创建 Session，由 AgentCore 从已保存会话读回 Conversation 与 compact 状态，模型与 Provider 取自目标 ExecutionConfig；record 仍须与 covered 前沿精确相等且不存在 pending operation，checkpoint store 的可用性条件保持不变。AgentCore 在首次 Run 或 compact 时才写入已保存会话，record 的 Run/compact 前沿均为零时没有可打开的会话；此时与无 checkpoint 例外相同地创建新的已保存会话，Task 在 attachment 安装时改记新的会话 id 并由随后的 durable 写入持久化，进程在此之前退出则下次启动按同一规则再次创建。已保存会话是 AgentCore 写入的事实，Product 的 coverage 只是经确认的下界：它可以包含 Product history 之外的内容（MetaCodes CLI 在同一会话上的追加），也可以包含已写入但未及确认、因而被标为 `excluded` 的 operation。恢复不以此为拒绝理由；这些内容进入 Conversation，不产生或改写 Product Run 记录。这条路径没有 restore report，session 级 allow/deny 与一次性批准不随已保存会话恢复。会话不存在或 AgentCore 没有 state root 与 checkpoint 缺失同等处理；同一会话仍被 live Session 持有时，本次 attempt 以 Runtime 忙结束。
 
 历史 execution generation 只证明历史 Run 使用过哪个 execution，不是恢复当前 credential 的句柄，也不要求等于 target generation。Skill、MCP、Permission 和 projection continuity 是恢复后的可选能力状态，不是 Conversation 恢复资格；AgentCore 合法返回 degraded Session 时，Product 接受已恢复 Conversation，并让不可重建 authority 保持安全失效。
 
@@ -761,7 +767,7 @@ detached Task 的显式模型意图沿同一恢复事务提交：冻结该来源
 
 被拒绝的恢复 candidate 必须线性转交同一有界 Session close/release owner，不得在主线程同步调用 Agent destroy，也不得短暂发布可执行 attachment。转交前脱敏产品事实并清除 candidate 的 Host credential 副本，关闭 owner 只保留资源释放所需 metadata 和 Binding。它没有已接纳的 Run，可以在恢复 lease 释放后直接进入异步关闭；关闭成功才 detach，关闭失败保留真实 closing/attached owner、诊断和不可执行状态。即使失败报告为 reusable，也不能将这个未获安装资格的 candidate 变成可执行 attachment；生命周期轮询不得自动重试，既有显式 Host close 动作仍可安全重试。
 
-同进程显式模型意图要求更换连接或 protocol 时，沿本节同一 operation、恢复 worker、history writer 与关闭 owner 执行重绑定。原 attachment 必须 idle 且事件、worker 和权限 mutation 静止；先冻结完整目标配置、原配置和实际能力输入，导出并确认基线 checkpoint，才能关闭并释放原 Session。此时目标 protocol 不必等于原 protocol，但 checkpoint 的模型与操作前沿 expectation 仍使用原始精确事实；恢复后调用官方 `setModel`，再导出与目标实际模型一致的 checkpoint。不得同时保留两个相同逻辑 Session identity 的 live handle，或发送中间模型请求。
+同进程显式模型意图要求更换连接或 protocol 时，沿本节同一 operation、恢复 worker、history writer 与关闭 owner 执行重绑定。原 attachment 必须 idle 且事件、worker 和权限 mutation 静止；先冻结完整目标配置、原配置和实际能力输入，导出并确认基线 checkpoint，才能关闭并释放原 Session。此时目标 protocol 不必等于原 protocol，但 checkpoint 的模型与操作前沿 expectation 仍使用原始精确事实；恢复后调用官方 `setModel`，再导出与目标实际模型一致的 checkpoint。不得同时保留两个相同逻辑 Session identity 的 live handle，或发送中间模型请求。已保存会话 Task 在导出基线与目标 checkpoint 的位置改为确认已保存会话，关闭原 Session 后以同一会话 id 重新创建，目标模型由创建配置给出。
 
 重绑定容量投影可以计入随后释放的当前 Task owned route；Runtime 必须核验该 route 仍由自身持有，并保持 shutdown、Core availability 与 MCP refresh 屏障。该观察不预留槽位，也不替代释放旧 Session 后的实际 restore admission；并发消费者占用槽位时仍明确失败。detached 恢复没有可释放的 owned route，继续要求空闲容量；poisoned 或 closing attachment 不能因此投影成可重绑定。
 
@@ -771,7 +777,7 @@ Skill 的原 pinned 投影留在 Task attachment，由主线程管理；worker �
 
 关闭必须接纳已确认的 durable binding，即使不再安装 Session；未知结果不能因关闭而重写历史或启动读回。释放 candidate 和 lease 后仍保留未知事务屏障，下一次启动从实际 canonical binding/anchor 恢复。进程若在 durable adoption 后、attachment install 前退出，下次启动同样使用已推进的 binding/anchor，不改写历史 Run provenance。
 
-历史 Task 不占用永久 Session 名额。Session 容量不足时，Product 可以按近期使用顺序选择可恢复且完全静止的 attachment，沿既有异步 close/release owner 释放；不得取消 active operation、输入接续、权限事务、尚未消费的事件或 worker/artifact 引用来腾出名额。释放前保留同进程的 Skill/MCP 能力上限与目录投影，恢复沿现有 authority 收窄和候选提交边界，不保留执行 credential、SDK Session handle 或额外的持久化恢复事实。关闭待决只拒绝本次 admission，调用方显式重试，不接纳虚假的 Task/attempt，也不把 Session 压力映射为历史 Task 容量；关闭失败不得自动重试。未具备精确 checkpoint 或合法空 Conversation 恢复条件的 attachment 不参与压力回收。
+历史 Task 不占用永久 Session 名额。Session 容量不足时，Product 可以按近期使用顺序选择可恢复且完全静止的 attachment，沿既有异步 close/release owner 释放；不得取消 active operation、输入接续、权限事务、尚未消费的事件或 worker/artifact 引用来腾出名额。释放前保留同进程的 Skill/MCP 能力上限与目录投影，恢复沿现有 authority 收窄和候选提交边界，不保留执行 credential、SDK Session handle 或额外的持久化恢复事实。关闭待决只拒绝本次 admission，调用方显式重试，不接纳虚假的 Task/attempt，也不把 Session 压力映射为历史 Task 容量；关闭失败不得自动重试。未具备精确 checkpoint record 或合法空 Conversation 恢复条件的 attachment 不参与压力回收。
 
 graceful close/shutdown 必须先停止 admission，对已进入 AgentCore 的 operation 请求终止并等待真实 terminal/event drain（等待期间持续消费事件，terminal 可能排在尚未获得空间的事件之后），再等待 checkpoint postprocess 与全部 worker lease settled；只有此后才能把剩余 pending 标为 excluded、持久化最终历史并开始 Session close/release。checkpoint commit 与 pending exclusion 不得并发交错。已提交 history 但尚未进入 Core 的失败直接归为 excluded；尚未提交 history 的 prepared operation 不产生可排除记录。
 

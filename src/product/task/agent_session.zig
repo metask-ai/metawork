@@ -246,6 +246,32 @@ pub const Access = struct {
         return self.get().conversationBounds();
     }
 
+    pub fn savedSessionState(self: *Access) !agent.SavedSessionState {
+        return self.get().savedSessionState();
+    }
+
+    pub const SavedSessionConfirmError = error{
+        /// AgentCore's report of the saved session could not be read.
+        SavedSessionUnreadable,
+        /// The Session is not the saved session the Task names.
+        SavedSessionChanged,
+        /// The saved session does not hold the whole live Conversation.
+        SavedSessionBehind,
+    };
+
+    /// Confirms that AgentCore's saved session is `expected` and holds the
+    /// whole live Conversation.
+    ///
+    /// This is what a saved-session Task does where another exports a
+    /// checkpoint. AgentCore writes the saved session itself after every Run,
+    /// compact and rewind, and does not say when a write failed, so "this
+    /// operation can be brought back" is only true once it has been read back.
+    pub fn confirmSavedSession(self: *Access, expected: agent.SavedSessionId) SavedSessionConfirmError!void {
+        const saved = self.savedSessionState() catch return error.SavedSessionUnreadable;
+        if (!saved.session_id.eql(expected)) return error.SavedSessionChanged;
+        if (!saved.reachesConversation()) return error.SavedSessionBehind;
+    }
+
     pub fn rewindToUserMessage(self: *Access, position: u64) !agent.RewindOutcome {
         return self.get().rewindToUserMessage(position);
     }

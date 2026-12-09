@@ -905,6 +905,9 @@ pub const CheckpointExportContext = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// Set on a Task whose Conversation is this AgentCore saved session. Its
+    /// worker exports no checkpoint and confirms the saved session instead.
+    saved_session_id: ?agent.SavedSessionId = null,
 };
 
 pub const AutomaticTitleState = enum(u8) {
@@ -1607,6 +1610,11 @@ pub const DurableTaskRecord = struct {
     /// submission it lags a compaction until the next input: the check the
     /// rewind itself makes is the authoritative one.
     compact_boundary: u64 = 0,
+    /// The AgentCore saved session that holds this Task's Conversation, where
+    /// the MetaCodes CLI finds and continues it too. A Task created before
+    /// saved sessions has none and is restored from its checkpoint; nothing
+    /// converts one kind into the other.
+    saved_session_id: ?agent.SavedSessionId = null,
     next_run_generation: u64 = 0,
     ui_history: []?UiRecord,
     ui_history_count: usize = 0,
@@ -1685,7 +1693,7 @@ pub const Task = struct {
     verifying_run_id: ?u64 = null,
     /// One recovery step may retire its candidate plus the three finishRecovery
     /// records. Further checkpoint transitions wait for this batch to enqueue.
-    pending_checkpoint_retirements: [4]?@FieldType(checkpoint_record.Record, "blob") = @splat(null),
+    pending_checkpoint_retirements: [4]?@typeInfo(@FieldType(checkpoint_record.Record, "blob")).optional.child = @splat(null),
     deletion: task_deletion.State = .idle,
     /// What this process has already announced to the user as a system
     /// notification. `null` until the first lifecycle observation, which

@@ -71,6 +71,7 @@ const added_columns = [_]struct { column: []const u8, version: usize }{
     .{ .column = "project_id", .version = 12 },
     .{ .column = "handoff_json", .version = 15 },
     .{ .column = "creation_receipt", .version = 15 },
+    .{ .column = "saved_session_id", .version = 22 },
 };
 
 /// Writes today's rows into a store migrated only through `version`, which is
@@ -2226,6 +2227,57 @@ test "budget causes require the migration after live profile ownership" {
     try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
     try expectSame(a, db.capability(), state);
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{ cause, attempt }));
+}
+
+test "saved session identity is absent after migration and persists only as a session id" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("task_saved_session", schema.migrations[21].name);
+    {
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]);
+        defer previous.destroy() catch unreachable;
+        try insertAtVersion(a, previous.capability(), state, 21);
+    }
+    {
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        // A Task that predates saved sessions stays a checkpoint Task.
+        const upgraded = try history.load(a, database.capability());
+        for (upgraded.tasks) |task| try std.testing.expect(task.saved_session_id == null);
+        var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
+        defer repository.deinit();
+        try repository.seed(upgraded, .{});
+        // A saved-session Task: it names its session, and its record of how
+        // far the Conversation can be brought back has no blob.
+        state.tasks[0].saved_session_id = "000001a2431a8119c7b05378";
+        state.tasks[0].checkpoint.?.blob = null;
+        state.tasks[0].checkpoint.?.session.logical_session_id = "000001a2431a8119c7b05378";
+        var named = try repository.prepare(state, .{}, @splat(1));
+        defer named.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&named));
+    }
+    const reopened = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer reopened.destroy() catch unreachable;
+    try expectSame(a, reopened.capability(), state);
+    for ([_][]const u8{
+        "UPDATE tasks SET saved_session_id=''",
+        "UPDATE tasks SET saved_session_id='000001a2431a8119c7b0537'",
+        "UPDATE tasks SET saved_session_id='000001A2431A8119C7B05378'",
+        "UPDATE tasks SET saved_session_id='../../1a2431a8119c7b05378'",
+        "UPDATE tasks SET saved_session_id=X'303030303031613234333161383131396337623035333738'",
+        // A record without a blob belongs to a Task that names the same
+        // saved session, and such a Task has no blob.
+        "UPDATE tasks SET saved_session_id=NULL",
+        "UPDATE tasks SET checkpoint_logical_session_id=X'6f74686572'",
+        "UPDATE tasks SET saved_session_id='000001a2431a8119c7b05379'",
+        "UPDATE tasks SET checkpoint_generation=X'0000000000000001', checkpoint_byte_size=X'0000000000000001', checkpoint_digest=zeroblob(32)",
+        "UPDATE tasks SET checkpoint_generation=X'0000000000000001'",
+    }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }
 
 test "pins migrate unset, persist with their Task and project entry, and need that entry" {

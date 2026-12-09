@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新建 Task 的对话保存为 AgentCore 已保存会话，与 MetaCodes CLI 的会话是同一种记录，保存在应用数据目录下的 `agentcore/`：MetaWork 重启后从这份会话恢复，不再导出 checkpoint；CLI 用 `--state-dir` 指向该目录后可以用 `metacodes --resume <id>` 接着聊；删除这类 Task 提交成功后同步清理 `agentcore/` 中对应的已保存会话。此前创建的 Task 继续按 checkpoint 恢复，不迁移。历史库迁移 22 给 Task 记录会话 id，并允许恢复点记录不带 checkpoint 文件。
+
 ## [0.3.5] - 2026-12-08
 
 ### Added

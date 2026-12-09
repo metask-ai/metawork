@@ -6,9 +6,9 @@ Metask AgentCore 是外部依赖，官方 bundle 的 header、typed SDK 和 mani
 
 MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/zig` 和静态库。支持 macOS 与 Windows MSVC 的 arm64、x64 目标。仓库根 `package.json` 指定 SDK 精确版本，`package-lock.json` 固定各平台包的版本和完整性。
 
-MetaWork 接受 ABI v1 revision 31。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
+MetaWork 接受 ABI v1 revision 31。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。Host 使用的 surface 包括 `SessionCreateConfigV1.persist_transcript`、`saved_session_id`、Run 与 Compact 结果的 `transcript_outcome_code` 和 `transcript` 表的 `read_messages`、`delete_session`；`transcript` 表的其余入口不属于 MetaWork 的产品消费。
 
-执行进程创建 Runtime 时，通过 `RuntimeConfigV1.settings` 将 `RuntimeSettingsV1.state_dir` 设为应用数据目录下 `agentcore/` 的绝对路径。Core 在此读取 `models.toml` 并保存 Session 的工具输出 artifact。历史 artifact 保留在原目录，恢复旧 Task 时，对这些文件的引用可能无法读取。
+执行进程创建 Runtime 时，通过 `RuntimeConfigV1.settings` 将 `RuntimeSettingsV1.state_dir` 设为应用数据目录下 `agentcore/` 的绝对路径。Core 在此读取 `models.toml`、保存已保存会话及 Session 的工具输出 artifact。历史 artifact 保留在原目录，恢复旧 Task 时，对这些文件的引用可能无法读取。
 
 `workspace_home` 仍指向用户主目录。执行进程及其工具子进程按父进程环境继承 `METACODES_HOME`（包括未设置的情况）。Host 在每次启动执行进程前原子写入只有说明注释的 `models.toml`，使上下文窗口只取 Host 声明和协议默认值。目录或文件准备失败时终止本次启动。
 

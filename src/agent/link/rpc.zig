@@ -92,6 +92,8 @@ pub const Method = enum(u16) {
     run_update_permission_mode = 44,
     /// Replaces an idle Session's MCP selection; null names none.
     update_mcp_selection = 45,
+    saved_session_state = 46,
+    delete_saved_session = 47,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -106,6 +108,7 @@ pub const Method = enum(u16) {
             .probe_mcp,
             .query_skill_catalog,
             .release_skill_catalog,
+            .delete_saved_session,
             => false,
             else => true,
         };
@@ -441,6 +444,7 @@ fn MethodRequest(comptime method: Method) type {
         .clear_skill_policy,
         .snapshot,
         .conversation_bounds,
+        .saved_session_state,
         .prepare_compact,
         .pending_ui_observation,
         .permission_stop_request,
@@ -483,6 +487,7 @@ fn MethodRequest(comptime method: Method) type {
         .release_skill_catalog => Empty,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
         .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
+        .delete_saved_session => struct { workspace_root: []const u8, id: surface.SavedSessionId },
     };
 }
 
@@ -508,6 +513,7 @@ fn MethodResponse(comptime method: Method) type {
         .snapshot => surface.SessionSnapshot,
         .update_permission_mode => surface.PermissionModeUpdate,
         .conversation_bounds => surface.ConversationBounds,
+        .saved_session_state => surface.SavedSessionState,
         .rewind_to_user_message => surface.RewindOutcome,
         .set_instructions => surface.InstructionsApplied,
         .prepare_run, .prepare_compact => u64,
@@ -527,7 +533,7 @@ fn MethodResponse(comptime method: Method) type {
         .apply_mcp_configuration => surface.McpConfigurationApplyOutcome,
         .capture_restore_inputs => RestoreInputs,
         .query_skill_catalog => SkillAcquisition,
-        .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection => void,
+        .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection, .delete_saved_session => void,
         .skill_policy_matches => bool,
     };
 }
@@ -694,6 +700,7 @@ pub fn openOptionsToWire(
             null,
         .durable_budget = value.durable_budget,
         .operation_id_floor = value.operation_id_floor,
+        .saved_session = value.saved_session,
     };
 }
 
@@ -736,6 +743,7 @@ pub fn openOptionsFromWire(
             .mcp_selection = selection,
             .durable_budget = value.durable_budget,
             .operation_id_floor = value.operation_id_floor,
+            .saved_session = value.saved_session,
         },
         .selection = selection,
     };

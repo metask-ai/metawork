@@ -254,6 +254,67 @@ pub const OperationIdFloor = struct {
     last_ui_request_id: u64 = 0,
 };
 
+/// AgentCore's name for a saved session: 24 lowercase hexadecimal digits.
+/// Anything else names no session, so an id never becomes part of a path.
+pub const SavedSessionId = struct {
+    bytes: [length]u8,
+
+    pub const length = 24;
+
+    pub fn parse(text: []const u8) ?SavedSessionId {
+        if (text.len != length) return null;
+        for (text) |byte| switch (byte) {
+            '0'...'9', 'a'...'f' => {},
+            else => return null,
+        };
+        return .{ .bytes = text[0..length].* };
+    }
+
+    pub fn slice(self: *const SavedSessionId) []const u8 {
+        return &self.bytes;
+    }
+
+    pub fn eql(self: SavedSessionId, other: SavedSessionId) bool {
+        return std.mem.eql(u8, &self.bytes, &other.bytes);
+    }
+};
+
+/// Where a Session's Conversation lives between processes.
+pub const SavedSession = union(enum) {
+    /// Nowhere AgentCore reads back: only a checkpoint restores it.
+    none,
+    /// AgentCore saves it as a new session, in the place and format the
+    /// MetaCodes CLI saves its own, so either can continue the other's.
+    create,
+    /// AgentCore opens this saved session and appends to it.
+    open: SavedSessionId,
+};
+
+/// What AgentCore holds of a saved Session, read while it is idle.
+///
+/// AgentCore writes the saved session after every Run, compact and rewind,
+/// and does not report a write that failed. A caller that needs to know the
+/// saved session reaches the live Conversation compares the two sides.
+pub const SavedSessionState = struct {
+    session_id: SavedSessionId,
+    /// Messages in the live Conversation; a compaction does not lower it.
+    message_count: u64,
+    /// Messages in the saved session; zero before its first write.
+    saved_message_count: u64,
+    /// How far the live Conversation has been summarized away.
+    compact_boundary: u64,
+    /// The same boundary as the saved session records it.
+    saved_compact_boundary: u64,
+
+    /// Both numbers, because a compaction moves only the boundary: a saved
+    /// session with every message and an older boundary would be reopened
+    /// uncompacted.
+    pub fn reachesConversation(self: SavedSessionState) bool {
+        return self.saved_message_count >= self.message_count and
+            self.saved_compact_boundary >= self.compact_boundary;
+    }
+};
+
 pub const SessionOpenOptions = struct {
     pub const DurableBudget = struct {
         hard_bytes: u64,
@@ -302,6 +363,9 @@ pub const SessionOpenOptions = struct {
     /// Product history may contain operations intentionally excluded from the
     /// Conversation checkpoint. They still consume public operation ids.
     operation_id_floor: OperationIdFloor = .{},
+    /// A checkpoint restore accepts only `.none`: AgentCore restores the
+    /// checkpoint's own state and saves no session for it.
+    saved_session: SavedSession = .none,
 };
 
 pub const SkillPolicyInput = struct {
@@ -379,6 +443,13 @@ pub const Error = error{
     PermissionModeUpdateFailed,
     PermissionModeBudgetRequired,
     RewindFailed,
+    /// No saved session has this id for the Session's Workspace.
+    SavedSessionNotFound,
+    /// AgentCore has no state root to keep saved sessions under.
+    SavedSessionStoreUnavailable,
+    /// The Session keeps no saved session, or what AgentCore reported of it
+    /// could not be read. The Session stays as it was.
+    SavedSessionStateUnavailable,
     /// A caller's instruction document broke `validateInstructions`.
     InvalidInstructions,
     /// No instruction profile could be installed; the previous one stays and

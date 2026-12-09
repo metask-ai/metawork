@@ -847,12 +847,19 @@ export async function runExecutionLinkVertical({
       return evidence;
     }
 
-    // The conversation the next process has to carry on is in a checkpoint.
+    // The conversation the next process has to carry on is recorded: in a
+    // checkpoint blob, or for a Task that keeps an AgentCore saved session,
+    // in the session its record names.
     const firstHost = firstHosts[0];
     evidence.turnOneCheckpoint = await poll(
       async () => {
-        const blob = (await readCheckpoint(taskId))?.checkpoint?.blob;
-        return blob && String(blob.generation) !== "0" ? blob : null;
+        const record = (await readCheckpoint(taskId))?.checkpoint;
+        if (!record) return null;
+        if (record.blob === null)
+          return String(record.session.last_run_id) !== "0"
+            ? { savedSessionId: record.session.logical_session_id }
+            : null;
+        return String(record.blob.generation) !== "0" ? record.blob : null;
       },
       runTimeoutMs,
       "turn one checkpoint",

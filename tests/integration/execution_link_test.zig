@@ -2490,3 +2490,56 @@ test "a child the reaper has collected is not signalled: its pid may already nam
     }
     try std.testing.expect(!host.terminate());
 }
+
+test "deleteSavedSession crosses the execution link and removes the saved session" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime" } },
+        .wake = wake.notifier(),
+        .heartbeat_deadline_ms = 5_000,
+    });
+    defer owner.deinit();
+    const port = owner.runtimePort();
+
+    var options = plainSessionOptions(root);
+    options.saved_session = .create;
+    const route = try port.createSessionRoute(options);
+    const saved_id = (try route.session.savedSessionState()).session_id;
+    const run_id = try route.session.prepareRun(.{ .text = "persist over link" });
+    var run = switch (route.session.beginRunOutcome(run_id)) {
+        .run => |started| started,
+        .failure => return error.RunRefused,
+    };
+    const Runner = struct {
+        fn exec(target: anytype) void {
+            var result = target.execute();
+            result.deinit();
+        }
+    };
+    const worker = try std.Thread.spawn(.{}, Runner.exec, .{&run});
+    worker.join();
+    run.deinit();
+    while (port.takeEvent()) |event| {
+        var owned = event;
+        owned.deinit();
+    }
+    _ = route.session.closeOutcome(.session_close);
+    try port.releaseClosedSession(route.session);
+
+    try port.deleteSavedSession(root, saved_id);
+    try port.deleteSavedSession(root, saved_id);
+
+    var reopen = options;
+    reopen.saved_session = .{ .open = saved_id };
+    try std.testing.expectError(error.SavedSessionNotFound, port.createSessionRoute(reopen));
+}

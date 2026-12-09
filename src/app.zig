@@ -1621,6 +1621,7 @@ pub fn run(init: std.process.Init) !void {
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .log_sink = log_sink,
+        .new_task_conversation = .saved_session,
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,

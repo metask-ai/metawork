@@ -526,6 +526,7 @@ pub const SessionOpenOptions = struct {
     /// Runtime checks exactly as it checks one of its own.
     mcp_selection: ?contract.mcp.catalog.SelectionWire,
     operation_id_floor: surface.OperationIdFloor,
+    saved_session: surface.SavedSession,
 };
 
 const model_binding_type = @FieldType(surface.SessionOpenOptions, "model_binding");

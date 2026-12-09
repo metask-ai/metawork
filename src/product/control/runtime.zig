@@ -496,6 +496,11 @@ pub const Configuration = struct {
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
+    /// Where a new Task's Conversation is kept. The Application chooses
+    /// `.saved_session`, having given AgentCore a state root to keep them in;
+    /// a composition that says nothing keeps new Tasks on checkpoints, the
+    /// way every Task created before saved sessions still runs.
+    new_task_conversation: task_runtime.TaskConversation = .checkpoint,
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
@@ -1477,6 +1482,7 @@ pub const Runtime = struct {
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
+    new_task_conversation: task_runtime.TaskConversation,
     allocator: std.mem.Allocator,
     io: std.Io,
     agent_runtime: *lifecycle.RuntimePort,
@@ -1818,6 +1824,7 @@ pub const Runtime = struct {
             .run_notifier = configuration.run_notifier,
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
+            .new_task_conversation = configuration.new_task_conversation,
             .updates = update.Runtime.init(product_identity.version, .{
                 .os = if (builtin.os.tag == .windows) .windows else .macos,
                 .arch = if (builtin.cpu.arch == .aarch64) .arm64 else .x64,
@@ -4838,6 +4845,7 @@ pub const Runtime = struct {
         var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
+            .conversation = self.new_task_conversation,
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
@@ -9464,6 +9472,7 @@ pub const Runtime = struct {
     fn commitTaskRuntimeWithoutTask(
         context: *anyopaque,
         workspace_id: u64,
+        saved_session_id: ?lifecycle.SavedSessionId,
     ) error{TaskBusy}!task_runtime.DurableCommit {
         const self: *Runtime = @ptrCast(@alignCast(context));
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
@@ -9479,15 +9488,26 @@ pub const Runtime = struct {
             break :outcome .committed;
         };
         switch (outcome) {
-            .committed => if (removed_workspace) |*removed| {
-                std.debug.assert(self.skill.unregisterWorkspace(
-                    workspace_id,
-                    self.skillProjectionBudget(),
-                ));
-                self.workspace.commitAutomaticRemoval(
-                    removed,
-                    self.workspaceStorage(),
-                );
+            .committed => {
+                const workspace_root: ?[]const u8 = if (removed_workspace) |removed|
+                    removed.record.canonical_root
+                else if (self.workspace.facts(workspace_id)) |facts|
+                    facts.canonical_root
+                else
+                    null;
+                if (saved_session_id) |id| if (workspace_root) |root| {
+                    self.agent_runtime.deleteSavedSession(root, id) catch {};
+                };
+                if (removed_workspace) |*removed| {
+                    std.debug.assert(self.skill.unregisterWorkspace(
+                        workspace_id,
+                        self.skillProjectionBudget(),
+                    ));
+                    self.workspace.commitAutomaticRemoval(
+                        removed,
+                        self.workspaceStorage(),
+                    );
+                }
             },
             .failed, .outcome_unknown => {
                 if (removed_workspace) |*removed|

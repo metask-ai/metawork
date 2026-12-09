@@ -217,7 +217,7 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - 用户可以取消 active compact；Run 或 compact 的取消都必须等待 AgentCore 给出真实终止结果，不能只在 UI 中停止渲染。
 - Application 重启后，点击左栏 Task 只负责导航和阅读历史，不得隐式恢复 Session、启动 Run 或重放任何输入；当用户发送下一条消息时，Renderer 可以先请求 Host 重建 attachment，必须等 canonical Snapshot 确认可继续后才能提交新 Run；
 - 每个 Run/compact 历史必须发布它是否包含在恢复后的 Conversation 上下文中。被排除的记录仍完整可见，Task 主阅读流必须说明“部分历史不在恢复上下文”，但不得因此禁用已成功重建的 Composer；
-- Conversation 恢复优先从最新已提交 checkpoint 重建 Agent Session attachment；仅当没有 checkpoint、没有 included/pending 历史时，才允许在原 Task 上 fresh attach 空 Conversation。恢复完成前禁止新 Run 和其他 Session mutation；已有 included 历史但 checkpoint 缺失、损坏或不精确时继续 fail closed。失败必须保留历史、给出稳定原因并仅在 Host 再次证明资格后允许用户重试。
+- Conversation 恢复按 Task 的保存方式重建 Agent Session attachment：Conversation 保存为 AgentCore 已保存会话的 Task，由 AgentCore 按会话 id 读回；其余 Task 从最新已提交 checkpoint 恢复。两种 Task 不互相转换。仅当没有恢复点记录、没有 included/pending 历史时，才允许在原 Task 上 fresh attach 空 Conversation，已保存会话 Task 此时取得新的会话 id。恢复完成前禁止新 Run 和其他 Session mutation；已有 included 历史但 checkpoint 或已保存会话缺失、损坏或不精确时继续 fail closed。失败必须保留历史、给出稳定原因并仅在 Host 再次证明资格后允许用户重试。
 
 ### 5.5 审批与输入
 
@@ -240,7 +240,7 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - 审批和回答必须绑定 Task、Run 和请求标识，拒绝过期或重复响应；
 - 同步等待必须支持 deadline、用户取消、Task close 和 Application shutdown 唤醒；
 - 同步等待区间发生 Host/Core crash 后，Run 标记 `interrupted`，工具不得自动执行；
-- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。新建和恢复会话对这两项配置固定放行。该规则不进入用户设置、授权记录或永久授权界面。用户选择的「本会话允许」随 checkpoint 恢复。升级后首次加入固定规则时，旧会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
+- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。新建和恢复会话对这两项配置固定放行。该规则不进入用户设置、授权记录或永久授权界面。用户选择的「本会话允许」随 checkpoint 恢复；Conversation 保存为已保存会话的 Task 不保存这类授权，重新打开后相同操作重新审批。升级后首次加入固定规则时，旧会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
 - 文本模型收到图片原件引用，可按需请同服务的视觉模型描述图片。用户可只发一张图，再切换模型继续对话。处理过程给出文件名和实际视觉模型，所属 Run 的用量包含视觉请求消耗的 token。
 - 当前产品不创建、管理或展示跨 Session 持久权限规则；AgentCore candidate 只能形成当前 Session scope choice，不得被 Renderer 显示成永久授权，也不得被 Host 复制成平行规则存储；
 - async pending、跨重启 pending request 恢复和 subagent suspend 不属于当前产品范围。
@@ -263,6 +263,8 @@ New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以
 - Host 或 AgentCore 进程退出时，当前同步 Run 标记 `interrupted`，不得伪装完成；
 - 崩溃后不得自动重放可能产生副作用的工具；
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
+- 新建 Task 的 Conversation 保存为 AgentCore 已保存会话，与 MetaCodes CLI 保存的会话是同一种记录。会话保存在 MetaWork 应用数据目录下专用的 AgentCore state root 中，与 MetaCodes CLI 默认的 state root 分开，CLI 默认看不到 Task 的会话，MetaWork 也看不到 CLI 默认位置的会话。MetaCodes CLI 用 `--state-dir` 指向该目录时，在同一 Workspace 目录可以用 `metacodes --resume <id>` 接着该 Task 对话，MetaWork 再次打开该 Task 后模型能看到 CLI 追加的内容。此前创建的 Task 没有会话 id，继续按 checkpoint 恢复和运行，数据留在原处，不迁移。删除这类 Task 提交成功后，MetaWork 同时清理专用 state root 中对应的已保存会话（best-effort：执行进程不可达或工作目录已失效时不阻塞 Task 删除）。已保存会话同样不恢复未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
+- 已保存会话的已知限制：同一会话只在同一 AgentCore Runtime 内防止重复打开，MetaCodes CLI 与 MetaWork 同时打开同一会话不会被拒绝，各自追加会使记录交错；CLI 追加的内容进入模型上下文，但 Task 界面不显示；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 
@@ -415,7 +417,7 @@ Automatic Workspace 或经原生 picker 授权的 Manual Workspace → Task（�
 → 工具结果 → 最终回复 → 取消/关闭 → Renderer reload 视图重建
 ```
 
-它不包含执行进程崩溃后的 in-flight Run 恢复、async suspend/resume、strict Workspace security 或用户自定义 Host tools。正常 Application 重启后的 finalized Conversation attachment 恢复按现有 checkpoint 合同独立提供，不扩大上述边界。
+它不包含执行进程崩溃后的 in-flight Run 恢复、async suspend/resume、strict Workspace security 或用户自定义 Host tools。正常 Application 重启后的 finalized Conversation attachment 恢复按现有 checkpoint 与已保存会话合同独立提供，不扩大上述边界。
 
 ### 7.2 Account 与 Custom Provider 集成 baseline
 

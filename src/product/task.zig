@@ -19,6 +19,7 @@ pub const search_result_limit = runtime.search_result_limit;
 pub const search_snippet_bytes = runtime.search_snippet_bytes;
 pub const writeSearchCursor = runtime.writeSearchCursor;
 pub const CreateTaskInput = runtime.CreateTaskInput;
+pub const TaskConversation = runtime.TaskConversation;
 pub const PreparedCreate = runtime.PreparedCreate;
 pub const HandoffLink = runtime.HandoffLink;
 pub const PreparedModelIntent = runtime.PreparedModelIntent;

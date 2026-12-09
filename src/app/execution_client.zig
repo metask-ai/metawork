@@ -2312,6 +2312,25 @@ fn runtimeReleaseRestoreInputs(context: ?*anyopaque, inputs: *port.SessionRestor
     inputs.* = undefined;
 }
 
+fn runtimeDeleteSavedSession(
+    context: ?*anyopaque,
+    workspace_root: []const u8,
+    id: surface.SavedSessionId,
+) Allocating!void {
+    const owner = ownerOf(context);
+    const generation = owner.ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .delete_saved_session, 0, .{
+        .workspace_root = workspace_root,
+        .id = id,
+    }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    switch (reply.answer) {
+        .err => |err| return narrow(Allocating, err),
+        .ok => {},
+    }
+}
+
 const runtime_vtable: port.RuntimePort.VTable = .{
     .create_session_route = runtimeCreateSessionRoute,
     .restore_session_route = runtimeRestoreSessionRoute,
@@ -2334,6 +2353,7 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .borrow_skill_restore_inputs = runtimeBorrowSkillRestoreInputs,
     .release_skill_restore_inputs = runtimeReleaseSkillRestoreInputs,
     .release_restore_inputs = runtimeReleaseRestoreInputs,
+    .delete_saved_session = runtimeDeleteSavedSession,
 };
 
 // ---------------------------------------------------------------------------
@@ -2491,6 +2511,10 @@ fn sessionUpdatePermissionMode(context: ?*anyopaque, expected: control.Permissio
 
 fn sessionConversationBounds(context: ?*anyopaque) Error!surface.ConversationBounds {
     return sessionCall(remoteOf(context), .conversation_bounds, Error, .{});
+}
+
+fn sessionSavedSessionState(context: ?*anyopaque) Error!surface.SavedSessionState {
+    return sessionCall(remoteOf(context), .saved_session_state, Error, .{});
 }
 
 fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64) Error!surface.RewindOutcome {
@@ -2739,6 +2763,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .snapshot = sessionSnapshot,
     .update_permission_mode = sessionUpdatePermissionMode,
     .conversation_bounds = sessionConversationBounds,
+    .saved_session_state = sessionSavedSessionState,
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_instructions = sessionSetInstructions,
     .update_credential = sessionUpdateCredential,

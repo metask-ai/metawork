@@ -1,6 +1,8 @@
-//! Durable Product Task metadata for one immutable Agent checkpoint blob.
-//! The record owns product facts only; it has no file, Agent handle, or UI
-//! projection responsibilities.
+//! Durable Product Task metadata for the point a Task's Conversation can be
+//! brought back to: one immutable Agent checkpoint blob, or, on a Task whose
+//! Conversation is an AgentCore saved session, how far that session was
+//! confirmed to reach. The record owns product facts only; it has no file,
+//! Agent handle, or UI projection responsibilities.
 
 const std = @import("std");
 const checkpoint_store = @import("product_task_checkpoint_store");
@@ -30,9 +32,56 @@ pub const CommitAnchor = struct {
 };
 
 pub const Record = struct {
-    blob: checkpoint_store.Identity,
+    /// The checkpoint blob the Conversation is restored from. Null on a Task
+    /// whose Conversation is an AgentCore saved session: AgentCore keeps the
+    /// Conversation there, `session.logical_session_id` is that session's id,
+    /// and the record says the saved session was confirmed to hold the
+    /// Conversation through `anchor`.
+    blob: ?checkpoint_store.Identity,
     session: SessionBinding,
     anchor: CommitAnchor,
+
+    /// The record of a recovery point that is an AgentCore saved session: no
+    /// blob, the saved session's id, and the Product facts frozen for the
+    /// operation it stands at. The caller has confirmed the saved session
+    /// holds the Conversation through that operation.
+    pub fn initSavedSession(
+        allocator: std.mem.Allocator,
+        saved_session_id: []const u8,
+        last_run_id: u64,
+        last_compact_id: u64,
+        model: []const u8,
+        anchor: CommitAnchor,
+    ) std.mem.Allocator.Error!Record {
+        const logical_session_id = try allocator.dupe(u8, saved_session_id);
+        errdefer allocator.free(logical_session_id);
+        return .{
+            .blob = null,
+            .session = .{
+                .logical_session_id = logical_session_id,
+                .last_run_id = last_run_id,
+                .last_compact_id = last_compact_id,
+                .model = try allocator.dupe(u8, model),
+            },
+            .anchor = anchor,
+        };
+    }
+
+    /// Whether two records name the same recovery point.
+    pub fn samePoint(self: Record, other: Record) bool {
+        if (self.blob) |blob| {
+            const other_blob = other.blob orelse return false;
+            return blob.task_id == other_blob.task_id and
+                blob.generation == other_blob.generation and
+                blob.byte_size == other_blob.byte_size and
+                std.mem.eql(u8, &blob.digest, &other_blob.digest);
+        }
+        return other.blob == null and
+            std.mem.eql(u8, self.session.logical_session_id, other.session.logical_session_id) and
+            self.session.last_run_id == other.session.last_run_id and
+            self.session.last_compact_id == other.session.last_compact_id and
+            std.meta.eql(self.anchor.terminal, other.anchor.terminal);
+    }
 
     pub fn clone(self: Record, allocator: std.mem.Allocator) !Record {
         const logical_session_id = try allocator.dupe(u8, self.session.logical_session_id);
@@ -61,9 +110,10 @@ pub const Record = struct {
         task_id: u64,
         binding_epoch: u64,
     ) error{InvalidRecord}!void {
-        if (self.blob.task_id != task_id or
-            self.blob.byte_size == 0 or
-            self.session.logical_session_id.len == 0 or
+        if (self.blob) |blob| {
+            if (blob.task_id != task_id or blob.byte_size == 0) return error.InvalidRecord;
+        }
+        if (self.session.logical_session_id.len == 0 or
             self.session.model.len == 0 or
             self.anchor.binding_epoch == 0 or
             self.anchor.binding_epoch != binding_epoch or

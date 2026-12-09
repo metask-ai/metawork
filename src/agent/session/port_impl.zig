@@ -206,6 +206,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).conversationBounds();
         }
     }.call,
+    .saved_session_state = struct {
+        fn call(context: ?*anyopaque) surface.Error!surface.SavedSessionState {
+            return sessionOf(context).savedSessionState();
+        }
+    }.call,
     .rewind_to_user_message = struct {
         fn call(context: ?*anyopaque, position: u64) surface.Error!surface.RewindOutcome {
             return sessionOf(context).rewindToUserMessage(position);
@@ -461,6 +466,15 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             var owned = restoreInputsOwned(inputs);
             defer inputs.* = undefined;
             return owned.deinit();
+        }
+    }.call,
+    .delete_saved_session = struct {
+        fn call(
+            context: ?*anyopaque,
+            workspace_root: []const u8,
+            id: surface.SavedSessionId,
+        ) (surface.Error || std.mem.Allocator.Error)!void {
+            return runtimeOf(context).deleteSavedSession(workspace_root, id);
         }
     }.call,
 };

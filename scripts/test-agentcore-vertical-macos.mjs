@@ -49,6 +49,7 @@ import { runMemoryGrowthVertical } from "./memory-growth-vertical.mjs";
 import { runExecutionLinkVertical } from "./execution-link-vertical.mjs";
 import { runTaskProjectMembershipVertical } from "./task-project-membership-vertical.mjs";
 import { runTaskArchiveVertical } from "./task-archive-vertical.mjs";
+import { runSavedSessionVertical } from "./saved-session-vertical.mjs";
 import { runModelSwitchVertical } from "./agentcore-model-switch-vertical.mjs";
 import { runModelErrorVertical } from "./agentcore-model-error-vertical.mjs";
 import { runMcpLifecycleVertical } from "./mcp-lifecycle-vertical.mjs";
@@ -515,6 +516,7 @@ const attachmentCapacityOnly =
 const projectMembershipOnly =
   process.env.METAWORK_PROJECT_MEMBERSHIP_ONLY === "1";
 const taskArchiveOnly = process.env.METAWORK_TASK_ARCHIVE_ONLY === "1";
+const savedSessionOnly = process.env.METAWORK_SAVED_SESSION_ONLY === "1";
 const memoryGrowthOnly = process.env.METAWORK_MEMORY_GROWTH_ONLY === "1";
 const executionLinkOnly = process.env.METAWORK_EXECUTION_LINK_ONLY === "1";
 const activeInputOnly = process.env.METAWORK_ACTIVE_INPUT_ONLY === "1";
@@ -742,6 +744,7 @@ desktopVertical: try {
     !builtinOfficeOnly &&
     !approvalOnly &&
     !taskArchiveOnly &&
+    !savedSessionOnly &&
     !projectMembershipOnly &&
     !attachmentCapacityOnly
   ) {
@@ -1177,6 +1180,58 @@ desktopVertical: try {
       hostLog: () => output,
     });
     await stopApplication("notification presentation complete");
+    break desktopVertical;
+  }
+
+  if (savedSessionOnly) {
+    const catalog = await poll(
+      async () => {
+        const scope = (await readSkills(workspaceId))?.catalog;
+        return scope?.availability === "ready" ||
+          scope?.availability === "degraded"
+          ? scope
+          : null;
+      },
+      commandTimeoutMs,
+      "Saved session Workspace catalog",
+    );
+    const audit = await runSavedSessionVertical({
+      invoke: invokeBridge,
+      snapshot,
+      poll,
+      provider,
+      textSse,
+      workspaceId,
+      workspaceEpoch: expectedWorkspaceEpoch,
+      workspaceRoot: canonicalWorkspace,
+      catalog,
+      historyPath: join(dataRoot, "workbench", "workbench-history.sqlite"),
+      checkpointRoot: join(dataRoot, "workbench", "checkpoints"),
+      // The execution process keeps AgentCore state in the application's
+      // own directory, so that is where the CLI has to be pointed.
+      stateRoot: join(dataRoot, "agentcore"),
+      cli: process.env.METACODES_BIN
+        ? path.resolve(process.env.METACODES_BIN)
+        : null,
+    });
+    await stopApplication("Saved session cold restart");
+    await audit.continueInCli();
+    await rm(automationDir, { recursive: true, force: true });
+    startApplication();
+    await waitForBridge();
+    await audit.verifyRestart();
+    await writeFile(
+      join(root, ".zig-cache/saved-session-vertical-evidence.json"),
+      JSON.stringify(
+        { ...audit.evidence, binary, core: bundle.manifest?.version ?? null },
+        null,
+        2,
+      ),
+    );
+    await stopApplication("Saved session verification complete");
+    process.stdout.write(
+      `Saved session desktop Host vertical passed: ${audit.evidence.cases.join("; ")}.\n`,
+    );
     break desktopVertical;
   }
 
@@ -2765,7 +2820,8 @@ desktopVertical: try {
   const transport = await automate("snapshot");
   assertTransport(transport.stdout);
   await stopApplication("checkpoint restart stop");
-  await rm(compactCheckpoint.blobPath, { force: true });
+  if (compactCheckpoint.blobPath !== null)
+    await rm(compactCheckpoint.blobPath, { force: true });
   await rm(automationDir, { recursive: true, force: true });
   startApplication();
   await waitForBridge();
@@ -2798,17 +2854,26 @@ desktopVertical: try {
     taskId,
   );
   await assertRetainedOriginals(retainedAttachmentPaths);
-  await poll(
-    async () => {
-      const health = await readCheckpointHealth(taskId);
-      return health?.checkpoint === null &&
-        health.checkpointAnchor === "blob_missing"
-        ? health
-        : null;
-    },
-    commandTimeoutMs,
-    "missing checkpoint startup reconciliation",
-  );
+  if (compactCheckpoint.blobPath !== null) {
+    await poll(
+      async () => {
+        const health = await readCheckpointHealth(taskId);
+        return health?.checkpoint === null &&
+          health.checkpointAnchor === "blob_missing"
+          ? health
+          : null;
+      },
+      commandTimeoutMs,
+      "missing checkpoint startup reconciliation",
+    );
+  } else {
+    // Startup has no blob to reconcile for a saved session: the record
+    // stands, and AgentCore still holds the session it names.
+    const health = await readCheckpointHealth(taskId);
+    assert.equal(health.checkpointAnchor, "available");
+    assert.equal(health.checkpoint.blob, null);
+    assert.ok(await readSavedSession(health.savedSessionId));
+  }
   await invokeBridge("metawork.tasks.archive", {
     taskId,
     archived: true,
@@ -2820,6 +2885,7 @@ desktopVertical: try {
   for (const originalPath of retainedAttachmentPaths)
     await expectMissing(originalPath);
   await expectMissing(compactCheckpoint.blobPath);
+  await expectMissing(compactCheckpoint.savedSessionPath ?? null);
   if (process.platform === "win32") await verifyModelSwitch();
   await stopApplication("app stop");
 
@@ -3361,12 +3427,34 @@ async function readCheckpointEvidence(
   const blobDescriptor = descriptor.blob;
   const terminal = descriptor.anchor?.terminal;
   if (
-    !blobDescriptor ||
     !descriptor.session ||
     !descriptor.anchor ||
     terminal?.kind !== terminalKind ||
     String(terminal.id) !== terminalId ||
-    String(descriptor.anchor.binding_epoch) !== bindingEpoch ||
+    String(descriptor.anchor.binding_epoch) !== bindingEpoch
+  )
+    throw new Error(
+      `checkpoint descriptor is malformed: ${JSON.stringify(descriptor)}`,
+    );
+  // A Task that keeps an AgentCore saved session has no blob: its evidence
+  // is the saved session the record names, which AgentCore wrote itself.
+  if (blobDescriptor === null) {
+    if (descriptor.session.logical_session_id !== task.savedSessionId)
+      throw new Error(
+        `saved session record names another session: ${JSON.stringify(descriptor)}`,
+      );
+    const saved = await readSavedSession(task.savedSessionId);
+    if (saved === null) return null;
+    return {
+      blobPath: null,
+      byteSize: String(saved.bytes),
+      generation: null,
+      historyMainByteSize: (await stat(historyPath)).size,
+      sessionId: task.savedSessionId,
+      savedSessionPath: saved.path,
+    };
+  }
+  if (
     BigInt(blobDescriptor.byte_size) <= 0n ||
     !/^[0-9a-f]{64}$/.test(blobDescriptor.digest)
   )
@@ -3402,7 +3490,31 @@ async function readCheckpointEvidence(
   };
 }
 
+// The execution process keeps AgentCore state in the application's own
+// directory.
+async function readSavedSession(sessionId) {
+  const projects = join(dataRoot, "agentcore", "projects");
+  let entries;
+  try {
+    entries = await readdir(projects);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  for (const project of entries) {
+    const file = join(projects, project, sessionId, "transcript.jsonl");
+    try {
+      return { path: file, bytes: (await stat(file)).size };
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  return null;
+}
+
+// A saved-session Task has no blob path; nothing of it can be left behind.
 async function expectMissing(filePath) {
+  if (filePath === null) return;
   try {
     await readFile(filePath);
   } catch (error) {
