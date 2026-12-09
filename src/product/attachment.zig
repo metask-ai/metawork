@@ -48,7 +48,8 @@ pub const ArchiveTool = struct {
     }
 };
 // Eight encoded previews plus the user text fit the official prompt ceiling.
-pub const max_image_preview_bytes: usize = 1_400_000;
+pub const max_image_preview_bytes: usize = 560_000;
+pub const max_image_preview_side: u32 = 2000;
 pub const max_image_preview_pixels: usize = 2_100_000;
 // One chip-sized derivative per staged image, so a thumbnail never reads an
 // original or holds a preview slot. 256 px on the longest side is what a

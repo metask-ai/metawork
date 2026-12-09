@@ -18,7 +18,7 @@ pub const ImageFormat = enum {
     gif,
     webp,
 
-    fn mediaType(self: ImageFormat) []const u8 {
+    pub fn mediaType(self: ImageFormat) []const u8 {
         return switch (self) {
             .png => "image/png",
             .jpeg => "image/jpeg",
@@ -66,7 +66,7 @@ const selected_skill_text = .{
 /// The block holds only these two catalog facts, never the Skill's author
 /// text or the user's words. Both follow Core's own catalog grammar, so the
 /// text can never carry the `<system-reminder>` tag Core refuses.
-fn selectedSkillTextSize(skill: SelectedSkill) Error!usize {
+pub fn selectedSkillTextSize(skill: SelectedSkill) Error!usize {
     if (!validSkillId(skill.skill_id) or !validInvocationName(skill.invocation_name))
         return error.InvalidRunInput;
     var size: usize = 0;
@@ -166,10 +166,7 @@ pub const OwnedInput = struct {
                     break :text_attachment encoded_size;
                 },
                 .image => |value| image: {
-                    const encoded_size = try base64EncodedSize(
-                        value.bytes.len,
-                        sdk.types.MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1,
-                    );
+                    const encoded_size = try imageBase64Size(value.bytes.len);
                     has_images = true;
                     prompt_bytes = try add(prompt_bytes, value.format.mediaType().len);
                     break :image encoded_size;
@@ -249,7 +246,7 @@ const text_attachment_prefix =
     "Filename: ";
 const text_attachment_content_prefix = "\nContent follows:\n";
 
-fn textAttachmentEncodedSize(display_name: []const u8, bytes: []const u8) Error!usize {
+pub fn textAttachmentEncodedSize(display_name: []const u8, bytes: []const u8) Error!usize {
     if (!validTextAttachmentDisplayName(display_name) or
         bytes.len == 0 or !std.unicode.utf8ValidateSlice(bytes) or
         std.mem.indexOfScalar(u8, bytes, 0) != null)
@@ -283,7 +280,8 @@ fn add(a: usize, b: usize) Error!usize {
     return std.math.add(usize, a, b) catch error.RunInputTooLarge;
 }
 
-fn base64EncodedSize(raw_bytes: usize, max_encoded_bytes: usize) Error!usize {
+pub fn imageBase64Size(raw_bytes: usize) Error!usize {
+    const max_encoded_bytes = sdk.types.MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1;
     if (raw_bytes == 0) return error.InvalidRunInput;
     std.debug.assert(max_encoded_bytes % 4 == 0);
     // Bound raw input before calculating Base64 size or allocating.

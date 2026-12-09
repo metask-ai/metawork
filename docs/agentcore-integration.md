@@ -536,13 +536,13 @@ call ABI
 | StopReason                    | 当前 Host 状态                                                                                 |
 | ----------------------------- | ---------------------------------------------------------------------------------------------- |
 | `end_turn`                    | completed                                                                                      |
-| `max_turns`                   | stopped / Product cause `resource_limit`                                                                        |
+| `max_turns`                   | stopped / Product cause `max_turns`                                                                        |
 | `aborted`                     | `TerminalResult.termination_signal` 由 Product Control 映射为 cancelled / interrupted / failed |
 | `tool_error`                  | failed / Product cause `tool_failure`                                                          |
 | `api_error`                   | failed / Product cause `provider_failure`                                                      |
 | `tool_loop`                   | stopped / Product cause `tool_failure`                                                                        |
-| `checkpoint_budget_exhausted` | stopped / resource_limit                                                                       |
-| `checkpoint_resource_limit`   | stopped / resource_limit                                                                       |
+| `checkpoint_budget_exhausted` | stopped / conversation_too_large                                                                       |
+| `checkpoint_resource_limit`   | stopped / checkpoint_item_too_large                                                                       |
 | `budget`、`backgrounded`      | failed / dependency_contract_failure（Host 未设置 Run 预算，也未请求转入后台）                 |
 
 Run admission 使用 SDK 的 `MAX_TURNS_V1`，不另设产品回合阈值；它是依赖执行边界，不是用户对话次数额度。受控停止后 Task 可等待新的用户意图，但 Run 保持 stopped，不因此产生同步 `waiting_ui` 请求。
@@ -553,7 +553,7 @@ Run admission 同时显式授予 `stream_retry_budget`，由 Agent 单点选择�
 
 MetaWork 对 bundle SDK 的 typed StopReason 使用无 `else` switch。unknown raw code 必须在 SDK validation 层失败，并在 diagnostic 中保留 raw value。
 
-ABI status 的 `checkpoint_budget_required` 表示 Run 未 admission，Host 只读取其合同明确允许的 `checkpoint_outcome_code`、`result_flags`、`durable_usage_bytes` 和 `required_checkpoint_bytes`，并保持 Session 可重试；当前产品未开放 checkpoint 后自动重试，因此向 Product Control 失败收口。manual compact 与 idle Session Skill mutation 也分别按自己的 operation-specific status set 接受该 status，当前操作失败但不污染 Session；不能因为 status 属于 当前 SDK typed enum 就跨 operation 接受，也不能把某个 operation 的合法 status 当成 dependency contract failure。`resource_limit` 与 pre-admission `invalid_argument`、`busy`、`stale_run` 一样不污染 Session；一旦 Run 已 admission，`out_of_memory`、`core_error`、`callback_failed` 或 `internal_error` 会 poison Session。Host 在这些状态后拒绝新 Run 并要求关闭或重建 Task 的 AgentCore Session，不能提供虚假的原 Session retry。
+ABI status 的 `checkpoint_budget_required` 表示 Run 未 admission，Host 只读取其合同明确允许的 `checkpoint_outcome_code`、`result_flags`、`durable_usage_bytes` 和 `required_checkpoint_bytes`，并保持 Session 可重试。Core 同时用这个状态报告单轮输入与累计余量不足。Host 按已选模型实际接收的内容计量正文、文本附件包装、原件引用和已知上下文块。内联图片计入含填充的 Base64 字节及 MIME；明确不支持图片的模型计入现有 ViewImage 提示。Run 准备时按实际绑定重新计量。若拒收后 Core 持久用量、可确定的输入下界、结果上限与预留之和已超过 hard，Product 判为对话过大。Skill 展开的实际字节数由 Core 决定，证明累计超限时只计已知下界。其余拒收保留双重原因。当前 Core 的 required 字段可能只是 hard + 1，日志保留其原值，界面不据此推算差额。manual compact 与 idle Session Skill mutation 也分别按自己的 operation-specific status set 接受该 status，当前操作失败但不污染 Session；不能因为 status 属于 当前 SDK typed enum 就跨 operation 接受，也不能把某个 operation 的合法 status 当成 dependency contract failure。`resource_limit` 与 pre-admission `invalid_argument`、`busy`、`stale_run` 一样不污染 Session；一旦 Run 已 admission，`out_of_memory`、`core_error`、`callback_failed` 或 `internal_error` 会 poison Session。Host 在这些状态后拒绝新 Run 并要求关闭或重建 Task 的 AgentCore Session，不能提供虚假的原 Session retry。
 
 checkpoint export 与 Session describe 各自维护独立 disposition。export 中经 sink 本地原因交叉验证的 `checkpoint_io` 是可再生操作失败，保留旧 blob/descriptor 且 Session reusable；sink `FAILED` 用于 cancel 或普通 I/O 中止，`FATAL` 只用于 Host sink contract failure。`checkpoint_corrupt`、`checkpoint_unsupported`、`checkpoint_incompatible` 与 `logical_session_conflict` 属于 restore 侧语义，不是 export 合法结果。describe 的 `invalid_argument`、`resource_limit`、`busy` 保持 reusable。两条路径的 `out_of_memory`、`core_error` 与 malformed OK 保守关闭 Session 后续 admission；这是上游未承诺失败后 Session 状态时的 MetaWork fail-closed 策略，不宣称为 ABI 保证。`checkpoint_budget_required` 不是 export/describe 的合法结果，出现时走显式 dependency contract failure。checkpoint generation 是 opaque `u64`，允许零值且不推断单调性。shutdown/cancel 只能在 chunk callback 边界请求 `CHECKPOINT_IO_FAILED`；已提交 terminal 产品结果不被 checkpoint 失败改写。
 
@@ -561,7 +561,7 @@ restore 的 checkpoint 损坏、不支持、不兼容、逻辑 Session 冲突或
 
 Agent sink 同时累计 total bytes、chunk count 与实际 streamed bytes 的 SHA-256，前两者必须与 export result 精确一致。产品 content hash 使用本地 streamed bytes 的 SHA-256；SDK 的 opaque `digest` 不解释为内容哈希，也不离开 Agent。
 
-产品 checkpoint 上限由 Product Control 的 `checkpoint_export_limits` 唯一定义，须容纳已接纳输入的有界图片预览、原件引用与封装；符合模型输入预算而原样发送的图片随输入进入 checkpoint，其他附件仅含模型输入及原件引用。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
+Product Control 在一处定义会话预算和导出边界。Product 的新建、恢复和换绑 Session 通过两种执行路径传递同一个九字段配置。累计 64 MiB，主动压缩线 36 MiB，本轮输入 8 MiB，单次请求 18 MiB，模型结果 4 MiB，工具及 MCP 结果各 2 MiB，审计和终态各预留 4096 B、1024 B。Core 裁剪旧工具图片的 16 MiB 线低于单次请求上限，后者为 Gemini 的 20,000,000 B 请求体上限留出协议序列化余量。checkpoint 的总量和每段均以累计预算封顶，仍独立限制字符串、消息数、块数和分块传输。历史 checkpoint 中已内联的用户图片沿原格式显示、恢复。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
 
 `stream_done` 只表示一次模型流结束，不等于整个 Run 完成。只有 ABI status 与 RunResult 映射完成后才能发布 terminal product state。
 
