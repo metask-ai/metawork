@@ -25,6 +25,8 @@ import { Input } from "../../components/ui/input.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
+import { skillPresentation } from "./skill-presentation.ts";
+
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
@@ -109,7 +111,10 @@ function skillAttention(asset: Asset) {
 
 function skillBody(definition: string, title: string) {
   const leadingBlankLines = /^(?:[ \t]*\r?\n)+/;
-  const body = definition.replace(leadingBlankLines, "");
+  const body = definition
+    .replace(leadingBlankLines, "")
+    .replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "")
+    .replace(leadingBlankLines, "");
   const heading = /^#[ \t]+([^\r\n]+)(?:\r?\n|$)/.exec(body);
   return heading &&
     heading[1].trim().toLowerCase() === title.trim().toLowerCase()
@@ -185,8 +190,12 @@ function SkillRow({
         className="skill-row-open focus-ring"
         onClick={(event) => onOpen(asset, event.currentTarget)}
       >
-        <span className="skill-row-icon" aria-hidden="true">
-          <Icon name="skill-file" />
+        <span
+          className="skill-row-icon"
+          data-tone={skillPresentation(asset.invocationName).tone}
+          aria-hidden="true"
+        >
+          <Icon name={skillPresentation(asset.invocationName).icon} />
         </span>
         <span className="skill-row-copy">
           <span className="skill-row-title">
@@ -257,6 +266,7 @@ export function SkillsPage({
   onRetry,
   onExport,
   onDetail,
+  onUseSkill,
 }: {
   management: SkillManagementView;
   pluginNavigation?: ReactNode;
@@ -298,6 +308,7 @@ export function SkillsPage({
   onRetry: (installId: string) => Promise<SkillMutationResult>;
   onExport: (installId: string) => Promise<SkillExportResult>;
   onDetail: (installId: string) => Promise<SkillDetailResult>;
+  onUseSkill?: (asset: Asset) => boolean;
 }) {
   const { t } = useI18n();
   const title = useRef<HTMLHeadingElement>(null);
@@ -361,10 +372,13 @@ export function SkillsPage({
         asset.invocationName === preview.invocationName,
     );
   const showDetailMenu =
-    selected?.installId && (selected.canExport || selected.canReimport);
+    selected &&
+    ((selected.installId && (selected.canExport || selected.canReimport)) ||
+      (onUseSkill && selected.canSetEnabled));
   const showDetailActions =
     selected &&
-    (selected.canSetEnabled ||
+    (onUseSkill ||
+      selected.canSetEnabled ||
       (selected.installId && (selected.canRetry || selected.canUninstall)));
   const refreshing = refreshRequest.busy || catalog.availability === "loading";
 
@@ -689,11 +703,9 @@ export function SkillsPage({
         <header className="skills-header">
           <div>
             <h1 id="skills-title" ref={title} tabIndex={-1}>
-              {t(pluginNavigation ? "plugins.title" : "skills.title")}
+              {t("skills.title")}
             </h1>
-            <p>
-              {t(pluginNavigation ? "plugins.subtitle" : "skills.subtitle")}
-            </p>
+            <p>{t("skills.subtitle")}</p>
           </div>
           <div className="skill-header-actions">
             {!unavailable && (
@@ -867,7 +879,23 @@ export function SkillsPage({
         ) : (
           <div className="skill-groups">
             {renderGroup(t("skills.section.attention"), attention)}
-            {renderGroup(t("skills.section.skills"), regular, false)}
+            {source === "system" &&
+            regular.some(
+              (asset) =>
+                skillPresentation(asset.invocationName).group !== "general",
+            )
+              ? (["everyday", "office", "creative", "general"] as const).map(
+                  (group) =>
+                    renderGroup(
+                      t(`skills.group.${group}`),
+                      regular.filter(
+                        (asset) =>
+                          skillPresentation(asset.invocationName).group ===
+                          group,
+                      ),
+                    ),
+                )
+              : renderGroup(t("skills.section.skills"), regular, false)}
           </div>
         )}
       </div>
@@ -882,6 +910,7 @@ export function SkillsPage({
           <Dialog.Backdrop />
           <Dialog.Popup
             ref={dialog}
+            data-skill-detail={!importOpen || undefined}
             className="skill-dialog w-[min(640px,calc(100vw-32px))] gap-0 overflow-hidden p-0"
             initialFocus={dialogHeading}
             finalFocus={() =>
@@ -914,6 +943,28 @@ export function SkillsPage({
                     <Menu.Portal>
                       <Menu.Positioner align="end">
                         <Menu.Popup>
+                          {onUseSkill && selected.canSetEnabled && (
+                            <Menu.Item
+                              disabled={
+                                busy ||
+                                disabled ||
+                                enablementBusy ||
+                                !catalog.revision
+                              }
+                              onClick={() =>
+                                void setEnablementState(
+                                  selected,
+                                  selected.enabled ? "disabled" : "enabled",
+                                )
+                              }
+                            >
+                              {t(
+                                selected.enabled
+                                  ? "skills.enablement.disable"
+                                  : "skills.enablement.enable",
+                              )}
+                            </Menu.Item>
+                          )}
                           {selected.canExport && (
                             <Menu.Item onClick={() => void runExport()}>
                               <Icon name="download" />
@@ -1029,9 +1080,22 @@ export function SkillsPage({
               ) : selected ? (
                 <>
                   {selected.description && (
-                    <Dialog.Description className="skill-detail-description">
-                      {selected.description}
-                    </Dialog.Description>
+                    <div className="skill-detail-summary">
+                      <span
+                        className="skill-row-icon"
+                        data-tone={
+                          skillPresentation(selected.invocationName).tone
+                        }
+                        aria-hidden="true"
+                      >
+                        <Icon
+                          name={skillPresentation(selected.invocationName).icon}
+                        />
+                      </span>
+                      <Dialog.Description className="skill-detail-description">
+                        {selected.description}
+                      </Dialog.Description>
+                    </div>
                   )}
                   {selected.enabled === false && (
                     <p className="skill-detail-status">
@@ -1046,11 +1110,17 @@ export function SkillsPage({
                       ))}
                     </div>
                   )}
-                  <SkillContent
-                    key={skillRowIdentity(selected)}
-                    asset={selected}
-                    onDetail={onDetail}
-                  />
+                  {skillPresentation(selected.invocationName).guide ? (
+                    <p className="skill-detail-guide">
+                      {skillPresentation(selected.invocationName).guide}
+                    </p>
+                  ) : (
+                    <SkillContent
+                      key={skillRowIdentity(selected)}
+                      asset={selected}
+                      onDetail={onDetail}
+                    />
+                  )}
                 </>
               ) : null}
             </div>
@@ -1110,7 +1180,28 @@ export function SkillsPage({
                   </>
                 ) : selected ? (
                   <>
-                    {selected.canSetEnabled && (
+                    {selected.installId && selected.canUninstall && (
+                      <Button
+                        ref={uninstallTrigger}
+                        variant="ghost"
+                        className="skill-detail-uninstall"
+                        size="sm"
+                        disabled={busy || disabled}
+                        onClick={() => setConfirmUninstall(true)}
+                      >
+                        {t("skills.uninstall")}
+                      </Button>
+                    )}
+                    {onUseSkill &&
+                      (selected.managementState === "ready" ||
+                        selected.managementState === "externally_managed") && (
+                        <span className="skill-detail-installed">
+                          <Icon name="check" />
+                          {t("skills.installed")}
+                        </span>
+                      )}
+                    {!onUseSkill && <span />}
+                    {!onUseSkill && selected.canSetEnabled && (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1132,6 +1223,28 @@ export function SkillsPage({
                             ? "skills.enablement.disable"
                             : "skills.enablement.enable",
                         )}
+                      </Button>
+                    )}
+                    {onUseSkill && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={
+                          busy ||
+                          disabled ||
+                          !selected.enabled ||
+                          !catalog.skills.some(
+                            (skill) =>
+                              skill.enabled &&
+                              skill.skillPolicyKey === selected.skillPolicyKey,
+                          )
+                        }
+                        onClick={() => {
+                          if (onUseSkill(selected)) closeDialog();
+                          else setError(t("skills.use_unavailable"));
+                        }}
+                      >
+                        {t("skills.use_in_chat")}
                       </Button>
                     )}
                     {scope.kind === "project" &&
@@ -1165,18 +1278,6 @@ export function SkillsPage({
                         <Icon name="refresh" /> {t("skills.retry")}
                       </Button>
                     )}
-                    <span />
-                    {selected.installId && selected.canUninstall && (
-                      <Button
-                        ref={uninstallTrigger}
-                        variant="danger"
-                        size="sm"
-                        disabled={busy || disabled}
-                        onClick={() => setConfirmUninstall(true)}
-                      >
-                        <Icon name="trash" /> {t("skills.uninstall")}
-                      </Button>
-                    )}
                   </>
                 ) : null}
               </footer>
@@ -1191,6 +1292,7 @@ export function SkillsPage({
             <AlertDialog.Portal>
               <AlertDialog.Backdrop />
               <AlertDialog.Popup
+                className="skill-uninstall-confirmation"
                 initialFocus={cancelUninstall}
                 finalFocus={uninstallTrigger}
               >

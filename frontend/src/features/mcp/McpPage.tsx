@@ -48,6 +48,7 @@ import {
   validMcpArgv,
   validMcpHttpEndpoint,
 } from "./configuration-input.ts";
+import { connectorPresentation } from "./connector-presentation.ts";
 type McpServer = McpManagementView["servers"][number];
 type PaneState =
   | { kind: "add" }
@@ -203,6 +204,8 @@ function McpServerRow({
   onRequestDelete: (server: McpServer, trigger: HTMLElement) => void;
 }) {
   const { t } = useI18n();
+  const { locale } = useI18n();
+  const presentation = connectorPresentation(server.namespace, locale);
   const enablementDescriptionId = useId();
   const stateKey = serverStateKey(server, applying);
   const showState = stateKey !== null;
@@ -227,14 +230,28 @@ function McpServerRow({
         aria-expanded={selected}
         onClick={(event) => onOpen(server, event.currentTarget)}
       >
-        <span className="mcp-server-icon" aria-hidden="true">
-          <Icon name={serverStateIcon(server, applying)} />
+        <span
+          className="mcp-server-icon"
+          data-tone={presentation?.tone}
+          aria-hidden="true"
+        >
+          <Icon
+            name={
+              showState
+                ? serverStateIcon(server, applying)
+                : (presentation?.icon ?? serverStateIcon(server, applying))
+            }
+          />
         </span>
         <span className="mcp-server-identity">
           <strong title={server.displayName}>{server.displayName}</strong>
           <span>
-            {t(`mcp.transport.${server.transport}`)} ·{" "}
-            {t(`mcp.auth.${server.authMode}`)}
+            {presentation?.description ?? (
+              <>
+                {t(`mcp.transport.${server.transport}`)} ·{" "}
+                {t(`mcp.auth.${server.authMode}`)}
+              </>
+            )}
           </span>
         </span>
         {(showState || server.taskReferenceCount > 0) && (
@@ -1929,9 +1946,9 @@ export function McpPage({
           <header className="mcp-header">
             <div>
               <h1 id="mcp-title" ref={title} tabIndex={-1}>
-                {t(pluginNavigation ? "plugins.title" : "mcp.title")}
+                {t("mcp.title")}
               </h1>
-              <p>{t(pluginNavigation ? "plugins.subtitle" : "mcp.subtitle")}</p>
+              <p>{t("mcp.subtitle")}</p>
             </div>
             {!unavailable && !frozenWithoutDesired && (
               <div className="mcp-header-actions">

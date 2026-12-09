@@ -209,6 +209,9 @@ import {
 } from "./new-task-model-selection.ts";
 import {
   composerDraftHasContent,
+  composerDraftText,
+  draftWithSkillCandidate,
+  resolveSlashCandidates,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillSelection,
@@ -6846,6 +6849,35 @@ export default function App() {
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setScopedSkillEnabled}
+            onUseSkill={(asset) => {
+              if (bridgeUnavailable) return false;
+              const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
+              const candidate = resolveSlashCandidates({
+                input: {
+                  query: asset.invocationName,
+                  tail: composerDraftText(draft),
+                  explicitSkill: true,
+                },
+                commands: [],
+                catalog: managementSkills.catalog,
+                skillsOnly: true,
+              }).find(
+                (item) =>
+                  item.kind === "skill" &&
+                  item.skillPolicyKey === asset.skillPolicyKey,
+              );
+              if (
+                !candidate ||
+                candidate.kind !== "skill" ||
+                !candidate.enabled
+              )
+                return false;
+              const next = draftWithSkillCandidate(draft, candidate);
+              if (!composerDraftWithinLimits(next)) return false;
+              newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+              openNewTaskDraft(null);
+              return true;
+            }}
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }

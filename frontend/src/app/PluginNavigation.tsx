@@ -1,3 +1,4 @@
+import { Icon } from "../components/ui/Icon.tsx";
 import { useI18n } from "../i18n/context.ts";
 
 export type PluginNavigationState = {
@@ -8,31 +9,39 @@ export type PluginNavigationState = {
 export function PluginNavigation({ active, onChange }: PluginNavigationState) {
   const { t } = useI18n();
   return (
-    <nav className="plugin-navigation" aria-label={t("plugins.sections")}>
-      {(
-        [
-          ["skills", "skills.title"],
-          ["mcp", "mcp.title"],
-        ] as const
-      ).map(([tab, label]) => (
-        <button
-          key={tab}
-          type="button"
-          className="focus-ring"
-          aria-current={active === tab ? "page" : undefined}
-          onClick={() => onChange(tab)}
-        >
-          {t(label)}
-        </button>
-      ))}
-    </nav>
+    <aside className="plugin-sidebar">
+      <p className="plugin-sidebar-title">{t("plugins.title")}</p>
+      <nav className="plugin-navigation" aria-label={t("plugins.sections")}>
+        {(
+          [
+            ["skills", "skills.title"],
+            ["mcp", "mcp.title"],
+          ] as const
+        ).map(([tab, label]) => (
+          <button
+            key={tab}
+            type="button"
+            className="focus-ring"
+            aria-current={active === tab ? "page" : undefined}
+            onClick={() => onChange(tab)}
+          >
+            <Icon name={tab === "skills" ? "package" : "mcp"} />
+            {t(label)}
+          </button>
+        ))}
+      </nav>
+    </aside>
   );
 }
 
 export function PluginLoadingPage(props: PluginNavigationState) {
   const { t } = useI18n();
   return (
-    <section className="skills-page" aria-labelledby="plugins-loading-title">
+    <section
+      className="skills-page"
+      data-plugins="true"
+      aria-labelledby="plugins-loading-title"
+    >
       <div className="skills-page-inner">
         <header className="skills-header">
           <div>

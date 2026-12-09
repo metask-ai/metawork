@@ -185,7 +185,7 @@ function render(props = {}) {
 test("Skills center renders a compact local management surface", () => {
   const markup = render();
   assert.match(markup, /<h1[^>]*tabindex="-1"[^>]*>Skills<\/h1>/);
-  assert.match(markup, /Manage Skills for your account or working directory/);
+  assert.match(markup, /Keep useful ways of working close at hand/);
   assert.match(markup, /aria-label="Search skills"/);
   assert.match(markup, />Import</);
   assert.match(markup, /Review code changes/);
