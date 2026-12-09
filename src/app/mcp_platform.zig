@@ -1110,8 +1110,13 @@ pub fn buildRuntime(
                 allocator.destroy(owner);
                 return err;
             };
-            // On the transport the Agent adapter copies, the last wrapper.
-            owner.transport.connection_lost = slot.connectionLost();
+            // The last wrapper: its transport is the one the Agent adapter
+            // copies, and it keeps the slot for as long as it lives.
+            owner.* = connection_observation.observe(allocator, owner, slot) catch |err| {
+                owner.deinit();
+                allocator.destroy(owner);
+                return err;
+            };
         }
         if (authorization) |slot| {
             authorization_list.append(allocator, slot) catch |err| {

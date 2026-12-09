@@ -1288,10 +1288,15 @@ fn performCallback(
                 generation.calls_mutex.unlock(io);
                 return error.InvalidHandle;
             };
-            // Only reported during an exchange, which keeps the transport.
-            const lost = transport.member.transport().connection_lost;
+            // Reported only during an exchange, but the connection's own call
+            // has already returned: a stopping generation may close it and
+            // release the transport now. The member, whose transport owner
+            // keeps the notifier alive, stays for the notification.
+            const member = transport.member;
+            member.retain();
             generation.calls_mutex.unlock(io);
-            if (lost) |value| value.notify();
+            defer member.release();
+            if (member.transport().connection_lost) |lost| lost.notify();
             return rpc.encodeOk(method, allocator, {});
         },
         .mcp_install_wake => {
