@@ -179,7 +179,7 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 - Application 拥有有界的 v2 请求和回执。请求携带命名空间、数据根摘要、产品版本、构建提交、构建类型、可执行路径、交互性、期限及 argv/cwd。同构建在主线程激活窗口。不同构建仅在交互启动且目标为安装版时允许询问切换。SDK 接收主窗口提示后即可回复，用户选择由主实例处理。同版本号的不同提交分别标识。平台传输每次连接只交换一个请求和回执。Application 负责协议语义、主线程唤醒和 Native SDK Runtime 调用。
 - 保留 v1 帧头及 revision 位置。旧主实例的 v1 incompatible 回执只证明协议代际。新主实例向旧客户端发送其可读的 incompatible 回执；
 - 竞争 lease 和连接共享单调时钟期限。仅在端点未就绪或主实例明确处于 stopping 时重新竞争。已连接后的传输失败或超时终止该次请求。listener 将决定交给主线程，超期的未消费请求撤销；关闭时先唤醒等待者，再 join listener；
-- 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 Inno 安装根内的 `bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
+- 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 SDK 卸载项 InstallLocation 内的 `app\bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
 - 确认后先启动带 `--after-exit <pid>` 的指定目标，再请求正常退出。Windows 直接启动程序，macOS 以精确 bundle 路径向 Launch Services 请求新进程。目标有界等待原进程退出，核对本次退出已提交，再竞争同一 lease。原进程拒绝退出时撤销本次切换并保留转交服务。
 
 `macos_icon_composer_package` 是分发期而非 Runtime compatibility。它只能在 Native SDK 生成未签名应用后、唯一 Developer ID 签名前把 canonical `.icon` 编译成等价系统资源，不得建立第二个应用 packager或修改 executable。精确资源、签名、公证和视觉验收见[macOS 分发](macos-distribution.md)。
@@ -212,9 +212,11 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 长时间运行的读取（例如读到底的同步、事件流）走单独的常驻通道：它有自己的容量上限（目前为 2，收件箱的同步读取与事件流各一条），不占普通容量，普通请求占满时也照样能接纳，反过来也一样。常驻读取没有整次调用的 deadline：调用方给出连接预算，并用自己的空闲看门狗经取消来约束它；正文可以边到边交给调用方的 sink，sink 拒收时以 `ResponseTooLarge` 结束，拒收原因由调用方自己保留。continuation 不能同时是常驻读取。读完的连接照常回池；没读完就结束的，连接不回池。
 
-每个调用方显式给出整次调用的 deadline，或在由自身取消约束整次调用时给出 DNS、TCP 与 TLS 的连接预算。多地址连接最多两路并行，后一地址至少在前一次尝试开始 250 ms 后才启动；只有其后仍有地址的尝试才按剩余预算分摊设上限（不少于 2 秒），最后或唯一地址使用全部剩余预算。未尝试的地址不构成失败；对外报告的失败按 TLS、连接、DNS 的顺序取最具体者，诊断只记录各类尝试的计数。
+每个响应头块（含终止空行）上限为 64 KiB。这个上限允许较大的合法响应头，同时将 Zig 0.16 每条 TCP 或 TLS 连接新增的读缓冲限制在 56 KiB。HEAD、204、304 在头部结束时即可复用连接。整块、推送与同步借用读取共用一个正文读取器，按 Content-Length、最后一个 chunk 及 trailers 或连接正常关闭确认结束。解压后的 EOF 也要核实外层分帧。提前停止消费的调用立即释放并关闭连接。连接重置、正文提前关闭归为读取失败，分帧语法错误归为无效响应。[RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-发送许可、选中的终态和资源静止是独立事实。取消先取得发送门闩时不得发出 HTTP；发送许可放行后保守报告可能发送。返回前必须 join 全部 I/O 与同步借用回调，不能把 deadline 当作资源释放的墙钟保证；完整响应已经被选中时，清理期间的取消不覆盖该结果，领域对结果的接纳仍由原合同决定。所有调用方停止后才销毁共享执行层。
+每个调用方显式提供整次期限、分阶段预算，或建连与网络静默预算。只给建连预算时必须同时提供取消能力。预算、连接空闲时间和寿命按含睡眠的单调时钟计算，恢复调度后最多一秒复查到期。网络静默只计等待 socket 字节的时间，业务处理和落盘时间仍受取消及可选的整次期限约束。重试从 DNS 起也有有限的建连窗口。多地址连接最多两路并行，后一地址至少在前一次尝试开始 250 ms 后才启动；只有其后仍有地址的尝试才按剩余预算分摊设上限（不少于 2 秒），最后或唯一地址使用全部剩余预算。未尝试的地址不构成失败；对外报告的失败按 TLS、连接、DNS 的顺序取最具体者，TCP 成功后进入握手的尝试若在预算耗尽时仍未完成，诊断为 `tls / tls_failed`。
+
+发送许可、选中的终态和资源静止是独立事实。取消先取得发送门闩时不得发出 HTTP；发送许可放行后保守报告可能发送。返回前必须 join 所有能发送请求、访问调用方数据的 I/O 与同步借用回调。仅系统 DNS 查询可在最后一个订阅离开后继续运行，查询自持资源，直到解析结束才归还名额。同名在途查询允许重新订阅。普通、常驻及 continuation 的解析容量分别受限，解析容量用尽以环境 DNS 故障返回。完整响应已经被选中时，清理期间的取消不覆盖该结果，领域对结果的接纳仍由原合同决定。所有调用方停止后才销毁共享执行层。
 
 连接只在同一 origin、TLS 配置与业务 owner 声明的隔离身份内复用，且仅复用未超过空闲与存活期限的连接：空闲上限取 30 秒与服务端 Keep-Alive timeout 减 1 秒中的较小者，提示不足 2 秒时不保留连接；存活上限 300 秒。隔离身份由 owner 提供（Metask 为账号 principal，身份建立前共用一个未认证身份；Feedback 带登录凭据时沿用该账号 principal，未登录时不需要；MCP 为服务 id；Completion 为执行来源；Update 不需要），不随 token、路径、查询、headers 或正文变化，执行层只保留其摘要。身份失效时由 owner 请求 retire：Account 清除凭据、MCP 服务的 transport owner 释放时，关闭该身份的空闲连接，正在使用的连接在请求结束时关闭。失活连接在发送前丢弃。复用连接上的失败只在两种情况下换新连接重试一次：本请求一个字节都未写出且方法不是 POST，或请求可重放（默认仅 GET 与 HEAD）且未收到任何响应字节。POST 与新建连接上的失败从不重试，重试也不改变保守的发送事实。每个 origin 保留的空闲连接数有上限，空闲槽不足时淘汰最久未用者。请求控制与 headers 每次重新建立，保留系统 CA 校验和显式直连策略，不隐式读取代理环境配置；新建 TLS 连接以当前时间校验证书，新建 TLS 连接时若距上次扫描已满一个连接存活期则重扫系统根证书，重扫失败时沿用上一份，没有可用根证书时 TLS 失败。可控 HTTP 分配在释放时清零；连接放回池前清零其明文与 socket 读写缓冲中的上一请求头与响应内容。这不构成所有在用 TLS/系统内存副本已清零的承诺。诊断仅记录请求编号、消费者、阶段、typed 原因、耗时、复用、重试和发送事实，以及连接尝试的计数，不记录 URL、地址、headers、正文或凭据。执行层另按消费者累计请求、复用、新建连接、判活结果、复用失败、重试、过期与淘汰次数，以及建连与首包耗时的分桶计数，有请求活动时每小时按消费者将本周期增量写入[运行日志](logging.md)，退出时补报。隔离身份退役关闭的连接数单独汇总。`Engine.stats()` 返回自初始化以来的累计值。这些统计同样不含 URL、host、地址、headers、正文、凭据或隔离身份。
 
@@ -231,7 +233,7 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 ## 5. 部署、状态与故障域
 
-Product 在 Renderer 生命周期之外拥有产品状态。WebView reload 通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只能经用户显式恢复事务重建。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
+Product 在 Renderer 生命周期之外拥有产品状态。主视图进程丢失时，Application 决定自动重载或提示人工恢复，Bridge 撤销旧页面连接。后台 Run 继续执行，新页面连接后通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只能经用户显式恢复事务重建。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
 
 | 模型                      | 故障隔离                       | 架构地位                           |
 | ------------------------- | ------------------------------ | ---------------------------------- |

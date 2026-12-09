@@ -178,6 +178,7 @@ pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
         error.SkillNotFound => .skill_not_found,
         error.SkillUnavailable => .skill_unavailable,
         error.InvalidSkillArguments => .invalid_skill_arguments,
+        error.RunInputTooLarge => .combined_input_too_large,
         error.MissingInstruction => .missing_instruction,
         error.RewindCompacted => .rewind_compacted,
         error.RewindPositionRejected => .rewind_position_rejected,
@@ -264,15 +265,36 @@ pub const Limits = struct {
 
 // Single Runtime-owned production source. Agent validates these product
 // limits against the official ABI ceilings at the dependency boundary.
-pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
+pub const durable_budget: lifecycle.SessionOpenOptions.DurableBudget = .{
     .hard_bytes = 64 * 1024 * 1024,
-    .max_section_bytes = 16 * 1024 * 1024,
+    .soft_bytes = 36 * 1024 * 1024,
+    .input_cap_bytes = 8 * 1024 * 1024,
+    .provider_request_cap_bytes = 18 * 1024 * 1024,
+    .provider_result_cap_bytes = 4 * 1024 * 1024,
+    .tool_result_cap_bytes = 2 * 1024 * 1024,
+    .mcp_result_cap_bytes = 2 * 1024 * 1024,
+    .audit_reserve_bytes = 4096,
+    .terminal_reserve_bytes = 1024,
+};
+
+pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
+    .hard_bytes = durable_budget.hard_bytes,
+    .max_section_bytes = durable_budget.hard_bytes,
     // Core Read stores the complete image JSON as one checkpoint string.
     .max_string_bytes = std.base64.standard.Encoder.calcSize(lifecycle.multimodal_input_limits.max_image_raw_bytes) + 64 * 1024,
     .max_messages = 4096,
     .max_blocks_per_message = 256,
     .chunk_bytes = 256 * 1024,
 };
+
+test "the durable budget, checkpoint envelope and transient provider ceiling agree" {
+    try std.testing.expectEqual(18 * 1024 * 1024, durable_budget.provider_request_cap_bytes);
+    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.hard_bytes);
+    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.max_section_bytes);
+    try std.testing.expect(durable_budget.soft_bytes < durable_budget.hard_bytes - durable_budget.provider_request_cap_bytes - durable_budget.provider_result_cap_bytes);
+    try std.testing.expect(16 * 1024 * 1024 < durable_budget.provider_request_cap_bytes);
+    try std.testing.expect(durable_budget.provider_request_cap_bytes < 20_000_000);
+}
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
@@ -498,7 +520,7 @@ pub const Configuration = struct {
     builtin_skill_root: ?[]const u8 = null,
     custom_providers: CustomProviderCapabilities = .{},
     mcp: McpStartupConfiguration = .{},
-    vision: ?@import("vision_run.zig").Effects = null,
+    file_readers: ?@import("file_readers.zig").Effects = null,
     completion_factory: CompletionFactory = .{},
 };
 
@@ -1491,7 +1513,7 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
-    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, fingerprint: u64 = 0 } = @splat(null),
+    skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, readable: bool = true, fingerprint: u64 = 0 } = @splat(null),
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
@@ -1536,7 +1558,8 @@ pub const Runtime = struct {
     custom_providers: models_aggregate.Runtime,
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
-    vision: ?@import("vision_run.zig").Effects,
+    file_readers: ?@import("file_readers.zig").Effects,
+    office_cursor_secret: [32]u8,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -1827,9 +1850,11 @@ pub const Runtime = struct {
             .custom_providers = custom_providers,
             .canonical_user_home = canonical_user_home,
             .custom_provider_capabilities = configuration.custom_providers,
-            .vision = configuration.vision,
+            .file_readers = configuration.file_readers,
+            .office_cursor_secret = undefined,
             .completion_factory = configuration.completion_factory,
         };
+        io.random(&control.office_cursor_secret);
         control.inbox.log_sink = configuration.log_sink;
         skill_owned = false;
         executor_owned = false;
@@ -3849,6 +3874,10 @@ pub const Runtime = struct {
     }
 
     fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+        if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
+            if (self.skillScopeReadable(.composer, reader.scope))
+                self.skill.requestObservedReconciliation(reader.scope);
+        }
         return self.skill.sync(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -3939,24 +3968,53 @@ pub const Runtime = struct {
         inline for (std.meta.tags(SkillReader)) |reader| self.closeSkillReader(reader, null);
     }
 
+    /// What a reader sees for the scope it selected. `unavailable` is the
+    /// Host's answer that the scope cannot be read now, not a failure.
+    pub const SkillScopeSelection = union(enum) { unavailable, available: CatalogProjection };
+
+    /// The only rule for whether a reader may read a scope now. A missing or
+    /// replaced Workspace is not readable; an Automatic one is readable only
+    /// by the Composer of its owning interactive Task until deletion starts.
+    fn skillScopeReadable(self: *Runtime, reader: SkillReader, scope: SkillReadScope) bool {
+        const project = switch (scope) {
+            .personal => return true,
+            .project => |project| project,
+        };
+        const facts = self.workspace.facts(project.workspace_id) orelse return false;
+        if (facts.epoch != project.workspace_epoch) return false;
+        return switch (facts.kind) {
+            .manual => workspaceSkillCatalogAuthorized(facts),
+            .automatic => facts.authorization == .available and reader == .composer and
+                self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) == .interactive and
+                self.task_runtime.taskDeletionState(facts.automatic_task_id) == .idle,
+        };
+    }
+
+    /// Materialize query authority only after the reader's scope was checked.
+    fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
+        try self.bindSkillWorkspace(facts.id);
+        if (facts.kind == .automatic)
+            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+    }
+
     /// One replaceable subscription per visible surface of the live connection.
-    pub fn selectSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope) Error!?CatalogProjection {
+    /// An unreadable scope keeps its subscription, so the reader version
+    /// changes when the scope becomes readable.
+    pub fn selectSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope) Error!?SkillScopeSelection {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const slot = &self.skill_readers[@intFromEnum(reader)];
         if (slot.*) |previous| {
             if (requested == null or !previous.scope.eql(requested.?)) self.closeSkillReader(reader, null);
         }
         const scope = requested orelse return null;
+        if (!self.skillScopeReadable(reader, scope)) {
+            slot.* = .{ .scope = scope, .security_epoch = self.projectionSecurityEpoch(), .readable = false };
+            return .unavailable;
+        }
         errdefer self.closeSkillReader(reader, null);
         if (scope == .project) {
-            const project = scope.project;
-            const facts = self.workspace.facts(project.workspace_id) orelse return error.UnknownWorkspace;
-            if (facts.epoch != project.workspace_epoch) return error.WorkspaceEpochMismatch;
-            if (facts.kind == .manual and !workspaceSkillCatalogAuthorized(facts)) return error.WorkspaceUnavailable;
-            if (facts.kind == .automatic and (facts.authorization != .available or reader == .management or self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) != .interactive or
-                !self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())))) return error.WorkspaceUnavailable;
-            try self.bindSkillWorkspace(facts.id);
-            if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+            const facts = self.workspace.facts(scope.project.workspace_id).?;
+            try self.bindReadableSkillWorkspace(facts);
         }
         const projection = switch (scope) {
             .personal => blk: {
@@ -3973,15 +4031,18 @@ pub const Runtime = struct {
             .security_epoch = self.projectionSecurityEpoch(),
             .fingerprint = self.skillScopeFingerprint(reader, scope),
         };
-        return projection;
+        return .{ .available = projection };
     }
 
     pub fn readSkillScope(self: *Runtime, reader: SkillReader, requested: ?SkillReadScope, output: []u8) Error![]const u8 {
-        const projection = (try self.selectSkillScope(reader, requested)) orelse return "null";
+        const projection = switch ((try self.selectSkillScope(reader, requested)) orelse return "null") {
+            .unavailable => return "{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}",
+            .available => |projection| projection,
+        };
         const scope = requested.?;
         const text = self.liveViewText();
         var writer = std.Io.Writer.fixed(output);
-        writer.writeAll("{\"catalog\":") catch return error.SnapshotTooLarge;
+        writer.writeAll("{\"available\":true,\"catalog\":") catch return error.SnapshotTooLarge;
         try skill_runtime.Runtime.writeCatalogProjection(&writer, skillTextProjection(&text), projection);
         writer.writeAll(",\"sourceDiscovery\":") catch return error.SnapshotTooLarge;
         switch (scope) {
@@ -4004,8 +4065,12 @@ pub const Runtime = struct {
     fn skillReaderVersion(self: *Runtime, reader: SkillReader) u64 {
         const index = @intFromEnum(reader);
         if (self.skill_readers[index]) |*active| {
-            const current = self.skillScopeFingerprint(reader, active.scope);
-            if (active.fingerprint != current) {
+            // While unreadable the reader sees nothing that the catalog
+            // fingerprint could change; readability itself still counts.
+            const readable = self.skillScopeReadable(reader, active.scope);
+            const current = if (readable) self.skillScopeFingerprint(reader, active.scope) else 0;
+            if (active.readable != readable or active.fingerprint != current) {
+                active.readable = readable;
                 active.fingerprint = current;
                 self.skill_reader_versions[index] +%= 1;
             }
@@ -4104,12 +4169,9 @@ pub const Runtime = struct {
             return error.UnknownWorkspace;
         if (workspace.epoch != expected_workspace_epoch)
             return error.WorkspaceEpochMismatch;
-        if ((workspace.kind == .manual and !workspace.visible) or workspace.authorization != .available)
+        if (!self.skillScopeReadable(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = expected_workspace_epoch } }))
             return error.WorkspaceUnavailable;
-        if (workspace.kind == .automatic and (self.task_runtime.taskPermissionInteraction(workspace.automatic_task_id) != .interactive or
-            !self.task_runtime.continuationAvailable(workspace.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText()))))
-            return error.WorkspaceUnavailable;
-        try self.bindSkillWorkspace(workspace.id);
+        try self.bindReadableSkillWorkspace(workspace);
         try self.skill.refreshWorkspace(workspace.id, workspace.epoch);
         self.bumpRevision();
     }
@@ -4699,6 +4761,7 @@ pub const Runtime = struct {
         var task_input: task_runtime.CreateTaskInput = .{
             .conversation = self.new_task_conversation,
             .agent_runtime = self.agent_runtime.*,
+            .durable_budget = durable_budget,
             .execution = execution_input,
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
@@ -4839,7 +4902,7 @@ pub const Runtime = struct {
         defer if (delivery) |*value| value.deinit();
         run_effects.image_execution = &image;
         run_effects.file_delivery = &delivery;
-        run_effects.vision = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        run_effects.file_readers = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         run_effects.model_target = binding.modelTarget();
         // A scheduled Task always runs in its own Automatic Workspace, so only
         // the global file applies.
@@ -4850,6 +4913,10 @@ pub const Runtime = struct {
             task.id(),
             binding_epoch,
             .{ .text = input.input },
+            switch (input.source) {
+                .manual => .user,
+                .timer => .timer,
+            },
             .{
                 .context = self,
                 .manual = false,
@@ -4984,6 +5051,7 @@ pub const Runtime = struct {
             .continuation_source_id = continuation_source_id,
             .approval_revision = approval_revision,
             .agent_runtime = self.agent_runtime.*,
+            .durable_budget = durable_budget,
             .checkpoint_store = self.checkpoint_store,
             .checkpoint_store_health = &self.checkpoint_store_health,
             .checkpoint_limits = checkpoint_export_limits,
@@ -5048,15 +5116,7 @@ pub const Runtime = struct {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         const revision = try self.task_runtime.beginApprovalChange(task_id, expected_binding_epoch, expected_revision, target, self.taskRuntimeRecoveryAdmissionEffects());
-        const change = self.task_runtime.approvalChangeRun(task_id) orelse return revision;
-        if (change.cancel_run) |run_id| {
-            _ = self.task_runtime.cancelRun(task_id, run_id, .approval_mode_change, self.taskRuntimeOperationEffects()) catch {
-                self.task_runtime.rejectApprovalChange(self.approvalEffects(), task_id, .cancelled, false);
-                self.bumpRevision();
-                return revision;
-            };
-            self.approval_history_dirty = true;
-        }
+        if (expected_revision == revision) return revision;
         // Invalidation happened at admission, before any queued reviewer result
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
@@ -5291,7 +5351,7 @@ pub const Runtime = struct {
         defer if (result.outcome == .rejected) self.recordInputRejected(task_id, .send, result.reason.?, rejection_error);
         self.reapTaskInputResources();
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
-        self.receiveTaskInput(task_id, operation_id, input, null) catch |err| {
+        self.receiveTaskInput(task_id, operation_id, input, null, &result.size_limit) catch |err| {
             rejection_error = err;
             result.reason = sendInputRejection(err);
             return result;
@@ -5354,7 +5414,7 @@ pub const Runtime = struct {
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, false);
-        var effects = self.taskRuntimeOperationEffects();
+        var effects = self.inputOperationEffects(task_id);
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
         _ = try self.task_runtime.receiveEditedInput(task_id, operation_id, run_id, task_input, effects);
         if (staged.borrow) |*borrow| {
@@ -5377,6 +5437,7 @@ pub const Runtime = struct {
         var ids: [product_attachment.max_files_per_message]u64 = undefined;
         var retried_as: ?task_runtime.Submission = null;
         var retained_input: ?TaskRunInput = null;
+        var history_input: ?task_runtime.RunInput = null;
         if (self.task_runtime.retrySubmission(task_id, original)) |record| {
             retried_as = record.retried_as;
             if (record.retry_payload) |retained| retained_input = switch (retained.input) {
@@ -5388,10 +5449,14 @@ pub const Runtime = struct {
                     .argument_values = skill.argument_values,
                 } },
                 .multimodal => |media| blk: {
+                    if (media.attachments[0].resource_id == 0) history_input = retained.input;
                     for (media.attachments, 0..) |part, index| ids[index] = part.resource_id;
                     break :blk .{ .multimodal = .{ .text = media.text, .attachment_ids = ids[0..media.attachments.len], .skill = media.skill } };
                 },
             };
+        } else if (self.task_runtime.refusedRoot(task_id, original)) |run| {
+            retried_as = run.resent_as;
+            if (run.unsent_input) |owned| history_input = owned.input;
         } else if (self.task_runtime.retainedInputForRetry(task_id, original)) |retained| {
             // A batch a Task mutation retired resends through the same surface.
             retried_as = retained.retried_as;
@@ -5404,7 +5469,7 @@ pub const Runtime = struct {
             result.outcome = .accepted;
             return result;
         }
-        const input = retained_input orelse return result;
+        if (retained_input == null and history_input == null) return result;
         if (self.task_runtime.inputRetryBlockedByClose(task_id)) {
             result.reason = .session_releasing;
             return result;
@@ -5416,7 +5481,11 @@ pub const Runtime = struct {
             result.reason = reason;
             return result;
         };
-        self.receiveTaskInput(task_id, operation_id, input, original) catch |err| {
+        const received = if (history_input) |input|
+            self.receiveHistoryInput(task_id, operation_id, input, original, &result.size_limit)
+        else
+            self.receiveTaskInput(task_id, operation_id, retained_input.?, original, &result.size_limit);
+        received catch |err| {
             self.pruneInputRetries();
             rejection_error = err;
             result.reason = sendInputRejection(err);
@@ -5430,13 +5499,42 @@ pub const Runtime = struct {
         return result;
     }
 
+    /// Measure the same representation the next binding will send, including a
+    /// model selected while the previous Session is still installed.
+    fn inputOperationEffects(self: *Runtime, task_id: u64) task_runtime.OperationEffects {
+        var effects = self.taskRuntimeOperationEffects();
+        const capability = switch (self.taskBindingPlan(task_id, self.metaskUse())) {
+            .keep, .renew => self.task_runtime.installedImageInput(task_id),
+            else => selected: {
+                const target = self.task_runtime.committedModelRef(task_id) orelse break :selected null;
+                break :selected switch (self.custom_providers.lookup(target, .current)) {
+                    .present => |found| found.target.declared.image_input,
+                    else => null,
+                };
+            },
+        };
+        effects.reference_images = capability == false;
+        return effects;
+    }
+
     pub fn discardTaskInputRetry(self: *Runtime, task_id: u64, original: []const u8) bool {
         if (!self.task_runtime.discardRetrySubmission(task_id, original, self.taskRuntimeReleaseEffects())) return false;
         self.bumpRevision();
         return true;
     }
 
-    fn receiveTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: TaskRunInput, original: ?[]const u8) Error!void {
+    fn receiveHistoryInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: task_runtime.RunInput, original: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
+        _ = try self.workspace.taskRunAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
+        var effects = self.inputOperationEffects(task_id);
+        effects.limits.rejected_size = rejected_size;
+        effects.input_catalog = try self.workspaceCatalog(workspace_id);
+        const submitted = try self.task_runtime.receiveInputReplacingRetry(task_id, operation_id, input, effects, original);
+        self.task_runtime.finishRetrySubmission(task_id, original, submitted);
+    }
+
+    fn receiveTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: TaskRunInput, original: ?[]const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
@@ -5444,7 +5542,8 @@ pub const Runtime = struct {
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, original != null);
-        var effects = self.taskRuntimeOperationEffects();
+        var effects = self.inputOperationEffects(task_id);
+        effects.limits.rejected_size = rejected_size;
         const selected_skill = input.skillReference();
         effects.input_catalog = if (selected_skill != null and self.task_runtime.matchesInitialPersonalCatalog(
             task_id,
@@ -5816,7 +5915,7 @@ pub const Runtime = struct {
         operation_effects.image_execution = &image;
         operation_effects.video_execution = &video;
         operation_effects.file_delivery = &delivery;
-        operation_effects.vision = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         var instructions = try self.prepareRunInstructions(task_id, workspace);
         defer instructions.deinit();
@@ -5844,7 +5943,7 @@ pub const Runtime = struct {
         else if (source) |id|
             try self.task_runtime.startInputContinuation(task_id, expected_binding_epoch, id, task_input, workspace_effect, operation_effects)
         else
-            try self.task_runtime.startRun(task_id, expected_binding_epoch, task_input, workspace_effect, operation_effects);
+            try self.task_runtime.startRun(task_id, expected_binding_epoch, task_input, .user, workspace_effect, operation_effects);
         if (source) |id| self.task_runtime.markInputTransferred(task_id, id, prepared.id());
         self.commitTaskStateBestEffort() catch |err| {
             if (source) |id| self.task_runtime.markInputTransferred(task_id, id, null);
@@ -6354,6 +6453,10 @@ pub const Runtime = struct {
     }
 
     fn syncPermissionReviews(self: *Runtime) void {
+        defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
+            self.commitTaskStateNoFail();
+            self.bumpRevision();
+        };
         for (&self.permission_jobs) |*slot| {
             const job = slot.* orelse continue;
             if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
@@ -9382,6 +9485,7 @@ pub const Runtime = struct {
             },
             .limits = .{
                 .max_user_message_bytes = self.limits.max_user_message_bytes,
+                .durable_budget = durable_budget,
                 .max_pending_inputs_per_task = self.limits.max_pending_inputs_per_task,
                 .max_catalog_projection_bytes = self.limits.max_catalog_projection_bytes,
                 .max_tool_field_bytes = self.limits.max_tool_field_bytes,
@@ -11078,7 +11182,7 @@ test "updates Control publishes committed facts through the canonical live conte
 
 pub const TestSupport = if (builtin.is_test) struct {
     pub const RunLog = TestRunLog;
-    pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
+    pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 
@@ -17790,6 +17894,7 @@ test "opaque credential redaction is UTF-8 safe across product inputs and assist
         7,
         1,
         request,
+        false,
     );
     try std.testing.expect(std.unicode.utf8ValidateSlice(pending_writer.buffered()));
     try std.testing.expect(std.mem.indexOf(u8, pending_writer.buffered(), &.{0xa9}) == null);
@@ -20454,6 +20559,7 @@ test "permission UI re-encoding remains inside its concurrent snapshot allowance
         std.math.maxInt(u64),
         std.math.maxInt(u64),
         request,
+        false,
     );
     try std.testing.expect(writer.buffered().len <= allowance);
 }
@@ -20464,7 +20570,7 @@ test "Product view permission presentation preserves deferred string positions a
     const request = testPermissionRequest("Bash", "{\"command\":\"echo \\\"中文\\\" \\u0053ECRET-KEY\",\"description\":\"查看输出\"}");
     var expected_storage: [8192]u8 = undefined;
     var expected = std.Io.Writer.fixed(&expected_storage);
-    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request);
+    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request, false);
     for (1..18) |chunk_size| {
         var plan: view_plan.Plan = .{ .id = 1 };
         defer plan.clear(std.testing.allocator);
@@ -20474,7 +20580,7 @@ test "Product view permission presentation preserves deferred string positions a
             .allocator = std.testing.allocator,
             .source = .{ .frozen = .{ .plan = &plan, .credentials = &.{"SECRET-KEY"}, .max_bytes = 96 * 1024 } },
         };
-        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request, false);
         try plan.seal(std.testing.allocator, 96 * 1024, writer.buffered());
         @memset(&skeleton, 0);
         var output: [8192]u8 = undefined;
@@ -20509,7 +20615,7 @@ test "permission presentation keeps large file targets readable and bounds a leg
         const storage = try std.testing.allocator.alloc(u8, allowance);
         defer std.testing.allocator.free(storage);
         var writer = std.Io.Writer.fixed(storage);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         try std.testing.expect(writer.end <= allowance);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
@@ -20530,7 +20636,7 @@ test "permission oversized presentation still hides an escaped credential in raw
     defer std.testing.allocator.free(arguments);
     var storage: [32 * 1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments));
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments), false);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("presentation").? == .null);
@@ -20552,7 +20658,7 @@ test "permission pending presentation stays bound to built-in arguments and hide
         if (case == 3) request.tool.namespace = .mcp;
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
         const value = parsed.value.object;
@@ -20611,6 +20717,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         with_candidate,
+        false,
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
@@ -20649,7 +20756,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request);
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, false);
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -20657,7 +20764,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/SECRET-KEY/output.txt";
     var private_storage: [4096]u8 = undefined;
     var private_writer = std.Io.Writer.fixed(&private_storage);
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request);
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, false);
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -20675,6 +20782,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         once_only,
+        false,
     );
     const once_json = once_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
@@ -23070,6 +23178,7 @@ test "known Host credentials are removed from assistant, tool, and UI projection
         7,
         1,
         request,
+        false,
     );
 
     var snapshot_storage: [96 * 1024]u8 = undefined;
@@ -23808,7 +23917,12 @@ test "Product view shares Run feedback and navigation with the index, manifest a
         offer: bool,
     }{
         .{ .outcome = .stopped, .cause = .tool_failure, .guidance = "review_changes", .offer = true },
-        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "revise_instruction", .offer = true },
+        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "none", .offer = false },
+        .{ .outcome = .stopped, .cause = .checkpoint_item_too_large, .guidance = "revise_instruction", .offer = false },
+        .{ .outcome = .stopped, .cause = .max_turns, .guidance = "none", .offer = false },
+        .{ .outcome = .stopped, .cause = .conversation_too_large, .guidance = "compact_conversation", .offer = false },
+        .{ .outcome = .failed, .cause = .conversation_too_large, .guidance = "compact_conversation", .signal = "failed", .offer = false },
+        .{ .outcome = .failed, .cause = .admission_budget_unknown, .guidance = "compact_conversation", .signal = "failed", .offer = false },
         .{ .outcome = .stopped, .cause = .permission_required, .guidance = "review_permissions", .offer = false },
         .{ .outcome = .cancelled, .cause = .timeout, .guidance = "prepare_retry", .offer = true },
         .{ .outcome = .cancelled, .cause = .user_cancel, .guidance = "none", .offer = false },

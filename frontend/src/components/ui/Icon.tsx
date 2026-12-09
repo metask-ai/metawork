@@ -29,6 +29,7 @@ import {
   LoaderCircle,
   LogOut,
   MessageSquare,
+  MessageSquareWarning,
   Minus,
   PanelLeft,
   PanelRight,
@@ -123,7 +124,8 @@ type IconName =
   | "calendar-days"
   | "play"
   | "radar"
-  | "sunrise";
+  | "sunrise"
+  | "report";
 
 const icons: Record<IconName, LucideIcon> = {
   "folder-open": FolderOpen,
@@ -190,6 +192,7 @@ const icons: Record<IconName, LucideIcon> = {
   play: Play,
   radar: Radar,
   sunrise: Sunrise,
+  report: MessageSquareWarning,
 };
 
 export function Icon({ name }: { name: IconName }) {

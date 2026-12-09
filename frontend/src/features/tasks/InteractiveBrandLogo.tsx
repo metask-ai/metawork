@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from "react";
-import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
+import logoMarkUrl from "../../../../assets/brand/logo-ui-symbol.svg?url";
 import { useI18n } from "../../i18n/context.ts";
 
 /** The stationary button keeps pointer tracking stable as its body moves. */
@@ -265,7 +265,7 @@ export function InteractiveBrandLogo() {
       aria-label={t("task.poke_logo")}
     >
       <svg
-        className="new-task-logo"
+        className="new-task-logo new-task-logo-symbol"
         ref={graphic}
         viewBox="0 0 56 56"
         aria-hidden="true"

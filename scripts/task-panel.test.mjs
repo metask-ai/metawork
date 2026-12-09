@@ -3782,6 +3782,64 @@ test("partial output and terminal failure render one composite notice", () => {
   );
 });
 
+test("budget refusal offers compaction and exact resend, and save pressure has a separate notice", () => {
+  for (const cause of ["conversation_too_large", "admission_budget_unknown"]) {
+    const root = run({
+      phase: "failed",
+      submission: {
+        operationId: "original",
+        receivedAtUnixMs: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+        presentationOrder: "1",
+      },
+      terminal: {
+        ...terminal("failed", cause),
+        feedback: {
+          guidance: "compact_conversation",
+          reason: null,
+          offerInputPreparation: false,
+          retryUnsent: true,
+        },
+      },
+    });
+    const value = task({
+      runs: [root],
+      compactBlocker: null,
+      checkpointLimitAtRun: "7",
+    });
+    for (const locale of ["en-US", "zh-CN"]) {
+      const html = renderTaskContent(value, locale, {
+        onCompact() {},
+        onRetryInput() {},
+        onDiscardInputRetry() {},
+        synchronized: true,
+        retryAvailable: true,
+      });
+      for (const id of [
+        "run.compact_conversation",
+        "input.retry_original",
+        "input.discard_retry",
+      ])
+        assert.ok(html.includes(translate(locale, id)), id);
+      assert.ok(
+        html.includes(translate(locale, "run.save_limit", { run: "7" })),
+      );
+      assert.ok(!html.includes(translate(locale, "run.review_draft")));
+      const blocked = renderTaskContent(
+        { ...value, compactBlocker: "task_busy" },
+        locale,
+        { onCompact() {} },
+      );
+      assert.ok(
+        !blocked.includes(
+          ">" + translate(locale, "run.compact_conversation") + "<",
+        ),
+      );
+    }
+  }
+});
+
 test("typed Agent failures render accurate recovery guidance", () => {
   for (const [cause, guidance] of [
     ["tool_failure", "review_changes"],
@@ -6221,6 +6279,7 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
             order: "1",
             redacted: false,
             kind: "permission",
+            ...(state === "idle" ? { previousPolicy: true } : {}),
             toolNamespace: "builtin",
             tool: "Bash",
             toolBinding: "builtin:Bash",
@@ -6242,7 +6301,14 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
         }),
       ),
     );
-    assert.equal(screen.queryByRole("status"), null);
+    if (state === "idle") {
+      assert.match(
+        screen.getByRole("status").textContent,
+        /rules in effect before the mode changed/,
+      );
+    } else {
+      assert.equal(screen.queryByRole("status"), null);
+    }
     assert.equal(screen.queryByText(/could not finish/), null);
     const user = userEvent.setup({ document: dom.window.document });
     screen.getByRole("button", { name: "View operation details" }).focus();
@@ -7731,7 +7797,7 @@ function recentTaskButton(name) {
     .getAllByRole("button", { name })
     .find((candidate) =>
       candidate.matches(
-        ".task-list > [id] > .task-list-entry > .task-list-item",
+        ".task-list > [id] > .task-sidebar-group-content > .task-list-entry > .task-list-item",
       ),
     );
   assert.ok(button, "Task must have an entrance in Recent");
@@ -7880,7 +7946,7 @@ test("Projects collapse independently, preserve the active task and restore the 
   assert.ok(list && list.querySelectorAll(".task-project").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
   assert.ok(recentTaskButton(/First task/));
@@ -7903,10 +7969,10 @@ test("Projects collapse independently, preserve the active task and restore the 
   const restoredList = document.getElementById(
     expand.getAttribute("aria-controls"),
   );
-  assert.equal(restoredList.hidden, true);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "true");
   expand.focus();
   await user.keyboard(" ");
-  assert.equal(restoredList.hidden, false);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "false");
   assert.equal(
     window.localStorage.getItem("metawork.panel.workspaces.projectsCollapsed"),
     "false",
@@ -7924,7 +7990,7 @@ test("Recent conversations collapse without closing the task and retain the choi
   assert.ok(list && list.querySelectorAll(".task-list-entry").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.match(
     document.querySelector(".commandbar-task").textContent,
@@ -10541,6 +10607,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
       readSkillScope: async (_generation, _epoch, reader, target) =>
         target
           ? {
+              available: true,
               catalog: {
                 availability: "ready",
                 redacted: false,
@@ -11001,6 +11068,180 @@ test("a reply shows each of its files once, before what supplements it, and repe
 function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
+
+async function replyImageGesture(ctx) {
+  const { previews } = await renderAppFixture(ctx, 1440, {
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          {
+            id: "generated-image",
+            title: "",
+            displayPath: "generated-images/scene.png",
+            generatedImage: true,
+            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+          },
+        ],
+      }),
+    ],
+  });
+  await selectRecentTask(/First task/);
+  const reply = await screen.findByRole("button", {
+    name: "Preview generated-images/scene.png",
+  });
+  const panel = document.querySelector(".app-window");
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  return {
+    reply,
+    panel,
+    previews,
+    requests: () =>
+      previews.filter((request) => request.options.priority === "interactive"),
+    tick: (ms) => act(() => ctx.mock.timers.tick(ms)),
+    click: (detail, target = reply) =>
+      fireEvent.click(target, { detail, clientX: 768, clientY: 347 }),
+  };
+}
+
+test("reply image single click opens the panel only after 300 ms", async (ctx) => {
+  const { click, tick, panel, requests } = await replyImageGesture(ctx);
+  click(1);
+  tick(299);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  assert.equal(requests().length, 0);
+  tick(1);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
+  assert.equal(requests().length, 1);
+  assert.equal(screen.queryByRole("dialog"), null);
+});
+
+for (const initiallyOpen of [false, true]) {
+  test(`reply image fast double click leaves the ${initiallyOpen ? "open" : "closed"} panel untouched and owns its original`, async (ctx) => {
+    const { reply, click, tick, panel, requests } =
+      await replyImageGesture(ctx);
+    if (initiallyOpen)
+      fireEvent.click(
+        document.querySelector('button[aria-controls="task-panel"]'),
+      );
+    const selectedTab = () =>
+      document.querySelector('#task-panel [role="tab"][aria-selected="true"]');
+    const previous = selectedTab();
+    click(1);
+    tick(200);
+    click(2);
+    tick(300);
+    const dialog = screen.getByRole("dialog", { name: "scene.png" });
+    assert.ok(within(dialog).getByText("Loading preview…"));
+    assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
+    assert.equal(selectedTab(), previous);
+    assert.equal(
+      document.querySelector("#task-panel .task-panel-resource-view"),
+      null,
+    );
+    assert.equal(requests().length, 1);
+    const original = requests()[0];
+    assert.equal(original.target.fileReferenceId, "generated-image");
+    const image = previewImageFixture(generatedPng);
+    const release = ctx.mock.fn();
+    await act(async () =>
+      original.resolve({
+        state: "ready",
+        image,
+        content: "",
+        truncated: false,
+        redacted: false,
+        release,
+      }),
+    );
+    assert.equal(
+      within(dialog).getByRole("img", { name: "scene.png" }).src,
+      image.src,
+    );
+    if (initiallyOpen) {
+      await act(async () => image.dispose());
+      assert.equal(within(dialog).queryByRole("img"), null);
+      assert.ok(within(dialog).getByText("File preview failed"));
+    }
+    ctx.mock.timers.reset();
+    await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+    await userEvent.setup({ document }).keyboard("{Escape}");
+    await waitFor(() => assert.equal(document.activeElement, reply));
+    assert.equal(screen.queryByRole("dialog"), null);
+    assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
+    assert.equal(original.options.signal.aborted, true);
+    assert.equal(release.mock.callCount(), 1);
+    assert.equal(requests().length, 1);
+  });
+}
+
+test("reply image viewer shows the Host size limit even when the thumbnail falls back to a card", async (ctx) => {
+  const { click, previews, requests, panel } = await replyImageGesture(ctx);
+  click(1);
+  click(2);
+  const limited = {
+    state: "unsupported",
+    reason: "image_limit",
+    content: "",
+    truncated: false,
+    redacted: false,
+  };
+  await act(async () => {
+    previews
+      .find((request) => request.options.priority === "prefetch")
+      .resolve(limited);
+    requests()[0].resolve(limited);
+  });
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
+  assert.equal(within(dialog).queryByRole("img"), null);
+  assert.match(dialog.textContent, /too large|limit/i);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("reply image slow double click after reflow leaves the panel open and reads a separate original", async (ctx) => {
+  const { reply, click, tick, panel, requests } = await replyImageGesture(ctx);
+  click(1);
+  tick(350);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(requests().length, 1);
+  click(2, reply.closest(".reply-media"));
+  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+  assert.equal(requests().length, 2);
+  assert.deepEqual(requests()[0].target, requests()[1].target);
+  ctx.mock.timers.reset();
+  await userEvent.setup({ document }).keyboard("{Escape}");
+  await waitFor(() => assert.equal(document.activeElement, reply));
+  assert.equal(requests()[0].options.signal.aborted, false);
+  assert.equal(requests()[1].options.signal.aborted, true);
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  const release = ctx.mock.fn();
+  await act(async () =>
+    requests()[1].resolve({
+      state: "ready",
+      image: previewImageFixture(generatedPng),
+      content: "",
+      truncated: false,
+      redacted: false,
+      release,
+    }),
+  );
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test("Enter on a reply image opens the panel without advancing the clock", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx);
+  reply.focus();
+  const enter = userEvent.setup({ document, delay: null }).keyboard("{Enter}");
+  // Flush Testing Library's zero-delay async wrapper without advancing time.
+  await new Promise((resolve) => setImmediate(resolve));
+  ctx.mock.timers.tick(0);
+  await enter;
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(requests().length, 1);
+  assert.equal(screen.queryByRole("dialog"), null);
+});
 
 test("generated image loads only its reference and opens the existing preview", async () => {
   const calls = [];

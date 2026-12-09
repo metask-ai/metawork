@@ -63,7 +63,11 @@ test("approval request acceptance waits for committed mode and revision, with du
   assert.deepEqual(
     state.observe(
       snapshot(
-        task({ approvalRevision: "2", approvalMode: "full_access" }),
+        task({
+          approvalRevision: "2",
+          approvalMode: "full_access",
+          approvalResult: { revision: "2", outcome: "verifying", reason: null },
+        }),
         "3",
       ),
       "1",

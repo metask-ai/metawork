@@ -113,7 +113,7 @@ const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
 const { MediaLightbox } = await vite.ssrLoadModule(
-  "/src/features/media/MediaLightbox.tsx",
+  "/src/components/MediaLightbox.tsx",
 );
 const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
@@ -2662,6 +2662,58 @@ test("the open viewer reads the original again under a newer security epoch", as
   assert.equal(calls.releases, 1);
 });
 
+test("the attachment viewer names the dialog and offers only image controls", async () => {
+  const image = {
+    id: "attachment",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: {
+          media: { kind: "draftAttachment", token: "c".repeat(48) },
+          name: "shot.png",
+        },
+        load: async () => ({ state: "ready", image }),
+        onClose() {},
+      }),
+    ),
+  );
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "shot.png" }),
+  );
+  assert.ok(
+    dialog
+      .getByRole("heading", { name: "shot.png" })
+      .classList.contains("sr-only"),
+  );
+  const img = await dialog.findByRole("img");
+  img.decode = async () => {};
+  Object.defineProperties(img, {
+    naturalWidth: { value: 120 },
+    naturalHeight: { value: 80 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.deepEqual(
+    dialog.getAllByRole("button").map((b) => b.getAttribute("aria-label")),
+    ["Close image preview", "Zoom out", "Zoom in", "Actual size (1:1)"],
+  );
+  assert.equal(dialog.getByRole("status").textContent, "100%");
+});
+
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
   const empty = { kind: "text", text: "" };
@@ -3718,6 +3770,120 @@ test("Slash menu is an IME-safe combobox and consumes Command Enter locally", ()
   assert.equal(composer.submissions(), 0);
 });
 
+for (const [scenario, from, action, to, before, after] of [
+  ["scrolls down past the bottom edge", 0, "ArrowDown", 1, 0, 24],
+  ["scrolls up past the top edge", 2, "ArrowUp", 1, 88, 56],
+  ["wraps from last to first", 2, "ArrowDown", 0, 88, 24],
+  ["wraps from first to last", 0, "ArrowUp", 2, 0, 88],
+  ["keeps a fully visible option in place", 0, "ArrowDown", 1, 24, 24],
+  ["keeps the scroll position on hover", 1, "hover", 2, 70, 70],
+]) {
+  test(`Slash menu ${scenario}`, (t) => {
+    const { textarea } = renderSkillComposer({
+      draft: { kind: "text", text: "/" },
+      slashCommands: [
+        { name: "new", enabled: true, disabledReason: null },
+        { name: "compact", enabled: true, disabledReason: null },
+      ],
+    });
+    const menu = screen.getByRole("listbox");
+    const options = within(menu).getAllByRole("option");
+    const [commands, skills] = within(menu).getAllByRole("group");
+    Object.defineProperties(menu, {
+      clientHeight: { value: 64 },
+      clientTop: { value: 1 },
+    });
+    t.mock.method(menu, "getBoundingClientRect", () =>
+      dom.window.DOMRect.fromRect({ y: 200, height: 66 }),
+    );
+    // Each group has a 24px heading followed by 32px options.
+    Object.defineProperty(commands, "offsetTop", { value: 0 });
+    Object.defineProperty(skills, "offsetTop", { value: 96 });
+    for (const [i, option] of options.entries()) {
+      Object.defineProperties(option, {
+        offsetTop: { value: i === 1 ? 56 : 24 },
+        offsetHeight: { value: 32 },
+      });
+      t.mock.method(option, "getBoundingClientRect", () =>
+        dom.window.DOMRect.fromRect({
+          y:
+            menu.getBoundingClientRect().top +
+            menu.clientTop +
+            option.parentElement.offsetTop +
+            option.offsetTop -
+            menu.scrollTop,
+          height: option.offsetHeight,
+        }),
+      );
+    }
+
+    function assertActive(index) {
+      assert.equal(document.activeElement, textarea);
+      assert.equal(
+        textarea.getAttribute("aria-activedescendant"),
+        options[index].id,
+      );
+      assert.equal(options[index].getAttribute("aria-selected"), "true");
+    }
+    textarea.focus();
+    assertActive(0);
+    for (let i = 1; i <= from; i++) {
+      fireEvent.keyDown(textarea, { key: "ArrowDown" });
+      assertActive(i);
+    }
+    menu.scrollTop = before;
+    if (action === "hover") fireEvent.pointerOver(options[to]);
+    else fireEvent.keyDown(textarea, { key: action });
+    assertActive(to);
+    assert.equal(menu.scrollTop, after);
+  });
+}
+
+test("Slash menu keeps keyboard selection under a stationary pointer until it moves", (t) => {
+  const { textarea } = renderSkillComposer({
+    draft: { kind: "text", text: "/" },
+    slashCommands: [
+      { name: "new", enabled: true, disabledReason: null },
+      { name: "compact", enabled: true, disabledReason: null },
+    ],
+  });
+  const menu = screen.getByRole("listbox");
+  const options = within(menu).getAllByRole("option");
+  Object.defineProperty(menu, "clientHeight", { value: 100 });
+  for (const [index, option] of options.entries()) {
+    t.mock.method(option, "getBoundingClientRect", () =>
+      dom.window.DOMRect.fromRect({
+        y: 10 + index * 56 - menu.scrollTop,
+        height: 56,
+      }),
+    );
+  }
+  function assertSelection(option, scrollTop) {
+    assert.equal(document.activeElement, textarea);
+    assert.equal(textarea.getAttribute("aria-activedescendant"), option.id);
+    assert.equal(within(menu).getByRole("option", { selected: true }), option);
+    assert.equal(menu.scrollTop, scrollTop);
+  }
+  const point = { clientX: 100, clientY: 38 };
+  textarea.focus();
+  fireEvent.pointerOver(options[0], point);
+  fireEvent.pointerMove(options[0], point);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[1], 22);
+  fireEvent.keyDown(textarea, { key: "ArrowDown" });
+  assertSelection(options[2], 78);
+
+  // Scrolling puts the second row under the same point. WebKit also sends a move.
+  fireEvent.pointerOut(options[0], { ...point, relatedTarget: options[1] });
+  fireEvent.pointerOver(options[1], { ...point, relatedTarget: options[0] });
+  assertSelection(options[2], 78);
+  fireEvent.pointerMove(options[1], point);
+  assertSelection(options[2], 78);
+
+  fireEvent.pointerMove(options[1], { ...point, clientX: point.clientX + 1 });
+  assertSelection(options[1], 78);
+});
+
 test("Slash dismisses on pointer down in the Composer gutter and preserves the draft", () => {
   const { textarea, submissions } = renderComposer({
     draft: { kind: "text", text: "/" },
@@ -4294,27 +4460,6 @@ test("Office file drafts are sendable with an explicit instruction", () => {
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, false);
 });
 
-test("ZIP file drafts quietly require an explicit user instruction", () => {
-  renderComposer({
-    attachmentsEnabled: true,
-    canSubmit: false,
-    draft: {
-      kind: "multimodal",
-      text: " \n",
-      attachments: [
-        {
-          token: "a".repeat(48),
-          kind: "file",
-          displayName: "archive.zip",
-          sizeBytes: "128",
-        },
-      ],
-    },
-  });
-  assert.equal(screen.queryByRole("status"), null);
-  assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
-});
-
 test("file size rejection displays the Host limit and preserves ready chips", () => {
   renderComposer({
     attachmentsEnabled: true,
@@ -4587,14 +4732,14 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   });
 });
 
-function approvalElement(task, overrides = {}) {
+function approvalElement(task, overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(ApprovalModeMenu, {
@@ -4628,7 +4773,7 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /Takes effect right away\. Operations already in progress continue\./,
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4644,6 +4789,55 @@ test("existing conversation approval selection is Host-controlled and restores k
   assert.match(trigger.textContent, /Automatic approval/);
   await user.keyboard("{Enter}{Escape}");
   assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+      "zh-CN",
+    ),
+  );
+  assert.equal(screen.queryByRole("status"), null);
+  const trigger = screen.getByRole("combobox", { name: "审批模式" });
+  assert.match(trigger.textContent, /完全访问/);
+  assert.equal(trigger.disabled, false);
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /人工审批/ });
+  assert.match(manual.textContent, /立即生效，正在进行的操作会继续完成。/);
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
+  assert.equal(document.activeElement, trigger);
+});
+
+test("failed terminal verification shows the failure and the mode confirmed by the Host", () => {
+  render(
+    approvalElement({
+      ...approvalTask,
+      activeOperation: null,
+      approvalMode: "manual",
+      approvalRevision: "4",
+      approvalResult: {
+        revision: "4",
+        outcome: "failed",
+        reason: "mode_update_failed",
+      },
+    }),
+  );
+  assert.match(screen.getByRole("status").textContent, /could not be changed/);
+  assert.match(
+    screen.getByRole("combobox", { name: "Approval mode" }).textContent,
+    /Manual approval/,
+  );
 });
 
 test("approval pending, unavailable and unknown states admit no duplicate mode and refresh only", async () => {
@@ -4860,6 +5054,108 @@ test("a saved Workspace can be selected directly without opening the folder pick
   assert.deepEqual(selected, ["saved"]);
   assert.equal(pickers, 0);
   assert.equal(screen.queryByText("Directory unavailable"), null);
+});
+
+test("Workspace menu keeps each folder icon and name in one row", async () => {
+  renderComposer({
+    workspaceEditable: true,
+    workspaceOptions: [
+      { id: "automatic", label: "Default", authorization: "available" },
+      { id: "saved", label: "/repo/saved", authorization: "available" },
+    ],
+    selectedWorkspaceOptionId: "automatic",
+  });
+  await userEvent
+    .setup()
+    .click(screen.getByRole("combobox", { name: "Choose working directory" }));
+  const options = await screen.findAllByRole("option");
+  assert.deepEqual(
+    options.map((option) => {
+      const row = option.querySelector(
+        ".selection-menu-item-copy > .selection-menu-item-label",
+      );
+      const [leading, name, ...rest] = row.children;
+      assert.equal(rest.length, 0);
+      assert.ok(leading.matches(".selection-menu-item-leading"));
+      assert.equal(leading.querySelectorAll("svg").length, 1);
+      assert.equal(name.tagName, "SPAN");
+      return name.textContent;
+    }),
+    ["/repo/saved", "Open local folder", "Default"],
+  );
+  const stylesheet = readFileSync(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    stylesheet,
+    /\.selection-menu-item-copy > \.selection-menu-item-label\s*\{[^}]*display: flex;[^}]*align-items: center;/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-menu \.selection-menu-item-label\s*\{[^}]*gap: 8px;/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-menu \.selection-menu-item-leading svg\s*\{[^}]*width: 16px;[^}]*height: 16px;/su,
+  );
+});
+
+test("Workspace menu separates the folder picker and mutes directory status hints", async () => {
+  renderComposer({
+    workspaceEditable: true,
+    workspaceOptions: [
+      { id: "automatic", label: "Default", authorization: "available" },
+      { id: "saved", label: "/repo/saved", authorization: "available" },
+      { id: "leaving", label: "/repo/leaving", authorization: "removing" },
+      {
+        id: "moved",
+        label: "/repo/moved",
+        authorization: "reauthorization_required",
+      },
+    ],
+    selectedWorkspaceOptionId: "automatic",
+  });
+  await userEvent
+    .setup()
+    .click(screen.getByRole("combobox", { name: "Choose working directory" }));
+  const options = await screen.findAllByRole("option");
+  const rows = options.map((option) => ({
+    name: option.querySelector(".selection-menu-item-label > span:last-child")
+      .textContent,
+    picker: option.querySelectorAll(
+      ".selection-menu-item-leading > .composer-workspace-picker-icon > svg",
+    ).length,
+    trailing: Array.from(option.children)
+      .filter((child) => child.matches(".selection-menu-item-trailing"))
+      .map((hint) => hint.textContent),
+  }));
+  assert.deepEqual(rows, [
+    { name: "/repo/saved", picker: 0, trailing: [] },
+    { name: "/repo/leaving", picker: 0, trailing: ["Removing"] },
+    { name: "/repo/moved", picker: 0, trailing: ["Directory unavailable"] },
+    { name: "Open local folder", picker: 1, trailing: [] },
+    { name: "Default", picker: 0, trailing: [] },
+  ]);
+  const footer = options[3].closest(".composer-workspace-actions");
+  assert.ok(footer);
+  assert.equal(options[4].parentElement, footer);
+  assert.equal(
+    options[0].parentElement.className,
+    "composer-workspace-directories",
+  );
+  const stylesheet = readFileSync(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-workspace-actions\s*\{[^}]*border-top: 1px solid/su,
+  );
+  assert.match(
+    stylesheet,
+    /\.selection-menu-item-trailing\s*\{[^}]*color: var\(--ui-content-muted\);/su,
+  );
 });
 
 for (const accessRequired of [false, true]) {

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 
+import { flushSync } from "react-dom";
+
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 
@@ -42,10 +44,6 @@ function clamp01(value: number) {
 function smoothstep(edge0: number, edge1: number, x: number) {
   const t = clamp01((x - edge0) / (edge1 - edge0));
   return t * t * (3 - 2 * t);
-}
-
-function easeInOutCubic(t: number) {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
 function easeOutQuart(t: number) {
@@ -193,10 +191,12 @@ export function CapabilityStarterCards({
     reveal.style.width = `${Math.max(0, dst.width - padLeft * 2)}px`;
     reveal.style.fontFamily = textareaStyle.fontFamily;
     reveal.style.fontSize = textareaStyle.fontSize;
+    reveal.style.fontWeight = textareaStyle.fontWeight;
     reveal.style.lineHeight = textareaStyle.lineHeight;
     document.body.appendChild(reveal);
 
     const revealText = document.createElement("span");
+    revealText.textContent = prompt;
     const revealCaret = document.createElement("span");
     revealCaret.className = "capability-morph-caret";
     reveal.append(revealText, revealCaret);
@@ -210,9 +210,9 @@ export function CapabilityStarterCards({
     const p1x = p0x + (p2x - p0x) * 0.35;
     const p1y = p0y + (p2y - p0y) * 0.18;
 
-    const flightMs = 315;
-    const textStartMs = 285;
-    const textEndMs = 510;
+    const flightMs = 360;
+    const textStartMs = 160;
+    const textEndMs = 440;
     const startTime = performance.now();
     let rafId = 0;
     let cleaned = false;
@@ -261,18 +261,18 @@ export function CapabilityStarterCards({
       }
       const ms = now - startTime;
       const uRaw = clamp01(ms / flightMs);
-      const uArc = easeInOutCubic(uRaw);
+      const uArc = easeOutQuart(uRaw);
       const inv = 1 - uArc;
       const cx = inv * inv * p0x + 2 * inv * uArc * p1x + uArc * uArc * p2x;
       const cy = inv * inv * p0y + 2 * inv * uArc * p1y + uArc * uArc * p2y;
 
-      const morph = easeOutQuart(clamp01(uRaw / 0.58));
+      const morph = smoothstep(0, 0.9, uRaw);
       const curW = src.width + (pillW - src.width) * morph;
       const curH = src.height + (pillH - src.height) * morph;
       const curR = 12 + (14 - 12) * morph;
 
-      const vanish = smoothstep(0.72, 0.96, uRaw);
-      const ghostScale = 1 - 0.18 * vanish;
+      const vanish = smoothstep(0.48, 1, uRaw);
+      const ghostScale = 1 - 0.04 * vanish;
       const ghostOpacity = 1 - vanish;
 
       if (uRaw < 0.98) {
@@ -296,18 +296,20 @@ export function CapabilityStarterCards({
       if (ms >= textStartMs) {
         composerRoot?.setAttribute("data-starter-pulse", "true");
         const tp = clamp01((ms - textStartMs) / (textEndMs - textStartMs));
-        const te = 1 - Math.pow(1 - tp, 2.1);
-        const count = Math.max(1, Math.round(prompt.length * te));
-        textarea.style.opacity = "0";
-        reveal.style.opacity = "1";
-        revealText.textContent = prompt.slice(0, count);
-        revealCaret.style.opacity = tp < 1 ? "1" : "0";
+        const te = smoothstep(0, 1, tp);
+        textarea.style.opacity = (1 - smoothstep(0, 0.35, tp)).toFixed(3);
+        reveal.style.opacity = te.toFixed(3);
+        reveal.style.transform = `translate3d(0, ${(3 * (1 - easeOutQuart(tp))).toFixed(2)}px, 0)`;
+        revealCaret.style.opacity = "0";
       }
 
       if (ms >= textEndMs) {
+        let applied = false;
+        flushSync(() => {
+          applied = onApplyPromptRef.current(prompt);
+        });
         cleanup();
         setPickedId(null);
-        const applied = onApplyPromptRef.current(prompt);
         if (!applied) {
           if (!contextBlockedRef.current) {
             setPickedId(null);

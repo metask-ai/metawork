@@ -24,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
     try trace.init(init.io);
     defer trace.deinit();
     var engine: @import("metawork_http_transport").Engine = undefined;
-    engine.init(init.gpa, trace.io());
+    trace.initEngine(&engine, init.gpa);
     defer engine.deinit();
     var backend: http.Backend = .{ .http = &engine };
     var observed = suite.ObservedTransport{ .inner = trace.wrap(backend.transport()), .trace = &trace };

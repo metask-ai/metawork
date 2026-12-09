@@ -12,6 +12,15 @@ pub const Size = struct {
         return @as(usize, self.width) * self.height;
     }
 
+    fn limitSide(self: Size, limit: u32) Size {
+        const longest = @max(self.width, self.height);
+        if (longest <= limit) return self;
+        return .{
+            .width = @intCast(@max(1, @as(u64, self.width) * limit / longest)),
+            .height = @intCast(@max(1, @as(u64, self.height) * limit / longest)),
+        };
+    }
+
     fn fit(self: Size, budget: usize) Size {
         if (self.pixels() <= budget) return self;
         const factor = @sqrt(@as(f64, @floatFromInt(budget)) / @as(f64, @floatFromInt(self.pixels())));
@@ -51,6 +60,7 @@ const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height
 fn passthroughPixelBudget(original: []const u8) ?usize {
     const facts = container.inspect(original) catch return null;
     if (facts.container_end != original.len or facts.animated or
+        @max(facts.width, facts.height) > attachment.max_image_preview_side or
         facts.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
     return attachment.thumbnailPixelBudget(facts.width, facts.height);
 }
@@ -105,7 +115,7 @@ pub const Work = struct {
             self.original = &.{};
         } else {
             const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
-            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded, attachment.max_image_preview_bytes)).bytes;
+            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded.limitSide(attachment.max_image_preview_side), attachment.max_image_preview_bytes)).bytes;
         }
     }
 
@@ -116,12 +126,7 @@ pub const Work = struct {
         }
         const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
         try self.renderModel(allocator);
-        const longest = @max(self.decoded.width, self.decoded.height);
-        const side = @min(attachment.max_image_thumbnail_side, longest);
-        const chip: Size = .{
-            .width = @max(1, self.decoded.width * side / longest),
-            .height = @max(1, self.decoded.height * side / longest),
-        };
+        const chip = self.decoded.limitSide(attachment.max_image_thumbnail_side);
         self.thumbnail = encodeBounded(allocator, pixels, self.decoded, chip, attachment.max_image_thumbnail_bytes) catch .{};
     }
 
@@ -175,4 +180,25 @@ test "area downsampling weights partial pixels in odd-size images" {
     const scaled = try downsample(std.testing.allocator, &rgba, .{ .width = 3, .height = 1 }, .{ .width = 2, .height = 1 });
     defer wipe(std.testing.allocator, scaled);
     try std.testing.expectEqualSlices(u8, &([_]u8{20} ** 4 ++ [_]u8{120} ** 4), scaled);
+}
+
+test "attachment model PNG preserves pixels within limits and bounds thin images on either axis" {
+    const a = std.testing.allocator;
+    for ([_]Size{ .{ .width = 2000, .height = 1 }, .{ .width = 2001, .height = 1 }, .{ .width = 1, .height = 2001 } }) |size| {
+        const pixels = try a.alloc(u8, 4 * size.pixels());
+        defer a.free(pixels);
+        @memset(pixels, 128);
+        const original = try png.encode(a, pixels, size.width, size.height);
+        defer a.free(original);
+        var work = try Work.fromOriginal(a, try a.dupe(u8, original), .png);
+        defer work.deinit(a);
+        try std.testing.expectEqual(@max(size.width, size.height) <= 2000, work.passthrough);
+        if (!work.passthrough) try work.decode(a, .{ .decode_fn = attachment.testing.decode });
+        try work.renderModel(a);
+        const result = try container.inspect(work.model);
+        try std.testing.expectEqual(@min(2000, size.width), result.width);
+        try std.testing.expectEqual(@min(2000, size.height), result.height);
+        try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
+        if (work.passthrough) try std.testing.expectEqualSlices(u8, original, work.model);
+    }
 }

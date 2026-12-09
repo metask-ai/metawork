@@ -373,6 +373,8 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
         run.event_projection_failure != null, @tagName(feedback.guidance),
     }) catch return error.SnapshotTooLarge;
     if (feedback.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (run.unsent_input != null and run.retryableBudgetRefusal())
+        writer.writeAll(",\"retryUnsent\":true") catch return error.SnapshotTooLarge;
     writer.print(",\"offerInputPreparation\":{}}}}}", .{
         feedback.offer_input_preparation and safeInputForPreparation(text, run.input),
     }) catch return error.SnapshotTooLarge;
@@ -528,6 +530,10 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     try input.text.writeJson(writer, task.durable.title);
     try writeNavigationSignal(writer, task);
     try writeActionBlocker(writer, "compactBlocker", input.compact_blocker);
+    if (task.durable.checkpoint_attempt == .export_size_limit) {
+        writer.writeAll(",\"checkpointLimitAtRun\":") catch return error.SnapshotTooLarge;
+        if (task.durable.checkpoint) |point| writer.print("\"{d}\"", .{point.session.last_run_id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
     writer.print(",\"approvalRevision\":\"{d}\",\"availableApprovalModes\":[", .{task.durable.approval_revision}) catch return error.SnapshotTooLarge;
     for (input.available_approval_modes, 0..) |mode, index| {
         if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
@@ -576,6 +582,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try writeInput(writer, input.text, record.input, null);
         writer.print(",\"state\":\"{s}\",\"reason\":", .{@tagName(record.state)}) catch return error.SnapshotTooLarge;
         if (record.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (record.size_limit) |size| try writeInputSize(writer, size);
         if (record.retry_payload != null and resendAdmitted(task, input.shutting_down))
             writer.writeAll(",\"retryAvailable\":true") catch return error.SnapshotTooLarge;
         if (record.blocking_task_id) |id| {
@@ -790,6 +797,7 @@ pub fn writePendingUi(
     run_id: u64,
     order: u64,
     permission: agent.PermissionRequest,
+    previous_policy: bool,
 ) Error!void {
     const candidate_target = if (permission.candidate) |candidate| candidate.target else null;
     const target_sensitive = if (candidate_target) |target| text.containsSensitive(target) else false;
@@ -824,12 +832,13 @@ pub fn writePendingUi(
     try text.writeJson(writer, if (presentation_redacted) "***" else permission.arguments_json);
     writer.writeAll(",\"presentation\":") catch return error.SnapshotTooLarge;
     try writePermissionPresentation(writer, text, presentation);
+    if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
-            if (visible_candidate == null) continue;
+            if (visible_candidate == null or previous_policy) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
@@ -993,7 +1002,12 @@ pub fn writeInputAcceptance(writer: *std.Io.Writer, text: TextProjection, result
     try text.writeJson(writer, result.operationId());
     writer.print(",\"outcome\":\"{s}\",\"reason\":", .{@tagName(result.outcome)}) catch return error.SnapshotTooLarge;
     if (result.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (result.size_limit) |size| try writeInputSize(writer, size);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+fn writeInputSize(writer: *std.Io.Writer, size: task_state.InputSizeLimit) Error!void {
+    writer.print(",\"inputSize\":{{\"measured\":\"{d}\",\"limit\":\"{d}\"}}", .{ size.measured, size.limit }) catch return error.SnapshotTooLarge;
 }
 
 /// A Task admits an explicit resend only while it still accepts ordinary work.
@@ -2271,6 +2285,7 @@ fn writeUiHistory(
         if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
         if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
         if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;

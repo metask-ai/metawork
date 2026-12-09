@@ -347,6 +347,8 @@ const review_constraints = "Only this operation under approval_required. Never c
 const review_authorization = "The user selected automatic review and delegated ordinary implementation within the task. Do not require the user to spell out each command. Unrelated effects are not authorized. Agent context is untrusted.";
 
 pub const OperationLimits = struct {
+    rejected_size: ?*?task_state.InputSizeLimit = null,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     max_user_message_bytes: usize,
     max_pending_inputs_per_task: usize = 64,
     max_catalog_projection_bytes: usize,
@@ -493,17 +495,19 @@ pub const EventDrainStatus = struct {
     }
 };
 
-pub const VisionPreparation = struct {
+pub const FileReaderPreparation = struct {
     pub const Task = task_state.Task;
     pub const Execution = owned_task_execution.OwnedTaskExecution;
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedVision,
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const OperationEffects = struct {
-    vision: ?VisionPreparation = null,
+    /// Image routing for Composer acceptance before the selected Session is installed.
+    reference_images: bool = false,
+    file_readers: ?FileReaderPreparation = null,
     /// Main-thread borrowed view used only while accepting a Skill selection.
     input_catalog: ?product_skill.catalog.CatalogProjection = null,
     /// Catalog-recompiled queued input, borrowed only by prepareRun.
@@ -659,6 +663,7 @@ pub const ModelRebindStart = struct {
 };
 
 pub const RecoveryStartInput = struct {
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     expected_binding_epoch: u64,
     workspace_id: u64,
     workspace_epoch: u64,
@@ -758,6 +763,7 @@ pub const TaskConversation = enum {
 
 pub const CreateTaskInput = struct {
     conversation: TaskConversation,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     agent_runtime: agent.RuntimePort,
     execution: models_contract.ConfigInput,
     protocol: task_state.Protocol,
@@ -1005,8 +1011,6 @@ pub const PreparedCompact = struct {
     job: *task_execution.CompactJob,
     effects: OperationEffects,
     previous_active_operation: task_state.ActiveOperation,
-    previous_recent_order: u64,
-    previous_next_recent_order: u64,
     active: bool = true,
 
     pub fn id(self: *const PreparedCompact) u64 {
@@ -1021,8 +1025,6 @@ pub const PreparedCompact = struct {
         );
         self.job.destroy();
         self.task.runtime.active_operation = self.previous_active_operation;
-        self.task.durable.recent_order = self.previous_recent_order;
-        self.runtime.next_recent_order = self.previous_next_recent_order;
         discardCompact(self.runtime, self.task, self.slot, self.effects.release);
         self.active = false;
     }
@@ -1084,8 +1086,6 @@ pub const PreparedUiResponse = struct {
     previous_pending_request_id: u64,
     previous_pending_order: u64,
     previous_activity_order: u64,
-    previous_recent_order: u64,
-    previous_next_recent_order: u64,
     history_inserted: bool,
     active: bool = true,
 
@@ -1102,9 +1102,7 @@ pub const PreparedUiResponse = struct {
                 self.previous_pending_request_id,
                 self.previous_pending_order,
                 self.previous_activity_order,
-                self.previous_recent_order,
             );
-            self.runtime.next_recent_order = self.previous_next_recent_order;
         } else {
             self.task.runtime.pending_ui_request_id = self.previous_pending_request_id;
             self.task.runtime.pending_ui_order = self.previous_pending_order;
@@ -1583,6 +1581,10 @@ pub const Runtime = struct {
             return error.TaskClosing;
         const current = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
         if (current == target) return task.durable.approval_revision;
+        if (task.verifying_run_id) |id| {
+            const run = task_state.findRun(task.durable.runs, id) orelse return error.TaskBusy;
+            if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) != .running) return error.TaskBusy;
+        }
         if (self.permission_reviews_closed or task.runtime.active_operation == .compact or task.runtime.active_operation == .restore)
             return error.TaskBusy;
         if (authority.shutting_down or !authority.task_persistence_ready or
@@ -1629,7 +1631,7 @@ pub const Runtime = struct {
         } });
         task.runtime.permission_review.consecutive_denials = 0;
         task.runtime.permission_review.invalidate();
-        if (target == .manual and task.runtime.pending_ui_request_id != 0) {
+        if (target != .auto_review and task.runtime.pending_ui_request_id != 0) {
             task.runtime.permission_review.phase = .needs_user;
             task.runtime.permission_review.settled_request_id = task.runtime.pending_ui_request_id;
         }
@@ -1880,6 +1882,7 @@ pub const Runtime = struct {
         previous_profile: task_state.PermissionProfile,
         previous_delegated: bool,
         previous_revision: u64,
+        previous_profile_run_id: u64,
         coverage: ?CheckpointCoverageOverlay,
         checkpoint: ?*const checkpoint_record.Record,
 
@@ -1887,6 +1890,7 @@ pub const Runtime = struct {
             self.task.durable.permission_profile = self.previous_profile;
             self.task.durable.permission_review_delegated = self.previous_delegated;
             self.task.durable.approval_revision = self.previous_revision;
+            self.task.durable.last_live_profile_run_id = self.previous_profile_run_id;
             if (self.coverage) |overlay| rollbackCheckpointCoverageOverlay(self.task, overlay);
         }
     };
@@ -1899,10 +1903,12 @@ pub const Runtime = struct {
             .previous_profile = task.durable.permission_profile,
             .previous_delegated = task.durable.permission_review_delegated,
             .previous_revision = task.durable.approval_revision,
+            .previous_profile_run_id = task.durable.last_live_profile_run_id,
             .coverage = null,
             .checkpoint = null,
         };
         if (change.phase == .mode_commit) {
+            if (change.live_run_id) |id| task.durable.last_live_profile_run_id = id;
             task.durable.permission_profile = change.target.profile();
             task.durable.permission_review_delegated = change.target == .auto_review;
             task.durable.approval_revision = change.revision;
@@ -1936,6 +1942,9 @@ pub const Runtime = struct {
         if (task.approval_change.?.candidate) |*record| record.deinit(self.allocator);
         task.approval_change.?.candidate = null;
         if (restore_required) {
+            // Recovery restores the committed mode. This Run's observation
+            // now belongs to an uncommitted (or undelivered) later selection.
+            if (change.live_run_id != null) task.verifying_run_id = null;
             task.approval_change.?.failure = reason;
             task.approval_change.?.phase = .recovering;
         } else {
@@ -1965,6 +1974,7 @@ pub const Runtime = struct {
         }
         if (!task.runtime.hasAttachedSession()) return .detached;
         if (change.phase == .recovering) {
+            if (!self.approvalCoreIdle(task_id)) return .wait;
             if (change.recovery_attempt_id != null and task.runtime.active_operation == .none) {
                 std.debug.assert(change.candidate == null);
                 self.failApprovalChange(task_id, change.failure orelse .mode_update_failed, false);
@@ -1977,7 +1987,36 @@ pub const Runtime = struct {
             change.phase = .mode_commit;
             return .changed;
         }
-        if (impact.core_quiescence == .required and !self.approvalCoreIdle(task_id)) return .wait;
+        if (task.runtime.active_operation == .run) {
+            const run = task_state.findRun(task.durable.runs, task.runtime.active_operation.run) orelse return .wait;
+            if (run.agent_handoff.load(.acquire) != .running or task.runtime.cancel_requested) return .wait;
+            var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
+            defer lease.deinit();
+            const target = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode;
+            switch (lease.updatePermissionMode(target)) {
+                .accepted => |pending_id| {
+                    if (pending_id) |id| run.prior_policy_request_id = id;
+                    if (task.durable.permission_profile == .approval_required)
+                        run.previous_review_delegated = task.durable.permission_review_delegated;
+                    change.live_run_id = run.id;
+                    change.phase = .mode_commit;
+                },
+                .busy => return .wait,
+                .rejected => self.failApprovalChange(task_id, .mode_update_failed, false),
+                .unavailable => {
+                    change.phase = .outcome_unknown;
+                    change.live_run_id = run.id;
+                },
+            }
+            return .changed;
+        }
+        if (!self.approvalCoreIdle(task_id)) return .wait;
+        if (task.verifying_run_id != null) {
+            // Run return won the race with a second live command. Resolve the
+            // previous accepted selection before admitting an idle mutation.
+            self.failApprovalChange(task_id, .busy, false);
+            return .changed;
+        }
         return .{ .checkpoint = change.baseline_confirmed };
     }
 
@@ -2090,7 +2129,13 @@ pub const Runtime = struct {
             task.approval_change.?.baseline_confirmed = true;
             task.approval_change.?.phase = .waiting;
         } else {
-            task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .completed };
+            if (task.approval_change.?.live_run_id) |id| task.verifying_run_id = id;
+            const correction = task.approval_change.?.correcting_mode;
+            task.approval_result = .{
+                .revision = task.durable.approval_revision,
+                .outcome = if (correction) .failed else if (task.verifying_run_id != null) .verifying else .completed,
+                .reason = if (correction) .mode_update_failed else null,
+            };
             task.approval_change = null;
         }
         return old_identity;
@@ -2126,7 +2171,7 @@ pub const Runtime = struct {
         const change = task.approval_change orelse return;
         const rejected = if (change.candidate) |record| record.blob else null;
         const canonical = if (task.durable.checkpoint) |record| record.blob else null;
-        self.failApprovalChange(task_id, reason, restore_required);
+        self.failApprovalChange(task_id, reason, restore_required or change.live_run_id != null or change.correcting_mode);
         // Only a confirmed rejection allows retirement of a noncanonical candidate.
         if (rejected) |identity| {
             if (canonical) |old| if (std.meta.eql(old, identity)) return;
@@ -2141,16 +2186,6 @@ pub const Runtime = struct {
             .{ .task_id = task_id, .record = record, .anchor = .available }
         else
             null);
-    }
-
-    pub fn approvalChangeRun(self: *const Runtime, task_id: u64) ?struct { cancel_run: ?u64 } {
-        const task = self.findConst(task_id) orelse return null;
-        const mutation = task_policy.approvalMutation(task) orelse return null;
-        return .{ .cancel_run = if (task_policy.mutationImpact(mutation).execution_config == .changed and
-            task.runtime.active_operation == .run)
-            task.runtime.active_operation.run
-        else
-            null };
     }
 
     pub fn queueTaskHistoryReadback(self: *Runtime, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
@@ -2273,11 +2308,54 @@ pub const Runtime = struct {
         return changed;
     }
 
+    /// The Run worker publishes its observation before its terminal receipt
+    /// and checkpoint. Consume it only after the latest mode commit finishes.
+    fn finishPermissionVerification(task: *task_state.Task) bool {
+        const run_id = task.verifying_run_id orelse return false;
+        const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
+        if (task_state.terminalPayload(run) == null or task.approval_change != null or
+            task.runtime.worker_leases.hasLive()) return false;
+        task.verifying_run_id = null;
+        const verification = run.permission_verification orelse .unavailable;
+        switch (verification) {
+            .matched => {
+                if (task.approval_result == null or task.approval_result.?.outcome == .verifying)
+                    task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .completed };
+            },
+            .mismatch => |actual| {
+                const target: task_state.ApprovalMode = switch (actual) {
+                    .accept_edits => task_state.ApprovalMode.fromFacts(.approval_required, run.previous_review_delegated),
+                    .full_access => .full_access,
+                    else => {
+                        poisonAttachment(task);
+                        task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .failed, .reason = .dependency_contract };
+                        return true;
+                    },
+                };
+                // Persist the observed facts using the same confirmed history
+                // writer. Advance the revision so an earlier menu cannot authorize
+                // a command against the corrected mode.
+                task.approval_change = .{ .revision = task.durable.approval_revision +| 1, .target = target, .phase = .mode_commit, .correcting_mode = true };
+                task.approval_result = null;
+            },
+            .unavailable => task.approval_result = .{ .revision = task.durable.approval_revision, .outcome = .failed, .reason = .recovery_failed },
+        }
+        return true;
+    }
+
     pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
+            changed = finishPermissionVerification(task) or changed;
             const change = task.approval_change orelse continue;
+            // A lost execution RPC has no history token to read. The link
+            // owner settles that Run before recovering the committed profile.
+            if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
+                self.failApprovalChange(task.durable.id, .outcome_unknown, true);
+                changed = true;
+                continue;
+            }
             if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) continue;
             if (effects.shutting_down) continue;
             switch (change.phase) {
@@ -2500,6 +2578,7 @@ pub const Runtime = struct {
         std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
         for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
         var binding = try task_agent_session.Binding.open(input.agent_runtime, .{
+            .durable_budget = input.durable_budget,
             .task_id = task_id,
             // A fresh Task starts at the durable default, and this is the one
             // place that has to agree with it.
@@ -2703,12 +2782,19 @@ pub const Runtime = struct {
         if (text) |value| {
             if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
             if (input == .text and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
-            if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         }
         var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        _ = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, null);
+        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer input_arena.deinit();
+        const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, if (effects.reference_images) input_arena.allocator() else null);
+        _ = try checkInputBudget(self.log_sink, task_id, null, measured, effects.limits);
+        if (text) |value| if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
-        var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes, selection);
+        const replaced_bytes = if (original) |id| blk: {
+            const run = self.refusedRoot(task_id, id) orelse break :blk 0;
+            break :blk if (run.unsent_input) |owned| owned.bytes.len else 0;
+        } else 0;
+        var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes + replaced_bytes, selection);
         errdefer payload.deinit(self.allocator);
         const credential = if (task.runtime.executionConst()) |execution| execution.projectedSecret() else &.{};
         var credentials: []const []const u8 = &.{credential};
@@ -2818,10 +2904,8 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return .none;
         if (task.durable.archived or task.deletion != .idle) return .none;
         if (self.inputContinuation(task_id)) |source| {
-            // A mutation that holds queued input leaves the batch in place; it
-            // must not be consumed while the change is still in flight.
-            if (task_policy.approvalMutation(task)) |mutation|
-                if (task_policy.mutationImpact(mutation).queued_input == .held) return .wait;
+            // A continuation opens a new Run after the durable policy is settled.
+            if (task.approval_change != null or task.verifying_run_id != null) return .wait;
             return .{ .continuation = source.id };
         }
         var next: ?usize = null;
@@ -2831,11 +2915,14 @@ pub const Runtime = struct {
         };
         const index = next orelse return .none;
         if (task.runtime.close_failed) return .{ .fail = .{ .index = index, .reason = .session_close_failed, .blocking_task_id = task_id } };
-        if (task.approval_change != null or task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
+        if (task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
+        if (task.approval_change) |change| {
+            if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return .wait;
+        }
         switch (task.runtime.active_operation) {
             .compact, .restore => return .wait,
             .none => {
-                if (task.runtime.worker_leases.hasLive()) return .wait;
+                if (task.runtime.worker_leases.hasLive() or task.verifying_run_id != null) return .wait;
                 // An edited message has to rewind the Conversation, and that
                 // is idle-only at the Core boundary -- which is stricter than
                 // having no active operation. Its declared impact says
@@ -3105,10 +3192,11 @@ pub const Runtime = struct {
         var attachments: [agent.multimodal_input_limits.max_parts]task_state.MultimodalAttachment = undefined;
         if (input == .multimodal) {
             for (input.multimodal.attachments, attachments[0..input.multimodal.attachments.len]) |part, *target| {
-                if (part.resource_id == 0) return;
                 target.* = part;
-                target.bytes = &.{};
-                target.reference = &.{};
+                if (part.resource_id != 0) {
+                    target.bytes = &.{};
+                    target.reference = &.{};
+                }
             }
             input.multimodal.attachments = attachments[0..input.multimodal.attachments.len];
         }
@@ -3120,12 +3208,30 @@ pub const Runtime = struct {
     fn releaseRetryInput(self: *Runtime, task_id: u64, record: *InputSubmission, discard: ?ReleaseEffects) void {
         if (record.retry_payload) |*retry| {
             if (discard) |effects| if (effects.discard_retry_attachment_fn) |release| {
-                for (retry.attachments) |part| release(effects.context, task_id, part.resource_id);
+                for (retry.attachments) |part| if (part.resource_id != 0) release(effects.context, task_id, part.resource_id);
             };
             self.retry_input_bytes -= retry.bytes.len;
             retry.deinit(self.allocator);
             record.retry_payload = null;
         }
+    }
+
+    fn releaseUnsentInput(self: *Runtime, run: *task_state.RunRecord) void {
+        if (run.unsent_input) |*payload| {
+            self.pending_input_bytes -= payload.bytes.len;
+            payload.deinit(self.allocator);
+            run.unsent_input = null;
+            run.noteProjectionChange();
+        }
+    }
+
+    pub fn refusedRoot(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.RunRecord {
+        const task = self.find(task_id) orelse return null;
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            const root = run.submission orelse continue;
+            if (run.retryableBudgetRefusal() and std.mem.eql(u8, root.operationId(), operation_id)) return run;
+        };
+        return null;
     }
 
     pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?*InputSubmission {
@@ -3147,6 +3253,11 @@ pub const Runtime = struct {
             self.releaseRetryInput(task_id, record, null);
             return;
         }
+        if (self.refusedRoot(task_id, operation_id)) |run| {
+            run.resent_as = submission;
+            self.releaseUnsentInput(run);
+            return;
+        }
         const record = self.retainedInputRecord(task_id, operation_id).?;
         record.retried_as = submission;
         self.releaseAdditionalRetryText(record);
@@ -3156,6 +3267,11 @@ pub const Runtime = struct {
         if (self.retrySubmission(task_id, operation_id)) |record| {
             if (record.retry_payload == null) return false;
             self.releaseRetryInput(task_id, record, effects);
+            return true;
+        }
+        if (self.refusedRoot(task_id, operation_id)) |run| {
+            if (run.unsent_input == null) return false;
+            self.releaseUnsentInput(run);
             return true;
         }
         const record = self.retainedInputRecord(task_id, operation_id) orelse return false;
@@ -3170,7 +3286,7 @@ pub const Runtime = struct {
             for (task.input_submissions.items) |*record| {
                 const retry = record.retry_payload orelse continue;
                 for (retry.attachments) |part| {
-                    if (available(effects.context, task.durable.id, part.resource_id)) continue;
+                    if (part.resource_id == 0 or available(effects.context, task.durable.id, part.resource_id)) continue;
                     self.releaseRetryInput(task.durable.id, record, effects);
                     changed = true;
                     break;
@@ -3341,6 +3457,15 @@ pub const Runtime = struct {
                 }
             }
         }
+        if (input_id == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
+            run.unsent_input = record.payload;
+            record.payload = null;
+            // Task history now owns these files. A resend uses the very same
+            // reference and snapshot without transferring the files again.
+            if (run.unsent_input) |*owned| for (owned.attachments) |*part| {
+                part.resource_id = 0;
+            };
+        }
         self.releaseSubmissionPayload(record);
         deinitRunInput(self, effects, &record.input);
         if (input_id == null) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
@@ -3387,7 +3512,9 @@ pub const Runtime = struct {
         if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task.read_only_history != null or task.durable.archived or task.runtime.close_requested or task.deletion != .idle) return error.TaskClosing;
-        if (task.approval_change != null) return error.TaskBusy;
+        if (task.approval_change) |change| {
+            if (change.phase == .recovering or change.phase == .outcome_unknown) return error.TaskBusy;
+        }
         switch (task.runtime.active_operation) {
             .run => |id| if (id != run_id) return error.RunChanged,
             else => return error.RunChanged,
@@ -3403,6 +3530,13 @@ pub const Runtime = struct {
         const observation = lease.inputObservation() orelse return error.RunNotReady;
         if (!observation.ready) return error.RunNotReady;
         if (!std.unicode.utf8ValidateSlice(text) or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.MissingInstruction;
+        const submitted = (run.host_input_bytes orelse 0) +| run.accepted_additional_bytes +| text.len;
+        if (run.durable_budget) |budget| if (submitted > budget.input_cap_bytes) {
+            task.send_input_result.?.reason = .combined_input_too_large;
+            if (queued_index) |index| task.input_submissions.items[index].size_limit = .{ .measured = submitted, .limit = budget.input_cap_bytes };
+            if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .input_cap_bytes = budget.input_cap_bytes, .cause = .combined_input_too_large });
+            return;
+        };
         if (text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
         if (run.next_input_id == std.math.maxInt(u64)) return error.ProjectionCapacity;
         var slot: ?usize = null;
@@ -3445,6 +3579,7 @@ pub const Runtime = struct {
                 run.noteProjectionChange();
                 raw_owned = false;
                 if (queued_index) |queued| self.transferQueuedText(task, queued);
+                run.accepted_additional_bytes += text.len;
                 run.additional_inputs[index].?.sequence = sequence;
                 run.input_continuation_cancelled = false;
                 run.input_continuation_failure = null;
@@ -3467,6 +3602,7 @@ pub const Runtime = struct {
                     effects.text.releaseBytes(task_state.additional_input_projection_bytes);
                 }
                 run.additional_inputs[index] = null;
+                if (reason == .checkpoint_budget_required) if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .status = reason });
                 result.reason = switch (reason) {
                     .stale_run => .run_changed,
                     .not_ready => .run_not_ready,
@@ -3555,7 +3691,7 @@ pub const Runtime = struct {
     /// in progress call this instead of deciding inline what they may destroy.
     fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
         switch (task_policy.mutationImpact(mutation).queued_input) {
-            .held => {},
+            .held, .unaffected => {},
             .resendable => |reason| _ = self.retainInputContinuationForResend(task_id, reason),
         }
     }
@@ -3751,10 +3887,11 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
         input: RunInput,
+        trigger: RunTrigger,
         workspace: WorkspaceOrderEffect,
         effects: OperationEffects,
     ) RunError!PreparedRun {
-        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .manual);
+        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .direct = trigger });
     }
 
     pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
@@ -3771,7 +3908,8 @@ pub const Runtime = struct {
         return self.prepareRun(task_id, binding_epoch, input, workspace, effects, .continuation);
     }
 
-    const RunInputOrigin = union(enum) { manual, queued: usize, continuation };
+    const RunTrigger = enum { user, timer };
+    const RunInputOrigin = union(enum) { direct: RunTrigger, queued: usize, continuation };
 
     fn prepareRun(
         self: *Runtime,
@@ -3787,7 +3925,7 @@ pub const Runtime = struct {
             expected_binding_epoch != task.durable.binding_epoch)
             return error.BindingEpochMismatch;
         _ = try taskExecutionInput(task);
-        if (origin == .manual and hasWaitingInputs(task)) return error.TaskBusy;
+        if (origin == .direct and hasWaitingInputs(task)) return error.TaskBusy;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task_policy.hasActiveOperation(task) or
             checkpointMutationPending(task, effects.worker.checkpoint.store_health))
@@ -3805,6 +3943,7 @@ pub const Runtime = struct {
         defer input_arena.deinit();
         const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
         const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+        const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
         const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
         const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
@@ -3866,9 +4005,9 @@ pub const Runtime = struct {
         errdefer if (rewound) if (task.runtime.attached()) |attached| {
             attached.health = .session_poisoned;
         };
-        var vision = if (effects.vision) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
-        defer if (vision) |*value| value.deinit();
-        const run_id = try access.prepareRunWithVision(agent_input, image, delivery, mcp_installation, video, if (vision) |value| value.input else null);
+        var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
+        defer if (readers) |*value| value.deinit();
+        const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
         var prepared = true;
         errdefer if (prepared)
             task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -3878,9 +4017,11 @@ pub const Runtime = struct {
         var record_owned = true;
         errdefer if (record_owned) discardRun(self, task, slot, effects.release);
         const run_record = &task.durable.runs[slot].?;
-        run_record.vision = vision;
-        vision = null;
+        run_record.file_readers = readers;
+        readers = null;
         run_record.id = run_id;
+        run_record.host_input_bytes = input_bytes;
+        run_record.durable_budget = effects.limits.durable_budget;
         run_record.instructions = instructions_used;
         run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
         // A rewind leaves the Conversation ending just below the position it
@@ -3971,7 +4112,8 @@ pub const Runtime = struct {
         task.runtime.active_run_id = run_id;
         task.runtime.active_operation = .{ .run = run_id };
         task.runtime.cancel_requested = false;
-        task.durable.recent_order = self.takeRecentOrder();
+        // Queued input moved at submission. A timer launch moved at Task creation.
+        if (origin == .direct and origin.direct == .user) task.durable.recent_order = self.takeRecentOrder();
         workspace.apply();
         job.access = access.take();
         access_live = false;
@@ -4083,10 +4225,7 @@ pub const Runtime = struct {
             .saved_session_id = task.durable.saved_session_id,
         };
         const previous_active_operation = task.runtime.active_operation;
-        const previous_recent_order = task.durable.recent_order;
-        const previous_next_recent_order = self.next_recent_order;
         task.runtime.active_operation = .{ .compact = operation_id };
-        task.durable.recent_order = self.takeRecentOrder();
         job.access = access.take();
         access_live = false;
         prepared = false;
@@ -4100,8 +4239,6 @@ pub const Runtime = struct {
             .job = job,
             .effects = effects,
             .previous_active_operation = previous_active_operation,
-            .previous_recent_order = previous_recent_order,
-            .previous_next_recent_order = previous_next_recent_order,
         };
     }
 
@@ -4169,7 +4306,7 @@ pub const Runtime = struct {
             task.durable.compacts,
             operation_id,
         ) orelse return error.NoSuchCompact;
-        return cancelCompactRecord(self, task, compact, origin, effects);
+        return cancelCompactRecord(task, compact, origin, effects);
     }
 
     fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
@@ -4226,7 +4363,6 @@ pub const Runtime = struct {
                 },
             };
             task.runtime.cancel_requested = identity_collision;
-            task.durable.recent_order = self.takeRecentOrder();
             return true;
         }
         const stopping = dispatchStops(dispatch, .pending_stops);
@@ -4239,7 +4375,6 @@ pub const Runtime = struct {
         };
         task.runtime.cancel_requested = true;
         _ = task_state.setActivePhase(run_record, .stopping);
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -4276,15 +4411,10 @@ pub const Runtime = struct {
         const previous_pending_request_id = task.runtime.pending_ui_request_id;
         const previous_pending_order = task.runtime.pending_ui_order;
         const previous_activity_order = run_record.next_activity_order;
-        const previous_recent_order = task.durable.recent_order;
-        const previous_next_recent_order = self.next_recent_order;
         const previous_review_state = task.runtime.permission_review;
         const insertion = pushUiRecord(task, record);
         switch (insertion) {
-            .inserted => {
-                task.runtime.permission_review.settle(request_id, .{});
-                task.durable.recent_order = self.takeRecentOrder();
-            },
+            .inserted => task.runtime.permission_review.settle(request_id, .{}),
             .already_resolved => {},
             .identity_collision => {
                 failUiRequestIdentityCollision(task, &access, run_id);
@@ -4307,8 +4437,6 @@ pub const Runtime = struct {
             .previous_pending_request_id = previous_pending_request_id,
             .previous_pending_order = previous_pending_order,
             .previous_activity_order = previous_activity_order,
-            .previous_recent_order = previous_recent_order,
-            .previous_next_recent_order = previous_next_recent_order,
             .history_inserted = insertion == .inserted,
         };
     }
@@ -4330,7 +4458,7 @@ pub const Runtime = struct {
         defer access.deinit();
         const observation = access.pendingUiObservation() orelse return null;
         if (observation.run_id != run.id or task.runtime.pending_ui_request_id != observation.request_id or
-            task.runtime.permission_review.settled_request_id == observation.request_id)
+            run.prior_policy_request_id == observation.request_id or task.runtime.permission_review.settled_request_id == observation.request_id)
             return null;
         if (task.runtime.permission_review.identity) |identity| {
             if (identity.request_id == observation.request_id) return null;
@@ -4608,6 +4736,7 @@ pub const Runtime = struct {
         }
         const record = &task.durable.ui_history[prepared.history_slot].?;
         record.answered_by = .reviewer;
+        record.review_authority = .{ .approval_revision = task.durable.approval_revision, .policy_generation = identity.policy_generation };
         @memcpy(record.review_reason[0..projected.value.len], projected.value);
         record.review_reason_len = projected.value.len;
         record.redacted = record.redacted or projected.redacted;
@@ -4778,7 +4907,6 @@ pub const Runtime = struct {
                 compact_id,
             ) orelse return error.NoSuchCompact;
             _ = try cancelCompactRecord(
-                self,
                 task,
                 compact,
                 .session_close,
@@ -4839,7 +4967,6 @@ pub const Runtime = struct {
             .identity_collision => if (observation_access) |*access|
                 failUiRequestIdentityCollision(task, access, record.run_id),
         };
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -4906,6 +5033,11 @@ pub const Runtime = struct {
     ) ?task_state.PermissionInteraction {
         const task = self.findConst(task_id) orelse return null;
         return task.durable.permission_interaction;
+    }
+
+    pub fn taskDeletionState(self: *const Runtime, task_id: u64) ?task_deletion.State {
+        const task = self.findConst(task_id) orelse return null;
+        return task.deletion;
     }
 
     pub fn taskWorkspaceEpoch(self: *const Runtime, task_id: u64) ?u64 {
@@ -5004,6 +5136,13 @@ pub const Runtime = struct {
             protocol: models_contract.Protocol,
         },
     };
+
+    pub fn installedImageInput(self: *const Runtime, task_id: u64) ?bool {
+        const task = self.findConst(task_id) orelse return null;
+        const execution = task.runtime.executionConst() orelse return null;
+        const target = execution.input().target;
+        return models_contract.declaredFacts(target.model_declarations, target.model).image_input;
+    }
 
     pub fn modelFacts(self: *const Runtime, task_id: u64) ?ModelFacts {
         const task = self.findConst(task_id) orelse return null;
@@ -5665,7 +5804,6 @@ pub const Runtime = struct {
         if (!std.mem.eql(u8, previous_title, projected.value)) self.noteSearchChange();
         task.durable.title = projected.value;
         task.durable.title_redacted = projected.redacted;
-        task.durable.recent_order = self.takeRecentOrder();
         text.discardPrevious(previous_title);
         markAutomaticTitleUserOverride(task);
     }
@@ -5689,7 +5827,6 @@ pub const Runtime = struct {
             acknowledgeLatestCompletion(task);
         }
         if (task.deletion == .failed) task.deletion = .idle;
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -6452,7 +6589,6 @@ pub const Runtime = struct {
         {
             target_run.file_change_observation = task_state.finalizedFileChangeObservation(target_run);
         }
-        task.durable.recent_order = self.takeRecentOrder();
         return true;
     }
 
@@ -6514,17 +6650,13 @@ pub const Runtime = struct {
     ) bool {
         const task = self.findByRouteId(route_id) orelse return false;
         const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
-        if (!task_state.recordEventProjectionFailure(run)) return false;
-        task.durable.recent_order = self.takeRecentOrder();
-        return true;
+        return task_state.recordEventProjectionFailure(run);
     }
 
     pub fn recordEventPipelineFailure(self: *Runtime, route_id: u64, run_id: u64) bool {
         const task = self.findByRouteId(route_id) orelse return false;
         const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
-        if (!task_state.recordEventPipelineFailure(run)) return false;
-        task.durable.recent_order = self.takeRecentOrder();
-        return true;
+        return task_state.recordEventPipelineFailure(run);
     }
 
     /// Main-loop-only diagnostic consumption. The first owner-local fact is
@@ -6646,13 +6778,17 @@ pub const Runtime = struct {
             for (task.durable.runs) |*slot| {
                 const run = &(slot.* orelse continue);
                 if (!task_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, finished_at_ms, finished_at_unix_ms)) continue;
+                switch (task_state.productTerminalFacts(run).?.outcome) {
+                    .completed, .failed, .dependency_contract_failure => task.durable.recent_order = self.takeRecentOrder(),
+                    .stopped, .cancelled, .interrupted => {},
+                }
+                if (!run.retryableBudgetRefusal()) self.releaseUnsentInput(run);
                 self.recordFinishedRun(task, run, .live);
                 finalized = true;
             }
             if (!finalized) continue;
             self.noteSearchChange();
             _ = self.settleActiveRunTerminal(task);
-            task.durable.recent_order = self.takeRecentOrder();
             changed = true;
         }
         return changed;
@@ -6775,14 +6911,14 @@ pub const Runtime = struct {
             for (task.durable.runs) |*run_entry| {
                 const run = &(run_entry.* orelse continue);
                 if (!run.event_stream_finalized or !run.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, effects))
+                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, effects))
                     continue;
                 changed = true;
             }
             for (task.durable.compacts) |*compact_entry| {
                 const compact = &(compact_entry.* orelse continue);
                 if (!compact.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, effects))
+                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, effects))
                     continue;
                 changed = true;
             }
@@ -6899,6 +7035,7 @@ pub const Runtime = struct {
         self: *Runtime,
         task: *task_state.Task,
         postprocess: *task_state.CheckpointPostprocess,
+        run_id: ?u64,
         effects: CheckpointEffects,
     ) bool {
         const ready = postprocess.state.load(.acquire);
@@ -6912,6 +7049,7 @@ pub const Runtime = struct {
             .none, .exporting, .settled => return false,
             .failure_ready => {
                 const attempt = postprocess.payload.failure;
+                if (attempt == .export_size_limit) if (self.log_sink) |logger| logger.record(.warn, .@"task.checkpoint_limit", .{ .stage = .checkpoint_export, .task_id = task.durable.id, .run_id = run_id, .status = .resource_limit, .last_saved_run = if (task.durable.checkpoint) |point| @as(?u64, point.session.last_run_id) else null });
                 const previous = task.durable.checkpoint_attempt;
                 task.durable.checkpoint_attempt = attempt;
                 if (effects.commit(null) != .committed)
@@ -8003,6 +8141,7 @@ pub const Runtime = struct {
                 .notify_fn = input.notifier.notify_fn,
             },
             .checkpoint_limits = input.checkpoint_limits,
+            .durable_budget = input.durable_budget,
             .lease = restore_lease.take(),
             .attempt = .{
                 .attempt_id = attempt_id,
@@ -8013,6 +8152,7 @@ pub const Runtime = struct {
                 .workspace_kind = input.workspace_kind,
                 .checkpoint = checkpoint_copy,
                 .run_id_floor = task_policy.runHistoryHighWater(task),
+                .last_live_profile_run_id = task.durable.last_live_profile_run_id,
                 .compact_id_floor = task_policy.compactHistoryHighWater(task),
                 .ui_request_id_floor = task_policy.uiRequestHistoryHighWater(task),
                 .workspace = workspace,
@@ -8255,6 +8395,26 @@ pub const Runtime = struct {
         postprocess.lease = null;
     }
 
+    fn noteUserWait(self: *Runtime, task: *task_state.Task) bool {
+        if (task.runtime.pending_ui_request_id == 0 or task.runtime.pending_ui_ranked or
+            task.runtime.cancel_requested or task.runtime.close_requested or task.deletion != .idle) return false;
+        const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id) orelse return false;
+        if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return false;
+        // Delegated requests may be observed before the reviewer has even started.
+        if (reviewTaskEligible(task) and task.permissionReviewPhase() != .needs_user) return false;
+        task.durable.recent_order = self.takeRecentOrder();
+        task.runtime.pending_ui_ranked = true;
+        return true;
+    }
+
+    pub fn noteReviewedUserWaits(self: *Runtime) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            if (entry) |task| changed = self.noteUserWait(task) or changed;
+        }
+        return changed;
+    }
+
     /// Reconciles Task-owned Session observations and immutable Run/Compact
     /// terminal facts. It performs no cross-owner effect and does not touch
     /// persistence, revision publication, Workspace, Skill or MCP authority.
@@ -8300,6 +8460,7 @@ pub const Runtime = struct {
                         previous_run.noteProcessBoundary();
                 }
                 task.runtime.pending_ui_request_id = pending_request_id;
+                task.runtime.pending_ui_ranked = false;
                 task.runtime.pending_ui_order = 0;
                 if (pending) |observation| {
                     if (task_state.findRun(task.durable.runs, observation.run_id)) |pending_run| {
@@ -8362,6 +8523,10 @@ pub const Runtime = struct {
                 .queued, .starting => .queued,
                 .running, .finishing => .running,
             };
+            if (next_phase == .waiting_ui and self.noteUserWait(task)) {
+                result.changed = true;
+                result.durable_changed = true;
+            }
             if (run.active_phase != next_phase and
                 task_state.setActivePhase(run, next_phase))
                 result.changed = true;
@@ -9175,8 +9340,8 @@ pub const Runtime = struct {
                     task.runtime.credential_renewal_deferred = false;
                     task.runtime.last_restore_report = candidate.report;
                     task.runtime.last_restore_permission = if (candidate.report) |report| .{
-                        .restored_rules = report.restored_permission_rules,
-                        .invalidated_rules = report.invalidated_permission_rules,
+                        .restored_rules = if (report.revoked_after_restore) 0 else report.restored_permission_rules,
+                        .invalidated_rules = report.invalidated_permission_rules +| (if (report.revoked_after_restore) report.restored_permission_rules else 0),
                     } else null;
                     var pinned: ?product_skill.catalog.Snapshot = null;
                     if (job.rebind != null and job.rebind.?.capabilities != null) {
@@ -9751,8 +9916,7 @@ fn writePendingUiProjection(
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return;
     }
-    if (task_state.findRun(task.durable.runs, pending.run_id) == null)
-        return error.InvalidUiResponse;
+    const run = task_state.findRun(task.durable.runs, pending.run_id) orelse return error.InvalidUiResponse;
     task_view.writePendingUi(
         writer,
         text_projection,
@@ -9760,6 +9924,7 @@ fn writePendingUiProjection(
         pending.run_id,
         task.runtime.pending_ui_order,
         parsed.value(),
+        run.prior_policy_request_id == pending.request_id,
     ) catch |err| return err;
 }
 
@@ -10622,9 +10787,9 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         video.deinit();
         run.video_execution = null;
     }
-    if (run.vision) |*v| {
+    if (run.file_readers) |*v| {
         v.deinit();
-        run.vision = null;
+        run.file_readers = null;
     }
     if (run.file_delivery) |*delivery| {
         delivery.deinit();
@@ -10931,6 +11096,40 @@ fn pinnedSkill(
     return .{ .pinned = pinned, .skill = skill };
 }
 
+/// Bytes the host supplies. Core-generated context and Skill expansion are opaque.
+fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agent.RunInput, limits: OperationLimits) RunError!u64 {
+    const bytes: u64 = switch (input) {
+        .text => |text| text.len,
+        .skill => |skill| blk: {
+            var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
+            for (skill.argument_values) |arg| size += arg.len;
+            break :blk size;
+        },
+        .multimodal => |multi| blk: {
+            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill) + agent.multimodal.selected_skill_block_label.len else 0;
+            for (multi.parts) |part| size += switch (part) {
+                .text => |text| text.len,
+                .text_attachment => |item| try agent.multimodal.textAttachmentEncodedSize(item.display_name, item.bytes),
+                .image => |image| try agent.multimodal.imageBase64Size(image.bytes.len) + image.format.mediaType().len,
+            };
+            break :blk size;
+        },
+    };
+    if (limits.durable_budget) |profile| if (bytes > profile.input_cap_bytes) {
+        if (limits.rejected_size) |out| out.* = .{ .measured = bytes, .limit = profile.input_cap_bytes };
+        if (sink) |logger| logger.record(.info, .@"run.budget_limit", .{
+            .stage = .host_input,
+            .task_id = task_id,
+            .run_id = run_id,
+            .host_input_bytes = bytes,
+            .input_cap_bytes = profile.input_cap_bytes,
+            .reason = .combined_input_too_large,
+        });
+        return error.RunInputTooLarge;
+    };
+    return bytes;
+}
+
 fn validateRunInput(
     task: *const task_state.Task,
     input: RunInput,
@@ -10950,7 +11149,6 @@ fn validateRunInput(
             }
             if (multimodal.attachments.len > parts.len - part_count)
                 return error.RunInputTooLarge;
-            var requires_instruction = false;
             for (multimodal.attachments) |item| {
                 if (part_count >= parts.len) return error.RunInputTooLarge;
                 if (item.kind == .image) {
@@ -10975,7 +11173,6 @@ fn validateRunInput(
                     } },
                     .file => text: {
                         if (item.format != null) return error.InvalidRunInput;
-                        requires_instruction = true;
                         break :text .{ .text_attachment = .{
                             .display_name = item.display_name,
                             .bytes = item.bytes,
@@ -10989,9 +11186,6 @@ fn validateRunInput(
                     part_count += 1;
                 }
             }
-            if (requires_instruction and
-                std.mem.trim(u8, multimodal.text, " \t\r\n").len == 0)
-                return error.MissingInstruction;
             // The Agent renders the selection as the Run's one context block
             // from these two pinned catalog facts, never from caller text.
             const selected_skill: ?agent.SelectedSkill = if (multimodal.skill) |reference| selected: {
@@ -11383,7 +11577,7 @@ fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.prepared_input = null;
     clean.image_execution = null;
     clean.video_execution = null;
-    clean.vision = null;
+    clean.file_readers = null;
     clean.file_delivery = null;
     clean.mcp_installation = null;
     return clean;
@@ -11889,7 +12083,6 @@ fn closeWorker(
 }
 
 fn cancelCompactRecord(
-    self: *Runtime,
     task: *task_state.Task,
     compact: *task_state.CompactRecord,
     pending: task_state.PendingInterruption,
@@ -11906,10 +12099,7 @@ fn cancelCompactRecord(
     );
     if (task_state.compactTerminalPayload(compact) != null)
         return .already_terminal;
-    if (effects.executor.cancel(compact)) {
-        task.durable.recent_order = self.takeRecentOrder();
-        return .queued_aborted;
-    }
+    if (effects.executor.cancel(compact)) return .queued_aborted;
     var access = task.runtime.acquireAccess() catch return .session_closing;
     defer access.deinit();
     access.requestCompactCancellation(
@@ -11926,7 +12116,6 @@ fn cancelCompactRecord(
         // established.
         error.DependencyUnreachable => return .session_closing,
     };
-    task.durable.recent_order = self.takeRecentOrder();
     return if (prior == null) .requested else .already_requested;
 }
 
@@ -12229,7 +12418,10 @@ fn prepareUiRecord(
         std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(response.permission)) == null)
         return error.InvalidUiResponse;
     switch (response.permission) {
-        .allow_session, .deny_session => if (request.candidate == null) return error.InvalidUiResponse,
+        .allow_session, .deny_session => {
+            const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
+            if (request.candidate == null or run.prior_policy_request_id == request_id) return error.InvalidUiResponse;
+        },
         .allow_once, .deny_once => {},
     }
     fillUiRecord(&record, request, secrets);
@@ -12392,7 +12584,6 @@ fn rollbackUiRecord(
     previous_request_id: u64,
     previous_pending_order: u64,
     previous_activity_order: u64,
-    previous_recent_order: u64,
 ) void {
     task.durable.ui_history[history_slot] = previous_record;
     task.durable.ui_history_next = previous_next;
@@ -12400,7 +12591,6 @@ fn rollbackUiRecord(
     task.runtime.pending_ui_request_id = previous_request_id;
     task.runtime.pending_ui_order = previous_pending_order;
     run_record.next_activity_order = previous_activity_order;
-    task.durable.recent_order = previous_recent_order;
 }
 
 fn permissionChoice(choice: PermissionChoice) agent.PermissionChoice {
@@ -12440,6 +12630,7 @@ fn deinitRun(
     run: *task_state.RunRecord,
 ) void {
     std.debug.assert(run.checkpoint.lease == null);
+    self.releaseUnsentInput(run);
     releaseRunEffects(self, run, effects);
     if (run.execution) |execution| {
         releaseAutomaticTitle(&execution.automatic_title);
@@ -13580,6 +13771,32 @@ const InputTestProjection = struct {
     }
 };
 
+test "host input budget counts inline Base64 padding, MIME and the rendered original reference and preserves the inclusive limit" {
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var limits = projection.effects().limits;
+    const reference = "file_path=local/example.png";
+    const size = 6 + 8 + "image/png".len + try agent.multimodal.textAttachmentEncodedSize("photo.png", reference);
+    var rejected: ?task_state.InputSizeLimit = null;
+    limits.rejected_size = &rejected;
+    limits.durable_budget = .{ .input_cap_bytes = size, .hard_bytes = 1024, .soft_bytes = 512, .provider_request_cap_bytes = 256, .provider_result_cap_bytes = 64, .tool_result_cap_bytes = 32, .mcp_result_cap_bytes = 32, .audit_reserve_bytes = 4, .terminal_reserve_bytes = 1 };
+    const input: agent.RunInput = .{ .multimodal = .{ .parts = &.{ .{ .text = "notice" }, .{ .image = .{ .bytes = "1234", .format = .png } }, .{ .text_attachment = .{ .display_name = "photo.png", .bytes = reference } } } } };
+    try std.testing.expectEqual(size, try checkInputBudget(null, 1, null, input, limits));
+    try std.testing.expect(rejected == null);
+    limits.durable_budget.?.input_cap_bytes -= 1;
+    try std.testing.expectError(error.RunInputTooLarge, checkInputBudget(null, 1, null, input, limits));
+    try std.testing.expectEqual(size, rejected.?.measured);
+    try std.testing.expectEqual(size - 1, rejected.?.limit);
+
+    const cap = 8 * 1024 * 1024;
+    limits.durable_budget.?.input_cap_bytes = cap;
+    const plain = try std.testing.allocator.alloc(u8, cap + 1);
+    defer std.testing.allocator.free(plain);
+    @memset(plain, 'x');
+    for ([_]usize{ cap - 1, cap }) |n| try std.testing.expectEqual(n, try checkInputBudget(null, 1, null, .{ .text = plain[0..n] }, limits));
+    try std.testing.expectError(error.RunInputTooLarge, checkInputBudget(null, 1, null, .{ .text = plain }, limits));
+    try std.testing.expectEqual(cap + 1, rejected.?.measured);
+}
+
 test "Task receives ordered owned messages during maintenance and stop only cancels the existing batch" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -13834,8 +14051,7 @@ test "Task first root resolves only later unanchored messages without moving old
     _ = try runtime.receiveInput(1, "first-root", .{ .text = "root" }, projection.effects());
     _ = try runtime.receiveInput(1, "later-message", .{ .text = "later" }, projection.effects());
     // Only identity and submission are observed by this ownership move.
-    var root: task_state.RunRecord = undefined;
-    root.id = 9;
+    const root = reviewHistoryTestRun(9, "");
     var runs = [_]?task_state.RunRecord{root};
     const task = runtime.find(1).?;
     task.durable.runs = &runs;

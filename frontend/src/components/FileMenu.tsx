@@ -76,6 +76,53 @@ const items = [
   { action: "save", icon: "download", label: "outputs.save" },
 ] as const;
 
+type FileActionItem = {
+  action: MenuAction;
+  icon: (typeof copyImage | (typeof items)[number])["icon"];
+  label: MessageId;
+  disabled: boolean;
+  run: () => void;
+};
+const FileActionsContext = createContext<{
+  itemsFor: (file: MenuFile) => FileActionItem[];
+  notice: FileMenuOutcome;
+} | null>(null);
+
+/** The image viewer uses the commands and feedback of the panel's menu. */
+export function ImageFileActions({ file }: { file: MenuFile }) {
+  const scope = useContext(FileActionsContext);
+  const { t } = useI18n();
+  if (!scope) return null;
+  return (
+    <>
+      <div className="media-lightbox-file-actions">
+        {scope
+          .itemsFor(file)
+          .filter(({ action }) =>
+            ["copy_image", "save", "open", "reveal"].includes(action),
+          )
+          .map(({ action, icon, label, disabled, run }) => (
+            <button
+              key={action}
+              type="button"
+              aria-label={t(label)}
+              title={t(label)}
+              disabled={disabled}
+              onClick={run}
+            >
+              <Icon name={icon} />
+            </button>
+          ))}
+      </div>
+      {scope.notice && (
+        <p className="media-lightbox-notice" role="status">
+          {t(scope.notice.message)}
+        </p>
+      )}
+    </>
+  );
+}
+
 /** Opens the menu of a file in the nearest scope; null without one. */
 export function useOpenFileMenu(): OpenFileMenu | null {
   return useContext(OpenFileMenuContext);
@@ -210,6 +257,21 @@ export function FileMenuScope({
     );
   }
 
+  function itemsFor(file: MenuFile): FileActionItem[] {
+    return [...(file.copyImage === undefined ? [] : [copyImage]), ...items].map(
+      ({ action, icon, label }) => ({
+        action,
+        icon,
+        label:
+          action === "open" && file.delivery?.opensInBrowser
+            ? "outputs.open_browser"
+            : label,
+        disabled: disabled(file, action),
+        run: () => void perform(file, action),
+      }),
+    );
+  }
+
   return (
     <OpenFileMenuContext.Provider value={handler ? openMenu : null}>
       <div
@@ -221,7 +283,11 @@ export function FileMenuScope({
         }
         tabIndex={-1}
       >
-        {children}
+        <FileActionsContext.Provider
+          value={handler ? { itemsFor, notice } : null}
+        >
+          {children}
+        </FileActionsContext.Provider>
         {/* A check can take a while and is asked for in order to see its
             answer, so it says it is under way; routine actions stay quiet. */}
         {[...pending].map(
@@ -289,23 +355,14 @@ export function FileMenuScope({
               }
             >
               {menu &&
-                [
-                  ...(menu.file.copyImage === undefined ? [] : [copyImage]),
-                  ...items,
-                ].map(({ action, icon, label }) => (
-                  <Menu.Item
-                    key={action}
-                    disabled={disabled(menu.file, action)}
-                    onClick={() => void perform(menu.file, action)}
-                  >
-                    <Icon name={icon} />
-                    {t(
-                      action === "open" && menu.file.delivery?.opensInBrowser
-                        ? "outputs.open_browser"
-                        : label,
-                    )}
-                  </Menu.Item>
-                ))}
+                itemsFor(menu.file).map(
+                  ({ action, icon, label, disabled, run }) => (
+                    <Menu.Item key={action} disabled={disabled} onClick={run}>
+                      <Icon name={icon} />
+                      {t(label)}
+                    </Menu.Item>
+                  ),
+                )}
               {menu?.file.delivery && (
                 <>
                   <Menu.Separator />

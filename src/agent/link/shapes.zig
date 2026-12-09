@@ -208,6 +208,7 @@ pub const TerminalResult = struct {
     first_host_failure: ?control.HostFailure,
     controlled_callback_close: ?control.ExternalInterruption,
     model_error: ?control.ModelError,
+    permission_verification: ?control.PermissionVerification = null,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -234,6 +235,7 @@ pub const TerminalResult = struct {
             .first_host_failure = value.first_host_failure,
             .controlled_callback_close = value.controlled_callback_close,
             .model_error = value.model_error,
+            .permission_verification = value.permission_verification,
         };
     }
 
@@ -272,6 +274,7 @@ pub const TerminalResult = struct {
             .first_host_failure = self.first_host_failure,
             .controlled_callback_close = self.controlled_callback_close,
             .model_error = self.model_error,
+            .permission_verification = self.permission_verification,
         };
     }
 };
@@ -502,6 +505,7 @@ pub const PendingUiRequest = struct {
 /// half, issued by an earlier call and handed straight back here. Nothing else
 /// in the options is a capability, so everything else is itself.
 pub const SessionOpenOptions = struct {
+    durable_budget: ?surface.SessionOpenOptions.DurableBudget = null,
     /// Product's own identity for the Session. Plain data, and the reason it
     /// crosses is in `surface.SessionOpenOptions`: a checkpoint the execution
     /// half stages without being asked still has to be a record Product can

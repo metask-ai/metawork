@@ -8,15 +8,19 @@ import { useI18n } from "../../i18n/context.ts";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
 import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
 
+type Preference = { enabled: boolean; set: (enabled: boolean) => void };
+
 export function AboutSettingsContent({
   updates,
   updateControls,
   onOpenExternalLink,
   onFeedback,
   automaticErrorReports,
+  sessionPrompts,
 }: {
   onFeedback?: () => void;
-  automaticErrorReports?: { enabled: boolean; set: (enabled: boolean) => void };
+  automaticErrorReports?: Preference;
+  sessionPrompts?: Preference;
   updates: UpdateView;
   updateControls: UpdateControls;
   onOpenExternalLink: (url: string) => Promise<boolean>;
@@ -101,24 +105,20 @@ export function AboutSettingsContent({
           </div>
         </div>
         {automaticErrorReports && (
-          <div className="settings-about-row">
-            <div className="min-w-0">
-              <div className="font-semibold" id="automatic-error-reports">
-                {t("report.automatic_errors")}
-              </div>
-              <p className="text-xs text-(--ui-content-muted)">
-                {t("report.automatic_errors_help")}
-              </p>
-            </div>
-            <Switch.Root
-              className="h-4 w-7 shrink-0 data-checked:bg-(--metask-state-complete)"
-              aria-labelledby="automatic-error-reports"
-              checked={automaticErrorReports.enabled}
-              onCheckedChange={automaticErrorReports.set}
-            >
-              <Switch.Thumb className="size-3 data-checked:translate-x-3" />
-            </Switch.Root>
-          </div>
+          <PreferenceRow
+            id="automatic-error-reports"
+            title={t("report.automatic_errors")}
+            help={t("report.automatic_errors_help")}
+            preference={automaticErrorReports}
+          />
+        )}
+        {sessionPrompts && (
+          <PreferenceRow
+            id="error-session-prompts"
+            title={t("report.ask_sessions")}
+            help={t("report.ask_sessions_help")}
+            preference={sessionPrompts}
+          />
         )}
       </div>
       {!showCheck && actions.commandError && (
@@ -134,5 +134,36 @@ export function AboutSettingsContent({
         />
       )}
     </>
+  );
+}
+
+function PreferenceRow({
+  id,
+  title,
+  help,
+  preference,
+}: {
+  id: string;
+  title: string;
+  help: string;
+  preference: Preference;
+}) {
+  return (
+    <div className="settings-about-row">
+      <div className="min-w-0">
+        <div className="font-semibold" id={id}>
+          {title}
+        </div>
+        <p className="text-xs text-(--ui-content-muted)">{help}</p>
+      </div>
+      <Switch.Root
+        className="h-4 w-7 shrink-0 data-checked:bg-(--metask-state-complete)"
+        aria-labelledby={id}
+        checked={preference.enabled}
+        onCheckedChange={preference.set}
+      >
+        <Switch.Thumb className="size-3 data-checked:translate-x-3" />
+      </Switch.Root>
+    </div>
   );
 }

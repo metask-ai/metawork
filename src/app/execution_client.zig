@@ -1286,6 +1286,16 @@ fn performCallback(
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});
         },
+        .office_read => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
+                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            defer loan.giveBack();
+            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+            if (!request.args.valid()) return rpc.encodeOk(method, allocator, .{ .failed = .invalid_arguments });
+            const result = input.read_fn(input.context, allocator, request.args, &callback.cancelled);
+            defer if (result == .page) allocator.free(result.page);
+            return rpc.encodeOk(method, allocator, result);
+        },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
@@ -1443,7 +1453,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .image => if (value.effects.image) |image| image.transport else null,
         .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
-    } else null) orelse return rpc.encodeOk(method, allocator, .{ .failure = .Unexpected });
+    } else null) orelse return rpc.encodeOk(method, allocator, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
     // What one answer can carry, less room for the rest of it.
     const limit = owner.options.message_limits.response -| 64 * 1024;
     var capture: StreamCapture = .{ .allocator = allocator, .limit = limit };
@@ -1454,7 +1464,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     callback.watchHttp(&cancellation);
     defer callback.unwatchHttp();
     const wire = request.request;
-    const response = transport.perform(.{
+    const result = transport.performWithEvidence(.{
         .url = wire.url,
         .headers = wire.headers,
         .body = wire.body,
@@ -1462,16 +1472,18 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .require_identity_encoding = wire.require_identity_encoding,
         .stream = if (wire.streams) .{ .context = &capture, .receive_fn = StreamCapture.receive } else null,
         .connect_timeout_ms = wire.connect_timeout_ms,
+        .idle_timeout_ms = wire.idle_timeout_ms,
         .source = wire.source,
-    }, &cancellation, buffer) catch |err| {
+    }, &cancellation, buffer);
+    const response = result.outcome catch |err| {
         const failure: rpc.HttpFailure = switch (err) {
             inline else => |tag| @field(rpc.HttpFailure, @errorName(tag)),
         };
-        return rpc.encodeOk(method, allocator, .{ .failure = failure });
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = failure } });
     };
     if (capture.failed or capture.bytes.len >= limit and capture.received)
-        return rpc.encodeOk(method, allocator, .{ .failure = .ResponseTooLarge });
-    return rpc.encodeOk(method, allocator, .{ .response = .{
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = .ResponseTooLarge } });
+    return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .response = .{
         .status = response.status,
         .body = response.body,
         .stream = if (capture.received) .{
@@ -1479,7 +1491,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
             .content_length = capture.content_length,
             .bytes = capture.bytes,
         } else null,
-    } });
+    } } });
 }
 
 /// The installation capability the Session named by `handle` gave its Runs.
@@ -1802,6 +1814,7 @@ fn runtimeRestoreSessionRoute(context: ?*anyopaque, options: surface.SessionRest
         .session = wire_session,
         .checkpoint_limits = options.checkpoint_limits,
         .expectation = .{
+            .revoke_session_grants = options.expectation.revoke_session_grants,
             .logical_session_id = options.expectation.logical_session_id,
             .checkpoint_generation = options.expectation.checkpoint_generation,
             .last_run_id = options.expectation.last_run_id,
@@ -2528,6 +2541,7 @@ fn sessionPrepareRun(context: ?*anyopaque, input: surface.RunInput) Allocating!u
 
 /// A Run's effects that stay with the Host, by what Product prepared.
 const RunEffects = struct {
+    office: ?contract.read_office.Input = null,
     vision: ?contract.view_image.Input = null,
     image: ?surface.ImageGenerationRunInput,
     video: ?contract.VideoGenerationRunInput,
@@ -2550,6 +2564,7 @@ fn sessionPrepareRunWithTools(
     mcp: ?contract.McpInstallationInput,
     video: ?contract.VideoGenerationRunInput,
     vision: ?contract.view_image.Input,
+    office: ?contract.read_office.Input,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
@@ -2558,7 +2573,7 @@ fn sessionPrepareRunWithTools(
         defer owner.mutex.unlock(owner.io);
         remote.installation = installation;
     }
-    const has_effects = image != null or video != null or delivery != null or vision != null;
+    const has_effects = image != null or video != null or delivery != null or vision != null or office != null;
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
@@ -2576,12 +2591,13 @@ fn sessionPrepareRunWithTools(
         } else null,
         .video = if (video) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
         .delivery = delivery != null,
+        .office = office != null,
         .vision = if (vision) |v| .{ .target = v.target, .can_disable_reasoning = v.can_disable_reasoning } else null,
     });
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
-        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .video = video, .delivery = delivery } });
+        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .video = video, .delivery = delivery } });
     }
     return run_id;
 }
@@ -2836,6 +2852,13 @@ fn controlSubmitInput(context: ?*anyopaque, run_id: u64, generation: u64, input_
     return reply.answer.ok;
 }
 
+fn controlUpdatePermissionMode(context: ?*anyopaque, run_id: u64, generation: u64, target: control.PermissionMode) control.LivePermissionUpdate {
+    const remote = remoteOf(context);
+    var reply = call(remote.generation, .run_update_permission_mode, remote.handle, .{ .run_id = run_id, .generation = generation, .target = target }) orelse return .unavailable;
+    defer reply.deinit();
+    return reply.answer.ok;
+}
+
 fn controlInputObservation(context: ?*anyopaque, run_id: u64, generation: u64) ?control.InputObservation {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .run_input_observation, remote.handle, .{
@@ -2862,6 +2885,7 @@ const control_vtable: port.RunControl.VTable = .{
     .release = controlRelease,
     .submit_input = controlSubmitInput,
     .input_observation = controlInputObservation,
+    .update_permission_mode = controlUpdatePermissionMode,
     .request_termination = controlRequestTermination,
 };
 

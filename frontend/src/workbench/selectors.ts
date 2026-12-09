@@ -48,9 +48,11 @@ function permissionReviewInProgress(task: TaskNavigation): boolean {
   );
 }
 
-export function orderedDirectories(workspaces: readonly WorkspaceView[]) {
+export function orderedProjects(workspaces: readonly WorkspaceView[]) {
   return workspaces
-    .filter((workspace) => workspace.kind === "manual")
+    .filter(
+      (workspace) => workspace.kind === "manual" && workspace.projectEntry,
+    )
     .sort((left, right) => {
       const leftOrder = BigInt(left.recentOrder);
       const rightOrder = BigInt(right.recentOrder);
@@ -58,48 +60,17 @@ export function orderedDirectories(workspaces: readonly WorkspaceView[]) {
     });
 }
 
-export function orderedProjects(workspaces: readonly WorkspaceView[]) {
-  return orderedDirectories(workspaces).filter(
-    (workspace) => workspace.projectEntry,
-  );
-}
-
 export function orderedTasks<T extends TaskNavigation>(tasks: T[]): T[] {
-  const byRecent = (left: T, right: T) => {
-    const leftOrder = BigInt(left.recentOrder);
-    const rightOrder = BigInt(right.recentOrder);
-    if (rightOrder !== leftOrder) return rightOrder > leftOrder ? 1 : -1;
-    const leftId = BigInt(left.id);
-    const rightId = BigInt(right.id);
-    return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
-  };
-  const priority = (task: T) => {
-    if (
-      task.currentRunPhase === "waiting_ui" &&
-      !permissionReviewInProgress(task)
-    )
-      return 0;
-    const compact = activeCompact(task);
-    if (
-      task.currentRunPhase === "running" ||
-      task.currentRunPhase === "stopping" ||
-      permissionReviewInProgress(task) ||
-      compact?.phase === "compacting" ||
-      compact?.phase === "stopping" ||
-      task.activeOperation?.kind === "restore"
-    )
-      return 1;
-    if (task.currentRunPhase === "queued" || compact?.phase === "queued")
-      return 2;
-    return 3;
-  };
-
   return tasks
     .filter((task) => !task.archived)
-    .sort(
-      (left, right) =>
-        priority(left) - priority(right) || byRecent(left, right),
-    );
+    .sort((left, right) => {
+      const leftOrder = BigInt(left.recentOrder);
+      const rightOrder = BigInt(right.recentOrder);
+      if (rightOrder !== leftOrder) return rightOrder > leftOrder ? 1 : -1;
+      const leftId = BigInt(left.id);
+      const rightId = BigInt(right.id);
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+    });
 }
 
 export type TaskDisplayState =

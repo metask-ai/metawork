@@ -307,6 +307,7 @@ pub fn review(
         .messages = &messages,
         .max_output_tokens = max_output_tokens,
         .connect_timeout_ms = connect_timeout_ms,
+        .idle_timeout_ms = timeout_ms,
     }, cancellation);
     watchdog.finished.store(true, .release);
     thread.join();

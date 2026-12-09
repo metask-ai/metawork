@@ -45,6 +45,17 @@ export async function runNodeTests(root = repositoryRoot) {
 }
 
 export async function runNativeTests(root, bundle) {
+  await runChild(
+    "zig",
+    [
+      "build",
+      "test-distribution-updates",
+      `-Dtarget=${bundle.target}`,
+      "-Ddistribution=true",
+      "-Dautomatic-update-check=true",
+    ],
+    { cwd: root, label: "Distribution update checks", timeoutMs: null },
+  );
   const ripgrep = path.join(
     bundle.root,
     bundle.manifest.runtime_assets[0].path,

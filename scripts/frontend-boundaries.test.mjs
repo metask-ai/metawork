@@ -345,7 +345,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
 
   assert.match(
     shell,
-    /className="app-columns" inert=\{overlay \? true : undefined\}/,
+    /className="app-columns"\s+inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     css,

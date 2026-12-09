@@ -952,6 +952,10 @@ export const runCauses = [
   "invalid_skill_arguments",
   "skill_policy_violation",
   "skill_unavailable",
+  "conversation_too_large",
+  "checkpoint_item_too_large",
+  "admission_budget_unknown",
+  "max_turns",
   "resource_limit",
 ] as const;
 export type RunCause = (typeof runCauses)[number];
@@ -989,6 +993,7 @@ export const runGuidances = [
   "review_changes",
   "review_permissions",
   "review_image_input",
+  "compact_conversation",
   "none",
 ] as const;
 export const runProviderReasons = [
@@ -999,6 +1004,7 @@ export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
   offerInputPreparation: boolean;
+  retryUnsent?: true;
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1263,6 +1269,7 @@ export type PendingUi = {
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
     | null;
+  previousPolicy?: true;
   availableChoices: PermissionChoice[];
   policyGeneration: string;
   canonicalArgumentsDigest: string;
@@ -1300,6 +1307,7 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | null;
+  reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
   runId: string;
@@ -1362,7 +1370,7 @@ export type TaskApprovalChange = {
 export type TaskApprovalResult = TaskApprovalResultWire &
   (
     | {
-        outcome: "completed";
+        outcome: "verifying" | "completed";
         reason: null;
       }
     | {
@@ -1419,6 +1427,7 @@ export const sendInputReasons = [
   "schedule_failed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
+export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
   taskId: string;
@@ -1430,6 +1439,7 @@ export type SendInputResult = {
   | {
       outcome: "rejected";
       reason: SendInputReason;
+      inputSize?: InputSizeLimit;
     }
 );
 export type InputSubmission = {
@@ -1440,6 +1450,7 @@ export type InputSubmission = {
   afterOutputCount: number;
 };
 export type WaitingInputView = {
+  inputSize?: InputSizeLimit;
   submission: InputSubmission;
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
@@ -1499,6 +1510,7 @@ export type TaskView = {
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
   compactBlocker: TaskActionBlocker | null;
+  checkpointLimitAtRun?: string | null;
   inputReady: boolean;
   inputAcceptance: {
     available: boolean;
@@ -1952,11 +1964,21 @@ export type SkillReadScope = Extract<
   { kind: "project" | "personal" }
 >;
 export type SkillReader = "composer" | "management";
-export type SkillScopeView = {
-  catalog: SkillCatalogView;
-  sourceDiscovery: SkillSourceDiscovery;
-  management: SkillManagementView | null;
-};
+// The Host alone decides whether a scope is readable now. An unavailable
+// scope is an answer, not a failure; the reader version changes when it is.
+export type SkillScopeView =
+  | {
+      available: true;
+      catalog: SkillCatalogView;
+      sourceDiscovery: SkillSourceDiscovery;
+      management: SkillManagementView | null;
+    }
+  | {
+      available: false;
+      catalog: null;
+      sourceDiscovery: null;
+      management: null;
+    };
 export type SkillManagementSummary = Pick<
   SkillManagementView,
   "availability" | "enablementAvailability" | "importOperation"

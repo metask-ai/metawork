@@ -33,7 +33,7 @@ import {
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
 import { ModelSelector, type ModelSelectorOption } from "./ModelSelector.tsx";
-import { SlashMenu } from "./SlashMenu.tsx";
+import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -373,9 +373,7 @@ export function ComposerFooter({
   const draftWithinLimits = composerDraftWithinLimits(draft);
   const sendEnabled =
     canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
-  const hasDraft =
-    (draft.kind === "multimodal" && draft.attachments.length > 0) ||
-    composerDraftHasContent(draft);
+  const hasDraft = composerDraftHasContent(draft);
   const submitPrimary = () => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
@@ -553,7 +551,19 @@ export function ComposerFooter({
     );
     const next =
       current < 0 ? 0 : (current + direction + enabled.length) % enabled.length;
-    setActiveCandidateKey(enabled[next]?.key ?? null);
+    const key = enabled[next].key;
+    setActiveCandidateKey(key);
+
+    const option = textareaRef.current?.ownerDocument.getElementById(
+      slashOptionId(key),
+    );
+    const menu = option?.closest<HTMLElement>(".slash-menu");
+    if (!option || !menu) return;
+    const bounds = option.getBoundingClientRect();
+    const top = menu.getBoundingClientRect().top + menu.clientTop;
+    const bottom = top + menu.clientHeight;
+    if (bounds.top < top) menu.scrollTop += bounds.top - top;
+    else if (bounds.bottom > bottom) menu.scrollTop += bounds.bottom - bottom;
   }
 
   function navigateInputHistory(direction: -1 | 1): boolean {
@@ -934,7 +944,7 @@ export function ComposerFooter({
               aria-controls={menuOpen ? "composer-slash-menu" : undefined}
               aria-activedescendant={
                 menuOpen && activeCandidate
-                  ? `slash-option-${activeCandidate.key.replaceAll(":", "-")}`
+                  ? slashOptionId(activeCandidate.key)
                   : undefined
               }
               placeholder={

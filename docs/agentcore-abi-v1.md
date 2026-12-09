@@ -8,7 +8,9 @@ MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/z
 
 MetaWork 接受 ABI v1 revision 31。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。Host 使用的 surface 包括 `SessionCreateConfigV1.persist_transcript`、`saved_session_id`、Run 与 Compact 结果的 `transcript_outcome_code` 和 `transcript` 表的 `read_messages`；`transcript` 表的其余入口不属于 MetaWork 的产品消费。
 
-执行进程使用应用数据目录下的专用 `agentcore/` 作为 `METACODES_HOME`。Host 在每次启动该子进程前原子写入只有说明注释的 `models.toml`，使上下文窗口只取 Host 声明和协议默认值。目录或文件准备失败时终止本次启动。
+执行进程创建 Runtime 时，通过 `RuntimeConfigV1.settings` 将 `RuntimeSettingsV1.state_dir` 设为应用数据目录下 `agentcore/` 的绝对路径。Core 在此读取 `models.toml` 并保存 Session 的工具输出 artifact。历史 artifact 保留在原目录，恢复旧 Task 时，对这些文件的引用可能无法读取。
+
+`workspace_home` 仍指向用户主目录。执行进程及其工具子进程按父进程环境继承 `METACODES_HOME`（包括未设置的情况）。Host 在每次启动执行进程前原子写入只有说明注释的 `models.toml`，使上下文窗口只取 Host 声明和协议默认值。目录或文件准备失败时终止本次启动。
 
 ### 1.1 官方发布来源与手动更新
 

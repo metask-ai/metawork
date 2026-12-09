@@ -316,6 +316,19 @@ pub const SavedSessionState = struct {
 };
 
 pub const SessionOpenOptions = struct {
+    pub const DurableBudget = struct {
+        hard_bytes: u64,
+        soft_bytes: u64,
+        input_cap_bytes: u64,
+        provider_request_cap_bytes: u64,
+        provider_result_cap_bytes: u64,
+        tool_result_cap_bytes: u64,
+        mcp_result_cap_bytes: u64,
+        audit_reserve_bytes: u64,
+        terminal_reserve_bytes: u64,
+    };
+
+    durable_budget: ?DurableBudget = null,
     /// Which Task this Session belongs to, and at which binding epoch.
     ///
     /// Product's own identity for the Session, given once at creation and

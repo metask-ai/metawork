@@ -1118,7 +1118,23 @@ export function decodeSkillScope(
   scope: SkillReadScope,
   reader: SkillReader,
 ): SkillScopeView {
-  const item = object(value, "$", ["catalog", "sourceDiscovery", "management"]);
+  const item = object(value, "$", [
+    "available",
+    "catalog",
+    "sourceDiscovery",
+    "management",
+  ]);
+  if (!booleanValue(item.available, "$.available")) {
+    for (const field of ["catalog", "sourceDiscovery", "management"] as const)
+      if (item[field] !== null)
+        fail(`$.${field}`, "an unavailable scope carries no view");
+    return {
+      available: false,
+      catalog: null,
+      sourceDiscovery: null,
+      management: null,
+    };
+  }
   const management =
     reader === "management"
       ? decodeSkillManagement(item.management, "$.management")
@@ -1135,6 +1151,7 @@ export function decodeSkillScope(
   )
     fail("$.management.assets", "asset belongs to another scope");
   return {
+    available: true,
     catalog: decodeSkillCatalog(item.catalog, "$.catalog"),
     sourceDiscovery: decodeSkillSourceDiscovery(
       item.sourceDiscovery,
@@ -2838,9 +2855,27 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "guidance",
           "reason",
           "offerInputPreparation",
+          ...(Object.hasOwn(
+            record(terminalItem.feedback, feedbackPath),
+            "retryUnsent",
+          )
+            ? ["retryUnsent"]
+            : []),
         ]);
+        if (
+          Object.hasOwn(feedback, "retryUnsent") &&
+          (feedback.retryUnsent !== true ||
+            terminalItem.outcome !== "failed" ||
+            !["admission_budget_unknown", "conversation_too_large"].includes(
+              String(terminalItem.cause),
+            ))
+        )
+          fail(feedbackPath, "Retry requires a budget-refused input");
         const result = {
           feedback: {
+            ...(feedback.retryUnsent === true
+              ? { retryUnsent: true as const }
+              : {}),
             guidance: enumValue(
               feedback.guidance,
               feedbackPath + ".guidance",
@@ -2877,6 +2912,19 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           ),
         };
         const { guidance, reason } = result.feedback;
+        const conversationLimit =
+          (result.cause === "conversation_too_large" &&
+            (result.outcome === "failed" || result.outcome === "stopped")) ||
+          (result.cause === "admission_budget_unknown" &&
+            result.outcome === "failed");
+        if (
+          (guidance === "compact_conversation") !== conversationLimit ||
+          (conversationLimit && result.feedback.offerInputPreparation)
+        )
+          fail(
+            feedbackPath,
+            "Conversation budget guidance must match the terminal outcome",
+          );
         if (
           reason !== null &&
           (result.outcome !== "failed" ||
@@ -3938,6 +3986,9 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   const hasAnchor = Object.hasOwn(record(value, path), "afterOutputCount");
   const item = object(value, path, [
     ...(hasAnchor ? ["afterOutputCount"] : []),
+    ...(Object.hasOwn(record(value, path), "reviewAuthority")
+      ? ["reviewAuthority"]
+      : []),
     "requestId",
     "runId",
     "order",
@@ -3969,6 +4020,32 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "user",
     "reviewer",
   ] as const);
+  let reviewAuthority: UiRecord["reviewAuthority"];
+  if ("reviewAuthority" in item) {
+    const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
+      "approvalRevision",
+      "policyGeneration",
+    ]);
+    reviewAuthority = {
+      approvalRevision: positiveWireId(
+        authority.approvalRevision,
+        path + ".reviewAuthority.approvalRevision",
+      ),
+      policyGeneration: positiveWireId(
+        authority.policyGeneration,
+        path + ".reviewAuthority.policyGeneration",
+      ),
+    };
+    if (
+      answeredBy !== "reviewer" ||
+      (permission &&
+        permission.policyGeneration !== reviewAuthority.policyGeneration)
+    )
+      fail(
+        path,
+        "review authority must match the reviewer and request generation",
+      );
+  }
   const reviewReason =
     item.reviewReason === null
       ? null
@@ -4009,6 +4086,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
     permission,
@@ -4081,6 +4159,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "args",
       "presentation",
       "availableChoices",
+      ...(Object.hasOwn(value, "previousPolicy") ? ["previousPolicy"] : []),
       "policyGeneration",
       "canonicalArgumentsDigest",
       "candidate",
@@ -4090,6 +4169,17 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    if (
+      "previousPolicy" in item &&
+      (item.previousPolicy !== true ||
+        availableChoices.some(
+          (choice) => choice === "allow_session" || choice === "deny_session",
+        ))
+    )
+      fail(
+        path,
+        "a request from the previous policy only accepts one-time choices",
+      );
     if (availableChoices.length === 0)
       fail(
         `${path}.availableChoices`,
@@ -4168,6 +4258,9 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       toolBinding: nonEmptyString(item.toolBinding, `${path}.toolBinding`),
       args: stringValue(item.args, `${path}.args`),
       availableChoices,
+      ...(item.previousPolicy === true
+        ? { previousPolicy: true as const }
+        : {}),
       policyGeneration: positiveWireId(
         item.policyGeneration,
         `${path}.policyGeneration`,
@@ -4224,7 +4317,7 @@ function decodeTaskApprovalResult(
 ): TaskApprovalResult {
   const item = decodeTaskApprovalResultWire(value, path);
   const { revision, outcome, reason } = item;
-  if (outcome === "completed") {
+  if (outcome === "completed" || outcome === "verifying") {
     if (reason !== null) fail(`${path}.reason`, "expected null");
     return { revision, outcome, reason: null };
   }
@@ -4255,6 +4348,9 @@ function decodeTask(
     "inputReady",
     "signal",
     "compactBlocker",
+    ...(Object.hasOwn(record(value, path), "checkpointLimitAtRun")
+      ? ["checkpointLimitAtRun"]
+      : []),
     "inputAcceptance",
     "inputSubmissions",
     "id",
@@ -4446,7 +4542,8 @@ function decodeTask(
   )
     fail(path, "approval intent must reference the current or next revision");
   if (
-    approvalResult?.outcome === "completed" &&
+    (approvalResult?.outcome === "completed" ||
+      approvalResult?.outcome === "verifying") &&
     approvalResult.revision !== approvalRevision
   )
     fail(path, "completed approval result must match the committed revision");
@@ -4500,16 +4597,6 @@ function decodeTask(
     (approvalMode !== "auto_review" && permissionReviewState !== "idle")
   )
     fail(path, "approval mode must match session execution facts");
-  if (
-    runs.some(
-      (run) =>
-        run.terminal === null && run.permissionProfile !== permissionProfile,
-    )
-  )
-    fail(
-      path,
-      "active Run permission provenance must match the current Task profile",
-    );
   const context = decodeConversationContext(item.context, `${path}.context`);
   const compacts = arrayValue(item.compacts, `${path}.compacts`, decodeCompact);
   const lifecycle = enumValue(
@@ -4681,6 +4768,7 @@ function decodeTask(
         "input",
         "state",
         "reason",
+        ...(Object.hasOwn(record(raw, p), "inputSize") ? ["inputSize"] : []),
         ...(record(raw, p).reason === "session_close_failed"
           ? ["blockingTaskId"]
           : []),
@@ -4709,6 +4797,11 @@ function decodeTask(
         fail(p, "Retry requires a failed input");
       return {
         ...decodeSessionBlocker(entry, reason, p),
+        ...decodeInputSize(
+          entry,
+          p,
+          state === "failed" && reason === "combined_input_too_large",
+        ),
         ...(entry.retryAvailable === true
           ? { retryAvailable: true as const }
           : {}),
@@ -4780,8 +4873,11 @@ function decodeTask(
       fail(path, "UI history must reference a projected Run");
     if (
       record.answeredBy === "reviewer" &&
-      (manifest.find((run) => run.id === record.runId)?.permissionProfile !==
-        "approval_required" ||
+      ((record.reviewAuthority
+        ? BigInt(record.reviewAuthority.approvalRevision) >
+          BigInt(approvalRevision)
+        : manifest.find((run) => run.id === record.runId)?.permissionProfile !==
+          "approval_required") ||
         manifest.find((run) => run.id === record.runId)
           ?.permissionInteraction !== "interactive")
     )
@@ -4864,6 +4960,17 @@ function decodeTask(
         : positiveWireId(item.projectId, `${path}.projectId`),
     workspaceId: positiveWireId(item.workspaceId, `${path}.workspaceId`),
     signal: nullableEnum(item.signal, `${path}.signal`, taskNavigationSignals),
+    ...(Object.hasOwn(item, "checkpointLimitAtRun")
+      ? {
+          checkpointLimitAtRun:
+            item.checkpointLimitAtRun === null
+              ? null
+              : decimalString(
+                  item.checkpointLimitAtRun,
+                  path + ".checkpointLimitAtRun",
+                ),
+        }
+      : {}),
     compactBlocker: nullableEnum(
       item.compactBlocker,
       `${path}.compactBlocker`,
@@ -8803,6 +8910,27 @@ function decodeInputSubmission(value: unknown, path: string): InputSubmission {
     afterOutputCount,
   };
 }
+function decodeInputSize(
+  item: Record<string, unknown>,
+  path: string,
+  rejected: boolean,
+) {
+  if (!Object.hasOwn(item, "inputSize")) return {};
+  if (!rejected) fail(path, "Unexpected input size");
+  const size = object(item.inputSize, path + ".inputSize", [
+    "measured",
+    "limit",
+  ]);
+  const measured = positiveU64WireId(
+    size.measured,
+    path + ".inputSize.measured",
+  );
+  const limit = positiveU64WireId(size.limit, path + ".inputSize.limit");
+  if (BigInt(measured) <= BigInt(limit))
+    fail(path, "Input must exceed its limit");
+  return { inputSize: { measured, limit } };
+}
+
 export function decodeSendInputResult(
   value: unknown,
   expectedTaskId: string,
@@ -8814,6 +8942,7 @@ export function decodeSendInputResult(
     "operationId",
     "outcome",
     "reason",
+    ...(Object.hasOwn(record(value, path), "inputSize") ? ["inputSize"] : []),
   ]);
   const taskId = positiveU64WireId(item.taskId, `${path}.taskId`);
   const operationId = inputOperationId(item.operationId, `${path}.operationId`);
@@ -8826,8 +8955,14 @@ export function decodeSendInputResult(
     "accepted",
     "rejected",
   ] as const);
+  const size = decodeInputSize(
+    item,
+    path,
+    outcome === "rejected" && item.reason === "combined_input_too_large",
+  );
   if (outcome === "rejected")
     return {
+      ...size,
       taskId,
       operationId,
       outcome,

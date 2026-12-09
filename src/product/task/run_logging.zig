@@ -43,6 +43,7 @@ pub fn classify(run: *const state.RunRecord, facts: state.ProductTerminalFacts, 
         .tool_failure, .timeout => .unknown,
         // Core configuration budgets (including checkpoints and catalogs).
         .resource_limit => .internal,
+        .conversation_too_large, .checkpoint_item_too_large, .admission_budget_unknown, .max_turns => .unknown,
     };
     const normal = switch (facts.outcome) {
         .interrupted => reason == .task_close or reason == .app_shutdown,
@@ -85,6 +86,21 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
         .output_tokens = run.usage.output_tokens,
         .cache_read_tokens = run.usage.cache_read_input_tokens,
     });
+    if (source == .live and run.observed_budget != null and (run.budget_status == .checkpoint_budget_required or run.budget_stop == .checkpoint_budget_exhausted or run.budget_stop == .checkpoint_resource_limit)) {
+        const outcome: enum { budget_required, budget_exhausted, resource_limit } = if (run.budget_status == .checkpoint_budget_required) .budget_required else if (run.budget_stop == .checkpoint_budget_exhausted) .budget_exhausted else .resource_limit;
+        sink.record(.info, .@"run.budget_limit", .{
+            .task_id = task.durable.id,
+            .run_id = run.id,
+            .stage = if (run.budget_status == .checkpoint_budget_required) @as(enum { admission, execution }, .admission) else .execution,
+            .status = run.budget_status,
+            .stop_reason = run.budget_stop,
+            .cause = facts.cause,
+            .checkpoint_outcome = outcome,
+            .host_input_bytes = run.host_input_bytes,
+            .durable_usage_bytes = if (run.observed_budget) |obs| @as(?u64, obs.durable_usage_bytes) else null,
+            .required_checkpoint_bytes = if (run.observed_budget) |obs| @as(?u64, obs.required_checkpoint_bytes) else null,
+        });
+    }
     const value = model orelse return;
     const detail = value.detail.view();
     sink.record(classification.level, .@"run.finished_model_error", .{

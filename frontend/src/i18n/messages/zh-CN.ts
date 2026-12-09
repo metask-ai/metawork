@@ -367,7 +367,7 @@ export const zhCN: Record<MessageId, string> = {
   "report.description_label": "描述",
   "report.description_placeholder": "遇到了什么问题，或者希望有什么改进？",
   "report.description_optional": "补充说明（可选）",
-  "report.attach_session": "附上本次任务的会话",
+  "report.attach_session": "附上任务「{title}」的会话",
   "report.preparing": "正在准备…",
   "report.preview": "预览",
   "report.send": "发送",
@@ -397,6 +397,19 @@ export const zhCN: Record<MessageId, string> = {
   "report.automatic_errors": "自动上报运行错误",
   "report.automatic_errors_help":
     "Run 出错时发送错误类型、错误码、HTTP 状态和请求 ID，以及版本和系统信息。不发送错误消息原文和对话内容。",
+  "report.attach_crash_session": "附上崩溃时正在运行的任务「{title}」的会话",
+  "report.attach_recent_session": "附上一个任务的会话",
+  "report.no_session": "不附会话",
+  "report.session_task": "任务 {id}",
+  "report.session_prompt.title":
+    "要不要把这次任务的会话也发给我们，帮助改进产品？",
+  "report.session_prompt.message": "上传前会先让你预览内容，并再次确认。",
+  "report.session_prompt.attach": "附上会话发送",
+  "report.session_prompt.dismiss": "不用了",
+  "report.session_prompt.never": "不再提示",
+  "report.ask_sessions": "出错后询问是否附上会话",
+  "report.ask_sessions_help":
+    "Run 因模型错误结束时，询问是否把这个任务的会话也发给我们。每个任务最多询问一次。",
   "about.developer": "开发者",
   "about.developer_name": "Metask",
   "about.version": "版本",
@@ -442,6 +455,7 @@ export const zhCN: Record<MessageId, string> = {
   "updates.phase.admission": "开始请求",
   "updates.phase.resolve": "查找服务器",
   "updates.phase.connect": "建立连接",
+  "updates.phase.tls": "TLS 握手",
   "updates.phase.send": "发送请求",
   "updates.phase.head": "等待响应",
   "updates.phase.body": "读取响应",
@@ -598,7 +612,11 @@ export const zhCN: Record<MessageId, string> = {
   "plugins.search": "搜索插件",
   "plugins.add": "添加",
   "skills.title": "技能",
-  "skills.builtin": "内置",
+  "skills.source_filter": "技能来源",
+  "skills.source.system": "系统",
+  "skills.source.personal": "个人",
+  "skills.system_empty_title": "暂无系统技能",
+  "skills.system_empty_body": "系统提供的技能将在这里显示。",
   "mcp.title": "连接器",
   "mcp.subtitle": "连接外部工具，并选择新任务可以使用的能力。",
   "mcp.clear_search": "清除搜索",
@@ -848,15 +866,25 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.confirm.delete.body":
     "这会移除配置，新任务不再使用该服务。现有任务继续使用当前连接，并遵守工具授权。",
   "mcp.confirm.delete.action": "删除连接器",
-  "skills.subtitle": "管理个人或工作目录的技能。",
+  "skills.subtitle": "让常用的工作方法随时可用。",
   "skills.import": "导入技能",
   "skills.import.action": "导入",
   "skills.import_first": "导入第一个技能",
+  "skills.installed": "\u5df2\u5b89\u88c5",
+  "skills.remove": "\u79fb\u9664\u6280\u80fd",
+  "skills.use_in_chat": "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528",
+  "skills.use_failed.skill_unavailable":
+    "暂时无法使用这个技能，请刷新目录后重试。",
+  "skills.use_failed.draft_too_large":
+    "新对话草稿过长，无法再带入这个技能。请缩短草稿后重试。",
+  "skills.use_failed.connection_unavailable": "当前未连接，请稍后重试。",
   "skills.install": "安装",
   "skills.reimport": "重新导入",
   "skills.export": "导出",
   "skills.uninstall": "卸载",
   "skills.read_failed": "读取 Skill 失败。",
+  "skills.read_error.capacity": "当前没有足够的处理容量，请稍后重试。",
+  "skills.read_error.generic": "出现意外问题，请重试。",
   "skills.retry": "重试",
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",
@@ -1129,8 +1157,9 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.continuation_cancelled": "已取消后续处理。",
   "mutation.reason.approval_mode_change":
     "审批模式切换已停止本次运行，消息已保留，可重新发送。",
+  "input.size_limit": "本轮输入为 {measured} 字节，上限为 {limit} 字节。",
   "mutation.reason.combined_input_too_large":
-    "多条消息合并后超过单轮输入容量，请拆分发送。",
+    "本轮输入过大，请缩短内容或拆分发送。",
   "mutation.reason.edit_and_rerun":
     "编辑较早的消息后，这条消息已不在对话里，内容已保留，可重新发送。",
   "mutation.reason.rewind_compacted":
@@ -1147,7 +1176,7 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.invalid_input": "消息内容无效，请检查后重新发送。",
   "mutation.reason.resource_limit": "本轮追加输入已达上限，消息未发送。",
   "mutation.reason.checkpoint_budget_required":
-    "本轮上下文容量不足，消息未发送。",
+    "追加消息未发送。无法区分是本轮输入过大还是对话余量不足。",
   "mutation.reason.unsupported_input": "本轮不支持这种补充输入，草稿已保留。",
   "mutation.reason.admission_failed": "当前无法发送，草稿已保留。",
   "run.started": "工作已开始。",
@@ -1187,6 +1216,11 @@ export const zhCN: Record<MessageId, string> = {
   "attachment.selected": "已选择的附件",
   "attachment.remove": "移除 {name}",
   "attachment.open": "预览 {name}",
+  "image_view.controls": "图片工具",
+  "image_view.zoom_out": "缩小",
+  "image_view.zoom_in": "放大",
+  "image_view.actual_size": "原始尺寸（1:1）",
+  "image_view.fit": "适应窗口",
   "attachment.close_preview": "关闭图片预览",
   "attachment.type.image": "图片",
   "attachment.type.file": "文件",
@@ -1809,7 +1843,8 @@ export const zhCN: Record<MessageId, string> = {
   "permission.task.help": "显示此会话当前采用的审批模式；可在输入区切换。",
   "permission.task.full_access.help":
     "此会话采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
-  "permission.change.stop_help": "将先停止当前运行，再切换；不会自动重启运行。",
+  "approval.previous_policy": "这项请求按切换前的规则处理。",
+  "permission.change.live_help": "立即生效，正在进行的操作会继续完成。",
   "permission.change.pending": "正在切换审批模式…",
   "permission.change.recovering": "切换未完成，正在恢复原会话…",
   "permission.change.sync_required": "暂时无法确认切换结果，请刷新状态。",
@@ -1962,6 +1997,18 @@ export const zhCN: Record<MessageId, string> = {
   "cause.invalid_skill_arguments": "此技能无法使用这条消息",
   "cause.skill_policy_violation": "技能未开始执行：当前任务不允许使用",
   "cause.skill_unavailable": "技能未开始执行：当前执行环境不支持该技能",
+  "cause.conversation_too_large": "对话内容太大",
+  "cause.checkpoint_item_too_large":
+    "本轮单项内容超过限制，可能来自技能展开或单次结果",
+  "cause.admission_budget_unknown":
+    "消息未发送。无法确定是本轮输入过大，还是对话剩余空间不足",
+  "cause.max_turns": "达到本轮轮数上限",
+  "run.guidance.compact_conversation":
+    "压缩对话后可继续。如果最近消息仍放不下，可以新建任务。",
+  "run.save_limit": "本次对话超过保存上限，未保存。最近恢复点在第 {run} 轮。",
+  "run.save_limit_no_point":
+    "本次对话超过保存上限，未保存。目前没有可恢复的位置。",
+  "run.compact_conversation": "压缩对话",
   "cause.resource_limit": "任务运行资源已达上限",
   "cause.permission_required": "缺少所需权限，本轮无法继续",
   "account.options_updated":
@@ -2017,7 +2064,7 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.skill_not_found": "所选技能已不在当前任务目录中。",
   "mutation.reason.skill_unavailable": "所选技能已在当前任务中禁用。",
   "mutation.reason.invalid_skill_arguments": "请检查消息内容或更换技能后重试。",
-  "mutation.reason.missing_instruction": "请说明希望 Agent 如何处理所附文本。",
+  "mutation.reason.missing_instruction": "消息文字为空。",
   "mutation.reason.unsupported_attachment": "附件已不可用或无效。",
   "mutation.reason.capacity_reached":
     "MetaWork 当前容量已满，请结束部分工作后重试。",

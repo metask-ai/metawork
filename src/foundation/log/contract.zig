@@ -73,6 +73,8 @@ pub const Event = enum {
     @"task.event_rejection",
     @"control.late_terminal_event",
     @"run.finished",
+    @"run.budget_limit",
+    @"task.checkpoint_limit",
     @"run.finished_model_error",
     @"permission.review_finished",
     @"permission.answered",
@@ -87,6 +89,9 @@ pub const Event = enum {
     @"app.launch_result",
     @"app.instance_switch",
     @"app.tray_command",
+    @"app.webview_process_gone",
+    @"app.webview_recovery_dialog",
+    @"app.webview_manual_reload",
     @"app.window_created",
     @"app.window_closed",
     @"execution.catalog_release_failed",
@@ -501,7 +506,7 @@ pub fn httpFailureOrigin(cause: http.Cause, phase: http.Phase) ?Origin {
     return switch (cause) {
         .dns_failed, .connect_failed, .tls_failed => .environment,
         .deadline_exceeded => switch (phase) {
-            .resolve, .connect => .environment,
+            .resolve, .connect, .tls => .environment,
             .admission, .send, .head, .body, .complete => .unknown,
         },
         .invalid_response => .external_service,

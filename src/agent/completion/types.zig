@@ -44,6 +44,7 @@ pub const Request = struct {
     disable_reasoning: bool = false,
     /// DNS, TCP and TLS budget; each consumer provides its own bound.
     connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
 };
 
 pub const Usage = struct {

@@ -48,7 +48,8 @@ pub const ArchiveTool = struct {
     }
 };
 // Eight encoded previews plus the user text fit the official prompt ceiling.
-pub const max_image_preview_bytes: usize = 1_400_000;
+pub const max_image_preview_bytes: usize = 560_000;
+pub const max_image_preview_side: u32 = 2000;
 pub const max_image_preview_pixels: usize = 2_100_000;
 // One chip-sized derivative per staged image, so a thumbnail never reads an
 // original or holds a preview slot. 256 px on the longest side is what a
@@ -118,7 +119,7 @@ pub fn originalExtension(format: Format) []const u8 {
     };
 }
 /// How a sent file is to be read, after where it is.
-const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
+const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX and PPTX use ReadOffice with file_path and follow nextCursor; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
 pub const BorrowedPart = union(enum) {
     image: struct { id: u64, format: Format, bytes: []const u8, reference: []const u8 },
     text: struct { id: u64, bytes: []const u8 },

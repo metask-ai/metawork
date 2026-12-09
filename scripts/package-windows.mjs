@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -8,6 +7,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  renameSync,
 } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -52,12 +52,12 @@ const windowsArchitecturePolicies = Object.freeze({
   x64: Object.freeze({
     targetId: "x86_64-windows-msvc",
     peMachine: 0x8664,
-    innoArchitecture: "x64compatible",
+    sdkArchitecture: "x86_64",
   }),
   arm64: Object.freeze({
     targetId: "aarch64-windows-msvc",
     peMachine: 0xaa64,
-    innoArchitecture: "arm64",
+    sdkArchitecture: "aarch64",
   }),
 });
 
@@ -82,7 +82,7 @@ export function windowsDistributionForArchitecture(
       "package",
       installerArtifactName,
     ),
-    innoArchitecture: policy.innoArchitecture,
+    sdkInstallerName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-setup.exe`,
     peMachine: policy.peMachine,
     releaseBuildPath: path.join(
       root,
@@ -137,33 +137,6 @@ export function parseWindowsPackageArguments(arguments_) {
   return Object.freeze({ architecture, signing });
 }
 
-export function windowsFileVersion(version) {
-  const match = version.match(/^(\d+)\.(\d+)\.(\d+)/u);
-  if (!match) throw new Error("Windows file version requires semver metadata");
-  const components = match.slice(1).map(Number);
-  if (components.some((component) => component > 65_535)) {
-    throw new Error("Windows file version components must not exceed 65535");
-  }
-  return `${components.join(".")}.0`;
-}
-
-/**
- * Every value the installer script requires of its package driver. The script
- * refuses to compile without each of them, so they are built in one place that
- * a test can hold against the script's own `#ifndef` list.
- */
-export function windowsInstallerDefinitions(packageManifest, distribution) {
-  return [
-    `AppVersion=${packageManifest.metadata.version}`,
-    `AppDisplayName=${packageManifest.metadata.displayName}`,
-    `AppBundleId=${packageManifest.identity.bundleId}`,
-    `AppExecutableName=${packageManifest.identity.executableName}`,
-    `AppFileVersion=${windowsFileVersion(packageManifest.metadata.version)}`,
-    `AppArchitecture=${distribution.innoArchitecture}`,
-    `RuntimeStage=${distribution.runtimeStagePath}`,
-  ];
-}
-
 function uniquePaths(paths) {
   const seen = new Set();
   return paths.filter((candidate) => {
@@ -173,94 +146,6 @@ function uniquePaths(paths) {
     seen.add(key);
     return true;
   });
-}
-
-// packaging/windows/metawork.iss names this language file, and
-// `compiler:` resolves inside the compiler's own directory, so the
-// installer script can only be compiled by a family that ships it.
-const innoSetupRequiredLanguageFile =
-  "compiler:Languages\\ChineseSimplified.isl";
-
-export function innoSetupCompilerCandidates(environment = process.env) {
-  const explicit = environment.METAWORK_INNO_SETUP_COMPILER;
-  if (explicit && !path.isAbsolute(explicit)) {
-    throw new Error("METAWORK_INNO_SETUP_COMPILER must be an absolute path");
-  }
-  const installed = [];
-  for (const root of [
-    environment.LOCALAPPDATA && path.join(environment.LOCALAPPDATA, "Programs"),
-    environment.ProgramFiles,
-    environment["ProgramFiles(x86)"],
-  ]) {
-    if (!root) continue;
-    installed.push(path.join(root, "Inno Setup 7", "ISCC.exe"));
-  }
-  const fromPath = (environment.Path ?? environment.PATH ?? "")
-    .split(path.delimiter)
-    .filter(Boolean)
-    .map((entry) => path.join(entry, "ISCC.exe"));
-  return uniquePaths([explicit, ...installed, ...fromPath]);
-}
-
-export function parseInnoSetupRegistryInstallLocation(output) {
-  return output.match(/^\s*InstallLocation\s+REG_\w+\s+(.+?)\s*$/imu)?.[1];
-}
-
-export function innoSetupRegistryCompilerCandidates(
-  environment = process.env,
-  query = spawnSync,
-) {
-  if (!environment.SystemRoot) return [];
-  const registry = path.join(environment.SystemRoot, "System32", "reg.exe");
-  const keys = [];
-  for (const hive of ["HKCU", "HKLM"]) {
-    keys.push(
-      `${hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Inno Setup 7_is1`,
-    );
-    if (hive === "HKLM") {
-      keys.push(
-        `${hive}\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Inno Setup 7_is1`,
-      );
-    }
-  }
-  const candidates = [];
-  for (const key of keys) {
-    const result = query(registry, ["query", key, "/v", "InstallLocation"], {
-      encoding: "utf8",
-      stdio: "pipe",
-      windowsHide: true,
-    });
-    if (result.error || result.status !== 0) continue;
-    const installLocation = parseInnoSetupRegistryInstallLocation(
-      `${result.stdout ?? ""}${result.stderr ?? ""}`,
-    );
-    if (installLocation)
-      candidates.push(path.join(installLocation, "ISCC.exe"));
-  }
-  return uniquePaths(candidates);
-}
-
-export function resolveInnoSetupCompiler(
-  environment = process.env,
-  isFile = (candidate) => {
-    try {
-      return existsSync(candidate) && statSync(candidate).isFile();
-    } catch {
-      return false;
-    }
-  },
-  registryCandidates = innoSetupRegistryCompilerCandidates(environment),
-) {
-  const compiler = uniquePaths([
-    ...innoSetupCompilerCandidates(environment),
-    ...registryCandidates,
-  ]).find(isFile);
-  if (!compiler) {
-    throw new Error(
-      `Inno Setup 7 is required, because packaging/windows/metawork.iss includes ${innoSetupRequiredLanguageFile}, which ships only with that family. Install it with winget, or set METAWORK_INNO_SETUP_COMPILER to an absolute ISCC.exe path.`,
-    );
-  }
-  return compiler;
 }
 
 export function windowsSignToolCandidates(
@@ -373,60 +258,6 @@ export function windowsSignArguments(configuration, filePath) {
 
 export function windowsVerifyArguments(filePath) {
   return ["verify", "/pa", "/all", "/v", filePath];
-}
-
-export function innoSignToolDefinition(configuration) {
-  return `$q${configuration.signTool}$q sign /sha1 ${configuration.certificateSha1} /fd SHA256 /tr $q${configuration.timestampUrl}$q /td SHA256 /d $q${packageManifest.metadata.displayName}$q /v $f`;
-}
-
-export function innoSignToolCompilerArgument(configuration) {
-  return `--signtool=metawork=${innoSignToolDefinition(configuration)}`;
-}
-
-export function parseInnoSetupCompilerMajor(output) {
-  const major = Number(
-    output.match(/^Inno Setup (\d+) .*Command-Line Compiler\s*$/imu)?.[1],
-  );
-  // Inno Setup 6 is not an older compiler that produces a worse installer; it
-  // cannot compile packaging/windows/metawork.iss at all, because
-  // `compiler:Languages\ChineseSimplified.isl` resolves inside the compiler's
-  // own directory and that file ships only with 7. Accepting 6 here means
-  // failing later inside ISCC with a missing include nobody can place.
-  if (!(major >= 7)) {
-    throw new Error(
-      `ISCC.exe is not an Inno Setup 7 compiler, which packaging/windows/metawork.iss requires for ${innoSetupRequiredLanguageFile}`,
-    );
-  }
-  return major;
-}
-
-export function verifyInnoSetupCompiler(compiler) {
-  const result = spawnSync(compiler, ["/?"], {
-    cwd: repositoryRoot,
-    encoding: "utf8",
-    stdio: "pipe",
-    windowsHide: true,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(`ISCC.exe /? failed with exit code ${result.status}`);
-  }
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  const major = parseInnoSetupCompilerMajor(output);
-  const requiredOptions = [
-    "--output-dir=<path>",
-    "--output-filename=<filename>",
-    "--quiet-progress",
-    "--define=<name>",
-  ];
-  for (const requiredOption of requiredOptions) {
-    if (!output.includes(requiredOption)) {
-      throw new Error(
-        `ISCC.exe help is missing required option ${requiredOption}`,
-      );
-    }
-  }
-  return major;
 }
 
 export function readPortableExecutableSubsystem(executablePath) {
@@ -588,7 +419,7 @@ export function verifyWindowsInstaller(installerPath) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-async function signWindowsFile(configuration, filePath, label) {
+export async function signWindowsFile(configuration, filePath, label) {
   await runChild(
     configuration.signTool,
     windowsSignArguments(configuration, filePath),
@@ -609,6 +440,38 @@ async function verifyWindowsSignature(configuration, filePath, label) {
   });
 }
 
+export function buildWindowsInstaller(
+  root,
+  { signing, runtimeStagePath, releaseExecutablePath },
+  run = runChild,
+) {
+  return run(
+    process.execPath,
+    [
+      nativeCli,
+      "package",
+      "--target",
+      "windows",
+      "--installer",
+      "--manifest",
+      path.join(root, "app.zon"),
+      ...(signing === "required" ? [] : ["--no-sign"]),
+      "--output",
+      runtimeStagePath,
+      "--binary",
+      releaseExecutablePath,
+      "--optimize",
+      "ReleaseSafe",
+      "--assets",
+      path.join(root, "frontend", "dist"),
+      ...(process.env.METAWORK_MAKENSIS
+        ? ["--makensis", process.env.METAWORK_MAKENSIS]
+        : []),
+    ],
+    { cwd: root, label: "Native SDK Windows installer", timeoutMs: null },
+  );
+}
+
 async function packageWindows() {
   if (process.platform !== "win32") {
     throw new Error("package:windows must run on Windows");
@@ -616,8 +479,6 @@ async function packageWindows() {
   const options = parseWindowsPackageArguments(process.argv.slice(2));
   const distribution = windowsDistributionForArchitecture(options.architecture);
   const signing = windowsSigningConfiguration(options);
-  const compiler = resolveInnoSetupCompiler();
-  const compilerMajor = verifyInnoSetupCompiler(compiler);
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,
@@ -650,85 +511,31 @@ async function packageWindows() {
 
   rmSync(distribution.runtimeStagePath, { recursive: true, force: true });
   rmSync(distribution.installerArtifactPath, { force: true });
-  await runChild(
-    process.execPath,
-    [
-      nativeCli,
-      "package",
-      "--target",
-      "windows",
-      "--output",
-      distribution.runtimeStagePath,
-      "--binary",
-      releaseExecutablePath,
-      "--optimize",
-      "ReleaseSafe",
-      "--assets",
-      path.join(repositoryRoot, "frontend", "dist"),
-    ],
-    {
-      cwd: repositoryRoot,
-      label: "Native SDK Windows runtime package",
-      timeoutMs: null,
-    },
-  );
   stageWindowsTrayIcon(distribution.runtimeStagePath);
   stageWindowsWindowIcon(distribution.runtimeStagePath);
+  const bin = path.join(distribution.runtimeStagePath, "bin");
+  await stageAgentCoreRuntimeAssets(bundle, bin);
+
+  await buildWindowsInstaller(repositoryRoot, {
+    signing: options.signing,
+    runtimeStagePath: distribution.runtimeStagePath,
+    releaseExecutablePath,
+  });
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
-  await stageAgentCoreRuntimeAssets(
-    bundle,
-    path.join(distribution.runtimeStagePath, "bin"),
-  );
+  await verifyAgentCoreRuntimeAssets(bundle, bin);
+  verifyMainPackageStage(distribution.runtimeStagePath);
   if (signing) {
-    await signWindowsFile(
-      signing,
-      path.join(
-        distribution.runtimeStagePath,
-        "bin",
-        `${packageManifest.identity.executableName}.exe`,
-      ),
-      "MetaWork executable signing",
-    );
     await verifyWindowsSignature(
       signing,
-      path.join(distribution.runtimeStagePath, "bin", "WebView2Loader.dll"),
+      path.join(bin, "WebView2Loader.dll"),
       "Microsoft WebView2Loader signature verification",
     );
   }
-
-  await verifyAgentCoreRuntimeAssets(
-    bundle,
-    path.join(distribution.runtimeStagePath, "bin"),
+  const sdkInstaller = path.join(
+    path.dirname(distribution.installerArtifactPath),
+    distribution.sdkInstallerName,
   );
-  verifyMainPackageStage(distribution.runtimeStagePath);
-  const installerStem = distribution.installerArtifactName.slice(
-    0,
-    -".exe".length,
-  );
-  const definitions = windowsInstallerDefinitions(
-    packageManifest,
-    distribution,
-  );
-  if (signing) definitions.push("AppSignTool=metawork");
-  const compilerArguments = [
-    "--quiet-progress",
-    `--output-dir=${path.dirname(distribution.installerArtifactPath)}`,
-    `--output-filename=${installerStem}`,
-    ...(signing ? [innoSignToolCompilerArgument(signing)] : []),
-    ...definitions.map((definition) => `--define=${definition}`),
-  ];
-  await runChild(
-    compiler,
-    [
-      ...compilerArguments,
-      path.join(repositoryRoot, "packaging", "windows", "metawork.iss"),
-    ],
-    {
-      cwd: repositoryRoot,
-      label: "Inno Setup Windows installer",
-      timeoutMs: null,
-    },
-  );
+  renameSync(sdkInstaller, distribution.installerArtifactPath);
   if (signing) {
     await verifyWindowsSignature(
       signing,
@@ -739,7 +546,7 @@ async function packageWindows() {
   const digest = verifyWindowsInstaller(distribution.installerArtifactPath);
   const bytes = statSync(distribution.installerArtifactPath).size;
   console.log(
-    `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} installer with Inno Setup ${compilerMajor}: ${distribution.installerArtifactPath} (sha256=${digest}, ${bytes} bytes)`,
+    `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} installer with NSIS: ${distribution.installerArtifactPath} (sha256=${digest}, ${bytes} bytes)`,
   );
 }
 

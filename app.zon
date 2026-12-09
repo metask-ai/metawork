@@ -3,12 +3,30 @@
     .name = "metawork",
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
-    .version = "0.3.4",
+    .version = "0.3.5",
+    .minimum_os_version = .{ .macos = "13.0" },
+    .external_bin = .{
+        .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
+    },
+    .resources = .{
+        .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT", .platforms = .{"macos"} },
+        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys", .platforms = .{"macos"} },
+        .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png", .platforms = .{"macos"} },
+    },
     .icons = .{
+        "assets/icons/MetaWork.icon",
         "assets/icons/app-icon.png",
         "assets/icons/app-icon.ico",
     },
     .platforms = .{ "macos", "windows" },
+    .installer = .{
+        .install_mode = "current_user",
+        .allow_change_directory = true,
+        .desktop_shortcut = false,
+        .languages = .{ "en-US", "zh-CN" },
+        .sign_command = "node scripts/sign-windows-file.mjs %1",
+        .hooks = "packaging/windows/migration.nsh",
+    },
     .permissions = .{ "window", "notifications" },
     .capabilities = .{ "webview", "js_bridge", "file_drops", "tray", "notifications" },
     .url_schemes = .{

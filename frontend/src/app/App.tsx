@@ -179,7 +179,7 @@ import {
 import {
   MediaLightbox,
   type MediaViewerTarget,
-} from "../features/media/MediaLightbox.tsx";
+} from "../components/MediaLightbox.tsx";
 import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
@@ -209,6 +209,9 @@ import {
 } from "./new-task-model-selection.ts";
 import {
   composerDraftHasContent,
+  composerDraftText,
+  draftWithSkillCandidate,
+  resolveSlashCandidates,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillSelection,
@@ -269,7 +272,7 @@ import {
   searchWorkbench,
   boundedSearchQuery,
   selectActiveTask,
-  orderedDirectories,
+  orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
   type SearchResult,
@@ -389,6 +392,7 @@ type LocalTaskSubmission = {
   reason?: MutationReason;
   blockingTaskId?: string;
   reusableDraft?: boolean;
+  inputSize?: import("../bridge/contracts.ts").InputSizeLimit;
 };
 import {
   ArchiveNotice,
@@ -602,8 +606,9 @@ export default function App() {
     },
     [],
   );
-  const [attachmentViewer, setAttachmentViewer] =
-    useState<MediaViewerTarget | null>(null);
+  const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
+    import("../bridge/contracts.ts").MediaTarget
+  > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
   const attachmentOperation = useRef<{
@@ -639,10 +644,6 @@ export default function App() {
     observeSnapshot: observeUiResponseSnapshot,
   } = useUiResponseStates();
   const client = useMemo(() => new BridgeClient(), []);
-  const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
-    client,
-    bridgeReady,
-  );
   // Stable for the life of the client, so the editor loads once per visit.
   const globalInstructions = useMemo(
     () => ({
@@ -1102,6 +1103,11 @@ export default function App() {
     updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = workbench.snapshot;
+  const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
+    client,
+    bridgeReady,
+    snapshot.taskIndex,
+  );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
   const renderRunSupplement = useMemo(
@@ -1219,8 +1225,10 @@ export default function App() {
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = workbench.activeTaskId;
+  const panelFocusFrame = useRef(0);
   function focusTaskPanelTab(tabId: string) {
-    window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(panelFocusFrame.current);
+    panelFocusFrame.current = window.requestAnimationFrame(() => {
       const tab = [
         ...document.querySelectorAll<HTMLButtonElement>(
           "[data-task-panel-tab-id]",
@@ -1599,6 +1607,10 @@ export default function App() {
     previewTabIds,
     loadFilePreview,
   );
+  const activePreview =
+    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
+      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
+      : undefined;
   const workspaceFilesAvailable = Boolean(
     panelTask &&
     panelTask.lifecycle === "open" &&
@@ -1702,16 +1714,14 @@ export default function App() {
     )
       clearFileChanges();
   }, [reviewTab?.taskId, reviewTab?.runId]);
-  const directories = useMemo(
-    () => orderedDirectories(snapshot.workspaces),
+  const projects = useMemo(
+    () => orderedProjects(snapshot.workspaces),
     [snapshot.workspaces],
   );
   const initialNewTaskProjectId =
     route === "workbench"
-      ? (directories.find(
-          (workspace) =>
-            workspace.projectEntry &&
-            workspace.id === selectedTaskSummary?.projectId,
+      ? (projects.find(
+          (workspace) => workspace.id === selectedTaskSummary?.projectId,
         )?.id ?? null)
       : null;
   const navigableTaskItems = useMemo(
@@ -3372,7 +3382,7 @@ export default function App() {
     if (!beginDraftContextChange()) return;
     if (
       workspaceId !== automaticWorkspaceOptionId &&
-      !directories.some(
+      !projects.some(
         (workspace) =>
           workspace.id === workspaceId &&
           workspace.authorization === "available",
@@ -3925,6 +3935,8 @@ export default function App() {
               ...entry,
               state,
               reusableDraft,
+              inputSize:
+                result.kind === "rejected" ? result.inputSize : undefined,
               reason: "reason" in result ? result.reason : undefined,
               blockingTaskId:
                 "blockingTaskId" in result ? result.blockingTaskId : undefined,
@@ -5316,6 +5328,11 @@ export default function App() {
                 })}
               </p>
             )}
+            {entry.inputSize && (
+              <p className="projection-note">
+                {t("input.size_limit", entry.inputSize)}
+              </p>
+            )}
             {(entry.state === "failed" || entry.state === "cancelled") && (
               <Button
                 type="button"
@@ -5335,9 +5352,14 @@ export default function App() {
                         ),
                       );
                   }
+                  composer.current?.focus();
                 }}
               >
-                {t("run.prepare_retry")}
+                {t(
+                  entry.reason === "combined_input_too_large"
+                    ? "run.review_draft"
+                    : "run.prepare_retry",
+                )}
               </Button>
             )}
           </>
@@ -5460,7 +5482,7 @@ export default function App() {
     return (
       scope.error && (
         <div role="alert" className="projection-note">
-          {t("skills.read_failed")} {scope.error}{" "}
+          {t("skills.read_failed")} {t(scope.error)}{" "}
           <Button
             type="button"
             size="sm"
@@ -5475,6 +5497,7 @@ export default function App() {
   }
   const composerFooter = (
     <>
+      {activeTask && feedback.sessionPrompt(activeTask.id)}
       {activeTask?.sessionCloseRetryAvailable && (
         <div>
           <p className="projection-note" role="status">
@@ -5741,7 +5764,7 @@ export default function App() {
             disabled:
               Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
-          ...directories.map((workspace) => ({
+          ...projects.map((workspace) => ({
             path: workspace.redacted ? undefined : workspace.canonicalRoot,
             id: workspace.id,
             label: workspace.displayName || workspace.canonicalRoot,
@@ -5926,10 +5949,6 @@ export default function App() {
       />
     </>
   );
-  const activePreview =
-    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
-      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
-      : undefined;
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
@@ -6034,6 +6053,25 @@ export default function App() {
         !settingsOpen && route === "workbench" ? (
           <>
             {pendingLocator}
+            {activeTask && (
+              <button
+                type="button"
+                className="icon-button focus-ring"
+                aria-label={t("report.report_problem")}
+                title={t("report.report_problem")}
+                disabled={bridgeUnavailable}
+                onClick={() =>
+                  feedback.open({
+                    kind: "bug",
+                    model: activeTask.binding.model,
+                    sessions: [activeTask.id],
+                    attach: true,
+                  })
+                }
+              >
+                <Icon name="report" />
+              </button>
+            )}
             {activeTask && (
               <TaskInformation
                 key={activeTask.id}
@@ -6294,7 +6332,7 @@ export default function App() {
             }
             onCancel={() => void cancelAccountOperation()}
             onLogout={() => void runAccountCommand(() => client.logout())}
-            onFeedback={() => feedback.open({ kind: "suggestion" })}
+            onFeedback={feedback.suggest}
           />
         </div>
       )}
@@ -6495,6 +6533,10 @@ export default function App() {
               previewMatchesTarget &&
               filePreviewViewState ? (
               <FilePreviewView
+                key={JSON.stringify([
+                  activePreview?.tabId,
+                  activePreview?.requestGeneration,
+                ])}
                 state={filePreviewViewState}
                 file={
                   taskPanel.activeTab
@@ -6595,10 +6637,14 @@ export default function App() {
                 updates={snapshot.updates}
                 updateControls={updateControls}
                 onOpenExternalLink={openExternalLink}
-                onFeedback={() => feedback.open({ kind: "suggestion" })}
+                onFeedback={feedback.suggest}
                 automaticErrorReports={{
                   enabled: feedback.automaticErrorReports,
                   set: feedback.setAutomaticErrorReports,
+                }}
+                sessionPrompts={{
+                  enabled: feedback.sessionPrompts,
+                  set: feedback.setSessionPrompts,
                 }}
               />
             }
@@ -6888,6 +6934,44 @@ export default function App() {
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setScopedSkillEnabled}
+            // The draft it fills has no directory, so only the personal
+            // catalog can vouch for the skill being usable there.
+            onUseSkill={
+              managementWorkspace
+                ? undefined
+                : (asset) => {
+                    if (bridgeUnavailable) return "connection_unavailable";
+                    const draft = newTaskDrafts.getDraft(
+                      unscopedNewTaskDraftId,
+                    );
+                    const candidate = resolveSlashCandidates({
+                      input: {
+                        query: asset.invocationName,
+                        tail: composerDraftText(draft),
+                        explicitSkill: true,
+                      },
+                      commands: [],
+                      catalog: managementSkills.catalog,
+                      skillsOnly: true,
+                    }).find(
+                      (item) =>
+                        item.kind === "skill" &&
+                        item.skillPolicyKey === asset.skillPolicyKey,
+                    );
+                    if (
+                      !candidate ||
+                      candidate.kind !== "skill" ||
+                      !candidate.enabled
+                    )
+                      return "skill_unavailable";
+                    const next = draftWithSkillCandidate(draft, candidate);
+                    if (!composerDraftWithinLimits(next))
+                      return "draft_too_large";
+                    newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+                    openNewTaskDraft(null);
+                    return "opened";
+                  }
+            }
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }
@@ -7203,6 +7287,8 @@ export default function App() {
                 onShowOutputs={(taskId, opener) => {
                   if (panelTask?.id === taskId) showConversationOutputs(opener);
                 }}
+                onCompact={compactTask}
+                onInspectDraft={() => composer.current?.focus()}
                 onPrepareRetry={prepareRetry}
                 onRetryInput={(taskId, operationId) =>
                   void actOnFailedInput(taskId, operationId, false)

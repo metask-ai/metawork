@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "last_live_profile_run_id", .version = 19 },
     .{ .column = "after_output_count", .version = 18 },
     .{ .column = "model_error_json", .version = 2 },
     .{ .column = "conversation_position", .version = 10 },
@@ -68,7 +69,7 @@ const added_columns = [_]struct { column: []const u8, version: usize }{
     .{ .column = "project_id", .version = 12 },
     .{ .column = "handoff_json", .version = 15 },
     .{ .column = "creation_receipt", .version = 15 },
-    .{ .column = "saved_session_id", .version = 19 },
+    .{ .column = "saved_session_id", .version = 21 },
 };
 
 /// Writes today's rows into a store migrated only through `version`, which is
@@ -847,11 +848,43 @@ const Sequence = struct {
     }
 };
 
+test "history migration fences uncovered live profile revisions and preserves covered grants" {
+    for ([_]bool{ false, true }) |uncovered| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        task.approval_revision = 3;
+        const run = task.runs[0].id;
+        task.checkpoint.?.session.last_run_id = if (uncovered) run - 1 else run;
+        // The legacy framed fixture has no marker; import and SQL migration
+        // must reach the same decision. Explicit zero identifies current data.
+        try std.testing.expect(task.last_live_profile_run_id == null);
+        try std.testing.expectEqual(if (uncovered) run else 0, task.lastLiveProfileRunId());
+        task.last_live_profile_run_id = 0;
+        try std.testing.expectEqual(@as(u64, 0), task.lastLiveProfileRunId());
+        {
+            const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..18]);
+            defer previous.destroy() catch unreachable;
+            try insertAtVersion(a, previous.capability(), state, 18);
+        }
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        task.last_live_profile_run_id = if (uncovered) run else 0;
+        try expectSame(a, database.capability(), state);
+    }
+}
+
 test "history schema preserves approval revisions and the approval checkpoint union case" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const state = try history.fixture(allocator);
+    state.tasks[0].last_live_profile_run_id = 11;
     state.tasks[0].approval_revision = std.math.maxInt(u64);
     state.tasks[0].checkpoint.?.anchor.terminal = .{ .kind = "approval", .id = std.math.maxInt(u64) };
     const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
@@ -2169,6 +2202,40 @@ test "project membership migration retains hidden identity and explicit null acr
     }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }
 
+test "budget causes require the migration after live profile ownership" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const cause: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET cause='conversation_too_large'" } };
+    const attempt: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_attempt='export_size_limit'" } };
+    try std.testing.expectEqualStrings("run_budget_causes", schema.migrations[19].name);
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]);
+        defer db.destroy() catch unreachable;
+        try insertAtVersion(a, db.capability(), state, 19);
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{cause}));
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{attempt}));
+    }
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 20), db.schemaVersion());
+        try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{ cause, attempt }));
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    const expected = state;
+    for (expected.tasks) |*task| {
+        task.checkpoint_attempt = "export_size_limit";
+        for (task.runs) |*run| run.cause = "conversation_too_large";
+    }
+    try expectSame(a, db.capability(), expected);
+}
+
 test "saved session identity is absent after migration and persists only as a session id" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2178,9 +2245,9 @@ test "saved session identity is absent after migration and persists only as a se
     const path = try temporaryPath(a, temporary.dir);
     var state = try history.fixture(a);
     {
-        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..18]);
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
         defer previous.destroy() catch unreachable;
-        try insertAtVersion(a, previous.capability(), state, 18);
+        try insertAtVersion(a, previous.capability(), state, 20);
     }
     {
         const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);

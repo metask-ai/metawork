@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,22 +16,15 @@ import { readNativePackageManifest } from "./package-metadata.mjs";
 
 import {
   defaultWindowsTimestampUrl,
-  innoSignToolCompilerArgument,
-  innoSetupCompilerCandidates,
-  parseInnoSetupCompilerMajor,
-  parseInnoSetupRegistryInstallLocation,
   parseWindowsPackageArguments,
   readPortableExecutableMachine,
   readPortableExecutableSubsystem,
-  resolveInnoSetupCompiler,
   resolveWindowsSignTool,
   stageWindowsTrayIcon,
   stageWindowsWindowIcon,
   verifyWindowsInstaller,
   verifyWindowsRuntimeStage,
-  windowsFileVersion,
   windowsDistributionForArchitecture,
-  windowsInstallerDefinitions,
   windowsSignArguments,
   windowsSigningConfiguration,
   windowsSignToolCandidates,
@@ -57,11 +52,17 @@ test("Windows distributions derive exact target and artifact identities", () => 
   const arm64 = windowsDistributionForArchitecture("arm64");
   assert.equal(x64.targetId, "x86_64-windows-msvc");
   assert.equal(x64.peMachine, 0x8664);
-  assert.equal(x64.innoArchitecture, "x64compatible");
+  assert.equal(
+    x64.sdkInstallerName,
+    `${artifactStem}-windows-x86_64-setup.exe`,
+  );
   assert.equal(x64.installerArtifactName, `${artifactStem}-windows-x64.exe`);
   assert.equal(arm64.targetId, "aarch64-windows-msvc");
   assert.equal(arm64.peMachine, 0xaa64);
-  assert.equal(arm64.innoArchitecture, "arm64");
+  assert.equal(
+    arm64.sdkInstallerName,
+    `${artifactStem}-windows-aarch64-setup.exe`,
+  );
   assert.equal(
     arm64.installerArtifactName,
     `${artifactStem}-windows-arm64.exe`,
@@ -70,12 +71,9 @@ test("Windows distributions derive exact target and artifact identities", () => 
     () => windowsDistributionForArchitecture("x86"),
     /expected x64 or arm64/u,
   );
-  assert.equal(windowsFileVersion("0.1.1"), "0.1.1.0");
-  assert.equal(windowsFileVersion("1.2.3-beta.1"), "1.2.3.0");
-  assert.throws(() => windowsFileVersion("1.70000.3"), /65535/u);
 });
 
-test("Native package consumes only shared PNG and the prebuilt Windows icon", () => {
+test("Native package declares the shared PNG and prebuilt Windows icon", () => {
   const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
   const iconDeclaration = manifest.match(
     /\.icons = \.\{(?<icons>[\s\S]*?)\n\s*\},/u,
@@ -85,7 +83,6 @@ test("Native package consumes only shared PNG and the prebuilt Windows icon", ()
   assert.match(iconDeclaration.groups.icons, /"assets\/icons\/app-icon\.ico"/u);
   assert.doesNotMatch(iconDeclaration.groups.icons, /app-icon\.svg/u);
   assert.doesNotMatch(iconDeclaration.groups.icons, /app-icon\.icns/u);
-  assert.doesNotMatch(iconDeclaration.groups.icons, /MetaWork\.icon/u);
 
   const ico = readFileSync(
     new URL("../assets/icons/app-icon.ico", import.meta.url),
@@ -105,25 +102,6 @@ test("Windows application icon is embedded and assigned to installed shortcuts",
   );
   assert.match(resource, /^#define IDI_METAWORK 1$/mu);
   assert.match(resource, /^IDI_METAWORK ICON "app-icon\.ico"$/mu);
-
-  const installer = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  assert.match(installer, /^SetupIconFile=.*app-icon\.ico$/mu);
-  assert.match(installer, /^UninstallDisplayIcon=.*app-icon\.ico$/mu);
-  assert.match(installer, /^ArchitecturesAllowed=\{#AppArchitecture\}$/mu);
-  assert.match(
-    installer,
-    /^ArchitecturesInstallIn64BitMode=\{#AppArchitecture\}$/mu,
-  );
-  const shortcuts = installer
-    .split(/\r?\n/u)
-    .filter((line) => line.startsWith('Name: "{auto'));
-  assert.equal(shortcuts.length, 2);
-  for (const shortcut of shortcuts) {
-    assert.match(shortcut, /IconFilename: "\{app\}\\app-icon\.ico"/u);
-  }
 });
 
 test("Windows packaging stages the canonical tray icon at its runtime path", () => {
@@ -152,103 +130,28 @@ test("Windows packaging stages the canonical window icon at its runtime path", (
   }
 });
 
-test("Windows installer force closes a tray-resident old Host before replacement and does not restart it", () => {
-  const installer = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  assert.match(installer, /^CloseApplications=force$/mu);
-  assert.match(installer, /^RestartApplications=no$/mu);
-});
-
-test("Windows uninstall takes away the notification identity key without ever writing it", () => {
-  const installer = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  const entries = installer
-    .split(/\r?\n/u)
-    .filter(
-      (line) => line.startsWith("Root: ") && line.includes("AppUserModelId"),
-    );
-  assert.equal(entries.length, 1);
-  const [identity] = entries;
-  assert.match(
-    identity,
-    /^Root: HKCU; Subkey: "Software\\Classes\\AppUserModelId\\\{#AppBundleId\}"; Flags: dontcreatekey uninsdeletekey$/u,
-  );
-  // The runtime owns every value under the key. An installer that wrote one
-  // would be a second owner, and a development run — which has no installer —
-  // would disagree with an install.
-  assert.doesNotMatch(identity, /Value(Type|Name|Data):/u);
-  // The automation identity is a separate AppUserModelID that no install ever
-  // carries, so the installer has nothing to say about it.
-  assert.doesNotMatch(installer, /\.automation/u);
-});
-
-test("Windows installer definitions supply exactly what the installer script requires", () => {
-  const root = fileURLToPath(new URL("../", import.meta.url));
-  const manifest = readNativePackageManifest(root);
-  const distribution = windowsDistributionForArchitecture("x64");
-  const definitions = windowsInstallerDefinitions(manifest, distribution);
-  const supplied = definitions.map((definition) => definition.split("=")[0]);
-  const installer = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  const required = [...installer.matchAll(/^#ifndef (\w+)$/gmu)].map(
-    (match) => match[1],
-  );
-  assert.deepEqual(supplied.slice().sort(), required.slice().sort());
-  assert.ok(definitions.includes(`AppBundleId=${manifest.identity.bundleId}`));
-  for (const name of required) {
-    assert.match(
-      installer,
-      new RegExp(`^  #error ${name} must be supplied`, "mu"),
-    );
-  }
-});
-
-test("Inno Setup compiler discovery prefers an explicit absolute path", () => {
-  const explicit = path.resolve("C:/toolchains/inno/ISCC.exe");
-  const environment = {
-    METAWORK_INNO_SETUP_COMPILER: explicit,
-    LOCALAPPDATA: path.resolve("C:/Users/test/AppData/Local"),
-    ProgramFiles: path.resolve("C:/Program Files"),
-    Path: path.resolve("C:/Tools"),
-  };
-  assert.equal(innoSetupCompilerCandidates(environment)[0], explicit);
-  assert.equal(
-    resolveInnoSetupCompiler(
-      environment,
-      (candidate) => candidate === explicit,
-      [],
+test("Windows installer uses app.zon directly and skips signing only in unsigned mode", (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-windows-installer-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "app.zon");
+  copyFileSync(new URL("../app.zon", import.meta.url), manifest);
+  assert.ok(
+    readFileSync(manifest, "utf8").includes(
+      '.sign_command = "node scripts/sign-windows-file.mjs %1"',
     ),
-    explicit,
   );
-  assert.throws(
-    () =>
-      innoSetupCompilerCandidates({
-        METAWORK_INNO_SETUP_COMPILER: "relative/ISCC.exe",
-      }),
-    /must be an absolute path/u,
-  );
-});
-
-test("Inno Setup compiler gate requires the family that ships the language file", () => {
-  assert.equal(
-    parseInnoSetupCompilerMajor("Inno Setup 7 Command-Line Compiler"),
-    7,
-  );
-  // 6 is discovered on plenty of machines and compiles nothing here, so it
-  // has to fail at the gate with the reason rather than inside ISCC.
-  assert.throws(
-    () => parseInnoSetupCompilerMajor("Inno Setup 6 Command-Line Compiler"),
-    /ChineseSimplified\.isl/u,
-  );
-  assert.throws(
-    () => parseInnoSetupCompilerMajor("unknown compiler"),
-    /ChineseSimplified\.isl/u,
+  // Deny writes throughout SDK invocation setup so even a manifest that would
+  // be deleted before the SDK runs fails the test at its destination path.
+  execFileSync(
+    process.execPath,
+    [
+      "--permission",
+      "--allow-fs-read=*",
+      fileURLToPath(
+        new URL("./test-support/windows-installer.mjs", import.meta.url),
+      ),
+    ],
+    { cwd: root },
   );
 });
 
@@ -353,17 +256,6 @@ test("modern SignTool arguments pin identity, SHA-256, RFC 3161, and verificatio
     "/v",
     "MetaWork.exe",
   ]);
-  assert.match(
-    innoSignToolCompilerArgument(configuration),
-    /^--signtool=metawork=\$q.*signtool\.exe\$q sign \/sha1 .*\/fd SHA256 .*\/tr \$q.*\$q .*\/td SHA256 .*\$f$/u,
-  );
-  const innoScript = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  assert.match(innoScript, /#ifdef AppSignTool/u);
-  assert.match(innoScript, /^SignTool=\{#AppSignTool\}$/mu);
-  assert.match(innoScript, /^SignedUninstaller=yes$/mu);
   assert.throws(
     () =>
       windowsSigningConfiguration(
@@ -374,19 +266,6 @@ test("modern SignTool arguments pin identity, SHA-256, RFC 3161, and verificatio
     /40-digit/u,
   );
   assert.equal(windowsSigningConfiguration({ signing: "none" }, {}), null);
-});
-
-test("Inno Setup registry discovery reads a nonstandard install drive", () => {
-  assert.equal(
-    parseInnoSetupRegistryInstallLocation(
-      "    InstallLocation    REG_SZ    D:\\Inno Setup 6\\\r\n",
-    ),
-    "D:\\Inno Setup 6\\",
-  );
-  assert.equal(
-    parseInnoSetupRegistryInstallLocation("missing value"),
-    undefined,
-  );
 });
 
 test("Windows runtime gate requires the Native release package and GUI executable", () => {
@@ -488,29 +367,4 @@ test("standalone installer gate requires a nontrivial PE artifact", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("Windows installs the browser activation protocol per user and removes it on uninstall", () => {
-  const installer = readFileSync(
-    new URL("../packaging/windows/metawork.iss", import.meta.url),
-    "utf8",
-  );
-  const entries = installer
-    .split(/\r?\n/u)
-    .filter(
-      (line) => line.startsWith("Root: ") && line.includes("Classes\\metawork"),
-    );
-  assert.equal(entries.length, 3);
-  assert.ok(entries.every((line) => line.startsWith("Root: HKCU;")));
-  assert.ok(entries.some((line) => line.includes("Flags: uninsdeletekey")));
-  assert.ok(entries.some((line) => line.includes('ValueName: "URL Protocol"')));
-  assert.ok(
-    entries.some(
-      (line) =>
-        line.includes("shell\\open\\command") &&
-        line.includes('{#AppExecutableName}.exe"" ""%1""'),
-    ),
-  );
-  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
-  assert.match(manifest, /\.scheme = "metawork"/u);
 });

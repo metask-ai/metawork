@@ -1547,7 +1547,7 @@ test("what a panel says about a file goes with its tab, and what it is doing doe
   assert.ok(!screen.queryByRole("status"));
 });
 
-function panelFilePreview(preview) {
+function panelFilePreview(preview, file = menuFile(reference, "a.png")) {
   return createElement(FilePreviewView, {
     state: {
       selected: {
@@ -1564,7 +1564,7 @@ function panelFilePreview(preview) {
         ...preview,
       },
     },
-    file: menuFile(reference, "a.png"),
+    file,
     mode: "preview",
     scrollTop: 0,
     onModeChange() {},
@@ -1617,8 +1617,67 @@ test("an image in the panel opens the menu of its tab with the image to copy, an
   assert.ok(!screen.queryByRole("menu"));
 });
 
+test("the viewer uses the panel file commands, availability and feedback", async (t) => {
+  const user = userEvent.setup({ document });
+  const { writes } = installImageEncoding(t, { decode: async () => {} });
+  const requests = [];
+  const { handler } = handlerFixture({
+    perform: (file, action) =>
+      new Promise((resolve) => requests.push({ file, action, resolve })),
+  });
+  const { image } = imageResource();
+  const file = menuFile(reference, "a.png", { openable: false });
+  const mounted = render(
+    view(handler, panel({}, panelFilePreview({ image }, file))),
+  );
+  const opener = screen.getByRole("button", { name: "Enlarge a.png" });
+  const inline = within(opener).getByRole("img");
+  await waitFor(() => assert.equal(inline.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(inline));
+  const menu = await openMenu(opener);
+  assert.deepEqual(disabledItems(menu), ["Open in default app"]);
+  await closeMenu(menu);
+  await user.click(opener);
+  const dialog = within(await screen.findByRole("dialog", { name: "a.png" }));
+  await act(async () => fireEvent.load(dialog.getByRole("img")));
+  const buttons = () => [
+    ...dialog
+      .getByRole("group")
+      .querySelectorAll(".media-lightbox-file-actions button"),
+  ];
+  assert.deepEqual(
+    buttons().map((b) => b.getAttribute("aria-label")),
+    ["Copy image", "Open in default app", "Open folder", "Save as…"],
+  );
+  assert.deepEqual(
+    buttons()
+      .filter((b) => b.disabled)
+      .map((b) => b.getAttribute("aria-label")),
+    ["Open in default app"],
+  );
+  await user.click(dialog.getByRole("button", { name: "Copy image" }));
+  assert.equal(writes.length, 1);
+  await user.click(dialog.getByRole("button", { name: "Save as…" }));
+  assert.deepEqual(
+    [requests[0].action, requests[0].file.target],
+    ["save", reference],
+  );
+  assert.ok(buttons().every((b) => b.disabled));
+  await act(async () => requests[0].resolve(fileMenuOutcome("save_failed")));
+  assert.ok(dialog.getByText(translate("en-US", "outputs.state.save_failed")));
+  delete dom.window.navigator.clipboard;
+  mounted.rerender(view(handler, panel({}, panelFilePreview({ image }, file))));
+  assert.equal(dialog.queryByRole("button", { name: "Copy image" }), null);
+});
+
 test("the panel enlarges its decoded original and restores focus after closing", async (t) => {
   installImageEncoding(t, { decode: async () => {} });
+  const bounds = HTMLElement.prototype.getBoundingClientRect;
+  t.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    if (this.className === "media-lightbox-stage")
+      return { left: 8, top: 8, width: 200, height: 100 };
+    return bounds.call(this);
+  });
   const user = userEvent.setup({ document });
   const { image } = imageResource();
   const mounted = render(view(null, panelFilePreview({ image })));
@@ -1633,6 +1692,51 @@ test("the panel enlarges its decoded original and restores focus after closing",
   const enlarged = within(dialog).getByRole("img", { name: "a.png" });
   await waitFor(() => assert.equal(enlarged.getAttribute("src"), image.src));
   await act(async () => fireEvent.load(enlarged));
+  assert.ok(
+    within(dialog)
+      .getByRole("heading", { name: "a.png" })
+      .classList.contains("sr-only"),
+  );
+  const frame = enlarged.closest(".media-lightbox-image");
+  frame.setPointerCapture = () => {};
+  const ratio = (percent, width) => {
+    assert.equal(within(dialog).getByRole("status").textContent, percent);
+    assert.equal(frame.style.width, width);
+  };
+  ratio("50%", "200px");
+  await user.click(within(dialog).getByRole("button", { name: "Zoom in" }));
+  ratio("63%", "250px");
+  await user.click(within(dialog).getByRole("button", { name: "Zoom out" }));
+  ratio("50%", "200px");
+  await user.keyboard("+-0");
+  ratio("50%", "200px");
+  await user.keyboard("+");
+  ratio("63%", "250px");
+  await user.keyboard("-");
+  ratio("50%", "200px");
+  await user.keyboard("0");
+  await user.dblClick(enlarged);
+  ratio("100%", "400px");
+  await user.dblClick(enlarged);
+  ratio("50%", "200px");
+  fireEvent.wheel(enlarged, { deltaY: -10, clientX: 148, clientY: 58 });
+  ratio("63%", "250px");
+  assert.equal(frame.style.transform, "translate(-10px, 0px)");
+  fireEvent.pointerDown(enlarged, {
+    pointerId: 1,
+    button: 0,
+    clientX: 148,
+    clientY: 58,
+  });
+  fireEvent.pointerMove(frame, { pointerId: 1, clientX: 400, clientY: 58 });
+  assert.equal(frame.style.transform, "translate(193px, 0px)");
+  fireEvent.lostPointerCapture(frame, { pointerId: 1 });
+  for (let i = 0; i < 20; i++) fireEvent.keyDown(dialog, { key: "+" });
+  ratio("800%", "3200px");
+  assert.ok(within(dialog).getByRole("button", { name: "Zoom in" }).disabled);
+  for (let i = 0; i < 30; i++) fireEvent.keyDown(dialog, { key: "-" });
+  ratio("10%", "40px");
+  assert.ok(within(dialog).getByRole("button", { name: "Zoom out" }).disabled);
   await user.keyboard("{Escape}");
   await waitFor(() =>
     assert.ok(

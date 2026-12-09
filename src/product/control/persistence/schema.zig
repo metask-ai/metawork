@@ -21,7 +21,9 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 16, .name = "run_cause_account_logout", .sql = @embedFile("migrations/0016_run_cause_account_logout.sql") },
     .{ .version = 17, .name = "attachment_original_identity", .sql = @embedFile("migrations/0017_attachment_original_identity.sql") },
     .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
-    .{ .version = 19, .name = "task_saved_session", .sql = @embedFile("migrations/0019_task_saved_session.sql") },
+    .{ .version = 19, .name = "live_profile_run", .sql = @embedFile("migrations/0019_live_profile_run.sql") },
+    .{ .version = 20, .name = "run_budget_causes", .sql = @embedFile("migrations/0020_run_budget_causes.sql") },
+    .{ .version = 21, .name = "task_saved_session", .sql = @embedFile("migrations/0021_task_saved_session.sql") },
 };
 
 pub const codec = @import("codec.zig");

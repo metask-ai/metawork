@@ -418,7 +418,7 @@ export const enUS = {
   "report.description_placeholder":
     "What happened, or what would you like to see?",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach this Task's conversation",
+  "report.attach_session": "Attach the conversation of “{title}”",
   "report.preparing": "Preparing…",
   "report.preview": "Preview",
   "report.send": "Send",
@@ -449,6 +449,21 @@ export const enUS = {
   "report.automatic_errors": "Report run errors automatically",
   "report.automatic_errors_help":
     "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
+  "report.attach_crash_session":
+    "Attach the conversation of “{title}”, which was running at the crash",
+  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.no_session": "Don't attach",
+  "report.session_task": "Task {id}",
+  "report.session_prompt.title":
+    "Send us this Task's conversation too, to help improve MetaWork?",
+  "report.session_prompt.message":
+    "You can preview it and confirm before anything is uploaded.",
+  "report.session_prompt.attach": "Attach and send",
+  "report.session_prompt.dismiss": "Not now",
+  "report.session_prompt.never": "Don't ask again",
+  "report.ask_sessions": "Ask to attach the conversation after an error",
+  "report.ask_sessions_help":
+    "When a Run ends with a model error, asks whether to send that Task's conversation too. At most once per Task.",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
@@ -506,6 +521,7 @@ export const enUS = {
   "updates.phase.admission": "starting the request",
   "updates.phase.resolve": "finding the server",
   "updates.phase.connect": "connecting",
+  "updates.phase.tls": "negotiating TLS",
   "updates.phase.send": "sending the request",
   "updates.phase.head": "waiting for a reply",
   "updates.phase.body": "reading the reply",
@@ -682,7 +698,11 @@ export const enUS = {
   "plugins.search": "Search plugins",
   "plugins.add": "Add",
   "skills.title": "Skills",
-  "skills.builtin": "Built-in",
+  "skills.source_filter": "Skill source",
+  "skills.source.system": "System",
+  "skills.source.personal": "Personal",
+  "skills.system_empty_title": "No system skills",
+  "skills.system_empty_body": "Skills provided by the system will appear here.",
   "mcp.title": "Connectors",
   "mcp.subtitle": "Connect external tools and choose what new tasks can use.",
   "mcp.clear_search": "Clear search",
@@ -969,15 +989,27 @@ export const enUS = {
   "mcp.confirm.delete.body":
     "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
   "mcp.confirm.delete.action": "Delete connector",
-  "skills.subtitle": "Manage Skills for your account or working directory.",
+  "skills.subtitle": "Keep useful ways of working close at hand.",
   "skills.import": "Import Skill",
   "skills.import.action": "Import",
   "skills.import_first": "Import your first Skill",
+  "skills.installed": "Installed",
+  "skills.remove": "Remove skill",
+  "skills.use_in_chat": "Use in chat",
+  "skills.use_failed.skill_unavailable":
+    "This skill is not available yet. Refresh the catalog and try again.",
+  "skills.use_failed.draft_too_large":
+    "The new conversation draft is too long to add this skill. Shorten the draft and try again.",
+  "skills.use_failed.connection_unavailable":
+    "MetaWork is not connected right now. Try again in a moment.",
   "skills.install": "Install",
   "skills.reimport": "Reimport",
   "skills.export": "Export",
   "skills.uninstall": "Uninstall",
   "skills.read_failed": "Could not read Skills.",
+  "skills.read_error.capacity":
+    "There is not enough processing capacity right now. Try again later.",
+  "skills.read_error.generic": "Something went wrong. Try again.",
   "skills.retry": "Retry",
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
@@ -1283,8 +1315,10 @@ export const enUS = {
   "mutation.reason.continuation_cancelled": "Further processing was cancelled.",
   "mutation.reason.approval_mode_change":
     "The approval mode change stopped this run. The message was kept so you can resend it.",
+  "input.size_limit":
+    "This input uses {measured} bytes. The limit is {limit} bytes.",
   "mutation.reason.combined_input_too_large":
-    "The combined messages exceed the input limit. Send them separately.",
+    "This input exceeds the limit for one run. Shorten it or send it in parts.",
   "mutation.reason.edit_and_rerun":
     "Editing an earlier message took this one out of the conversation. It was kept so you can resend it.",
   "mutation.reason.rewind_compacted":
@@ -1309,7 +1343,7 @@ export const enUS = {
   "mutation.reason.resource_limit":
     "This run’s additional input limit was reached. The message was not sent.",
   "mutation.reason.checkpoint_budget_required":
-    "This run has insufficient context capacity. The message was not sent.",
+    "The additional message was not sent. The run input or the remaining conversation space may be the limit.",
   "mutation.reason.unsupported_input":
     "This additional input is unsupported. Your draft is preserved.",
   "mutation.reason.admission_failed":
@@ -1357,6 +1391,11 @@ export const enUS = {
   "attachment.selected": "Selected attachments",
   "attachment.remove": "Remove {name}",
   "attachment.open": "Preview {name}",
+  "image_view.controls": "Image controls",
+  "image_view.zoom_out": "Zoom out",
+  "image_view.zoom_in": "Zoom in",
+  "image_view.actual_size": "Actual size (1:1)",
+  "image_view.fit": "Fit to window",
   "attachment.close_preview": "Close image preview",
   "attachment.type.image": "Image",
   "attachment.type.file": "File",
@@ -2051,8 +2090,10 @@ export const enUS = {
     "Shows the current mode of this conversation. Change it in the composer.",
   "permission.task.full_access.help":
     "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
-  "permission.change.stop_help":
-    "Stops the current run before switching; the run will not restart automatically.",
+  "approval.previous_policy":
+    "This request uses the rules in effect before the mode changed.",
+  "permission.change.live_help":
+    "Takes effect right away. Operations already in progress continue.",
   "permission.change.pending": "Changing approval mode…",
   "permission.change.recovering":
     "The change did not complete. Restoring the original conversation…",
@@ -2224,6 +2265,19 @@ export const enUS = {
     "Skill execution did not start because it is not allowed in this task",
   "cause.skill_unavailable":
     "Skill execution did not start because it is unavailable in the current execution environment",
+  "cause.conversation_too_large": "Conversation size limit reached",
+  "cause.checkpoint_item_too_large":
+    "One item exceeded the limit during this run, such as an expanded skill or a single result",
+  "cause.admission_budget_unknown":
+    "Message not sent. Either the input is too large or the conversation has too little space left",
+  "cause.max_turns": "Maximum turns reached for this run",
+  "run.guidance.compact_conversation":
+    "Compact the conversation to continue. Start a new task if recent messages still do not fit.",
+  "run.save_limit":
+    "The conversation exceeded the save limit. The last recovery point is run {run}.",
+  "run.save_limit_no_point":
+    "The conversation exceeded the save limit. No recovery point is available.",
+  "run.compact_conversation": "Compact conversation",
   "cause.resource_limit": "Task runtime resource limit reached",
   "cause.permission_required":
     "The run could not continue without the required permission",
@@ -2301,8 +2355,7 @@ export const enUS = {
     "The selected skill is disabled for this task.",
   "mutation.reason.invalid_skill_arguments":
     "Review the message or choose another Skill, then try again.",
-  "mutation.reason.missing_instruction":
-    "Describe what you want the Agent to do with the attached text.",
+  "mutation.reason.missing_instruction": "The message text is empty.",
   "mutation.reason.unsupported_attachment":
     "The attachment is no longer available or valid.",
   "mutation.reason.capacity_reached":

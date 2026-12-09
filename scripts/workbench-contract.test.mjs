@@ -397,6 +397,7 @@ test("Automatic Workspace root projection and mutation results are strict", () =
 
 function personalSkillView() {
   return {
+    available: true,
     catalog: clone(fixture.tasks[0].skillCatalog),
     sourceDiscovery: null,
     management: { ...fixture.skillManagement, assets: [] },
@@ -525,6 +526,39 @@ test("Skill reads validate source checks and inventory against the requested sco
     mutate(next);
     assert.throws(() => decodeWorkbenchSnapshot(next));
   }
+});
+
+test("An unreadable Skill scope decodes as unavailable and carries no view", () => {
+  const project = { kind: "project", workspaceId: "1", workspaceEpoch: "1" };
+  const unavailable = {
+    available: false,
+    catalog: null,
+    sourceDiscovery: null,
+    management: null,
+  };
+  for (const scope of [project, { kind: "personal" }])
+    for (const reader of ["composer", "management"])
+      assert.deepEqual(
+        decodeSkillScope(clone(unavailable), scope, reader),
+        unavailable,
+      );
+  const view = personalSkillView();
+  for (const [field, value] of [
+    ["catalog", view.catalog],
+    ["sourceDiscovery", []],
+    ["management", view.management],
+  ])
+    assert.throws(
+      () => decodePersonal({ ...unavailable, [field]: value }),
+      /an unavailable scope carries no view/,
+    );
+  const { available: _available, ...withoutAvailability } = view;
+  for (const invalid of [
+    withoutAvailability,
+    { ...view, available: "true" },
+    { ...unavailable, available: true },
+  ])
+    assert.throws(() => decodePersonal(invalid));
 });
 
 test("Run elapsed time is nullable, bounded, and frozen for terminal history", () => {
@@ -828,6 +862,58 @@ test("model error details accept the Host fixture and reject malformed or author
   run.terminal = terminal("failed", "provider_failure");
   delete run.terminal.modelError;
   assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
+});
+
+test("budget feedback and measured input refusals decode only with the matching evidence", () => {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  Object.assign(task, {
+    activeOperation: null,
+    currentRunId: "0",
+    currentRunPhase: null,
+  });
+  const run = task.runs[0];
+  Object.assign(run, {
+    phase: "failed",
+    activity: null,
+    terminal: terminal("failed", "admission_budget_unknown"),
+  });
+  run.terminal.feedback = {
+    guidance: "compact_conversation",
+    reason: null,
+    offerInputPreparation: false,
+    retryUnsent: true,
+  };
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  run.terminal.feedback.offerInputPreparation = true;
+  assert.throws(() => decodeWorkbenchSnapshot(value), /budget guidance/);
+  run.terminal.cause = "max_turns";
+  assert.throws(() => decodeWorkbenchSnapshot(value), /budget-refused/);
+
+  const response = {
+    taskId: "3",
+    operationId: "budget",
+    outcome: "rejected",
+    reason: "combined_input_too_large",
+    inputSize: { measured: "8388609", limit: "8388608" },
+  };
+  assert.deepEqual(
+    decodeSendInputResult(response, "3").inputSize,
+    response.inputSize,
+  );
+  assert.throws(
+    () =>
+      decodeSendInputResult({ ...response, reason: "capacity_reached" }, "3"),
+    /Unexpected input size/,
+  );
+  assert.throws(
+    () =>
+      decodeSendInputResult(
+        { ...response, inputSize: { measured: "8", limit: "8" } },
+        "3",
+      ),
+    /exceed/,
+  );
 });
 
 test("settings guidance names only the page that can fix the model error's source and category", () => {
@@ -3036,13 +3122,9 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     /profile capability and available profiles must agree/,
   );
 
-  const mismatchedPermissionProvenance = clone(fixture);
-  mismatchedPermissionProvenance.tasks[0].runs[0].permissionProfile =
-    "full_access";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(mismatchedPermissionProvenance),
-    /permission provenance must match/,
-  );
+  const switchedDuringRun = clone(fixture);
+  switchedDuringRun.tasks[0].runs[0].permissionProfile = "full_access";
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(switchedDuringRun));
 
   const invalidPermissionInteraction = clone(fixture);
   invalidPermissionInteraction.tasks[0].runs[0].permissionInteraction =
@@ -3978,6 +4060,19 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
     ),
   );
   assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  const live = clone(candidate);
+  live.tasks[0].permissionProfile = "full_access";
+  live.tasks[0].approvalMode = "full_access";
+  live.tasks[0].approvalRevision = "2";
+  live.tasks[0].approvalResult = {
+    revision: "2",
+    outcome: "verifying",
+    reason: null,
+  };
+  live.tasks[0].pendingUi.previousPolicy = true;
+  assert.throws(() => decodeWorkbenchSnapshot(live), /one-time choices/);
+  live.tasks[0].pendingUi.availableChoices = ["allow_once", "deny_once"];
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(live));
   candidate.tasks[0].pendingUi.presentation = {
     kind: "write",
     target: "C:/work/output.txt",
@@ -4034,6 +4129,16 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
   });
   assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
   task.runs[0].permissionProfile = "full_access";
+  assert.throws(
+    () => decodeWorkbenchSnapshot(value),
+    /reviewer decisions require/,
+  );
+  task.uiHistory[0].reviewAuthority = {
+    approvalRevision: "2",
+    policyGeneration: "3",
+  };
+  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  task.uiHistory[0].reviewAuthority.approvalRevision = "3";
   assert.throws(
     () => decodeWorkbenchSnapshot(value),
     /reviewer decisions require/,

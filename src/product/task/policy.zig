@@ -144,7 +144,7 @@ pub const MutationImpact = struct {
     /// Input already admitted and waiting to drive the next execution.
     /// `held` keeps the batch intact; `resendable` retires it under the stated
     /// reason but hands the text to an explicit resend instead of destroying it.
-    queued_input: union(enum) { held, resendable: task_state.SendInputReason },
+    queued_input: union(enum) { unaffected, held, resendable: task_state.SendInputReason },
     /// Whether the mutation itself calls the model, and therefore requires the
     /// Task to hold the current login's credential.
     model_access: enum { none, required },
@@ -154,15 +154,10 @@ pub const MutationImpact = struct {
 /// compile.
 pub fn mutationImpact(mutation: TaskMutation) MutationImpact {
     return switch (mutation) {
-        .approval_mode => |approval| if (approval.profile_changes) MutationImpact{
-            .execution_config = .changed,
-            .core_quiescence = .required,
-            .queued_input = .{ .resendable = .approval_mode_change },
-            .model_access = .none,
-        } else MutationImpact{
-            .execution_config = .unchanged,
+        .approval_mode => |approval| MutationImpact{
+            .execution_config = if (approval.profile_changes) .changed else .unchanged,
             .core_quiescence = .not_required,
-            .queued_input = .held,
+            .queued_input = .unaffected,
             .model_access = .none,
         },
         .manual_compact => MutationImpact{
@@ -356,7 +351,8 @@ pub fn classifyAgentTerminal(
                 .invalid_skill_arguments => .invalid_skill_arguments,
                 .skill_policy_violation => .skill_policy_violation,
                 .skill_unavailable => .skill_unavailable,
-                .resource_limit, .checkpoint_budget_required => .resource_limit,
+                .resource_limit => .resource_limit,
+                .checkpoint_budget_required => .admission_budget_unknown,
                 .image_input_unsupported, .image_input_capability_unknown => .image_input_unsupported,
                 else => null,
             }
@@ -365,7 +361,7 @@ pub fn classifyAgentTerminal(
     };
     if (result.stop_reason) |reason| return switch (reason) {
         .end_turn => .{ .phase = .completed, .outcome = .completed, .cause = null },
-        .max_turns => .{ .phase = .stopped, .outcome = .stopped, .cause = .resource_limit },
+        .max_turns => .{ .phase = .stopped, .outcome = .stopped, .cause = .max_turns },
         .tool_loop => .{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure },
         .aborted => decisionForSignal(result.termination_signal),
         .tool_error => .{
@@ -385,10 +381,11 @@ pub fn classifyAgentTerminal(
                 .provider_failure,
         },
         .budget, .backgrounded => contract_failure,
-        .checkpoint_budget_exhausted, .checkpoint_resource_limit => .{
+        .checkpoint_resource_limit => .{ .phase = .stopped, .outcome = .stopped, .cause = .checkpoint_item_too_large },
+        .checkpoint_budget_exhausted => .{
             .phase = .stopped,
             .outcome = .stopped,
-            .cause = .resource_limit,
+            .cause = .conversation_too_large,
         },
     };
     if (result.termination_signal != null and !result.coreWasInvoked())
@@ -418,6 +415,7 @@ pub const RunGuidance = enum {
     review_changes,
     review_permissions,
     review_image_input,
+    compact_conversation,
 };
 
 /// First-party provider failure reason recognized from an exact gateway code.
@@ -458,7 +456,8 @@ pub fn runFeedback(
         .completed, .dependency_contract_failure => .none,
         .cancelled => if (cause == .timeout) .prepare_retry else .none,
         .stopped => if (cause) |reason| switch (reason) {
-            .resource_limit => .revise_instruction,
+            .checkpoint_item_too_large => .revise_instruction,
+            .conversation_too_large => .compact_conversation,
             .tool_failure => .review_changes,
             .permission_required => .review_permissions,
             else => .none,
@@ -467,6 +466,7 @@ pub fn runFeedback(
         .failed => if (cause) |reason| switch (reason) {
             .provider_failure => if (detail) |observed| providerGuidance(observed) else .prepare_retry,
             .agent_failure => .prepare_retry,
+            .conversation_too_large, .admission_budget_unknown => .compact_conversation,
             .tool_failure => .review_changes,
             .image_input_unsupported => .review_image_input,
             else => .none,
@@ -478,8 +478,9 @@ pub fn runFeedback(
         .offer_input_preparation = switch (outcome) {
             .completed => false,
             .cancelled => cause == .timeout,
-            .stopped => cause == .resource_limit or cause == .tool_failure,
-            .interrupted, .failed, .dependency_contract_failure => true,
+            .stopped => cause == .tool_failure,
+            .failed => cause != .conversation_too_large and cause != .admission_budget_unknown and cause != .resource_limit,
+            .interrupted, .dependency_contract_failure => true,
         },
     };
 }
@@ -802,7 +803,7 @@ pub fn checkpointFailureAttempt(
 ) task_state.CheckpointAttempt {
     return switch (failure.reason) {
         .cancelled => .cancelled,
-        .resource_limit => .resource_limit,
+        .resource_limit => if (failure.stage == .checkpoint_export) .export_size_limit else .resource_limit,
         .io_failed => .io_failed,
         .dependency_contract => .dependency_contract,
         else => if (failure.stage == .describe) .describe_failed else .export_failed,
@@ -876,7 +877,7 @@ pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
 }
 
 pub fn hasActiveOperation(task: *const task_state.Task) bool {
-    if (task.approval_change != null) return true;
+    if (task.approval_change != null or task.verifying_run_id != null) return true;
     return switch (task.runtime.active_operation) {
         .none => false,
         .run => |id| if (task_state.findRun(task.durable.runs, id)) |run|
@@ -1186,7 +1187,7 @@ test "Agent terminal facts map into Product Task outcomes" {
 
     terminal.stop_reason = .max_turns;
     try std.testing.expectEqual(
-        TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .resource_limit },
+        TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .max_turns },
         classifyAgentTerminal(&terminal),
     );
     terminal.stop_reason = .tool_loop;
@@ -1242,7 +1243,7 @@ test "Agent terminal facts map into Product Task outcomes" {
     terminal.raw_stop_reason_code = null;
     terminal.failure = .abi_status;
     try std.testing.expectEqual(
-        TerminalDecision{ .phase = .failed, .outcome = .failed, .cause = .resource_limit },
+        TerminalDecision{ .phase = .failed, .outcome = .failed, .cause = .admission_budget_unknown },
         classifyAgentTerminal(&terminal),
     );
 
@@ -1263,7 +1264,7 @@ test "Agent terminal facts map into Product Task outcomes" {
     terminal.raw_stop_reason_code = @intFromEnum(agent.StopReason.checkpoint_budget_exhausted);
     terminal.failure = null;
     try std.testing.expectEqual(
-        TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .resource_limit },
+        TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .conversation_too_large },
         classifyAgentTerminal(&terminal),
     );
 

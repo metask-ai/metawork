@@ -378,7 +378,7 @@ pub const Coordinator = struct {
         if (self.download) |job| {
             // A new document cannot coalesce onto a revoked old document's
             // job, even while that job is finishing its cancellation drain.
-            if (job.cancellation.state.load(.acquire) != 0) return .unavailable;
+            if (job.cancellation.state.isSet()) return .unavailable;
             return if (std.mem.eql(u8, expected_version, job.work.download.version.text.slice())) .accepted else .rejected;
         }
         const input = self.management.begin_download_fn(self.management.context, expected_version) orelse return .rejected;
@@ -392,7 +392,7 @@ pub const Coordinator = struct {
     }
 
     fn recordPreparation(self: *Coordinator, version: update.Version, result: update.InstallResult, status: ?u16, origin: ?log.Origin) void {
-        if (self.log_sink) |sink| sink.record(if (result == .ready) .info else .@"error", .@"update.install_finished", .{
+        if (self.log_sink) |sink| sink.record(if (result == .ready or result == .cancelled) .info else .@"error", .@"update.install_finished", .{
             .stage = .prepare,
             .result = result,
             .version = log.Version.init(version.text.slice()),
@@ -434,8 +434,15 @@ pub const Coordinator = struct {
 
     pub fn cancelInstall(self: *Coordinator, expected_version: []const u8) Outcome {
         self.assertMain();
-        if (self.stopped or !self.sdk_updates or !self.engine_status.matches(expected_version)) return .rejected;
-        return if (macos_update.request("cancel", "").ok) .accepted else .unavailable;
+        if (self.stopped) return .rejected;
+        if (self.sdk_updates) {
+            if (!self.engine_status.matches(expected_version)) return .rejected;
+            return if (macos_update.request("cancel", "").ok) .accepted else .unavailable;
+        }
+        const job = self.install orelse return .rejected;
+        if (job.work != .install or !std.mem.eql(u8, expected_version, job.work.install.version.text.slice())) return .rejected;
+        job.cancel();
+        return .accepted;
     }
 
     pub fn requestRestart(self: *Coordinator, expected_version: []const u8) Outcome {
@@ -610,7 +617,7 @@ pub const Coordinator = struct {
         };
         if (self.download) |job| if (job.finished.load(.acquire)) {
             job.join();
-            if (job.cancellation.state.load(.acquire) == 0) self.recordDownload(job.head_result, job.status, job.cancellation.http_request, switch (job.head_result) {
+            if (!job.cancellation.state.isSet()) self.recordDownload(job.head_result, job.status, job.cancellation.http_request, switch (job.head_result) {
                 .accessible => null,
                 .unsupported, .invalid_link => .external_service,
                 .network, .timeout => job.failureOrigin(.environment),
@@ -625,9 +632,10 @@ pub const Coordinator = struct {
         if (self.install) |job| if (job.finished.load(.acquire)) {
             job.join();
             if (job.work == .install) {
-                self.management.complete_install_fn(self.management.context, job.work.install.id, job.install_result);
-                self.recordPreparation(job.work.install.version, job.install_result, job.status, switch (job.install_result) {
-                    .ready => null,
+                const result: update.InstallResult = if (!job.cancellation.state.isSet()) job.install_result else .cancelled;
+                self.management.complete_install_fn(self.management.context, job.work.install.id, result);
+                self.recordPreparation(job.work.install.version, result, job.status, switch (result) {
+                    .ready, .cancelled => null,
                     .verification_failed => .external_service,
                     .storage, .unavailable => .environment,
                     .network, .timeout => job.failureOrigin(.environment),
@@ -697,6 +705,7 @@ const TestHost = struct {
     diagnostic: ?update.CheckDiagnostic = null,
     fail_check: ?http.Error = null,
     block_download: bool = false,
+    block_install: bool = false,
     block_check: bool = false,
     body: []const u8 = "{\"version\":\"0.2.8\",\"downloads\":{\"macos\":{\"arm64\":\"https://downloads.metask-ai.com/metawork/new.dmg?release=0.2.8\"}}}",
     installer_body: []const u8 = "installer",
@@ -764,9 +773,12 @@ const TestHost = struct {
     }
     fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *http.Cancellation) http.Error!u16 {
         _ = url;
-        _ = cancellation;
         const self = owner(context);
         _ = self.requests.fetchAdd(1, .release);
+        if (self.block_install) {
+            while (!cancellation.state.isSet()) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            return error.Cancelled;
+        }
         sink.writeAll(self.installer_body) catch return error.InvalidResponse;
         sink.flush() catch return error.InvalidResponse;
         return 200;
@@ -807,7 +819,7 @@ const TestHost = struct {
         _ = self.requests.fetchAdd(1, .release);
         diagnostic.* = self.diagnostic;
         if ((request == .manifest and self.block_check) or (request == .download and self.block_download)) {
-            while (cancellation.state.load(.acquire) == 0) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            while (!cancellation.state.isSet()) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
         }
         if (request == .download) return .{ .status = self.head_status };
@@ -837,6 +849,48 @@ const TestHost = struct {
         return error.UpdateDidNotStart;
     }
 };
+
+pub fn testDistributionBrowserDownload(start: fn (*Coordinator) void) !void {
+    // A configured engine with a missing feed fails the check. An unconfigured
+    // engine reports unsupported and would mask the regression via fallback.
+    var backend: TestMacos = .{ .envelope = "<html>Not found</html>" };
+    engine.configure(.{
+        .feed_url = "https://example.com/{channel}/{target}",
+        .public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+        .channels = &.{"stable"},
+        .bundle_id = "dev.test",
+        .version = "0.2.7",
+        .target = "macos-aarch64",
+        .backend = backend.backend(),
+    });
+    defer engine.configure(.{});
+    var host = try TestHost.init();
+    const windows = @import("builtin").os.tag == .windows;
+    host.state.target = if (windows) .{ .os = .windows, .arch = .x64 } else .{ .os = .macos, .arch = .arm64 };
+    host.body =
+        \\{"version":"0.2.8","downloads":{
+        \\"macos":{"arm64":"https://downloads.metask-ai.com/metawork/new.dmg"},
+        \\"windows":{"x64":"https://downloads.metask-ai.com/metawork/new.exe"}}}
+    ;
+    var coordinator = host.coordinator();
+    start(&coordinator);
+    defer coordinator.shutdown();
+    host.now_ms = update.Limits.initial_delay_ms;
+    coordinator.onTimer();
+    engine.join();
+    try TestHost.settle(&coordinator);
+    const view = host.state.view();
+    try std.testing.expect(view.updateAvailable and view.downloadAvailable and !view.installAvailable);
+    try std.testing.expectEqualStrings("0.2.8", view.latestVersion.?);
+    try std.testing.expectEqual(1, host.requests.load(.acquire));
+    try std.testing.expectEqual(0, host.opened);
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestDownload("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(2, host.requests.load(.acquire));
+    try std.testing.expectEqual(1, host.opened);
+    const expected_url = "https://downloads.metask-ai.com/metawork/" ++ (if (windows) "new.exe" else "new.dmg");
+    try std.testing.expectEqualStrings(expected_url, host.last_url[0..host.last_url_len]);
+}
 
 test "updates lifecycle starts after delay, coalesces requests and recovers a missed wake with its timer" {
     var host = try TestHost.init();
@@ -1065,6 +1119,38 @@ test "updates keep only a fully verified installer and launch it for the confirm
     try std.testing.expectEqual(@as(usize, 1), host.launched);
     try std.testing.expect(std.mem.endsWith(u8, host.last_launch[0..host.last_launch_len], "metawork-0.2.8-setup.exe"));
     try std.testing.expectEqual(update.InstallState.launching, host.state.view().installState);
+}
+
+test "updates cancel a Windows installer download and allow a later one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ root, "updates" });
+    defer std.testing.allocator.free(directory);
+
+    var host = try signedWindowsHost("installer", "installer", 9);
+    var coordinator = host.coordinatorAt(directory);
+    coordinator.start(false);
+    defer coordinator.shutdown();
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(Outcome.rejected, coordinator.cancelInstall("0.2.8"));
+    host.block_install = true;
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try host.awaitRequests(1);
+    try std.testing.expectEqual(update.InstallState.downloading, host.state.view().installState);
+    try std.testing.expectEqual(Outcome.rejected, coordinator.cancelInstall("0.2.9"));
+    try std.testing.expectEqual(Outcome.accepted, coordinator.cancelInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(update.InstallState.idle, host.state.view().installState);
+    try std.testing.expectEqual(update.InstallError.none, host.state.view().installError);
+    try std.testing.expect(host.state.view().installAvailable);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates/metawork-0.2.8-setup.exe", .{}));
+
+    host.block_install = false;
+    try std.testing.expectEqual(Outcome.accepted, coordinator.requestInstall("0.2.8"));
+    try TestHost.settle(&coordinator);
+    try std.testing.expectEqual(update.InstallState.ready, host.state.view().installState);
 }
 
 test "updates refuse a tampered, truncated or oversized installer and never name it" {

@@ -390,7 +390,7 @@ extern "kernel32" fn WaitForSingleObject(HANDLE, DWORD) callconv(.winapi) DWORD;
 pub fn installRoot(buffer: []u8) ![]const u8 {
     var value: [4096]u16 = undefined;
     var bytes: DWORD = @sizeOf(@TypeOf(value));
-    const key = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1");
+    const key = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.metask.metawork.dev");
     const name = std.unicode.utf8ToUtf16LeStringLiteral("InstallLocation");
     // HKEY_CURRENT_USER, 64-bit registry view, REG_SZ only.
     if (RegGetValueW(-2147483647, key, name, 0x10002, null, &value, &bytes) != 0 or bytes <= 2 or bytes > @sizeOf(@TypeOf(value))) return error.InstallationUnavailable;
