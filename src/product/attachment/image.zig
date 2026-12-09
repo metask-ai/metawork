@@ -193,7 +193,7 @@ test "attachment model PNG preserves pixels within limits and bounds thin images
         var work = try Work.fromOriginal(a, try a.dupe(u8, original), .png);
         defer work.deinit(a);
         try std.testing.expectEqual(@max(size.width, size.height) <= 2000, work.passthrough);
-        try work.decode(a, .{ .decode_fn = attachment.testing.decode });
+        if (!work.passthrough) try work.decode(a, .{ .decode_fn = attachment.testing.decode });
         try work.renderModel(a);
         const result = try container.inspect(work.model);
         try std.testing.expectEqual(@min(2000, size.width), result.width);

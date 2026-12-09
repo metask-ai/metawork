@@ -2200,3 +2200,28 @@ test "project membership migration retains hidden identity and explicit null acr
         "UPDATE workspaces SET project_entry=1 WHERE visible=0",
     }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }
+
+test "budget causes require the migration after live profile ownership" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const cause: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET cause='conversation_too_large'" } };
+    const attempt: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_attempt='export_size_limit'" } };
+    try std.testing.expectEqualStrings("run_budget_causes", schema.migrations[19].name);
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]);
+        defer db.destroy() catch unreachable;
+        try insertAtVersion(a, db.capability(), state, 19);
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{cause}));
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{attempt}));
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+    defer db.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, 20), db.schemaVersion());
+    try expectSame(a, db.capability(), state);
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{ cause, attempt }));
+}

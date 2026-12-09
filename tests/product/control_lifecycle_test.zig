@@ -13473,6 +13473,7 @@ test "budget refusal preserves the original for one explicit resend using only s
     defer store.deinit();
     var configuration = productControlConfiguration();
     configuration.attachment_store = &store;
+    configuration.attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage };
     for ([_]u64{ 4096, profile.hard_bytes - profile.provider_result_cap_bytes }, [_]task_state.RunCause{ .admission_budget_unknown, .conversation_too_large }) |usage, expected| {
         fake_core.reset();
         fake_core.setNextPlan(.checkpoint_budget_required);
@@ -13494,7 +13495,7 @@ test "budget refusal preserves the original for one explicit resend using only s
         var ids: [2]u64 = undefined;
         if (with_files) {
             var descriptors: [2]product_control.AttachmentDescriptor = undefined;
-            const ready = try control.stageAttachments(&.{ .{ .display_name = "a.pdf", .bytes = "one" }, .{ .display_name = "b.pdf", .bytes = "two" } }, &descriptors);
+            const ready = try control.stageAttachments(&.{ .{ .display_name = "a.png", .bytes = product_control.TestSupport.attachment_images.png }, .{ .display_name = "b.pdf", .bytes = "two" } }, &descriptors);
             ids = .{ ready[0].id, ready[1].id };
         }
         const accepted = try control.sendInput("original", task_id, if (with_files) .{ .multimodal = .{ .text = original, .attachment_ids = &ids } } else .{ .text = original });
@@ -13507,7 +13508,10 @@ test "budget refusal preserves the original for one explicit resend using only s
         try std.testing.expectEqualStrings(original, if (with_files) payload.multimodal.text else payload.text);
         if (with_files) for (payload.multimodal.attachments) |attachment| {
             try std.testing.expectEqual(0, attachment.resource_id);
-            try std.testing.expect(std.mem.indexOf(u8, attachment.bytes, "file_path=") != null);
+            if (attachment.kind == .image) {
+                try std.testing.expectEqualSlices(u8, product_control.TestSupport.attachment_images.png, attachment.bytes);
+                try std.testing.expect(std.mem.indexOf(u8, attachment.reference, "file_path=") != null);
+            } else try std.testing.expect(std.mem.indexOf(u8, attachment.bytes, "file_path=") != null);
         };
         try std.testing.expectEqual(usage, refused.observed_budget.?.durable_usage_bytes);
         if (with_files) try std.testing.expect(refused.host_input_bytes.? > original.len) else try std.testing.expectEqual(original.len, refused.host_input_bytes.?);
