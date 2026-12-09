@@ -1246,6 +1246,7 @@ test("task ellipsis entries reuse the context menu without selecting a Task or c
   assert.equal(rows.length, 2);
   const expected = [
     "Rename",
+    "Pin conversation",
     "Archive",
     "Change project",
     "Permanently delete",
@@ -1329,6 +1330,12 @@ test("task ellipsis supports keyboard navigation, anchors to its button, and res
   await waitFor(() => assertFocused(rename));
   await waitFor(() =>
     assert.deepEqual(contextMenuPosition(), { x: 250, y: 134 }),
+  );
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("menuitem", { name: "Pin conversation", exact: true }),
+    ),
   );
   await user.keyboard("{ArrowDown}");
   await waitFor(() =>
@@ -1943,6 +1950,12 @@ test("project removal menu and confirmation can be operated with the keyboard", 
   });
   await waitFor(() => assertFocused(open));
   await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
+    ),
+  );
+  await user.keyboard("{ArrowDown}");
   const remove = await screen.findByRole("menuitem", {
     name: "Remove project",
     exact: true,
@@ -1975,7 +1988,7 @@ test("project ellipsis shares the heading context menu without selecting a Task 
   const trigger = screen.getByRole("button", {
     name: "Project actions for metawork-test",
   });
-  const expected = ["Open project folder", "Remove project"];
+  const expected = ["Open project folder", "Pin project", "Remove project"];
   await user.click(heading);
   assert.equal(screen.queryByRole("menu"), null);
   await user.click(trigger);
@@ -2040,6 +2053,12 @@ test("project ellipsis anchors its menu, supports keyboard navigation and restor
   await waitFor(() => assertFocused(open));
   await waitFor(() =>
     assert.deepEqual(contextMenuPosition(), { x: 250, y: 134 }),
+  );
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
+    ),
   );
   await user.keyboard("{ArrowDown}");
   await waitFor(() =>
@@ -2559,7 +2578,7 @@ test("project selection is keyboard accessible and returns focus to the same cha
       screen.getByRole("menuitem", { name: "Rename", exact: true }),
     ),
   );
-  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+  await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
   const dialog = await screen.findByRole("dialog", {
     name: "Change project",
     exact: true,
@@ -2708,5 +2727,196 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   assert.equal(
     projects.queryByRole("button", { name: "Working directories" }),
     null,
+  );
+});
+
+function pinGroups() {
+  const recentToggle = screen.getByRole("button", {
+    name: "Collapse recent conversations",
+    exact: true,
+  });
+  const projectsToggle = screen.getByRole("button", {
+    name: "Collapse projects",
+    exact: true,
+  });
+  return {
+    pinned: document.querySelector(".task-pinned-projects"),
+    projects: document.getElementById(
+      projectsToggle.getAttribute("aria-controls"),
+    ),
+    recent: document.getElementById(recentToggle.getAttribute("aria-controls")),
+  };
+}
+
+function assertNoLocalPins() {
+  for (const key of [
+    "metawork.panel.tasks.pinned",
+    "metawork.panel.workspaces.pinnedProjects",
+  ])
+    assert.equal(window.localStorage.getItem(key), null);
+}
+
+test("pinning a conversation asks the Host and follows its snapshot, keeping the recent entry, order and draft", async (ctx) => {
+  const app = await renderApp(ctx);
+  const pins = [];
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "setTaskPinned",
+    async (taskId, pinned) => {
+      pins.push({ taskId, pinned });
+      return { applied: true, taskId, pinned, reason: null };
+    },
+  );
+  const editor = document.querySelector(".ai-composer textarea");
+  fireEvent.change(editor, {
+    target: { value: "Keep this draft while pinning" },
+  });
+  const { pinned, recent } = pinGroups();
+  const taskIn = (group, id = "3") =>
+    group.querySelector(`[data-task-id="${id}"]`);
+  const recentRows = () =>
+    [...recent.querySelectorAll("[data-task-id]")].map(
+      (row) => row.dataset.taskId,
+    );
+  const originalOrder = recentRows();
+  const project = document.querySelector(".task-project[data-workspace-id]");
+  assert.ok(taskIn(project));
+
+  // An archived Task keeps its pin but stays out of the pinned group.
+  await app.publishTask("4", { pinned: true });
+  assert.ok(
+    taskIn(pinned, "4") === null,
+    "taskIn(pinned, '4') should be absent",
+  );
+
+  fireEvent.contextMenu(taskIn(recent));
+  await app.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Pin conversation",
+      exact: true,
+    }),
+  );
+  await waitFor(() => assert.deepEqual(pins, [{ taskId: "3", pinned: true }]));
+  // Nothing moves until the Host publishes the pin.
+  assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent");
+  await app.publishTask("3", { pinned: true });
+  await waitFor(() => assert.ok(taskIn(pinned)));
+  assert.ok(taskIn(recent));
+  assert.ok(taskIn(project));
+  assert.deepEqual(recentRows(), originalOrder);
+  assert.equal(editor.value, "Keep this draft while pinning");
+  assertNoLocalPins();
+
+  fireEvent.contextMenu(taskIn(pinned));
+  await app.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Unpin conversation",
+      exact: true,
+    }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(pins.at(-1), { taskId: "3", pinned: false }),
+  );
+  await app.publishTask("3", { pinned: false });
+  await waitFor(() =>
+    assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent"),
+  );
+  assert.ok(taskIn(recent));
+  assert.equal(editor.value, "Keep this draft while pinning");
+  assertNoLocalPins();
+});
+
+test("pinning a project asks the Host with its epoch and moves it to the pinned group only from the snapshot", async (ctx) => {
+  const app = await renderApp(ctx);
+  const pins = [];
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "setProjectPinned",
+    async (workspaceId, expectedWorkspaceEpoch, pinned) => {
+      pins.push({ workspaceId, expectedWorkspaceEpoch, pinned });
+      return { accepted: true, workspaceId, reason: null };
+    },
+  );
+  const { pinned, projects } = pinGroups();
+  const workspace = app.snapshot.workspaces[0];
+  const projectIn = (group) =>
+    group.querySelector(`.task-project[data-workspace-id="${workspace.id}"]`);
+  assert.ok(projectIn(projects));
+  fireEvent.contextMenu(projectHeading());
+  await app.user.click(
+    await screen.findByRole("menuitem", { name: "Pin project", exact: true }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(pins, [
+      {
+        workspaceId: workspace.id,
+        expectedWorkspaceEpoch: workspace.epoch,
+        pinned: true,
+      },
+    ]),
+  );
+  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+  workspace.projectPinned = true;
+  await app.publishTask("3", {});
+  await waitFor(() => assert.ok(projectIn(pinned)));
+  assert.ok(
+    projectIn(projects) === null,
+    "projectIn(projects) should be absent",
+  );
+  assertNoLocalPins();
+
+  fireEvent.contextMenu(projectHeading());
+  await app.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Unpin project",
+      exact: true,
+    }),
+  );
+  await waitFor(() => assert.equal(pins.at(-1).pinned, false));
+  workspace.projectPinned = false;
+  await app.publishTask("3", {});
+  await waitFor(() => assert.ok(projectIn(projects)));
+  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+});
+
+test("pin rejections and unconfirmed timeouts explain themselves without retrying", async (ctx) => {
+  const app = await renderApp(ctx);
+  let calls = 0;
+  let outcome = {
+    applied: false,
+    taskId: "3",
+    pinned: null,
+    reason: "task_unavailable",
+  };
+  ctx.mock.method(BridgeClient.prototype, "setTaskPinned", async () => {
+    calls += 1;
+    if (outcome instanceof Error) throw outcome;
+    return outcome;
+  });
+  const { pinned } = pinGroups();
+  const pin = async () => {
+    fireEvent.contextMenu(taskRows("3")[0]);
+    await app.user.click(
+      await screen.findByRole("menuitem", {
+        name: "Pin conversation",
+        exact: true,
+      }),
+    );
+  };
+  await pin();
+  await screen.findByText("Could not update the pin. Refresh and try again.");
+  assert.ok(
+    pinned.querySelector('[data-task-id="3"]') === null,
+    "pinned.querySelector('[data-task-id='3']') should be absent",
+  );
+  outcome = new BridgeCommandTimeoutError("metawork.tasks.setPinned", 10000);
+  await pin();
+  await screen.findByText(
+    "The pin change is not confirmed. Refresh to check whether it is pinned.",
+  );
+  assert.equal(calls, 2);
+  assert.ok(
+    pinned.querySelector('[data-task-id="3"]') === null,
+    "pinned.querySelector('[data-task-id='3']') should be absent",
   );
 });

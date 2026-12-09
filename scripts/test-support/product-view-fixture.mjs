@@ -182,7 +182,10 @@ export function productViewFixture(
           excerpt: run.excerpt ?? runExcerpt(run.input),
         })),
         task: {
-          ...selected,
+          // A pin is a Task index fact; the page does not publish it.
+          ...Object.fromEntries(
+            Object.entries(selected).filter(([key]) => key !== "pinned"),
+          ),
           compactBlocker: deriveTaskActions
             ? taskActionBlockers(selected).compactBlocker
             : selected.compactBlocker,
