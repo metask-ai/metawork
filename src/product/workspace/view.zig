@@ -126,6 +126,7 @@ fn writeObject(
         fact.epoch = std.math.maxInt(u64);
         fact.recent_order = std.math.maxInt(u64);
         fact.project_entry = false; // Longer JSON boolean.
+        fact.project_pinned = false;
         fact.authorization = comptime longestTag(workspace.Authorization);
         fact.last_removal_failure = comptime longestTag(workspace.RemovalFailure);
         signals = .{
@@ -142,8 +143,9 @@ fn writeObject(
     try writeText(provider, writer, fact.display_name);
     writer.writeAll(",\"canonicalRoot\":") catch return error.SnapshotTooLarge;
     try writeText(provider, writer, fact.projected_root);
-    writer.print(",\"projectEntry\":{},\"redacted\":{},\"authorization\":\"{s}\",\"lastRemovalFailure\":", .{
+    writer.print(",\"projectEntry\":{},\"projectPinned\":{},\"redacted\":{},\"authorization\":\"{s}\",\"lastRemovalFailure\":", .{
         fact.project_entry,
+        fact.project_pinned,
         redacted,
         @tagName(fact.authorization),
     }) catch return error.SnapshotTooLarge;

@@ -71,6 +71,8 @@ pub const Facts = struct {
     visible: bool,
     recent_order: u64,
     project_entry: bool = false,
+    /// The user pinned this project. Only a project entry can hold it.
+    project_pinned: bool = false,
 };
 
 pub const Binding = struct {
@@ -104,6 +106,8 @@ pub const HistoryFact = struct {
     visible: bool,
     recent_order: u64,
     project_entry: bool = false,
+    /// The user pinned this project. Only a project entry can hold it.
+    project_pinned: bool = false,
 };
 
 pub const RestoreFact = HistoryFact;
@@ -198,6 +202,8 @@ const Record = struct {
     visible: bool = true,
     recent_order: u64,
     project_entry: bool = false,
+    /// The user pinned this project. Only a project entry can hold it.
+    project_pinned: bool = false,
 };
 
 const ExistingState = struct {
@@ -208,6 +214,7 @@ const ExistingState = struct {
     epoch: u64,
     recent_order: u64,
     project_entry: bool,
+    project_pinned: bool,
 };
 
 pub const OpenPreparation = struct {
@@ -634,6 +641,7 @@ pub const Runtime = struct {
             .visible = record.visible,
             .recent_order = record.recent_order,
             .project_entry = record.project_entry,
+            .project_pinned = record.project_pinned,
         };
     }
 
@@ -816,6 +824,7 @@ pub const Runtime = struct {
                 .epoch = record.epoch,
                 .recent_order = record.recent_order,
                 .project_entry = record.project_entry,
+                .project_pinned = record.project_pinned,
             };
             if (!retain_authorization) {
                 record.trust = if (next_temporary) |root|
@@ -916,6 +925,7 @@ pub const Runtime = struct {
                 record.authorization = previous.authorization;
                 record.visible = previous.visible;
                 record.project_entry = previous.project_entry;
+                record.project_pinned = previous.project_pinned;
                 record.epoch = previous.epoch;
                 record.recent_order = previous.recent_order;
             },
@@ -954,20 +964,50 @@ pub const Runtime = struct {
         return displaced;
     }
 
-    pub fn setProjectEntry(self: *Runtime, id: u64, expected_epoch: u64, entry: bool) Error!bool {
+    /// A project entry and the pin it carries. Removing the entry drops the
+    /// pin; restoring this value puts both back.
+    pub const ProjectEntry = struct { entry: bool, pinned: bool };
+
+    pub fn setProjectEntry(self: *Runtime, id: u64, expected_epoch: u64, entry: bool) Error!ProjectEntry {
+        const record = try self.projectRecord(id, expected_epoch);
+        const previous: ProjectEntry = .{ .entry = record.project_entry, .pinned = record.project_pinned };
+        record.project_entry = entry;
+        if (!entry) record.project_pinned = false;
+        return previous;
+    }
+
+    /// Undoes `setProjectEntry` or `setProjectPinned` after a later step of
+    /// the same mutation failed.
+    pub fn restoreProjectEntry(self: *Runtime, id: u64, previous: ProjectEntry) void {
+        const index = self.findIndex(id) orelse unreachable;
+        const record = &self.records[index].?;
+        std.debug.assert(previous.entry or !previous.pinned);
+        record.project_entry = previous.entry;
+        record.project_pinned = previous.pinned;
+    }
+
+    /// Returns whether this operation installed a new entry.
+    pub fn ensureProjectEntry(self: *Runtime, id: u64, expected_epoch: u64) Error!bool {
+        return !(try self.setProjectEntry(id, expected_epoch, true)).entry;
+    }
+
+    /// Pins or unpins a project. Only a current project entry can be pinned;
+    /// unpinning one that has none already holds.
+    pub fn setProjectPinned(self: *Runtime, id: u64, expected_epoch: u64, pinned: bool) Error!ProjectEntry {
+        const record = try self.projectRecord(id, expected_epoch);
+        const previous: ProjectEntry = .{ .entry = record.project_entry, .pinned = record.project_pinned };
+        if (pinned and !record.project_entry) return error.UnknownWorkspace;
+        record.project_pinned = pinned;
+        return previous;
+    }
+
+    fn projectRecord(self: *Runtime, id: u64, expected_epoch: u64) Error!*Record {
         const index = self.findIndex(id) orelse return error.UnknownWorkspace;
         const record = &self.records[index].?;
         if (record.kind != .manual or !record.visible) return error.UnknownWorkspace;
         if (expected_epoch == 0 or record.epoch != expected_epoch) return error.WorkspaceEpochMismatch;
         if (record.authorization == .removing) return error.WorkspaceRemovalInProgress;
-        const previous = record.project_entry;
-        record.project_entry = entry;
-        return previous;
-    }
-
-    /// Returns whether this operation installed a new entry.
-    pub fn ensureProjectEntry(self: *Runtime, id: u64, expected_epoch: u64) Error!bool {
-        return !(try self.setProjectEntry(id, expected_epoch, true));
+        return record;
     }
 
     pub fn prepareRemoval(
@@ -1039,6 +1079,7 @@ pub const Runtime = struct {
                 record.authorization = .reauthorization_required;
                 record.visible = false;
                 record.project_entry = false;
+                record.project_pinned = false;
             },
         }
         return true;
@@ -1262,6 +1303,7 @@ pub const Runtime = struct {
         fact: RestoreFact,
         storage: Storage,
     ) Error!void {
+        if (fact.project_pinned and !fact.project_entry) return error.InvalidWorkspace;
         const target = try self.reserveSlot();
         const authorization = try self.restoredAuthorization(fact);
         const canonical_root = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
@@ -1286,6 +1328,7 @@ pub const Runtime = struct {
             .visible = fact.visible,
             .recent_order = fact.recent_order,
             .project_entry = fact.project_entry,
+            .project_pinned = fact.project_pinned,
         };
     }
 
@@ -1408,6 +1451,7 @@ fn factsFromRecord(record: *const Record) Facts {
         .visible = record.visible,
         .recent_order = record.recent_order,
         .project_entry = record.project_entry,
+        .project_pinned = record.project_pinned,
     };
 }
 
@@ -1507,6 +1551,7 @@ pub const testing = if (builtin.is_test) struct {
         record.automatic_task_id = task_id;
         record.visible = false;
         record.project_entry = false;
+        record.project_pinned = false;
         record.recent_order = 0;
     }
 

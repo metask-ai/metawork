@@ -27,6 +27,8 @@ import {
   assertHandoffSaved,
   decodeTaskCreateResult,
   decodeTaskProjectResult,
+  decodeTaskPinnedResult,
+  decodeProjectPinResult,
   decodeTaskCompactResult,
   decodeTaskModelSelectionResult,
   decodeTaskRestoreResult,
@@ -220,6 +222,38 @@ test("project entry removal is a strict fact independent of Task directory and W
     value.workspaces[0].projectEntry = invalid;
     assert.throws(() => decodeWorkbenchSnapshot(value), /projectEntry/);
   }
+});
+
+test("Task and project pins are required Host facts and a project pin needs its entry", () => {
+  const view = productViewFixture(fixture);
+  view.taskIndex[0].pinned = true;
+  view.workspaces[0].projectPinned = true;
+  const decoded = decodeScopedSnapshot(view);
+  assert.equal(decoded.taskIndex[0].pinned, true);
+  assert.equal(decoded.workspaces[0].projectPinned, true);
+  assert.equal(decoded.taskIndex[0].recentOrder, view.taskIndex[0].recentOrder);
+  for (const invalid of [undefined, null, "true", 1]) {
+    const task = clone(view);
+    task.taskIndex[0].pinned = invalid;
+    assert.throws(() => decodeScopedSnapshot(task), /pinned/);
+    const project = clone(view);
+    project.workspaces[0].projectPinned = invalid;
+    assert.throws(() => decodeScopedSnapshot(project), /projectPinned/);
+  }
+  const misplaced = clone(view);
+  misplaced.taskPage.task.pinned = true;
+  assert.throws(() => decodeScopedSnapshot(misplaced), /unexpected fields: 1/);
+  const removed = clone(view);
+  removed.workspaces[0].projectEntry = false;
+  assert.throws(
+    () => decodeScopedSnapshot(removed),
+    /only a project entry can be pinned/,
+  );
+  removed.workspaces[0].projectPinned = false;
+  assert.equal(
+    decodeScopedSnapshot(removed).workspaces[0].projectPinned,
+    false,
+  );
 });
 
 test("approval mode defaults and captured Task mode remain separate strict facts", () => {
@@ -4887,6 +4921,61 @@ test("Task project results validate identity, nullable target and exact business
     reason: "project_unavailable",
   };
   assert.deepEqual(decodeTaskProjectResult(rejected, "3"), rejected);
+});
+
+test("pin results validate identity, the committed value and exact business rejection", () => {
+  const applied = { applied: true, taskId: "3", pinned: true, reason: null };
+  assert.deepEqual(decodeTaskPinnedResult(applied, "3"), applied);
+  assert.deepEqual(decodeTaskPinnedResult({ ...applied, pinned: false }, "3"), {
+    ...applied,
+    pinned: false,
+  });
+  for (const invalid of [
+    { ...applied, pinned: null },
+    { ...applied, reason: "task_missing" },
+    { ...applied, applied: false, reason: "task_missing" },
+    { ...applied, recentOrder: "1" },
+  ])
+    assert.throws(() => decodeTaskPinnedResult(invalid, "3"));
+  assert.throws(
+    () => decodeTaskPinnedResult(applied, "4"),
+    /identity mismatch/,
+  );
+  for (const reason of ["task_missing", "task_unavailable", "shutting_down"]) {
+    const rejected = { applied: false, taskId: "3", pinned: null, reason };
+    assert.deepEqual(decodeTaskPinnedResult(rejected, "3"), rejected);
+  }
+  assert.throws(() =>
+    decodeTaskPinnedResult(
+      {
+        applied: false,
+        taskId: "3",
+        pinned: null,
+        reason: "project_unavailable",
+      },
+      "3",
+    ),
+  );
+
+  const accepted = { accepted: true, workspaceId: "1", reason: null };
+  assert.deepEqual(decodeProjectPinResult(accepted, "1"), accepted);
+  for (const reason of [
+    "workspace_unavailable",
+    "workspace_changed",
+    "workspace_removing",
+    "capacity_reached",
+  ]) {
+    const rejected = { accepted: false, workspaceId: "1", reason };
+    assert.deepEqual(decodeProjectPinResult(rejected, "1"), rejected);
+  }
+  for (const invalid of [
+    { ...accepted, reason: "workspace_changed" },
+    { accepted: false, workspaceId: "1", reason: null },
+    { accepted: false, workspaceId: "1", reason: "task_close_failed" },
+    { ...accepted, workspaceId: "2" },
+    { ...accepted, pinned: true },
+  ])
+    assert.throws(() => decodeProjectPinResult(invalid, "1"));
 });
 
 test("handoff contracts distinguish an empty confirmed history, ambiguous defaults and a recovered creation", () => {

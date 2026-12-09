@@ -59,6 +59,8 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "pinned", .version = 21 },
+    .{ .column = "project_pinned", .version = 21 },
     .{ .column = "last_live_profile_run_id", .version = 19 },
     .{ .column = "after_output_count", .version = 18 },
     .{ .column = "model_error_json", .version = 2 },
@@ -2219,9 +2221,66 @@ test "budget causes require the migration after live profile ownership" {
         try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{cause}));
         try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{attempt}));
     }
-    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
     defer db.destroy() catch unreachable;
-    try std.testing.expectEqual(@as(u32, 20), db.schemaVersion());
+    try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
     try expectSame(a, db.capability(), state);
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{ cause, attempt }));
+}
+
+test "pins migrate unset, persist with their Task and project entry, and need that entry" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    try std.testing.expectEqualStrings("task_project_pinning", schema.migrations[20].name);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 20);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| try std.testing.expect(!task.pinned);
+        for (upgraded.workspaces) |workspace| try std.testing.expect(!workspace.project_pinned);
+    }
+
+    // The fixture Task is archived; archiving keeps its pin.
+    try std.testing.expect(state.tasks[0].archived);
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    state.tasks[0].pinned = true;
+    state.workspaces[0].project_pinned = true;
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    const pinned = try history.load(a, db.capability());
+    try std.testing.expect(pinned.tasks[0].pinned and pinned.tasks[0].archived);
+    try std.testing.expect(pinned.workspaces[0].project_pinned and pinned.workspaces[0].project_entry);
+
+    // An older build cannot open the store once the pins are part of it.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]));
+
+    for ([_][]const u8{
+        "UPDATE tasks SET pinned=2",
+        "UPDATE tasks SET pinned='yes'",
+        "UPDATE workspaces SET project_entry=0",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const removed: sql.Mutation = .{ .statement = .{ .sql = "UPDATE workspaces SET project_entry=0,project_pinned=0" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{removed}));
+    const orphan: sql.Mutation = .{ .statement = .{ .sql = "UPDATE workspaces SET project_pinned=1" } };
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{orphan}));
 }

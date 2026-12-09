@@ -256,8 +256,8 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     try writeActionBlocker(writer, "deleteBlocker", delete_blocker);
     writer.writeAll(",\"projectId\":") catch return error.SnapshotTooLarge;
     if (task.durable.project_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
-        task.durable.workspace_id, task.durable.archived, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
+    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"pinned\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
+        task.durable.workspace_id, task.durable.archived, task.durable.pinned, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
     }) catch return error.SnapshotTooLarge;
     if (task_policy.currentRunProjection(task)) |current| {
         jsonValue(writer, @tagName(current.phase)) catch return error.SnapshotTooLarge;

@@ -258,6 +258,7 @@ import type {
   TaskModelSelectionAvailability,
   ModelRef,
   TaskSummary,
+  WorkspaceView,
   FileReferenceView,
   FileTarget,
   FileChangeDiffResult,
@@ -3470,6 +3471,96 @@ export default function App() {
     }
     await refreshSnapshot().catch(() => undefined);
   }
+  async function setTaskPinned(task: TaskSummary, pinned: boolean) {
+    if (
+      workbenchMutationDisabled ||
+      task.historyReadOnly ||
+      task.lifecycle !== "open" ||
+      task.deletionStatus === "deleting"
+    )
+      return;
+    const audience = { scope: "task" as const, taskId: task.id };
+    const token = beginOperationFeedback(`task:pin:${task.id}`, audience);
+    try {
+      const result = await client.setTaskPinned(task.id, pinned);
+      settleOperationFeedback(
+        token,
+        result.applied
+          ? null
+          : attentionStatus("task.pin_failed", audience, {
+              diagnostic: result.reason,
+            }),
+      );
+    } catch (error) {
+      await refreshSnapshot().catch(() => undefined);
+      const confirmed =
+        error instanceof BridgeCommandTimeoutError &&
+        latestSnapshotRef.current?.taskIndex.find(
+          (current) => current.id === task.id,
+        )?.pinned === pinned;
+      settleOperationFeedback(
+        token,
+        confirmed
+          ? null
+          : attentionStatus(
+              error instanceof BridgeCommandTimeoutError
+                ? "task.pin_not_confirmed"
+                : "task.pin_failed",
+              audience,
+              { diagnostic: errorText(error) },
+            ),
+      );
+      return;
+    }
+    await refreshSnapshot().catch(() => undefined);
+  }
+  async function setProjectPinned(workspace: WorkspaceView, pinned: boolean) {
+    if (workbenchMutationDisabled) return;
+    const audience = {
+      scope: "workspace" as const,
+      workspaceId: workspace.id,
+    };
+    const token = beginOperationFeedback(
+      `workspace:pin:${workspace.id}`,
+      audience,
+    );
+    try {
+      const result = await client.setProjectPinned(
+        workspace.id,
+        workspace.epoch,
+        pinned,
+      );
+      settleOperationFeedback(
+        token,
+        result.reason === null
+          ? null
+          : attentionStatus("workspace.pin_failed", audience, {
+              diagnostic: result.reason,
+            }),
+      );
+    } catch (error) {
+      await refreshSnapshot().catch(() => undefined);
+      const confirmed =
+        error instanceof BridgeCommandTimeoutError &&
+        latestSnapshotRef.current?.workspaces.find(
+          (current) => current.id === workspace.id,
+        )?.projectPinned === pinned;
+      settleOperationFeedback(
+        token,
+        confirmed
+          ? null
+          : attentionStatus(
+              error instanceof BridgeCommandTimeoutError
+                ? "workspace.pin_not_confirmed"
+                : "workspace.pin_failed",
+              audience,
+              { diagnostic: errorText(error) },
+            ),
+      );
+      return;
+    }
+    await refreshSnapshot().catch(() => undefined);
+  }
   function openTask(taskId: string) {
     setHandoffId(null);
     setHandoffNotice(null);
@@ -5409,9 +5500,19 @@ export default function App() {
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
-  function renderProjectFeedback(task: TaskSummary) {
-    const entry = statuses.entries[`task:project:${task.id}`];
+  function renderProjectPinFeedback(workspace: WorkspaceView) {
+    const entry = statuses.entries[`workspace:pin:${workspace.id}`];
     return entry?.tone === "attention" && !entry.dismissed ? (
+      <p role="status" className="task-list-empty">
+        {t(entry.id, entry.values)}
+      </p>
+    ) : null;
+  }
+  function renderProjectFeedback(task: TaskSummary) {
+    const entry = [`task:project:${task.id}`, `task:pin:${task.id}`]
+      .map((key) => statuses.entries[key])
+      .find((value) => value?.tone === "attention" && !value.dismissed);
+    return entry ? (
       <p role="status" className="task-list-empty">
         {t(entry.id, entry.values)}
       </p>
@@ -6425,6 +6526,9 @@ export default function App() {
                         }}
                         onTaskAction={handleTaskAction}
                         onSetProject={changeTaskProject}
+                        onSetTaskPinned={(task, pinned) =>
+                          void setTaskPinned(task, pinned)
+                        }
                         renderProjectFeedback={renderProjectFeedback}
                         onAddProject={() => void addProject()}
                         addProjectNotice={
@@ -6438,33 +6542,43 @@ export default function App() {
                           ) : undefined
                         }
                         renderWorkspaceHeading={(workspace, heading) => (
-                          <WorkspaceRemovalMenu
-                            workspace={workspace}
-                            openDisabled={workbenchMutationDisabled}
-                            onNewTask={() => {
-                              dismissDrawer();
-                              openNewTaskDraft(workspace.id);
-                            }}
-                            onOpen={() =>
-                              client.openWorkspace(
-                                workspace.id,
-                                workspace.epoch,
-                              )
-                            }
-                            onRemove={async () => {
-                              try {
-                                const result = await client.removeProject(
+                          <>
+                            <WorkspaceRemovalMenu
+                              workspace={workspace}
+                              pinned={workspace.projectPinned}
+                              onTogglePin={() =>
+                                void setProjectPinned(
+                                  workspace,
+                                  !workspace.projectPinned,
+                                )
+                              }
+                              openDisabled={workbenchMutationDisabled}
+                              onNewTask={() => {
+                                dismissDrawer();
+                                openNewTaskDraft(workspace.id);
+                              }}
+                              onOpen={() =>
+                                client.openWorkspace(
                                   workspace.id,
                                   workspace.epoch,
-                                );
-                                return result.accepted;
-                              } finally {
-                                await refreshSnapshot();
+                                )
                               }
-                            }}
-                          >
-                            {heading}
-                          </WorkspaceRemovalMenu>
+                              onRemove={async () => {
+                                try {
+                                  const result = await client.removeProject(
+                                    workspace.id,
+                                    workspace.epoch,
+                                  );
+                                  return result.accepted;
+                                } finally {
+                                  await refreshSnapshot();
+                                }
+                              }}
+                            >
+                              {heading}
+                            </WorkspaceRemovalMenu>
+                            {renderProjectPinFeedback(workspace)}
+                          </>
                         )}
                         taskMutationDisabled={workbenchMutationDisabled}
                         synchronized={!bridgeUnavailable}
