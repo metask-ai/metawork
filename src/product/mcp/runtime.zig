@@ -721,7 +721,9 @@ pub const Runtime = struct {
     /// running refresh that started before the loss cannot stand in for an
     /// attempt; its completion drives again. A paused catalog refreshes
     /// nothing, so the losses wait and carry on once a refresh or an apply
-    /// lifts the pause. Returns whether a refresh was queued.
+    /// lifts the pause. A loss keeps its due time until a refresh carries its
+    /// attempt, so when none can be queued the timer still comes back for
+    /// it. Returns whether a refresh was queued.
     fn driveConnectionRecovery(self: *Runtime) bool {
         if (self.shutting_down or self.state.connection_losses.items.len == 0) return false;
         if (self.state.refresh_paused) return false;
@@ -736,25 +738,46 @@ pub const Runtime = struct {
                 // or shutdown cancelled it. That is no attempt.
                 loss.recovery_generation = null;
             }
-            if (loss.next_attempt_ms) |due| {
-                const now = now_ms orelse continue;
-                if (now < due) continue;
-                loss.next_attempt_ms = null;
-            }
+            if (!attemptDue(loss, now_ms)) continue;
             if (coming) |generation| if (generation >= loss.reported_after) {
-                loss.recovery_generation = generation;
+                beginAttempt(loss, generation);
                 continue;
             };
             needs_refresh = true;
         }
         if (!needs_refresh or self.refresh_job != null) return false;
-        _ = self.queueRefresh(.connection_lost, false, false) catch return false;
-        const queued = self.comingRefreshGeneration() orelse return false;
+        // A refresh that fails to start may still be queued to start later.
+        _ = self.queueRefresh(.connection_lost, false, false) catch {};
+        const queued = self.comingRefreshGeneration() orelse {
+            self.holdConnectionRecovery(now_ms);
+            return false;
+        };
         for (self.state.connection_losses.items) |*loss| {
-            if (loss.exhausted or loss.recovery_generation != null or loss.next_attempt_ms != null) continue;
-            if (queued >= loss.reported_after) loss.recovery_generation = queued;
+            if (loss.exhausted or loss.recovery_generation != null or !attemptDue(loss, now_ms)) continue;
+            if (queued >= loss.reported_after) beginAttempt(loss, queued);
         }
         return true;
+    }
+
+    fn attemptDue(loss: *const ConnectionLoss, now_ms: ?u64) bool {
+        const due = loss.next_attempt_ms orelse return true;
+        const now = now_ms orelse return false;
+        return now >= due;
+    }
+
+    /// `generation` carries the loss's next attempt; its end settles it.
+    fn beginAttempt(loss: *ConnectionLoss, generation: u64) void {
+        loss.recovery_generation = generation;
+        loss.next_attempt_ms = null;
+    }
+
+    /// No refresh could be queued for the attempts due now, so they keep
+    /// their due times and the timer comes back for them, no sooner than a
+    /// second from now: what kept the refresh out rarely clears at once.
+    fn holdConnectionRecovery(self: *Runtime, now_ms: ?u64) void {
+        if (now_ms) |now|
+            self.state.refresh_not_before_ms = @max(self.state.refresh_not_before_ms orelse 0, now +| 1_000);
+        self.rearmRefreshTimer();
     }
 
     /// Settles what a completed refresh shows. Any refresh that opened its
@@ -5260,6 +5283,53 @@ test "a loss waits out a paused catalog and reconnects once an apply lifts the p
     try t.expectStatus("disconnected", "reconnecting");
     try t.refresh(.ready);
     try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+}
+
+test "an attempt whose refresh cannot be queued keeps its due time and is tried again" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    const due = t.loss().next_attempt_ms.?;
+
+    // The attempt falls due while no refresh can be queued.
+    const preparation = t.runtime.state.preparation.state;
+    t.runtime.state.preparation.state = .{ .unavailable = .read_failed };
+    t.harness.now_ms = due;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // The attempt is still owed: same count, same due time, and the timer
+    // comes back for it no sooner than the refresh floor.
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try std.testing.expect(t.loss().recovery_generation == null);
+    try t.expectStatus("disconnected", "reconnecting");
+    const floor = t.runtime.state.refresh_not_before_ms.?;
+    try std.testing.expect(floor > t.harness.now_ms);
+    const armed = t.harness.armed_deadline_ms orelse return error.TestUnexpectedResult;
+    try std.testing.expect(armed >= floor);
+    // Still blocked when the timer comes back: still owed, never sooner.
+    t.harness.now_ms = armed;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try std.testing.expect(t.harness.armed_deadline_ms.? > t.harness.now_ms);
+
+    // Once a refresh can be queued, the timer makes the attempt.
+    t.runtime.state.preparation.state = preparation;
+    t.harness.now_ms = t.harness.armed_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expect(t.loss().next_attempt_ms == null);
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 2), t.loss().attempts);
+    try std.testing.expectEqual(t.harness.now_ms + ConnectionLoss.retry_delays_ms[1], t.loss().next_attempt_ms.?);
 }
 
 test "a ready server whose catalog is already stale has not reconnected" {
