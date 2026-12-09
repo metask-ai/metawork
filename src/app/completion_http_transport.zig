@@ -7,7 +7,7 @@ pub const Backend = struct {
     http: *http.Engine,
 
     pub fn transport(self: *Backend) agent.CompletionTransport {
-        return .{ .context = self, .perform_fn = perform, .signal_cancellation_fn = signalCancellation };
+        return .{ .context = self, .perform_fn = perform };
     }
 
     pub fn createCompletion(context: ?*anyopaque, allocator: std.mem.Allocator, binding: agent.ModelBinding) anyerror!*agent.Completion {
@@ -23,17 +23,12 @@ pub const Backend = struct {
             .isolation = .of(.completion_source, request.source),
             // Consumers bound the whole request by cancellation.
             .budget = .{ .connect = .fromMilliseconds(request.connect_timeout_ms) },
-            .cancellation = .atomic(&cancellation.state),
+            .cancellation = .event(&cancellation.event),
         }, fetch, .{ request, response_buffer });
         return switch (result.outcome) {
             .completed => |response| response catch |err| mapError(err),
             .failed => |err| mapError(err),
         };
-    }
-
-    fn signalCancellation(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
-        const self: *Backend = @ptrCast(@alignCast(context.?));
-        self.http.io.futexWake(u32, &cancellation.state.raw, std.math.maxInt(u32));
     }
 
     fn fetch(operation: *http.Operation, input: agent.CompletionHttpRequest, output: []u8) http.Error!agent.CompletionTransportResponse {
@@ -95,10 +90,11 @@ test "Completion HTTP registration failure settles an already started request" {
     for (0..2) |capacity| {
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(capacity) });
         defer threaded.deinit();
-        var vtable = threaded.io().vtable.*;
-        vtable.netLookup = Dns.lookup;
+        const vtable = threaded.io().vtable.*;
+
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, .{ .userdata = threaded.io().userdata, .vtable = &vtable });
+        engine.lookup = Dns.lookup;
         defer engine.deinit();
         var backend: Backend = .{ .http = &engine };
         var cancellation = agent.CompletionCancellation.init(backend.transport());

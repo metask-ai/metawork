@@ -7,11 +7,10 @@ pub const Cancellation = struct {
     /// Written by the worker and read after join.
     http_request: ?u64 = null,
     io: std.Io,
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.Io.Event = .unset,
 
     pub fn cancel(self: *Cancellation) void {
-        self.state.store(1, .release);
-        self.io.futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        self.state.set(self.io);
     }
 };
 
@@ -35,7 +34,7 @@ pub const Adapter = struct {
 
     fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *Cancellation) Error!u16 {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (cancellation.state.isSet()) return error.Cancelled;
         if (!update.validDownloadUrl(url.slice())) return error.InvalidResponse;
         return self.downloadAt(url.slice(), sink, cancellation, .fromSeconds(30 * 60));
     }
@@ -45,7 +44,7 @@ pub const Adapter = struct {
             .consumer = .update,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
-            .cancellation = .atomic(&cancellation.state),
+            .cancellation = .event(&cancellation.state),
         }, fetchInto, .{ url, sink });
         cancellation.http_request = result.http_request;
         return switch (result.outcome) {
@@ -71,7 +70,7 @@ pub const Adapter = struct {
 
     fn perform(context: *anyopaque, request: Request, output: []u8, cancellation: *Cancellation, diagnostic: *?update.CheckDiagnostic) Error!Response {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (cancellation.state.isSet()) return error.Cancelled;
         const url = switch (request) {
             .manifest => update.manifest_url,
             .download => |*value| value.slice(),
@@ -86,7 +85,7 @@ pub const Adapter = struct {
             .consumer = .update,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
-            .cancellation = .atomic(&cancellation.state),
+            .cancellation = .event(&cancellation.state),
         }, fetch, .{ url, head, output });
         // Typed facts only. The engine reports no endpoint, address or header,
         // and Product chooses how much of this the user sees.

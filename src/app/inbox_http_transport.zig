@@ -36,7 +36,7 @@ pub const Watch = struct {
 
 pub const Cancellation = struct {
     io: std.Io,
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.Io.Event = .unset,
     /// The watch ended the request: nothing arrived for too long.
     idle: std.atomic.Value(bool) = .init(false),
     /// When the request started, then its last byte, in boot milliseconds.
@@ -61,12 +61,11 @@ pub const Cancellation = struct {
     until_ms: std.atomic.Value(u64) = .init(0),
 
     pub fn cancel(self: *Cancellation) void {
-        self.state.store(1, .release);
-        self.io.futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        self.state.set(self.io);
     }
 
     pub fn cancelled(self: *const Cancellation) bool {
-        return self.state.load(.acquire) != 0;
+        return self.state.isSet();
     }
 
     pub fn now(io: std.Io) u64 {
@@ -126,7 +125,10 @@ pub const Cancellation = struct {
                 }
                 look = @min(look, bound - elapsed);
             }
-            try io.futexWaitTimeout(u32, &self.state.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(look)), .clock = .boot } });
+            self.state.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(look)), .clock = .boot } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
         }
     }
 };
@@ -237,7 +239,7 @@ pub const Adapter = struct {
             .consumer = .inbox,
             .isolation = target.isolation,
             .budget = if (streamed) .{ .connect = .fromSeconds(10) } else .{ .deadline = .fromNow(self.http.io, .{ .raw = .fromSeconds(seconds), .clock = .boot }) },
-            .cancellation = if (streamed) cancellation.engine() else .atomic(&cancellation.state),
+            .cancellation = if (streamed) cancellation.engine() else .event(&cancellation.state),
             // A read to the end, and the long connection, run as long as
             // their answer comes.
             .standing = forward or events,

@@ -4,6 +4,7 @@ const std = @import("std");
 const log = @import("metawork_log_contract");
 const memory = @import("metawork_http_memory");
 const contract = @import("metawork_http_contract");
+const resolver = @import("resolver.zig");
 const idle_probe = @import("idle_probe.zig");
 const Io = std.Io;
 const Client = std.http.Client;
@@ -59,18 +60,19 @@ pub const Cancellation = struct {
     requested_fn: *const fn (*const anyopaque) bool,
     wait_fn: *const fn (Io, *const anyopaque) Io.Cancelable!void,
 
-    pub fn atomic(state: *const std.atomic.Value(u32)) Cancellation {
-        return .{ .context = state, .requested_fn = requestedAtomic, .wait_fn = waitAtomic };
+    /// Io.Event.set performs the state transition and wakes every waiter.
+    pub fn event(source: *const Io.Event) Cancellation {
+        return .{ .context = source, .requested_fn = isSet, .wait_fn = waitEvent };
     }
 
-    fn requestedAtomic(context: *const anyopaque) bool {
-        const state: *const std.atomic.Value(u32) = @ptrCast(@alignCast(context));
-        return state.load(.acquire) != 0;
+    fn isSet(context: *const anyopaque) bool {
+        const source: *const Io.Event = @ptrCast(@alignCast(context));
+        return source.isSet();
     }
 
-    fn waitAtomic(io: Io, context: *const anyopaque) Io.Cancelable!void {
-        const state: *const std.atomic.Value(u32) = @ptrCast(@alignCast(context));
-        while (state.load(.acquire) == 0) try io.futexWait(u32, &state.raw, 0);
+    fn waitEvent(io: Io, context: *const anyopaque) Io.Cancelable!void {
+        const source: *Io.Event = @ptrCast(@alignCast(@constCast(context)));
+        try source.wait(io);
     }
 };
 
@@ -280,7 +282,6 @@ pub const Engine = struct {
     /// Standing reads in flight at once. Today the inbox holds at most two:
     /// its sync read and its event stream.
     pub const standing_limit = 2;
-    pub const resolver_limit = request_limit;
     const lane_limits = [_]usize{ request_limit, continuation_limit, standing_limit };
     pub const slot_count = request_limit + continuation_limit + standing_limit;
     /// Idle limit without a server hint, and the cap on any hint.
@@ -306,7 +307,8 @@ pub const Engine = struct {
     mutex: Io.Mutex = .init,
     /// In flight per lane: ordinary, continuation, standing.
     active: [lane_limits.len]usize = @splat(0),
-    resolving: usize = 0,
+    lookup: resolver.Lookup = resolver.systemLookup,
+    socket_vtable: Io.VTable,
     next_id: u64 = 1,
     slots: [slot_count]Slot = undefined,
     log_sink: ?log.Sink = null,
@@ -317,7 +319,7 @@ pub const Engine = struct {
 
     const Slot = struct {
         client: Client,
-        busy: bool = false,
+        state: enum { available, leased, evicting } = .available,
         isolation: Isolation = .public,
         /// The owner retired this isolation while the slot was busy.
         retire_on_release: bool = false,
@@ -356,9 +358,10 @@ pub const Engine = struct {
 
     /// The engine must stay at this address until deinit, after its callers join.
     pub fn init(self: *Engine, allocator: std.mem.Allocator, io: Io) void {
-        self.* = .{ .io = io, .memory = .{ .backing = allocator }, .reported = .now(io, .awake) };
+        self.* = .{ .io = io, .socket_vtable = io.vtable.*, .memory = .{ .backing = allocator }, .reported = .now(io, .awake) };
+        self.socket_vtable.netLookup = resolver.numericLookup;
         for (&self.slots) |*slot| slot.* = .{ .client = .{
-            .io = io,
+            .io = .{ .vtable = &self.socket_vtable, .userdata = io.userdata },
             .allocator = self.memory.allocator(),
             .connection_pool = .{ .free_size = 1 },
         } };
@@ -366,10 +369,9 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         for (self.active) |count| std.debug.assert(count == 0);
-        std.debug.assert(self.resolving == 0);
         self.report(true);
         for (&self.slots) |*slot| {
-            std.debug.assert(!slot.busy);
+            std.debug.assert(slot.state == .available);
             slot.client.deinit();
         }
         self.* = undefined;
@@ -415,7 +417,7 @@ pub const Engine = struct {
                     if (slot.idleConnection() != null) retired = slot;
                 } else if (slot.idleConnection() != null) surplus = self.originSurplus(slot);
                 // A retired slot stays busy until evict closes its connection.
-                if (retired == null) slot.busy = false;
+                slot.state = if (retired == null) .available else .evicting;
             }
             if (surplus != null) operation.stats.evicted += 1;
             if (retired != null) self.statistics.retired += 1;
@@ -471,7 +473,7 @@ pub const Engine = struct {
     /// An exact idle match (most recently used first), else a slot without an
     /// idle connection, else the least recently used idle slot, expired first.
     /// A fresh request takes no idle connection, so it never needs a probe.
-    fn lease(self: *Engine, criteria: Client.ConnectionPool.Criteria, isolation: Isolation, fresh: bool) Lease {
+    fn lease(self: *Engine, criteria: Client.ConnectionPool.Criteria, isolation: Isolation, fresh: bool) error{ResourceLimit}!Lease {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const now: Io.Clock.Timestamp = .now(self.io, .awake);
@@ -479,7 +481,7 @@ pub const Engine = struct {
         var empty: ?*Slot = null;
         var oldest: ?*Slot = null;
         for (&self.slots) |*slot| {
-            if (slot.busy) continue;
+            if (slot.state != .available) continue;
             const connection = slot.idleConnection() orelse {
                 if (empty == null) empty = slot;
                 continue;
@@ -493,14 +495,15 @@ pub const Engine = struct {
                 if (stale and !current_stale) oldest = slot else if (stale == current_stale and slot.idle.raw.nanoseconds < current.idle.raw.nanoseconds) oldest = slot;
             } else oldest = slot;
         }
-        var chosen: Lease = if (exact) |slot| .{ .slot = slot, .reuse = true } else .{ .slot = empty orelse oldest.?, .reuse = false }; // admission reserves a slot per call
-        chosen.slot.busy = true;
+        var chosen: Lease = if (exact) |slot| .{ .slot = slot, .reuse = true } else .{ .slot = empty orelse oldest orelse return error.ResourceLimit, .reuse = false };
+        chosen.slot.state = .leased;
+        chosen.slot.retire_on_release = false;
         // An expired connection of this owner can never serve it again.
         for (&self.slots) |*slot| {
-            if (slot.busy) continue;
+            if (slot.state != .available) continue;
             const connection = slot.idleConnection() orelse continue;
             if (!slot.expired(now) or !isolation.eql(slot.isolation) or !Slot.sameOrigin(connection, criteria.protocol, criteria.port, criteria.host)) continue;
-            slot.busy = true;
+            slot.state = .evicting;
             chosen.expired[chosen.expired_count] = slot;
             chosen.expired_count += 1;
         }
@@ -547,10 +550,11 @@ pub const Engine = struct {
             defer self.mutex.unlock(self.io);
             for (&self.slots) |*slot| {
                 if (!slot.isolation.eql(isolation)) continue;
-                if (slot.busy) {
+                if (slot.state == .evicting) continue;
+                if (slot.state == .leased) {
                     slot.retire_on_release = true;
                 } else if (slot.idleConnection() != null) {
-                    slot.busy = true;
+                    slot.state = .evicting;
                     idle[count] = slot;
                     count += 1;
                     self.statistics.retired += 1;
@@ -567,14 +571,14 @@ pub const Engine = struct {
         var count: usize = 1;
         var oldest: ?*Slot = null;
         for (&self.slots) |*slot| {
-            if (slot == released or slot.busy) continue;
+            if (slot == released or slot.state != .available) continue;
             const other = slot.idleConnection() orelse continue;
             if (!Slot.sameOrigin(other, connection.protocol, connection.port, connection.host())) continue;
             count += 1;
             if (oldest == null or slot.idle.raw.nanoseconds < oldest.?.idle.raw.nanoseconds) oldest = slot;
         }
         if (count <= origin_idle_limit) return null;
-        oldest.?.busy = true;
+        oldest.?.state = .evicting;
         return oldest;
     }
 
@@ -582,7 +586,8 @@ pub const Engine = struct {
         discardIdle(slot);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        slot.busy = false;
+        slot.retire_on_release = false;
+        slot.state = .available;
     }
 
     fn discardIdle(slot: *Slot) void {
@@ -785,7 +790,7 @@ pub const Operation = struct {
         const criteria: Client.ConnectionPool.Criteria = .{ .host = host, .port = uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), .protocol = protocol };
         self.stats.requests += 1;
         self.opened = .now(self.io(), .awake);
-        const lease = self.engine.lease(criteria, self.control.isolation, options.fresh);
+        const lease = self.engine.lease(criteria, self.control.isolation, options.fresh) catch |err| return self.fail(err);
         for (lease.expired[0..lease.expired_count]) |stale| self.engine.evict(stale);
         self.stats.expired += lease.expired_count;
         const slot = lease.slot;
@@ -861,39 +866,15 @@ pub const Operation = struct {
             return 1;
         } else |_| {}
         self.phase = .resolve;
-        self.engine.mutex.lockUncancelable(self.io());
-        if (self.engine.resolving == Engine.resolver_limit) {
-            self.engine.mutex.unlock(self.io());
-            return self.fail(error.ResourceLimit);
-        }
-        self.engine.resolving += 1;
-        self.engine.mutex.unlock(self.io());
-        defer {
-            self.engine.mutex.lockUncancelable(self.io());
-            self.engine.resolving -= 1;
-            self.engine.mutex.unlock(self.io());
-        }
-        var storage: [16]Io.net.HostName.LookupResult = undefined;
-        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&storage);
-        var lookup = self.io().concurrent(Io.net.HostName.lookup, .{ host, self.io(), &queue, @as(Io.net.HostName.LookupOptions, .{ .port = port }) }) catch return self.fail(error.ResourceLimit);
-        // DNS may acknowledge cancel late. Keep inputs and capacity until joined.
-        defer lookup.cancel(self.io()) catch {};
-        var count: usize = 0;
-        while (queue.getOne(self.io())) |item| {
-            if (item != .address or count == addresses.len) continue;
-            var duplicate = false;
-            for (addresses[0..count]) |address| if (address.eql(&item.address)) {
-                duplicate = true;
-                break;
-            };
-            if (!duplicate) {
-                addresses[count] = item.address;
-                count += 1;
-            }
-        } else |err| if (err == error.Canceled) return self.fail(error.Cancelled);
-        lookup.await(self.io()) catch |err| return self.fail(if (err == error.Canceled) error.Cancelled else error.DnsFailed);
+        const lane: usize = if (self.control.standing) 2 else @intFromBool(self.control.continuation);
+        const query = resolver.Query.subscribe(host, lane, Engine.lane_limits[lane], self.engine.lookup) catch |err| return self.fail(err);
+        defer query.release();
+        const resolved = query.wait(self.io(), if (self.retried) self.connect_end else null) catch |err|
+            return self.fail(if (err == error.Canceled) error.Cancelled else error.DnsFailed);
         try self.check();
-        if (count == 0) return self.fail(error.DnsFailed);
+        const count = resolved.count;
+        @memcpy(addresses[0..count], resolved.values[0..count]);
+        for (addresses[0..count]) |*address| address.setPort(port);
         // Preserve order within each family, alternating families when possible.
         var family = addresses[0] == .ip4;
         for (1..count) |index| {
@@ -1405,4 +1386,27 @@ test "HTTP error and cause vocabularies are one to one" {
         seen.insert(cause);
     }
     try std.testing.expectEqual(@typeInfo(contract.Cause).@"enum".fields.len, seen.count());
+}
+
+test "admission overlapping pool eviction fails cleanly and retire belongs to the lease" {
+    var engine: Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    const owner = Isolation.of(.mcp_server, "first");
+    for (&engine.slots) |*slot| slot.state = .leased;
+    defer for (&engine.slots) |*slot| {
+        slot.state = .available;
+    };
+    const retiring = &engine.slots[0];
+    retiring.state = .evicting;
+    retiring.isolation = owner;
+    const target: Client.ConnectionPool.Criteria = .{ .protocol = .plain, .host = .{ .bytes = "example.test" }, .port = 80 };
+    try std.testing.expectError(error.ResourceLimit, engine.lease(target, .public, false));
+    engine.retire(owner);
+    try std.testing.expect(!retiring.retire_on_release);
+    engine.evict(retiring);
+    const lease = try engine.lease(target, .public, false);
+    try std.testing.expect(lease.slot == retiring);
+    engine.retire(owner);
+    try std.testing.expect(!lease.slot.retire_on_release);
 }

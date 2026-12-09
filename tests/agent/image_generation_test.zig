@@ -767,7 +767,7 @@ test "GenerateImage per-Run input freezes borrowed data and effects and never in
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const network = self.network.transport();
-            network.signal_cancellation_fn.?(network.context, cancellation);
+            if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
         }
     };
     var h: Harness = undefined;
@@ -1209,7 +1209,7 @@ const image_product = struct {
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const transport = self.network.transport();
-            transport.signal_cancellation_fn.?(transport.context, cancellation);
+            if (transport.signal_cancellation_fn) |notify| notify(transport.context, cancellation);
         }
         fn catalog(context: *anyopaque, request: catalog_transport.Request, output: []u8) catalog_transport.TransportError!catalog_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -2219,7 +2219,7 @@ const VideoGateway = struct {
     fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
         const self: *VideoGateway = @ptrCast(@alignCast(context.?));
         const network = self.harness.network.transport();
-        network.signal_cancellation_fn.?(network.context, cancellation);
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
     }
 
     fn credential(_: *anyopaque, buffer: []u8) ?usize {

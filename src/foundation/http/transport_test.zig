@@ -78,6 +78,8 @@ const Faults = struct {
     var active: std.atomic.Value(usize) = .init(0);
     var attempts: std.atomic.Value(usize) = .init(0);
     var late: std.atomic.Value(usize) = .init(0);
+    var finish_dns: Io.Event = .unset;
+    var dns_exited: Io.Event = .unset;
     var dns_active: std.atomic.Value(usize) = .init(0);
     /// The next this many socket writes fail before any byte is accepted.
     var failing_writes: std.atomic.Value(usize) = .init(0);
@@ -97,6 +99,8 @@ const Faults = struct {
         active.store(0, .monotonic);
         attempts.store(0, .monotonic);
         late.store(0, .monotonic);
+        finish_dns = .unset;
+        dns_exited = .unset;
         dns_active.store(0, .monotonic);
         failing_writes.store(0, .monotonic);
         arrival = .clock;
@@ -125,15 +129,14 @@ const Faults = struct {
 
     fn lookup(userdata: ?*anyopaque, host: Io.net.HostName, queue: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
         if (!std.mem.eql(u8, host.bytes, "fixture.test")) return original.vtable.netLookup(userdata, host, queue, options);
+        defer if (mode == .slow_dns) dns_exited.set(std.testing.io);
         defer queue.close(original);
         _ = dns_active.fetchAdd(1, .monotonic);
         defer _ = dns_active.fetchSub(1, .monotonic);
         if (arrival == .dns) arrived.set(original);
         if (mode == .slow_dns) {
-            Io.sleep(original, .fromSeconds(30), .awake) catch {
-                _ = late.fetchAdd(1, .monotonic);
-                Io.sleep(original, .fromMilliseconds(30), .awake) catch {};
-            };
+            finish_dns.waitUncancelable(std.testing.io);
+            return error.UnknownHostName;
         }
         if (mode == .slow_single or mode == .stalled_single) {
             var only: Io.net.IpAddress = .{ .ip4 = .loopback(options.port) };
@@ -229,11 +232,12 @@ test "HTTP races both same-family and dual-stack addresses with async quota zero
         defer threaded.deinit();
         Faults.reset(threaded.io(), mode);
         var vtable = threaded.io().vtable.*;
-        vtable.netLookup = Faults.lookup;
+
         vtable.netConnectIp = Faults.connect;
         const io: Io = .{ .userdata = threaded.io().userdata, .vtable = &vtable };
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, io);
+        engine.lookup = Faults.lookup;
         defer engine.deinit();
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try address.listen(std.testing.io, .{});
@@ -317,7 +321,7 @@ const TlsReject = struct {
 fn faultIo(threaded: *Io.Threaded, vtable: *Io.VTable, mode: Faults.Mode) Io {
     Faults.reset(threaded.io(), mode);
     vtable.* = threaded.io().vtable.*;
-    vtable.netLookup = Faults.lookup;
+
     vtable.netConnectIp = Faults.connect;
     vtable.netWrite = Faults.write;
     vtable.sleep = Faults.sleep;
@@ -338,6 +342,7 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         const io = faultIo(&threaded, &vtable, .slow_single);
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, io);
+        engine.lookup = Faults.lookup;
         defer engine.deinit();
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try address.listen(std.testing.io, .{});
@@ -404,6 +409,7 @@ test "HTTP TLS failure is not replaced by later connection failures or idle lane
     const io = faultIo(&threaded, &vtable, .tls_then_refused);
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, io);
+    engine.lookup = Faults.lookup;
     defer engine.deinit();
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(std.testing.io, .{});
@@ -429,6 +435,7 @@ test "HTTP starts later addresses 250 ms apart and caps only attempts with addre
     const io = faultIo(&threaded, &vtable, .two_stalled);
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, io);
+    engine.lookup = Faults.lookup;
     defer engine.deinit();
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(std.testing.io, .{});
@@ -486,6 +493,7 @@ test "HTTP connect budget ends DNS and TCP with their typed failures before any 
         Faults.arrival = if (mode == .slow_dns) .dns else .connect;
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, io);
+        engine.lookup = Faults.lookup;
         defer engine.deinit();
         var output: [8]u8 = undefined;
         const result = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .connect = .fromSeconds(30) } }, fetch, .{ "http://fixture.test/post", "body", &output });
@@ -493,14 +501,18 @@ test "HTTP connect budget ends DNS and TCP with their typed failures before any 
         try std.testing.expectEqual(contract.Send.not_sent, result.send);
         try expectDiagnosedOutcome(result);
         try std.testing.expectEqual(@as(contract.Phase, if (mode == .slow_dns) .resolve else .connect), result.diagnostic.?.phase);
+        if (mode == .slow_dns) {
+            try std.testing.expectEqual(@as(usize, 1), Faults.dns_active.load(.acquire));
+            Faults.finish_dns.set(std.testing.io);
+            Faults.dns_exited.waitUncancelable(std.testing.io);
+        }
         try std.testing.expectEqual(@as(usize, 0), Faults.dns_active.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
         try std.testing.expectEqual(@as(usize, if (mode == .slow_dns) 0 else 1), Faults.attempts.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), engine.resolving);
     }
 }
 
-test "HTTP retains resolver capacity and borrowed inputs until canceled DNS joins" {
+test "HTTP deadline releases engine and caller before a blocked DNS lookup returns" {
     var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     var vtable: Io.VTable = undefined;
@@ -509,17 +521,20 @@ test "HTTP retains resolver capacity and borrowed inputs until canceled DNS join
     Faults.arrival = .dns;
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, io);
-    defer engine.deinit();
+    engine.lookup = Faults.lookup;
+
     var output: [8]u8 = undefined;
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = backstop(io) } }, fetch, .{ "http://fixture.test/post", "body", &output });
     try std.testing.expectEqual(@as(@TypeOf(result.outcome), .{ .failed = error.DeadlineExceeded }), result.outcome);
     try std.testing.expectEqual(contract.Send.not_sent, result.send);
     try expectDiagnosedOutcome(result);
     try std.testing.expectEqual(contract.Phase.resolve, result.diagnostic.?.phase);
-    try std.testing.expectEqual(@as(usize, 1), Faults.late.load(.acquire));
+    engine.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Faults.dns_active.load(.acquire));
+    Faults.finish_dns.set(std.testing.io);
+    Faults.dns_exited.waitUncancelable(std.testing.io);
     try std.testing.expectEqual(@as(usize, 0), Faults.dns_active.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), Faults.attempts.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), engine.resolving);
 }
 
 test "HTTP lost POST response is never replayed and retains may-sent evidence" {
@@ -552,15 +567,15 @@ test "HTTP no capacity and preexisting controls refuse work without sending" {
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, threaded.io());
         defer engine.deinit();
-        var state: std.atomic.Value(u32) = .init(0);
+        var state: Io.Event = .unset;
         var output: [8]u8 = undefined;
-        const control: http.Control = .{ .consumer = .completion, .isolation = .public, .cancellation = .atomic(&state), .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(3), .clock = .boot }) } };
+        const control: http.Control = .{ .consumer = .completion, .isolation = .public, .cancellation = .event(&state), .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(3), .clock = .boot }) } };
         const result = engine.run(control, fetch, .{ "http://127.0.0.1:1/post", "body", &output });
         if (result.outcome == .completed) try std.testing.expectError(error.ResourceLimit, result.outcome.completed) else try std.testing.expectEqual(error.ResourceLimit, result.outcome.failed);
         try std.testing.expectEqual(contract.Send.not_sent, result.send);
         var records: log.testing.Records = .{ .only = .@"http.request_failed" };
         engine.log_sink = records.sink();
-        state.store(1, .release);
+        state.set(std.testing.io);
         const cancelled = engine.run(control, fetch, .{ "http://127.0.0.1:1/post", "body", &output });
         try std.testing.expectEqual(error.Cancelled, cancelled.outcome.failed);
         try std.testing.expectEqual(0, records.count);
@@ -677,7 +692,7 @@ const Pool = struct {
     }
 
     /// Set by a test so the peer cancels the client as it drops a request.
-    var cancel_on_drop: ?*std.atomic.Value(u32) = null;
+    var cancel_on_drop: ?*Io.Event = null;
 
     fn create(options: Options) !*Pool {
         const self = try std.testing.allocator.create(Pool);
@@ -734,7 +749,7 @@ const Pool = struct {
             switch (self.options.action(index, served)) {
                 .respond => {},
                 .drop => {
-                    if (cancel_on_drop) |state| state.store(1, .release);
+                    if (cancel_on_drop) |state| state.set(std.testing.io);
                     return;
                 },
                 .truncate => {
@@ -750,8 +765,7 @@ const Pool = struct {
                     writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial") catch return;
                     writer.interface.flush() catch return;
                     if (cancel_on_drop) |state| {
-                        state.store(1, .release);
-                        std.testing.io.futexWake(u32, &state.raw, std.math.maxInt(u32));
+                        state.set(std.testing.io);
                     }
                     _ = reader.interface.discardRemaining() catch {};
                     return;
@@ -1033,7 +1047,7 @@ test "HTTP never retries once response bytes arrived, for POST, or on a new conn
 
 test "HTTP retries at most once and never after the call was cancelled" {
     for ([_]bool{ false, true }) |cancel| {
-        var state: std.atomic.Value(u32) = .init(0);
+        var state: Io.Event = .unset;
         Pool.cancel_on_drop = if (cancel) &state else null;
         defer Pool.cancel_on_drop = null;
         const pool = try Pool.create(.{ .connections = if (cancel) 1 else 2, .action = dropAfterFirst });
@@ -1045,7 +1059,7 @@ test "HTTP retries at most once and never after the call was cancelled" {
         const url = pool.url(&url_buffer);
         _ = try runMethod(&engine, url, .GET).outcome.completed;
         var output: [8]u8 = undefined;
-        const result = engine.run(.{ .consumer = .mcp, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) }, .cancellation = .atomic(&state) }, methodFetch, .{ url, std.http.Method.GET, &output });
+        const result = engine.run(.{ .consumer = .mcp, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) }, .cancellation = .event(&state) }, methodFetch, .{ url, std.http.Method.GET, &output });
         try std.testing.expect(result.reused);
         if (cancel) {
             // The peer cancels as it drops the request: no new connection.
@@ -1358,7 +1372,7 @@ test "HTTP pooled connections keep neither the request head nor the response bod
 
 test "HTTP engine frees connections through the wiping allocator on failure, cancellation and eviction" {
     var observed: Observed = .{};
-    var state: std.atomic.Value(u32) = .init(0);
+    var state: Io.Event = .unset;
     Pool.cancel_on_drop = &state;
     defer Pool.cancel_on_drop = null;
     const Script = struct {
@@ -1385,9 +1399,9 @@ test "HTTP engine frees connections through the wiping allocator on failure, can
     try std.testing.expect(observed.releases.load(.acquire) > released);
 
     // The drop above also tripped the shared cancellation hook.
-    state.store(0, .release);
+    state.reset();
     released = observed.releases.load(.acquire);
-    const cancelled = runSecret(&engine, url, .public, .atomic(&state));
+    const cancelled = runSecret(&engine, url, .public, .event(&state));
     try std.testing.expectEqual(error.Cancelled, cancelled.outcome.failed);
     try pool.waitClosed(1);
     try std.testing.expect(observed.releases.load(.acquire) > released);
@@ -1792,7 +1806,7 @@ fn stallAlways(_: usize, _: usize) Pool.Action {
 }
 
 test "HTTP a cancelled standing read wakes from its blocked read and keeps no connection" {
-    var state: std.atomic.Value(u32) = .init(0);
+    var state: Io.Event = .unset;
     Pool.cancel_on_drop = &state;
     defer Pool.cancel_on_drop = null;
     const pool = try Pool.create(.{ .connections = 1, .action = stallAlways });
@@ -1805,7 +1819,7 @@ test "HTTP a cancelled standing read wakes from its blocked read and keeps no co
     var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
     // The peer sends part of the body, then cancels the client and waits:
     // only the cancel can end the read.
-    const result = runStreamed(&engine, pool.url(&url_buffer), &sink, .atomic(&state));
+    const result = runStreamed(&engine, pool.url(&url_buffer), &sink, .event(&state));
     try std.testing.expectEqual(error.Cancelled, result.outcome.failed);
     try pool.waitClosed(0);
     for (&engine.slots) |*slot| try std.testing.expectEqual(@as(usize, 0), slot.client.connection_pool.free_len);
@@ -1858,10 +1872,11 @@ test "HTTP invalid headers stop at admission before lookup or connect" {
         }
     };
     var vtable = std.testing.io.vtable.*;
-    vtable.netLookup = Check.lookup;
+
     vtable.netConnectIp = Check.connect;
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, .{ .userdata = std.testing.io.userdata, .vtable = &vtable });
+    engine.lookup = Check.lookup;
     defer engine.deinit();
     for (managed_names) |name| try Check.rejected(&engine, .{ .headers = &.{.{ .name = name, .value = "test" }} });
     for ([_][]const u8{ "", "a b", "a:", "a\x00", "a(", "\xff" }) |name|

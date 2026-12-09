@@ -64,25 +64,22 @@ pub const TransportError = error{
 
 pub const Cancellation = struct {
     io: std.Io,
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.Io.Event = .unset,
 
     pub fn init(io: std.Io) Cancellation {
         return .{ .io = io };
     }
 
     pub fn cancel(self: *Cancellation) void {
-        self.state.store(1, .release);
-        self.io.futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        self.state.set(self.io);
     }
 
     pub fn isCancelled(self: *const Cancellation) bool {
-        return self.state.load(.acquire) != 0;
+        return self.state.isSet();
     }
 
     pub fn wait(self: *const Cancellation) void {
-        while (!self.isCancelled()) {
-            self.io.futexWait(u32, &self.state.raw, 0) catch return;
-        }
+        @constCast(&self.state).wait(self.io) catch return;
     }
 };
 

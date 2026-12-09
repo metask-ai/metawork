@@ -92,7 +92,7 @@ pub const Adapter = struct {
             .consumer = .metask,
             .isolation = isolation(request.principal),
             .budget = budgetFor(self.http.io, request),
-            .cancellation = if (request.control) |control| http.Cancellation.atomic(&control.cancellation.state) else null,
+            .cancellation = if (request.control) |control| http.Cancellation.event(&control.cancellation.state) else null,
         }, fetch, .{ request, response_buffer });
         if (request.control) |control| if (control.observation) |observation| {
             observation.http_request = result.http_request;
@@ -258,17 +258,17 @@ test "Account DNS failure and connection refusal prove refresh was not sent" {
             return error.ConnectionRefused;
         }
     };
-    var vtable = threaded.io().vtable.*;
-    vtable.netLookup = Failures.lookup;
+    const vtable = threaded.io().vtable.*;
+
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, .{ .userdata = threaded.io().userdata, .vtable = &vtable });
+    engine.lookup = Failures.lookup;
     defer engine.deinit();
     var adapter: Adapter = .{ .http = &engine };
     var buffer: [64]u8 = undefined;
     try std.testing.expectError(error.NetworkNotSent, adapter.accountTransport().perform(.{ .kind = .refresh_token, .principal = null }, &buffer));
 
-    vtable.netLookup = threaded.io().vtable.netLookup;
-    vtable.netConnectIp = Failures.connect;
+    engine.socket_vtable.netConnectIp = Failures.connect;
     const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ "http://127.0.0.1:80/token", std.http.Method.POST, &.{}, "test-body", &buffer, null });
     const result = execution.outcome.completed;
     const send_started = execution.send == .may_have_been_sent;
@@ -287,10 +287,11 @@ test "Account deadline and cancellation during connection prove refresh was not 
             return error.UnknownHostName;
         }
     };
-    var vtable = threaded.io().vtable.*;
-    vtable.netLookup = SlowDns.lookup;
+    const vtable = threaded.io().vtable.*;
+
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, .{ .userdata = threaded.io().userdata, .vtable = &vtable });
+    engine.lookup = SlowDns.lookup;
     defer engine.deinit();
     var adapter: Adapter = .{ .http = &engine };
     var buffer: [64]u8 = undefined;
@@ -318,10 +319,11 @@ test "Account HTTP registration failure settles workers before reporting not sen
     for (0..3) |capacity| {
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(capacity) });
         defer threaded.deinit();
-        var vtable = threaded.io().vtable.*;
-        vtable.netLookup = Dns.lookup;
+        const vtable = threaded.io().vtable.*;
+
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, .{ .userdata = threaded.io().userdata, .vtable = &vtable });
+        engine.lookup = Dns.lookup;
         defer engine.deinit();
         var adapter: Adapter = .{ .http = &engine };
         var cancellation = metask_transport.Cancellation.init(engine.io);
