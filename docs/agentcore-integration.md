@@ -43,6 +43,13 @@ Goal/Team 不属于当前产品能力：Runtime 禁用 teams，Session 不传 te
 
 unknown observation 继续走官方 unknown 分支并被忽略，不由 MetaWork 猜测其 payload。
 
+Session 建立和恢复时，`SessionCallbacksV1.flags` 只打开 `CALLBACK_FLAG_EXTENDED_EVENTS`，为的是取得 `environment_fault`；`diag_*` 仍关闭，也不调用 `poll_events`。打开后，扩展 observation 一律在 callback 内被接受，不进入产品事件泵、不跨执行链路，也不投影：
+
+- `environment_fault`：Agent 校验 `tool`、`code`、`detail` 的 UTF-8，把本 Run count 最大的一条以 `tool`、`code`、`count`、`limit` 记入 `TerminalResult.environment_fault`（`tool`、`code` 各截到 64 字节）。`detail` 含本地路径，不保留。
+- `stream_begin`、`set_current_tool`、`clear_current_tool`、`ui_request_pending`、`ui_request_resolved`、`policy_decision`、`context_projection`、`config_changed`、`session_lifecycle`、`agent_lifecycle`、`tasks_changed`：校验后丢弃。拒绝其中任何一条都会结束 Run 并 poison Session。
+- 改审批模式时 Core 以空 `RunContext` 发 `config_changed`，空闲 Session 和运行中的切换都是如此。空 `RunContext` 的 callback 只接受上面这组被丢弃的扩展 observation，不取 Session lock（调用方可能正持有它）；其他空 `RunContext` callback 仍按身份违约处理。
+- `goal_updated` 不属扩展 observation；Goal 未开放，收到仍为 fatal。
+
 ### MetaWork module boundary
 
 - `src/agent.zig` 是 Agent 执行层的 named module root；
@@ -542,7 +549,7 @@ call ABI
 | `aborted`                     | `TerminalResult.termination_signal` 由 Product Control 映射为 cancelled / interrupted / failed |
 | `tool_error`                  | failed / Product cause `tool_failure`                                                          |
 | `api_error`                   | failed / Product cause `provider_failure`                                                      |
-| `tool_loop`                   | stopped / Product cause `tool_failure`                                                                        |
+| `tool_loop`                   | 带已达上限（`count >= limit`）的 `environment_fault`：failed / Product cause `environment_unavailable`，保留该 fault；否则 stopped / Product cause `tool_failure` |
 | `checkpoint_budget_exhausted` | stopped / conversation_too_large                                                                       |
 | `checkpoint_resource_limit`   | stopped / checkpoint_item_too_large                                                                       |
 | `budget`、`backgrounded`      | failed / dependency_contract_failure（Host 未设置 Run 预算，也未请求转入后台）                 |

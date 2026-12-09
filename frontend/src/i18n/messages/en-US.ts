@@ -100,6 +100,16 @@ export const enUS = {
   "run.guidance.review_permissions": "Check the permissions before continuing.",
   "run.guidance.review_image_input":
     "Confirm that the selected model supports image input, then add the images again.",
+  "run.guidance.review_connector":
+    "Check {name} on the Connectors page, then send again.",
+  "run.guidance.review_workspace":
+    "Make sure the project folder hasn't been moved or deleted, then send again.",
+  "run.environment_fault.connector": "Connector {name} is unavailable",
+  "run.environment_fault.working_directory":
+    "The working folder is missing or cannot be opened",
+  "run.environment_fault.command_start": "The command could not start",
+  "run.environment_fault.other":
+    "The environment hit a fault that retrying can't fix ({tool}: {code})",
   "run.provider_failure.no_response_title": "Could not generate a response",
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
@@ -2271,6 +2281,7 @@ export const enUS = {
   "cause.agent_failure": "Agent execution failed",
   "cause.provider_failure": "Model service request failed",
   "cause.tool_failure": "The tool process could not complete",
+  "cause.environment_unavailable": "The runtime environment is unavailable",
   "cause.image_input_unsupported":
     "The current model could not accept this image input",
   "cause.dependency_contract_failure": "Task runtime became incompatible",
@@ -2466,6 +2477,7 @@ export const enUS = {
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
   "scheduled.occurrence.failed": "Run failed",
+  "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
   "scheduled.occurrence.skipped": "Skipped",
   "scheduled.occurrence.rejected": "Could not start",

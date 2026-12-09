@@ -23,6 +23,7 @@ pub const TaskPreflight = runtime_impl.TaskPreflight;
 pub const TaskTerminal = runtime_impl.TaskTerminal;
 pub const TaskObservation = runtime_impl.TaskObservation;
 pub const TaskOutcome = runtime_impl.TaskOutcome;
+pub const TaskCause = runtime_impl.TaskCause;
 pub const PermissionProfile = runtime_impl.PermissionProfile;
 pub const FailureReason = runtime_impl.FailureReason;
 pub const Health = runtime_impl.Health;

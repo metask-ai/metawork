@@ -3376,6 +3376,283 @@ fn expectToolCallAfterLostResponse(version: []const u8, framing: []const u8) !vo
     session_open = false;
 }
 
+/// AgentCore's extended observations a Session opens and never queues.
+const extended_event_prefixes = [_][]const u8{
+    "{\"stream_begin\"",       "{\"set_current_tool\"",    "{\"clear_current_tool\"",
+    "{\"ui_request_pending\"", "{\"ui_request_resolved\"", "{\"policy_decision\"",
+    "{\"context_projection\"", "{\"config_changed\"",      "{\"session_lifecycle\"",
+    "{\"agent_lifecycle\"",    "{\"tasks_changed\"",       "{\"environment_fault\"",
+};
+
+const ScriptedRun = struct {
+    session: *agent.Session,
+    run_id: u64,
+    generation: std.atomic.Value(u64) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?agent.TerminalResult = null,
+    failure: ?anyerror = null,
+
+    fn execute(self: *@This()) void {
+        defer self.done.store(true, .release);
+        var run = self.session.beginRun(self.run_id) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.generation.store(run.generation, .release);
+        self.result = run.execute();
+        run.deinit();
+    }
+};
+
+const ScriptedOutcome = struct {
+    terminal: agent.TerminalResult,
+    answers: usize,
+    /// Whether a mode change made while the first permission prompt waited
+    /// was accepted; null when none was made.
+    switched: ?bool = null,
+};
+
+/// Runs `text`, answering every permission prompt with `choice`. With
+/// `switch_to`, it first changes the Run's permission mode while the first
+/// prompt waits, the path a live approval-mode change takes. Every queued
+/// event is checked: no extended observation may reach the event pump.
+fn runScripted(
+    runtime: *agent.Runtime,
+    session: *agent.Session,
+    text: []const u8,
+    choice: agent.PermissionChoice,
+    switch_to: ?agent.PermissionMode,
+) !ScriptedOutcome {
+    const run_id = try session.prepareRun(.{ .text = text });
+    var work = ScriptedRun{ .session = session, .run_id = run_id };
+    const thread = std.Thread.spawn(.{}, ScriptedRun.execute, .{&work}) catch |err| {
+        try session.cancelPreparedRun(run_id);
+        return err;
+    };
+    var joined = false;
+    defer if (!joined) {
+        _ = session.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    };
+    var previous_request: ?u64 = null;
+    var outcome: ScriptedOutcome = .{ .terminal = undefined, .answers = 0 };
+    var leaked: ?[]const u8 = null;
+    for (0..10_000) |_| {
+        while (runtime.takeEvent()) |value| {
+            var event = value;
+            defer event.deinit();
+            for (extended_event_prefixes) |prefix|
+                if (std.mem.startsWith(u8, event.json, prefix)) {
+                    leaked = prefix;
+                };
+        }
+        if (work.done.load(.acquire)) break;
+        if (session.pendingUiRequest()) |request| if (previous_request == null or previous_request.? != request) {
+            if (switch_to) |target| if (outcome.switched == null) {
+                outcome.switched = switch (session.updateRunPermissionMode(run_id, work.generation.load(.acquire), target)) {
+                    .accepted => true,
+                    else => false,
+                };
+            };
+            try session.respondPermission(run_id, request, choice);
+            previous_request = request;
+            outcome.answers += 1;
+        };
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    if (!work.done.load(.acquire)) return error.TestUnexpectedResult;
+    thread.join();
+    joined = true;
+    if (work.failure) |err| return err;
+    outcome.terminal = work.result.?;
+    if (leaked) |prefix| {
+        std.debug.print("extended observation reached the event pump: {s}\n", .{prefix});
+        outcome.terminal.deinit();
+        return error.TestUnexpectedResult;
+    }
+    return outcome;
+}
+
+fn expectCompletedRun(outcome: *ScriptedOutcome) !void {
+    defer outcome.terminal.deinit();
+    if (outcome.terminal.failure != null or outcome.terminal.stop_reason != .end_turn)
+        std.debug.print("status={any} stop={any} signal={any} diagnostic={s}\n", .{ outcome.terminal.abi_status, outcome.terminal.stop_reason, outcome.terminal.termination_signal, outcome.terminal.diagnostic() });
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), outcome.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), outcome.terminal.stop_reason);
+    try std.testing.expectEqual(@as(?agent.EnvironmentFault, null), outcome.terminal.environment_fault);
+}
+
+test "AgentCore extended observations keep idle, live and restored mode changes usable" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixture(fixture.endpoint, "2026-07-28");
+    defer preparation.deinit();
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .mcp_input = &runtime_build.input.? });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const options_value: agent.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    };
+    const session = try runtime.createSession(options_value);
+    var session_open = true;
+    defer if (session_open) {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    };
+    var encoded = std.mem.zeroes(wire.OwnedBytesV1);
+    _ = runtime.api.sessionControl().describe()(session.raw.?, &encoded, null);
+    var description = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+    const echo = try std.fmt.allocPrint(std.testing.allocator, "SCRIPT:call:1:{s}", .{description.value.mcp.tools[0].model_name});
+    defer std.testing.allocator.free(echo);
+    description.deinit();
+    runtime.api.bufferRelease()(&encoded);
+
+    // An idle mode change: AgentCore reports it with no Run.
+    try std.testing.expect((try session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    try std.testing.expect((try session.updatePermissionMode(.full_access, .accept_edits)).changed);
+    var after_idle = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_idle);
+
+    // A live mode change while the Run waits on its permission prompt.
+    var live = try runScripted(runtime, session, echo, .allow_once, .default);
+    try std.testing.expectEqual(@as(?bool, true), live.switched);
+    try std.testing.expectEqual(@as(usize, 1), live.answers);
+    try expectCompletedRun(&live);
+    try std.testing.expect((try session.updatePermissionMode(.default, .accept_edits)).changed);
+    var after_live = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_live);
+
+    // The same from a Session restored out of a checkpoint.
+    const limits: agent.CheckpointLimits = .{
+        .hard_bytes = 1024 * 1024,
+        .max_section_bytes = 1024 * 1024,
+        .max_string_bytes = 64 * 1024,
+        .max_messages = 128,
+        .max_blocks_per_message = 128,
+        .chunk_bytes = 4096,
+    };
+    var bytes = RestoreBytes{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var exported = try session.exportCheckpoint(limits, .{ .context = &bytes, .write_fn = RestoreBytes.write }, 3, 0, "scripted-model");
+    defer exported.deinit();
+    const checkpoint = switch (exported) {
+        .success => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    session_open = false;
+    var restore_options = options_value;
+    restore_options.operation_id_floor = .{ .last_run_id = 3 };
+    const restored = try runtime.restoreSessionRoute(.{
+        .session = restore_options,
+        .checkpoint_limits = limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{
+            .logical_session_id = checkpoint.description.session_id,
+            .checkpoint_generation = checkpoint.checkpoint.generation,
+            .last_run_id = 3,
+            .last_compact_id = 0,
+            .model = "scripted-model",
+        },
+    });
+    defer {
+        restored.session.close(.session_close) catch {};
+        runtime.releaseClosedSession(restored.session) catch {};
+    }
+    try std.testing.expect((try restored.session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    var after_restore = try runScripted(runtime, restored.session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_restore);
+    var restored_live = try runScripted(runtime, restored.session, echo, .allow_once, null);
+    try expectCompletedRun(&restored_live);
+}
+
+test "AgentCore environment-fault breaker reaches the terminal result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try std.fmt.allocPrint(std.testing.allocator, "{s}/workspace", .{root});
+    defer std.testing.allocator.free(workspace);
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .full_access,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = workspace, .trust = .explicitly_trusted },
+        .mcp_selection = null,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var healthy = try runScripted(runtime, session, "SCRIPT:bash:1", .allow_once, null);
+    try expectCompletedRun(&healthy);
+
+    try tmp.dir.deleteTree(std.testing.io, "workspace");
+    var broken = try runScripted(runtime, session, "SCRIPT:bash:6", .allow_once, null);
+    defer broken.terminal.deinit();
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), broken.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .tool_loop), broken.terminal.stop_reason);
+    const fault = broken.terminal.environment_fault orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Bash", fault.toolName());
+    try std.testing.expectEqualStrings("working_dir_unavailable", fault.codeName());
+    try std.testing.expectEqual(@as(u32, 3), fault.count);
+    try std.testing.expectEqual(@as(u32, 3), fault.limit);
+    try std.testing.expect(fault.tripped());
+    // The breaker ends the Run; the Session takes the next one.
+    var after = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after);
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    // Three Bash calls, then the breaker: no request after the third result.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"command\":\"bash:6\""));
+}
+
 test "MCP Selection made before catalog expiry can still open a Session" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);

@@ -9613,6 +9613,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
             false,
             false,
             null,
+            null,
             false,
         ));
         try std.testing.expect(terminal.exclude_on_product_terminal);

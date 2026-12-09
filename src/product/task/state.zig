@@ -138,6 +138,9 @@ pub const RunCause = enum {
     agent_failure,
     provider_failure,
     tool_failure,
+    /// AgentCore's environment-fault breaker ended the Run: tool results it
+    /// classed as faults retrying cannot fix reached its limit.
+    environment_unavailable,
     image_input_unsupported,
     stale_catalog,
     skill_not_found,
@@ -461,6 +464,8 @@ pub const TerminalPayload = struct {
     diagnostic_truncated: bool = false,
     diagnostic_redacted: bool = false,
     model_error: ?*RunModelError = null,
+    /// The breaker fault, kept only with cause `environment_unavailable`.
+    environment_fault: ?agent.EnvironmentFault = null,
     event_delivery_lost: bool = false,
 };
 
@@ -1836,6 +1841,7 @@ pub fn finalizedFileChangeObservation(run: *const RunRecord) FileChangeObservati
     const intact = if (terminal.cause) |cause| switch (cause) {
         .provider_failure,
         .tool_failure,
+        .environment_unavailable,
         .image_input_unsupported,
         .stale_catalog,
         .skill_not_found,

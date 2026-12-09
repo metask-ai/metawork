@@ -8029,7 +8029,7 @@ pub const Runtime = struct {
                     .mcp => try self.writeMcpProjection(writer, text),
                     .schedules => {
                         const authority = self.scheduleAuthority();
-                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding()) catch return error.SnapshotTooLarge;
+                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
                     },
                 }
                 writer.writeByte('}') catch return error.SnapshotTooLarge;
@@ -9000,6 +9000,7 @@ pub const Runtime = struct {
             return .pending;
         return .{ .terminal = .{
             .outcome = scheduledTaskOutcome(terminal.outcome),
+            .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
             .permission_failure_profile = if (terminal.permission_required) scheduledPermissionProfile(terminal.permission_profile) else null,
         } };
     }
@@ -11519,7 +11520,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         self.schedule.writeProjection(&writer, .{
             .context = &text,
             .write_json_fn = view_read.Text.writeCallback,
-        }, authority.binding()) catch return error.SnapshotTooLarge;
+        }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"tasks\":[") catch
             return error.SnapshotTooLarge;
         self.task_runtime.writeProjectionList(
@@ -12002,6 +12003,14 @@ fn scheduledTaskOutcome(
         .interrupted => .interrupted,
         .failed => .failed,
         .dependency_contract_failure => .dependency_contract_failure,
+    };
+}
+
+/// Schedule keeps its own copy of the Task causes; each maps by name, so a
+/// Task cause Schedule does not name fails to compile.
+fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCause {
+    return switch (cause) {
+        inline else => |tag| @field(product_schedule.TaskCause, @tagName(tag)),
     };
 }
 
@@ -14192,7 +14201,7 @@ test "Schedule blocker projection matches the shared Renderer fixture" {
     try control.schedule.writeProjection(&writer, .{
         .context = &control.liveViewText(),
         .write_json_fn = view_read.Text.writeCallback,
-    }, authority.binding());
+    }, authority.binding(), control.scheduleTaskEffects());
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     const history = try std.json.Stringify.valueAlloc(std.testing.allocator, parsed.value.array.items[0].object.get("occurrences").?, .{});
@@ -15796,7 +15805,7 @@ const MetaskScheduleFixture = struct {
         var storage: [16 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&storage);
         const authority = self.control.scheduleAuthority();
-        try self.control.schedule.writeProjection(&writer, .{ .context = &self.control.liveViewText(), .write_json_fn = view_read.Text.writeCallback }, authority.binding());
+        try self.control.schedule.writeProjection(&writer, .{ .context = &self.control.liveViewText(), .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.control.scheduleTaskEffects());
         const projected = writer.buffered();
         var key: [48]u8 = undefined;
         const item = std.mem.indexOf(u8, projected, try std.fmt.bufPrint(&key, "{{\"id\":\"{d}\",", .{id})) orelse return error.TestUnexpectedResult;
@@ -24019,7 +24028,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
 }
 
 test "event capacity causes serialize to the shared Renderer fixture" {
-    const cases = try std.json.parseFromSlice([]const struct { outcome: []const u8, cause: []const u8, diagnosticDisposition: []const u8, modelError: ?std.json.Value, recordingIncomplete: bool, feedback: struct { guidance: []const u8, reason: ?[]const u8, offerInputPreparation: bool } }, std.testing.allocator, @embedFile("event_failure.fixture"), .{});
+    const cases = try std.json.parseFromSlice([]const struct { outcome: []const u8, cause: []const u8, diagnosticDisposition: []const u8, modelError: ?std.json.Value, environmentFault: ?std.json.Value, recordingIncomplete: bool, feedback: struct { guidance: []const u8, reason: ?[]const u8, offerInputPreparation: bool } }, std.testing.allocator, @embedFile("event_failure.fixture"), .{});
     defer cases.deinit();
     for (cases.value) |expected| {
         var control = try testRuntime();
@@ -24037,10 +24046,45 @@ test "event capacity causes serialize to the shared Renderer fixture" {
         try std.testing.expectEqualStrings(expected.outcome, terminal.get("outcome").?.string);
         try std.testing.expectEqualStrings(expected.cause, terminal.get("cause").?.string);
         try std.testing.expectEqualStrings(expected.diagnosticDisposition, terminal.get("diagnosticDisposition").?.string);
+        try std.testing.expect(expected.environmentFault == null and terminal.get("environmentFault").? == .null);
         const feedback = terminal.get("feedback").?.object;
         try std.testing.expectEqualStrings(expected.feedback.guidance, feedback.get("guidance").?.string);
         try std.testing.expect(expected.feedback.reason == null and feedback.get("reason").? == .null);
         try std.testing.expectEqual(expected.feedback.offerInputPreparation, feedback.get("offerInputPreparation").?.bool);
+    }
+}
+
+test "a Run the environment-fault breaker ended shows the fault and where to look" {
+    const Case = struct { tool: []const u8, code: []const u8, kind: []const u8, namespace: ?[]const u8, guidance: []const u8 };
+    for ([_]Case{
+        .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable", .kind = "connector", .namespace = "metateam", .guidance = "review_connector" },
+        .{ .tool = "Bash", .code = "working_dir_unavailable", .kind = "working_directory", .namespace = null, .guidance = "review_workspace" },
+        .{ .tool = "Bash", .code = "spawn_failed", .kind = "command_start", .namespace = null, .guidance = "prepare_retry" },
+    }) |case| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, .failed, .failed, .environment_unavailable, .reusable, "", false));
+        // Published with its Run, as commitRunTerminal does.
+        run.terminal_payload.environment_fault = .init(case.tool, case.code, 3, 3);
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(&control);
+        detachTaskForTest(&control, control.testTaskSlots()[0].?);
+        var storage: [96 * 1024]u8 = undefined;
+        const snapshot = try control.writeAggregateFixture(&storage);
+        const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer decoded.deinit();
+        const terminal = decoded.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("terminal").?.object;
+        try std.testing.expectEqualStrings("environment_unavailable", terminal.get("cause").?.string);
+        const fault = terminal.get("environmentFault").?.object;
+        try std.testing.expectEqualStrings(case.kind, fault.get("kind").?.string);
+        try std.testing.expectEqualStrings(case.tool, fault.get("tool").?.string);
+        try std.testing.expectEqualStrings(case.code, fault.get("code").?.string);
+        if (case.namespace) |namespace|
+            try std.testing.expectEqualStrings(namespace, fault.get("connectorNamespace").?.string)
+        else
+            try std.testing.expect(fault.get("connectorNamespace").? == .null);
+        try std.testing.expectEqualStrings(case.guidance, terminal.get("feedback").?.object.get("guidance").?.string);
     }
 }
 
@@ -24065,6 +24109,8 @@ test "Product view shares Run feedback and navigation with the index, manifest a
         .{ .outcome = .interrupted, .cause = .app_shutdown, .guidance = "prepare_retry", .signal = "interrupted", .offer = true },
         .{ .outcome = .failed, .cause = .provider_failure, .guidance = "prepare_retry", .signal = "failed", .offer = true },
         .{ .outcome = .failed, .cause = .image_input_unsupported, .guidance = "review_image_input", .signal = "failed", .offer = true },
+        // A breaker record without its fault still asks for a retry.
+        .{ .outcome = .failed, .cause = .environment_unavailable, .guidance = "prepare_retry", .signal = "failed", .offer = true },
         .{ .outcome = .completed, .cause = null, .guidance = "none", .offer = false },
     };
     for (cases) |case| {
@@ -24179,7 +24225,7 @@ test "event drain barrier atomically publishes terminal product state" {
     var terminal_storage: [96 * 1024]u8 = undefined;
     const terminal = try control.writeAggregateFixture(&terminal_storage);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "\"phase\":\"failed\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, terminal, "\"terminal\":{\"outcome\":\"failed\",\"cause\":\"timeout\",\"diagnosticDisposition\":\"absent\",\"modelError\":null,\"recordingIncomplete\":false,\"feedback\":{\"guidance\":\"none\",\"reason\":null,\"offerInputPreparation\":true}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, terminal, "\"terminal\":{\"outcome\":\"failed\",\"cause\":\"timeout\",\"diagnosticDisposition\":\"absent\",\"modelError\":null,\"environmentFault\":null,\"recordingIncomplete\":false,\"feedback\":{\"guidance\":\"none\",\"reason\":null,\"offerInputPreparation\":true}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "\"continuationAvailable\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "final assistant suffix") != null);
 }

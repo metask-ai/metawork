@@ -864,6 +864,8 @@ export type ScheduledTaskView = {
       | "dependency_contract_failure"
       | "unavailable"
       | null;
+    /** Why the Task Run ended, by the Task's own cause names. */
+    taskCause: RunCause | null;
   }>;
 };
 export type ScheduledTaskMutation = {
@@ -945,6 +947,7 @@ export const runCauses = [
   "agent_failure",
   "provider_failure",
   "tool_failure",
+  "environment_unavailable",
   "image_input_unsupported",
   "dependency_contract_failure",
   "stale_catalog",
@@ -994,6 +997,8 @@ export const runGuidances = [
   "review_permissions",
   "review_image_input",
   "compact_conversation",
+  "review_connector",
+  "review_workspace",
   "none",
 ] as const;
 export const runProviderReasons = [
@@ -1022,12 +1027,27 @@ export type RunModelError = {
   hostTruncated: boolean;
   source: "metask" | "custom_provider" | null;
 };
+export const runEnvironmentFaultKinds = [
+  "connector",
+  "working_directory",
+  "command_start",
+  "other",
+] as const;
+/** The fault that tripped AgentCore's environment-fault breaker, as it named
+ * the tool and code. A connector is named by its MCP namespace. */
+export type RunEnvironmentFault = {
+  kind: (typeof runEnvironmentFaultKinds)[number];
+  connectorNamespace: string | null;
+  tool: string;
+  code: string;
+};
 export type RunTerminal = {
   recordingIncomplete: boolean;
   outcome: RunOutcome;
   cause: RunCause | null;
   diagnosticDisposition: "absent" | "withheld";
   modelError: RunModelError | null;
+  environmentFault: RunEnvironmentFault | null;
   feedback: RunFeedback;
 };
 export type RunOutput = {

@@ -62,6 +62,7 @@ pub const TerminalReceipts = session_impl.TerminalReceipts;
 pub const tool_route_digest_bytes = session_impl.tool_route_digest_bytes;
 pub const toolRouteDigest = session_impl.toolRouteDigest;
 pub const ModelError = session_impl.ModelError;
+pub const EnvironmentFault = session_impl.EnvironmentFault;
 pub const CallbackRejection = session_impl.CallbackRejection;
 pub const CoreEventKind = session_impl.CoreEventKind;
 pub const core_manifest_sha256 = session_impl.core_manifest_sha256;

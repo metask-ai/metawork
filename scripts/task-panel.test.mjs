@@ -169,6 +169,7 @@ function terminal(
     cause,
     diagnosticDisposition,
     recordingIncomplete: false,
+    environmentFault: null,
     modelError: null,
     feedback: {
       guidance: "none",
@@ -4083,6 +4084,7 @@ test("model error notices keep service text in technical details and leave setti
         phase: "failed",
         terminal: {
           ...terminal("failed", "provider_failure"),
+          environmentFault: null,
           modelError: detail,
           feedback: {
             guidance: "account_settings",
@@ -4183,6 +4185,7 @@ test("model error categories explain the failure in both locales without service
               },
               terminal: {
                 ...terminal("failed", "provider_failure"),
+                environmentFault: null,
                 modelError: {
                   ...detail,
                   category,
@@ -4240,6 +4243,7 @@ test("payment guidance offers settings only for a Metask account without claimin
               fileChanges: { observation: "incomplete", changes: [] },
               terminal: {
                 ...terminal("failed", "provider_failure"),
+                environmentFault: null,
                 modelError: {
                   ...detail,
                   category: "payment_required",
@@ -4362,6 +4366,7 @@ test("historical settings navigation survives while retry stays current and sync
         phase: "failed",
         terminal: {
           ...terminal("failed", "provider_failure"),
+          environmentFault: null,
           modelError: detail,
           feedback: {
             guidance: "account_settings",
@@ -4422,6 +4427,7 @@ function failedRunWithError(id, modelError, feedback, partial = false) {
     },
     terminal: {
       ...terminal("failed", "provider_failure"),
+      environmentFault: null,
       modelError,
       feedback,
     },
@@ -4488,6 +4494,7 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
       finishedAtUnixMs: "1764801000000",
       terminal: {
         ...terminal("failed", "provider_failure"),
+        environmentFault: null,
         modelError: error,
         feedback,
       },
@@ -4641,6 +4648,113 @@ test("Metask balance failures name the first-party reason and recharge only with
       }
     }
   }
+});
+
+function environmentBreakerRun(id, environmentFault, guidance) {
+  return run({
+    id,
+    phase: "failed",
+    output: {
+      commentary: [],
+      response: "",
+      responseKind: null,
+      provisional: "",
+      redacted: false,
+      provisionalRedacted: false,
+    },
+    terminal: {
+      ...terminal("failed", "environment_unavailable"),
+      environmentFault,
+      feedback: { guidance, reason: null, offerInputPreparation: true },
+    },
+  });
+}
+
+test("an environment-breaker Run names the connector or folder and opens Connectors", () => {
+  const connector = {
+    kind: "connector",
+    connectorNamespace: "metateam",
+    tool: "mcp__metateam__0123456789abcdef",
+    code: "instance_unavailable",
+  };
+  for (const [known, name] of [
+    [true, "MetaTeam"],
+    // A connector removed since keeps its namespace as its name.
+    [false, "metateam"],
+  ]) {
+    const opened = [];
+    const view = render(
+      taskContentElement(
+        task({
+          runs: [environmentBreakerRun("9", connector, "review_connector")],
+        }),
+        "1",
+        {
+          synchronized: true,
+          onOpenConnectors: () => opened.push(true),
+          connectorName: (namespace) =>
+            known && namespace === "metateam" ? "MetaTeam" : null,
+        },
+      ),
+    );
+    const notice = view.container.querySelector(".run-terminal-feedback");
+    assert.ok(
+      notice.textContent.includes(
+        translate("en-US", "run.environment_fault.connector", { name }),
+      ),
+    );
+    assert.ok(
+      notice.textContent.includes(
+        translate("en-US", "run.guidance.review_connector", { name }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate("en-US", "inbox.open_connectors"),
+      }),
+    );
+    assert.deepEqual(opened, [true]);
+    view.unmount();
+  }
+
+  const folder = render(
+    taskContentElement(
+      task({
+        runs: [
+          environmentBreakerRun(
+            "9",
+            {
+              kind: "working_directory",
+              connectorNamespace: null,
+              tool: "Bash",
+              code: "working_dir_unavailable",
+            },
+            "review_workspace",
+          ),
+        ],
+      }),
+      "1",
+      { synchronized: true, onOpenConnectors() {} },
+    ),
+  );
+  const notice = folder.container.querySelector(".run-terminal-feedback");
+  assert.ok(
+    notice.textContent.includes(
+      translate("en-US", "run.environment_fault.working_directory"),
+    ),
+  );
+  assert.ok(
+    notice.textContent.includes(
+      translate("en-US", "run.guidance.review_workspace"),
+    ),
+  );
+  assert.equal(
+    screen.queryByRole("button", {
+      name: translate("en-US", "inbox.open_connectors"),
+    }),
+    null,
+  );
+  folder.unmount();
 });
 
 test("recharge stays unavailable while disconnected or an Account command is in flight", async () => {
@@ -4806,6 +4920,7 @@ test("tool records never assert successful effects and only retry advice promote
                 tools: [technicalTool({ state, isError: state === "failed" })],
                 terminal: {
                   ...terminal("failed", "provider_failure"),
+                  environmentFault: null,
                   modelError: {
                     ...detail,
                     category: recovery === "wait" ? "rate_limited" : "timeout",
@@ -4855,6 +4970,7 @@ test("supplemental model errors retain the primary failure and do not offer acco
         phase: "failed",
         terminal: {
           ...terminal("failed", "event_pipeline_failure"),
+          environmentFault: null,
           modelError: detail,
         },
       }),
