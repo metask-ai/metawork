@@ -1282,6 +1282,18 @@ fn performCallback(
             }
             return rpc.encodeOk(method, allocator, result);
         },
+        .mcp_connection_lost => {
+            generation.calls_mutex.lockUncancelable(io);
+            const transport = generation.transports.get(handle) orelse {
+                generation.calls_mutex.unlock(io);
+                return error.InvalidHandle;
+            };
+            // Only reported during an exchange, which keeps the transport.
+            const lost = transport.member.transport().connection_lost;
+            generation.calls_mutex.unlock(io);
+            if (lost) |value| value.notify();
+            return rpc.encodeOk(method, allocator, {});
+        },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});

@@ -133,6 +133,7 @@ pub const McpNegotiationPolicy = session_impl.McpNegotiationPolicy;
 pub const mcpBindingIdentity = session_impl.mcpBindingIdentity;
 pub const McpTransportOwner = mcp_connector.TransportOwner;
 pub const McpTransport = mcp_connector.Transport;
+pub const McpConnectionLost = mcp_connector.ConnectionLost;
 pub const McpPurpose = mcp_connector.Purpose;
 pub const McpEra = mcp_connector.Era;
 pub const McpCancellation = mcp_connector.Cancellation;
