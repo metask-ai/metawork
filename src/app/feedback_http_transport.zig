@@ -34,7 +34,7 @@ pub const Adapter = struct {
         const result = self.http.run(.{
             .consumer = .feedback,
             .isolation = if (upload.principal) |principal| .of(.metask_account, principal) else .public,
-            .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = .fromSeconds(60), .clock = .boot }) },
+            .budget = .{ .progress = .{ .connect = .fromSeconds(15), .idle = .fromSeconds(60) } },
             .cancellation = .event(cancellation),
         }, fetch, .{ feedback.endpoint, upload, output });
         http_request.* = result.http_request;

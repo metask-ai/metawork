@@ -115,6 +115,9 @@ pub const Budget = union(enum) {
     /// DNS, TCP and TLS from admission, then the answer from the first byte
     /// written. Both include time asleep.
     phased: struct { connect: Io.Duration, response: Io.Duration },
+    /// The longest wait for socket bytes. Time processing a response locally
+    /// is excluded. A caller can additionally cap the complete transfer.
+    progress: struct { connect: Io.Duration, idle: Io.Duration, deadline: ?Io.Clock.Timestamp = null },
 };
 
 pub const Control = struct {
@@ -326,6 +329,9 @@ pub const Engine = struct {
         wrote: bool = false,
         socket_writes: *const Io.Writer.VTable = undefined,
         watched_writes: Io.Writer.VTable = undefined,
+        socket_reads: *const Io.Reader.VTable = undefined,
+        watched_reads: Io.Reader.VTable = undefined,
+        progress: ?*Operation = null,
         created: Io.Clock.Timestamp = undefined,
         idle: Io.Clock.Timestamp = undefined,
         /// From the last response's Keep-Alive timeout, else the default.
@@ -380,12 +386,18 @@ pub const Engine = struct {
         var control = requested;
         if (control.budget == .deadline and control.budget.deadline.clock != .boot)
             control.budget.deadline = .fromNow(self.io, .{ .raw = control.budget.deadline.durationFromNow(self.io).raw, .clock = .boot });
+        if (control.budget == .progress) {
+            if (control.budget.progress.deadline) |end| {
+                if (end.clock != .boot) control.budget.progress.deadline = .fromNow(self.io, .{ .clock = .boot, .raw = end.durationFromNow(self.io).raw });
+            }
+        }
         const T = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
         const Outcome = union(enum) { completed: T, cancelled: void, deadline: void, connect_budget: void };
         const started: Io.Clock.Timestamp = .now(self.io, .boot);
         var operation: Operation = .{ .engine = self, .control = control, .started = started, .connect_end = switch (control.budget) {
             .deadline => |deadline| deadline,
             .connect => |duration| started.addDuration(.{ .raw = duration, .clock = .boot }),
+            .progress => |limits| started.addDuration(.{ .raw = limits.connect, .clock = .boot }),
             .phased => |phases| started.addDuration(.{ .raw = phases.connect, .clock = .boot }),
         } };
         self.mutex.lockUncancelable(self.io);
@@ -394,7 +406,8 @@ pub const Engine = struct {
         self.mutex.unlock(self.io);
         operation.check() catch |err| return .{ .http_request = id, .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.recordFailure(id, err) };
         // A continuation answers a held stream; it is never itself one.
-        if ((control.continuation and control.standing) or (control.budget == .connect and control.cancellation == null))
+        if ((control.continuation and control.standing) or (control.budget == .connect and control.cancellation == null) or
+            (control.budget == .progress and control.budget.progress.idle.nanoseconds <= 0))
             return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.recordFailure(id, error.InvalidRequest) };
         const lane: usize = if (control.standing) 2 else @intFromBool(control.continuation);
         self.mutex.lockUncancelable(self.io);
@@ -412,6 +425,7 @@ pub const Engine = struct {
             defer self.report(false);
             if (operation.slot) |slot| {
                 std.debug.assert(slot.client.connection_pool.used.first == null);
+                slot.progress = null;
                 slot.idle = .now(self.io, .boot);
                 slot.idle_limit = operation.idle_limit;
                 if (slot.retire_on_release) {
@@ -431,14 +445,18 @@ pub const Engine = struct {
             if (retired) |slot| self.evict(slot);
             if (surplus) |victim| self.evict(victim);
         }
-        var storage: [3]Outcome = undefined;
+        var storage: [4]Outcome = undefined;
         var selection: Io.Select(Outcome) = .init(self.io, &storage);
         const selected: union(enum) { value: Outcome, failed: Error } = selected: {
             // Register controls first: a registration failure must close the send
             // gate before canceling any worker, even if a dependency eats cancel.
             switch (control.budget) {
-                .deadline => selection.concurrent(.deadline, Operation.waitDeadline, .{&operation}) catch break :selected .{ .failed = error.ResourceLimit },
+                .deadline => selection.concurrent(.deadline, Operation.waitDeadline, .{ &operation, control.budget.deadline }) catch break :selected .{ .failed = error.ResourceLimit },
                 .connect => selection.concurrent(.connect_budget, Operation.waitConnectBudget, .{&operation}) catch break :selected .{ .failed = error.ResourceLimit },
+                .progress => |limits| {
+                    if (limits.deadline) |end| selection.concurrent(.deadline, Operation.waitDeadline, .{ &operation, end }) catch break :selected .{ .failed = error.ResourceLimit };
+                    selection.concurrent(.connect_budget, Operation.waitProgress, .{ &operation, limits.idle }) catch break :selected .{ .failed = error.ResourceLimit };
+                },
                 .phased => |phases| selection.concurrent(.connect_budget, Operation.waitPhasedBudget, .{ &operation, phases.response }) catch break :selected .{ .failed = error.ResourceLimit },
             }
             if (control.cancellation != null) selection.concurrent(.cancelled, Operation.waitCancellation, .{&operation}) catch break :selected .{ .failed = error.ResourceLimit };
@@ -623,8 +641,12 @@ pub const Operation = struct {
     // Worker-owned. The original timer may still be reading connect_end.
     retry_end: ?Io.Clock.Timestamp = null,
     /// 0 establishing, 1 established in time, 2 connect budget expired first.
+    // Zero between network calls; positive while waiting for a transfer;
+    // -1 once the timer has claimed this exact stall.
+    idle_end_ms: std.atomic.Value(i64) = .init(0),
     connect_state: std.atomic.Value(u32) = .init(0),
     /// 1 once the first HTTP write was admitted; a phased budget waits on it.
+    sent_at: Io.Clock.Timestamp = undefined,
     sent_signal: std.atomic.Value(u32) = .init(0),
     attempts: Attempts = .{},
 
@@ -683,8 +705,12 @@ pub const Operation = struct {
     }
 
     pub fn check(self: *Operation) Error!void {
-        if (self.control.budget == .deadline) {
-            const deadline = self.control.budget.deadline;
+        const absolute: ?Io.Clock.Timestamp = switch (self.control.budget) {
+            .deadline => |end| end,
+            .progress => |limits| limits.deadline,
+            else => null,
+        };
+        if (absolute) |deadline| {
             if (deadline.raw.nanoseconds <= deadline.clock.now(self.io()).nanoseconds) return self.fail(error.DeadlineExceeded);
         }
         if (self.control.cancellation) |cancellation| if (cancellation.requested_fn(cancellation.context)) return self.fail(error.Cancelled);
@@ -694,6 +720,7 @@ pub const Operation = struct {
     fn admitSend(self: *Operation) Error!void {
         try self.check();
         if (self.gate.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return self.fail(error.Cancelled);
+        self.sent_at = .now(self.io(), .boot);
         self.sent_signal.store(1, .release);
         self.io().futexWake(u32, &self.sent_signal.raw, std.math.maxInt(u32));
         // Conservative evidence if the source changed just after the CAS.
@@ -712,8 +739,8 @@ pub const Operation = struct {
         }
     }
 
-    fn waitDeadline(self: *Operation) void {
-        waitUntil(self.io(), self.control.budget.deadline) catch return;
+    fn waitDeadline(self: *Operation, end: Io.Clock.Timestamp) void {
+        waitUntil(self.io(), end) catch return;
         self.stop();
     }
 
@@ -730,26 +757,57 @@ pub const Operation = struct {
         parked.wait(self.io()) catch {};
     }
 
-    /// The connect budget as above until a connection is in hand; then,
-    /// once the first byte may be written, the answer has `response` of
-    /// awake time.
-    fn waitPhasedBudget(self: *Operation, response: Io.Duration) void {
+    fn waitEstablished(self: *Operation) bool {
         while (true) {
             const state = self.connect_state.load(.acquire);
-            if (state == 1) break;
+            if (state == 1) return true;
             if (self.connect_end.raw.nanoseconds <= self.connect_end.clock.now(self.io()).nanoseconds) {
                 if (self.connect_state.cmpxchgStrong(0, 2, .acq_rel, .acquire) == null) {
                     self.stop();
-                    return;
+                    return false;
                 }
                 continue;
             }
-            self.io().futexWaitTimeout(u32, &self.connect_state.raw, 0, .{ .duration = .{ .clock = .boot, .raw = .fromNanoseconds(@max(0, @min(std.time.ns_per_s, self.connect_end.durationFromNow(self.io()).raw.nanoseconds))) } }) catch return;
+            self.io().futexWaitTimeout(u32, &self.connect_state.raw, 0, .{ .duration = .{ .clock = .boot, .raw = .fromNanoseconds(@max(0, @min(std.time.ns_per_s, self.connect_end.durationFromNow(self.io()).raw.nanoseconds))) } }) catch return false;
         }
+    }
+
+    fn waitPhasedBudget(self: *Operation, response: Io.Duration) void {
+        if (!self.waitEstablished()) return;
         while (self.sent_signal.load(.acquire) == 0)
             self.io().futexWait(u32, &self.sent_signal.raw, 0) catch return;
-        waitUntil(self.io(), .fromNow(self.io(), .{ .clock = .boot, .raw = response })) catch return;
+        waitUntil(self.io(), self.sent_at.addDuration(.{ .clock = .boot, .raw = response })) catch return;
         self.stop();
+    }
+
+    fn waitProgress(self: *Operation, idle: Io.Duration) void {
+        if (!self.waitEstablished()) return;
+        const tick_ms = @min(1000, @max(1, idle.toMilliseconds()));
+        while (true) {
+            const end = self.idle_end_ms.load(.acquire);
+            var delay: i64 = tick_ms;
+            if (end > 0) {
+                const left = end - Io.Clock.boot.now(self.io()).toMilliseconds();
+                if (left <= 0) {
+                    // A positive transfer or a new wait might have won.
+                    if (self.idle_end_ms.cmpxchgStrong(end, -1, .acq_rel, .acquire) != null) continue;
+                    self.stop();
+                    return;
+                }
+                delay = @min(delay, left);
+            }
+            Io.sleep(self.io(), .fromMilliseconds(delay), .boot) catch return;
+        }
+    }
+
+    fn beginTransfer(self: *Operation) void {
+        const end = Io.Clock.boot.now(self.io()).toMilliseconds() +| @max(1, self.control.budget.progress.idle.toMilliseconds());
+        _ = self.idle_end_ms.cmpxchgStrong(0, end, .release, .monotonic);
+    }
+
+    fn transferred(self: *Operation) void {
+        const end = self.idle_end_ms.load(.acquire);
+        if (end > 0) _ = self.idle_end_ms.cmpxchgStrong(end, 0, .release, .monotonic);
     }
 
     /// The most specific connection failure: TLS over TCP over DNS.
@@ -835,6 +893,7 @@ pub const Operation = struct {
         }
         errdefer dispose(connection.?);
         if (!self.established()) return self.fail(error.Cancelled);
+        slot.progress = if (self.control.budget == .progress) self else null;
         watchWrites(slot, connection.?);
         try self.check();
         return .{
@@ -1062,7 +1121,7 @@ const ConnectRace = struct {
     }
 
     fn sleepFor(io: Io, duration: Io.Duration) void {
-        Io.sleep(io, duration, .boot) catch {};
+        Operation.waitUntil(io, .fromNow(io, .{ .clock = .boot, .raw = duration })) catch {};
     }
 
     fn classify(result: Client.ConnectTcpError!*Client.Connection) Attempt {
@@ -1157,6 +1216,7 @@ pub const Request = struct {
     fn retry(self: *Request) Error!void {
         const operation = self.operation;
         try operation.check();
+        if (operation.control.budget == .progress) operation.transferred();
         operation.retried = true;
         operation.stats.retried += 1;
         const slot = operation.slot.?;
@@ -1169,7 +1229,11 @@ pub const Request = struct {
         const host = self.uri.getHost(&host_storage) catch return operation.fail(error.InvalidRequest);
         const protocol = Client.Protocol.fromUri(self.uri).?;
         const criteria: Client.ConnectionPool.Criteria = .{ .host = host, .port = self.uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), .protocol = protocol };
-        if (operation.control.budget == .connect) operation.retry_end = Io.Clock.Timestamp.now(operation.io(), .boot).addDuration(.{ .raw = operation.control.budget.connect, .clock = .boot });
+        operation.retry_end = switch (operation.control.budget) {
+            .connect => |duration| .fromNow(operation.io(), .{ .clock = .boot, .raw = duration }),
+            .progress => |limits| .fromNow(operation.io(), .{ .clock = .boot, .raw = limits.connect }),
+            else => operation.connect_end,
+        };
         if (protocol == .tls) try operation.refreshTls(slot);
         const connection = try operation.connect(&slot.client, criteria);
         slot.created = .now(operation.io(), .boot);
@@ -1179,6 +1243,7 @@ pub const Request = struct {
             return err;
         };
         self.received = false;
+        try operation.check();
         operation.phase = .send;
     }
 
@@ -1290,17 +1355,48 @@ fn watchWrites(slot: *Engine.Slot, connection: *Client.Connection) void {
     slot.watched_writes = writer.vtable.*;
     slot.watched_writes.drain = watchedDrain;
     writer.vtable = &slot.watched_writes;
+    const reader = &connection.stream_reader.interface;
+    slot.socket_reads = reader.vtable;
+    slot.watched_reads = reader.vtable.*;
+    slot.watched_reads.readVec = watchedRead;
+    slot.watched_reads.stream = watchedStream;
+    reader.vtable = &slot.watched_reads;
 }
 
 fn watchedDrain(writer: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
     const stream: *Io.net.Stream.Writer = @alignCast(@fieldParentPtr("interface", writer));
     const connection: *Client.Connection = @alignCast(@fieldParentPtr("stream_writer", stream));
     const slot: *Engine.Slot = @alignCast(@fieldParentPtr("client", connection.client));
+    if (slot.progress) |op| op.beginTransfer();
     const buffered = writer.end;
     const consumed = try slot.socket_writes.drain(writer, data, splat);
     // drain consumes buffered bytes by lowering `end`, then reports the rest.
-    if (consumed != 0 or writer.end < buffered) slot.wrote = true;
+    if (consumed != 0 or writer.end < buffered) {
+        slot.wrote = true;
+        if (slot.progress) |op| op.transferred();
+    }
     return consumed;
+}
+
+fn watchedRead(reader: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+    const stream: *Io.net.Stream.Reader = @alignCast(@fieldParentPtr("interface", reader));
+    const connection: *Client.Connection = @alignCast(@fieldParentPtr("stream_reader", stream));
+    const slot: *Engine.Slot = @alignCast(@fieldParentPtr("client", connection.client));
+    if (slot.progress) |op| op.beginTransfer();
+    const buffered = reader.end;
+    const count = try slot.socket_reads.readVec(reader, data);
+    if (count != 0 or reader.end > buffered) {
+        if (slot.progress) |op| op.transferred();
+    }
+    return count;
+}
+
+fn watchedStream(reader: *Io.Reader, writer: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+    const dest = limit.slice(try writer.writableSliceGreedy(1));
+    var data = [_][]u8{dest};
+    const count = try watchedRead(reader, &data);
+    writer.advance(count);
+    return count;
 }
 
 comptime {

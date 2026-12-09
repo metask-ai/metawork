@@ -357,6 +357,7 @@ const FakeRuntime = struct {
                 .headers = &.{.{ .name = "Authorization", .value = "Bearer image", .sensitive = true }},
                 .body = "{\"prompt\":\"x\"}",
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("image_http={s};", .{@errorName(err)});
@@ -392,6 +393,7 @@ const FakeRuntime = struct {
                 .method = .get,
                 .stream = .{ .context = &receiver, .receive_fn = Receiver.receive },
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("video_stream={s};", .{@errorName(err)});
@@ -415,6 +417,7 @@ const FakeRuntime = struct {
             .headers = &.{},
             .body = text,
             .connect_timeout_ms = 1000,
+            .idle_timeout_ms = 1000,
             .source = "fixture-report",
         }, &cancellation, &body) catch {};
     }

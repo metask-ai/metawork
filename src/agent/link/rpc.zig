@@ -175,6 +175,7 @@ pub const HttpRequest = struct {
     require_identity_encoding: bool,
     streams: bool,
     connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
     source: []const u8,
 };
 

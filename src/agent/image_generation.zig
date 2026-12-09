@@ -315,6 +315,7 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         .body = request,
         // DNS, TCP and TLS share at most 15 s of the call budget.
         .connect_timeout_ms = @min(limits.timeout_ms, 15_000),
+        .idle_timeout_ms = limits.timeout_ms,
         .source = binding.source,
     }, &call.cancellation, buffer) catch return .{ .failed = .outcome_unknown };
     if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };

@@ -195,6 +195,7 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
         .body = body,
         .stream = stream,
         .connect_timeout_ms = connect_timeout_ms,
+        .idle_timeout_ms = timeout_ns / std.time.ns_per_ms,
         .source = input.source,
     }, &call.cancellation, buffer);
 }

@@ -43,7 +43,7 @@ pub const Adapter = struct {
         const result = self.http.run(.{
             .consumer = .update,
             .isolation = .public,
-            .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
+            .budget = .{ .progress = .{ .connect = .fromSeconds(15), .idle = .fromSeconds(60), .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) } },
             .cancellation = .event(&cancellation.state),
         }, fetchInto, .{ url, sink });
         cancellation.http_request = result.http_request;
