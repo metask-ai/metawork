@@ -309,9 +309,7 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         allocator.free(buffer);
     }
     if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
-    var evidence: http.Evidence = undefined;
-    const result = network.perform(.{
-        .evidence = &evidence,
+    const result = network.performWithEvidence(.{
         .url = binding.endpoint,
         .headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = bearer, .sensitive = true } },
         .body = request,
@@ -320,8 +318,8 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         .idle_timeout_ms = limits.timeout_ms,
         .source = binding.source,
     }, &call.cancellation, buffer);
-    call.sent = evidence.send == .may_have_been_sent;
-    const response = result catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
+    call.sent = result.evidence.send == .may_have_been_sent;
+    const response = result.outcome catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
     if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
     if (response.status < 200 or response.status >= 300) return .{ .failed = .provider_rejected };
     const decoded = decode(allocator, response.body, limits) catch |err| return .{ .failed = if (call.cancellation.isRequested()) .outcome_unknown else switch (err) {

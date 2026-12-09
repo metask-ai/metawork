@@ -158,6 +158,61 @@ test "Completion lost response is a read failure after one POST" {
     try std.testing.expectError(error.ReadFailed, result);
 }
 
+test "Completion borrowed GET preserves framing errors after the receiver returns" {
+    const Fixture = struct {
+        fn serve(listener: *std.Io.net.Server, head: []const u8, data: []const u8) !void {
+            const io = std.testing.io;
+            var stream = try listener.accept(io);
+            defer stream.close(io);
+            var reads: [1024]u8 = undefined;
+            var writes: [256]u8 = undefined;
+            var reader = stream.reader(io, &reads);
+            var writer = stream.writer(io, &writes);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            _ = try server.receiveHead();
+            try writer.interface.print("HTTP/1.1 200 OK\r\n{s}\r\n\r\n{s}", .{ head, data });
+            try writer.interface.flush();
+        }
+        fn receive(raw: *anyopaque, _: ?[]const u8, _: ?u64, reader: *std.Io.Reader) void {
+            const received: *usize = @ptrCast(@alignCast(raw));
+            received.* = reader.discardRemaining() catch return;
+        }
+    };
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var adapter: Backend = .{ .http = &engine };
+    const transport = adapter.transport();
+    var cancellation = agent.CompletionCancellation.init(transport);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(std.testing.io, .{});
+    defer listener.deinit(std.testing.io);
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    for ([_]struct { head: []const u8, data: []const u8, failure: ?agent.CompletionTransportError }{
+        .{ .head = "Connection: close", .data = "abc", .failure = null },
+        .{ .head = "Content-Length: 4", .data = "abc", .failure = error.ReadFailed },
+        .{ .head = "Transfer-Encoding: chunked", .data = "3\r\nabc\r\n", .failure = error.ReadFailed },
+        .{ .head = "Transfer-Encoding: chunked", .data = "3\r\nabcXX", .failure = error.InvalidHttp },
+    }) |case| {
+        var peer = try std.testing.io.concurrent(Fixture.serve, .{ &listener, case.head, case.data });
+        defer _ = peer.cancel(std.testing.io) catch {};
+        var received: usize = 0;
+        const result = transport.performWithEvidence(.{ .url = url, .method = .get, .headers = &.{}, .body = "", .source = "fixture", .connect_timeout_ms = 5000, .idle_timeout_ms = 5000, .stream = .{ .context = &received, .receive_fn = Fixture.receive } }, &cancellation, &.{});
+        try peer.await(std.testing.io);
+        try std.testing.expectEqual(.may_have_been_sent, result.evidence.send);
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, result.outcome);
+            try std.testing.expectEqual(.body, result.evidence.diagnostic.?.phase);
+            try std.testing.expectEqual(0, received);
+        } else {
+            try std.testing.expectEqual(200, (try result.outcome).status);
+            try std.testing.expect(result.evidence.diagnostic == null);
+            try std.testing.expectEqual(3, received);
+        }
+    }
+}
+
 test "Completion blocked streamed GET neither blocks another request nor outlives cancel" {
     const Stream = struct {
         entered: std.Io.Event = .unset,

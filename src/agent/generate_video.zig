@@ -183,12 +183,7 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
     std.mem.copyForwards(u8, auth[7..][0..token.len], token);
     @memcpy(auth[0..7], "Bearer ");
     if (call.cancellation.isRequested()) return error.Cancelled;
-    var evidence: http.Evidence = undefined;
-    defer if (body.len != 0) {
-        call.sent = evidence.send == .may_have_been_sent;
-    };
-    return input.transport.perform(.{
-        .evidence = if (body.len != 0) &evidence else null,
+    const attempt = input.transport.performWithEvidence(.{
         .url = endpoint,
         .require_identity_encoding = true,
         .method = if (body.len == 0) .get else .post,
@@ -203,6 +198,8 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
         .idle_timeout_ms = timeout_ns / std.time.ns_per_ms,
         .source = input.source,
     }, &call.cancellation, buffer);
+    if (body.len != 0) call.sent = attempt.evidence.send == .may_have_been_sent;
+    return attempt.outcome;
 }
 
 fn waitForPoll(call: *images.Call, interval_ns: i96) bool {

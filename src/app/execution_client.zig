@@ -1464,9 +1464,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     callback.watchHttp(&cancellation);
     defer callback.unwatchHttp();
     const wire = request.request;
-    var evidence: contract.http_transport.Evidence = undefined;
-    const response = transport.perform(.{
-        .evidence = &evidence,
+    const result = transport.performWithEvidence(.{
         .url = wire.url,
         .headers = wire.headers,
         .body = wire.body,
@@ -1476,15 +1474,16 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .connect_timeout_ms = wire.connect_timeout_ms,
         .idle_timeout_ms = wire.idle_timeout_ms,
         .source = wire.source,
-    }, &cancellation, buffer) catch |err| {
+    }, &cancellation, buffer);
+    const response = result.outcome catch |err| {
         const failure: rpc.HttpFailure = switch (err) {
             inline else => |tag| @field(rpc.HttpFailure, @errorName(tag)),
         };
-        return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .failure = failure } });
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = failure } });
     };
     if (capture.failed or capture.bytes.len >= limit and capture.received)
-        return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .failure = .ResponseTooLarge } });
-    return rpc.encodeOk(method, allocator, .{ .evidence = evidence, .outcome = .{ .response = .{
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = .ResponseTooLarge } });
+    return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .response = .{
         .status = response.status,
         .body = response.body,
         .stream = if (capture.received) .{

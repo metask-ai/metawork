@@ -99,6 +99,16 @@ pub const Transport = struct {
         *Cancellation,
     ) void = null,
 
+    /// Preserves the engine's facts with either outcome. Forwarding adapters
+    /// may delegate using perform() and the borrowed request.evidence slot.
+    pub fn performWithEvidence(self: Transport, request: HttpRequest, cancellation: *const Cancellation, response_buffer: []u8) struct { evidence: Evidence, outcome: Error!Response } {
+        var evidence: Evidence = undefined;
+        var tracked = request;
+        tracked.evidence = &evidence;
+        const outcome = self.perform(tracked, cancellation, response_buffer);
+        return .{ .evidence = evidence, .outcome = outcome };
+    }
+
     pub fn perform(
         self: Transport,
         request: HttpRequest,
