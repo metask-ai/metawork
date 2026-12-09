@@ -1929,9 +1929,9 @@ export function McpPage({
           <header className="mcp-header">
             <div>
               <h1 id="mcp-title" ref={title} tabIndex={-1}>
-                {t(pluginNavigation ? "plugins.title" : "mcp.title")}
+                {t("mcp.title")}
               </h1>
-              <p>{t(pluginNavigation ? "plugins.subtitle" : "mcp.subtitle")}</p>
+              <p>{t("mcp.subtitle")}</p>
             </div>
             {!unavailable && !frozenWithoutDesired && (
               <div className="mcp-header-actions">

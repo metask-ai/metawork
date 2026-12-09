@@ -46,6 +46,27 @@ function readCollapsedProjects(): Set<string> {
   return new Set();
 }
 
+function SidebarGroup({
+  id,
+  collapsed,
+  children,
+}: {
+  id: string;
+  collapsed: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      id={id}
+      className="task-sidebar-group"
+      aria-hidden={collapsed}
+      inert={collapsed}
+    >
+      <div className="task-sidebar-group-content">{children}</div>
+    </div>
+  );
+}
+
 export function TaskList({
   tasks,
   workspaces,
@@ -322,7 +343,7 @@ export function TaskList({
             </button>
           </div>
           {addProjectNotice}
-          <div id={projectListId} hidden={projectsCollapsed}>
+          <SidebarGroup id={projectListId} collapsed={projectsCollapsed}>
             {projects.map((workspace) => {
               const expanded = !collapsedProjects.has(workspace.id);
               const itemsId = `${projectListId}-project-${workspace.id}`;
@@ -396,7 +417,7 @@ export function TaskList({
                 </section>
               );
             })}
-          </div>
+          </SidebarGroup>
         </section>
       )}
       <div
@@ -429,7 +450,7 @@ export function TaskList({
           <Icon name="chevron" />
         </button>
       </div>
-      <div id={recentListId} hidden={recentCollapsed}>
+      <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
         {visibleTasks.map((task) => renderTask(task, true))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
@@ -441,7 +462,7 @@ export function TaskList({
             {t("task.history_retained", { count: retainedTaskCount })}
           </p>
         )}
-      </div>
+      </SidebarGroup>
       {onSetProject && (
         <Dialog.Root
           open={Boolean(projectTask && projectTarget?.open)}

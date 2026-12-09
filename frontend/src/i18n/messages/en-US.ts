@@ -698,7 +698,11 @@ export const enUS = {
   "plugins.search": "Search plugins",
   "plugins.add": "Add",
   "skills.title": "Skills",
-  "skills.builtin": "Built-in",
+  "skills.source_filter": "Skill source",
+  "skills.source.system": "System",
+  "skills.source.personal": "Personal",
+  "skills.system_empty_title": "No system skills",
+  "skills.system_empty_body": "Skills provided by the system will appear here.",
   "mcp.title": "Connectors",
   "mcp.subtitle": "Connect external tools and choose what new tasks can use.",
   "mcp.clear_search": "Clear search",
@@ -985,10 +989,19 @@ export const enUS = {
   "mcp.confirm.delete.body":
     "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
   "mcp.confirm.delete.action": "Delete connector",
-  "skills.subtitle": "Manage Skills for your account or working directory.",
+  "skills.subtitle": "Keep useful ways of working close at hand.",
   "skills.import": "Import Skill",
   "skills.import.action": "Import",
   "skills.import_first": "Import your first Skill",
+  "skills.installed": "Installed",
+  "skills.remove": "Remove skill",
+  "skills.use_in_chat": "Use in chat",
+  "skills.use_failed.skill_unavailable":
+    "This skill is not available yet. Refresh the catalog and try again.",
+  "skills.use_failed.draft_too_large":
+    "The new conversation draft is too long to add this skill. Shorten the draft and try again.",
+  "skills.use_failed.connection_unavailable":
+    "MetaWork is not connected right now. Try again in a moment.",
   "skills.install": "Install",
   "skills.reimport": "Reimport",
   "skills.export": "Export",

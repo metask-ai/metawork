@@ -209,6 +209,9 @@ import {
 } from "./new-task-model-selection.ts";
 import {
   composerDraftHasContent,
+  composerDraftText,
+  draftWithSkillCandidate,
+  resolveSlashCandidates,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillSelection,
@@ -6931,6 +6934,44 @@ export default function App() {
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setScopedSkillEnabled}
+            // The draft it fills has no directory, so only the personal
+            // catalog can vouch for the skill being usable there.
+            onUseSkill={
+              managementWorkspace
+                ? undefined
+                : (asset) => {
+                    if (bridgeUnavailable) return "connection_unavailable";
+                    const draft = newTaskDrafts.getDraft(
+                      unscopedNewTaskDraftId,
+                    );
+                    const candidate = resolveSlashCandidates({
+                      input: {
+                        query: asset.invocationName,
+                        tail: composerDraftText(draft),
+                        explicitSkill: true,
+                      },
+                      commands: [],
+                      catalog: managementSkills.catalog,
+                      skillsOnly: true,
+                    }).find(
+                      (item) =>
+                        item.kind === "skill" &&
+                        item.skillPolicyKey === asset.skillPolicyKey,
+                    );
+                    if (
+                      !candidate ||
+                      candidate.kind !== "skill" ||
+                      !candidate.enabled
+                    )
+                      return "skill_unavailable";
+                    const next = draftWithSkillCandidate(draft, candidate);
+                    if (!composerDraftWithinLimits(next))
+                      return "draft_too_large";
+                    newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+                    openNewTaskDraft(null);
+                    return "opened";
+                  }
+            }
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }

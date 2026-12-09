@@ -7797,7 +7797,7 @@ function recentTaskButton(name) {
     .getAllByRole("button", { name })
     .find((candidate) =>
       candidate.matches(
-        ".task-list > [id] > .task-list-entry > .task-list-item",
+        ".task-list > [id] > .task-sidebar-group-content > .task-list-entry > .task-list-item",
       ),
     );
   assert.ok(button, "Task must have an entrance in Recent");
@@ -7946,7 +7946,7 @@ test("Projects collapse independently, preserve the active task and restore the 
   assert.ok(list && list.querySelectorAll(".task-project").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
   assert.ok(recentTaskButton(/First task/));
@@ -7969,10 +7969,10 @@ test("Projects collapse independently, preserve the active task and restore the 
   const restoredList = document.getElementById(
     expand.getAttribute("aria-controls"),
   );
-  assert.equal(restoredList.hidden, true);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "true");
   expand.focus();
   await user.keyboard(" ");
-  assert.equal(restoredList.hidden, false);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "false");
   assert.equal(
     window.localStorage.getItem("metawork.panel.workspaces.projectsCollapsed"),
     "false",
@@ -7990,7 +7990,7 @@ test("Recent conversations collapse without closing the task and retain the choi
   assert.ok(list && list.querySelectorAll(".task-list-entry").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.match(
     document.querySelector(".commandbar-task").textContent,

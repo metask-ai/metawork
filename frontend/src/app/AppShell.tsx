@@ -539,7 +539,7 @@ export function AppShell({
           className="commandbar-leading-actions"
           data-native-window-drag-exclude=""
         >
-          {navigation && <BrandLogo label={t("app.name")} markOnly />}
+          {navigation && <BrandLogo label={t("app.name")} horizontal />}
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}

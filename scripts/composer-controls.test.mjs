@@ -5137,14 +5137,20 @@ test("Workspace menu separates the folder picker and mutes directory status hint
     { name: "Open local folder", picker: 1, trailing: [] },
     { name: "Default", picker: 0, trailing: [] },
   ]);
-  assert.ok(options[3].previousElementSibling);
+  const footer = options[3].closest(".composer-workspace-actions");
+  assert.ok(footer);
+  assert.equal(options[4].parentElement, footer);
+  assert.equal(
+    options[0].parentElement.className,
+    "composer-workspace-directories",
+  );
   const stylesheet = readFileSync(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
   );
   assert.match(
     stylesheet,
-    /\.composer-workspace-menu\s+\.selection-menu-item:has\(\.composer-workspace-picker-icon\):not\(\s*:first-child\s*\)::before\s*\{[^}]*border-top: 1px solid/su,
+    /\.composer-workspace-actions\s*\{[^}]*border-top: 1px solid/su,
   );
   assert.match(
     stylesheet,
