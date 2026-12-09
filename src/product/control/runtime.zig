@@ -269,7 +269,7 @@ pub const durable_budget: lifecycle.SessionOpenOptions.DurableBudget = .{
     .hard_bytes = 64 * 1024 * 1024,
     .soft_bytes = 36 * 1024 * 1024,
     .input_cap_bytes = 8 * 1024 * 1024,
-    .provider_request_cap_bytes = 19 * 1024 * 1024,
+    .provider_request_cap_bytes = 18 * 1024 * 1024,
     .provider_result_cap_bytes = 4 * 1024 * 1024,
     .tool_result_cap_bytes = 2 * 1024 * 1024,
     .mcp_result_cap_bytes = 2 * 1024 * 1024,
@@ -288,6 +288,7 @@ pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
 };
 
 test "the durable budget, checkpoint envelope and transient provider ceiling agree" {
+    try std.testing.expectEqual(18 * 1024 * 1024, durable_budget.provider_request_cap_bytes);
     try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.hard_bytes);
     try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.max_section_bytes);
     try std.testing.expect(durable_budget.soft_bytes < durable_budget.hard_bytes - durable_budget.provider_request_cap_bytes - durable_budget.provider_result_cap_bytes);
