@@ -18,7 +18,7 @@ pub const ApprovalFailureReason = enum {
     recovery_failed,
     dependency_contract,
 };
-pub const ApprovalOutcome = enum { completed, failed };
+pub const ApprovalOutcome = enum { verifying, completed, failed };
 
 pub const ApprovalResult = struct {
     revision: encoding.PositiveId,

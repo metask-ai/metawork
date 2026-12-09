@@ -127,6 +127,7 @@ pub const RunControl = struct {
         try_retain: *const fn (?*anyopaque) bool,
         release: *const fn (?*anyopaque) void,
         submit_input: *const fn (?*anyopaque, u64, u64, u64, []const u8) session_control.InputSubmission,
+        update_permission_mode: *const fn (?*anyopaque, u64, u64, session_control.PermissionMode) session_control.LivePermissionUpdate,
         input_observation: *const fn (?*anyopaque, u64, u64) ?session_control.InputObservation,
         request_termination: *const fn (?*anyopaque, u64, u64, session_control.TerminationSignal) session_control.TerminationRequestResult,
     };
@@ -175,6 +176,11 @@ pub const RunControl = struct {
                 );
             }
         }.call,
+        .update_permission_mode = struct {
+            fn call(_: ?*anyopaque, _: u64, _: u64, _: session_control.PermissionMode) session_control.LivePermissionUpdate {
+                return .unavailable;
+            }
+        }.call,
         .input_observation = struct {
             fn call(_: ?*anyopaque, _: u64, _: u64) ?session_control.InputObservation {
                 return null;
@@ -198,6 +204,11 @@ pub const RunControl = struct {
 pub const RunControlLease = struct {
     control: RunControl,
     released: bool = false,
+
+    pub fn updatePermissionMode(self: *const RunControlLease, target: session_control.PermissionMode) session_control.LivePermissionUpdate {
+        std.debug.assert(!self.released);
+        return self.control.vtable.?.update_permission_mode(self.control.context, self.control.run_id, self.control.generation, target);
+    }
 
     pub fn submitInput(self: *const RunControlLease, input_id: u64, text: []const u8) session_control.InputSubmission {
         std.debug.assert(!self.released);

@@ -89,6 +89,7 @@ export function ApprovalPanel({
       ? explanation.reason
       : null;
   const handoffCause =
+    !pending.previousPolicy &&
     task.approvalMode === "auto_review" &&
     task.permissionReviewState === "needs_user" &&
     explanation?.cause !== "reviewer_concern"
@@ -138,6 +139,9 @@ export function ApprovalPanel({
       }
       status={status}
     >
+      {pending.previousPolicy && (
+        <p role="status">{t("approval.previous_policy")}</p>
+      )}
       {shownTarget !== null && <p className="approval-target">{shownTarget}</p>}
       {isCommand && description?.trim() && (
         <p className="approval-purpose">
@@ -294,7 +298,7 @@ export function ApprovalPanel({
           aria-label={t("approval.full_request")}
         >
           {pending.redacted && <p>{t("privacy.sensitive_hidden")}</p>}
-          {!concern && !handoffCause && (
+          {!pending.previousPolicy && !concern && !handoffCause && (
             <p>
               {task.approvalMode === "manual"
                 ? t("approval.manual_mode")

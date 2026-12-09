@@ -51,6 +51,7 @@ pub const RuntimePort = port.RuntimePort;
 pub const SessionPort = port.SessionPort;
 pub const RunPort = port.RunPort;
 pub const RunControl = port.RunControl;
+pub const PermissionVerification = control.PermissionVerification;
 pub const RunControlLease = port.RunControlLease;
 pub const SessionRoute = port.SessionRoute;
 pub const SessionRestoreRoute = port.SessionRestoreRoute;

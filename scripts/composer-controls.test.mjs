@@ -4732,14 +4732,14 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   });
 });
 
-function approvalElement(task, overrides = {}) {
+function approvalElement(task, overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(ApprovalModeMenu, {
@@ -4773,7 +4773,7 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /Takes effect right away\. Operations already in progress continue\./,
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4789,6 +4789,55 @@ test("existing conversation approval selection is Host-controlled and restores k
   assert.match(trigger.textContent, /Automatic approval/);
   await user.keyboard("{Enter}{Escape}");
   assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+      "zh-CN",
+    ),
+  );
+  assert.equal(screen.queryByRole("status"), null);
+  const trigger = screen.getByRole("combobox", { name: "审批模式" });
+  assert.match(trigger.textContent, /完全访问/);
+  assert.equal(trigger.disabled, false);
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /人工审批/ });
+  assert.match(manual.textContent, /立即生效，正在进行的操作会继续完成。/);
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
+  assert.equal(document.activeElement, trigger);
+});
+
+test("failed terminal verification shows the failure and the mode confirmed by the Host", () => {
+  render(
+    approvalElement({
+      ...approvalTask,
+      activeOperation: null,
+      approvalMode: "manual",
+      approvalRevision: "4",
+      approvalResult: {
+        revision: "4",
+        outcome: "failed",
+        reason: "mode_update_failed",
+      },
+    }),
+  );
+  assert.match(screen.getByRole("status").textContent, /could not be changed/);
+  assert.match(
+    screen.getByRole("combobox", { name: "Approval mode" }).textContent,
+    /Manual approval/,
+  );
 });
 
 test("approval pending, unavailable and unknown states admit no duplicate mode and refresh only", async () => {

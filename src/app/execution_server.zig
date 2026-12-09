@@ -682,6 +682,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .checkpoint_limits = request.checkpoint_limits,
                 .source = source.source(),
                 .expectation = .{
+                    .revoke_session_grants = request.expectation.revoke_session_grants,
                     .logical_session_id = request.expectation.logical_session_id,
                     .checkpoint_generation = request.expectation.checkpoint_generation,
                     .last_run_id = request.expectation.last_run_id,
@@ -986,6 +987,10 @@ fn answerSession(
                 request.input_id,
                 request.text,
             ));
+        },
+        .run_update_permission_mode => updated: {
+            const control = self.registry.controlOf(entry) orelse break :updated reply(self, method, .busy);
+            break :updated reply(self, method, control.vtable.?.update_permission_mode(control.context, request.run_id, request.generation, request.target));
         },
         .run_input_observation => observed: {
             const control = self.registry.controlOf(entry) orelse self.fail(.protocol_violation);

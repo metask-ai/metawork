@@ -6221,6 +6221,7 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
             order: "1",
             redacted: false,
             kind: "permission",
+            ...(state === "idle" ? { previousPolicy: true } : {}),
             toolNamespace: "builtin",
             tool: "Bash",
             toolBinding: "builtin:Bash",
@@ -6242,7 +6243,14 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
         }),
       ),
     );
-    assert.equal(screen.queryByRole("status"), null);
+    if (state === "idle") {
+      assert.match(
+        screen.getByRole("status").textContent,
+        /rules in effect before the mode changed/,
+      );
+    } else {
+      assert.equal(screen.queryByRole("status"), null);
+    }
     assert.equal(screen.queryByText(/could not finish/), null);
     const user = userEvent.setup({ document: dom.window.document });
     screen.getByRole("button", { name: "View operation details" }).focus();

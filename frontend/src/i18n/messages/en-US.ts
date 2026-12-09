@@ -2074,8 +2074,10 @@ export const enUS = {
     "Shows the current mode of this conversation. Change it in the composer.",
   "permission.task.full_access.help":
     "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
-  "permission.change.stop_help":
-    "Stops the current run before switching; the run will not restart automatically.",
+  "approval.previous_policy":
+    "This request uses the rules in effect before the mode changed.",
+  "permission.change.live_help":
+    "Takes effect right away. Operations already in progress continue.",
   "permission.change.pending": "Changing approval mode…",
   "permission.change.recovering":
     "The change did not complete. Restoring the original conversation…",
