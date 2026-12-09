@@ -1194,6 +1194,63 @@ test("streaming task revisions keep the Skill reader quiet and failed scoped rea
   assert.equal(reads, 3);
 });
 
+test("a restarted Automatic task opens both Skill pickers using its Workspace catalog", async (ctx) => {
+  const f = await renderSubmissionApp(ctx, {
+    workspace: { kind: "automatic", projectEntry: false, recentOrder: "0" },
+  });
+  Object.assign(f.task, {
+    projectId: null,
+    continuationAvailable: false,
+    continuationUnavailableReason: "session_recovery_required",
+    continuationRecoveryAvailable: true,
+  });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const catalog = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "utf8",
+    ),
+  );
+  const workspace = f.snapshot.workspaces[0];
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "readSkillScope",
+    async (_generation, _epoch, reader, scope) => {
+      if (!scope) return null;
+      assert.equal(reader, "composer");
+      assert.equal(scope.workspaceId, workspace.id);
+      return {
+        available: true,
+        catalog,
+        management: null,
+        sourceDiscovery: null,
+      };
+    },
+  );
+  const refresh = ctx.mock.method(
+    BridgeClient.prototype,
+    "refreshWorkspaceSkillCatalog",
+    async (id, epoch) => {
+      assert.deepEqual([id, epoch], [workspace.id, workspace.epoch]);
+      return { accepted: true, reason: null };
+    },
+  );
+  f.snapshot.capabilities.composerSkillVersion = "2";
+  await f.publish();
+  const user = userEvent.setup({ document });
+  await user.type(f.textarea, "/");
+  await screen.findByRole("option", { name: /Review/ });
+  await user.clear(f.textarea);
+  await user.click(screen.getByRole("button", { name: "Add to message" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add Skill" }));
+  await user.click(await screen.findByRole("menuitem", { name: /Review/ }));
+  assert.equal(refresh.mock.callCount(), 2);
+  assert.equal(
+    screen.queryByText("This workspace is no longer available."),
+    null,
+  );
+});
+
 test("an unavailable composer Skill scope shows no failure and rereads when its version moves", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { active: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
@@ -3953,6 +4010,23 @@ test("App adds a conversation file once however often the same file is chosen", 
     },
   ]);
   assert.equal(app.fixture.inputs.length, 0);
+});
+
+test("App enables Send when a file is added to an empty message", async (ctx) => {
+  const app = await renderReferenceApp(ctx);
+  const send = () => screen.getByRole("button", { name: "Send", exact: true });
+  await waitFor(() => assert.equal(send().disabled, true));
+  await app.reference();
+  await waitFor(() => assert.equal(send().disabled, false));
+  fireEvent.click(send());
+  await waitFor(() => assert.equal(app.fixture.inputs.length, 1));
+  assert.deepEqual(app.fixture.inputs[0][2], {
+    kind: "multimodal",
+    text: "",
+    attachmentTokens: ["d".repeat(48)],
+    skill: null,
+  });
+  await app.fixture.settle();
 });
 
 test("App keeps the whole draft when a referenced file fails its check before sending", async (ctx) => {

@@ -89,6 +89,7 @@ pub const Method = enum(u16) {
     refresh_skill_catalog = 41,
     skill_policy_matches = 42,
     set_instructions = 43,
+    run_update_permission_mode = 44,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -140,6 +141,7 @@ pub const Callback = enum(u16) {
     image_commit = 11,
     video_commit = 12,
     vision_read = 13,
+    office_read = 14,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -174,6 +176,7 @@ pub const HttpRequest = struct {
     require_identity_encoding: bool,
     streams: bool,
     connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
     source: []const u8,
 };
 
@@ -198,15 +201,18 @@ comptime {
     }
 }
 
-pub const HttpOutcome = union(enum) {
-    response: struct {
-        status: u16,
-        body: []const u8,
-        /// A streamed response, read whole by the Host, for the Run's
-        /// receiver to read once the request is over.
-        stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+pub const HttpOutcome = struct {
+    evidence: contract.http_transport.Evidence,
+    outcome: union(enum) {
+        response: struct {
+            status: u16,
+            body: []const u8,
+            /// A streamed response, read whole by the Host, for the Run's
+            /// receiver to read once the request is over.
+            stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+        },
+        failure: HttpFailure,
     },
-    failure: HttpFailure,
 };
 
 /// That a Run may ask the Host to install an MCP server, for this Task. The
@@ -298,6 +304,7 @@ pub const SessionRestoreRoute = struct {
 };
 
 pub const RestoreExpectation = struct {
+    revoke_session_grants: bool = false,
     logical_session_id: []const u8,
     checkpoint_generation: u64,
     last_run_id: u64,
@@ -399,6 +406,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
         .mcp_close, .mcp_release, .mcp_install_wake => Empty,
         .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+        .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
@@ -414,6 +422,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_notify => ?mcp_connector.Failure,
         .mcp_close, .mcp_release, .mcp_install_wake => void,
         .mcp_install_put => contract.McpInstallationResult,
+        .office_read => contract.read_office.Outcome,
         .vision_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
@@ -453,6 +462,7 @@ fn MethodRequest(comptime method: Method) type {
             video: ?VideoRun,
             delivery: bool,
             vision: ?VisionRun = null,
+            office: bool = false,
         },
         .begin_run, .cancel_prepared_run, .fail_ui_request_identity_contract => struct { run_id: u64 },
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },
@@ -460,6 +470,7 @@ fn MethodRequest(comptime method: Method) type {
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
+        .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
         .run_submit_input => struct { run_id: u64, generation: u64, input_id: u64, text: []const u8 },
         .run_request_termination => struct { run_id: u64, generation: u64, signal: control.TerminationSignal },
         .activate_mcp, .capture_restore_inputs => Empty,
@@ -511,6 +522,7 @@ fn MethodResponse(comptime method: Method) type {
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
+        .run_update_permission_mode => control.LivePermissionUpdate,
         .run_submit_input => control.InputSubmission,
         .run_input_observation => ?control.InputObservation,
         .run_request_termination => control.TerminationRequestResult,

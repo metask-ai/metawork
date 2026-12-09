@@ -50,8 +50,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 5);
-            var tools = copy.host_tools.?[0..5].*;
+            std.debug.assert(copy.host_tool_count == 6);
+            var tools = copy.host_tools.?[0..6].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -63,10 +63,12 @@ const CoreProbe = struct {
         var copy = config.?.*;
         var host = copy.host.?.*;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 15);
+            std.debug.assert(host.allowed_tool_count == 16);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
-            host.permission_rules = null;
-            host.allowed_tool_count -= 5 - active.legacy_host_count;
+            var previous_rules = host.permission_rules.?.*;
+            previous_rules.allow_count = 1;
+            host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
+            host.allowed_tool_count -= 6 - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -404,7 +406,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 5) {
+    if (old_host_count < 6) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -461,7 +463,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 5 and grant;
+    const changed = old_host_count < 6 and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -493,8 +495,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(5, true, .current);
-    try checkpointTools(5, true, .changed_image_schema);
+    try checkpointTools(6, true, .current);
+    try checkpointTools(6, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -760,12 +762,12 @@ test "GenerateImage per-Run input freezes borrowed data and effects and never in
             _ = self.calls.fetchAdd(1, .monotonic);
             // Test effect only: assert the frozen HTTPS policy target, then
             // route synthetic credentials to the one local fixture listener.
-            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, buffer);
+            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, buffer);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const network = self.network.transport();
-            network.signal_cancellation_fn.?(network.context, cancellation);
+            if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
         }
     };
     var h: Harness = undefined;
@@ -1202,12 +1204,12 @@ const image_product = struct {
             _ = self.image_calls.fetchAdd(1, .monotonic);
             // This test effect is the only target rewrite. No real credential
             // or formal service is used; production Models supplies the target.
-            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, output);
+            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, output);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const transport = self.network.transport();
-            transport.signal_cancellation_fn.?(transport.context, cancellation);
+            if (transport.signal_cancellation_fn) |signal_inner| signal_inner(transport.context, cancellation);
         }
         fn catalog(context: *anyopaque, request: catalog_transport.Request, output: []u8) catalog_transport.TransportError!catalog_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -1345,6 +1347,88 @@ test "ViewImage reads workspace images by signature and rejects out-of-scope pat
 test "ViewImage first restore invalidates a legacy Write grant, matching policy preserves it" {
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);
+    try checkpointTools(6, true, .current);
+}
+
+test "ReadOffice reads three staged attachments offline with one item per page" {
+    // The Host marks its event-consumer thread for that thread's lifetime.
+    // Give this Product scenario its own consumer, just as the app does.
+    const Scenario = struct {
+        fn run(failure: *?anyerror) void {
+            readOfficeAttachments() catch |err| {
+                failure.* = err;
+            };
+        }
+    };
+    var failure: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Scenario.run, .{&failure});
+    thread.join();
+    if (failure) |err| return err;
+}
+
+fn readOfficeAttachments() !void {
+    const control_api = image_product.control_api;
+    var h: Harness = undefined;
+    try h.init("read-office", .{});
+    defer h.deinit();
+    var store = try control_api.AttachmentFileStore.init(std.testing.io, std.testing.allocator, h.root);
+    defer store.deinit();
+    var effects = image_product.Effects{ .network = &h.network, .endpoint = h.fixture.provider_endpoint, .trace_dir = h.tmp.dir };
+    var history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
+    defer history.deinit();
+    var typed_history: image_product.History = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
+    defer checkpoints.deinit();
+    const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 };
+    const configuration: control_api.Configuration = .{
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .directories = .{ .canonical_user_home = h.root },
+        .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
+        .attachment_store = &store,
+        .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+    };
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    const io = std.testing.io;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        .logging = .{ .directory = h.root, .session = @splat(1) },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
+    var live = true;
+    defer if (live) control.deinit();
+    try control.startCustomProviders(h.root, effects.vault());
+    var providers = true;
+    defer if (providers) control.stopCustomProviders();
+    try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .explicitly_trusted, .approval_mode = .auto_review }, try control_api.TestSupport.fixtureModelSelection(&control));
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, options.office_fixture_dir, .{});
+    defer dir.close(std.testing.io);
+    inline for (.{ "pages.docx", "pages.xlsx", "pages.pptx" }) |name| {
+        const bytes = try dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(bytes);
+        var staged: [1]control_api.AttachmentDescriptor = undefined;
+        const files = try control.stageAttachments(&.{.{ .display_name = name, .bytes = bytes }}, &staged);
+        const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Read all pages", .attachment_ids = &.{files[0].id} } });
+        try expectVisionRun(&control, task_id, run_id, .completed);
+    }
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "office_pages_verified"));
+    control.stopCustomProviders();
+    providers = false;
+    control.shutdownExecutor();
+    control.deinit();
+    live = false;
 }
 
 test "ViewImage canonical Product image-only first turn survives a model change" {
@@ -1366,7 +1450,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .directories = .{ .canonical_user_home = h.root },
-        .vision = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource },
+        .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
         .attachment_store = &store,
         .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
     };
@@ -2135,7 +2219,7 @@ const VideoGateway = struct {
     fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
         const self: *VideoGateway = @ptrCast(@alignCast(context.?));
         const network = self.harness.network.transport();
-        network.signal_cancellation_fn.?(network.context, cancellation);
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
     }
 
     fn credential(_: *anyopaque, buffer: []u8) ?usize {
@@ -2192,6 +2276,93 @@ fn expectVideoIdentityEncoding(trace: []const u8) !void {
         \\{"kind":"video_download","videoAcceptEncoding":["identity"]}
         \\
     , observed.written());
+}
+
+test "media create failures carry send evidence through the execution process to both tools" {
+    const Io = std.Io;
+    const Fault = struct {
+        adapter: backend.Backend,
+        kind: enum { dns, tcp, lost },
+        checked: bool = false,
+        fn lookup(_: ?*anyopaque, _: Io.net.HostName, q: *Io.Queue(Io.net.HostName.LookupResult), _: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+            defer q.close(std.testing.io);
+            return error.UnknownHostName;
+        }
+        fn refused(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            return error.ConnectionRefused;
+        }
+        fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const facts = request.evidence orelse return error.Unexpected;
+            if (self.kind == .lost) {
+                // The Host received no answer to a POST it admitted.
+                facts.* = .{ .send = .may_have_been_sent, .diagnostic = .{ .phase = .head, .cause = .read_failed, .elapsed_ms = 1 } };
+                self.checked = request.method == .post;
+                return error.ReadFailed;
+            }
+            var local = request;
+            local.url = if (self.kind == .dns) "http://fixture.invalid/create" else "http://127.0.0.1/create";
+            const result = self.adapter.transport().perform(local, cancellation, output);
+            const expected: @FieldType(@TypeOf(facts.diagnostic.?), "cause") = if (self.kind == .dns) .dns_failed else .connect_failed;
+            self.checked = facts.send == .not_sent and facts.diagnostic != null and facts.diagnostic.?.cause == expected;
+            return result;
+        }
+    };
+    for ([_]bool{ false, true }) |video| {
+        var h: Harness = undefined;
+        try h.init(if (video) "video" else "success", .{});
+        defer h.deinit();
+        var io_table = std.testing.io.vtable.*;
+        io_table.netConnectIp = Fault.refused;
+        var http_engine: @import("metawork_http_transport").Engine = undefined;
+        http_engine.init(std.testing.allocator, .{ .userdata = std.testing.io.userdata, .vtable = &io_table });
+        http_engine.lookup = Fault.lookup;
+        defer http_engine.deinit();
+        var wake: Io.Event = .unset;
+        var execution: @import("app_execution_client").Owner = undefined;
+        try execution.init(std.testing.io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        });
+        defer execution.deinit();
+        const port = execution.runtimePort();
+        var gateway: VideoGateway = .{ .harness = &h };
+        var output = try initVideoOutput(&h);
+        defer output.deinit();
+        for (std.enums.values(@FieldType(Fault, "kind"))) |kind| {
+            const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+            var fault: Fault = .{ .adapter = .{ .http = &http_engine }, .kind = kind };
+            const transport: agent.CompletionTransport = .{ .context = &fault, .perform_fn = Fault.perform };
+            const image_input: agent.ImageGenerationRunInput = .{
+                .binding = .{ .endpoint = "https://fixture.invalid/images", .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
+                .transport = transport,
+            };
+            var video_input = gateway.input(output.port());
+            video_input.transport = transport;
+            const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
+            defer std.testing.allocator.free(before);
+            const id = try route.session.prepareRunWithTools(.{ .text = if (video) video_prompt else "Generate the fixture image." }, if (video) null else image_input, null, null, if (video) video_input else null);
+            {
+                var run = switch (route.session.beginRunOutcome(id)) {
+                    .run => |run| run,
+                    .failure => return error.BeginRunFailed,
+                };
+                defer run.deinit();
+                var terminal = run.execute();
+                defer terminal.deinit();
+                try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+            }
+            try std.testing.expect(fault.checked);
+            const trace = try h.trace();
+            defer std.testing.allocator.free(trace);
+            try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], if (kind == .lost) "outcome_unknown" else "not_sent") != null);
+            try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+            try port.releaseClosedSession(route.session);
+        }
+    }
 }
 
 test "GenerateVideo reports a filesystem output failure when its destination directory is a file" {
@@ -2350,6 +2521,161 @@ test "GenerateVideo reports a failed content request as a download failure" {
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
     try h.evidence(0, 0, "download_failed");
     try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
+}
+
+test "GenerateVideo removes a partial MP4 when the HTTP body ends early" {
+    var h: Harness = undefined;
+    try h.init("video-download-short", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
+    defer run.deinit();
+    var terminal = run.execute();
+    defer terminal.deinit();
+    try h.evidence(0, 0, "download_failed");
+    var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
+}
+
+const PostCreateFault = enum { download_reset, poll_missing, poll_not_sent, download_not_sent };
+
+const PostCreateGateway = struct {
+    gateway: VideoGateway,
+    fault: PostCreateFault,
+    injected: usize = 0,
+    rpc_error: [64]u8 = undefined,
+    rpc_error_len: usize = 0,
+
+    const ResetAfterPrefix = struct {
+        dir: std.Io.Dir,
+        downstream: std.meta.Child(@FieldType(agent.CompletionHttpRequest, "stream")),
+
+        fn receive(context: *anyopaque, mime: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const prefix = reader.peek(64) catch return;
+            if (!std.mem.eql(u8, prefix[4..8], "ftyp")) return;
+            self.dir.writeFile(std.testing.io, .{ .sub_path = "reset-video-download", .data = "ready" }) catch return;
+            self.downstream.receive_fn(self.downstream.context, mime, length, reader);
+        }
+    };
+
+    fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancel: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.mem.eql(u8, request.source, "fixture-report")) {
+            if (request.body.len > self.rpc_error.len) return error.Unexpected;
+            @memcpy(self.rpc_error[0..request.body.len], request.body);
+            self.rpc_error_len = request.body.len;
+            return .{ .status = 204, .body = &.{} };
+        }
+        if (request.method == .get and ((self.fault == .poll_not_sent and request.stream == null) or
+            (self.fault == .download_not_sent and request.stream != null)))
+        {
+            // A later GET refused at admission must not overwrite the earlier POST's send evidence.
+            request.evidence.?.* = .{ .send = .not_sent };
+            self.injected += 1;
+            return error.ResourceLimit;
+        }
+        var local = request;
+        var reset: ResetAfterPrefix = undefined;
+        if (self.fault == .download_reset) if (request.stream) |stream| {
+            reset = .{ .dir = self.gateway.harness.tmp.dir, .downstream = stream };
+            local.stream = .{ .context = &reset, .receive_fn = ResetAfterPrefix.receive };
+        };
+        return self.gateway.transport().perform(local, cancel, buffer);
+    }
+};
+
+fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
+    var h: Harness = undefined;
+    try h.init(switch (fault) {
+        .download_reset => "video-repeat-download-reset",
+        .poll_missing => "video-repeat-poll-missing",
+        .poll_not_sent, .download_not_sent => "video-repeat-after-create",
+    }, .{});
+    defer h.deinit();
+    try h.tmp.dir.createDir(std.testing.io, "generated-videos", .default_dir);
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var gateway: PostCreateGateway = .{ .gateway = .{ .harness = &h }, .fault = fault };
+    var input = gateway.gateway.input(output.port());
+    input.transport = .{ .context = &gateway, .perform_fn = PostCreateGateway.send };
+    input.poll_interval_ms = 1;
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    try execution.init(std.testing.io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core", "--exercise-effects" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+    const id = try route.session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input);
+    {
+        var run = switch (route.session.beginRunOutcome(id)) {
+            .run => |run| run,
+            .failure => return error.BeginRunFailed,
+        };
+        defer run.deinit();
+        var terminal = run.execute();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    }
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(gateway.gateway.created.isSet());
+    const first = if (fault == .poll_not_sent or fault == .poll_missing)
+        \\"kind":"video_tool_result","call":1,"status":"outcome_unknown"
+    else
+        \\"kind":"video_tool_result","call":1,"status":"download_failed"
+    ;
+    const second =
+        \\"kind":"video_tool_result","call":2,"status":"capacity"
+    ;
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "\"kind\":\"video_tool_result\""));
+    try std.testing.expect(std.mem.indexOf(u8, trace, first) != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, second) != null);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
+    try std.testing.expectEqual(@intFromBool(fault != .poll_not_sent), count(trace, "\"kind\":\"video_poll\""));
+    try std.testing.expectEqual(@intFromBool(fault == .download_reset), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@intFromBool(fault == .poll_not_sent or fault == .download_not_sent), gateway.injected);
+    const reported = gateway.rpc_error[0..gateway.rpc_error_len];
+    try std.testing.expectEqualStrings(switch (fault) {
+        .download_reset => "ReadFailed/body/read_failed",
+        .poll_missing => "",
+        .poll_not_sent, .download_not_sent => "ResourceLimit",
+    }, reported);
+    if (fault == .download_reset)
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_reset\""));
+    var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
+}
+
+test "GenerateVideo returns a mid-download reset over media RPC and leaves the output directory empty" {
+    try expectVideoFailureAfterCreate(.download_reset);
+}
+
+test "GenerateVideo retains the creation charge when a later poll or download was not sent" {
+    try expectVideoFailureAfterCreate(.poll_not_sent);
+    try expectVideoFailureAfterCreate(.download_not_sent);
+}
+
+test "GenerateVideo retains the creation charge when the server cannot find the created job" {
+    try expectVideoFailureAfterCreate(.poll_missing);
 }
 
 test "GenerateVideo canonical Core cannot submit a second request after an uncertain outcome" {
@@ -3106,4 +3432,71 @@ test "Session pressure canonical Product preserves checkpoint history with one l
     try std.testing.expectEqual(run_id, task.durable.runs[0].?.id);
     try std.testing.expect(control.testTask(second) != null);
     try std.testing.expect(task.durable.checkpoint != null);
+}
+
+test "ReadOffice rejects tampered cursors and reports changed files and cancellation" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var source = try std.Io.Dir.openDirAbsolute(io, options.office_fixture_dir, .{});
+    defer source.close(io);
+    const bytes = try source.readFileAlloc(io, "pages.docx", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "copy.docx", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, 0);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const key: [32]u8 = @splat(17);
+    var args: agent.read_office.Arguments = .{ .path = "copy.docx", .limit = 1 };
+    const read = @import("office_reader").read;
+    const page = read(io, a, file, args, key, &cancel);
+    try std.testing.expect(page == .page);
+    defer a.free(page.page);
+    const parsed = try std.json.parseFromSlice(struct { nextCursor: []const u8 }, a, page.page, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    args.cursor = "bad";
+    try std.testing.expectEqual(.invalid_cursor, read(io, a, file, args, key, &cancel).failed);
+    args.cursor = parsed.value.nextCursor;
+    try std.testing.expectEqual(.invalid_cursor, read(io, a, file, args, @splat(99), &cancel).failed);
+    try file.setLength(io, bytes.len - 1);
+    try std.testing.expectEqual(.source_changed, read(io, a, file, args, key, &cancel).failed);
+    args.cursor = null;
+    try std.testing.expectEqual(.invalid_document, read(io, a, file, args, key, &cancel).failed);
+    cancel.store(true, .release);
+    try std.testing.expectEqual(.cancelled, read(io, a, file, args, key, &cancel).failed);
+}
+
+test "ReadOffice long paragraphs round trip across UTF-8 boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var dir = try std.Io.Dir.openDirAbsolute(io, options.office_fixture_dir, .{});
+    defer dir.close(io);
+    const file = try dir.openFile(io, "long.docx", .{});
+    defer file.close(io);
+    var text: std.ArrayList(u8) = .empty;
+    var args: agent.read_office.Arguments = .{ .path = "long.docx", .limit = 1 };
+    for (0..5) |i| {
+        const page = @import("office_reader").read(io, scratch, file, args, @splat(13), &.init(false));
+        try std.testing.expect(page == .page);
+        try std.testing.expect(page.page.len <= 32768);
+        const parsed = try std.json.parseFromSliceLeaky(struct {
+            items: []const struct { text: []const u8, offset: u32 },
+            nextCursor: ?[]const u8,
+        }, scratch, page.page, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(@as(usize, 1), parsed.items.len);
+        const item = parsed.items[0];
+        if (i < 4) {
+            try std.testing.expectEqual(text.items.len, item.offset);
+            try text.appendSlice(scratch, item.text);
+            args.cursor = parsed.nextCursor orelse return error.MissingCursor;
+        } else {
+            try std.testing.expectEqualStrings("表内", item.text);
+            try std.testing.expect(parsed.nextCursor == null);
+        }
+    }
+    try std.testing.expectEqualStrings("字" ** 5000 ++ "前", text.items);
 }

@@ -79,19 +79,19 @@ pub fn openKind(path: []const u8) ?OpenKind {
     return null;
 }
 
-const OfficeKind = enum {
+pub const OfficeKind = enum {
     word,
     excel,
     powerpoint,
 
-    fn fromPath(path: []const u8) ?OfficeKind {
+    pub fn fromPath(path: []const u8) ?OfficeKind {
         const extension = std.fs.path.extension(path);
         for ([_]struct { []const u8, OfficeKind }{ .{ ".docx", .word }, .{ ".xlsx", .excel }, .{ ".pptx", .powerpoint } }) |kind|
             if (std.ascii.eqlIgnoreCase(extension, kind[0])) return kind[1];
         return null;
     }
 
-    fn contentType(self: OfficeKind) []const u8 {
+    pub fn contentType(self: OfficeKind) []const u8 {
         return switch (self) {
             .word => "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
             .excel => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
@@ -196,7 +196,7 @@ fn readOfficeMetadata(allocator: std.mem.Allocator, reader: *std.Io.File.Reader,
     return bytes;
 }
 
-fn readOfficeXml(allocator: std.mem.Allocator, reader: *std.Io.Reader, entry: std.zip.Iterator.Entry) ![]u8 {
+pub fn readOfficeXml(allocator: std.mem.Allocator, reader: *std.Io.Reader, entry: std.zip.Iterator.Entry) ![]u8 {
     const compressed = try allocator.alloc(u8, @intCast(entry.compressed_size));
     errdefer allocator.free(compressed);
     try reader.readSliceAll(compressed);
@@ -222,7 +222,7 @@ test "Office inspection reads bounded deflate XML parts" {
     try std.testing.expectEqualStrings("<Types/>", decoded);
 }
 
-fn officeEntryData(reader: *std.Io.File.Reader, entry: std.zip.Iterator.Entry, name: []const u8, limit: u64) !u64 {
+pub fn officeEntryData(reader: *std.Io.File.Reader, entry: std.zip.Iterator.Entry, name: []const u8, limit: u64) !u64 {
     if (entry.file_offset > limit or limit - entry.file_offset < @sizeOf(std.zip.LocalFileHeader)) return error.RestrictedOutput;
     try reader.seekTo(entry.file_offset);
     const header = try reader.interface.takeStruct(std.zip.LocalFileHeader, .little);
@@ -344,7 +344,7 @@ const OfficeMetadata = struct {
     }
 };
 
-fn officeMainPart(bytes: []const u8) ![]const u8 {
+pub fn officeMainPart(bytes: []const u8) ![]const u8 {
     var metadata = try OfficeMetadata.init(bytes, "Relationships", "http://schemas.openxmlformats.org/package/2006/relationships");
     var part: ?[]const u8 = null;
     while (try metadata.next()) |entry| {
@@ -363,7 +363,7 @@ fn officeMainPart(bytes: []const u8) ![]const u8 {
     return part orelse error.RestrictedOutput;
 }
 
-fn officeContentType(bytes: []const u8, part: []const u8) ![]const u8 {
+pub fn officeContentType(bytes: []const u8, part: []const u8) ![]const u8 {
     var metadata = try OfficeMetadata.init(bytes, "Types", "http://schemas.openxmlformats.org/package/2006/content-types");
     var matching_override: ?[]const u8 = null;
     var matching_default: ?[]const u8 = null;

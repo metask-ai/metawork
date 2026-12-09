@@ -418,7 +418,7 @@ export const enUS = {
   "report.description_placeholder":
     "What happened, or what would you like to see?",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach this Task's conversation",
+  "report.attach_session": "Attach the conversation of “{title}”",
   "report.preparing": "Preparing…",
   "report.preview": "Preview",
   "report.send": "Send",
@@ -449,6 +449,21 @@ export const enUS = {
   "report.automatic_errors": "Report run errors automatically",
   "report.automatic_errors_help":
     "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
+  "report.attach_crash_session":
+    "Attach the conversation of “{title}”, which was running at the crash",
+  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.no_session": "Don't attach",
+  "report.session_task": "Task {id}",
+  "report.session_prompt.title":
+    "Send us this Task's conversation too, to help improve MetaWork?",
+  "report.session_prompt.message":
+    "You can preview it and confirm before anything is uploaded.",
+  "report.session_prompt.attach": "Attach and send",
+  "report.session_prompt.dismiss": "Not now",
+  "report.session_prompt.never": "Don't ask again",
+  "report.ask_sessions": "Ask to attach the conversation after an error",
+  "report.ask_sessions_help":
+    "When a Run ends with a model error, asks whether to send that Task's conversation too. At most once per Task.",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
@@ -506,6 +521,7 @@ export const enUS = {
   "updates.phase.admission": "starting the request",
   "updates.phase.resolve": "finding the server",
   "updates.phase.connect": "connecting",
+  "updates.phase.tls": "negotiating TLS",
   "updates.phase.send": "sending the request",
   "updates.phase.head": "waiting for a reply",
   "updates.phase.body": "reading the reply",
@@ -1381,6 +1397,11 @@ export const enUS = {
   "attachment.selected": "Selected attachments",
   "attachment.remove": "Remove {name}",
   "attachment.open": "Preview {name}",
+  "image_view.controls": "Image controls",
+  "image_view.zoom_out": "Zoom out",
+  "image_view.zoom_in": "Zoom in",
+  "image_view.actual_size": "Actual size (1:1)",
+  "image_view.fit": "Fit to window",
   "attachment.close_preview": "Close image preview",
   "attachment.type.image": "Image",
   "attachment.type.file": "File",
@@ -2075,8 +2096,10 @@ export const enUS = {
     "Shows the current mode of this conversation. Change it in the composer.",
   "permission.task.full_access.help":
     "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
-  "permission.change.stop_help":
-    "Stops the current run before switching; the run will not restart automatically.",
+  "approval.previous_policy":
+    "This request uses the rules in effect before the mode changed.",
+  "permission.change.live_help":
+    "Takes effect right away. Operations already in progress continue.",
   "permission.change.pending": "Changing approval mode…",
   "permission.change.recovering":
     "The change did not complete. Restoring the original conversation…",
@@ -2325,8 +2348,7 @@ export const enUS = {
     "The selected skill is disabled for this task.",
   "mutation.reason.invalid_skill_arguments":
     "Review the message or choose another Skill, then try again.",
-  "mutation.reason.missing_instruction":
-    "Describe what you want the Agent to do with the attached text.",
+  "mutation.reason.missing_instruction": "The message text is empty.",
   "mutation.reason.unsupported_attachment":
     "The attachment is no longer available or valid.",
   "mutation.reason.capacity_reached":

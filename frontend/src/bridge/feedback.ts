@@ -1,4 +1,4 @@
-import type { RunView, TaskView } from "./contracts.ts";
+import type { RunView } from "./contracts.ts";
 import {
   enumValue,
   fail,
@@ -49,7 +49,11 @@ export type FeedbackResult = {
   reportId: string | null;
 };
 
-export type FeedbackDescription = { crashBytes: string | null };
+export type FeedbackDescription = {
+  crashBytes: string | null;
+  /** The Task whose Run the crash interrupted. */
+  crashTaskId: string | null;
+};
 
 const reportIdPattern = /^[A-Za-z0-9._:+@/-]{1,64}$/;
 
@@ -70,13 +74,18 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", ["crashBytes"]);
-  return {
-    crashBytes:
-      item.crashBytes === null
-        ? null
-        : u64WireInteger(item.crashBytes, "$.crashBytes"),
-  };
+  const item = object(value, "$", ["crashBytes", "crashTaskId"]);
+  const crashBytes =
+    item.crashBytes === null
+      ? null
+      : u64WireInteger(item.crashBytes, "$.crashBytes");
+  const crashTaskId =
+    item.crashTaskId === null
+      ? null
+      : u64WireInteger(item.crashTaskId, "$.crashTaskId");
+  if (crashBytes === null && crashTaskId !== null)
+    fail("$.crashTaskId", "a crash Task needs a crash summary");
+  return { crashBytes, crashTaskId };
 }
 
 /** Bytes per staged part: escaped, the largest still fits one Bridge message. */
@@ -106,12 +115,16 @@ export function newFeedbackKey() {
   return crypto.randomUUID();
 }
 
-/** What the user asked to report, and the Task whose session may go along. */
+/**
+ * What the user asked to report. `sessions` are the Tasks whose conversation
+ * the user may attach; `attach` starts with the first one chosen.
+ */
 export type FeedbackRequest = {
   kind: FeedbackKind;
   diagnostics?: FeedbackDiagnostics;
   model?: string;
-  task?: TaskView;
+  sessions?: string[];
+  attach?: boolean;
   crash?: boolean;
 };
 

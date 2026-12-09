@@ -113,7 +113,7 @@ const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
 const { MediaLightbox } = await vite.ssrLoadModule(
-  "/src/features/media/MediaLightbox.tsx",
+  "/src/components/MediaLightbox.tsx",
 );
 const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
@@ -2662,6 +2662,58 @@ test("the open viewer reads the original again under a newer security epoch", as
   assert.equal(calls.releases, 1);
 });
 
+test("the attachment viewer names the dialog and offers only image controls", async () => {
+  const image = {
+    id: "attachment",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: {
+          media: { kind: "draftAttachment", token: "c".repeat(48) },
+          name: "shot.png",
+        },
+        load: async () => ({ state: "ready", image }),
+        onClose() {},
+      }),
+    ),
+  );
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "shot.png" }),
+  );
+  assert.ok(
+    dialog
+      .getByRole("heading", { name: "shot.png" })
+      .classList.contains("sr-only"),
+  );
+  const img = await dialog.findByRole("img");
+  img.decode = async () => {};
+  Object.defineProperties(img, {
+    naturalWidth: { value: 120 },
+    naturalHeight: { value: 80 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.deepEqual(
+    dialog.getAllByRole("button").map((b) => b.getAttribute("aria-label")),
+    ["Close image preview", "Zoom out", "Zoom in", "Actual size (1:1)"],
+  );
+  assert.equal(dialog.getByRole("status").textContent, "100%");
+});
+
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
   const empty = { kind: "text", text: "" };
@@ -4408,27 +4460,6 @@ test("Office file drafts are sendable with an explicit instruction", () => {
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, false);
 });
 
-test("ZIP file drafts quietly require an explicit user instruction", () => {
-  renderComposer({
-    attachmentsEnabled: true,
-    canSubmit: false,
-    draft: {
-      kind: "multimodal",
-      text: " \n",
-      attachments: [
-        {
-          token: "a".repeat(48),
-          kind: "file",
-          displayName: "archive.zip",
-          sizeBytes: "128",
-        },
-      ],
-    },
-  });
-  assert.equal(screen.queryByRole("status"), null);
-  assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
-});
-
 test("file size rejection displays the Host limit and preserves ready chips", () => {
   renderComposer({
     attachmentsEnabled: true,
@@ -4701,14 +4732,14 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   });
 });
 
-function approvalElement(task, overrides = {}) {
+function approvalElement(task, overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(ApprovalModeMenu, {
@@ -4742,7 +4773,7 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /Takes effect right away\. Operations already in progress continue\./,
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4758,6 +4789,55 @@ test("existing conversation approval selection is Host-controlled and restores k
   assert.match(trigger.textContent, /Automatic approval/);
   await user.keyboard("{Enter}{Escape}");
   assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+      "zh-CN",
+    ),
+  );
+  assert.equal(screen.queryByRole("status"), null);
+  const trigger = screen.getByRole("combobox", { name: "审批模式" });
+  assert.match(trigger.textContent, /完全访问/);
+  assert.equal(trigger.disabled, false);
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /人工审批/ });
+  assert.match(manual.textContent, /立即生效，正在进行的操作会继续完成。/);
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
+  assert.equal(document.activeElement, trigger);
+});
+
+test("failed terminal verification shows the failure and the mode confirmed by the Host", () => {
+  render(
+    approvalElement({
+      ...approvalTask,
+      activeOperation: null,
+      approvalMode: "manual",
+      approvalRevision: "4",
+      approvalResult: {
+        revision: "4",
+        outcome: "failed",
+        reason: "mode_update_failed",
+      },
+    }),
+  );
+  assert.match(screen.getByRole("status").textContent, /could not be changed/);
+  assert.match(
+    screen.getByRole("combobox", { name: "Approval mode" }).textContent,
+    /Manual approval/,
+  );
 });
 
 test("approval pending, unavailable and unknown states admit no duplicate mode and refresh only", async () => {

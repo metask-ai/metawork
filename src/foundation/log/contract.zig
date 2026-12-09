@@ -504,7 +504,7 @@ pub fn httpFailureOrigin(cause: http.Cause, phase: http.Phase) ?Origin {
     return switch (cause) {
         .dns_failed, .connect_failed, .tls_failed => .environment,
         .deadline_exceeded => switch (phase) {
-            .resolve, .connect => .environment,
+            .resolve, .connect, .tls => .environment,
             .admission, .send, .head, .body, .complete => .unknown,
         },
         .invalid_response => .external_service,

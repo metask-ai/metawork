@@ -94,7 +94,7 @@ export function decodeSnapshotDescriptor(
 }
 export type TaskApprovalResultWire = {
   revision: string;
-  outcome: "completed" | "failed";
+  outcome: "verifying" | "completed" | "failed";
   reason:
     | "cancelled"
     | "busy"
@@ -115,6 +115,7 @@ export function decodeTaskApprovalResultWire(
   return {
     revision: positiveWireId(item.revision, path + ".revision"),
     outcome: enumValue(item.outcome, path + ".outcome", [
+      "verifying",
       "completed",
       "failed",
     ] as const),
@@ -143,6 +144,7 @@ export type UpdateViewWire = {
       | "admission"
       | "resolve"
       | "connect"
+      | "tls"
       | "send"
       | "head"
       | "body"
@@ -229,6 +231,7 @@ export function decodeUpdateViewWire(
                 "admission",
                 "resolve",
                 "connect",
+                "tls",
                 "send",
                 "head",
                 "body",
@@ -338,6 +341,7 @@ export type InboxViewWire = {
       | "admission"
       | "resolve"
       | "connect"
+      | "tls"
       | "send"
       | "head"
       | "body"
@@ -488,6 +492,7 @@ export function decodeInboxViewWire(
                 "admission",
                 "resolve",
                 "connect",
+                "tls",
                 "send",
                 "head",
                 "body",

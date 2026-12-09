@@ -1078,12 +1078,13 @@ pub const OutputRecord = struct {
     redacted: bool = false,
 };
 
-pub const OwnedVision = struct {
-    input: agent.view_image.Input,
+pub const OwnedFileReaders = struct {
+    vision: ?agent.view_image.Input,
+    office: agent.read_office.Input,
     original_name_fn: *const fn (*anyopaque, []const u8) ?[]const u8,
     release_fn: *const fn (*anyopaque) void,
-    pub fn deinit(self: *OwnedVision) void {
-        self.release_fn(self.input.context);
+    pub fn deinit(self: *OwnedFileReaders) void {
+        self.release_fn(self.office.context);
     }
 };
 
@@ -1160,7 +1161,7 @@ pub const RunRecord = struct {
     /// Never encoded in history or reconstructed from a checkpoint.
     image_execution: ?OwnedImageExecution = null,
     video_execution: ?OwnedVideoExecution = null,
-    vision: ?OwnedVision = null,
+    file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
     updated_output_ids: []const [32]u8 = &.{},
 
@@ -1223,6 +1224,9 @@ pub const RunRecord = struct {
     next_input_id: u64 = 1,
     /// Worker writes before publishing terminal; readers require that publication.
     completed_input_counts: ?agent.InputCounts = null,
+    permission_verification: ?agent.PermissionVerification = null,
+    previous_review_delegated: bool = false,
+    prior_policy_request_id: ?u64 = null,
     assistant: TrackedText = .{},
     assistant_redacted: bool = false,
     /// Cumulative byte ends for each non-empty, closed commentary group in
@@ -1399,6 +1403,7 @@ pub const UiRecordState = enum {
 };
 
 pub const UiRecord = struct {
+    pub const ReviewAuthority = struct { approval_revision: u64, policy_generation: u64 };
     pub const Review = task_attachment.PermissionReviewState.Audit;
     pub const ReviewOutcome = task_attachment.PermissionReviewState.Outcome;
     pub const ReviewCause = task_attachment.PermissionReviewState.Cause;
@@ -1410,6 +1415,7 @@ pub const UiRecord = struct {
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
     answered_by: ?enum { user, reviewer } = null,
+    review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
     review_reason_len: usize = 0,
@@ -1551,6 +1557,8 @@ pub const DurableTaskRecord = struct {
     permission_interaction: PermissionInteraction,
     binding_epoch: u64 = initial_binding_epoch,
     approval_revision: u64 = 1,
+    /// Most recent Run whose cross-profile selection was durably committed.
+    last_live_profile_run_id: u64 = 0,
     /// Persisted current Task delegation; Run authority is captured separately.
     permission_review_delegated: bool = false,
     project_id: ?u64 = null,
@@ -1610,6 +1618,8 @@ pub const ApprovalChange = struct {
         outcome_unknown,
     } = .waiting,
     baseline_confirmed: bool = false,
+    live_run_id: ?u64 = null,
+    correcting_mode: bool = false,
     recovery_attempt_id: ?u64 = null,
     recovery_wait: ?struct { binding_epoch: u64, reason: ApprovalRecoveryWait } = null,
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
@@ -1645,6 +1655,7 @@ pub const Task = struct {
     skills_unavailable: bool = false,
     approval_change: ?ApprovalChange = null,
     approval_result: ?ApprovalResult = null,
+    verifying_run_id: ?u64 = null,
     /// One recovery step may retire its candidate plus the three finishRecovery
     /// records. Further checkpoint transitions wait for this batch to enqueue.
     pending_checkpoint_retirements: [4]?@FieldType(checkpoint_record.Record, "blob") = @splat(null),
@@ -1674,6 +1685,11 @@ pub const Task = struct {
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {
         if (ApprovalMode.fromFacts(self.durable.permission_profile, self.durable.permission_review_delegated) != .auto_review) return .idle;
+        if (self.runtime.pending_ui_request_id != 0) {
+            if (findRunConst(self.durable.runs, self.runtime.active_run_id)) |run| {
+                if (run.prior_policy_request_id == self.runtime.pending_ui_request_id) return .needs_user;
+            }
+        }
         return self.runtime.permission_review.phaseForRequest(self.runtime.active_run_id, self.runtime.pending_ui_request_id);
     }
 
@@ -2873,7 +2889,7 @@ fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agen
     tool.redacted = tool.redacted or input.redacted;
     if (std.mem.eql(u8, result.name, agent.view_image.name)) {
         var storage: [512]u8 = undefined;
-        if (visionSummary(run.vision, result.input, result.content, &storage)) |summary| {
+        if (visionSummary(run.file_readers, result.input, result.content, &storage)) |summary| {
             const projected = try projection.replaceText(&tool.progress, summary, run.initial_credentials[0]);
             tool.progress_truncated = projected.truncated;
             tool.redacted = tool.redacted or projected.redacted;
@@ -2890,13 +2906,13 @@ fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agen
         try projection.replaceFileReferences(tool, envelope, run.initial_credentials[0], task_id, run.generation);
 }
 
-fn visionSummary(vision: ?OwnedVision, input: []const u8, content: []const u8, buffer: []u8) ?[]const u8 {
+fn visionSummary(vision: ?OwnedFileReaders, input: []const u8, content: []const u8, buffer: []u8) ?[]const u8 {
     // Read display facts before ordinary field truncation. Only already
     // projected text leaves the Tool record.
     var scratch: [8192]u8 = undefined;
     var memory = std.heap.FixedBufferAllocator.init(&scratch);
     const args = std.json.parseFromSliceLeaky(struct { path: []const u8 }, memory.allocator(), input, .{ .ignore_unknown_fields = true }) catch return null;
-    const original = if (vision) |v| v.original_name_fn(v.input.context, args.path) else null;
+    const original = if (vision) |v| v.original_name_fn(v.office.context, args.path) else null;
     const filename = original orelse std.fs.path.basename(args.path);
     const result = std.json.parseFromSliceLeaky(struct { model: []const u8 }, memory.allocator(), content, .{ .ignore_unknown_fields = true }) catch
         return std.fmt.bufPrint(buffer, "{s}", .{filename}) catch null;

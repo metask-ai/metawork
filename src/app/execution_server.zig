@@ -682,6 +682,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .checkpoint_limits = request.checkpoint_limits,
                 .source = source.source(),
                 .expectation = .{
+                    .revoke_session_grants = request.expectation.revoke_session_grants,
                     .logical_session_id = request.expectation.logical_session_id,
                     .checkpoint_generation = request.expectation.checkpoint_generation,
                     .last_run_id = request.expectation.last_run_id,
@@ -864,20 +865,21 @@ fn answerSession(
                 entry.installation.input(value.task_id)
             else
                 null;
-            if (request.image == null and request.video == null and !request.delivery and request.vision == null) {
+            if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
                 break :prepared reply(self, method, if (installation) |value|
                     session.prepareRunWithTools(request.input, null, null, value, null)
                 else
                     session.prepareRun(request.input));
             }
             const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
-            const run_id = session.prepareRunWithVision(
+            const run_id = session.prepareRunWithReaders(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
                 installation,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -985,6 +987,10 @@ fn answerSession(
                 request.input_id,
                 request.text,
             ));
+        },
+        .run_update_permission_mode => updated: {
+            const control = self.registry.controlOf(entry) orelse break :updated reply(self, method, .busy);
+            break :updated reply(self, method, control.vtable.?.update_permission_mode(control.context, request.run_id, request.generation, request.target));
         },
         .run_input_observation => observed: {
             const control = self.registry.controlOf(entry) orelse self.fail(.protocol_violation);
@@ -1155,6 +1161,17 @@ fn callBackChecked(
     request: rpc.Request(callback),
     withdrawn: ?Withdrawn,
 ) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
+    return callBackTracked(self, callback, handle, request, withdrawn, null);
+}
+
+fn callBackTracked(
+    self: *Server,
+    comptime callback: rpc.Callback,
+    handle: u64,
+    request: rpc.Request(callback),
+    withdrawn: ?Withdrawn,
+    queued: ?*bool,
+) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
     const bytes = rpc.encodeRequest(callback, self.allocator, handle, request) catch self.fail(.resource_unavailable);
     defer {
         std.crypto.secureZero(u8, bytes);
@@ -1169,6 +1186,7 @@ fn callBackChecked(
         self.callbacks.discardUnsent(correlation);
         return if (submitted == .closed) error.LinkClosed else error.CallbackUnavailable;
     }
+    if (queued) |sent| sent.* = true;
     var withdrawal: Withdrawal = undefined;
     const claimed = if (withdrawn) |value| watched: {
         withdrawal = .{ .server = self, .correlation = correlation, .signal = value };
@@ -1404,6 +1422,16 @@ const RunEffects = struct {
         };
     }
 
+    fn readOffice(ctx: *anyopaque, allocator: std.mem.Allocator, args: contract.read_office.Arguments, cancel: *const std.atomic.Value(bool)) contract.read_office.Outcome {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .office_read, self.handle, .{ .run_id = self.run_id, .args = args }, .flag(cancel)) orelse return .{ .failed = if (cancel.load(.acquire)) .cancelled else .unavailable };
+        defer answer.deinit();
+        return switch (answer.value) {
+            .failed => answer.value,
+            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .capacity } } else .{ .failed = .size_limit },
+        };
+    }
+
     fn visionInput(self: *RunEffects) contract.view_image.Input {
         const vision = self.vision.?;
         return .{
@@ -1463,7 +1491,8 @@ const RunEffects = struct {
     ) contract.http_transport.Error!contract.http_transport.Response {
         const side = sideOf(context);
         const self = side.effects;
-        var answer = callBack(self.server, .media_perform, self.handle, .{
+        var queued = false;
+        var answer = callBackTracked(self.server, .media_perform, self.handle, .{
             .run_id = self.run_id,
             .tool = side.tool,
             .request = .{
@@ -1474,12 +1503,17 @@ const RunEffects = struct {
                 .require_identity_encoding = request.require_identity_encoding,
                 .streams = request.stream != null,
                 .connect_timeout_ms = request.connect_timeout_ms,
+                .idle_timeout_ms = request.idle_timeout_ms,
                 .source = request.source,
             },
             .response_capacity = response_buffer.len,
-        }, .http(cancellation)) orelse return error.Unexpected;
+        }, .http(cancellation), &queued) catch {
+            if (request.evidence) |facts| facts.* = .{ .send = if (queued) .may_have_been_sent else .not_sent };
+            return error.Unexpected;
+        };
         defer answer.deinit();
-        const response = switch (answer.value) {
+        if (request.evidence) |facts| facts.* = answer.value.evidence;
+        const response = switch (answer.value.outcome) {
             .failure => |failure| return httpError(failure),
             .response => |value| value,
         };

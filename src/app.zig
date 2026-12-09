@@ -236,6 +236,8 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
+    /// The Task whose Run the previous launch's crash interrupted.
+    crash_task: ?u64 = null,
     os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
@@ -640,7 +642,7 @@ const App = struct {
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
-            self.feedback.?.setCrash(self.crash_summary);
+            self.feedback.?.setCrash(self.crash_summary, self.crash_task);
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
@@ -768,10 +770,11 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
     }
-    fn feedbackCrash(context: *anyopaque) ?usize {
+    fn feedbackCrash(context: *anyopaque) ?bridge_api.FeedbackCrash {
         const self: *App = @ptrCast(@alignCast(context));
         const coordinator = if (self.feedback) |*value| value else return null;
-        return if (coordinator.crashSummary()) |summary| summary.len else null;
+        const summary = coordinator.crashSummary() orelse return null;
+        return .{ .bytes = summary.len, .task_id = coordinator.crash_task };
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1249,13 +1252,13 @@ const App = struct {
 fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
-    mcp_input: ?*agent.McpRuntimeInput,
+    state_dir: []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
-        .mcp_input = mcp_input,
+        .state_dir = state_dir,
         .max_ui_request_bytes = pending_ui_json_capacity,
         .max_terminal_diagnostic_bytes = terminal_diagnostic_capacity,
         .event_ready_notifier = notifier,
@@ -1310,11 +1313,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const Factory = struct {
         io: std.Io,
         floor: u64,
+        state_dir: []const u8,
         runtime: ?*agent.Runtime = null,
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1328,7 +1332,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // The window passes its data root, which it alone resolved and holds the
     // instance lease for; this process keeps a record file of its own there,
     // so a fault here never overwrites the window's evidence.
-    const capturing = if (execution_host.dataRoot(init.minimal.args, init.gpa)) |data_root| installed: {
+    const data_root = execution_host.dataRoot(init.minimal.args, init.gpa) orelse
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const state: execution_host.CoreState = .{ .data_root = data_root };
+    const state_dir = state.directory(init.gpa) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
             .data_root = data_root,
@@ -1338,10 +1347,11 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             break :installed false;
         };
         break :installed true;
-    } else false;
+    };
     var factory: Factory = .{
         .io = init.io,
         .floor = floor,
+        .state_dir = state_dir,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
@@ -1554,13 +1564,14 @@ pub fn run(init: std.process.Init) !void {
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
     app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
+    app.crash_task = if (previous_run.faultOfLastExit()) |record| record.crashedTask() else null;
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
-        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir() } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
@@ -1672,7 +1683,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
-        .vision = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource },
+        .file_readers = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{

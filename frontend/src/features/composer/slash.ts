@@ -57,12 +57,10 @@ export const emptyComposerDraft = (): ComposerDraft => ({
 });
 
 export function composerDraftHasContent(draft: ComposerDraft) {
-  if (draft.kind === "skill") return true;
-  if (draft.text.trim().length > 0) return true;
   return (
-    draft.kind === "multimodal" &&
-    draft.attachments.length > 0 &&
-    !draft.attachments.some((attachment) => attachment.kind === "file")
+    draft.kind === "skill" ||
+    draft.text.trim().length > 0 ||
+    (draft.kind === "multimodal" && draft.attachments.length > 0)
   );
 }
 
@@ -102,8 +100,6 @@ export function composerDraftToRunInput(
       : { kind: "text", text: draft.text };
   if (draft.kind === "multimodal")
     return draft.attachments.length === 0 ||
-      (draft.attachments.some((attachment) => attachment.kind === "file") &&
-        draft.text.trim().length === 0) ||
       (draft.skill === null && parseSlashInput(draft.text))
       ? null
       : {

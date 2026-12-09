@@ -507,6 +507,7 @@ fn generateAutomaticTitle(job: *RunJob) void {
         .messages = &messages,
         .max_output_tokens = 4096,
         .connect_timeout_ms = automatic_title_connect_timeout_ms,
+        .idle_timeout_ms = automatic_title_timeout_ms,
     }, &request_cancellation);
     watchdog.finished.store(true, .release);
     watchdog_thread.join();
@@ -647,6 +648,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
     if (!result.receipts.isEmpty() and state.terminalPayload(run) == null)
         run.execution.?.terminal_receipts = result.receipts;
     run.completed_input_counts = result.input_counts;
+    run.permission_verification = result.permission_verification;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;

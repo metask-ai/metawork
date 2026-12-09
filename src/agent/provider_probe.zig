@@ -98,7 +98,7 @@ pub fn run(
         .text = "Reply with OK.",
     }};
     var complete_outcome = owner.complete(
-        .{ .messages = &messages, .max_output_tokens = 4096, .connect_timeout_ms = probe_connect_timeout_ms },
+        .{ .messages = &messages, .max_output_tokens = 4096, .connect_timeout_ms = probe_connect_timeout_ms, .idle_timeout_ms = probe_timeout_ms },
         &request_cancellation,
     );
     watchdog.finished.store(true, .release);

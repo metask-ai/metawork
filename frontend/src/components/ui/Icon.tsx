@@ -36,6 +36,7 @@ import {
   LoaderCircle,
   LogOut,
   MessageSquare,
+  MessageSquareWarning,
   Minus,
   PanelLeft,
   PanelRight,
@@ -137,7 +138,8 @@ export type IconName =
   | "mail"
   | "image"
   | "video"
-  | "shopping-bag";
+  | "shopping-bag"
+  | "report";
 
 const icons: Record<IconName, LucideIcon> = {
   book: BookOpen,
@@ -211,6 +213,7 @@ const icons: Record<IconName, LucideIcon> = {
   play: Play,
   radar: Radar,
   sunrise: Sunrise,
+  report: MessageSquareWarning,
 };
 
 export function Icon({ name }: { name: IconName }) {

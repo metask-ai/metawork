@@ -7,6 +7,7 @@ const phases: Record<Diagnostic["phase"], MessageId> = {
   admission: "updates.phase.admission",
   resolve: "updates.phase.resolve",
   connect: "updates.phase.connect",
+  tls: "updates.phase.tls",
   send: "updates.phase.send",
   head: "updates.phase.head",
   body: "updates.phase.body",

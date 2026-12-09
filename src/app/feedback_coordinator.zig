@@ -116,7 +116,7 @@ const Job = struct {
     path: ?[]u8 = null,
     dialog: ?u64 = null,
     dialog_handle: ?u64 = null,
-    cancellation: std.atomic.Value(u32) = .init(0),
+    cancellation: std.Io.Event = .unset,
     wake_context: ?*anyopaque,
     wake_fn: *const fn (?*anyopaque) anyerror!void,
     finished: std.atomic.Value(bool) = .init(false),
@@ -166,7 +166,7 @@ const Job = struct {
             .principal = self.principal,
         }, &output, &self.cancellation, &http_request) catch |err| {
             if (err == error.Cancelled) {
-                const stopping = self.cancellation.load(.acquire) != 0;
+                const stopping = self.cancellation.isSet();
                 return .{ .state = .cancelled, .origin = if (stopping) .internal else .user, .reason = if (stopping) .stopped else .transport, .http_request = http_request };
             }
             return .{ .state = .unavailable, .origin = .unknown, .reason = .transport, .http_request = http_request };
@@ -233,6 +233,8 @@ pub const Coordinator = struct {
     host: Host,
     /// The previous launch's crash summary, offered once to this launch.
     crash: ?[]u8 = null,
+    /// The Task whose Run that crash interrupted.
+    crash_task: ?u64 = null,
     jobs: [max_jobs]?*Job = @splat(null),
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
@@ -245,9 +247,10 @@ pub const Coordinator = struct {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
     }
 
-    pub fn setCrash(self: *Coordinator, summary: []const u8) void {
+    pub fn setCrash(self: *Coordinator, summary: []const u8, task_id: ?u64) void {
         if (summary.len == 0) return;
         self.crash = self.allocator.dupe(u8, summary[0..@min(summary.len, feedback.Limits.crash_bytes)]) catch null;
+        self.crash_task = if (self.crash != null) task_id else null;
     }
 
     pub fn crashSummary(self: *const Coordinator) ?[]const u8 {
@@ -457,7 +460,7 @@ pub const Coordinator = struct {
         self.stopped = true;
         self.host.cancel_timer_fn(self.host.context, timer_id) catch {};
         for (&self.jobs) |*slot| if (slot.*) |job| {
-            job.cancellation.store(1, .release);
+            job.cancellation.set(job.io);
             if (job.dialog_handle) |handle| self.host.cancel_dialog_fn(self.host.context, handle);
         };
         for (&self.jobs) |*slot| if (slot.*) |job| {
@@ -467,6 +470,7 @@ pub const Coordinator = struct {
         };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
+        self.crash_task = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
             staged.bytes.deinit(self.allocator);
             slot.* = null;
@@ -486,6 +490,8 @@ const TestHarness = struct {
     authorized: bool = false,
     upload_status: u16 = 201,
     upload_error: ?http.Error = null,
+    upload_entered: ?*std.Io.Event = null,
+    woken: bool = false,
     dialog_error: ?anyerror = null,
     dialog_operation: u64 = 0,
     completion: ?*const control_ports.NativeDialog.Completion = null,
@@ -507,9 +513,15 @@ const TestHarness = struct {
         return .{ .context = self, .perform_fn = perform };
     }
 
-    fn perform(context: *anyopaque, upload: http.Upload, output: []u8, _: *const std.atomic.Value(u32), http_request: *?u64) http.Error!http.Response {
+    fn perform(context: *anyopaque, upload: http.Upload, output: []u8, cancel: *const std.Io.Event, http_request: *?u64) http.Error!http.Response {
         const self: *TestHarness = @ptrCast(@alignCast(context));
         http_request.* = 71;
+        if (self.upload_entered) |entered| {
+            entered.set(std.testing.io);
+            @constCast(cancel).waitTimeout(std.testing.io, .{ .duration = .{ .clock = .boot, .raw = .fromSeconds(3) } }) catch return error.Timeout;
+            self.woken = true;
+            return error.Cancelled;
+        }
         if (self.upload_error) |err| return err;
         @memcpy(self.body[0..upload.body.len], upload.body);
         self.body_len = upload.body.len;
@@ -880,4 +892,14 @@ test "feedback worker launch failure records one result and releases its slot" {
             .origin = "internal",
         });
     }
+}
+
+test "feedback shutdown wakes and joins an in-flight upload" {
+    var entered: std.Io.Event = .unset;
+    var harness: TestHarness = .{ .upload_entered = &entered };
+    var coordinator = harness.coordinator();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    try entered.wait(std.testing.io);
+    coordinator.shutdown();
+    try std.testing.expect(harness.woken);
 }

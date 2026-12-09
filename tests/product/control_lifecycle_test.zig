@@ -1994,7 +1994,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     }
 }
 
-test "Automatic catalog uses personal discovery after creation and waits for Session recovery" {
+test "Automatic catalog refresh uses personal discovery before and after restart" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
@@ -2063,11 +2063,27 @@ test "Automatic catalog uses personal discovery after creation and waits for Ses
             try std.testing.expectEqual(@as(usize, 1), pinned.skills.len);
             try std.testing.expect(!pinned.skills[0].enabled);
         }
-        if (restore_workspace)
-            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id)))
-        else {
-            try workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id));
-            try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        const epoch = try workbench.workspaceEpoch(workspace_id);
+        try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+        try chooseWorkspaceSkills(&workbench, workspace_id);
+        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        try expectReadyComposerSkills(&workbench, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
+        try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
+        if (restore_workspace) {
+            try workbench.setTaskArchived(task_id, true);
+            // Hold deletion at its catalog-worker barrier so both commands address
+            // the still-registered Workspace and cannot pass by mere absence.
+            probe.hold_queries.store(true, .release);
+            try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
+            const subscribed = try composerSkillVersion(&workbench);
+            try workbench.deleteTask(task_id);
+            try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(task_id));
+            try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
+            const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
+            var out: [1024]u8 = undefined;
+            try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
+            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
+            try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
         }
     }
 }
@@ -4731,7 +4747,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 15), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 16), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;
@@ -5179,7 +5195,109 @@ fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product
     try std.testing.expect(std.mem.eql(u8, availability, "ready") or std.mem.eql(u8, availability, "degraded"));
 }
 
-test "Composer Skill read of a restarted Automatic Task waits for continuation instead of failing" {
+fn skillTestUnixMs(_: ?*anyopaque) ?u64 {
+    return 1_800_000_000_000;
+}
+
+fn installReviewSkill(control: *product_control.Runtime) !product_skill.management.InstallId {
+    var source = std.testing.tmpDir(.{});
+    defer source.cleanup();
+    try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: review\ndescription: Review one target\n---\nReview the target.\n" });
+    const path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const prepared = try control.prepareSkillImport(path, .local_directory, .{ .scope = .personal });
+    try control.preflightSkillImport(prepared.id, prepared.revision, prepared.effect);
+    return (try control.commitSkillImport(prepared.id, prepared.revision, prepared.effect)).install_id;
+}
+
+fn selectedCatalog(control: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !product_control.CatalogProjection {
+    return switch ((try control.selectSkillScope(.composer, scope)).?) {
+        .unavailable => error.UnavailableComposerScope,
+        .available => |catalog| catalog,
+    };
+}
+
+test "personal Skill installation and removal refresh the subscribed Composer catalog" {
+    const runtime = try lifecycle.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var home_dir = std.testing.tmpDir(.{});
+    defer home_dir.cleanup();
+    const home = try home_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
+        .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
+        .skill_enablement = .{ .file_store = &enablement },
+        .skill_management = .{ .file_store = &management, .staging_root = home },
+        .run_clock = .{ .now_unix_ms_fn = skillTestUnixMs },
+    });
+    defer control.deinit();
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    try installControlExecution(&control);
+    var manual_dir = std.testing.tmpDir(.{});
+    defer manual_dir.cleanup();
+    const manual_path = try manual_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(manual_path);
+    const manual = try control.openWorkspace(.{ .workspace_root = manual_path, .trust = .explicitly_trusted });
+    const task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try waitInitialTaskCatalog(&control, task);
+    const automatic = try control.taskWorkspaceId(task);
+    var work = try std.Io.Dir.openDirAbsolute(std.testing.io, control.workspace.facts(automatic).?.canonical_root, .{});
+    defer work.close(std.testing.io);
+    try work.createDirPath(std.testing.io, ".agents/skills/local-only");
+    try work.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/local-only/SKILL.md", .data = "---\nname: local-only\ndescription: Workspace file\n---\nLocal only.\n" });
+    const Scope = product_control.Runtime.SkillReadScope;
+    const manual_scope: Scope = .{ .project = .{ .workspace_id = manual, .workspace_epoch = try control.workspaceEpoch(manual) } };
+    const automatic_scope: Scope = .{ .project = .{ .workspace_id = automatic, .workspace_epoch = try control.workspaceEpoch(automatic) } };
+    for ([_]Scope{ .personal, manual_scope, automatic_scope }) |scope| {
+        const id = if (scope == .project) scope.project.workspace_id else manual;
+        _ = try selectedCatalog(&control, scope);
+        try settleWorkspaceSkillQueries(&control, id);
+        const before = try composerSkillVersion(&control);
+        const installed = try installReviewSkill(&control);
+        try settleWorkspaceSkillQueries(&control, id);
+        const after = try composerSkillVersion(&control);
+        try std.testing.expect(before != after);
+        const added = try selectedCatalog(&control, scope);
+        var found = false;
+        for (added.skills) |skill| {
+            if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) found = true;
+            try std.testing.expect(!skill.enabled or !std.mem.eql(u8, skill.invocation_name, "local-only"));
+        }
+        try std.testing.expect(found);
+        // Updating the next-turn candidates leaves the Session's binding alone.
+        for ((try control.taskCatalog(task)).skills) |pinned|
+            try std.testing.expect(!std.mem.eql(u8, pinned.invocation_name, "review"));
+        _ = try control.uninstallSkill(installed);
+        try settleWorkspaceSkillQueries(&control, id);
+        try std.testing.expect(try composerSkillVersion(&control) != after);
+        const removed = try selectedCatalog(&control, scope);
+        for (removed.skills) |skill| try std.testing.expect(!std.mem.eql(u8, skill.invocation_name, "review"));
+    }
+    // The management reader holds the old Manual result while the Composer is closed.
+    _ = try control.selectSkillScope(.management, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    _ = try control.selectSkillScope(.composer, null);
+    const queries = probe.queries.load(.acquire);
+    _ = try installReviewSkill(&control);
+    try settleWorkspaceSkillQueries(&control, manual);
+    try std.testing.expectEqual(queries, probe.queries.load(.acquire));
+    _ = try selectedCatalog(&control, manual_scope);
+    try settleWorkspaceSkillQueries(&control, manual);
+    const reopened = try selectedCatalog(&control, manual_scope);
+    for (reopened.skills) |skill| {
+        if (skill.enabled and std.mem.eql(u8, skill.invocation_name, "review")) break;
+    } else return error.MissingInstalledSkill;
+}
+
+test "Automatic catalog read of a restarted Task precedes Session recovery" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);
     var tmp = std.testing.tmpDir(.{});
@@ -5195,7 +5313,7 @@ test "Composer Skill read of a restarted Automatic Task waits for continuation i
     const history = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(history);
     var persistence: TaskPersistenceProbe = .{ .storage = history };
-    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 1 };
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 };
 
     var task_id: u64 = undefined;
     var restart_history: []u8 = &.{};
@@ -5240,10 +5358,14 @@ test "Composer Skill read of a restarted Automatic Task waits for continuation i
     defer restored_automatic_root.deinit();
     var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement_store.deinit();
+    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    fake_core.setCatalogPlan(.empty);
     var restored_configuration = productControlConfiguration();
     restored_configuration.directories.canonical_user_home = home;
     restored_configuration.directories.testing_automatic_workspace_root = &restored_automatic_root;
     restored_configuration.task_persistence = persistence.capabilityRestored(restart_history);
+    restored_configuration.skill_management = .{ .file_store = &management, .staging_root = home };
+    restored_configuration.run_clock = .{ .now_unix_ms_fn = skillTestUnixMs };
     restored_configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     restored_configuration.skill_enablement = .{ .file_store = &enablement_store };
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, restarted.runtimePort(), limits, restored_configuration);
@@ -5251,23 +5373,43 @@ test "Composer Skill read of a restarted Automatic Task waits for continuation i
     try installControlExecutionGeneration(&restored, 2);
     try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationRecoveryAvailable\":true");
 
-    // The Renderer reads as soon as the Workspace is authorized. Until the
-    // Task can continue, the Host answers unavailable instead of failing.
-    const unavailable = "{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}";
     const workspace_id = try restored.taskWorkspaceId(task_id);
     const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try restored.workspaceEpoch(workspace_id) } };
-    var read_storage: [128 * 1024]u8 = undefined;
-    try std.testing.expectEqualStrings(unavailable, try restored.readSkillScope(.composer, scope, &read_storage));
-    const waiting = try composerSkillVersion(&restored);
-    try std.testing.expectEqual(waiting, try composerSkillVersion(&restored));
-
-    // The kept subscription announces the scope once it becomes readable.
-    _ = try restored.restoreTaskConversation(task_id, try restored.taskBindingEpoch(task_id));
-    try waitTaskSnapshot(&restored, "\"id\":\"1\"", "\"continuationAvailable\":true");
-    try std.testing.expect(try composerSkillVersion(&restored) != waiting);
-    _ = try restored.readSkillScope(.composer, scope, &read_storage);
+    try std.testing.expect((try restored.selectSkillScope(.composer, scope)).? == .available);
     try settleWorkspaceSkillQueries(&restored, workspace_id);
     try expectReadyComposerSkills(&restored, scope);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    try std.testing.expectEqual(0, fake_core.session_created);
+    const version = try composerSkillVersion(&restored);
+    fake_core.setCatalogPlan(.personal_review);
+    const installed = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const added = try composerSkillVersion(&restored);
+    try std.testing.expect(added != version);
+    try std.testing.expectEqual(1, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.empty);
+    _ = try restored.uninstallSkill(installed);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    try std.testing.expect(try composerSkillVersion(&restored) != added);
+    try std.testing.expectEqual(0, (try selectedCatalog(&restored, scope)).skills.len);
+    fake_core.setCatalogPlan(.personal_review);
+    _ = try installReviewSkill(&restored);
+    try settleWorkspaceSkillQueries(&restored, workspace_id);
+    const catalog = try selectedCatalog(&restored, scope);
+    try std.testing.expectEqual(1, catalog.skills.len);
+    try std.testing.expect(catalog.skills[0].enabled);
+    try std.testing.expectEqualStrings("review", catalog.skills[0].invocation_name);
+    try std.testing.expectEqual(0, fake_core.checkpoint_restores);
+    const sent = try restored.sendInput("restored-skill", task_id, .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{ "src/main.zig", "correctness" },
+    } });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitTaskSnapshot(&restored, "\"id\":\"2\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", "\"outcome\":\"completed\"");
+    try std.testing.expectEqual(1, fake_core.checkpoint_restores);
+    try std.testing.expect(fake_core.skill_input_matches);
     restored.shutdownExecutor();
 }
 
@@ -6618,6 +6760,10 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     };
     var acceptance = Acceptance{};
     const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
+    const blank = try workbench.sendInput("blank", task_id, .{ .text = " \r\n" });
+    try std.testing.expectEqual(.rejected, blank.outcome);
+    try std.testing.expectEqual(.missing_instruction, blank.reason.?);
+
     _ = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
         .text = "Compare these",
         .attachment_ids = &ids,
@@ -6628,6 +6774,9 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(!workbench.releaseAttachment(ids[1]));
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
 
+    // The fixture model takes the user's text and one file reference per image.
+    try std.testing.expectEqual(@as(usize, 3), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.multimodal_reference_count);
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
@@ -6659,6 +6808,8 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         .{pure_run_id},
     );
     try waitControlSnapshot(&workbench, terminal);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
     const pure_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -6676,19 +6827,9 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         &text_descriptor_storage,
     );
     const text_ids = [_]u64{text_descriptors[0].id};
-    try std.testing.expectError(error.MissingInstruction, workbench.runTask(task_id, .{
-        .multimodal = .{ .text = " \r\n", .attachment_ids = &text_ids },
-    }));
-    try std.testing.expect(workbench.releaseAttachment(text_ids[0]));
-
-    const retry_descriptors = try workbench.stageAttachments(
-        &text_files,
-        &text_descriptor_storage,
-    );
-    const retry_ids = [_]u64{retry_descriptors[0].id};
     const text_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
-        .text = "Summarize this file",
-        .attachment_ids = &retry_ids,
+        .text = "",
+        .attachment_ids = &text_ids,
     } });
     const text_terminal = try std.fmt.bufPrint(
         &terminal_needle,
@@ -6700,10 +6841,12 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     try std.testing.expect(std.mem.indexOf(
         u8,
         text_snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Summarize this file\",\"attachments\":[{\"kind\":\"file\",\"displayName\":\"report.docx\",\"sizeBytes\":\"12\",\"canReference\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
+        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"file\",\"displayName\":\"report.docx\",\"sizeBytes\":\"12\",\"canReference\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, text_snapshot, "PK\x03\x04\x00\xffbinary") == null);
-    try std.testing.expect(!workbench.releaseAttachment(retry_ids[0]));
+    try std.testing.expect(!workbench.releaseAttachment(text_ids[0]));
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
 }
 
 test "bounded executor rejects overflow and close cancels a queued Run" {
@@ -6940,33 +7083,32 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
 
     descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
-    const run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
-        .text = "Summarize by month",
+    const sent = try workbench.sendInput("skill-with-file", task_id, .{ .multimodal = .{
+        .text = "",
         .attachment_ids = &ids,
         .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = catalog.revision, .selection_revision = catalog.selection_revision.? },
     } });
-    var terminal_needle: [96]u8 = undefined;
-    try waitControlSnapshot(&workbench, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{run_id}));
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
     fake_core.lock();
     const block = fake_core.selected_skill_block;
     const part_count = fake_core.multimodal_part_count;
     const references = fake_core.multimodal_reference_count;
     fake_core.unlock();
-    // One Core MULTIMODAL Run: the user's text, the attachment reference, and
-    // the selection as the Run's one Host block holding only catalog facts.
+    // Core receives the attachment reference and the selected Skill's Host block.
     try std.testing.expectEqualStrings(
         "For this message the user explicitly selected the Skill \"review\" (skill_id " ++ fixture.fixture_skill_id ++
             ") in the composer. Invoke the Skill \"review\" first, then apply it to the user's request and the attached files.",
         block.?,
     );
-    try std.testing.expectEqual(@as(usize, 2), part_count);
+    try std.testing.expectEqual(@as(usize, 1), part_count);
     try std.testing.expectEqual(@as(usize, 1), references);
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
-        "\"input\":{\"kind\":\"multimodal\",\"text\":\"Summarize by month\",\"attachments\":[{\"kind\":\"file\",\"displayName\":\"sales.xlsx\",\"sizeBytes\":\"9\",\"canReference\":true,\"redacted\":false}],\"skill\":{\"skillId\":\"" ++
+        "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"file\",\"displayName\":\"sales.xlsx\",\"sizeBytes\":\"9\",\"canReference\":true,\"redacted\":false}],\"skill\":{\"skillId\":\"" ++
             fixture.fixture_skill_id ++ "\",\"catalogRevision\":\"" ++ fixture.fixture_catalog_revision ++
             "\",\"invocationName\":\"review\",\"displayName\":\"Review\"},\"redacted\":false}",
     ) != null);
@@ -6975,6 +7117,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
     const plain_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{ .text = "Again", .attachment_ids = &ids } });
+    var terminal_needle: [96]u8 = undefined;
     try waitControlSnapshot(&workbench, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{plain_run_id}));
     fake_core.lock();
     defer fake_core.unlock();
@@ -10601,35 +10744,36 @@ test "approval mutation workers retain the same Session and historical Run permi
             try std.testing.expect(task.durable.ui_history[0].?.permission != null);
             try std.testing.expectEqual(expected_generation, task.durable.ui_history[0].?.permission.?.policy_generation);
         }
-        // Crossing the Core mode boundary cancels this controlled Run and waits for
-        // actual quiescence; it must not replay or create a replacement Session.
-        const main_commits_before_switch = history.main_commits;
+        const old_checkpoint = task.durable.checkpoint.?.blob;
         const full_revision = try control.setApprovalMode(task_id, .full_access, epoch, task.durable.approval_revision);
-        try std.testing.expectEqual(main_commits_before_switch, history.main_commits);
         for (0..2000) |_| {
             try control.drainAgentEvents();
             if (task.approval_change == null) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
-        try std.testing.expect(task.approval_change == null);
-        try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+        try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
         try std.testing.expectEqual(full_revision, task.durable.approval_revision);
-        try std.testing.expectEqual(main_commits_before_switch, history.main_commits);
         try std.testing.expectEqual(.full_access, task.durable.permission_profile);
         try std.testing.expectEqual(.approval_required, task.durable.runs[0].?.permission_profile);
-        try std.testing.expectEqual(.cancelled, task_state.runPhase(&task.durable.runs[0].?));
+        try std.testing.expectEqual(manual_run, task.runtime.active_operation.run);
         try std.testing.expectEqual(route, task.runtime.routeId());
-        fake_core.lock();
-        const response_valid = fake_core.permission_response_valid;
-        const creates = fake_core.session_created;
-        fake_core.unlock();
-        try std.testing.expectEqual(answer_before_full, response_valid);
-        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqualDeep(old_checkpoint, task.durable.checkpoint.?.blob);
         if (!answer_before_full) {
-            try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
-            try std.testing.expect(task.durable.ui_history[0].?.answered_by == null);
+            var buffer: [128 * 1024]u8 = undefined;
+            const snapshot = try control.writeAggregateFixture(&buffer);
+            try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"previousPolicy\":true") != null);
+            try std.testing.expectError(error.InvalidUiResponse, control.respondUi(task_id, manual_run, request_id, .{ .permission = .allow_session }));
+            try control.respondUi(task_id, manual_run, request_id, .{ .permission = .deny_once });
         }
-        try std.testing.expectEqual(@as(usize, 1), creates);
+        fake_core.releaseControlled();
+        for (0..2000) |_| {
+            try control.drainAgentEvents();
+            if (task.approval_result.?.outcome == .completed and !task.runtime.worker_leases.hasLive()) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+        try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[0].?));
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         fake_core.rearmControlled();
         for (&fake_core.sessions) |*session| {
             session.lock();
@@ -10658,20 +10802,15 @@ test "approval mutation workers retain the same Session and historical Run permi
         try std.testing.expectEqual(full_revision, saved.durable.approval_revision);
         try std.testing.expectEqual(.approval_required, saved.durable.runs[0].?.permission_profile);
         try std.testing.expectEqual(.full_access, saved.durable.runs[1].?.permission_profile);
-        if (answer_before_full) {
-            try std.testing.expectEqual(.user, saved.durable.ui_history[0].?.answered_by.?);
-            try std.testing.expectEqual(expected_generation, saved.durable.ui_history[0].?.permission.?.policy_generation);
-        } else {
-            try std.testing.expectEqual(.cancelled, saved.durable.ui_history[0].?.state);
-            try std.testing.expect(saved.durable.ui_history[0].?.answered_by == null);
-        }
+        try std.testing.expectEqual(.user, saved.durable.ui_history[0].?.answered_by.?);
+        try std.testing.expectEqual(expected_generation, saved.durable.ui_history[0].?.permission.?.policy_generation);
         fake_core.lock();
         const runs = fake_core.run_calls;
         const mutations = fake_core.permission_mode_updates;
         const unavailable = fake_core.ui_unavailable_callbacks;
         fake_core.unlock();
         try std.testing.expectEqual(@as(usize, 2), runs);
-        try std.testing.expectEqual(@as(usize, if (answer_before_full) 0 else 1), unavailable);
+        try std.testing.expectEqual(@as(usize, 0), unavailable);
         // Three real mutations plus the four no-op observations above. Neither
         // Host delegation change invokes the official Core mutation function.
         try std.testing.expectEqual(@as(usize, 7), mutations);
@@ -10951,6 +11090,7 @@ test "approval recovery owns restore before waiting input" {
             fake_core.waitRunEntered();
             try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
             try std.testing.expectEqual(id, task.runtime.active_operation.run);
+            try control.stopTask(task_id);
             break :running id;
         } else null;
 
@@ -12741,8 +12881,8 @@ const ApprovalRunState = enum { generating, executing_tools, waiting_ui, reviewi
 fn approvalStateApplies(state: ApprovalRunState, from: product_control.ApprovalMode) bool {
     return switch (state) {
         .generating, .executing_tools, .queued_input => true,
-        // Only manual approval leaves a request waiting for the user.
-        .waiting_ui => from == .manual,
+        // Core can also ask about a protected operation under full access.
+        .waiting_ui => from != .auto_review,
         // Only automatic review has a reviewer in flight.
         .reviewing => from == .auto_review,
     };
@@ -12785,7 +12925,6 @@ test "an approval mode change acts on its declared impact in every Run state" {
         .{ .from = .full_access, .to = .auto_review },
     };
     for (transitions) |transition| {
-        const profile_changes = transition.from.profile() != transition.to.profile();
         for (std.enums.values(ApprovalRunState)) |state| {
             if (!approvalStateApplies(state, transition.from)) continue;
             var tmp = std.testing.tmpDir(.{});
@@ -12821,9 +12960,7 @@ test "an approval mode change acts on its declared impact in every Run state" {
             const prior_revision = task.durable.approval_revision;
             const ack = try scenario.control.setApprovalMode(scenario.task_id, transition.to, epoch, prior_revision);
             try std.testing.expectEqual(prior_revision + 1, ack);
-            if (!profile_changes) {
-                // Declared unchanged execution configuration: the Run is not
-                // asked to stop, and the queued batch stays where it is.
+            {
                 try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
                 try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
                 try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
@@ -12836,28 +12973,15 @@ test "an approval mode change acts on its declared impact in every Run state" {
             }
             try settleApprovalChange(scenario);
             try std.testing.expectEqual(transition.to, try scenario.control.taskApprovalMode(scenario.task_id));
-            if (profile_changes) {
-                // Crossing the Core profile boundary stops the Run by design.
-                // The queued text is retired for an explicit resend, never
-                // silently destroyed.
-                if (state == .queued_input) {
-                    try std.testing.expect(source.input_continuation_cancelled);
-                    const record = source.additional_inputs[0].?;
-                    try std.testing.expect(record.raw_text == null);
-                    try std.testing.expectEqualStrings("queued follow-up", record.retry_text.?);
-                    try std.testing.expect(record.retried_as == null);
-                    try std.testing.expectEqual(.approval_mode_change, record.continuation_cancel_reason.?);
-                }
-                transport.released.store(true, .release);
-                fake_core.releaseControlled();
-                try settleApprovalScenario(scenario);
-                try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-                continue;
-            }
             // The Run was never interrupted, so releasing it finishes the same
             // Run; a held batch then drives exactly one continuation.
             try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
             try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
+            if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
+                try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+                try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
+                try std.testing.expect(!transport.entered.load(.acquire));
+            }
             transport.released.store(true, .release);
             // A request the change handed back to the user keeps the untouched
             // Run waiting; answer it so the Run can finish.
@@ -12894,127 +13018,231 @@ test "an approval mode change acts on its declared impact in every Run state" {
     }
 }
 
-test "a stop for an approval mode change is distinguishable from a user stop in history" {
-    const Stop = enum { user, approval_mode_change };
-    for (std.enums.values(Stop)) |stop| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-        defer std.testing.allocator.free(home);
-        var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-        defer checkpoint_store.deinit();
-        const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
-        defer std.testing.allocator.free(bytes);
-        var history: TaskPersistenceProbe = .{ .storage = bytes };
-        var configuration = productControlConfiguration();
-        configuration.directories.canonical_user_home = home;
-        configuration.task_persistence = history.capability();
-        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-        const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
-        defer scenario.deinit();
-        const task = scenario.control.testTask(scenario.task_id).?;
-        const source = &task.durable.runs[0].?;
-        const epoch = task.durable.binding_epoch;
-        switch (stop) {
-            .user => try scenario.control.cancel(scenario.task_id, source.id),
-            .approval_mode_change => _ = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, task.durable.approval_revision),
-        }
-        try settleApprovalChange(scenario);
-        fake_core.releaseControlled();
-        try settleApprovalScenario(scenario);
-        const terminal = task_state.productTerminalFacts(source).?;
-        try std.testing.expectEqual(task_state.RunPhase.cancelled, terminal.phase);
-        try std.testing.expectEqual(task_state.RunOutcome.cancelled, terminal.outcome);
-        const expected: task_state.RunCause = switch (stop) {
-            .user => .user_cancel,
-            .approval_mode_change => .approval_mode_change,
-        };
-        try std.testing.expectEqual(expected, terminal.cause.?);
-        // The reason survives a restart: history keeps the Product cause, not
-        // the cancellation Core observed.
-        var canonical = try product_task.history.decode(std.testing.allocator, bytes[0..history.len], .{
-            .max_workspaces = 1,
-            .max_tasks = 1,
-            .max_runs_per_task = 8,
-            .max_compacts_per_task = 8,
-            .max_file_changes_per_run = 8,
-            .max_commentary_segments_per_run = 64,
-            .max_file_refs_per_tool = 8,
-            .max_ui_history_per_task = 8,
-            .max_workspace_bytes = 4096,
-            .max_task_title_bytes = 512,
-            .max_user_message_bytes = 4096,
-            .max_assistant_message_bytes = 4096,
-            .max_tool_field_bytes = 4096,
-            .max_file_ref_field_bytes = 4096,
-            .max_execution_model_bytes = 512,
-            .max_terminal_diagnostic_bytes = 512,
-        });
-        defer canonical.deinit();
-        try std.testing.expectEqualStrings(@tagName(expected), canonical.value.tasks[0].runs[0].cause.?);
-    }
+test "live approval restores the committed profile from the preceding checkpoint after a crash" {
+    try checkLiveApprovalCrash(.single_switch);
 }
 
-test "an approval mode change across the full access boundary keeps queued input for an explicit resend" {
-    for ([_]bool{ true, false }) |resend| {
+test "live approval recovery fences a published round trip and fails closed on refresh failure" {
+    for ([_]CrashProfileCase{ .round_trip, .refresh_failure, .no_switch }) |case| try checkLiveApprovalCrash(case);
+}
+
+const CrashProfileCase = enum { single_switch, round_trip, refresh_failure, no_switch };
+
+fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
+    fake_core.reset();
+    fake_core.persist_synthetic_session_rule = true;
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    var history: TaskPersistenceProbe = .{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const composition = try createTestComposition(.{ .worker_count = 2, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(composition) catch unreachable;
+        deinitTestComposition(composition);
+    }
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 };
+    var first = try product_control.Runtime.init(std.testing.allocator, std.testing.io, composition.runtimePort(), limits, configuration);
+    defer first.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&first);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = if (case == .single_switch) .full_access else .manual;
+    const id = try first.createTask(input, try product_control.TestSupport.fixtureModelSelection(&first));
+    const task = first.testTask(id).?;
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    _ = try runPreparedTask(&first, id, .{ .text = "covered context" });
+    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    for (&fake_core.sessions) |*session| {
+        session.lock();
+        defer session.unlock();
+        if (session.in_use) session.permission_session_granted = case != .single_switch;
+    }
+    fake_core.releaseControlled();
+    try waitCheckpointRecord(&first, &history);
+    const baseline = task.durable.checkpoint.?.blob;
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
+    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    var revision = task.durable.approval_revision;
+    const changes: []const task_state.ApprovalMode = switch (case) {
+        .no_switch => &.{},
+        .single_switch => &.{.auto_review},
+        .round_trip, .refresh_failure => &.{ .full_access, .manual },
+    };
+    for (changes, 0..) |mode, index| {
+        revision = try first.setApprovalMode(id, mode, task.durable.binding_epoch, revision);
+        for (0..5000) |_| {
+            try first.drainAgentEvents();
+            first.syncLifecycle();
+            if (task.durable.approval_revision == revision and task.approval_result != null and task.approval_result.?.outcome == .verifying) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(revision, task.durable.approval_revision);
+        if (case == .single_switch) continue;
+        var published = false;
+        for (&fake_core.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.running) continue;
+            try std.testing.expectEqual(if (mode == .full_access) wire.PERMISSION_FULL_ACCESS else wire.PERMISSION_ACCEPT_EDITS, session.pending_permission_mode_code.?);
+            try std.testing.expectEqual(index == 0, session.permission_session_granted);
+            session.publishPendingPermissionMode();
+            try std.testing.expect(!session.permission_session_granted);
+            try std.testing.expectEqual(index + 2, session.policy_generation);
+            published = true;
+        }
+        try std.testing.expect(published);
+    }
+    try std.testing.expectEqual(active, task.runtime.active_operation.run);
+    try std.testing.expectEqualDeep(baseline, task.durable.checkpoint.?.blob);
+    // Freeze exactly the confirmed history packet with the older immutable
+    // blob. A fresh Product has only those two inputs, as after process loss.
+    const crash = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(crash);
+    var restart_store: TaskPersistenceProbe = .{};
+    configuration.task_persistence = restart_store.capabilityRestored(crash);
+    var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, composition.runtimePort(), limits, configuration);
+    defer restored.deinit();
+    const saved = restored.testTask(id).?;
+    try std.testing.expectEqual(revision, saved.durable.approval_revision);
+    try std.testing.expectEqual(if (case == .single_switch) task_state.ApprovalMode.auto_review else .manual, try restored.taskApprovalMode(id));
+    try std.testing.expectEqual(if (case == .no_switch) @as(u64, 0) else active, saved.durable.last_live_profile_run_id);
+    try std.testing.expectEqualDeep(baseline, saved.durable.checkpoint.?.blob);
+    try std.testing.expectEqual(.excluded, saved.durable.runs[1].?.coverage);
+    try installControlExecutionGeneration(&restored, 2);
+    const workspace = try restored.openWorkspace(input);
+    try settleWorkspaceSkillQueries(&restored, workspace);
+    fake_core.setRestoredLogicalId(saved.durable.checkpoint.?.session.logical_session_id);
+    fake_core.lock();
+    fake_core.restore_last_run_id = 1;
+    fake_core.reject_restore_rule_refresh = case == .refresh_failure;
+    fake_core.unlock();
+    _ = try restored.restoreTaskConversation(id, saved.durable.binding_epoch);
+    for (0..5000) |_| {
+        try restored.drainAgentEvents();
+        restored.syncLifecycle();
+        if (saved.runtime.restore_job == null and !saved.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    if (case == .refresh_failure) {
+        try std.testing.expect(!saved.runtime.hasAttachedSession());
+        try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+        return;
+    }
+    try std.testing.expect(saved.runtime.hasAttachedSession());
+    const counts = saved.runtime.last_restore_permission.?;
+    try std.testing.expectEqual(@intFromBool(case == .no_switch), counts.restored_rules);
+    try std.testing.expectEqual(@intFromBool(case == .round_trip), counts.invalidated_rules);
+    var checked_grant = false;
+    for (&fake_core.sessions) |*session| {
+        session.lock();
+        defer session.unlock();
+        if (!session.in_use or !session.restored) continue;
+        try std.testing.expectEqual(case == .no_switch, session.permission_session_granted);
+        checked_grant = true;
+    }
+    try std.testing.expect(checked_grant);
+    var observed = try saved.runtime.acquireAccess();
+    defer observed.deinit();
+    try std.testing.expect(!(try observed.updatePermissionMode(.accept_edits, .accept_edits)).changed);
+    try std.testing.expectEqual(if (case == .single_switch) task_state.PermissionProfile.full_access else .approval_required, saved.durable.runs[1].?.permission_profile);
+}
+
+test "live approval can switch back before publication without advancing Core generation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &store };
+    const scenario = try ReviewScenario.initConfigured(configuration, 1, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const epoch = task.durable.binding_epoch;
+    const initial = task.durable.approval_revision;
+    const full = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, initial);
+    try settleApprovalChange(scenario);
+    try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+    try std.testing.expectEqual(full, try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, full));
+    const manual = try scenario.control.setApprovalMode(scenario.task_id, .manual, epoch, full);
+    try settleApprovalChange(scenario);
+    try std.testing.expectEqual(manual, task.durable.approval_revision);
+    try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+    try std.testing.expectError(error.ApprovalRevisionMismatch, scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, initial));
+    fake_core.releaseControlled();
+    try settleApprovalScenario(scenario);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(@as(usize, 2), fake_core.permission_mode_updates);
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    const observed = try access.updatePermissionMode(.accept_edits, .accept_edits);
+    try std.testing.expectEqual(@as(u64, 1), observed.policy_generation);
+}
+
+test "live approval verifies terminal publication and retries a silent rollback exactly once" {
+    for ([_]bool{ false, true }) |retry_fails| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(home);
-        var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-        defer checkpoint_store.deinit();
+        var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+        defer store.deinit();
         var history: TaskPersistenceProbe = .{};
         var configuration = productControlConfiguration();
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability();
-        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+        configuration.checkpoint_store = .{ .file_store = &store };
         const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
         defer scenario.deinit();
+        defer fake_core.releaseControlled();
         const task = scenario.control.testTask(scenario.task_id).?;
-        const source = &task.durable.runs[0].?;
-        const epoch = task.durable.binding_epoch;
-        const queued = try scenario.control.testSendInput("retired-batch", scenario.task_id, epoch, .{ .run = source.id }, .{ .text = "keep this message" });
-        try std.testing.expectEqual(.submitted, queued.outcome);
-        _ = try scenario.control.setApprovalMode(scenario.task_id, .full_access, epoch, task.durable.approval_revision);
+        fake_core.setCheckpointGeneration(1);
+        const revision = try scenario.control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
         try settleApprovalChange(scenario);
+        try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
+        for (&fake_core.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.in_use) continue;
+            try std.testing.expectEqual(wire.PERMISSION_FULL_ACCESS, session.pending_permission_mode_code.?);
+            session.reject_terminal_permission_publication = true;
+            if (retry_fails) session.forced_permission_mode_status = wire.STATUS_CHECKPOINT_BUDGET_REQUIRED;
+        }
         fake_core.releaseControlled();
         try settleApprovalScenario(scenario);
-        const record = source.additional_inputs[0].?;
-        try std.testing.expectEqual(.unadopted, record.state);
-        try std.testing.expectEqualStrings("keep this message", record.retry_text.?);
-        try std.testing.expectEqual(@as(usize, "keep this message".len), scenario.control.task_runtime.retry_input_bytes);
-        var snapshot_storage: [512 * 1024]u8 = undefined;
-        const snapshot = try scenario.control.writeAggregateFixture(&snapshot_storage);
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
-        defer parsed.deinit();
-        const inputs = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("additionalInputs").?.array.items;
-        try std.testing.expectEqualStrings("approval_mode_change", inputs[0].object.get("continuationReason").?.string);
-        try std.testing.expect(inputs[0].object.get("retryAvailable").?.bool);
-        if (!resend) {
-            try std.testing.expect(scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
-            try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
-            try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
-            try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
-            continue;
+        try std.testing.expectEqual(@as(usize, 2), fake_core.permission_mode_updates);
+        try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[0].?));
+        const checkpoint = task.durable.checkpoint orelse return error.MissingTerminalCheckpoint;
+        try std.testing.expectEqual(task.durable.runs[0].?.id, checkpoint.anchor.terminal.run);
+        if (retry_fails) {
+            try std.testing.expectEqual(revision + 1, task.durable.approval_revision);
+            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.mode_update_failed, task.approval_result.?.reason.?);
+            try std.testing.expectEqual(.manual, try scenario.control.taskApprovalMode(scenario.task_id));
+        } else {
+            try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.full_access, try scenario.control.taskApprovalMode(scenario.task_id));
         }
-        const order_before = task.durable.recent_order;
-        const accepted = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-batch");
-        try std.testing.expect(task.durable.recent_order > order_before);
-        try std.testing.expectEqual(.accepted, accepted.outcome);
-        try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
-        try std.testing.expect(source.additional_inputs[0].?.retried_as != null);
-        try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
-        // A resend is a new submission, so it never rejoins the retired batch.
-        const waiting = task.input_submissions.items[0];
-        try std.testing.expect(waiting.force_new_run);
-        try std.testing.expectEqualStrings("resent-batch", waiting.submission.operationId());
-        // An unknown response may repeat the command; it answers with the
-        // submission the first one produced instead of sending again.
-        const repeated = try scenario.control.retryTaskInput(scenario.task_id, "retired-batch", "resent-again");
-        try std.testing.expectEqual(.accepted, repeated.outcome);
-        try std.testing.expectEqualStrings("resent-batch", repeated.operationId());
-        try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
-        try std.testing.expect(!scenario.control.discardTaskInputRetry(scenario.task_id, "retired-batch"));
     }
 }
 
@@ -13038,8 +13266,7 @@ test "active input joins one batch across an approval change in the same Core pr
         _ = try scenario.control.setApprovalMode(scenario.task_id, .auto_review, epoch, task.durable.approval_revision);
         try settleApprovalChange(scenario);
         try std.testing.expectEqual(.auto_review, try scenario.control.taskApprovalMode(scenario.task_id));
-        // Manual and automatic review share one Core profile, so the change
-        // declares the queued batch held.
+        // The queued batch keeps its original text and continuation authority.
         try std.testing.expect(!source.input_continuation_cancelled);
         try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_text.?);
         try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);

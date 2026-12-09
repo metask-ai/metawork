@@ -1,10 +1,14 @@
 .{
     .name = .metawork,
     .fingerprint = 0xb1a9aff75a707070,
-    .version = "0.3.4",
+    .version = "0.3.5",
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .native_sdk = .{ .path = "node_modules/@native-sdk/cli" },
+        .expat = .{
+            .url = "https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz",
+            .hash = "N-V-__8AAFFnQAAtQ6KX4MklmR8zXHtL6xZT7uKV1rP8W_hc",
+        },
         .sqlite = .{
             .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip",
             .hash = "N-V-__8AAGVtrgCcOcmjrOJnagmnRyMrcKaOo09KbU-vu8w8",

@@ -493,7 +493,7 @@ pub const Configuration = struct {
     builtin_skill_root: ?[]const u8 = null,
     custom_providers: CustomProviderCapabilities = .{},
     mcp: McpStartupConfiguration = .{},
-    vision: ?@import("vision_run.zig").Effects = null,
+    file_readers: ?@import("file_readers.zig").Effects = null,
     completion_factory: CompletionFactory = .{},
 };
 
@@ -1530,7 +1530,8 @@ pub const Runtime = struct {
     custom_providers: models_aggregate.Runtime,
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
-    vision: ?@import("vision_run.zig").Effects,
+    file_readers: ?@import("file_readers.zig").Effects,
+    office_cursor_secret: [32]u8,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -1820,9 +1821,11 @@ pub const Runtime = struct {
             .custom_providers = custom_providers,
             .canonical_user_home = canonical_user_home,
             .custom_provider_capabilities = configuration.custom_providers,
-            .vision = configuration.vision,
+            .file_readers = configuration.file_readers,
+            .office_cursor_secret = undefined,
             .completion_factory = configuration.completion_factory,
         };
+        io.random(&control.office_cursor_secret);
         control.inbox.log_sink = configuration.log_sink;
         skill_owned = false;
         executor_owned = false;
@@ -3842,6 +3845,10 @@ pub const Runtime = struct {
     }
 
     fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+        if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
+            if (self.skillScopeReadable(.composer, reader.scope))
+                self.skill.requestObservedReconciliation(reader.scope);
+        }
         return self.skill.sync(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -3938,7 +3945,7 @@ pub const Runtime = struct {
 
     /// The only rule for whether a reader may read a scope now. A missing or
     /// replaced Workspace is not readable; an Automatic one is readable only
-    /// by the Composer of its interactive Task while that Task can continue.
+    /// by the Composer of its owning interactive Task until deletion starts.
     fn skillScopeReadable(self: *Runtime, reader: SkillReader, scope: SkillReadScope) bool {
         const project = switch (scope) {
             .personal => return true,
@@ -3950,8 +3957,15 @@ pub const Runtime = struct {
             .manual => workspaceSkillCatalogAuthorized(facts),
             .automatic => facts.authorization == .available and reader == .composer and
                 self.task_runtime.taskPermissionInteraction(facts.automatic_task_id) == .interactive and
-                self.task_runtime.continuationAvailable(facts.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText())),
+                self.task_runtime.taskDeletionState(facts.automatic_task_id) == .idle,
         };
+    }
+
+    /// Materialize query authority only after the reader's scope was checked.
+    fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
+        try self.bindSkillWorkspace(facts.id);
+        if (facts.kind == .automatic)
+            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -3971,8 +3985,7 @@ pub const Runtime = struct {
         errdefer self.closeSkillReader(reader, null);
         if (scope == .project) {
             const facts = self.workspace.facts(scope.project.workspace_id).?;
-            try self.bindSkillWorkspace(facts.id);
-            if (facts.kind == .automatic) try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+            try self.bindReadableSkillWorkspace(facts);
         }
         const projection = switch (scope) {
             .personal => blk: {
@@ -4127,12 +4140,9 @@ pub const Runtime = struct {
             return error.UnknownWorkspace;
         if (workspace.epoch != expected_workspace_epoch)
             return error.WorkspaceEpochMismatch;
-        if ((workspace.kind == .manual and !workspace.visible) or workspace.authorization != .available)
+        if (!self.skillScopeReadable(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = expected_workspace_epoch } }))
             return error.WorkspaceUnavailable;
-        if (workspace.kind == .automatic and (self.task_runtime.taskPermissionInteraction(workspace.automatic_task_id) != .interactive or
-            !self.task_runtime.continuationAvailable(workspace.automatic_task_id, self.taskRuntimeProjectionEffects(&self.liveViewText()))))
-            return error.WorkspaceUnavailable;
-        try self.bindSkillWorkspace(workspace.id);
+        try self.bindReadableSkillWorkspace(workspace);
         try self.skill.refreshWorkspace(workspace.id, workspace.epoch);
         self.bumpRevision();
     }
@@ -4861,7 +4871,7 @@ pub const Runtime = struct {
         defer if (delivery) |*value| value.deinit();
         run_effects.image_execution = &image;
         run_effects.file_delivery = &delivery;
-        run_effects.vision = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        run_effects.file_readers = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         run_effects.model_target = binding.modelTarget();
         // A scheduled Task always runs in its own Automatic Workspace, so only
         // the global file applies.
@@ -5074,15 +5084,7 @@ pub const Runtime = struct {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         const revision = try self.task_runtime.beginApprovalChange(task_id, expected_binding_epoch, expected_revision, target, self.taskRuntimeRecoveryAdmissionEffects());
-        const change = self.task_runtime.approvalChangeRun(task_id) orelse return revision;
-        if (change.cancel_run) |run_id| {
-            _ = self.task_runtime.cancelRun(task_id, run_id, .approval_mode_change, self.taskRuntimeOperationEffects()) catch {
-                self.task_runtime.rejectApprovalChange(self.approvalEffects(), task_id, .cancelled, false);
-                self.bumpRevision();
-                return revision;
-            };
-            self.approval_history_dirty = true;
-        }
+        if (expected_revision == revision) return revision;
         // Invalidation happened at admission, before any queued reviewer result
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
@@ -5842,7 +5844,7 @@ pub const Runtime = struct {
         operation_effects.image_execution = &image;
         operation_effects.video_execution = &video;
         operation_effects.file_delivery = &delivery;
-        operation_effects.vision = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("vision_run.zig").prepare };
+        operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         var instructions = try self.prepareRunInstructions(task_id, workspace);
         defer instructions.deinit();
@@ -11108,7 +11110,7 @@ test "updates Control publishes committed facts through the canonical live conte
 
 pub const TestSupport = if (builtin.is_test) struct {
     pub const RunLog = TestRunLog;
-    pub const visionWorkspaceRead = @import("vision_run.zig").testWorkspaceRead;
+    pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 
@@ -17820,6 +17822,7 @@ test "opaque credential redaction is UTF-8 safe across product inputs and assist
         7,
         1,
         request,
+        false,
     );
     try std.testing.expect(std.unicode.utf8ValidateSlice(pending_writer.buffered()));
     try std.testing.expect(std.mem.indexOf(u8, pending_writer.buffered(), &.{0xa9}) == null);
@@ -20484,6 +20487,7 @@ test "permission UI re-encoding remains inside its concurrent snapshot allowance
         std.math.maxInt(u64),
         std.math.maxInt(u64),
         request,
+        false,
     );
     try std.testing.expect(writer.buffered().len <= allowance);
 }
@@ -20494,7 +20498,7 @@ test "Product view permission presentation preserves deferred string positions a
     const request = testPermissionRequest("Bash", "{\"command\":\"echo \\\"中文\\\" \\u0053ECRET-KEY\",\"description\":\"查看输出\"}");
     var expected_storage: [8192]u8 = undefined;
     var expected = std.Io.Writer.fixed(&expected_storage);
-    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request);
+    try task_test_view.writePendingUi(&expected, control.liveViewText().task(), 1, 1, 1, request, false);
     for (1..18) |chunk_size| {
         var plan: view_plan.Plan = .{ .id = 1 };
         defer plan.clear(std.testing.allocator);
@@ -20504,7 +20508,7 @@ test "Product view permission presentation preserves deferred string positions a
             .allocator = std.testing.allocator,
             .source = .{ .frozen = .{ .plan = &plan, .credentials = &.{"SECRET-KEY"}, .max_bytes = 96 * 1024 } },
         };
-        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, text.task(), 1, 1, 1, request, false);
         try plan.seal(std.testing.allocator, 96 * 1024, writer.buffered());
         @memset(&skeleton, 0);
         var output: [8192]u8 = undefined;
@@ -20539,7 +20543,7 @@ test "permission presentation keeps large file targets readable and bounds a leg
         const storage = try std.testing.allocator.alloc(u8, allowance);
         defer std.testing.allocator.free(storage);
         var writer = std.Io.Writer.fixed(storage);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         try std.testing.expect(writer.end <= allowance);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
@@ -20560,7 +20564,7 @@ test "permission oversized presentation still hides an escaped credential in raw
     defer std.testing.allocator.free(arguments);
     var storage: [32 * 1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments));
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, testPermissionRequest("Bash", arguments), false);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("presentation").? == .null);
@@ -20582,7 +20586,7 @@ test "permission pending presentation stays bound to built-in arguments and hide
         if (case == 3) request.tool.namespace = .mcp;
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, false);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
         defer parsed.deinit();
         const value = parsed.value.object;
@@ -20641,6 +20645,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         with_candidate,
+        false,
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
@@ -20679,7 +20684,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request);
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, false);
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -20687,7 +20692,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/SECRET-KEY/output.txt";
     var private_storage: [4096]u8 = undefined;
     var private_writer = std.Io.Writer.fixed(&private_storage);
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request);
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, false);
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -20705,6 +20710,7 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         once_only,
+        false,
     );
     const once_json = once_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
@@ -23100,6 +23106,7 @@ test "known Host credentials are removed from assistant, tool, and UI projection
         7,
         1,
         request,
+        false,
     );
 
     var snapshot_storage: [96 * 1024]u8 = undefined;

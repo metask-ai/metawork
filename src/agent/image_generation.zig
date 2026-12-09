@@ -44,6 +44,7 @@ pub const Failure = enum {
     invalid_arguments,
     capacity,
     cancelled,
+    not_sent,
     outcome_unknown,
     provider_rejected,
     invalid_response,
@@ -308,15 +309,17 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         allocator.free(buffer);
     }
     if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
-    call.sent = true;
-    const response = network.perform(.{
+    const result = network.performWithEvidence(.{
         .url = binding.endpoint,
         .headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = bearer, .sensitive = true } },
         .body = request,
         // DNS, TCP and TLS share at most 15 s of the call budget.
         .connect_timeout_ms = @min(limits.timeout_ms, 15_000),
+        .idle_timeout_ms = limits.timeout_ms,
         .source = binding.source,
-    }, &call.cancellation, buffer) catch return .{ .failed = .outcome_unknown };
+    }, &call.cancellation, buffer);
+    call.sent = result.evidence.send == .may_have_been_sent;
+    const response = result.outcome catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
     if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
     if (response.status < 200 or response.status >= 300) return .{ .failed = .provider_rejected };
     const decoded = decode(allocator, response.body, limits) catch |err| return .{ .failed = if (call.cancellation.isRequested()) .outcome_unknown else switch (err) {
