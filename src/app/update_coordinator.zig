@@ -711,7 +711,9 @@ const TestHost = struct {
     installer_body: []const u8 = "installer",
     launched: usize = 0,
     launch_fails: bool = false,
-    last_launch: [512]u8 = undefined,
+    /// Below a test's temporary directory, so as long as the checkout path
+    /// makes it.
+    last_launch: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_launch_len: usize = 0,
 
     fn init() !TestHost {
