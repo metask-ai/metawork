@@ -201,15 +201,18 @@ comptime {
     }
 }
 
-pub const HttpOutcome = union(enum) {
-    response: struct {
-        status: u16,
-        body: []const u8,
-        /// A streamed response, read whole by the Host, for the Run's
-        /// receiver to read once the request is over.
-        stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+pub const HttpOutcome = struct {
+    evidence: contract.http_transport.Evidence,
+    outcome: union(enum) {
+        response: struct {
+            status: u16,
+            body: []const u8,
+            /// A streamed response, read whole by the Host, for the Run's
+            /// receiver to read once the request is over.
+            stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+        },
+        failure: HttpFailure,
     },
-    failure: HttpFailure,
 };
 
 /// That a Run may ask the Host to install an MCP server, for this Task. The

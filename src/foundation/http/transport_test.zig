@@ -72,7 +72,7 @@ test "HTTP fixed execution closes controls and consumes a real response" {
 }
 
 const Faults = struct {
-    const Mode = enum { first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, stalled_single };
+    const Mode = enum { first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, tls_then_stall, stalled_single };
     var original: Io = undefined;
     var mode: Mode = .first_v4;
     var active: std.atomic.Value(usize) = .init(0);
@@ -154,11 +154,11 @@ const Faults = struct {
             queue.putOne(original, .{ .address = only }) catch return error.Canceled;
             return;
         }
-        if (mode == .tls_then_refused) {
-            // The TLS peer first, then an address that refuses TCP.
+        if (mode == .tls_then_refused or mode == .tls_then_stall) {
+            // One TLS peer, then a TCP refusal or stall.
             queue.putOne(original, .{ .address = .{ .ip4 = .loopback(options.port) } }) catch return error.Canceled;
             var refusing: Io.net.IpAddress = .{ .ip4 = .loopback(options.port) };
-            refusing.ip4.bytes[3] = 4;
+            refusing.ip4.bytes[3] = if (mode == .tls_then_refused) 4 else 2;
             queue.putOne(original, .{ .address = refusing }) catch return error.Canceled;
             return;
         }
@@ -305,6 +305,7 @@ test "HTTP cancellation closes send admission before a late connection returns" 
 const TlsReject = struct {
     listener: *Io.net.Server,
     delay: Io.Duration,
+    hold_handshake: bool = false,
     failure: ?anyerror = null,
 
     fn run(self: *@This()) void {
@@ -322,6 +323,10 @@ const TlsReject = struct {
         var record_header: [5]u8 = undefined;
         try reader.interface.readSliceAll(&record_header);
         try reader.interface.discardAll(std.mem.readInt(u16, record_header[3..5], .big));
+        if (self.hold_handshake) {
+            _ = reader.interface.discardRemaining() catch {};
+            return;
+        }
         try Io.sleep(std.testing.io, self.delay, .awake);
         try writer.interface.writeAll(&.{ 21, 3, 3, 0, 2, 2, 40 });
         try writer.interface.flush();
@@ -414,29 +419,57 @@ test "HTTP slow TLS rejection on the only address stays a TLS failure" {
     try std.testing.expect(elapsed >= 3500);
 }
 
-test "HTTP TLS failure is not replaced by later connection failures or idle lanes" {
-    var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
-    defer threaded.deinit();
-    var vtable: Io.VTable = undefined;
-    const io = faultIo(&threaded, &vtable, .tls_then_refused);
+test "HTTP established TCP with a stalled TLS handshake reports tls and not_sent" {
     var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, io);
-    engine.lookup = Faults.lookup;
+    engine.init(std.testing.allocator, std.testing.io);
     defer engine.deinit();
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
-    var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
-    const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
-    const url = try std.fmt.allocPrint(std.testing.allocator, "https://fixture.test:{d}/post", .{listener.socket.address.getPort()});
-    defer std.testing.allocator.free(url);
+    var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0), .hold_handshake = true };
+    var serving = try std.testing.io.concurrent(TlsReject.run, .{&server});
+    defer serving.cancel(std.testing.io);
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "https://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
     var output: [8]u8 = undefined;
-    const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
-    thread.join();
+    var source: Io.Event = .unset;
+    const result = engine.run(.{ .consumer = .completion, .isolation = .public, .cancellation = .event(&source), .budget = .{ .connect = .fromSeconds(2) } }, fetch, .{ url, "body", &output });
+    try std.testing.expectEqual(error.TlsFailed, result.outcome.failed);
+    serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-    try std.testing.expectError(error.TlsFailed, result.outcome.completed);
-    try std.testing.expectEqual(@as(usize, 2), Faults.attempts.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
+    try std.testing.expectEqual(contract.Phase.tls, result.diagnostic.?.phase);
+    try std.testing.expectEqual(contract.Send.not_sent, result.send);
+}
+
+test "HTTP TLS failure is not replaced by later connection failures or idle lanes" {
+    for ([_]Faults.Mode{ .tls_then_refused, .tls_then_stall }) |mode| {
+        var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
+        defer threaded.deinit();
+        var vtable: Io.VTable = undefined;
+        const io = faultIo(&threaded, &vtable, mode);
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, io);
+        engine.lookup = Faults.lookup;
+        defer engine.deinit();
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(std.testing.io, .{});
+        defer listener.deinit(std.testing.io);
+        var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
+        const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
+        const url = try std.fmt.allocPrint(std.testing.allocator, "https://fixture.test:{d}/post", .{listener.socket.address.getPort()});
+        defer std.testing.allocator.free(url);
+        var output: [8]u8 = undefined;
+        const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake }) } }, fetch, .{ url, "body", &output });
+        thread.join();
+        try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+        if (mode == .tls_then_stall) {
+            try std.testing.expectEqual(error.TlsFailed, result.outcome.failed);
+        } else try std.testing.expectError(error.TlsFailed, result.outcome.completed);
+        try std.testing.expectEqual(contract.Phase.tls, result.diagnostic.?.phase);
+        try std.testing.expectEqual(contract.Send.not_sent, result.send);
+        try std.testing.expectEqual(@as(usize, 2), Faults.attempts.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
+    }
 }
 
 test "HTTP starts later addresses 250 ms apart and caps only attempts with addresses behind them" {
@@ -699,6 +732,7 @@ const Pool = struct {
         keep_alive: ?[]const u8 = null,
         /// Every response body.
         body: []const u8 = "{}",
+        first_response_head: ?[]const u8 = null,
     };
 
     fn respondAlways(_: usize, _: usize) Action {
@@ -785,6 +819,11 @@ const Pool = struct {
                     return;
                 },
             }
+            if (served == 0) if (self.options.first_response_head) |head| {
+                writer.interface.writeAll(head) catch return;
+                writer.interface.flush() catch return;
+                continue;
+            };
             const keep_alive: []const std.http.Header = if (self.options.keep_alive) |value| &.{.{ .name = "Keep-Alive", .value = value }} else &.{};
             request.respond(self.options.body, .{ .keep_alive = true, .extra_headers = keep_alive }) catch return;
             if (index == 0 and self.options.close_first) return;
@@ -814,6 +853,37 @@ fn runScoped(engine: *http.Engine, url: []const u8, scope: []const u8) !bool {
     const result = engine.run(.{ .consumer = .mcp, .isolation = .of(.mcp_server, scope), .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, plainGet, .{ url, &output });
     try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
     return result.reused;
+}
+
+test "HEAD, 204 and 304 finish at the head and reuse the same socket" {
+    const Empty = struct {
+        fn read(operation: *http.Operation, url: []const u8, method: std.http.Method) http.Error!usize {
+            var request = try operation.open(method, std.Uri.parse(url) catch return error.InvalidRequest, .{});
+            defer request.deinit();
+            try request.send(null);
+            var response = try request.receiveHead();
+            var output: [1]u8 = undefined;
+            return (try request.readAll(&response, &output)).len;
+        }
+    };
+    for ([_][]const u8{ "200 OK", "204 No Content", "304 Not Modified" }, 0..) |status, index| {
+        var head_buffer: [128]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buffer, "HTTP/1.1 {s}\r\nContent-Length: 98\r\nContent-Encoding: gzip\r\n\r\n", .{status});
+        const pool = try Pool.create(.{ .connections = 1, .first_response_head = head });
+        defer pool.destroy();
+        var engine: http.Engine = undefined;
+        engine.init(std.testing.allocator, std.testing.io);
+        defer engine.deinit();
+        var url_buffer: [64]u8 = undefined;
+        const url = pool.url(&url_buffer);
+        const result = engine.run(laneControl(&engine, false), Empty.read, .{ url, @as(std.http.Method, if (index == 0) .HEAD else .GET) });
+        try std.testing.expectEqual(@as(usize, 0), try result.outcome.completed);
+        var output: [8]u8 = undefined;
+        const next = engine.run(laneControl(&engine, false), plainGet, .{ url, &output });
+        try std.testing.expect(next.reused);
+        try std.testing.expectEqual(@as(usize, 2), (try next.outcome.completed).length);
+        try std.testing.expectEqual(@as(usize, 1), pool.accepted.load(.acquire));
+    }
 }
 
 test "HTTP alternating scopes keep their own pooled connections" {
@@ -1653,7 +1723,7 @@ fn runStreamed(engine: *http.Engine, url: []const u8, sink: *CountingSink, cance
 }
 
 test "HTTP streams a body into its reader's sink, which may refuse the rest" {
-    const body = "0123456789abcdef" ** 512;
+    const body = "0123456789abcdef" ** 8192;
     const pool = try Pool.create(.{ .connections = 1, .body = body });
     defer pool.destroy();
     var engine: http.Engine = undefined;
@@ -1813,6 +1883,38 @@ test "HTTP a body its connection cuts short is a failed read; one without framin
     const framed = try OneAnswer.ask(gzipped, &.{ first, "0\r\n\r\n" }, false);
     try std.testing.expectEqual(@as(?http.Error, null), framed.failure);
     try std.testing.expectEqual(text.len, framed.length);
+    const cut_gzip = try OneAnswer.ask(gzipped, &.{first}, false);
+    try std.testing.expectEqual(@as(?http.Error, error.ReadFailed), cut_gzip.failure);
+}
+
+test "HTTP enforces the 64 KiB whole-head limit including the terminator" {
+    const prefix = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Padding: ";
+    const head = try std.testing.allocator.alloc(u8, 64 * 1024 + 1);
+    defer std.testing.allocator.free(head);
+    for (0..2) |extra| {
+        const n = 64 * 1024 + extra;
+        @memcpy(head[0..prefix.len], prefix);
+        @memset(head[prefix.len .. n - 4], 'p');
+        @memcpy(head[n - 4 .. n], "\r\n\r\n");
+        const answer = try OneAnswer.ask(head[0..n], &.{}, true);
+        try std.testing.expectEqual(@as(?http.Error, if (extra == 0) null else error.InvalidResponse), answer.failure);
+    }
+}
+
+test "HTTP distinguishes truncated chunk framing from malformed framing" {
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for ([_]bool{ false, true }) |whole| {
+        for ([_][]const u8{ "3\r\nabc\r\n", "3\r\nabc\r\n0\r\nX-Trailer: t\r\n" }) |short| {
+            const answer = try OneAnswer.ask(head, &.{short}, whole);
+            try std.testing.expectEqual(@as(?http.Error, error.ReadFailed), answer.failure);
+        }
+        const trailers = try OneAnswer.ask(head, &.{"3\r\nabc\r\n0\r\nX-Count: 3\r\n\r\n"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, null), trailers.failure);
+        const bad_trailer = try OneAnswer.ask(head, &.{"3\r\nabc\r\n0\r\nbad trailer\r\n\r\n"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, error.InvalidResponse), bad_trailer.failure);
+        const malformed = try OneAnswer.ask(head, &.{"3\r\nabcXX"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, error.InvalidResponse), malformed.failure);
+    }
 }
 
 fn stallAlways(_: usize, _: usize) Pool.Action {

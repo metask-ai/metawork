@@ -918,7 +918,7 @@ pub const DraftHttpObservation = struct {
     redirect: [max_redirect_bytes]u8 = @splat(0),
     redirect_len: usize = 0,
 
-    fn recordRedirect(self: *DraftHttpObservation, io: std.Io, endpoint: []const u8, response: *std.http.Client.Response) void {
+    fn recordRedirect(self: *DraftHttpObservation, io: std.Io, endpoint: []const u8, response: *http_execution.Response) void {
         var location: ?[]const u8 = null;
         var headers = response.head.iterateHeaders();
         while (headers.next()) |header_value| {
@@ -1824,7 +1824,7 @@ const HttpContext = struct {
         var response = request.receiveHead() catch |err| return mapHttpError(err);
         const status: u16 = @intFromEnum(response.head.status);
         self.observeHttpStatus(&response, status, &inspection, request_value.method == .post);
-        if (response.head.content_encoding != .identity) return error.InvalidResponse;
+        if (response.has_body and response.head.content_encoding != .identity) return error.InvalidResponse;
         const exchange: Exchange = .{ .operation = operation, .request = request_value, .bearer = bearer, .inspection = &inspection };
         try self.deliverResponse(operation, &response, status, sink, &inspection, &exchange);
         if (!sink.inspect_fn(sink.context, .{ .context = &inspection, .check_fn = Inspection.check }))
@@ -1871,7 +1871,7 @@ const HttpContext = struct {
         return request;
     }
 
-    fn observeHttpStatus(self: *HttpContext, response: *std.http.Client.Response, status: u16, inspection: *Inspection, observe_draft: bool) void {
+    fn observeHttpStatus(self: *HttpContext, response: *http_execution.Response, status: u16, inspection: *Inspection, observe_draft: bool) void {
         const probe = if (observe_draft) self.draft_http_observation else null;
         if (probe) |observation| {
             if (status >= 300) observation.response_status.store(status, .monotonic);
@@ -1945,7 +1945,7 @@ const HttpContext = struct {
         var request = try self.beginRequest(operation, request_value, exchange.bearer, &headers, exchange.inspection);
         defer request.deinit();
         var response = request.receiveHead() catch |err| return mapHttpError(err);
-        if (response.head.content_encoding != .identity) return error.InvalidResponse;
+        if (response.has_body and response.head.content_encoding != .identity) return error.InvalidResponse;
         const status: u16 = @intFromEnum(response.head.status);
         self.observeHttpStatus(&response, status, exchange.inspection, true);
         try self.deliverResponse(operation, &response, status, &post.response_sink, exchange.inspection, null);
@@ -1955,7 +1955,7 @@ const HttpContext = struct {
     fn deliverResponse(
         self: *HttpContext,
         operation: *http_execution.Operation,
-        response: *std.http.Client.Response,
+        response: *http_execution.Response,
         status: u16,
         sink: *const agent.McpHttpResponseSink,
         inspection: *Inspection,
@@ -1977,7 +1977,10 @@ const HttpContext = struct {
         if (sink.end_headers_fn(sink.context) == .stop) return;
         var transfer_buffer: [4096]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer_buffer);
-        const reader = response.reader(&transfer_buffer);
+        var body: http_execution.Body = undefined;
+        response.openBody(&body, &transfer_buffer) catch |err| return mapHttpError(err);
+        defer body.deinit();
+        const reader = &body.reader;
         while (true) {
             operation.check() catch |err| return mapHttpError(err);
             const chunk = reader.peekGreedy(1) catch |err| switch (err) {
@@ -1985,7 +1988,7 @@ const HttpContext = struct {
                     _ = sink.finish_fn(sink.context);
                     return;
                 },
-                else => return error.InvalidResponse,
+                error.ReadFailed => return mapHttpError(body.failure.?),
             };
             const fed = sink.feed_fn(sink.context, chunk);
             if (fed.consumed > chunk.len) return error.InvalidResponse;
@@ -3330,6 +3333,77 @@ test "MCP real process cancellation and deadline interrupt a blocked notificatio
         const write: agent.McpStdioWrite = .{ .fragments = &.{payload}, .timeout_ms = if (cancel) 5000 else 100, .cancellation = if (cancel) .{ .is_cancelled_fn = Probe.cancelled } else .{} };
         try std.testing.expectEqual(@as(?agent.McpStdioPortFailure, if (cancel) .cancelled else .timeout), StdioContext.notify(&context, connection, write));
         try std.testing.expect(connection.dead.load(.acquire));
+    }
+}
+
+test "MCP reports incomplete HTTP JSON and a reset while reading as network failures" {
+    const Io = std.Io;
+    const Server = struct {
+        fn resetAtEof(ctx: ?*anyopaque, fd: Io.net.Socket.Handle, buffers: [][]u8) Io.net.Stream.Reader.Error!usize {
+            const n = try std.testing.io.vtable.netRead(ctx, fd, buffers);
+            return if (n == 0) error.ConnectionResetByPeer else n;
+        }
+        fn serve(listener: *Io.net.Server, head: []const u8, body: []const u8) !void {
+            const io = std.testing.io;
+            var stream = try listener.accept(io);
+            defer stream.close(io);
+            var reads: [4096]u8 = undefined;
+            var writes: [1024]u8 = undefined;
+            var reader = stream.reader(io, &reads);
+            var writer = stream.writer(io, &writes);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            _ = try request.readerExpectNone(&.{}).discardRemaining();
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{s}\r\n{s}", .{ head, body });
+            try writer.interface.flush();
+        }
+    };
+    const json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    for ([_]enum { short, chunk, reset, clean }{ .short, .chunk, .reset, .clean }) |kind| {
+        const allocator = std.testing.allocator;
+        var vtable = std.testing.io.vtable.*;
+        if (kind == .reset) vtable.netRead = Server.resetAtEof;
+        const io: Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
+        var engine: http_execution.Engine = undefined;
+        engine.init(allocator, io);
+        defer engine.deinit();
+        var context: HttpContext = .{ .http_engine = &engine, .isolation = .public, .allocator = allocator, .io = io, .arena = .init(allocator), .url = url, .custom_headers = &.{}, .secret_values = &.{}, .backend = undefined };
+        defer context.arena.deinit();
+        context.backend = try agent.McpHttpBackend.init(.{ .io = io, .allocator = allocator, .endpoint = context.endpoint() });
+        defer context.backend.deinit() catch unreachable;
+        const transport = context.backend.transport();
+        const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5000)) {
+            .connection => |value| value,
+            else => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(connection);
+        const head: []const u8 = switch (kind) {
+            .short => "Content-Length: 500\r\n",
+            .chunk => "Transfer-Encoding: chunked\r\n",
+            .reset, .clean => "Connection: close\r\n",
+        };
+        var chunk: [128]u8 = undefined;
+        const body = if (kind == .chunk) try std.fmt.bufPrint(&chunk, "{x}\r\n{s}\r\n", .{ json.len, json }) else json;
+        var peer = try io.concurrent(Server.serve, .{ &listener, head, body });
+        defer _ = peer.cancel(io) catch {};
+        const result = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", 5000, .{});
+        try peer.await(io);
+        switch (result) {
+            .failure => |failure| {
+                try std.testing.expect(kind != .clean);
+                try std.testing.expectEqual(agent.McpTransportFailure.network, failure);
+            },
+            .response => |response| {
+                defer allocator.free(response.body);
+                try std.testing.expect(kind == .clean);
+                try std.testing.expectEqualStrings(json, response.body);
+            },
+        }
     }
 }
 
