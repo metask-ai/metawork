@@ -2076,10 +2076,8 @@ export const enUS = {
     "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
   "approval.previous_policy":
     "This request uses the rules in effect before the mode changed.",
-  "permission.change.verifying":
-    "Accepted. The mode will be checked when the run ends.",
   "permission.change.live_help":
-    "The current run continues. The next permission decision in the main run uses this mode.",
+    "Takes effect right away. Operations already in progress continue.",
   "permission.change.pending": "Changing approval mode…",
   "permission.change.recovering":
     "The change did not complete. Restoring the original conversation…",

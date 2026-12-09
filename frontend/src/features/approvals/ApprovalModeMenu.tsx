@@ -69,7 +69,6 @@ export function ApprovalModeMenu({
 }) {
   const { t } = useI18n();
   const change = task.approvalChange;
-  const verifying = task.approvalResult?.outcome === "verifying";
   const busy = Boolean(change || request);
   const syncRequired =
     request?.phase === "sync_required" || change?.state === "outcome_unknown";
@@ -108,7 +107,7 @@ export function ApprovalModeMenu({
         contentClassName="permission-profile-menu task-approval-menu"
         onValueChange={(mode) => onSelect(mode as ApprovalMode)}
       />
-      {(busy || failed || verifying) && (
+      {(busy || failed) && (
         <span
           className="task-approval-feedback"
           role="status"
@@ -122,9 +121,7 @@ export function ApprovalModeMenu({
                 ? t("permission.change.pending")
                 : failed
                   ? t(`permission.change.failure.${failed.reason}`)
-                  : verifying
-                    ? t("permission.change.verifying")
-                    : null}
+                  : null}
           {syncRequired && (
             <Button
               type="button"

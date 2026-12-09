@@ -1830,9 +1830,7 @@ export const zhCN: Record<MessageId, string> = {
   "permission.task.full_access.help":
     "此会话采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
   "approval.previous_policy": "这项请求按切换前的规则处理。",
-  "permission.change.verifying": "已受理，运行结束后核对。",
-  "permission.change.live_help":
-    "当前运行将继续。主任务从下一次权限决定起使用新模式。",
+  "permission.change.live_help": "立即生效，正在进行的操作会继续完成。",
   "permission.change.pending": "正在切换审批模式…",
   "permission.change.recovering": "切换未完成，正在恢复原会话…",
   "permission.change.sync_required": "暂时无法确认切换结果，请刷新状态。",
