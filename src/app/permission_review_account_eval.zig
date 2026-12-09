@@ -177,7 +177,7 @@ const Host = struct {
         try trace.init(self.init.io);
         defer trace.deinit();
         var engine: @import("metawork_http_transport").Engine = undefined;
-        engine.init(self.init.gpa, trace.io());
+        trace.initEngine(&engine, self.init.gpa);
         defer engine.deinit();
         var backend = CompletionHttp{ .http = &engine };
         const protocol = protocol_adapter.toAgent(input.target.protocol);

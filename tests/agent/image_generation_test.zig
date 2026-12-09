@@ -762,12 +762,12 @@ test "GenerateImage per-Run input freezes borrowed data and effects and never in
             _ = self.calls.fetchAdd(1, .monotonic);
             // Test effect only: assert the frozen HTTPS policy target, then
             // route synthetic credentials to the one local fixture listener.
-            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, buffer);
+            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, buffer);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const network = self.network.transport();
-            network.signal_cancellation_fn.?(network.context, cancellation);
+            if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
         }
     };
     var h: Harness = undefined;
@@ -1204,12 +1204,12 @@ const image_product = struct {
             _ = self.image_calls.fetchAdd(1, .monotonic);
             // This test effect is the only target rewrite. No real credential
             // or formal service is used; production Models supplies the target.
-            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, output);
+            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, output);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const transport = self.network.transport();
-            transport.signal_cancellation_fn.?(transport.context, cancellation);
+            if (transport.signal_cancellation_fn) |signal_inner| signal_inner(transport.context, cancellation);
         }
         fn catalog(context: *anyopaque, request: catalog_transport.Request, output: []u8) catalog_transport.TransportError!catalog_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -2219,7 +2219,7 @@ const VideoGateway = struct {
     fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
         const self: *VideoGateway = @ptrCast(@alignCast(context.?));
         const network = self.harness.network.transport();
-        network.signal_cancellation_fn.?(network.context, cancellation);
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
     }
 
     fn credential(_: *anyopaque, buffer: []u8) ?usize {

@@ -507,6 +507,7 @@ fn generateAutomaticTitle(job: *RunJob) void {
         .messages = &messages,
         .max_output_tokens = 4096,
         .connect_timeout_ms = automatic_title_connect_timeout_ms,
+        .idle_timeout_ms = automatic_title_timeout_ms,
     }, &request_cancellation);
     watchdog.finished.store(true, .release);
     watchdog_thread.join();

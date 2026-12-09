@@ -113,7 +113,7 @@ pub const Completion = struct {
         }
         const response = self.transport.perform(
             // The codec never sees provider_id; only the transport uses it.
-            encoded.view(self.provider_id, request.connect_timeout_ms),
+            encoded.view(self.provider_id, request.connect_timeout_ms, request.idle_timeout_ms),
             cancellation,
             response_buffer,
         ) catch |failure| return .{ .failure = transportFailure(failure) };
@@ -158,7 +158,7 @@ fn validateConfig(binding: ModelBinding) InitError!void {
 
 fn validateRequest(request: Request) error{ InvalidRequest, ResourceLimit }!void {
     if (request.max_output_tokens == 0 or
-        request.connect_timeout_ms == 0 or request.connect_timeout_ms > types.max_connect_timeout_ms or
+        request.idle_timeout_ms == 0 or request.connect_timeout_ms == 0 or request.connect_timeout_ms > types.max_connect_timeout_ms or
         request.messages.len == 0 or request.messages.len > types.max_messages or
         !std.unicode.utf8ValidateSlice(request.system))
         return error.InvalidRequest;
@@ -297,7 +297,7 @@ test "invalid config and request fail before Transport" {
     var cancellation = owner.newCancellation();
     try std.testing.expectEqual(
         Failure.invalid_request,
-        owner.complete(.{ .messages = &.{}, .max_output_tokens = 4096, .connect_timeout_ms = 1_000 }, &cancellation).failure,
+        owner.complete(.{ .messages = &.{}, .max_output_tokens = 4096, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000 }, &cancellation).failure,
     );
     try std.testing.expectEqual(
         Failure.invalid_request,
@@ -305,6 +305,7 @@ test "invalid config and request fail before Transport" {
             .messages = &.{.{ .role = .user, .text = "hello" }},
             .max_output_tokens = 0,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation).failure,
     );
     try std.testing.expectEqual(
@@ -313,6 +314,7 @@ test "invalid config and request fail before Transport" {
             .messages = &.{.{ .role = .user, .text = "hello" }},
             .max_output_tokens = max_output_tokens + 1,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation).failure,
     );
     for ([_]u32{ 0, types.max_connect_timeout_ms + 1 }) |connect_timeout_ms| try std.testing.expectEqual(
@@ -321,6 +323,7 @@ test "invalid config and request fail before Transport" {
             .messages = &.{.{ .role = .user, .text = "hello" }},
             .max_output_tokens = 1,
             .connect_timeout_ms = connect_timeout_ms,
+            .idle_timeout_ms = 1_000,
         }, &cancellation).failure,
     );
     try std.testing.expectEqual(@as(usize, 0), fake.perform_count);
@@ -380,6 +383,7 @@ test "explicit protocols complete through one non-streaming path" {
             }},
             .max_output_tokens = 4096,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation)) {
             .result => |value| value,
             .failure => return error.TestUnexpectedResult,
@@ -418,6 +422,7 @@ test "service instances share a protocol without sharing identity or sending it 
             .messages = &.{.{ .role = .user, .text = "hello" }},
             .max_output_tokens = 4096,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation)) {
             .result => |value| value,
             .failure => return error.TestUnexpectedResult,
@@ -448,6 +453,7 @@ test "cancellation and provider rejection are explicit outcomes" {
             .messages = &.{.{ .role = .user, .text = "hi" }},
             .max_output_tokens = 4096,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation).failure,
     );
     try std.testing.expectEqual(@as(usize, 0), fake.perform_count);
@@ -457,6 +463,7 @@ test "cancellation and provider rejection are explicit outcomes" {
         .messages = &.{.{ .role = .user, .text = "hi" }},
         .max_output_tokens = 4096,
         .connect_timeout_ms = 1_000,
+        .idle_timeout_ms = 1_000,
     }, &active);
     try std.testing.expectEqual(@as(u16, 429), rejected.failure.provider_rejected.status);
 }
@@ -490,6 +497,7 @@ test "transport resource failures preserve their typed Completion semantics" {
             .messages = &.{.{ .role = .user, .text = "hello" }},
             .max_output_tokens = 4096,
             .connect_timeout_ms = 1_000,
+            .idle_timeout_ms = 1_000,
         }, &cancellation);
         try std.testing.expectEqualDeep(case.expected, outcome.failure);
     }
@@ -523,7 +531,7 @@ test "Completion public surface is fully analyzed" {
 
 test "image requests encode the ordered parts in all four provider dialects" {
     const cfg = types.CodecConfig{ .credential = "fixture", .model = "m", .base_url = "https://example.test" };
-    const request = Request{ .messages = &.{.{ .role = .user, .parts = &.{ .{ .text = "Read this" }, .{ .image = .{ .format = .jpeg, .bytes = "\xff\xd8\xff" } } } }}, .max_output_tokens = 1024, .connect_timeout_ms = 1_000 };
+    const request = Request{ .messages = &.{.{ .role = .user, .parts = &.{ .{ .text = "Read this" }, .{ .image = .{ .format = .jpeg, .bytes = "\xff\xd8\xff" } } } }}, .max_output_tokens = 1024, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000 };
     inline for (.{ responses, openai, anthropic, gemini }, .{
         \\[{"type":"input_text","text":"Read this"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/"}]
         ,
@@ -551,7 +559,7 @@ test "Completion omits reasoning control by default and encodes disabling per pr
         const encoder, const prefix, const system_field, const messages, const disabled_field, const suffix = fixture;
         inline for (.{ false, true }) |with_system| {
             const body = prefix ++ (if (with_system) system_field else "") ++ messages;
-            var request: Request = .{ .system = if (with_system) "s" else "", .messages = &.{.{ .role = .user, .text = "hi" }}, .max_output_tokens = 8, .connect_timeout_ms = 1000 };
+            var request: Request = .{ .system = if (with_system) "s" else "", .messages = &.{.{ .role = .user, .text = "hi" }}, .max_output_tokens = 8, .connect_timeout_ms = 1000, .idle_timeout_ms = 1000 };
             var original = try encoder.encode(std.testing.allocator, cfg, request);
             defer original.deinit();
             try std.testing.expectEqualStrings(body ++ suffix, original.body);

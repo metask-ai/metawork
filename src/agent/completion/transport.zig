@@ -16,6 +16,7 @@ pub const HttpRequest = struct {
     /// Bound for DNS, TCP and TLS. The overall request is bounded by the
     /// caller's own cancellation, so every caller states this explicitly.
     connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
     /// The execution source (`provider_id`) that owns this request. It only
     /// isolates connection reuse and never enters the HTTP request.
     source: []const u8,
@@ -30,6 +31,7 @@ pub const ResponseStream = struct {
 
 pub const Cancellation = struct {
     state: std.atomic.Value(u32) = .init(0),
+    event: std.Io.Event = .unset,
     signal_context: ?*anyopaque = null,
     signal_fn: ?*const fn (?*anyopaque, *Cancellation) void = null,
 
@@ -42,6 +44,8 @@ pub const Cancellation = struct {
 
     pub fn request(self: *Cancellation) void {
         if (self.state.swap(1, .acq_rel) != 0) return;
+        // A diagnostic observer snapshots the pending call at cancellation.
+        defer self.event.set(std.Io.Threaded.global_single_threaded.io());
         if (self.signal_fn) |signal| signal(self.signal_context, self);
     }
 
@@ -50,9 +54,7 @@ pub const Cancellation = struct {
     }
 
     pub fn wait(self: *const Cancellation, io: std.Io) void {
-        while (!self.isRequested()) {
-            io.futexWait(u32, &self.state.raw, 0) catch return;
-        }
+        @constCast(&self.event).wait(io) catch return;
     }
 };
 
