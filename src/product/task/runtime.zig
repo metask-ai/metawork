@@ -977,6 +977,7 @@ pub const PreparedRun = struct {
                 false,
                 true,
                 null,
+                null,
                 false,
             );
             run_record.terminal_observed = true;

@@ -18,6 +18,8 @@ import {
   modelErrorCategories,
   runGuidances,
   runProviderReasons,
+  runEnvironmentFaultKinds,
+  type RunEnvironmentFault,
   accountAttemptActions,
   accountAttemptOutcomes,
   taskActionBlockers,
@@ -2845,6 +2847,40 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
   return result;
 }
 
+const maxEnvironmentFaultTextBytes = 64;
+
+function decodeEnvironmentFault(
+  value: unknown,
+  path: string,
+): RunEnvironmentFault | null {
+  if (value === null) return null;
+  const item = object(value, path, [
+    "kind",
+    "connectorNamespace",
+    "tool",
+    "code",
+  ]);
+  const text = (name: string, required: boolean) => {
+    const result = stringValue(item[name], `${path}.${name}`);
+    const bytes = new TextEncoder().encode(result).length;
+    if ((required && bytes === 0) || bytes > maxEnvironmentFaultTextBytes)
+      fail(`${path}.${name}`, "environment fault text exceeds its bounds");
+    return result;
+  };
+  const result: RunEnvironmentFault = {
+    kind: enumValue(item.kind, `${path}.kind`, runEnvironmentFaultKinds),
+    connectorNamespace:
+      item.connectorNamespace === null
+        ? null
+        : text("connectorNamespace", true),
+    tool: text("tool", true),
+    code: text("code", false),
+  };
+  if ((result.kind === "connector") !== (result.connectorNamespace !== null))
+    fail(path, "only a connector fault names a connector");
+  return result;
+}
+
 function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
   return value === null
     ? null
@@ -2854,6 +2890,7 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "cause",
           "diagnosticDisposition",
           "modelError",
+          "environmentFault",
           "recordingIncomplete",
           "feedback",
         ]);
@@ -2917,8 +2954,28 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             terminalItem.modelError,
             `${path}.modelError`,
           ),
+          environmentFault: decodeEnvironmentFault(
+            terminalItem.environmentFault,
+            `${path}.environmentFault`,
+          ),
         };
         const { guidance, reason } = result.feedback;
+        if (
+          result.environmentFault !== null &&
+          (result.outcome !== "failed" ||
+            result.cause !== "environment_unavailable")
+        )
+          fail(
+            `${path}.environmentFault`,
+            "an environment fault belongs to the environment breaker",
+          );
+        if (
+          (guidance === "review_connector") !==
+            (result.environmentFault?.kind === "connector") ||
+          (guidance === "review_workspace") !==
+            (result.environmentFault?.kind === "working_directory")
+        )
+          fail(feedbackPath, "environment guidance must match its fault");
         const conversationLimit =
           (result.cause === "conversation_too_large" &&
             (result.outcome === "failed" || result.outcome === "stopped")) ||

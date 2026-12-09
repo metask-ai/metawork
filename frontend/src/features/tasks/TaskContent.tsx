@@ -53,6 +53,7 @@ import type {
   MessageIdentity,
   PendingUi,
   RunInputView,
+  RunEnvironmentFault,
   RunManifest,
   RunOutcome,
   RunView,
@@ -260,10 +261,44 @@ function terminalMessage(
       return "run.terminal.partial_failed";
   }
 }
-function terminalNoticeLabel(run: RunView, t: I18nValue["t"]): string {
+/** The connector a Run's environment fault names: its display name when the
+ * Connectors page still knows its namespace, else the namespace itself. */
+function faultConnectorName(
+  fault: RunEnvironmentFault,
+  connectorName: ((namespace: string) => string | null) | undefined,
+): string {
+  const namespace = fault.connectorNamespace ?? fault.tool;
+  return connectorName?.(namespace) ?? namespace;
+}
+function environmentFaultLabel(
+  fault: RunEnvironmentFault,
+  t: I18nValue["t"],
+  connectorName: ((namespace: string) => string | null) | undefined,
+): string {
+  switch (fault.kind) {
+    case "connector":
+      return t("run.environment_fault.connector", {
+        name: faultConnectorName(fault, connectorName),
+      });
+    case "working_directory":
+      return t("run.environment_fault.working_directory");
+    case "command_start":
+      return t("run.environment_fault.command_start");
+    case "other":
+      return t("run.environment_fault.other", {
+        tool: fault.tool,
+        code: fault.code,
+      });
+  }
+}
+function terminalNoticeLabel(
+  run: RunView,
+  t: I18nValue["t"],
+  connectorName?: (namespace: string) => string | null,
+): string {
   const terminal = run.terminal;
   if (!terminal) return "";
-  const { modelError, feedback } = terminal;
+  const { modelError, feedback, environmentFault } = terminal;
   const reason =
     terminal.cause === "provider_failure"
       ? t(
@@ -273,9 +308,11 @@ function terminalNoticeLabel(run: RunView, t: I18nValue["t"]): string {
               ? `run.model_error.category.${modelError.category}`
               : "run.provider_failure.title",
         )
-      : terminal.cause
-        ? t(`cause.${terminal.cause}`)
-        : null;
+      : terminal.cause === "environment_unavailable" && environmentFault
+        ? environmentFaultLabel(environmentFault, t, connectorName)
+        : terminal.cause
+          ? t(`cause.${terminal.cause}`)
+          : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
       ? t("run.terminal.partial_reason", { reason })
@@ -559,6 +596,10 @@ type TaskContentProps = {
     text: string,
   ) => Promise<boolean>;
   onOpenSettings?: (target: "account" | "models") => void;
+  /** Opens the Connectors page, for a Run a connector fault ended. */
+  onOpenConnectors?: () => void;
+  /** The display name of the connector with this MCP namespace, if known. */
+  connectorName?: (namespace: string) => string | null;
   /** Current Account recharge eligibility; never inherited from Run history. */
   recharge?: { available: boolean; busy: boolean; onOpen: () => void };
   loadFilePreview?: FilePreviewLoader;
@@ -631,6 +672,8 @@ export function TaskContent({
   onDiscardInputRetry: onDiscardInputRetryProp,
   onEditInput: onEditInputProp,
   onOpenSettings: onOpenSettingsProp,
+  onOpenConnectors: onOpenConnectorsProp,
+  connectorName: connectorNameProp,
   recharge,
   onPreviewFile: onPreviewFileProp,
   loadRunTools,
@@ -657,6 +700,8 @@ export function TaskContent({
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
+  const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
+  const connectorName = useEventCallback(connectorNameProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
@@ -1438,6 +1483,8 @@ export function TaskContent({
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
               onOpenSettings={onOpenSettings}
+              onOpenConnectors={onOpenConnectors}
+              connectorName={connectorName}
               onPreviewFile={onPreviewFile}
               onReviewFileChanges={onReviewFileChanges}
               loadFilePreview={loadFilePreview}
@@ -1503,6 +1550,8 @@ type RunExchangeProps = Pick<
   | "onRetryInput"
   | "onDiscardInputRetry"
   | "onOpenSettings"
+  | "onOpenConnectors"
+  | "connectorName"
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
@@ -1554,6 +1603,8 @@ const RunExchange = memo(function RunExchange({
   onRetryInput,
   onDiscardInputRetry,
   onOpenSettings,
+  onOpenConnectors,
+  connectorName,
   onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
@@ -1604,9 +1655,12 @@ const RunExchange = memo(function RunExchange({
       : guidance === "model_settings"
         ? "models"
         : null;
+  const connectorAction =
+    guidance === "review_connector" && onOpenConnectors !== undefined;
   const primarySettingsAction =
     Boolean(rechargeAction) ||
-    (settingsTarget !== null && onOpenSettings !== undefined);
+    (settingsTarget !== null && onOpenSettings !== undefined) ||
+    connectorAction;
   const canPrepareInput =
     isCurrent &&
     synchronized &&
@@ -1620,9 +1674,13 @@ const RunExchange = memo(function RunExchange({
     guidance !== "account_settings" &&
     guidance !== "model_settings" &&
     guidance !== "recharge"
-      ? t(`run.guidance.${guidance}`)
+      ? guidance === "review_connector" && terminal?.environmentFault
+        ? t("run.guidance.review_connector", {
+            name: faultConnectorName(terminal.environmentFault, connectorName),
+          })
+        : t(`run.guidance.${guidance}`)
       : undefined;
-  const summary = terminalNoticeLabel(run, t);
+  const summary = terminalNoticeLabel(run, t, connectorName);
   const responseCopyable = responseCopyEligible(run);
   const finishedTime = formatRunTimestamp(
     locale,
@@ -1844,6 +1902,15 @@ const RunExchange = memo(function RunExchange({
                     >
                       <Icon name="external-link" />
                       {t("settings.account_recharge")}
+                    </button>
+                  ) : connectorAction ? (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      data-primary="true"
+                      disabled={responseDisabled || !synchronized}
+                      onClick={onOpenConnectors}
+                    >
+                      {t("inbox.open_connectors")}
                     </button>
                   ) : settingsTarget && onOpenSettings ? (
                     <button

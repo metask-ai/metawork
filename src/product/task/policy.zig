@@ -362,7 +362,13 @@ pub fn classifyAgentTerminal(
     if (result.stop_reason) |reason| return switch (reason) {
         .end_turn => .{ .phase = .completed, .outcome = .completed, .cause = null },
         .max_turns => .{ .phase = .stopped, .outcome = .stopped, .cause = .max_turns },
-        .tool_loop => .{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure },
+        // AgentCore reports both its environment-fault breaker and other
+        // controlled breakers as `tool_loop`; only the former carries a
+        // tripped `environment_fault`. Core's terminal RunState is failed.
+        .tool_loop => if (environmentBreaker(result))
+            .{ .phase = .failed, .outcome = .failed, .cause = .environment_unavailable }
+        else
+            .{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure },
         .aborted => decisionForSignal(result.termination_signal),
         .tool_error => .{
             .phase = .failed,
@@ -393,6 +399,34 @@ pub fn classifyAgentTerminal(
     return contract_failure;
 }
 
+fn environmentBreaker(result: *const agent.TerminalResult) bool {
+    const fault = result.environment_fault orelse return false;
+    return fault.tripped();
+}
+
+pub const EnvironmentFaultKind = enum { connector, working_directory, command_start, other };
+
+pub const EnvironmentFaultSubject = struct {
+    kind: EnvironmentFaultKind,
+    /// For `connector`: the namespace in AgentCore's model-facing MCP alias.
+    connector_namespace: ?[]const u8 = null,
+};
+
+/// What a breaker fault is about, read only from the tool and code AgentCore
+/// reported. A model-facing MCP Tool alias is `mcp__<namespace>__` plus a
+/// digest (AGENTCORE_BINARY_ABI.md, MCP Permission rules), so the namespace is
+/// what precedes the alias's last `__`.
+pub fn environmentFaultSubject(fault: *const agent.EnvironmentFault) EnvironmentFaultSubject {
+    const tool = fault.toolName();
+    const prefix = "mcp__";
+    if (std.mem.startsWith(u8, tool, prefix)) if (std.mem.lastIndexOf(u8, tool, "__")) |separator|
+        if (separator > prefix.len) return .{ .kind = .connector, .connector_namespace = tool[prefix.len..separator] };
+    const code = fault.codeName();
+    if (std.mem.eql(u8, code, "working_dir_unavailable")) return .{ .kind = .working_directory };
+    if (std.mem.eql(u8, code, "spawn_failed")) return .{ .kind = .command_start };
+    return .{ .kind = .other };
+}
+
 fn effectiveTerminationSignal(result: *const agent.TerminalResult) ?agent.TerminationSignal {
     if (result.first_host_failure) |failure| return failure.asSignal();
     if (result.controlled_callback_close) |interruption|
@@ -416,6 +450,8 @@ pub const RunGuidance = enum {
     review_permissions,
     review_image_input,
     compact_conversation,
+    review_connector,
+    review_workspace,
 };
 
 /// First-party provider failure reason recognized from an exact gateway code.
@@ -443,6 +479,7 @@ pub fn runFeedback(
     outcome: task_state.RunOutcome,
     cause: ?task_state.RunCause,
     detail: ?*const task_state.RunModelError,
+    environment_fault: ?*const agent.EnvironmentFault,
 ) RunFeedback {
     const provider_reason: ?RunProviderReason = if (outcome == .failed and cause == .provider_failure)
         if (detail) |observed| providerReason(observed) else null
@@ -469,6 +506,11 @@ pub fn runFeedback(
             .conversation_too_large, .admission_budget_unknown => .compact_conversation,
             .tool_failure => .review_changes,
             .image_input_unsupported => .review_image_input,
+            .environment_unavailable => if (environment_fault) |fault| switch (environmentFaultSubject(fault).kind) {
+                .connector => .review_connector,
+                .working_directory => .review_workspace,
+                .command_start, .other => .prepare_retry,
+            } else .prepare_retry,
             else => .none,
         } else .none,
     };
@@ -532,13 +574,13 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
         .retry = .not_retryable,
         .attempts = 1,
     }) };
-    const recognized = runFeedback(.failed, .provider_failure, &detail);
+    const recognized = runFeedback(.failed, .provider_failure, &detail, null);
     try std.testing.expectEqual(@as(?RunProviderReason, .metask_insufficient_balance), recognized.reason);
     try std.testing.expectEqual(.recharge, recognized.guidance);
     try std.testing.expect(recognized.offer_input_preparation);
     // The code, not the category, carries the first-party meaning.
     detail.detail.category = .unknown;
-    try std.testing.expectEqual(.recharge, runFeedback(.failed, .provider_failure, &detail).guidance);
+    try std.testing.expectEqual(.recharge, runFeedback(.failed, .provider_failure, &detail, null).guidance);
     detail.detail.category = .payment_required;
 
     // Supplemental observations and other outcomes never surface the reason.
@@ -549,7 +591,7 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
         .{ .outcome = .interrupted, .cause = .app_shutdown },
         .{ .outcome = .failed, .cause = null },
     }) |case| {
-        const feedback = runFeedback(case.outcome, case.cause, &detail);
+        const feedback = runFeedback(case.outcome, case.cause, &detail, null);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         try std.testing.expect(feedback.guidance != .recharge);
     }
@@ -558,7 +600,7 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
     // for a payment failure.
     for ([_]?task_state.RunModelError.Source{ .custom_provider, null }) |source| {
         detail.source = source;
-        const feedback = runFeedback(.failed, .provider_failure, &detail);
+        const feedback = runFeedback(.failed, .provider_failure, &detail, null);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         try std.testing.expectEqual(.none, feedback.guidance);
     }
@@ -575,15 +617,15 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
             .retry = .not_retryable,
             .attempts = 1,
         }) };
-        const feedback = runFeedback(.failed, .provider_failure, &other);
+        const feedback = runFeedback(.failed, .provider_failure, &other, null);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         try std.testing.expectEqual(.account_settings, feedback.guidance);
         other.source = .custom_provider;
-        try std.testing.expectEqual(.none, runFeedback(.failed, .provider_failure, &other).guidance);
+        try std.testing.expectEqual(.none, runFeedback(.failed, .provider_failure, &other, null).guidance);
     }
 
     // No structured detail keeps the generic retry advice.
-    const absent = runFeedback(.failed, .provider_failure, null);
+    const absent = runFeedback(.failed, .provider_failure, null, null);
     try std.testing.expectEqual(@as(?RunProviderReason, null), absent.reason);
     try std.testing.expectEqual(.prepare_retry, absent.guidance);
 }
@@ -599,12 +641,12 @@ test "a suspended Metask account is told apart from a refused login" {
         .retry = .not_retryable,
         .attempts = 1,
     }) };
-    const suspended = runFeedback(.failed, .provider_failure, &detail);
+    const suspended = runFeedback(.failed, .provider_failure, &detail, null);
     try std.testing.expectEqual(@as(?RunProviderReason, .metask_account_suspended), suspended.reason);
     // Signing in again or changing settings would not help.
     try std.testing.expectEqual(.none, suspended.guidance);
     detail.source = .custom_provider;
-    try std.testing.expectEqual(@as(?RunProviderReason, null), runFeedback(.failed, .provider_failure, &detail).reason);
+    try std.testing.expectEqual(@as(?RunProviderReason, null), runFeedback(.failed, .provider_failure, &detail, null).reason);
 }
 
 test "settings advice names a page only when that page alone can fix the provider failure" {
@@ -636,7 +678,7 @@ test "settings advice names a page only when that page alone can fix the provide
             .{ .source = null, .guidance = .none },
         }) |cell| {
             detail.source = cell.source;
-            const feedback = runFeedback(.failed, .provider_failure, &detail);
+            const feedback = runFeedback(.failed, .provider_failure, &detail, null);
             try std.testing.expectEqual(cell.guidance, feedback.guidance);
             try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
             try std.testing.expect(feedback.offer_input_preparation);
@@ -652,10 +694,10 @@ test "model recovery advice respects the primary cause without granting replay a
         .retry = .retryable,
         .attempts = 1,
     }) };
-    try std.testing.expectEqual(.none, runFeedback(.dependency_contract_failure, .dependency_contract_failure, &detail).guidance);
-    try std.testing.expectEqual(.none, runFeedback(.failed, .event_pipeline_failure, &detail).guidance);
+    try std.testing.expectEqual(.none, runFeedback(.dependency_contract_failure, .dependency_contract_failure, &detail, null).guidance);
+    try std.testing.expectEqual(.none, runFeedback(.failed, .event_pipeline_failure, &detail, null).guidance);
     detail.detail.category = .context_window;
-    try std.testing.expectEqual(.review_context, runFeedback(.failed, .provider_failure, &detail).guidance);
+    try std.testing.expectEqual(.review_context, runFeedback(.failed, .provider_failure, &detail, null).guidance);
     for ([_]struct { category: agent.ModelError.Category, guidance: RunGuidance }{
         .{ .category = .output_limit, .guidance = .revise_instruction },
         .{ .category = .rate_limited, .guidance = .wait },
@@ -667,7 +709,7 @@ test "model recovery advice respects the primary cause without granting replay a
         .{ .category = .unknown, .guidance = .prepare_retry },
     }) |case| {
         detail.detail.category = case.category;
-        const feedback = runFeedback(.failed, .provider_failure, &detail);
+        const feedback = runFeedback(.failed, .provider_failure, &detail, null);
         try std.testing.expectEqual(case.guidance, feedback.guidance);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         try std.testing.expect(feedback.offer_input_preparation);
@@ -687,7 +729,7 @@ test "an unclassified provider failure asks for a retry instead of a settings ch
     // misconfigured, whichever provider the Run was served by.
     for ([_]?task_state.RunModelError.Source{ .metask, .custom_provider, null }) |source| {
         detail.source = source;
-        const feedback = runFeedback(.failed, .provider_failure, &detail);
+        const feedback = runFeedback(.failed, .provider_failure, &detail, null);
         try std.testing.expectEqual(.prepare_retry, feedback.guidance);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
         // The retry advice arrives with the input preparation that serves it.
@@ -1153,6 +1195,34 @@ pub fn foldTerminalDisposition(
     }
 }
 
+test "a breaker fault names its subject only from AgentCore's tool and code" {
+    const Case = struct { tool: []const u8, code: []const u8, kind: EnvironmentFaultKind, namespace: ?[]const u8, guidance: RunGuidance };
+    for ([_]Case{
+        .{ .tool = "Bash", .code = "working_dir_unavailable", .kind = .working_directory, .namespace = null, .guidance = .review_workspace },
+        .{ .tool = "Bash", .code = "spawn_failed", .kind = .command_start, .namespace = null, .guidance = .prepare_retry },
+        .{ .tool = "mcp__metateam__a3a93d9e801b144047ef6e3d9778488c", .code = "instance_unavailable", .kind = .connector, .namespace = "metateam", .guidance = .review_connector },
+        // The digest never holds `__`; a namespace may.
+        .{ .tool = "mcp__team__docs__0123456789abcdef", .code = "other", .kind = .connector, .namespace = "team__docs", .guidance = .review_connector },
+        // A connector is named by the tool, whatever the code.
+        .{ .tool = "mcp__files__0123456789abcdef", .code = "working_dir_unavailable", .kind = .connector, .namespace = "files", .guidance = .review_connector },
+        .{ .tool = "mcp____0123", .code = "other", .kind = .other, .namespace = null, .guidance = .prepare_retry },
+        .{ .tool = "mcp__nodigest", .code = "other", .kind = .other, .namespace = null, .guidance = .prepare_retry },
+        .{ .tool = "Read", .code = "io_error", .kind = .other, .namespace = null, .guidance = .prepare_retry },
+    }) |case| {
+        const fault = agent.EnvironmentFault.init(case.tool, case.code, 3, 3);
+        const subject = environmentFaultSubject(&fault);
+        try std.testing.expectEqual(case.kind, subject.kind);
+        if (case.namespace) |namespace|
+            try std.testing.expectEqualStrings(namespace, subject.connector_namespace.?)
+        else
+            try std.testing.expectEqual(@as(?[]const u8, null), subject.connector_namespace);
+        const feedback = runFeedback(.failed, .environment_unavailable, null, &fault);
+        try std.testing.expectEqual(case.guidance, feedback.guidance);
+        try std.testing.expect(feedback.offer_input_preparation);
+    }
+    try std.testing.expectEqual(RunGuidance.prepare_retry, runFeedback(.failed, .environment_unavailable, null, null).guidance);
+}
+
 test "a compaction stopped to sign out keeps its own reason" {
     var compact: task_state.CompactRecord = undefined;
     compact.pending_interruption = .init(.account_logout);
@@ -1195,7 +1265,24 @@ test "Agent terminal facts map into Product Task outcomes" {
         TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure },
         classifyAgentTerminal(&terminal),
     );
+    // Only a tripped environment fault names the breaker: an earlier fault
+    // under the limit leaves `tool_loop` to another breaker.
+    terminal.environment_fault = .init("Bash", "working_dir_unavailable", 2, 3);
+    try std.testing.expectEqual(
+        TerminalDecision{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure },
+        classifyAgentTerminal(&terminal),
+    );
+    terminal.environment_fault = .init("Bash", "working_dir_unavailable", 3, 3);
+    try std.testing.expectEqual(
+        TerminalDecision{ .phase = .failed, .outcome = .failed, .cause = .environment_unavailable },
+        classifyAgentTerminal(&terminal),
+    );
     terminal.stop_reason = .end_turn;
+    try std.testing.expectEqual(
+        TerminalDecision{ .phase = .completed, .outcome = .completed, .cause = null },
+        classifyAgentTerminal(&terminal),
+    );
+    terminal.environment_fault = null;
 
     terminal.termination_signal = .permission_required;
     try std.testing.expectEqual(

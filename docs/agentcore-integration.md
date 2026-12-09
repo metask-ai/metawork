@@ -549,7 +549,7 @@ call ABI
 | `aborted`                     | `TerminalResult.termination_signal` 由 Product Control 映射为 cancelled / interrupted / failed |
 | `tool_error`                  | failed / Product cause `tool_failure`                                                          |
 | `api_error`                   | failed / Product cause `provider_failure`                                                      |
-| `tool_loop`                   | stopped / Product cause `tool_failure`                                                                        |
+| `tool_loop`                   | 带已达上限（`count >= limit`）的 `environment_fault`：failed / Product cause `environment_unavailable`，保留该 fault；否则 stopped / Product cause `tool_failure` |
 | `checkpoint_budget_exhausted` | stopped / conversation_too_large                                                                       |
 | `checkpoint_resource_limit`   | stopped / checkpoint_item_too_large                                                                       |
 | `budget`、`backgrounded`      | failed / dependency_contract_failure（Host 未设置 Run 预算，也未请求转入后台）                 |
