@@ -20,10 +20,11 @@ pub const AttachedHealth = enum {
     session_poisoned,
 };
 
-/// Immutable process-lifetime fact describing the MCP authority copied when
-/// this Task's Session was created. It is projected to Renderer, but is not
-/// persisted and never contains server, tool, or credential details.
-pub const McpAuthorityAtCreation = enum {
+/// Process-lifetime fact describing the MCP authority this Task's Session
+/// received when it was created or when its latest Run replaced it. It is
+/// projected to Renderer, but is not persisted and never contains server,
+/// tool, or credential details.
+pub const McpAuthority = enum {
     ready_with_selection,
     ready_without_selection,
     unavailable,
@@ -205,7 +206,13 @@ pub const State = struct {
     credential_failed_generation: u64 = 0,
     credential_renewal_deferred: bool = false,
     attachment: Attachment = .{ .detached = .cold_start },
-    mcp_authority_at_creation: McpAuthorityAtCreation = .unavailable,
+    /// Null until this process creates the Session or a Run replaces its
+    /// selection; a cold restore has no fact until its first Run.
+    mcp_authority: ?McpAuthority = null,
+    /// Digest of the MCP membership the Session holds. Null means unknown:
+    /// a restore yields the checkpoint's selection intersected with what the
+    /// host passed, so the next Run replaces it whatever the digest.
+    mcp_digest: ?[32]u8 = null,
     /// Main-thread projection retained across the old Session's close and a
     /// possible original restore. Workers receive only Agent-owned inputs.
     restore_catalog: ?catalog_snapshot.Snapshot = null,

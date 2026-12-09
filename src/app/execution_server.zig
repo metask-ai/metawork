@@ -713,18 +713,6 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 null;
             return reply(self, method, wire_selection);
         },
-        .prepare_mcp_restore_selection => {
-            const original = mcp_catalog.restoreSelectionFromWire(self.allocator, request.original) catch
-                self.fail(.resource_unavailable);
-            defer original.deinit();
-            const activation = mcp_catalog.activationFromWire(self.allocator, self.io, request.activation) catch
-                self.fail(.resource_unavailable);
-            defer activation.deinit();
-            const selection = runtime.prepareMcpRestoreSelection(original, activation, request.ceiling) catch |err|
-                return replyError(self, err);
-            defer selection.deinit();
-            return reply(self, method, mcp_catalog.selectionToWire(selection, arena) catch self.fail(.resource_unavailable));
-        },
         .apply_mcp_configuration => return applyMcp(self, request, arena),
         .query_skill_catalog => {
             var acquisition = runtime.querySkillCatalog(.{
@@ -908,7 +896,6 @@ fn answerSession(
                     (inputs.agent.borrowSkillRestoreInputs(skill) orelse self.fail(.resource_unavailable)).policy.granted_skill_ids
                 else
                     null,
-                .mcp = if (inputs.mcp) |value| mcp_catalog.restoreSelectionToWire(value) else null,
                 .permission_mode = inputs.permission_mode,
                 .shell_policy = inputs.shell_policy,
                 .permission_interaction = inputs.permission_interaction,
@@ -1025,7 +1012,6 @@ fn answerSession(
         .restore_admission,
         .activate_mcp,
         .create_mcp_admission_selection,
-        .prepare_mcp_restore_selection,
         .apply_mcp_configuration,
         .probe_mcp,
         .query_skill_catalog,

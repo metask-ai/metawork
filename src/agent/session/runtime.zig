@@ -818,8 +818,6 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
         }
 
-        const restore_selection = try self.captureMcpRestoreSelectionLocked(selection);
-        errdefer if (restore_selection) |saved| saved.deinit();
         session.lock();
         defer session.unlock();
         if (session.credential_updates_in_progress != 0) return error.SessionNotIdle;
@@ -852,48 +850,13 @@ pub const Runtime = struct {
             return error.SessionPoisoned;
         }
         return switch (status) {
-            .ok => {
-                if (session.mcp_restore_selection) |saved| saved.deinit();
-                session.mcp_restore_selection = restore_selection;
-            },
+            .ok => {},
             .busy => error.SessionNotIdle,
             .mcp_not_refreshed => error.McpNotRefreshed,
             .invalid_mcp_selection => error.InvalidMcpSelection,
             .checkpoint_budget_required => error.McpCheckpointBudgetRequired,
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,
-        };
-    }
-
-    /// The caller holds sessions_mutex and has validated this live selection.
-    fn captureMcpRestoreSelectionLocked(self: *Runtime, selection: ?*const McpSelection) (Error || std.mem.Allocator.Error)!?*root.McpRestoreSelection {
-        return if (selection) |value| mcp_catalog.captureRestoreSelection(self.allocator, self.mcp_owner_id, value, self.mcp_servers.expectedServers()) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return mapMcpCatalogError(err);
-        } else null;
-    }
-
-    /// The Host supplies its current admission ceiling. A ready Core
-    /// catalog alone does not prove that a connection or tool is still granted.
-    pub fn prepareMcpRestoreSelection(self: *Runtime, original: *const root.McpRestoreSelection, activation: *const McpActivation, ceiling: []const root.McpActivationTool) (Error || std.mem.Allocator.Error)!*McpSelection {
-        self.sessions_mutex.lockUncancelable(self.io);
-        defer self.sessions_mutex.unlock(self.io);
-        if (self.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
-        if (!self.acceptsMcpGeneration(activation.catalogGeneration())) return error.StaleMcpSelection;
-        // Runtime descriptors prove source identity; today's Product ceiling
-        // supplies grants. The initial descriptor's allowlist may predate a
-        // later explicit tool grant and is not a current permission record.
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const expected = try arena.allocator().dupe(mcp_catalog.ExpectedServer, self.mcp_servers.expectedServers());
-        for (expected) |*server| {
-            var allowed: std.ArrayList([]const u8) = .empty;
-            for (ceiling) |tool| if (std.mem.eql(u8, server.id, tool.server_id)) try allowed.append(arena.allocator(), tool.name);
-            server.allowed_tools = allowed.items;
-        }
-        return mcp_catalog.restoreSelectionForActivation(self.allocator, self.mcp_owner_id, original, activation, expected, ceiling) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return mapMcpCatalogError(err);
         };
     }
 
@@ -1003,8 +966,6 @@ pub const Runtime = struct {
             if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(selection)))
                 return error.StaleMcpSelection;
         }
-        const mcp_restore_selection = try self.captureMcpRestoreSelectionLocked(options.mcp_selection);
-        errdefer if (mcp_restore_selection) |saved| saved.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1047,7 +1008,6 @@ pub const Runtime = struct {
             .permission_interaction = options.permission_interaction,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
-            .mcp_restore_selection = mcp_restore_selection,
             .control_block = control_block,
             .next_run_id = options.operation_id_floor.last_run_id,
             .next_compact_id = options.operation_id_floor.last_compact_id,
@@ -1259,11 +1219,6 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
             }
         }
-        const mcp_restore_selection = self.captureMcpRestoreSelectionLocked(session_options.mcp_selection) catch |err| {
-            self.sessions_mutex.unlock(self.io);
-            return err;
-        };
-        defer if (!session_installed) if (mcp_restore_selection) |saved| saved.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1305,7 +1260,6 @@ pub const Runtime = struct {
             .permission_interaction = session_options.permission_interaction,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
-            .mcp_restore_selection = mcp_restore_selection,
             .control_block = control_block,
             .next_run_id = session_options.operation_id_floor.last_run_id,
             .next_compact_id = session_options.operation_id_floor.last_compact_id,

@@ -78,7 +78,7 @@ pub const Method = enum(u16) {
     run_request_termination = 32,
     activate_mcp = 33,
     create_mcp_admission_selection = 34,
-    prepare_mcp_restore_selection = 35,
+    // 35 named prepare_mcp_restore_selection until revision 9; never reuse.
     apply_mcp_configuration = 36,
     probe_mcp = 37,
     capture_restore_inputs = 38,
@@ -102,7 +102,6 @@ pub const Method = enum(u16) {
             .restore_admission,
             .activate_mcp,
             .create_mcp_admission_selection,
-            .prepare_mcp_restore_selection,
             .apply_mcp_configuration,
             .probe_mcp,
             .query_skill_catalog,
@@ -247,7 +246,6 @@ pub const McpActivationOutcome = union(enum) {
 /// already names.
 pub const RestoreInputs = struct {
     skill: ?[]const []const u8,
-    mcp: ?mcp_catalog.RestoreSelectionWire,
     permission_mode: control.PermissionMode,
     shell_policy: control.ShellPolicy,
     permission_interaction: surface.PermissionInteraction,
@@ -480,11 +478,6 @@ fn MethodRequest(comptime method: Method) type {
             activation: mcp_catalog.ActivationWire,
             allowlists: []const mcp_catalog.ServerAllowlist,
         },
-        .prepare_mcp_restore_selection => struct {
-            original: mcp_catalog.RestoreSelectionWire,
-            activation: mcp_catalog.ActivationWire,
-            ceiling: []const mcp_catalog.ActivationTool,
-        },
         .apply_mcp_configuration, .probe_mcp => McpMembership,
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
@@ -531,7 +524,6 @@ fn MethodResponse(comptime method: Method) type {
         .run_request_termination => control.TerminationRequestResult,
         .activate_mcp, .probe_mcp => McpActivationOutcome,
         .create_mcp_admission_selection => ?mcp_catalog.SelectionWire,
-        .prepare_mcp_restore_selection => mcp_catalog.SelectionWire,
         .apply_mcp_configuration => surface.McpConfigurationApplyOutcome,
         .capture_restore_inputs => RestoreInputs,
         .query_skill_catalog => SkillAcquisition,

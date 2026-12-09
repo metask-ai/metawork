@@ -131,7 +131,6 @@ pub const McpInstallRequest = mcp_install.InstallRequest;
 pub const McpInstallationInput = mcp_install.Input;
 pub const McpInstallationRequest = mcp_install.OwnedRequest;
 pub const McpInstallationResult = mcp_install.Result;
-pub const McpRestoreSelection = mcp_catalog.RestoreSelection;
 pub const McpRuntimeInput = mcp_runtime.Input;
 pub const McpSelection = mcp_catalog.Selection;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;

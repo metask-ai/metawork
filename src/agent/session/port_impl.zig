@@ -81,7 +81,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
     return .{
         .agent = runtimePort(runtime),
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
-        .mcp = value.mcp,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
         .permission_interaction = value.permission_interaction,
@@ -91,7 +90,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
 fn restoreInputsOwned(value: *const port.SessionRestoreInputs) root.SessionRestoreInputs {
     return .{
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
-        .mcp = value.mcp,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
         .permission_interaction = value.permission_interaction,
@@ -390,16 +388,6 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             allowlists: []const mcp_catalog.ServerAllowlist,
         ) (surface.Error || std.mem.Allocator.Error)!?*mcp_catalog.Selection {
             return runtimeOf(context).createMcpAdmissionSelection(activation, allowlists);
-        }
-    }.call,
-    .prepare_mcp_restore_selection = struct {
-        fn call(
-            context: ?*anyopaque,
-            original: *const mcp_catalog.RestoreSelection,
-            activation: *const mcp_catalog.Activation,
-            ceiling: []const mcp_catalog.ActivationTool,
-        ) (surface.Error || std.mem.Allocator.Error)!*mcp_catalog.Selection {
-            return runtimeOf(context).prepareMcpRestoreSelection(original, activation, ceiling);
         }
     }.call,
     .prepare_mcp_membership = struct {

@@ -630,7 +630,9 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"mcpAuthority\":") catch return error.SnapshotTooLarge;
-    switch (task.runtime.mcp_authority_at_creation) {
+    // Null until this process creates the Session or a Run replaces its
+    // selection; a cold restore says nothing about MCP before its first Run.
+    if (task.runtime.mcp_authority) |authority| switch (authority) {
         .ready_with_selection => writer.writeAll(
             "{\"kind\":\"ready\",\"selection\":\"selected\"}",
         ) catch return error.SnapshotTooLarge,
@@ -640,7 +642,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         .unavailable => writer.writeAll(
             "{\"kind\":\"unavailable\",\"selection\":null}",
         ) catch return error.SnapshotTooLarge,
-    }
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"skillCatalog\":") catch return error.SnapshotTooLarge;
     try input.catalog.write(writer, catalogProjection(task));
     writer.print(",\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"continuationAvailable\":{},\"continuationUnavailableReason\":", .{

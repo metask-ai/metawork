@@ -47,7 +47,6 @@ pub const SkillRestoreBorrow = struct {
 pub const SessionRestoreInputs = struct {
     agent: RuntimePort,
     skill: ?*SkillRestoreInputs,
-    mcp: ?*mcp_catalog.RestoreSelection,
     permission_mode: session_control.PermissionMode,
     shell_policy: session_control.ShellPolicy,
     permission_interaction: surface.PermissionInteraction,
@@ -556,12 +555,6 @@ pub const RuntimePort = struct {
             *const mcp_catalog.Activation,
             []const mcp_catalog.ServerAllowlist,
         ) Allocating!?*mcp_catalog.Selection,
-        prepare_mcp_restore_selection: *const fn (
-            ?*anyopaque,
-            *const mcp_catalog.RestoreSelection,
-            *const mcp_catalog.Activation,
-            []const mcp_catalog.ActivationTool,
-        ) Allocating!*mcp_catalog.Selection,
         /// The complete MCP membership `apply_mcp_configuration` would
         /// install: this Runtime's current members named in `server_ids`,
         /// with `additions` taking precedence. `additions` stays the caller's.
@@ -675,11 +668,6 @@ pub const RuntimePort = struct {
                 @panic("Agent call on a Runtime port that has no Agent");
             }
         }.call,
-        .prepare_mcp_restore_selection = struct {
-            fn call(_: ?*anyopaque, _: *const mcp_catalog.RestoreSelection, _: *const mcp_catalog.Activation, _: []const mcp_catalog.ActivationTool) Allocating!*mcp_catalog.Selection {
-                @panic("Agent call on a Runtime port that has no Agent");
-            }
-        }.call,
         .prepare_mcp_membership = struct {
             fn call(_: ?*anyopaque, _: u64, _: ?*const mcp_runtime.Input, _: []const []const u8) Allocating!mcp_runtime.Input {
                 @panic("Agent call on a Runtime port that has no Agent");
@@ -787,15 +775,6 @@ pub const RuntimePort = struct {
         allowlists: []const mcp_catalog.ServerAllowlist,
     ) Allocating!?*mcp_catalog.Selection {
         return self.vtable.create_mcp_admission_selection(self.context, activation, allowlists);
-    }
-
-    pub fn prepareMcpRestoreSelection(
-        self: RuntimePort,
-        original: *const mcp_catalog.RestoreSelection,
-        activation: *const mcp_catalog.Activation,
-        ceiling: []const mcp_catalog.ActivationTool,
-    ) Allocating!*mcp_catalog.Selection {
-        return self.vtable.prepare_mcp_restore_selection(self.context, original, activation, ceiling);
     }
 
     pub fn prepareMcpMembership(

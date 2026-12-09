@@ -1547,7 +1547,8 @@ export type TaskView = {
     state: "committed" | "outcome_unknown";
   } | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
-  mcpAuthority: TaskMcpAuthority;
+  /** Null until this process creates the Session or a Run replaces its MCP selection. */
+  mcpAuthority: TaskMcpAuthority | null;
   skillCatalog: SkillCatalogView;
   lifecycle: "open" | "closing";
   deletionStatus: "idle" | "deleting" | "failed";
@@ -2443,6 +2444,7 @@ export type TaskRunReason =
   | "invalid_skill_arguments"
   | "missing_instruction"
   | "unsupported_attachment"
+  | "mcp_update_failed"
   | "capacity_reached"
   | "shutting_down";
 export type TaskRunResult =

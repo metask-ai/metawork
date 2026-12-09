@@ -2012,13 +2012,7 @@ test "MCP catalog refresh binds explicit Session selection and idle replacement"
         },
         .mcp_selection = selection,
     });
-    var saved = try session.captureRestoreInputs();
-    defer saved.deinit() catch unreachable;
-    try std.testing.expect(saved.mcp != null);
     try session.updateMcpSelection(null);
-    var empty = try session.captureRestoreInputs();
-    defer empty.deinit() catch unreachable;
-    try std.testing.expect(empty.mcp == null);
     fake_core.lock();
     const updates_after_clear = fake_core.mcp_updates;
     const selectors_after_clear = fake_core.last_mcp_update_selector_count;
@@ -2032,9 +2026,6 @@ test "MCP catalog refresh binds explicit Session selection and idle replacement"
         session.updateMcpSelection(null),
     );
     try session.cancelPreparedRun(queued_run);
-    var retained = try session.captureRestoreInputs();
-    try std.testing.expect(retained.mcp != null);
-    try retained.deinit();
     fake_core.lock();
     const refreshes = fake_core.mcp_refreshes;
     const descriptions = fake_core.mcp_descriptions;
@@ -2072,9 +2063,6 @@ test "MCP selection mutation preserves reusable and poison status contracts" {
     });
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_BUSY);
     try std.testing.expectError(error.SessionNotIdle, session.updateMcpSelection(null));
-    var after_busy = try session.captureRestoreInputs();
-    try std.testing.expect(after_busy.mcp != null);
-    try after_busy.deinit();
     try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED);
     try std.testing.expectError(
@@ -2083,9 +2071,10 @@ test "MCP selection mutation preserves reusable and poison status contracts" {
     );
     try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
     try session.updateMcpSelection(null);
-    var empty = try session.captureRestoreInputs();
-    defer empty.deinit() catch unreachable;
-    try std.testing.expect(empty.mcp == null);
+    fake_core.lock();
+    const cleared_selectors = fake_core.last_mcp_update_selector_count;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(?u64, 0), cleared_selectors);
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_STALE_CATALOG);
     try std.testing.expectError(
         error.McpSelectionUpdateFailed,

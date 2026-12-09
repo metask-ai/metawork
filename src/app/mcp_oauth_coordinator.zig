@@ -776,9 +776,6 @@ test "MCP OAuth maintenance respects backoff membership and disabled deletion bo
         fn selection(_: *anyopaque, _: *const agent.McpActivation, _: []const agent.McpServerAllowlist) mcp_types.CatalogError!?*agent.McpSelection {
             return null;
         }
-        fn restore(_: *anyopaque, _: *const agent.McpRestoreSelection, _: *const agent.McpActivation, _: []const agent.McpActivationTool) mcp_types.CatalogError!*agent.McpSelection {
-            return error.InvalidMcpSelection;
-        }
         fn noClock(_: ?*anyopaque) ?u64 {
             return null;
         }
@@ -830,7 +827,7 @@ test "MCP OAuth maintenance respects backoff membership and disabled deletion bo
     const management = try config.ManagementPort.init(allocator, desired, .{ .persistence = .{ .available = true, .commit_journal_fn = Fixture.persist, .commit_registry_fn = Fixture.persist, .clear_journal_fn = Fixture.clearJournal }, .credentials = .{ .context = &fixture, .available = true, .delete_fn = Fixture.deleteCredential }, .identity_generator = .{ .available = true, .fill_fn = Fixture.fill }, .limits = limits, .runtime_manifest = &manifest });
     var runtime = mcp_types.testing.init(allocator, .{
         .executor = .{ .context = &fixture, .enqueue_fn = Fixture.enqueue, .cancel_fn = Fixture.cancel },
-        .catalog = .{ .context = &fixture, .activate_fn = Fixture.activate, .create_admission_selection_fn = Fixture.selection, .prepare_restore_selection_fn = Fixture.restore },
+        .catalog = .{ .context = &fixture, .activate_fn = Fixture.activate, .create_admission_selection_fn = Fixture.selection },
         .timer = .{ .enabled = false, .context = null, .now_fn = Fixture.noClock, .arm_at_fn = Fixture.noArm, .cancel_fn = Fixture.noCancel },
         .notifier = .{ .context = null, .notify_fn = Fixture.productNotify },
         .unix_clock = .{ .enabled = true, .context = &fixture, .now_ms_fn = Fixture.unixMs },

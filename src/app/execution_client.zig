@@ -1982,30 +1982,6 @@ fn runtimeCreateMcpAdmissionSelection(
     };
 }
 
-fn runtimePrepareMcpRestoreSelection(
-    context: ?*anyopaque,
-    original: *const contract.McpRestoreSelection,
-    activation: *const contract.McpActivation,
-    ceiling: []const contract.McpActivationTool,
-) Allocating!*contract.McpSelection {
-    const owner = ownerOf(context);
-    var scratch = std.heap.ArenaAllocator.init(owner.allocator);
-    defer scratch.deinit();
-    const wire_activation = try mcp_catalog.activationToWire(activation, scratch.allocator());
-    const generation = owner.ensure() orelse return error.DependencyUnreachable;
-    defer generation.release();
-    var reply = call(generation, .prepare_mcp_restore_selection, 0, .{
-        .original = mcp_catalog.restoreSelectionToWire(original),
-        .activation = wire_activation,
-        .ceiling = ceiling,
-    }) orelse return error.DependencyUnreachable;
-    defer reply.deinit();
-    return switch (reply.answer) {
-        .err => |err| narrow(Allocating, err),
-        .ok => |value| try mcp_catalog.selectionFromWire(owner.allocator, value),
-    };
-}
-
 /// Composed here, from this half's copy of the applied membership, by the
 /// Runtime's own composition, so a membership the process would refuse for
 /// its shape is refused here first.
@@ -2333,7 +2309,6 @@ fn runtimeReleaseSkillRestoreInputs(_: ?*anyopaque, inputs: *port.SkillRestoreIn
 
 fn runtimeReleaseRestoreInputs(context: ?*anyopaque, inputs: *port.SessionRestoreInputs) Error!void {
     if (inputs.skill) |skill| try runtimeReleaseSkillRestoreInputs(context, skill);
-    if (inputs.mcp) |selection| selection.deinit();
     inputs.* = undefined;
 }
 
@@ -2349,7 +2324,6 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .restore_admission = runtimeRestoreAdmission,
     .activate_mcp = runtimeActivateMcp,
     .create_mcp_admission_selection = runtimeCreateMcpAdmissionSelection,
-    .prepare_mcp_restore_selection = runtimePrepareMcpRestoreSelection,
     .prepare_mcp_membership = runtimePrepareMcpMembership,
     .apply_mcp_configuration = runtimeApplyMcpConfiguration,
     .probe_mcp = runtimeProbeMcp,
@@ -2481,7 +2455,6 @@ fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRest
     return .{
         .agent = owner.runtimePort(),
         .skill = skill,
-        .mcp = if (captured.mcp) |value| try mcp_catalog.restoreSelectionFromWire(owner.allocator, value) else null,
         .permission_mode = captured.permission_mode,
         .shell_policy = captured.shell_policy,
         .permission_interaction = captured.permission_interaction,
