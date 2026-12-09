@@ -24088,6 +24088,45 @@ test "a Run the environment-fault breaker ended shows the fault and where to loo
     }
 }
 
+test "a Run that shows no environment fault serializes to the shared Renderer fixture" {
+    const expected = try std.json.parseFromSlice([]const std.json.Value, std.testing.allocator, @embedFile("environment_fault_unshown.fixture"), .{});
+    defer expected.deinit();
+    const Fault = struct { tool: []const u8, code: []const u8 };
+    const Case = struct { phase: RunPhase, outcome: RunOutcome, cause: RunCause, fault: ?Fault, expected: usize };
+    for ([_]Case{
+        // AgentCore's breaker named no tool or no code: the Agent ignored
+        // it, so `tool_loop` ended the Run as any controlled breaker does.
+        .{ .phase = .stopped, .outcome = .stopped, .cause = .tool_failure, .fault = null, .expected = 0 },
+        // A connector fault whose tool or code holds a credential is hidden,
+        // and the guidance follows the hidden fault rather than pointing at
+        // the connector AgentCore named.
+        .{ .phase = .failed, .outcome = .failed, .cause = .environment_unavailable, .fault = .{ .tool = "mcp__fault-secret__0123456789abcdef", .code = "instance_unavailable" }, .expected = 1 },
+        .{ .phase = .failed, .outcome = .failed, .cause = .environment_unavailable, .fault = .{ .tool = "mcp__metateam__0123456789abcdef", .code = "fault-secret" }, .expected = 1 },
+    }) |case| {
+        var control = try testRuntime();
+        defer control.deinit();
+        // The Task's own execution credential; it stays known while the
+        // Task is attached.
+        try TestSupport.installFixtureCredential(&control, "fault-secret");
+        const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, case.phase, case.outcome, case.cause, .reusable, "", false));
+        // Published with its Run, as commitRunTerminal does.
+        if (case.fault) |fault| run.terminal_payload.environment_fault = .init(fault.tool, fault.code, 3, 3);
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(&control);
+        var storage: [96 * 1024]u8 = undefined;
+        const snapshot = try control.writeAggregateFixture(&storage);
+        const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer decoded.deinit();
+        const terminal = decoded.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("terminal").?;
+        const want = try std.json.Stringify.valueAlloc(std.testing.allocator, expected.value[case.expected], .{});
+        defer std.testing.allocator.free(want);
+        const got = try std.json.Stringify.valueAlloc(std.testing.allocator, terminal, .{});
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+}
+
 test "Product view shares Run feedback and navigation with the index, manifest and Workspace" {
     const cases = [_]struct {
         outcome: RunOutcome,

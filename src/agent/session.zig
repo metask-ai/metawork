@@ -3638,12 +3638,11 @@ pub const Session = struct {
             // Never queued: Product reads the breaker from the terminal result.
             if (observation == .environment_fault) {
                 const fault = parsed.value.known.environment_fault;
-                self.lock();
-                self.environment_fault = session_control.EnvironmentFault.keepLatest(
-                    self.environment_fault,
-                    .init(fault.tool, fault.code, fault.count, fault.limit),
-                );
-                self.unlock();
+                if (session_control.EnvironmentFault.observed(fault.tool, fault.code, fault.count, fault.limit)) |next| {
+                    self.lock();
+                    self.environment_fault = session_control.EnvironmentFault.keepLatest(self.environment_fault, next);
+                    self.unlock();
+                }
             }
             parsed.deinit();
             return wire.EVENT_CONTINUE;

@@ -508,6 +508,9 @@ pub const FakeCore = struct {
     // Retired handles remain address-stable for stale-handle assertions.
     sessions: [128]FakeSession = [_]FakeSession{.{}} ** 128,
     next_plan: Plan = .immediate,
+    /// The `environment_fault` event a `tool_loop` Run reports before it
+    /// ends, as AgentCore's breaker does.
+    tool_loop_fault: ?[]const u8 = null,
     refused_usage: u64 = 4096,
     refused_required: u64 = 8192,
     expected_state_dir: ?[]const u8 = null,
@@ -2732,6 +2735,9 @@ pub fn sessionRunInput(
     session.broadcast();
     session.unlock();
 
+    if (plan == .tool_loop) if (fake_core.tool_loop_fault) |json| {
+        if (!emitInputEvent(session, handle, run_id, json)) return wire.STATUS_CALLBACK_FAILED;
+    };
     if (plan == .callback_failed or plan == .controlled_callback_failed) {
         diagnostic(out_error);
         return wire.STATUS_CALLBACK_FAILED;
