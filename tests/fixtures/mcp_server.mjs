@@ -54,6 +54,7 @@ function startHttp() {
   let selectedMcpToolName;
   let unavailableCallId;
   let reducedMcpAuthority = false;
+  let droppedToolCall = false;
   const server = createServer((request, response) => {
     const chunks = [];
     let bytes = 0;
@@ -211,6 +212,11 @@ function startHttp() {
         }
         if (request.url === "/v1/messages") {
           const payload = JSON.parse(body);
+          if (options.dropFirstToolCall) {
+            respondAfterLostToolResponse(payload, response, providerCalls);
+            providerCalls += 1;
+            return;
+          }
           if (payload.model === "install-model") {
             const last = payload.messages.at(-1);
             const completed = last?.content?.some(
@@ -460,6 +466,18 @@ function startHttp() {
           protocolHeader,
           message,
         });
+        // The request arrived whole; the connection then drops before any
+        // response byte, so the client cannot tell whether the call ran.
+        if (
+          options.dropFirstToolCall &&
+          message.method === "tools/call" &&
+          !droppedToolCall
+        ) {
+          droppedToolCall = true;
+          trace({ transport: "http", direction: "dropped", id: message.id });
+          request.socket.destroy();
+          return;
+        }
         const pending = pendingPings.get(message.id);
         if (options.framing === "ping" && pending) {
           if (
@@ -568,6 +586,72 @@ function startHttp() {
       })}\n`,
     );
   });
+}
+
+// One Run: call the tool, see the call fail when its response was lost, call
+// it again on the same client, then finish once that result arrives.
+function respondAfterLostToolResponse(payload, response, call) {
+  trace({ transport: "provider", direction: "request", message: payload });
+  const mcpTools =
+    payload.tools?.filter((tool) => tool.name.startsWith("mcp__")) ?? [];
+  if (mcpTools.length !== 1)
+    throw new Error("provider received ambiguous MCP tool authority");
+  const results =
+    payload.messages
+      ?.flatMap((message) =>
+        Array.isArray(message.content) ? message.content : [],
+      )
+      .filter((content) => content.type === "tool_result") ?? [];
+  const latest = results.at(-1);
+  let providerBody;
+  if (call === 0) {
+    if (results.length !== 0) throw new Error("unexpected earlier tool result");
+    providerBody = providerToolSse(
+      "mcp-message-1",
+      "mcp-call-1",
+      mcpTools[0].name,
+      {
+        text: "echo-from-agentcore",
+      },
+    );
+  } else if (call === 1) {
+    if (results.length !== 1 || latest.is_error !== true)
+      throw new Error("the lost tool response did not fail the first call");
+    trace({ direction: "failed-tool-result", content: latest.content });
+    providerBody = providerToolSse(
+      "mcp-message-2",
+      "mcp-call-2",
+      mcpTools[0].name,
+      {
+        text: "echo-from-agentcore",
+      },
+    );
+  } else if (call === 2) {
+    const content =
+      typeof latest?.content === "string"
+        ? latest.content
+        : JSON.stringify(latest?.content ?? null);
+    trace({
+      direction: "retried-tool-result",
+      isError: latest?.is_error === true,
+      content,
+    });
+    if (
+      results.length !== 2 ||
+      latest.is_error === true ||
+      !content.includes("echo-from-agentcore")
+    )
+      throw new Error("the second call on the same client did not succeed");
+    providerBody = providerTextSse("mcp-message-3", "MCP execution complete");
+  } else {
+    throw new Error("unexpected provider call");
+  }
+  response.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+    connection: "close",
+  });
+  response.end(providerBody);
 }
 
 function providerToolSse(messageId, toolId, name, input) {
@@ -916,6 +1000,7 @@ function parseOptions(args) {
   let installRequestFile = null;
   let emptyCatalogFile = null;
   let requireEnv = false;
+  let dropFirstToolCall = false;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -947,6 +1032,9 @@ function parseOptions(args) {
         break;
       case "--require-env":
         requireEnv = true;
+        break;
+      case "--drop-first-tool-call":
+        dropFirstToolCall = true;
         break;
       case "--expected-query":
         expectedQuery = args[++index] || null;
@@ -996,5 +1084,6 @@ function parseOptions(args) {
     installRequestFile,
     emptyCatalogFile,
     requireEnv,
+    dropFirstToolCall,
   };
 }

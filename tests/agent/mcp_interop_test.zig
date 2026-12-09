@@ -136,8 +136,30 @@ const HttpFixture = struct {
             "--empty-catalog-file",
             empty_catalog_file,
         };
+        return spawn(&arguments);
+    }
+
+    /// The first `tools/call` arrives whole, then its connection drops
+    /// before any response byte; every later request is answered normally.
+    fn startDroppingFirstToolCall(protocol_version: []const u8, framing: []const u8, trace_path: []const u8) !HttpFixture {
+        return spawn(&.{
+            options.node_path,
+            options.fixture_path,
+            "--transport",
+            "http",
+            "--protocol",
+            protocol_version,
+            "--framing",
+            framing,
+            "--trace",
+            trace_path,
+            "--drop-first-tool-call",
+        });
+    }
+
+    fn spawn(arguments: []const []const u8) !HttpFixture {
         var child = try std.process.spawn(std.testing.io, .{
-            .argv = &arguments,
+            .argv = arguments,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -2736,6 +2758,98 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
         try std.testing.expectEqual(pings, std.mem.count(u8, trace, "\"direction\":\"pong\""));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "\"direction\":\"error\""));
     }
+}
+
+// #466: a reused connection lost one tool response, the HTTP connector
+// retired itself, and every later call in the Run failed without being sent.
+test "canonical AgentCore calls an HTTP MCP tool again after a lost response in the same Run" {
+    try expectToolCallAfterLostResponse("2026-07-28", "json");
+    // Classic keeps its session: the second call must carry the same one.
+    try expectToolCallAfterLostResponse("2025-11-25", "ping");
+}
+
+fn expectToolCallAfterLostResponse(version: []const u8, framing: []const u8) !void {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var trace_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const trace_path = try std.fmt.bufPrint(&trace_storage, "{s}/lost-response-trace.jsonl", .{root_storage[0..root_len]});
+    var fixture = try HttpFixture.startDroppingFirstToolCall(version, framing, trace_path);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixture(fixture.endpoint, version);
+    defer preparation.deinit();
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1, .mcp_input = &runtime_build.input.? });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    try std.testing.expectEqual(agent.McpActivationState.ready, activation.state());
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(workspace_root);
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{
+                .provider_id = "fixture-provider",
+                .protocol = .anthropic_messages,
+                .base_url = fixture.provider_endpoint,
+                .model = "claude-sonnet-4-20250514",
+            },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .default,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = workspace_root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    var session_open = true;
+    defer if (session_open) {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    };
+    const run_id = try session.prepareRun(.{ .text = "Call the selected echo tool." });
+    const outcome = try runWithPermission(runtime, session, run_id, .allow_session);
+    var terminal = outcome.terminal;
+    defer terminal.deinit();
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "lost-response-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    if (terminal.failure != null or terminal.stop_reason != .end_turn)
+        std.debug.print("{s} {s} run status={any} stop={any} diagnostic={s}\nMCP trace:\n{s}\n", .{ version, framing, terminal.abi_status, terminal.stop_reason, terminal.diagnostic(), trace });
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    try std.testing.expectEqual(@as(?agent.Status, .ok), terminal.abi_status);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+    // The server received both calls: the first lost its response, the second
+    // went out on the same client and its result reached the model.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"dropped\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"failed-tool-result\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"retried-tool-result\""));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "\"direction\":\"error\""));
+    // The real endpoint reports a read failure as a network failure. AgentCore
+    // gives it to the model as such and keeps the client for the next call.
+    const failed_start = std.mem.indexOf(u8, trace, "\"direction\":\"failed-tool-result\"").?;
+    const failed_end = std.mem.indexOfScalarPos(u8, trace, failed_start, '\n') orelse trace.len;
+    const failed = trace[failed_start..failed_end];
+    if (std.mem.indexOf(u8, failed, "network_error") == null) std.debug.print("{s} {s} failed tool result: {s}\n", .{ version, framing, failed });
+    try std.testing.expect(std.mem.indexOf(u8, failed, "network_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "instance_unavailable") == null);
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    session_open = false;
 }
 
 test "MCP Selection made before catalog expiry can still open a Session" {

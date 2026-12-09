@@ -5,6 +5,17 @@
 //! decoded by the Foundation SSE contract. The injected endpoint owns
 //! authorization, network resources, raw byte pumping, timeout, and
 //! cancellation.
+//!
+//! Each exchange is its own HTTP request, so a failed one leaves nothing
+//! behind on the connection. The connection retires only when it cannot
+//! carry another exchange: the server no longer knows its Classic session, the
+//! protocol broke, or this side cannot go on. Every later request and
+//! notification then fails as `fatal` without being sent. A broken protocol
+//! or a local failure reports `fatal` at once, the one outcome on which
+//! AgentCore also retires the client; the 404 for an expired session is still
+//! reported as the complete response it is. Network, timeout, server status,
+//! authorization, cancellation, an unknown outcome, and a response beyond this
+//! request's bounds fail only their own exchange, never as `fatal`.
 
 const std = @import("std");
 const sse = @import("metawork_http_sse");
@@ -246,7 +257,7 @@ fn performRequest(
         .request,
         connection.backend.config.max_response_bytes,
         connection.backend.config.max_session_token_bytes,
-    ) catch return poisonExchange(connection, .fatal);
+    ) catch return endExchange(connection, .fatal);
     defer collector.deinit();
     // A pong accepts only a bounded, empty notification response. It borrows no
     // second full response buffer and lives until the effect has quiesced.
@@ -263,36 +274,39 @@ fn performRequest(
     const port = performEffect(
         connection,
         bytes,
-        budget.remainingMs() orelse return poisonExchange(connection, .timeout),
+        budget.remainingMs() orelse return endExchange(connection, .timeout),
         cancellation,
         &collector,
     );
+    if (collector.session_expired) connection.poisoned = true;
     switch (port) {
-        .failure => |failure| return poisonExchange(connection, failure),
+        .failure => |failure| return endExchange(connection, failure),
         .completed => {},
     }
     if (collector.failure) |failure|
-        return poisonExchange(connection, failure);
-    if (cancellation.isCancelled()) return poisonExchange(connection, .cancelled);
-    if (budget.remainingMs() == null) return poisonExchange(connection, .timeout);
+        return endExchange(connection, failure);
+    if (cancellation.isCancelled()) return endExchange(connection, .cancelled);
+    if (budget.remainingMs() == null) return endExchange(connection, .timeout);
+    // The effect reported success without delivering a whole response, or the
+    // response changed the session.
     if (!collector.complete or
         (!collector.error_status and
             !acceptSessionToken(connection, collector.sessionToken())))
-        return poisonExchange(connection, .fatal);
+        return endExchange(connection, .fatal);
     if (!collector.error_status and collector.output_len != 0 and !collector.response_matched) {
-        const expected = envelope.requestId(bytes) catch return poisonExchange(connection, .fatal);
-        const message = envelope.classify(collector.output[0..collector.output_len], expected) catch return poisonExchange(connection, .fatal);
-        if (message != .response) return poisonExchange(connection, .fatal);
+        const expected = envelope.requestId(bytes) catch return endExchange(connection, .fatal);
+        const message = envelope.classify(collector.output[0..collector.output_len], expected) catch return endExchange(connection, .fatal);
+        if (message != .response) return endExchange(connection, .fatal);
     }
-    if (cancellation.isCancelled()) return poisonExchange(connection, .cancelled);
-    if (budget.remainingMs() == null) return poisonExchange(connection, .timeout);
+    if (cancellation.isCancelled()) return endExchange(connection, .cancelled);
+    if (budget.remainingMs() == null) return endExchange(connection, .timeout);
     const body = if (collector.output_len == 0)
         @constCast(&[_]u8{})
     else
         allocator.dupe(
             u8,
             collector.output[0..collector.output_len],
-        ) catch return poisonExchange(connection, .fatal);
+        ) catch return endExchange(connection, .fatal);
     return .{ .response = .{
         .http_status = collector.status,
         .body = body,
@@ -310,7 +324,7 @@ fn performNotification(
         .notification,
         connection.backend.config.max_response_bytes,
         connection.backend.config.max_session_token_bytes,
-    ) catch return poisonNotification(connection, .fatal);
+    ) catch return endNotification(connection, .fatal);
     defer collector.deinit();
     const port = performEffect(
         connection,
@@ -319,15 +333,16 @@ fn performNotification(
         cancellation,
         &collector,
     );
+    if (collector.session_expired) connection.poisoned = true;
     switch (port) {
-        .failure => |failure| return poisonNotification(connection, failure),
+        .failure => |failure| return endNotification(connection, failure),
         .completed => {},
     }
     if (collector.failure) |failure|
-        return poisonNotification(connection, failure);
+        return endNotification(connection, failure);
     if (!collector.complete or
         !acceptSessionToken(connection, collector.sessionToken()))
-        return poisonNotification(connection, .fatal);
+        return endNotification(connection, .fatal);
     return null;
 }
 
@@ -390,6 +405,8 @@ fn performEffect(
     const sink = collector.sink();
     collector.request_headers = headers[0..count];
     collector.request_session = connection.session_token;
+    collector.carries_classic_session = connection.session_token.len != 0 and
+        connection.era != .modern_2026_07_28;
     const endpoint = connection.backend.config.endpoint;
     return endpoint.perform_fn(endpoint.context, .{
         .method = if (collector.kind == .close) .delete else .post,
@@ -437,6 +454,12 @@ const ResponseCollector = struct {
     /// reads as null, so it cannot be message.
     sse_event_type: ["message".len]u8 = undefined,
     failure: ?PortFailure = null,
+    /// The request carried a Classic `MCP-Session-Id`. Only then is a 404 the
+    /// server saying it no longer knows the session, after which the client
+    /// must initialize a new one (2025-11-25 Session Management). 2026-07-28
+    /// has no sessions and answers an unknown method with 404.
+    carries_classic_session: bool = false,
+    session_expired: bool = false,
     complete: bool = false,
     status: u16 = 0,
     error_status: bool = false,
@@ -490,6 +513,7 @@ const ResponseCollector = struct {
     fn begin(raw: *anyopaque, status: u16) SinkFlow {
         const self: *ResponseCollector = @ptrCast(@alignCast(raw));
         self.status = status;
+        self.session_expired = status == 404 and self.carries_classic_session;
         switch (self.kind) {
             .request => self.error_status = status < 200 or status >= 300,
             .close => if (status < 200 or status >= 300)
@@ -576,7 +600,7 @@ const ResponseCollector = struct {
                 if (remaining != 0)
                     @memcpy(self.output[self.output_len..], bytes[0..remaining]);
                 self.output_len = self.output.len;
-                _ = self.fail(.fatal);
+                _ = self.failBeyondBound();
                 return .{ .consumed = remaining, .flow = .stop };
             }
             @memcpy(self.output[self.output_len..][0..bytes.len], bytes);
@@ -593,7 +617,7 @@ const ResponseCollector = struct {
                     if (remaining != 0)
                         @memcpy(self.output[self.output_len..], bytes[0..remaining]);
                     self.output_len = self.output.len;
-                    _ = self.fail(.fatal);
+                    _ = self.failBeyondBound();
                     return .{ .consumed = remaining, .flow = .stop };
                 }
                 @memcpy(self.output[self.output_len..][0..bytes.len], bytes);
@@ -607,7 +631,7 @@ const ResponseCollector = struct {
                 });
                 for (bytes, 0..) |byte, index| {
                     const delivered = messages.feedByte(byte) catch {
-                        _ = self.fail(.fatal);
+                        _ = self.failBeyondBound();
                         return .{ .consumed = index + 1, .flow = .stop };
                     };
                     if (delivered) |data| {
@@ -626,7 +650,7 @@ const ResponseCollector = struct {
                                         return .{ .consumed = index + 1, .flow = .stop };
                                     }
                                     if (!budget.discard(self.output_len)) {
-                                        _ = self.fail(.fatal);
+                                        _ = self.failBeyondBound();
                                         return .{ .consumed = index + 1, .flow = .stop };
                                     }
                                     self.output_len = 0;
@@ -643,7 +667,7 @@ const ResponseCollector = struct {
                                         return .{ .consumed = index + 1, .flow = .stop };
                                     }
                                     if (!budget.discard(self.output_len)) {
-                                        _ = self.fail(.fatal);
+                                        _ = self.failBeyondBound();
                                         return .{ .consumed = index + 1, .flow = .stop };
                                     }
                                     self.continuation = .{ .ping = id };
@@ -667,9 +691,14 @@ const ResponseCollector = struct {
             .request => if (!self.error_status) {
                 if (self.media_type) |media_type| switch (media_type) {
                     .json => {},
+                    // The stream ended before the response. A 2025-11-25
+                    // server may close it after an event ID and expect the
+                    // client to resume, which MCP here does not do: the
+                    // request reached the server and its answer is lost, but
+                    // the session holds.
                     .event_stream => if ((self.sse orelse
                         return self.fail(.fatal)).wire_bytes != 0)
-                        return self.fail(.fatal),
+                        return self.fail(.indeterminate),
                 } else if (self.output_len != 0) return self.fail(.fatal);
             },
             .notification, .close => {},
@@ -736,7 +765,7 @@ const ResponseCollector = struct {
                     return .stop;
                 };
                 if (length > self.output.len) {
-                    _ = self.fail(.fatal);
+                    _ = self.failBeyondBound();
                     return .stop;
                 }
                 const destination = self.output[prefix.len..][0..id.len];
@@ -745,10 +774,12 @@ const ResponseCollector = struct {
                 @memcpy(self.output[prefix.len + id.len ..][0..suffix.len], suffix);
                 self.output_len = length;
                 self.continuation = .replying;
+                pong.carries_classic_session = session.len != 0;
                 return .{ .post = .{ .headers = self.pong_headers[0..count], .body = self.output[0..length], .response_sink = pong.sink() } };
             },
             .reply_completed => {
                 const session = if (self.session_token) |value| value else self.request_session;
+                if (pong.session_expired) self.session_expired = true;
                 if (self.continuation != .replying or pong.failure != null or !pong.complete or
                     (pong.sessionToken().len != 0 and !std.mem.eql(u8, pong.sessionToken(), session)))
                 {
@@ -768,14 +799,23 @@ const ResponseCollector = struct {
         if (self.failure == null) self.failure = failure;
         return .stop;
     }
+
+    /// The response does not fit this request's bounds. A success already
+    /// reached the server and its answer is lost; an error status keeps the
+    /// class AgentCore gives the complete response. The overflow itself
+    /// leaves the session as it was.
+    fn failBeyondBound(self: *ResponseCollector) SinkFlow {
+        if (!self.error_status) return self.fail(.indeterminate);
+        return self.fail(if (self.status == 401 or self.status == 403) .auth else .server);
+    }
 };
 
 /// MCP's reading of one event-stream response. The Foundation codec frames
-/// events by the standard; MCP bounds the bytes of the whole response, treats
-/// an overflow as fatal, and delivers only `message` events with a data line
-/// that carried a value. Other events, such as a server's empty priming
-/// event, are dropped. A response that ends before its message is rejected by
-/// `ResponseCollector.finish`.
+/// events by the standard; MCP bounds the bytes of the whole response, fails
+/// the exchange on an overflow, and delivers only `message` events with a
+/// data line that carried a value. Other events, such as a server's empty
+/// priming event, are dropped. A response that ends before its message is
+/// rejected by `ResponseCollector.finish`.
 const SseMessages = struct {
     decoder: sse.Decoder,
     max_wire_bytes: usize,
@@ -848,19 +888,23 @@ fn acceptSessionToken(
     return true;
 }
 
-fn poisonExchange(
+/// A failed exchange. A `fatal` one retires the connection, as AgentCore
+/// retires its client on that outcome too. Every other failure ends this
+/// exchange alone and the next one is sent as usual, unless the server said
+/// the session expired.
+fn endExchange(
     connection: *Backend.Connection,
     failure: PortFailure,
 ) connector.ExchangeOutcome {
-    connection.poisoned = true;
+    if (failure == .fatal) connection.poisoned = true;
     return .{ .failure = mapFailure(failure) };
 }
 
-fn poisonNotification(
+fn endNotification(
     connection: *Backend.Connection,
     failure: PortFailure,
 ) connector.Failure {
-    connection.poisoned = true;
+    if (failure == .fatal) connection.poisoned = true;
     return mapFailure(failure);
 }
 
@@ -1047,7 +1091,8 @@ test "HTTP rejects an SSE payload beyond the response bound" {
     _ = sink.end_headers_fn(sink.context);
     const fed = sink.feed_fn(sink.context, "data: 12345\n\n");
     try std.testing.expectEqual(SinkFlow.stop, fed.flow);
-    try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+    // The request reached the server; only its answer is lost.
+    try std.testing.expectEqual(@as(?PortFailure, .indeterminate), collector.failure);
     // It stops at the fifth data byte, the first that does not fit.
     try std.testing.expectEqual(@as(usize, 11), fed.consumed);
 }
@@ -1073,7 +1118,7 @@ test "HTTP bounds ignored SSE framing bytes" {
     input[0] = ':';
     const fed = sink.feed_fn(sink.context, input);
     try std.testing.expectEqual(SinkFlow.stop, fed.flow);
-    try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+    try std.testing.expectEqual(@as(?PortFailure, .indeterminate), collector.failure);
     // The last byte is the first past the budget.
     try std.testing.expectEqual(input.len, fed.consumed);
 }
@@ -1083,7 +1128,7 @@ test "HTTP reads part of an SSE byte order mark as ordinary bytes" {
     // decoder before the Foundation codec rejected it at once. Here the bytes
     // open the first line's field name, `data` becomes an unknown field and
     // the event has no data: the stream reads on, and a response that ends
-    // without a message fails when it finishes.
+    // without a message fails as indeterminate when it finishes.
     var collector = try ResponseCollector.init(
         std.testing.allocator,
         .request,
@@ -1102,7 +1147,7 @@ test "HTTP reads part of an SSE byte order mark as ordinary bytes" {
     try std.testing.expectEqual(@as(?PortFailure, null), collector.failure);
     try std.testing.expect(!collector.complete);
     try std.testing.expectEqual(SinkFlow.stop, sink.finish_fn(sink.context));
-    try std.testing.expectEqual(@as(?PortFailure, .fatal), collector.failure);
+    try std.testing.expectEqual(@as(?PortFailure, .indeterminate), collector.failure);
 
     // After a line of its own, the next message is delivered.
     try expectSseMessage(
@@ -1172,6 +1217,9 @@ const FakeEndpoint = struct {
     validate_metadata: bool = true,
     failure: ?PortFailure = null,
     status: u16 = 200,
+    notification_status: u16 = 202,
+    /// Reports completion without finishing the response.
+    skip_finish: bool = false,
     content_type: []const u8 = "application/json",
     response_body: ?[]const u8 = null,
     session_token: []const u8 = &.{},
@@ -1233,7 +1281,7 @@ const FakeEndpoint = struct {
         self.saw_notification = notification;
         if (sink.begin_fn(
             sink.context,
-            if (notification) 202 else self.status,
+            if (notification) self.notification_status else self.status,
         ) == .stop) return .completed;
         if (!notification and sink.header_fn(
             sink.context,
@@ -1287,7 +1335,7 @@ const FakeEndpoint = struct {
                 };
             }
         }
-        _ = sink.finish_fn(sink.context);
+        if (!self.skip_finish) _ = sink.finish_fn(sink.context);
         return .completed;
     }
 
@@ -1452,7 +1500,41 @@ test "HTTP owns protocol headers, complete envelope bytes, and session token" {
     try std.testing.expectEqual(@as(usize, 1), endpoint.deletes);
 }
 
-test "HTTP failures map exactly and poison an indeterminate connection" {
+/// The exchange after a failed one, against a healthy endpoint. On a usable
+/// connection the next request and notification reach the endpoint; on a
+/// retired one both fail as fatal without reaching it.
+fn expectNextExchanges(
+    transport: connector.Transport,
+    connection: *anyopaque,
+    endpoint: *FakeEndpoint,
+    usable: bool,
+) !void {
+    endpoint.failure = null;
+    endpoint.status = 200;
+    endpoint.notification_status = 202;
+    endpoint.skip_finish = false;
+    endpoint.content_type = "application/json";
+    endpoint.response_body = null;
+    endpoint.empty_body = false;
+    const before = endpoint.calls;
+    const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
+    defer if (outcome == .response) std.testing.allocator.free(outcome.response.body);
+    const notified = transport.notify_fn(connection, initialized_notification, 1000, .{});
+    if (usable) {
+        try std.testing.expect(outcome == .response);
+        try std.testing.expectEqual(@as(u32, 200), outcome.response.http_status);
+        try std.testing.expectEqual(@as(?connector.Failure, null), notified);
+        try std.testing.expectEqual(before + 2, endpoint.calls);
+        try std.testing.expect(endpoint.headers_valid);
+    } else {
+        try std.testing.expect(outcome == .failure);
+        try std.testing.expectEqual(connector.Failure.fatal, outcome.failure);
+        try std.testing.expectEqual(@as(?connector.Failure, .fatal), notified);
+        try std.testing.expectEqual(before, endpoint.calls);
+    }
+}
+
+test "HTTP indeterminate failure keeps the connection for the next request and notification" {
     var endpoint: FakeEndpoint = .{ .failure = .indeterminate };
     var backend = try Backend.init(.{
         .io = std.testing.io,
@@ -1487,11 +1569,191 @@ test "HTTP failures map exactly and poison an indeterminate connection" {
             return error.TestUnexpectedResult;
         },
     }
-    try std.testing.expectEqual(
-        @as(?connector.Failure, .fatal),
-        transport.notify_fn(connection, list_request, 1000, .{}),
-    );
     try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
+    try expectNextExchanges(transport, connection, &endpoint, true);
+    endpoint.failure = .indeterminate;
+    try std.testing.expectEqual(
+        @as(?connector.Failure, .indeterminate),
+        transport.notify_fn(connection, initialized_notification, 1000, .{}),
+    );
+    try expectNextExchanges(transport, connection, &endpoint, true);
+}
+
+test "HTTP endpoint failures map exactly and retire the connection only when fatal" {
+    for ([_]PortFailure{ .timeout, .network, .auth, .server, .cancelled, .indeterminate, .fatal }) |failure| {
+        for ([_]bool{ false, true }) |notification| {
+            var endpoint: FakeEndpoint = .{ .failure = failure };
+            var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
+            defer backend.deinit() catch unreachable;
+            const transport = backend.transport();
+            const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+            defer transport.close_fn(connection);
+            if (notification) {
+                try std.testing.expectEqual(@as(?connector.Failure, mapFailure(failure)), transport.notify_fn(connection, initialized_notification, 1000, .{}));
+            } else {
+                const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
+                try std.testing.expect(outcome == .failure);
+                try std.testing.expectEqual(mapFailure(failure), outcome.failure);
+            }
+            try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
+            try expectNextExchanges(transport, connection, &endpoint, failure != .fatal);
+        }
+    }
+}
+
+test "HTTP sends the next call after a read failure that may have delivered the previous one" {
+    // #466: a reused connection failed while reading a tools/call response.
+    // The connector retired the connection, so AgentCore retired the client
+    // and every later call failed without being sent.
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}";
+    for ([_]connector.Era{ .modern_2026_07_28, .compat_2025_11_25 }) |era| {
+        // A Classic connection keeps its session across the failure.
+        const session: []const u8 = if (era == .modern_2026_07_28) "" else "classic-session";
+        for ([_]PortFailure{ .network, .indeterminate }) |read_failure| {
+            var endpoint: FakeEndpoint = .{ .expected_protocol_version = protocolVersion(era), .session_token = session, .expected_session_token = session };
+            var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
+            defer backend.deinit() catch unreachable;
+            const transport = backend.transport();
+            const connection = transport.open_fn(transport.context, .actual, era, 1000).connection;
+            defer transport.close_fn(connection);
+            const first = transport.request_fn(connection, std.testing.allocator, call, 1000, .{});
+            try std.testing.expect(first == .response);
+            std.testing.allocator.free(first.response.body);
+            endpoint.failure = read_failure;
+            const lost = transport.request_fn(connection, std.testing.allocator, call, 1000, .{});
+            try std.testing.expectEqual(mapFailure(read_failure), lost.failure);
+            endpoint.failure = null;
+            const next = transport.request_fn(connection, std.testing.allocator, call, 1000, .{});
+            try std.testing.expect(next == .response);
+            defer std.testing.allocator.free(next.response.body);
+            try std.testing.expectEqual(@as(u32, 200), next.response.http_status);
+            try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", next.response.body);
+            // The server received every call, the last with the same session.
+            try std.testing.expectEqual(@as(usize, 3), endpoint.calls);
+            try std.testing.expect(endpoint.headers_valid);
+        }
+    }
+}
+
+const ExchangeCase = struct {
+    era: connector.Era = .modern_2026_07_28,
+    /// The server issues this session on a first, healthy exchange.
+    session: []const u8 = &.{},
+    notify: bool = false,
+    status: u16 = 200,
+    notification_status: u16 = 202,
+    pong_status: u16 = 202,
+    content_type: []const u8 = "application/json",
+    body: ?[]const u8 = null,
+    skip_finish: bool = false,
+    changed_session: ?[]const u8 = null,
+    /// The failing exchange reports this failure, or else a complete
+    /// response with `http_status`.
+    failure: ?connector.Failure = null,
+    http_status: u32 = 0,
+    usable: bool,
+};
+
+fn expectExchangeCase(case: ExchangeCase) !void {
+    var endpoint: FakeEndpoint = .{
+        .expected_protocol_version = protocolVersion(case.era),
+        .session_token = case.session,
+        .expected_session_token = case.session,
+    };
+    var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability(), .max_response_bytes = 64 });
+    defer backend.deinit() catch unreachable;
+    const transport = backend.transport();
+    const connection = transport.open_fn(transport.context, .actual, case.era, 1000).connection;
+    defer transport.close_fn(connection);
+    if (case.session.len != 0) {
+        const first = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
+        try std.testing.expect(first == .response);
+        std.testing.allocator.free(first.response.body);
+    }
+    endpoint.status = case.status;
+    endpoint.notification_status = case.notification_status;
+    endpoint.pong_status = case.pong_status;
+    endpoint.content_type = case.content_type;
+    endpoint.response_body = case.body;
+    endpoint.skip_finish = case.skip_finish;
+    if (case.changed_session) |value| endpoint.session_token = value;
+    if (case.notify) {
+        try std.testing.expectEqual(case.failure, transport.notify_fn(connection, initialized_notification, 1000, .{}));
+    } else {
+        const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
+        defer if (outcome == .response) std.testing.allocator.free(outcome.response.body);
+        if (case.failure) |failure| {
+            try std.testing.expect(outcome == .failure);
+            try std.testing.expectEqual(failure, outcome.failure);
+        } else {
+            try std.testing.expect(outcome == .response);
+            try std.testing.expectEqual(case.http_status, outcome.response.http_status);
+        }
+    }
+    endpoint.session_token = case.session;
+    try expectNextExchanges(transport, connection, &endpoint, case.usable);
+}
+
+const over_bound_result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"" ++ "x" ** 64 ++ "\"}}";
+
+test "HTTP status, bound and early-end failures leave the connection usable" {
+    for ([_]ExchangeCase{
+        // Complete error responses go to AgentCore as they are.
+        .{ .status = 502, .body = "error evidence", .http_status = 502, .usable = true },
+        .{ .status = 401, .body = "error evidence", .http_status = 401, .usable = true },
+        .{ .status = 403, .body = "error evidence", .http_status = 403, .usable = true },
+        // A 2026-07-28 404 answers an unknown method; it never ends a session.
+        .{ .session = "modern-session", .status = 404, .body = "not found", .http_status = 404, .usable = true },
+        .{ .session = "modern-session", .notify = true, .notification_status = 404, .failure = .server, .usable = true },
+        // A Classic 404 without a session is no session's end either.
+        .{ .era = .compat_2025_11_25, .status = 404, .body = "not found", .http_status = 404, .usable = true },
+        .{ .notify = true, .notification_status = 500, .failure = .server, .usable = true },
+        // A response beyond this request's bounds loses only its answer.
+        .{ .body = over_bound_result, .failure = .indeterminate, .usable = true },
+        .{ .content_type = "text/event-stream", .body = "data: " ++ over_bound_result ++ "\n\n", .failure = .indeterminate, .usable = true },
+        .{ .status = 502, .body = "x" ** 100, .failure = .server, .usable = true },
+        .{ .status = 401, .body = "x" ** 100, .failure = .auth, .usable = true },
+        // The stream ends after a priming event, before the response.
+        .{ .content_type = "text/event-stream", .body = "id: primed\ndata:\n\n", .failure = .indeterminate, .usable = true },
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .content_type = "text/event-stream", .body = "id: primed\ndata:\n\n", .failure = .indeterminate, .usable = true },
+    }) |case| try expectExchangeCase(case);
+}
+
+test "HTTP expired sessions and broken protocol retire the connection" {
+    for ([_]ExchangeCase{
+        // The server no longer knows this Classic session: the complete 404
+        // still reaches AgentCore, then nothing more is sent.
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .status = 404, .body = "gone", .http_status = 404, .usable = false },
+        .{ .era = .compat_2025_06_18, .session = "classic-session", .status = 404, .body = "gone", .http_status = 404, .usable = false },
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .status = 404, .body = "x" ** 100, .failure = .server, .usable = false },
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .notify = true, .notification_status = 404, .failure = .server, .usable = false },
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .content_type = "text/event-stream", .body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", .pong_status = 404, .failure = .server, .usable = false },
+        // Not a JSON-RPC response, or not the one requested.
+        .{ .body = "not json", .failure = .fatal, .usable = false },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", .failure = .fatal, .usable = false },
+        .{ .content_type = "text/event-stream", .body = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n", .failure = .fatal, .usable = false },
+        // A success of the wrong media type.
+        .{ .content_type = "text/html", .body = "<html></html>", .failure = .fatal, .usable = false },
+        // The effect reports success without a whole response.
+        .{ .skip_finish = true, .failure = .fatal, .usable = false },
+        // The response changes the session.
+        .{ .era = .compat_2025_11_25, .session = "classic-session", .changed_session = "other-session", .failure = .fatal, .usable = false },
+    }) |case| try expectExchangeCase(case);
+}
+
+test "HTTP retires a connection that cannot allocate for a response" {
+    var endpoint: FakeEndpoint = .{};
+    var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability() });
+    defer backend.deinit() catch unreachable;
+    const transport = backend.transport();
+    const connection = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
+    defer transport.close_fn(connection);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const outcome = transport.request_fn(connection, failing.allocator(), list_request, 1000, .{});
+    try std.testing.expect(outcome == .failure);
+    try std.testing.expectEqual(connector.Failure.fatal, outcome.failure);
+    try std.testing.expectEqual(@as(usize, 0), endpoint.calls);
+    try expectNextExchanges(transport, connection, &endpoint, false);
 }
 
 test "HTTP complete authorization response preserves status for AgentCore" {
@@ -1712,9 +1974,11 @@ test "HTTP pong continuation retains the cumulative bytes and original deadline"
         const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 1000).connection;
         defer transport.close_fn(connection);
         const outcome = transport.request_fn(connection, std.testing.allocator, list_request, if (deadline) 30 else 1000, .{});
-        try std.testing.expectEqual(if (deadline) connector.Failure.timeout else .fatal, outcome.failure);
+        // Past the deadline, or past the bytes the response may discard.
+        try std.testing.expectEqual(if (deadline) connector.Failure.timeout else .indeterminate, outcome.failure);
         try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
         try std.testing.expectEqual(@as(usize, 1), endpoint.pongs);
+        try expectNextExchanges(transport, connection, &endpoint, true);
     }
 }
 
@@ -1736,6 +2000,7 @@ test "HTTP cannot reply into a changed session on an existing connection" {
     try std.testing.expectEqual(connector.Failure.fatal, second.failure);
     try std.testing.expectEqual(@as(usize, 2), endpoint.calls);
     try std.testing.expectEqual(@as(usize, 0), endpoint.pongs);
+    try expectNextExchanges(transport, connection, &endpoint, false);
 }
 
 test "HTTP many pongs fit one bounded response reservation without per-pong buffers" {
@@ -1760,8 +2025,15 @@ test "HTTP many pongs fit one bounded response reservation without per-pong buff
 test "HTTP SSE rejects response mismatch byte exhaustion and missing terminal envelope without replaying POST" {
     const notification = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
     const flood = notification ** 129 ++ "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
-    for ([_][]const u8{ flood, "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n", "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n" }) |body| {
-        var endpoint: FakeEndpoint = .{ .content_type = "text/event-stream", .response_body = body };
+    const Case = struct { body: []const u8, failure: connector.Failure };
+    for ([_]Case{
+        // Discarded notifications past the bound lose only this answer.
+        .{ .body = flood, .failure = .indeterminate },
+        // A response to another request, or a ping 2026-07-28 forbids, breaks the protocol.
+        .{ .body = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n", .failure = .fatal },
+        .{ .body = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n\n", .failure = .fatal },
+    }) |case| {
+        var endpoint: FakeEndpoint = .{ .content_type = "text/event-stream", .response_body = case.body };
         var backend = try Backend.init(.{ .io = std.testing.io, .allocator = std.testing.allocator, .endpoint = endpoint.capability(), .max_response_bytes = 1024 });
         defer backend.deinit() catch unreachable;
         const transport = backend.transport();
@@ -1772,7 +2044,9 @@ test "HTTP SSE rejects response mismatch byte exhaustion and missing terminal en
         defer transport.close_fn(connection);
         const outcome = transport.request_fn(connection, std.testing.allocator, list_request, 1000, .{});
         try std.testing.expect(outcome == .failure);
+        try std.testing.expectEqual(case.failure, outcome.failure);
         try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
+        try expectNextExchanges(transport, connection, &endpoint, case.failure != .fatal);
     }
 }
 
@@ -1846,4 +2120,6 @@ test "modern HTTP fails a server ping without sending a pong" {
     defer if (outcome == .response) std.testing.allocator.free(outcome.response.body);
     try std.testing.expectEqual(@as(usize, 0), endpoint.pongs);
     try std.testing.expect(outcome == .failure and outcome.failure == .fatal);
+    endpoint.validate_metadata = true;
+    try expectNextExchanges(transport, connection, &endpoint, false);
 }
