@@ -5790,6 +5790,20 @@ pub const Runtime = struct {
         return (self.findConst(task_id) orelse return error.UnknownTask).durable.project_id;
     }
 
+    pub fn taskPinned(self: *const Runtime, task_id: u64) MutationError!bool {
+        return (self.findConst(task_id) orelse return error.UnknownTask).durable.pinned;
+    }
+
+    /// Same admission as project membership: both only organize navigation.
+    pub fn setPinned(self: *Runtime, task_id: u64, pinned: bool) MutationError!bool {
+        const task = self.find(task_id) orelse return error.UnknownTask;
+        if (task.read_only_history != null) return error.TaskReadOnly;
+        if (task.deletion == .deleting or task.runtime.close_requested) return error.TaskBusy;
+        if (task.durable.pinned == pinned) return false;
+        task.durable.pinned = pinned;
+        return true;
+    }
+
     pub fn setProject(self: *Runtime, task_id: u64, project_id: ?u64) MutationError!bool {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskReadOnly;

@@ -4471,7 +4471,19 @@ pub const Runtime = struct {
     pub fn removeProjectAtEpoch(self: *Runtime, workspace_id: u64, expected_workspace_epoch: u64) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const previous = try self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false);
-        errdefer _ = self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, previous) catch unreachable;
+        errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
+        try self.commitTaskStateBestEffort();
+        self.bumpRevision();
+    }
+
+    /// Pins or unpins a project entry. The pin is the user's organization
+    /// fact; it never reorders Workspaces or moves Tasks between projects.
+    pub fn setProjectPinnedAtEpoch(self: *Runtime, workspace_id: u64, expected_workspace_epoch: u64, pinned: bool) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const previous = try self.workspace.setProjectPinned(workspace_id, expected_workspace_epoch, pinned);
+        if (previous.pinned == pinned) return;
+        errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
+        self.approval_history_dirty = true;
         try self.commitTaskStateBestEffort();
         self.bumpRevision();
     }
@@ -6232,6 +6244,22 @@ pub const Runtime = struct {
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) Error!?u64 {
         return self.task_runtime.taskProjectId(task_id);
+    }
+
+    pub fn taskPinned(self: *const Runtime, task_id: u64) Error!bool {
+        return self.task_runtime.taskPinned(task_id);
+    }
+
+    /// Pins or unpins a Task. Like project membership this only organizes
+    /// navigation: recent order, project and execution stay as they are.
+    pub fn setTaskPinned(self: *Runtime, task_id: u64, pinned: bool) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        if (try self.task_runtime.setPinned(task_id, pinned)) {
+            self.approval_history_dirty = true;
+            self.commitTaskStateNoFail();
+            self.bumpRevision();
+        }
     }
 
     pub fn setTaskProject(self: *Runtime, task_id: u64, project_id: ?u64) Error!void {
@@ -9135,6 +9163,7 @@ pub const Runtime = struct {
                 .display_name = workspace.display_name,
                 .visible = workspace.visible,
                 .project_entry = workspace.project_entry,
+                .project_pinned = workspace.project_pinned,
                 .recent_order = workspace.recent_order,
             }, self.workspaceStorage()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -9268,6 +9297,7 @@ pub const Runtime = struct {
                 .display_name = workspace.display_name,
                 .visible = workspace.visible,
                 .project_entry = workspace.project_entry,
+                .project_pinned = workspace.project_pinned,
                 .recent_order = workspace.recent_order,
             };
             workspace_index += 1;
@@ -27771,6 +27801,136 @@ test "Task project membership is last-writer-wins and keeps execution and hidden
     try std.testing.expectError(error.ProjectUnavailable, control.setTaskProject(3, project));
     try std.testing.expectEqual(@as(?u64, null), try control.taskProjectId(3));
     try std.testing.expectEqual(recent_order, task.durable.recent_order);
+}
+
+test "Task pins only organize navigation and survive restart" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    var id: u64 = 0;
+    {
+        var control = try testRuntimeWith(.{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        const task = control.testTaskSlots()[0].?;
+        id = task.durable.id;
+        const recent_order = task.durable.recent_order;
+        const project = task.durable.project_id;
+        const workspace = task.durable.workspace_id;
+        try std.testing.expectError(error.UnknownTask, control.setTaskPinned(id + 100, true));
+        const before = control.currentRevision();
+        const commits = persistence.commits;
+        try control.setTaskPinned(id, true);
+        try std.testing.expect(try control.taskPinned(id));
+        try std.testing.expect(control.currentRevision() > before);
+        try std.testing.expect(persistence.commits > commits);
+        const settled = control.currentRevision();
+        try control.setTaskPinned(id, true); // A repeated target changes nothing.
+        try std.testing.expectEqual(settled, control.currentRevision());
+        try std.testing.expectEqual(recent_order, task.durable.recent_order);
+        try std.testing.expectEqual(project, task.durable.project_id);
+        try std.testing.expectEqual(workspace, task.durable.workspace_id);
+
+        task.deletion = .deleting;
+        try std.testing.expectError(error.TaskBusy, control.setTaskPinned(id, false));
+        task.deletion = .idle;
+        try std.testing.expect(try control.taskPinned(id));
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{ .task_persistence = persistence.capability(persistence.storage[0..persistence.len]) });
+    defer restored.deinit();
+    try std.testing.expect(try restored.taskPinned(id));
+}
+
+test "archiving a pinned Task keeps the pin for when it returns" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTaskSlots()[0].?;
+    _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
+    finalizeTestTerminalEvents(&control);
+    try control.setTaskPinned(3, true);
+    try control.setTaskArchived(3, true);
+    try std.testing.expect(try control.taskPinned(3));
+    var wire = try control.buildTaskStateWire();
+    defer wire.deinit();
+    try std.testing.expect(wire.state.tasks[0].pinned and wire.state.tasks[0].archived);
+    try control.setTaskArchived(3, false);
+    try std.testing.expect(try control.taskPinned(3));
+}
+
+test "project pins need the project entry and leave with it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var control = try testRuntime();
+    defer control.deinit();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    const epoch = control.workspace.facts(id).?.epoch;
+    const recent_order = control.workspace.facts(id).?.recent_order;
+    try std.testing.expectError(error.WorkspaceEpochMismatch, control.setProjectPinnedAtEpoch(id, epoch + 1, true));
+    const before = control.currentRevision();
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try std.testing.expect(control.workspace.facts(id).?.project_pinned);
+    try std.testing.expect(control.currentRevision() > before);
+    const settled = control.currentRevision();
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try std.testing.expectEqual(settled, control.currentRevision());
+    try std.testing.expectEqual(recent_order, control.workspace.facts(id).?.recent_order);
+    {
+        var wire = try control.buildTaskStateWire();
+        defer wire.deinit();
+        for (wire.state.workspaces) |workspace| try std.testing.expectEqual(workspace.id == id, workspace.project_pinned);
+    }
+
+    // Removing the project entry drops its pin; adding the project back
+    // does not bring the pin back.
+    try control.removeProjectAtEpoch(id, epoch);
+    try std.testing.expect(!control.workspace.facts(id).?.project_pinned);
+    try std.testing.expectError(error.UnknownWorkspace, control.setProjectPinnedAtEpoch(id, epoch, true));
+    try control.setProjectPinnedAtEpoch(id, epoch, false);
+    try std.testing.expectEqual(id, try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expect(control.workspace.facts(id).?.project_entry);
+    try std.testing.expect(!control.workspace.facts(id).?.project_pinned);
+
+    // Revoking the directory drops it too; a Task pin is not the project's.
+    try control.setProjectPinnedAtEpoch(id, epoch, true);
+    try control.setTaskProject(3, id);
+    try control.setTaskPinned(3, true);
+    try control.removeWorkspaceAtEpoch(id, epoch);
+    const revoked = control.workspace.facts(id).?;
+    try std.testing.expect(!revoked.visible and !revoked.project_entry and !revoked.project_pinned);
+    try std.testing.expectError(error.UnknownWorkspace, control.setProjectPinnedAtEpoch(id, revoked.epoch, true));
+    try std.testing.expect(try control.taskPinned(3));
+}
+
+test "restored project pins come back with their project entry" {
+    const Restore = struct {
+        fn restore(context: ?*anyopaque) anyerror!?task_persistence.RecoveredState {
+            const self: *TestTaskPersistence = @ptrCast(@alignCast(context.?));
+            const recovered = try task_persistence.decodeRecovering(std.testing.allocator, self.fixture_restore.?, persistenceLimits(.{}, 16));
+            // The framed test store has no project pins; SQL carries them.
+            for (recovered.value.workspaces) |*workspace| workspace.project_pinned = workspace.project_entry;
+            return recovered;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    const limits: Limits = .{ .max_tasks = 1 };
+    {
+        var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    }
+    var capability = persistence.capability(persistence.storage[0..persistence.len]);
+    capability.restore_fn = Restore.restore;
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{ .task_persistence = capability });
+    defer restored.deinit();
+    const workspace = restored.workspace.facts(1).?;
+    try std.testing.expect(workspace.project_entry and workspace.project_pinned);
 }
 
 test "revoking a project directory releases directory quota without projecting its retained identity" {

@@ -38,6 +38,7 @@ pub const choose_workspace = "metawork.workspaces.choose";
 pub const open_workspace = "metawork.workspaces.open";
 pub const remove_workspace = "metawork.workspaces.remove";
 pub const remove_project = "metawork.workspaces.removeProject";
+pub const set_project_pinned = "metawork.workspaces.setProjectPinned";
 pub const choose_automatic_workspace_root = "metawork.workspaces.chooseAutomaticRoot";
 pub const reset_automatic_workspace_root = "metawork.workspaces.resetAutomaticRoot";
 pub const retry_automatic_workspace_root = "metawork.workspaces.retryAutomaticRoot";
@@ -135,6 +136,7 @@ pub const refresh_task_skill_catalog = "metawork.tasks.refreshSkillCatalog";
 pub const cancel = "metawork.tasks.cancel";
 pub const respond_ui = "metawork.tasks.respondUi";
 pub const set_task_project = "metawork.tasks.setProject";
+pub const set_task_pinned = "metawork.tasks.setPinned";
 pub const rename_task = "metawork.tasks.rename";
 pub const archive_task = "metawork.tasks.archive";
 pub const mark_task_completion_seen = "metawork.tasks.markCompletionSeen";
@@ -181,6 +183,7 @@ pub const product = [_][]const u8{
     open_workspace,
     remove_workspace,
     remove_project,
+    set_project_pinned,
     choose_automatic_workspace_root,
     reset_automatic_workspace_root,
     retry_automatic_workspace_root,
@@ -279,6 +282,7 @@ pub const product = [_][]const u8{
     respond_ui,
     rename_task,
     set_task_project,
+    set_task_pinned,
     archive_task,
     mark_task_completion_seen,
     delete_task,

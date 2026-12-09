@@ -1693,6 +1693,7 @@ export type TaskSummary = Pick<
 > & {
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
+  pinned: boolean;
   historyReadOnly: boolean;
   activeCompactPhase: CompactView["phase"] | null;
   lastCompactPhase: CompactView["phase"] | null;
@@ -1900,6 +1901,7 @@ export type WorkspaceView = {
   epoch: string;
   kind: "manual" | "automatic";
   projectEntry: boolean;
+  projectPinned: boolean;
   displayName: string;
   canonicalRoot: string;
   redacted: boolean;
@@ -2344,6 +2346,24 @@ export type McpConnectionTestResult = {
     | "needs_authentication"
     | "rejected"
     | "unavailable";
+};
+export type TaskPinnedResult =
+  | { applied: true; taskId: string; pinned: boolean; reason: null }
+  | {
+      applied: false;
+      taskId: string;
+      pinned: null;
+      reason: "task_missing" | "task_unavailable" | "shutting_down";
+    };
+export type ProjectPinResult = {
+  accepted: boolean;
+  workspaceId: string;
+  reason:
+    | "workspace_unavailable"
+    | "workspace_changed"
+    | "workspace_removing"
+    | "capacity_reached"
+    | null;
 };
 export type TaskProjectResult =
   | { applied: true; taskId: string; projectId: string | null; reason: null }

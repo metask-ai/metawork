@@ -252,6 +252,11 @@ pub const WorkspaceIdentity = struct {
     workspaceId: []const u8,
     expectedWorkspaceEpoch: []const u8,
 };
+pub const WorkspaceProjectPin = struct {
+    workspaceId: []const u8,
+    expectedWorkspaceEpoch: []const u8,
+    pinned: bool,
+};
 pub const AutomaticWorkspaceRootMutation = struct {
     expectedGeneration: []const u8,
 };
@@ -818,6 +823,7 @@ pub const AttachmentReceiveAppend = struct {
     dataBase64: []const u8,
 };
 pub const TaskSetProject = struct { taskId: []const u8, projectId: ?[]const u8 };
+pub const TaskSetPinned = struct { taskId: []const u8, pinned: bool };
 pub const TaskRename = struct { taskId: []const u8, title: []const u8 };
 pub const TaskArchive = struct { taskId: []const u8, archived: bool };
 pub const TaskDelete = struct { taskId: []const u8 };

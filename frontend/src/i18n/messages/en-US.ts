@@ -13,6 +13,13 @@ export const enUS = {
   "task.change_project": "Change project",
   "task.project_change_failed":
     "Could not change the project. Refresh and try again.",
+  "task.pin_failed": "Could not update the pin. Refresh and try again.",
+  "task.pin_not_confirmed":
+    "The pin change is not confirmed. Refresh to check whether it is pinned.",
+  "workspace.pin_failed":
+    "Could not update the project pin. Refresh and try again.",
+  "workspace.pin_not_confirmed":
+    "The project pin change is not confirmed. Refresh to check whether it is pinned.",
   "task.draft_preserved":
     "Your original draft was kept. You are viewing the destination project’s draft.",
   "workspace.search": "Search directories",
@@ -682,6 +689,11 @@ export const enUS = {
   "task.list": "Tasks",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
+  "task.pinned": "Pinned",
+  "task.expand_pinned": "Expand pinned",
+  "task.collapse_pinned": "Collapse pinned",
+  "workspace.pin": "Pin project",
+  "workspace.unpin": "Unpin project",
   "task.expand_recent": "Expand recent conversations",
   "task.collapse_recent": "Collapse recent conversations",
   "task.recent": "Recent",
@@ -1224,6 +1236,8 @@ export const enUS = {
   "task.signal.archived": "Archived",
   "task.actions": "Task actions",
   "task.actions_for": "Actions for “{title}”",
+  "task.pin": "Pin conversation",
+  "task.unpin": "Unpin conversation",
   "task.rename": "Rename",
   "task.rename_title": "Rename task",
   "task.rename_name": "Task name",
