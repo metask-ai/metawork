@@ -1,5 +1,101 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "model_picker.guide.glm_5_3.label": "优先推荐",
+  "model_picker.guide.glm_5_3.description":
+    "需要拆解复杂问题、编写代码或形成完整方案时，建议优先尝试",
+  "model_picker.guide.glm_5_3_flash.label": "日常推荐",
+  "model_picker.guide.glm_5_3_flash.description":
+    "适合日常问答、文字整理与截图分析，作为常用模型入口",
+  "model_picker.guide.deepseek_v4_1_flash_1017.label": "省钱之选",
+  "model_picker.guide.deepseek_v4_1_flash_1017.description":
+    "适合控制日常使用成本，处理问答、代码说明和图文分析",
+  "model_picker.guide.claude_fable_5_1.label": "深度分析",
+  "model_picker.guide.claude_fable_5_1.description":
+    "适合需要反复推敲的方案、长文整理和代码审阅",
+  "model_picker.guide.claude_opus_5_5.label": "复杂任务",
+  "model_picker.guide.claude_opus_5_5.description":
+    "适合复杂代码修改、跨材料分析和需要持续迭代的任务",
+  "model_picker.guide.claude_sonnet_5.label": "日常办公",
+  "model_picker.guide.claude_sonnet_5.description":
+    "适合日常办公、代码开发与资料分析，兼顾文字处理和多步骤任务",
+  "model_picker.guide.doubao_seed_2_1_pro_260628.label": "视频理解",
+  "model_picker.guide.doubao_seed_2_1_pro_260628.description":
+    "适合结合图片或视频整理要点，并用中文形成说明",
+  "model_picker.guide.doubao_seed_2_1_pro_260915.label": "视频理解",
+  "model_picker.guide.doubao_seed_2_1_pro_260915.description":
+    "适合从图文与视频材料中提取信息，整理分析结论",
+  "model_picker.guide.gemini_3_8_flash.label": "资料整理",
+  "model_picker.guide.gemini_3_8_flash.description":
+    "适合图文和视频资料整理，也可用于日常代码辅助",
+  "model_picker.guide.gemini_4_argon.label": "深入推理",
+  "model_picker.guide.gemini_4_argon.description":
+    "适合复杂推理、代码工程，以及图文和视频材料的综合分析",
+  "model_picker.guide.gemini_4_carbon.label": "研究分析",
+  "model_picker.guide.gemini_4_carbon.description":
+    "适合需要深入分析的技术问题、研究材料和复杂方案",
+  "model_picker.guide.gemini_4_hydrogen.label": "日常助手",
+  "model_picker.guide.gemini_4_hydrogen.description":
+    "适合日常代码辅助、文字整理和常规资料问答",
+  "model_picker.guide.gemini_4_neon.label": "编程助手",
+  "model_picker.guide.gemini_4_neon.description":
+    "适合代码实现、专业资料整理和多步骤问题分析",
+  "model_picker.guide.gpt_6_1_sol.label": "编程助手",
+  "model_picker.guide.gpt_6_1_sol.description":
+    "适合代码修改、专业材料整理和需要结合图片的问答",
+  "model_picker.guide.gpt_6_2_astra.label": "深入推理",
+  "model_picker.guide.gpt_6_2_astra.description":
+    "适合深入推理、复杂工程问题和需要多轮推敲的分析",
+  "model_picker.guide.gpt_6_2_sol.label": "编程助手",
+  "model_picker.guide.gpt_6_2_sol.description":
+    "适合代码开发、材料分析和日常专业图文任务",
+  "model_picker.guide.hy4_flash.label": "日常助手",
+  "model_picker.guide.hy4_flash.description":
+    "适合常规问答、图文信息提取和轻量文字处理",
+  "model_picker.guide.hy4.label": "中文图文",
+  "model_picker.guide.hy4.description":
+    "适合中文资料处理、图表分析和截图相关问答",
+  "model_picker.guide.mimo_v2_6_flash.label": "图文整理",
+  "model_picker.guide.mimo_v2_6_flash.description":
+    "适合高频办公、代码辅助和图文资料整理",
+  "model_picker.guide.mimo_v2_6_pro.label": "代码分析",
+  "model_picker.guide.mimo_v2_6_pro.description":
+    "适合代码分析、较长材料整理和图文问答",
+  "model_picker.guide.qwen3_8_flash.label": "文档整理",
+  "model_picker.guide.qwen3_8_flash.description":
+    "适合代码辅助、长文档整理和图片相关问答",
+  "model_picker.guide.qwen3_8_max.label": "方案分析",
+  "model_picker.guide.qwen3_8_max.description":
+    "可用于长文分析、方案撰写及图文材料问答",
+  "model_picker.guide.qwen3_8_omni_flash.label": "图文整理",
+  "model_picker.guide.qwen3_8_omni_flash.description":
+    "适合图文材料分析；音视频理解需先确认当前接入链路",
+  "model_picker.guide.qwen4_max.label": "复杂方案",
+  "model_picker.guide.qwen4_max.description":
+    "适合需要分步推理的方案、代码问题和图文分析",
+  "model_picker.guide.kimi_k3_1_pro.label": "长文研读",
+  "model_picker.guide.kimi_k3_1_pro.description":
+    "适合长材料整理、代码任务，以及图片和视频内容分析",
+  "model_picker.close": "关闭模型菜单",
+  "model_picker.no_description": "暂无模型简介。",
+  "model_picker.back": "返回模型列表",
+  "model_picker.load": "忙闲",
+  "model_picker.ratio": "消耗倍率",
+  "model_picker.no_data": "暂无数据",
+  "model_picker.unknown": "未提供",
+  "model_picker.reasoning": "推理",
+  "model_picker.details": "模型详情",
+  "model_picker.official": "Metask 模型",
+  "model_picker.inputs": "支持能力",
+  "model_picker.text": "文字",
+  "model_picker.image": "识图",
+  "model_picker.audio": "理解声音",
+  "model_picker.video": "理解视频",
+  "model_picker.pdf": "读 PDF",
+  "model_picker.input_limit": "输入上限",
+  "model_picker.output_limit": "输出上限",
+  "model_picker.current_load": "当前负载",
+  "model_picker.score": "AA 评分",
+  "model_picker.data_note": "尚未提供负载、评分和消耗倍率数据。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",

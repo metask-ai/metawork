@@ -1759,38 +1759,21 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   const customOption = await screen.findByRole("option", {
     name: /gpt-5.6-sol/,
   });
-  assert.equal(customOption.textContent, "gpt-5.6-sol");
   assert.equal(
-    customOption.querySelector(".model-vendor-icon")?.dataset.vendor,
-    "custom",
+    customOption.querySelector(".model-picker-name")?.textContent,
+    "gpt-5.6-sol",
   );
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customOption.closest('[role="group"]'), customGroup);
   assert.equal(customGroup.querySelector("small"), null);
-  for (const [name, vendor] of [
-    ["minimax-m3", "minimax"],
-    ["glm-5.3-flash", "glm"],
-    ["DeepSeek-V4.1-Flash-1017", "deepseek"],
-    ["kimi-k3.1-pro", "kimi"],
-  ]) {
-    assert.equal(
-      screen
-        .getByRole("option", { name, exact: true })
-        .querySelector(".model-vendor-icon")?.dataset.vendor,
-      vendor,
-    );
-  }
   assert.deepEqual(
     screen
       .getAllByRole("option")
-      .map(
-        (option) =>
-          option.querySelector(".selection-menu-item-copy").textContent,
-      ),
+      .map((option) => option.querySelector(".model-picker-name").textContent),
     [
-      "minimax-m3",
       "glm-5.3-flash",
       "DeepSeek-V4.1-Flash-1017",
+      "minimax-m3",
       "kimi-k3.1-pro",
       "gpt-5.6-sol",
     ],
@@ -1912,14 +1895,11 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   assert.deepEqual(
     screen
       .getAllByRole("option")
-      .map(
-        (option) =>
-          option.querySelector(".selection-menu-item-copy").textContent,
-      ),
+      .map((option) => option.querySelector(".model-picker-name").textContent),
     [
-      "minimax-m3",
       "glm-5.3-flash",
       "DeepSeek-V4.1-Flash-1017",
+      "minimax-m3",
       "kimi-k3.1-pro",
       "gpt-5.6-sol",
     ],
