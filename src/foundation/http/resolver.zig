@@ -224,6 +224,25 @@ test "abandoned lookups keep capacity and can acquire a new subscriber" {
     try std.testing.expectEqual(16, (try reserved.wait(std.testing.io, end)).count);
 }
 
+test "system resolver returns a loopback address for localhost on the native worker" {
+    const io = std.testing.io;
+    const query = try Query.subscribe(.{ .bytes = "localhost" }, 0, 1, systemLookup);
+    defer query.release();
+    const addresses = try query.wait(io, .fromNow(io, .{ .clock = .boot, .raw = .fromSeconds(5) }));
+    var found = false;
+    for (addresses.values[0..addresses.count]) |address| {
+        const loopback = switch (address) {
+            .ip4 => |v4| v4.bytes[0] == 127,
+            .ip6 => |v6| std.mem.eql(u8, &v6.bytes, &Io.net.Ip6Address.loopback(0).bytes),
+        };
+        if (loopback) {
+            found = true;
+            std.debug.print("systemLookup(localhost) on {s}: {f}\n", .{ @tagName(builtin.os.tag), address });
+        }
+    }
+    try std.testing.expect(found);
+}
+
 test "system resolver returns on the configured native stack" {
     // Exercise the OS branch, including DnsQueryEx on Windows (localhost is
     // handled by std itself there). Either an address or a negative answer is

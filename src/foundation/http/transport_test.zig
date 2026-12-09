@@ -2030,6 +2030,48 @@ test "a slow upload and download outlive the idle budget while socket bytes adva
     try std.testing.expect(start.durationTo(Io.Clock.boot.now(std.testing.io)).toMilliseconds() > 350);
 }
 
+test "equal-sized chunks keep a buffered socket read alive past its idle budget" {
+    const io = std.testing.io;
+    const count = 48;
+    const payload = "ping";
+    // OneAnswer flushes each piece separately, 30 ms apart. Chunk headers
+    // refill the socket reader after the preceding chunk has been consumed.
+    const pieces = [_][]const u8{"4\r\n" ++ payload ++ "\r\n"} ** count ++ [_][]const u8{"0\r\n\r\n"};
+    const loopback: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server: OneAnswer = .{
+        .listener = try loopback.listen(io, .{}),
+        .head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        .pieces = &pieces,
+    };
+    defer server.listener.deinit(io);
+    var serving = try io.concurrent(OneAnswer.serve, .{&server});
+    defer serving.cancel(io) catch {};
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, io);
+    defer engine.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{server.listener.socket.address.getPort()});
+    var output: [count * payload.len]u8 = undefined;
+    const idle: Io.Duration = .fromMilliseconds(500);
+    const start = Io.Clock.boot.now(io);
+    const result = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .progress = .{
+        .connect = .fromSeconds(5),
+        .idle = idle,
+    } } }, plainGet, .{ url, &output });
+    const elapsed = start.durationTo(Io.Clock.boot.now(io));
+    const reply = switch (result.outcome) {
+        .completed => |value| try value,
+        .failed => |err| {
+            std.debug.print("equal-sized chunks stopped after {d} ms with {s}\n", .{ elapsed.toMilliseconds(), @errorName(err) });
+            return err;
+        },
+    };
+    try std.testing.expectEqual(@as(u16, 200), reply.status);
+    try std.testing.expectEqualStrings(payload ** count, output[0..reply.length]);
+    try std.testing.expect(elapsed.nanoseconds > idle.nanoseconds);
+    try serving.await(io);
+}
+
 test "a suspend jump expires a blocked network read on the next boot clock check" {
     const Sleep = struct {
         var jumped: std.atomic.Value(bool) = .init(false);

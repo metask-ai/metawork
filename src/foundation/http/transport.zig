@@ -1396,9 +1396,10 @@ fn watchedRead(reader: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
     const connection: *Client.Connection = @alignCast(@fieldParentPtr("stream_reader", stream));
     const slot: *Engine.Slot = @alignCast(@fieldParentPtr("client", connection.client));
     if (slot.progress) |op| op.beginTransfer();
-    const buffered = reader.end;
+    // readVec may reset both cursors before filling an exhausted buffer.
+    const buffered = reader.bufferedLen();
     const count = try slot.socket_reads.readVec(reader, data);
-    if (count != 0 or reader.end > buffered) {
+    if (count != 0 or reader.bufferedLen() > buffered) {
         if (slot.progress) |op| op.transferred();
     }
     return count;
