@@ -3499,8 +3499,7 @@ test "MCP OAuth records the real HTTP write boundary without weakening HTTPS pol
 test "MCP OAuth failed control registration cannot start DNS or POST" {
     const Probe = struct {
         var base: std.Io = undefined;
-        var entered: std.Io.Event = .unset;
-        var exited: bool = false;
+        var lookup_started = std.atomic.Value(bool).init(false);
         var registered: usize = 0;
         fn concurrent(userdata: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, run: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
             registered += 1;
@@ -3510,18 +3509,15 @@ test "MCP OAuth failed control registration cannot start DNS or POST" {
             return base.vtable.groupConcurrent(userdata, group, bytes, alignment, run);
         }
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(base);
-            defer exited = true;
-            entered.set(base);
-            try std.Io.sleep(base, .fromSeconds(60), .awake);
+            lookup_started.store(true, .release);
+            resolved.close(std.Io.Threaded.global_single_threaded.io());
             return error.UnknownHostName;
         }
     };
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     Probe.base = threaded.io();
-    Probe.entered = .unset;
-    Probe.exited = false;
+    Probe.lookup_started.store(false, .release);
     Probe.registered = 0;
     var vtable = Probe.base.vtable.*;
 
@@ -3536,7 +3532,7 @@ test "MCP OAuth failed control registration cannot start DNS or POST" {
     var body: [32]u8 = undefined;
     var headers: [32]u8 = undefined;
     try std.testing.expectError(error.NetworkBeforeSend, transport.transport().fetch(.{ .method = .post, .url = "https://oauth.invalid/token" }, &body, &headers));
-    try std.testing.expect(!Probe.exited);
+    try std.testing.expect(!Probe.lookup_started.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), Probe.registered);
 }
 
@@ -3600,7 +3596,7 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         var transport: StdHttpTransport = .{ .http_engine = &engine, .isolation = .public, .cancellation = &cancellation, .deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(30), .clock = .boot }) };
         var body: [32]u8 = undefined;
         var headers: [32]u8 = undefined;
-        const result = transport.transport().fetch(.{ .method = .post, .url = "https://oauth.invalid/token", .body = "fixture" }, &body, &headers);
+        const result = transport.transport().fetch(.{ .method = .post, .url = "https://" ++ @tagName(mode) ++ ".invalid/token", .body = "fixture" }, &body, &headers);
         try std.testing.expectError(switch (mode) {
             .complete => error.NetworkBeforeSend,
             .cancel => error.CancelledBeforeSend,

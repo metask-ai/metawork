@@ -82,9 +82,10 @@ test "Completion HTTP adapter public surface is analyzed" {
 
 test "Completion HTTP registration failure settles an already started request" {
     const Dns = struct {
+        var started = std.atomic.Value(bool).init(false);
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(std.testing.io);
-            try std.Io.sleep(std.testing.io, .fromSeconds(60), .awake);
+            started.store(true, .release);
+            resolved.close(std.Io.Threaded.global_single_threaded.io());
             return error.UnknownHostName;
         }
     };
@@ -101,6 +102,7 @@ test "Completion HTTP registration failure settles an already started request" {
         var cancellation = agent.CompletionCancellation.init(backend.transport());
         var buffer: [32]u8 = undefined;
         try std.testing.expectError(error.ResourceLimit, backend.transport().perform(.{ .url = "https://completion.invalid/messages", .headers = &.{}, .body = "fixture", .connect_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .source = "fixture-source" }, &cancellation, &buffer));
+        try std.testing.expect(!Dns.started.load(.acquire));
     }
 }
 

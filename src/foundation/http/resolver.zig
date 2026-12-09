@@ -254,6 +254,7 @@ test "system resolver returns on the configured native stack" {
         else => return err,
     };
     try std.testing.expect(query.done.isSet());
+    if (builtin.os.tag == .windows) try std.testing.expect(threaded.dl.DnsQueryEx.load(.acquire) != null);
     if (builtin.os.tag == .macos or builtin.os.tag == .windows) {
         std.debug.print("DNS stack on {s}: requested {d}, reported {d} bytes ({s})\n", .{
             @tagName(builtin.os.tag),                                                  stack_size, Probe.measured,

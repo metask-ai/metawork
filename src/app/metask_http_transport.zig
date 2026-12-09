@@ -281,12 +281,15 @@ test "Account deadline and cancellation during connection prove refresh was not 
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const SlowDns = struct {
+        var release: std.Io.Event = .unset;
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(std.testing.io);
-            try std.Io.sleep(std.testing.io, .fromSeconds(30), .awake);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            defer resolved.close(io);
+            release.waitUncancelable(io);
             return error.UnknownHostName;
         }
     };
+    defer SlowDns.release.set(std.Io.Threaded.global_single_threaded.io());
     const vtable = threaded.io().vtable.*;
 
     var engine: http.Engine = undefined;
@@ -310,9 +313,10 @@ test "Account deadline and cancellation during connection prove refresh was not 
 
 test "Account HTTP registration failure settles workers before reporting not sent" {
     const Dns = struct {
+        var started = std.atomic.Value(bool).init(false);
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(std.testing.io);
-            try std.Io.sleep(std.testing.io, .fromSeconds(60), .awake);
+            started.store(true, .release);
+            resolved.close(std.Io.Threaded.global_single_threaded.io());
             return error.UnknownHostName;
         }
     };
@@ -329,6 +333,7 @@ test "Account HTTP registration failure settles workers before reporting not sen
         var cancellation = metask_transport.Cancellation.init(engine.io);
         var buffer: [32]u8 = undefined;
         try std.testing.expectError(error.NetworkNotSent, adapter.accountTransport().perform(.{ .kind = .refresh_token, .principal = null, .control = .{ .cancellation = &cancellation, .deadline = std.Io.Clock.Timestamp.fromNow(engine.io, .{ .raw = .fromSeconds(60), .clock = .boot }) } }, &buffer));
+        try std.testing.expect(!Dns.started.load(.acquire));
     }
 }
 

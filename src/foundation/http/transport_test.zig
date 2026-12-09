@@ -138,8 +138,7 @@ const Faults = struct {
         return origin.durationTo(starts[index]).raw.toMilliseconds();
     }
 
-    fn lookup(userdata: ?*anyopaque, host: Io.net.HostName, queue: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
-        if (!std.mem.eql(u8, host.bytes, "fixture.test")) return original.vtable.netLookup(userdata, host, queue, options);
+    fn lookup(_: ?*anyopaque, _: Io.net.HostName, queue: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
         defer if (mode == .slow_dns) dns_exited.set(std.testing.io);
         defer queue.close(original);
         _ = dns_active.fetchAdd(1, .monotonic);
@@ -510,7 +509,8 @@ test "HTTP connect budget ends DNS and TCP with their typed failures before any 
         defer engine.deinit();
         var output: [8]u8 = undefined;
         var source: Io.Event = .unset;
-        const result = engine.run(.{ .consumer = .completion, .isolation = .public, .cancellation = .event(&source), .budget = .{ .connect = .fromSeconds(30) } }, fetch, .{ "http://fixture.test/post", "body", &output });
+        const url: []const u8 = if (mode == .slow_dns) "http://connect-budget.test/post" else "http://fixture.test/post";
+        const result = engine.run(.{ .consumer = .completion, .isolation = .public, .cancellation = .event(&source), .budget = .{ .connect = .fromSeconds(30) } }, fetch, .{ url, "body", &output });
         try std.testing.expectEqual(@as(@TypeOf(result.outcome), .{ .failed = if (mode == .slow_dns) error.DnsFailed else error.ConnectFailed }), result.outcome);
         try std.testing.expectEqual(contract.Send.not_sent, result.send);
         try expectDiagnosedOutcome(result);
@@ -538,7 +538,7 @@ test "HTTP deadline releases engine and caller before a blocked DNS lookup retur
     engine.lookup = Faults.lookup;
 
     var output: [8]u8 = undefined;
-    const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = backstop(io) } }, fetch, .{ "http://fixture.test/post", "body", &output });
+    const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = backstop(io) } }, fetch, .{ "http://deadline.test/post", "body", &output });
     try std.testing.expectEqual(@as(@TypeOf(result.outcome), .{ .failed = error.DeadlineExceeded }), result.outcome);
     try std.testing.expectEqual(contract.Send.not_sent, result.send);
     try expectDiagnosedOutcome(result);
