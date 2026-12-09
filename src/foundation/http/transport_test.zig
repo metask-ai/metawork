@@ -90,6 +90,7 @@ const Faults = struct {
     /// lookup or a connection attempt is in flight, so a case that needs its
     /// control to land in that phase does not race thread start-up against a
     /// short wall clock; such a case passes a backstop the clock never reaches.
+    var jumped: std.atomic.Value(bool) = .init(false);
     var arrival: enum { clock, dns, connect } = .clock;
     var arrived: Io.Event = .unset;
 
@@ -103,6 +104,7 @@ const Faults = struct {
         dns_exited = .unset;
         dns_active.store(0, .monotonic);
         failing_writes.store(0, .monotonic);
+        jumped.store(false, .release);
         arrival = .clock;
         arrived = .unset;
     }
@@ -110,8 +112,17 @@ const Faults = struct {
     /// The engine's only `.deadline` waits are the call's deadline and connect
     /// budget waiters; pacing and caps sleep for durations and pass through.
     fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-        if (arrival != .clock and timeout == .deadline) return arrived.wait(original);
+        if (arrival != .clock and timeout == .deadline) {
+            try arrived.wait(original);
+            jumped.store(true, .release);
+            return;
+        }
         return original.vtable.sleep(userdata, timeout);
+    }
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        const base = original.vtable.now(userdata, clock);
+        return if (clock == .boot and jumped.load(.acquire)) base.addDuration(.fromSeconds(60)) else base;
     }
 
     fn write(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) Io.net.Stream.Writer.Error!usize {
@@ -325,6 +336,7 @@ fn faultIo(threaded: *Io.Threaded, vtable: *Io.VTable, mode: Faults.Mode) Io {
     vtable.netConnectIp = Faults.connect;
     vtable.netWrite = Faults.write;
     vtable.sleep = Faults.sleep;
+    vtable.now = Faults.now;
     return .{ .userdata = threaded.io().userdata, .vtable = vtable };
 }
 
@@ -355,7 +367,8 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         var output: [8]u8 = undefined;
         const budget: http.Budget = if (connect_budget) .{ .connect = .fromSeconds(6) } else .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(6), .clock = .awake }) };
         const started: Io.Clock.Timestamp = .now(io, .awake);
-        const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = budget }, fetch, .{ url, "body", &output });
+        var source: Io.Event = .unset;
+        const result = engine.run(.{ .consumer = .metask, .isolation = .public, .cancellation = .event(&source), .budget = budget }, fetch, .{ url, "body", &output });
         const elapsed = started.untilNow(io).raw.toMilliseconds();
         // A reply proves the fixture accepted the connection. If the client
         // gave up earlier, cancel the pending accept before leaving.
@@ -496,7 +509,8 @@ test "HTTP connect budget ends DNS and TCP with their typed failures before any 
         engine.lookup = Faults.lookup;
         defer engine.deinit();
         var output: [8]u8 = undefined;
-        const result = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .connect = .fromSeconds(30) } }, fetch, .{ "http://fixture.test/post", "body", &output });
+        var source: Io.Event = .unset;
+        const result = engine.run(.{ .consumer = .completion, .isolation = .public, .cancellation = .event(&source), .budget = .{ .connect = .fromSeconds(30) } }, fetch, .{ "http://fixture.test/post", "body", &output });
         try std.testing.expectEqual(@as(@TypeOf(result.outcome), .{ .failed = if (mode == .slow_dns) error.DnsFailed else error.ConnectFailed }), result.outcome);
         try std.testing.expectEqual(contract.Send.not_sent, result.send);
         try expectDiagnosedOutcome(result);
@@ -916,7 +930,7 @@ test "HTTP refreshes the TLS clock on every new connection and rescans roots whe
     var clocks: [3]Io.Timestamp = undefined;
     for (0..3) |round| {
         if (round == 2) for (&engine.slots) |*slot| if (slot.ca_scanned) |value| {
-            slot.ca_scanned = value.subDuration(.{ .raw = .fromSeconds(301), .clock = .awake });
+            slot.ca_scanned = value.subDuration(.{ .raw = .fromSeconds(301), .clock = value.clock });
         };
         var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
         const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
@@ -1149,7 +1163,7 @@ fn pooledSlot(engine: *http.Engine) !*@TypeOf(engine.slots[0]) {
 }
 
 fn backdate(timestamp: *Io.Clock.Timestamp, milliseconds: i64) void {
-    timestamp.* = timestamp.subDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake });
+    timestamp.* = timestamp.subDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = timestamp.clock });
 }
 
 test "HTTP reuse honors a server Keep-Alive timeout of 5 s minus a 1 s margin" {
@@ -1283,7 +1297,7 @@ test "HTTP hourly reports include only new activity, with no repeated final repo
         try std.testing.expectEqual(0, records.count);
         engine.retire(.public);
         for (0..2) |index| {
-            engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = .awake });
+            engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = engine.reported.clock });
             _ = try runMethod(&engine, url, .GET).outcome.completed;
             const cumulative = engine.stats().consumers.get(.mcp);
             try std.testing.expectEqual(2 + index, cumulative.requests);
@@ -1310,7 +1324,7 @@ test "HTTP hourly reports include only new activity, with no repeated final repo
             defer fields.deinit();
             try std.testing.expect(fields.value.period_s >= 3600);
         }
-        engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = .awake });
+        engine.reported = engine.reported.addDuration(.{ .raw = .fromSeconds(-3600), .clock = engine.reported.clock });
     }
     try std.testing.expectEqual(3, records.count);
 }
@@ -1633,7 +1647,7 @@ fn streamedGet(operation: *http.Operation, url: []const u8, sink: *CountingSink)
 
 fn runStreamed(engine: *http.Engine, url: []const u8, sink: *CountingSink, cancellation: ?http.Cancellation) http.Result(http.Error!u16) {
     var control = laneControl(engine, true);
-    control.budget = .{ .connect = .fromSeconds(5) };
+    if (cancellation != null) control.budget = .{ .connect = .fromSeconds(5) };
     control.cancellation = cancellation;
     return engine.run(control, streamedGet, .{ url, sink });
 }
@@ -1865,7 +1879,7 @@ test "HTTP invalid headers stop at admission before lookup or connect" {
             defer request.deinit();
         }
         fn rejected(engine: *http.Engine, options: http.Operation.Options) !void {
-            const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .connect = .fromSeconds(1) } }, open, .{options});
+            const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .deadline = backstop(engine.io) } }, open, .{options});
             try std.testing.expectEqual(contract.Cause.invalid_request, result.diagnostic.?.cause);
             try std.testing.expectEqual(contract.Phase.admission, result.diagnostic.?.phase);
             try std.testing.expectEqual(contract.Send.not_sent, result.send);
@@ -1889,4 +1903,32 @@ test "HTTP invalid headers stop at admission before lookup or connect" {
             try Check.rejected(&engine, options);
         }
     }
+}
+
+test "connect budget alone refuses admission and boot time expires connections across suspend" {
+    const Clock = struct {
+        var slept: std.atomic.Value(bool) = .init(false);
+        fn now(_: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const value = clock.now(std.testing.io);
+            return if (clock == .boot and slept.load(.acquire)) value.addDuration(.fromSeconds(7200)) else value;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const io: Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const pool = try Pool.create(.{ .connections = 2 });
+    defer pool.destroy();
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, io);
+    defer engine.deinit();
+    var output: [16]u8 = undefined;
+    const refused = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .connect = .fromSeconds(1) } }, plainGet, .{ "http://fixture.test/", &output });
+    try std.testing.expectEqual(error.InvalidRequest, refused.outcome.failed);
+    try std.testing.expectEqual(contract.Send.not_sent, refused.send);
+
+    var url_buffer: [64]u8 = undefined;
+    const url = pool.url(&url_buffer);
+    try std.testing.expect(!(try runScoped(&engine, url, "sleep")));
+    Clock.slept.store(true, .release);
+    try std.testing.expect(!(try runScoped(&engine, url, "sleep")));
 }

@@ -1779,7 +1779,7 @@ const HttpContext = struct {
         const result = self.http_engine.run(.{
             .consumer = .mcp,
             .isolation = self.isolation,
-            .budget = .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(request.timeout_ms), .clock = .awake }) },
+            .budget = .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(request.timeout_ms), .clock = .boot }) },
             .cancellation = .{ .context = &request.cancellation, .requested_fn = requested, .wait_fn = waitCancellation },
         }, fetchOne, .{ self, request, sink });
         return switch (result.outcome) {

@@ -3547,6 +3547,7 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         var mode: enum { complete, cancel, deadline } = .complete;
         var exited: std.atomic.Value(bool) = .init(false);
         var entered: std.Io.Event = .unset;
+        var jumped: std.atomic.Value(bool) = .init(false);
         var release_dns: std.Io.Event = .unset;
 
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
@@ -3558,12 +3559,21 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
             return error.UnknownHostName;
         }
 
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const base = io.vtable.now(userdata, clock);
+            return if (clock == .boot and jumped.load(.acquire)) base.addDuration(.fromSeconds(60)) else base;
+        }
+
         /// The call's deadline is waited for as a `.deadline` sleep. In
         /// `.deadline` mode it arrives once the lookup is in flight; the other
         /// modes give it a backstop the clock never reaches, so each mode's
         /// result is decided by the lookup alone, not by thread start-up.
         fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-            if (mode == .deadline and timeout == .deadline) return entered.wait(io);
+            if (mode == .deadline and timeout == .deadline) {
+                try entered.wait(io);
+                jumped.store(true, .release);
+                return;
+            }
             return io.vtable.sleep(userdata, timeout);
         }
     };
@@ -3577,7 +3587,9 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         Dns.release_dns = .unset;
         var vtable = Dns.io.vtable.*;
 
+        Dns.jumped.store(false, .release);
         vtable.sleep = Dns.sleep;
+        vtable.now = Dns.now;
         const io: std.Io = .{ .userdata = Dns.io.userdata, .vtable = &vtable };
         var cancellation: Cancellation = .{ .io = io };
         Dns.cancellation = &cancellation;

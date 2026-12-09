@@ -113,8 +113,7 @@ pub const Budget = union(enum) {
     /// TCP and TLS, measured from admission.
     connect: Io.Duration,
     /// DNS, TCP and TLS from admission, then the answer from the first byte
-    /// written. Both are measured on the awake clock (which counts sleep on
-    /// Windows, where it is the performance counter).
+    /// written. Both include time asleep.
     phased: struct { connect: Io.Duration, response: Io.Duration },
 };
 
@@ -358,7 +357,7 @@ pub const Engine = struct {
 
     /// The engine must stay at this address until deinit, after its callers join.
     pub fn init(self: *Engine, allocator: std.mem.Allocator, io: Io) void {
-        self.* = .{ .io = io, .socket_vtable = io.vtable.*, .memory = .{ .backing = allocator }, .reported = .now(io, .awake) };
+        self.* = .{ .io = io, .socket_vtable = io.vtable.*, .memory = .{ .backing = allocator }, .reported = .now(io, .boot) };
         self.socket_vtable.netLookup = resolver.numericLookup;
         for (&self.slots) |*slot| slot.* = .{ .client = .{
             .io = .{ .vtable = &self.socket_vtable, .userdata = io.userdata },
@@ -377,14 +376,17 @@ pub const Engine = struct {
         self.* = undefined;
     }
 
-    pub fn run(self: *Engine, control: Control, comptime function: anytype, args: anytype) Result(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+    pub fn run(self: *Engine, requested: Control, comptime function: anytype, args: anytype) Result(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+        var control = requested;
+        if (control.budget == .deadline and control.budget.deadline.clock != .boot)
+            control.budget.deadline = .fromNow(self.io, .{ .raw = control.budget.deadline.durationFromNow(self.io).raw, .clock = .boot });
         const T = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
         const Outcome = union(enum) { completed: T, cancelled: void, deadline: void, connect_budget: void };
-        const started: Io.Clock.Timestamp = .now(self.io, .awake);
+        const started: Io.Clock.Timestamp = .now(self.io, .boot);
         var operation: Operation = .{ .engine = self, .control = control, .started = started, .connect_end = switch (control.budget) {
             .deadline => |deadline| deadline,
-            .connect => |duration| started.addDuration(.{ .raw = duration, .clock = .awake }),
-            .phased => |phases| started.addDuration(.{ .raw = phases.connect, .clock = .awake }),
+            .connect => |duration| started.addDuration(.{ .raw = duration, .clock = .boot }),
+            .phased => |phases| started.addDuration(.{ .raw = phases.connect, .clock = .boot }),
         } };
         self.mutex.lockUncancelable(self.io);
         const id = self.next_id;
@@ -392,7 +394,7 @@ pub const Engine = struct {
         self.mutex.unlock(self.io);
         operation.check() catch |err| return .{ .http_request = id, .outcome = .{ .failed = err }, .send = .not_sent, .diagnostic = operation.recordFailure(id, err) };
         // A continuation answers a held stream; it is never itself one.
-        if (control.continuation and control.standing)
+        if ((control.continuation and control.standing) or (control.budget == .connect and control.cancellation == null))
             return .{ .http_request = id, .outcome = .{ .failed = operation.fail(error.InvalidRequest) }, .send = .not_sent, .diagnostic = operation.recordFailure(id, error.InvalidRequest) };
         const lane: usize = if (control.standing) 2 else @intFromBool(control.continuation);
         self.mutex.lockUncancelable(self.io);
@@ -410,7 +412,7 @@ pub const Engine = struct {
             defer self.report(false);
             if (operation.slot) |slot| {
                 std.debug.assert(slot.client.connection_pool.used.first == null);
-                slot.idle = .now(self.io, .awake);
+                slot.idle = .now(self.io, .boot);
                 slot.idle_limit = operation.idle_limit;
                 if (slot.retire_on_release) {
                     slot.retire_on_release = false;
@@ -476,7 +478,7 @@ pub const Engine = struct {
     fn lease(self: *Engine, criteria: Client.ConnectionPool.Criteria, isolation: Isolation, fresh: bool) error{ResourceLimit}!Lease {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const now: Io.Clock.Timestamp = .now(self.io, .awake);
+        const now: Io.Clock.Timestamp = .now(self.io, .boot);
         var exact: ?*Slot = null;
         var empty: ?*Slot = null;
         var oldest: ?*Slot = null;
@@ -525,7 +527,7 @@ pub const Engine = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (!self.unreported) return;
-            const now: Io.Clock.Timestamp = .now(self.io, .awake);
+            const now: Io.Clock.Timestamp = .now(self.io, .boot);
             const elapsed = self.reported.durationTo(now).raw.toSeconds();
             if (!final and elapsed < summary_seconds) return;
             const previous = self.reported_stats;
@@ -618,6 +620,8 @@ pub const Operation = struct {
     opened: Io.Clock.Timestamp = undefined,
     /// End of DNS, TCP and TLS: the deadline, or admission plus the connect budget.
     connect_end: Io.Clock.Timestamp,
+    // Worker-owned. The original timer may still be reading connect_end.
+    retry_end: ?Io.Clock.Timestamp = null,
     /// 0 establishing, 1 established in time, 2 connect budget expired first.
     connect_state: std.atomic.Value(u32) = .init(0),
     /// 1 once the first HTTP write was admitted; a phased budget waits on it.
@@ -697,8 +701,19 @@ pub const Operation = struct {
         self.phase = .send;
     }
 
+    /// Kernel waits may count only awake time, including when the timestamp
+    /// used to calculate that relative wait counts suspend.
+    fn waitUntil(io_value: Io, end: Io.Clock.Timestamp) Io.Cancelable!void {
+        while (true) {
+            const now = Io.Clock.Timestamp.now(io_value, .boot);
+            if (now.compare(.gte, end)) return;
+            const next = now.addDuration(.{ .clock = .boot, .raw = .fromSeconds(1) });
+            try (if (next.compare(.lt, end)) next else end).wait(io_value);
+        }
+    }
+
     fn waitDeadline(self: *Operation) void {
-        self.control.budget.deadline.wait(self.io()) catch return;
+        waitUntil(self.io(), self.control.budget.deadline) catch return;
         self.stop();
     }
 
@@ -706,7 +721,7 @@ pub const Operation = struct {
     /// the connect budget. Once a connection is in hand the waiter parks until
     /// the call's own selection cancels it.
     fn waitConnectBudget(self: *Operation) void {
-        self.connect_end.wait(self.io()) catch return;
+        waitUntil(self.io(), self.connect_end) catch return;
         if (self.connect_state.cmpxchgStrong(0, 2, .acq_rel, .acquire) == null) {
             self.stop();
             return;
@@ -729,11 +744,11 @@ pub const Operation = struct {
                 }
                 continue;
             }
-            self.io().futexWaitTimeout(u32, &self.connect_state.raw, 0, .{ .deadline = self.connect_end }) catch return;
+            self.io().futexWaitTimeout(u32, &self.connect_state.raw, 0, .{ .duration = .{ .clock = .boot, .raw = .fromNanoseconds(@max(0, @min(std.time.ns_per_s, self.connect_end.durationFromNow(self.io()).raw.nanoseconds))) } }) catch return;
         }
         while (self.sent_signal.load(.acquire) == 0)
             self.io().futexWait(u32, &self.sent_signal.raw, 0) catch return;
-        Io.sleep(self.io(), response, .awake) catch return;
+        waitUntil(self.io(), .fromNow(self.io(), .{ .clock = .boot, .raw = response })) catch return;
         self.stop();
     }
 
@@ -789,7 +804,7 @@ pub const Operation = struct {
         };
         const criteria: Client.ConnectionPool.Criteria = .{ .host = host, .port = uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), .protocol = protocol };
         self.stats.requests += 1;
-        self.opened = .now(self.io(), .awake);
+        self.opened = .now(self.io(), .boot);
         const lease = self.engine.lease(criteria, self.control.isolation, options.fresh) catch |err| return self.fail(err);
         for (lease.expired[0..lease.expired_count]) |stale| self.engine.evict(stale);
         self.stats.expired += lease.expired_count;
@@ -816,7 +831,7 @@ pub const Operation = struct {
         if (connection == null) {
             if (protocol == .tls) try self.refreshTls(slot);
             connection = try self.connect(client, criteria);
-            slot.created = .now(self.io(), .awake);
+            slot.created = .now(self.io(), .boot);
         }
         errdefer dispose(connection.?);
         if (!self.established()) return self.fail(error.Cancelled);
@@ -850,7 +865,7 @@ pub const Operation = struct {
                 client.ca_bundle_lock.lockUncancelable(self.io());
                 defer client.ca_bundle_lock.unlock(self.io());
                 std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
-                slot.ca_scanned = .now(self.io(), .awake);
+                slot.ca_scanned = .now(self.io(), .boot);
             } else |err| {
                 if (err == error.Canceled) return self.fail(error.Cancelled);
                 if (slot.ca_scanned == null) return self.fail(error.TlsFailed);
@@ -869,7 +884,7 @@ pub const Operation = struct {
         const lane: usize = if (self.control.standing) 2 else @intFromBool(self.control.continuation);
         const query = resolver.Query.subscribe(host, lane, Engine.lane_limits[lane], self.engine.lookup) catch |err| return self.fail(err);
         defer query.release();
-        const resolved = query.wait(self.io(), if (self.retried) self.connect_end else null) catch |err|
+        const resolved = query.wait(self.io(), if (self.retried) self.retry_end orelse self.connect_end else null) catch |err|
             return self.fail(if (err == error.Canceled) error.Cancelled else error.DnsFailed);
         try self.check();
         const count = resolved.count;
@@ -892,7 +907,7 @@ pub const Operation = struct {
     /// A retry has its own establishment window. Under a connect budget the
     /// budget waiter has already let go, so every attempt is capped instead.
     fn connect(self: *Operation, client: *Client, criteria: Client.ConnectionPool.Criteria) Error!*Client.Connection {
-        const started: Io.Clock.Timestamp = .now(self.io(), .awake);
+        const started: Io.Clock.Timestamp = .now(self.io(), .boot);
         const connection = try self.establish(client, criteria);
         self.stats.new_connections += 1;
         self.stats.connect_ms.record(started.untilNow(self.io()).raw.toMilliseconds());
@@ -904,7 +919,7 @@ pub const Operation = struct {
         const count = try self.resolve(criteria.host, criteria.port, &addresses);
         self.phase = .connect;
         self.attempts.addresses = count;
-        var race: ConnectRace = .{ .operation = self, .client = client, .criteria = criteria, .addresses = addresses[0..count], .end = self.connect_end, .cap_last = self.retried and self.control.budget == .connect };
+        var race: ConnectRace = .{ .operation = self, .client = client, .criteria = criteria, .addresses = addresses[0..count], .end = self.retry_end orelse self.connect_end, .cap_last = self.retried };
         var storage: [ConnectRace.lanes]ConnectRace.Outcome = undefined;
         var selection: Io.Select(ConnectRace.Outcome) = .init(self.io(), &storage);
         defer {
@@ -961,9 +976,9 @@ const ConnectRace = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.next == self.addresses.len) return null;
-        var start: Io.Clock.Timestamp = .now(io, .awake);
+        var start: Io.Clock.Timestamp = .now(io, .boot);
         if (self.last_start) |previous| {
-            const paced = previous.addDuration(.{ .raw = attempt_delay, .clock = .awake });
+            const paced = previous.addDuration(.{ .raw = attempt_delay, .clock = .boot });
             if (paced.raw.nanoseconds > start.raw.nanoseconds) start = paced;
         }
         self.last_start = start;
@@ -994,7 +1009,7 @@ const ConnectRace = struct {
             if (self.stopping()) return .{ .failed = error.Cancelled };
             const reservation = self.reserve(io) orelse return .exhausted;
             const wait = reservation.start.durationFromNow(io).raw;
-            if (wait.nanoseconds > 0) Io.sleep(io, wait, .awake) catch return .{ .failed = error.Cancelled };
+            if (wait.nanoseconds > 0) Io.sleep(io, wait, .boot) catch return .{ .failed = error.Cancelled };
             if (self.stopping()) return .{ .failed = error.Cancelled };
             const attempts = &self.operation.attempts;
             _ = attempts.attempted.fetchAdd(1, .monotonic);
@@ -1047,7 +1062,7 @@ const ConnectRace = struct {
     }
 
     fn sleepFor(io: Io, duration: Io.Duration) void {
-        Io.sleep(io, duration, .awake) catch {};
+        Io.sleep(io, duration, .boot) catch {};
     }
 
     fn classify(result: Client.ConnectTcpError!*Client.Connection) Attempt {
@@ -1073,7 +1088,7 @@ pub const Request = struct {
     body: ?[]const u8 = null,
 
     pub fn deinit(self: *Request) void {
-        const connection = self.raw.connection.?;
+        const connection = self.raw.connection orelse return; // Re-establishment failed after disposal.
         const slot = self.operation.slot.?;
         const reusable = self.received and (self.raw.reader.state == .ready or !self.raw.method.responseHasBody()) and
             self.operation.idle_limit.nanoseconds > 0 and
@@ -1148,15 +1163,16 @@ pub const Request = struct {
         const failed = self.raw.connection.?;
         self.raw.connection = null;
         self.raw.deinit();
+        self.raw.connection = null;
         dispose(failed);
         var host_storage: [Io.net.HostName.max_len]u8 = undefined;
         const host = self.uri.getHost(&host_storage) catch return operation.fail(error.InvalidRequest);
         const protocol = Client.Protocol.fromUri(self.uri).?;
         const criteria: Client.ConnectionPool.Criteria = .{ .host = host, .port = self.uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), .protocol = protocol };
-        if (operation.control.budget == .connect) operation.connect_end = Io.Clock.Timestamp.now(operation.io(), .awake).addDuration(.{ .raw = operation.control.budget.connect, .clock = .awake });
+        if (operation.control.budget == .connect) operation.retry_end = Io.Clock.Timestamp.now(operation.io(), .boot).addDuration(.{ .raw = operation.control.budget.connect, .clock = .boot });
         if (protocol == .tls) try operation.refreshTls(slot);
         const connection = try operation.connect(&slot.client, criteria);
-        slot.created = .now(operation.io(), .awake);
+        slot.created = .now(operation.io(), .boot);
         watchWrites(slot, connection);
         self.raw = operation.request(&slot.client, connection, self.method, self.uri, self.options) catch |err| {
             dispose(connection);
