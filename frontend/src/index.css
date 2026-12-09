@@ -4083,7 +4083,8 @@ button.run-process-tool:hover {
 
 .commandbar-leading-actions .brand-logo-horizontal {
   width: auto;
-  margin-inline-start: 8px;
+  /* Center the 28px symbol on the same 32px track as the navigation icons. */
+  margin-inline-start: calc((var(--commandbar-action-width) - 28px) / 2);
   margin-inline-end: 20px;
 }
 
