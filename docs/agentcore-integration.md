@@ -559,7 +559,7 @@ restore 的 checkpoint 损坏、不支持、不兼容、逻辑 Session 冲突或
 
 Agent sink 同时累计 total bytes、chunk count 与实际 streamed bytes 的 SHA-256，前两者必须与 export result 精确一致。产品 content hash 使用本地 streamed bytes 的 SHA-256；SDK 的 opaque `digest` 不解释为内容哈希，也不离开 Agent。
 
-Product Control 在一处定义会话预算和导出边界。Product 的新建、恢复和换绑 Session 通过两种执行路径传递同一个九字段配置。累计 64 MiB，主动压缩线 36 MiB，本轮输入 8 MiB，单次请求 19 MiB，模型结果 4 MiB，工具及 MCP 结果各 2 MiB，审计和终态各预留 4096 B、1024 B。Core 裁剪旧工具图片的 16 MiB 线低于单次请求上限，后者低于 Gemini 的 20,000,000 B。checkpoint 的总量和每段均以累计预算封顶，仍独立限制字符串、消息数、块数和分块传输。历史 checkpoint 中已内联的用户图片沿原格式显示、恢复。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
+Product Control 在一处定义会话预算和导出边界。Product 的新建、恢复和换绑 Session 通过两种执行路径传递同一个九字段配置。累计 64 MiB，主动压缩线 36 MiB，本轮输入 8 MiB，单次请求 18 MiB，模型结果 4 MiB，工具及 MCP 结果各 2 MiB，审计和终态各预留 4096 B、1024 B。Core 裁剪旧工具图片的 16 MiB 线低于单次请求上限，后者为 Gemini 的 20,000,000 B 请求体上限留出协议序列化余量。checkpoint 的总量和每段均以累计预算封顶，仍独立限制字符串、消息数、块数和分块传输。历史 checkpoint 中已内联的用户图片沿原格式显示、恢复。命中任一上限只使本次 export 以可再生失败收口，不 poison Session；预算变化须有真实 export/restore 证据，长会话分布仍需持续采样，不得以放大上限替代证据。
 
 `stream_done` 只表示一次模型流结束，不等于整个 Run 完成。只有 ABI status 与 RunResult 映射完成后才能发布 terminal product state。
 
