@@ -240,6 +240,82 @@ function startHttp() {
             );
             return;
           }
+          // Scripted Runs: the latest user text says SCRIPT:<verb>:<count>[:<tool>].
+          // `bash` calls Bash and `call` calls the named tool, once per
+          // request, until the Run has made <count> calls; then it answers
+          // with text. Each request records the latest tool result it saw.
+          if (payload.model === "scripted-model") {
+            const messages = payload.messages ?? [];
+            let commandIndex = -1;
+            let command = null;
+            for (let index = messages.length - 1; index >= 0; index -= 1) {
+              const parts = Array.isArray(messages[index].content)
+                ? messages[index].content
+                : [
+                    {
+                      type: "text",
+                      text: String(messages[index].content ?? ""),
+                    },
+                  ];
+              const found = /SCRIPT:(\S+)/.exec(
+                parts
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text ?? "")
+                  .join("\n"),
+              );
+              if (messages[index].role === "user" && found) {
+                commandIndex = index;
+                command = found[1];
+                break;
+              }
+            }
+            let calls = 0;
+            let latest = null;
+            for (const message of messages.slice(commandIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                if (part.type === "tool_result")
+                  latest = {
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  };
+              }
+            const [verb, count, ...tool] = (command ?? "").split(":");
+            trace({
+              transport: "provider",
+              direction: "scripted-request",
+              command,
+              calls,
+              latest,
+            });
+            providerCalls += 1;
+            response.writeHead(200, {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "close",
+            });
+            response.end(
+              command && calls < Number(count ?? "0")
+                ? providerToolSse(
+                    `scripted-message-${providerCalls}`,
+                    `scripted-call-${providerCalls}`,
+                    verb === "bash" ? "Bash" : tool.join(":"),
+                    verb === "bash"
+                      ? { command: "echo scripted", description: "scripted" }
+                      : { text: "scripted" },
+                  )
+                : providerTextSse(
+                    `scripted-message-${providerCalls}`,
+                    "scripted-done",
+                  ),
+            );
+            return;
+          }
           // Selection replacement cases name the exact model-facing tool to
           // call, which may no longer be offered, and record what was.
           if (payload.model === "membership-model") {
