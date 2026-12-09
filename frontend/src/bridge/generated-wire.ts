@@ -144,6 +144,7 @@ export type UpdateViewWire = {
       | "admission"
       | "resolve"
       | "connect"
+      | "tls"
       | "send"
       | "head"
       | "body"
@@ -230,6 +231,7 @@ export function decodeUpdateViewWire(
                 "admission",
                 "resolve",
                 "connect",
+                "tls",
                 "send",
                 "head",
                 "body",
@@ -339,6 +341,7 @@ export type InboxViewWire = {
       | "admission"
       | "resolve"
       | "connect"
+      | "tls"
       | "send"
       | "head"
       | "body"
@@ -489,6 +492,7 @@ export function decodeInboxViewWire(
                 "admission",
                 "resolve",
                 "connect",
+                "tls",
                 "send",
                 "head",
                 "body",

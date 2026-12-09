@@ -183,24 +183,22 @@ fn clearCredentialJson(value: std.json.Value) void {
 
 pub const Cancellation = struct {
     io: std.Io,
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.Io.Event = .unset,
 
     pub fn init(io: std.Io) Cancellation {
         return .{ .io = io };
     }
 
     pub fn cancel(self: *Cancellation) void {
-        self.state.store(1, .release);
-        self.io.futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        self.state.set(self.io);
     }
 
     pub fn isCancelled(self: *const Cancellation) bool {
-        return self.state.load(.acquire) != 0;
+        return self.state.isSet();
     }
 
     fn wait(self: *const Cancellation) void {
-        while (!self.isCancelled())
-            self.io.futexWait(u32, &self.state.raw, 0) catch return;
+        @constCast(&self.state).wait(self.io) catch return;
     }
 };
 
@@ -226,7 +224,7 @@ pub const StdHttpTransport = struct {
             .consumer = .mcp_oauth,
             .isolation = self.isolation,
             .budget = .{ .deadline = self.deadline },
-            .cancellation = .atomic(&self.cancellation.state),
+            .cancellation = .event(&self.cancellation.state),
         }, fetchOne, .{ request, body_buffer, header_buffer });
         const sent = result.send == .may_have_been_sent;
         return switch (result.outcome) {
@@ -3501,8 +3499,7 @@ test "MCP OAuth records the real HTTP write boundary without weakening HTTPS pol
 test "MCP OAuth failed control registration cannot start DNS or POST" {
     const Probe = struct {
         var base: std.Io = undefined;
-        var entered: std.Io.Event = .unset;
-        var exited: bool = false;
+        var lookup_started = std.atomic.Value(bool).init(false);
         var registered: usize = 0;
         fn concurrent(userdata: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, run: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
             registered += 1;
@@ -3512,32 +3509,30 @@ test "MCP OAuth failed control registration cannot start DNS or POST" {
             return base.vtable.groupConcurrent(userdata, group, bytes, alignment, run);
         }
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(base);
-            defer exited = true;
-            entered.set(base);
-            try std.Io.sleep(base, .fromSeconds(60), .awake);
+            lookup_started.store(true, .release);
+            resolved.close(std.Io.Threaded.global_single_threaded.io());
             return error.UnknownHostName;
         }
     };
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     Probe.base = threaded.io();
-    Probe.entered = .unset;
-    Probe.exited = false;
+    Probe.lookup_started.store(false, .release);
     Probe.registered = 0;
     var vtable = Probe.base.vtable.*;
-    vtable.netLookup = Probe.lookup;
+
     vtable.groupConcurrent = Probe.concurrent;
     const io: std.Io = .{ .userdata = Probe.base.userdata, .vtable = &vtable };
     var cancellation = Cancellation.init(io);
     var engine: http_execution.Engine = undefined;
     engine.init(std.testing.allocator, io);
+    engine.lookup = Probe.lookup;
     defer engine.deinit();
     var transport: StdHttpTransport = .{ .http_engine = &engine, .isolation = .public, .cancellation = &cancellation, .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .boot }) };
     var body: [32]u8 = undefined;
     var headers: [32]u8 = undefined;
     try std.testing.expectError(error.NetworkBeforeSend, transport.transport().fetch(.{ .method = .post, .url = "https://oauth.invalid/token" }, &body, &headers));
-    try std.testing.expect(!Probe.exited);
+    try std.testing.expect(!Probe.lookup_started.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), Probe.registered);
 }
 
@@ -3548,14 +3543,21 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         var mode: enum { complete, cancel, deadline } = .complete;
         var exited: std.atomic.Value(bool) = .init(false);
         var entered: std.Io.Event = .unset;
+        var jumped: std.atomic.Value(bool) = .init(false);
+        var release_dns: std.Io.Event = .unset;
 
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(io);
             defer exited.store(true, .release);
+            defer resolved.close(io);
             entered.set(io);
             if (mode == .cancel) cancellation.cancel();
-            if (mode != .complete) try std.Io.sleep(io, .fromSeconds(60), .awake);
+            if (mode != .complete) release_dns.waitUncancelable(std.testing.io);
             return error.UnknownHostName;
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const base = io.vtable.now(userdata, clock);
+            return if (clock == .boot and jumped.load(.acquire)) base.addDuration(.fromSeconds(60)) else base;
         }
 
         /// The call's deadline is waited for as a `.deadline` sleep. In
@@ -3563,7 +3565,11 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         /// modes give it a backstop the clock never reaches, so each mode's
         /// result is decided by the lookup alone, not by thread start-up.
         fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-            if (mode == .deadline and timeout == .deadline) return entered.wait(io);
+            if (mode == .deadline and timeout == .deadline) {
+                try entered.wait(io);
+                jumped.store(true, .release);
+                return;
+            }
             return io.vtable.sleep(userdata, timeout);
         }
     };
@@ -3574,25 +3580,33 @@ test "MCP OAuth HTTP races complete cancel and expire without async capacity" {
         Dns.mode = mode;
         Dns.exited.store(false, .release);
         Dns.entered = .unset;
+        Dns.release_dns = .unset;
         var vtable = Dns.io.vtable.*;
-        vtable.netLookup = Dns.lookup;
+
+        Dns.jumped.store(false, .release);
         vtable.sleep = Dns.sleep;
+        vtable.now = Dns.now;
         const io: std.Io = .{ .userdata = Dns.io.userdata, .vtable = &vtable };
         var cancellation: Cancellation = .{ .io = io };
         Dns.cancellation = &cancellation;
         var engine: http_execution.Engine = undefined;
         engine.init(std.testing.allocator, io);
+        engine.lookup = Dns.lookup;
         defer engine.deinit();
         var transport: StdHttpTransport = .{ .http_engine = &engine, .isolation = .public, .cancellation = &cancellation, .deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(30), .clock = .boot }) };
         var body: [32]u8 = undefined;
         var headers: [32]u8 = undefined;
-        const result = transport.transport().fetch(.{ .method = .post, .url = "https://oauth.invalid/token", .body = "fixture" }, &body, &headers);
+        const result = transport.transport().fetch(.{ .method = .post, .url = "https://" ++ @tagName(mode) ++ ".invalid/token", .body = "fixture" }, &body, &headers);
         try std.testing.expectError(switch (mode) {
             .complete => error.NetworkBeforeSend,
             .cancel => error.CancelledBeforeSend,
             .deadline => error.DeadlineExceededBeforeSend,
         }, result);
-        try std.testing.expect(Dns.exited.load(.acquire));
+        if (mode != .complete) {
+            try std.testing.expect(!Dns.exited.load(.acquire));
+            Dns.release_dns.set(std.testing.io);
+            while (!Dns.exited.load(.acquire)) try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .boot);
+        }
     }
 }
 

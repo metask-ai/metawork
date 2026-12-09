@@ -29,10 +29,10 @@ pub const Output = struct {
         self.* = undefined;
     }
 
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, expected_bytes: ?u64, cancellation: *const agent.CompletionCancellation) agent.VideoGenerationOutcome {
+    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, cancellation: *const agent.CompletionCancellation) agent.VideoGenerationOutcome {
         const self: *Output = @ptrCast(@alignCast(context));
         if (std.Thread.getCurrentId() == self.main_thread_id) return .{ .failed = .unavailable };
-        const receipt = self.save(reader, expected_bytes, cancellation) catch |err| return .{ .failed = switch (err) {
+        const receipt = self.save(reader, cancellation) catch |err| return .{ .failed = switch (err) {
             error.CleanupIncomplete => .cleanup_incomplete,
             error.Cancelled => .cancelled,
             error.VideoReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
@@ -43,7 +43,7 @@ pub const Output = struct {
         return .{ .saved = receipt };
     }
 
-    fn save(self: *Output, reader: *std.Io.Reader, expected_bytes: ?u64, cancellation: *const agent.CompletionCancellation) !agent.VideoGenerationReceipt {
+    fn save(self: *Output, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !agent.VideoGenerationReceipt {
         if (cancellation.isRequested()) return error.Cancelled;
         var root = try output_file.openRoot(self.io, self.root);
         defer root.close(self.io);
@@ -69,7 +69,7 @@ pub const Output = struct {
             file.close(self.io);
             return error.CleanupIncomplete;
         };
-        const written = self.write(file, reader, expected_bytes, cancellation);
+        const written = self.write(file, reader, cancellation);
         file.close(self.io);
         const size = written catch |err| return self.cleanup(directory, temp, created, err);
         const receipt = agent.VideoGenerationReceipt.init(path, size) catch |err| return self.cleanup(directory, temp, created, err);
@@ -78,18 +78,17 @@ pub const Output = struct {
         return receipt;
     }
 
-    fn write(self: *Output, file: std.Io.File, reader: *std.Io.Reader, expected_bytes: ?u64, cancellation: *const agent.CompletionCancellation) !u64 {
+    fn write(self: *Output, file: std.Io.File, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !u64 {
         var buffer: [64 * 1024]u8 = undefined;
         var size: u64 = 0;
         while (!cancellation.isRequested()) {
             const count = reader.readSliceShort(&buffer) catch return error.VideoReadFailed;
             if (count == 0) break;
             size += count;
-            if (size > agent.max_generated_video_bytes or (expected_bytes != null and size > expected_bytes.?)) return error.InvalidVideoSize;
+            if (size > agent.max_generated_video_bytes) return error.InvalidVideoSize;
             try file.writeStreamingAll(self.io, buffer[0..count]);
         }
         if (cancellation.isRequested()) return error.Cancelled;
-        if (expected_bytes) |expected| if (size < expected) return error.VideoReadFailed;
         if (size < 16) return error.InvalidVideoSize;
         try file.sync(self.io);
         return size;

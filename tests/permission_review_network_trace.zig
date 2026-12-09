@@ -2,6 +2,7 @@
 //! Does not replace HTTP/TLS, inspect bytes, or modify the underlying Io table.
 const std = @import("std");
 const agent = @import("metawork_agent");
+const Engine = @import("metawork_http_transport").Engine;
 const net = std.Io.net;
 const Counter = std.atomic.Value(u64);
 const Stage = enum { dns, connect, read, write };
@@ -56,7 +57,6 @@ pub const Trace = struct {
     pub fn init(self: *Trace, original: std.Io) !void {
         if (active != null) return error.DiagnosticTraceAlreadyActive;
         self.* = .{ .original = original, .table = original.vtable.* };
-        self.table.netLookup = lookup;
         self.table.netConnectIp = connect;
         self.table.netRead = read;
         self.table.netWrite = write;
@@ -71,6 +71,11 @@ pub const Trace = struct {
     pub fn io(self: *Trace) std.Io {
         // Unchanged callbacks still receive their real implementation context.
         return .{ .userdata = self.original.userdata, .vtable = &self.table };
+    }
+
+    pub fn initEngine(self: *Trace, engine: *Engine, allocator: std.mem.Allocator) void {
+        engine.init(allocator, self.io());
+        engine.dns_observer = .{ .context = self, .begin = beginDns, .end = endDns };
     }
 
     pub fn wrap(self: *Trace, network: agent.CompletionTransport) agent.CompletionTransport {
@@ -169,14 +174,15 @@ pub const Trace = struct {
         return .{ .elapsed_ms = self.elapsed(), .dns = self.view(.dns), .connect = self.view(.connect), .read = self.view(.read), .write = self.view(.write) };
     }
 
-    fn lookup(context: ?*anyopaque, host: net.HostName, results: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
-        const self = current(context);
-        const start = self.begin(.dns);
-        defer self.end(.dns, start);
-        self.original.vtable.netLookup(context, host, results, options) catch |err| {
-            _ = self.counts[@intFromEnum(Stage.dns)].errors.fetchAdd(1, .monotonic);
-            return err;
-        };
+    fn beginDns(context: *anyopaque) u64 {
+        const self: *Trace = @ptrCast(@alignCast(context));
+        return self.begin(.dns);
+    }
+
+    fn endDns(context: *anyopaque, start: u64, resolved: bool) void {
+        const self: *Trace = @ptrCast(@alignCast(context));
+        if (!resolved) _ = self.counts[@intFromEnum(Stage.dns)].errors.fetchAdd(1, .monotonic);
+        self.end(.dns, start);
     }
 
     fn connect(context: ?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.ConnectOptions) net.IpAddress.ConnectError!net.Socket {

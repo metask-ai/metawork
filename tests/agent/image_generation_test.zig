@@ -762,12 +762,12 @@ test "GenerateImage per-Run input freezes borrowed data and effects and never in
             _ = self.calls.fetchAdd(1, .monotonic);
             // Test effect only: assert the frozen HTTPS policy target, then
             // route synthetic credentials to the one local fixture listener.
-            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, buffer);
+            return self.network.transport().perform(.{ .url = self.endpoint, .headers = request.headers, .body = request.body, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, buffer);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const network = self.network.transport();
-            network.signal_cancellation_fn.?(network.context, cancellation);
+            if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
         }
     };
     var h: Harness = undefined;
@@ -1204,12 +1204,12 @@ const image_product = struct {
             _ = self.image_calls.fetchAdd(1, .monotonic);
             // This test effect is the only target rewrite. No real credential
             // or formal service is used; production Models supplies the target.
-            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .source = request.source }, cancellation, output);
+            return self.network.transport().perform(.{ .url = self.endpoint, .body = request.body, .headers = request.headers, .connect_timeout_ms = request.connect_timeout_ms, .idle_timeout_ms = request.idle_timeout_ms, .source = request.source }, cancellation, output);
         }
         fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             const transport = self.network.transport();
-            transport.signal_cancellation_fn.?(transport.context, cancellation);
+            if (transport.signal_cancellation_fn) |signal_inner| signal_inner(transport.context, cancellation);
         }
         fn catalog(context: *anyopaque, request: catalog_transport.Request, output: []u8) catalog_transport.TransportError!catalog_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -2219,7 +2219,7 @@ const VideoGateway = struct {
     fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
         const self: *VideoGateway = @ptrCast(@alignCast(context.?));
         const network = self.harness.network.transport();
-        network.signal_cancellation_fn.?(network.context, cancellation);
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
     }
 
     fn credential(_: *anyopaque, buffer: []u8) ?usize {
@@ -2276,6 +2276,93 @@ fn expectVideoIdentityEncoding(trace: []const u8) !void {
         \\{"kind":"video_download","videoAcceptEncoding":["identity"]}
         \\
     , observed.written());
+}
+
+test "media create failures carry send evidence through the execution process to both tools" {
+    const Io = std.Io;
+    const Fault = struct {
+        adapter: backend.Backend,
+        kind: enum { dns, tcp, lost },
+        checked: bool = false,
+        fn lookup(_: ?*anyopaque, _: Io.net.HostName, q: *Io.Queue(Io.net.HostName.LookupResult), _: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+            defer q.close(std.testing.io);
+            return error.UnknownHostName;
+        }
+        fn refused(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            return error.ConnectionRefused;
+        }
+        fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const facts = request.evidence orelse return error.Unexpected;
+            if (self.kind == .lost) {
+                // The Host received no answer to a POST it admitted.
+                facts.* = .{ .send = .may_have_been_sent, .diagnostic = .{ .phase = .head, .cause = .read_failed, .elapsed_ms = 1 } };
+                self.checked = request.method == .post;
+                return error.ReadFailed;
+            }
+            var local = request;
+            local.url = if (self.kind == .dns) "http://fixture.invalid/create" else "http://127.0.0.1/create";
+            const result = self.adapter.transport().perform(local, cancellation, output);
+            const expected: @FieldType(@TypeOf(facts.diagnostic.?), "cause") = if (self.kind == .dns) .dns_failed else .connect_failed;
+            self.checked = facts.send == .not_sent and facts.diagnostic != null and facts.diagnostic.?.cause == expected;
+            return result;
+        }
+    };
+    for ([_]bool{ false, true }) |video| {
+        var h: Harness = undefined;
+        try h.init(if (video) "video" else "success", .{});
+        defer h.deinit();
+        var io_table = std.testing.io.vtable.*;
+        io_table.netConnectIp = Fault.refused;
+        var http_engine: @import("metawork_http_transport").Engine = undefined;
+        http_engine.init(std.testing.allocator, .{ .userdata = std.testing.io.userdata, .vtable = &io_table });
+        http_engine.lookup = Fault.lookup;
+        defer http_engine.deinit();
+        var wake: Io.Event = .unset;
+        var execution: @import("app_execution_client").Owner = undefined;
+        try execution.init(std.testing.io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        });
+        defer execution.deinit();
+        const port = execution.runtimePort();
+        var gateway: VideoGateway = .{ .harness = &h };
+        var output = try initVideoOutput(&h);
+        defer output.deinit();
+        for (std.enums.values(@FieldType(Fault, "kind"))) |kind| {
+            const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+            var fault: Fault = .{ .adapter = .{ .http = &http_engine }, .kind = kind };
+            const transport: agent.CompletionTransport = .{ .context = &fault, .perform_fn = Fault.perform };
+            const image_input: agent.ImageGenerationRunInput = .{
+                .binding = .{ .endpoint = "https://fixture.invalid/images", .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
+                .transport = transport,
+            };
+            var video_input = gateway.input(output.port());
+            video_input.transport = transport;
+            const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
+            defer std.testing.allocator.free(before);
+            const id = try route.session.prepareRunWithTools(.{ .text = if (video) video_prompt else "Generate the fixture image." }, if (video) null else image_input, null, null, if (video) video_input else null);
+            {
+                var run = switch (route.session.beginRunOutcome(id)) {
+                    .run => |run| run,
+                    .failure => return error.BeginRunFailed,
+                };
+                defer run.deinit();
+                var terminal = run.execute();
+                defer terminal.deinit();
+                try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+            }
+            try std.testing.expect(fault.checked);
+            const trace = try h.trace();
+            defer std.testing.allocator.free(trace);
+            try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], if (kind == .lost) "outcome_unknown" else "not_sent") != null);
+            try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+            try port.releaseClosedSession(route.session);
+        }
+    }
 }
 
 test "GenerateVideo reports a filesystem output failure when its destination directory is a file" {
@@ -2434,6 +2521,161 @@ test "GenerateVideo reports a failed content request as a download failure" {
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
     try h.evidence(0, 0, "download_failed");
     try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
+}
+
+test "GenerateVideo removes a partial MP4 when the HTTP body ends early" {
+    var h: Harness = undefined;
+    try h.init("video-download-short", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
+    defer run.deinit();
+    var terminal = run.execute();
+    defer terminal.deinit();
+    try h.evidence(0, 0, "download_failed");
+    var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
+}
+
+const PostCreateFault = enum { download_reset, poll_missing, poll_not_sent, download_not_sent };
+
+const PostCreateGateway = struct {
+    gateway: VideoGateway,
+    fault: PostCreateFault,
+    injected: usize = 0,
+    rpc_error: [64]u8 = undefined,
+    rpc_error_len: usize = 0,
+
+    const ResetAfterPrefix = struct {
+        dir: std.Io.Dir,
+        downstream: std.meta.Child(@FieldType(agent.CompletionHttpRequest, "stream")),
+
+        fn receive(context: *anyopaque, mime: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const prefix = reader.peek(64) catch return;
+            if (!std.mem.eql(u8, prefix[4..8], "ftyp")) return;
+            self.dir.writeFile(std.testing.io, .{ .sub_path = "reset-video-download", .data = "ready" }) catch return;
+            self.downstream.receive_fn(self.downstream.context, mime, length, reader);
+        }
+    };
+
+    fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancel: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.mem.eql(u8, request.source, "fixture-report")) {
+            if (request.body.len > self.rpc_error.len) return error.Unexpected;
+            @memcpy(self.rpc_error[0..request.body.len], request.body);
+            self.rpc_error_len = request.body.len;
+            return .{ .status = 204, .body = &.{} };
+        }
+        if (request.method == .get and ((self.fault == .poll_not_sent and request.stream == null) or
+            (self.fault == .download_not_sent and request.stream != null)))
+        {
+            // A later GET refused at admission must not overwrite the earlier POST's send evidence.
+            request.evidence.?.* = .{ .send = .not_sent };
+            self.injected += 1;
+            return error.ResourceLimit;
+        }
+        var local = request;
+        var reset: ResetAfterPrefix = undefined;
+        if (self.fault == .download_reset) if (request.stream) |stream| {
+            reset = .{ .dir = self.gateway.harness.tmp.dir, .downstream = stream };
+            local.stream = .{ .context = &reset, .receive_fn = ResetAfterPrefix.receive };
+        };
+        return self.gateway.transport().perform(local, cancel, buffer);
+    }
+};
+
+fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
+    var h: Harness = undefined;
+    try h.init(switch (fault) {
+        .download_reset => "video-repeat-download-reset",
+        .poll_missing => "video-repeat-poll-missing",
+        .poll_not_sent, .download_not_sent => "video-repeat-after-create",
+    }, .{});
+    defer h.deinit();
+    try h.tmp.dir.createDir(std.testing.io, "generated-videos", .default_dir);
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var gateway: PostCreateGateway = .{ .gateway = .{ .harness = &h }, .fault = fault };
+    var input = gateway.gateway.input(output.port());
+    input.transport = .{ .context = &gateway, .perform_fn = PostCreateGateway.send };
+    input.poll_interval_ms = 1;
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    try execution.init(std.testing.io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core", "--exercise-effects" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+    const id = try route.session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input);
+    {
+        var run = switch (route.session.beginRunOutcome(id)) {
+            .run => |run| run,
+            .failure => return error.BeginRunFailed,
+        };
+        defer run.deinit();
+        var terminal = run.execute();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    }
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(gateway.gateway.created.isSet());
+    const first = if (fault == .poll_not_sent or fault == .poll_missing)
+        \\"kind":"video_tool_result","call":1,"status":"outcome_unknown"
+    else
+        \\"kind":"video_tool_result","call":1,"status":"download_failed"
+    ;
+    const second =
+        \\"kind":"video_tool_result","call":2,"status":"capacity"
+    ;
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "\"kind\":\"video_tool_result\""));
+    try std.testing.expect(std.mem.indexOf(u8, trace, first) != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, second) != null);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
+    try std.testing.expectEqual(@intFromBool(fault != .poll_not_sent), count(trace, "\"kind\":\"video_poll\""));
+    try std.testing.expectEqual(@intFromBool(fault == .download_reset), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@intFromBool(fault == .poll_not_sent or fault == .download_not_sent), gateway.injected);
+    const reported = gateway.rpc_error[0..gateway.rpc_error_len];
+    try std.testing.expectEqualStrings(switch (fault) {
+        .download_reset => "ReadFailed/body/read_failed",
+        .poll_missing => "",
+        .poll_not_sent, .download_not_sent => "ResourceLimit",
+    }, reported);
+    if (fault == .download_reset)
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_reset\""));
+    var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
+}
+
+test "GenerateVideo returns a mid-download reset over media RPC and leaves the output directory empty" {
+    try expectVideoFailureAfterCreate(.download_reset);
+}
+
+test "GenerateVideo retains the creation charge when a later poll or download was not sent" {
+    try expectVideoFailureAfterCreate(.poll_not_sent);
+    try expectVideoFailureAfterCreate(.download_not_sent);
+}
+
+test "GenerateVideo retains the creation charge when the server cannot find the created job" {
+    try expectVideoFailureAfterCreate(.poll_missing);
 }
 
 test "GenerateVideo canonical Core cannot submit a second request after an uncertain outcome" {

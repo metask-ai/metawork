@@ -28,7 +28,7 @@ pub fn isEngineManagedHeader(name: []const u8) bool {
 }
 
 /// Where a call stopped.
-pub const Phase = enum { admission, resolve, connect, send, head, body, complete };
+pub const Phase = enum { admission, resolve, connect, tls, send, head, body, complete };
 
 /// Why a call stopped. The data projection of the engine's error set, so a
 /// domain owner can store and publish the reason without naming the engine.

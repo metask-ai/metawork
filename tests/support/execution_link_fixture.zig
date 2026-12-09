@@ -37,7 +37,8 @@
 //!   * `--exercise-effects` -- when a Run prepared with file delivery, image
 //!     or video effects is cancelled, use each the way the tools do first,
 //!     and report what came back in a last request on the video transport,
-//!     so the UI half can check both sides.
+//!     so the UI half can check both sides. During execution, also report
+//!     errors video GETs receive from the media RPC, with their HTTP diagnostics.
 //!   * `--no-runtime` -- the Agent Runtime cannot be created, so the process
 //!     ends right after agreeing on identity, every time it is started.
 //!   * `--data-root=<path>` -- as the application passes it: fault capture
@@ -331,7 +332,25 @@ const FakeRuntime = struct {
         stashed_delivery = delivery;
         stashed_video = video;
         stashed_vision = vision;
-        return original_prepare(context, input, image, delivery, mcp, video, vision, office);
+        var observed_video = video;
+        if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
+        return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office);
+    }
+
+    fn observeVideoResponse(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const transport = stashed_video.?.transport;
+        return transport.perform_fn(context, request, cancellation, buffer) catch |err| {
+            if (request.method == .get) {
+                var storage: [128]u8 = undefined;
+                const diagnostic = if (request.evidence) |facts| facts.diagnostic else null;
+                const detail = if (diagnostic) |d|
+                    std.fmt.bufPrint(&storage, "{s}/{s}/{s}", .{ @errorName(err), @tagName(d.phase), @tagName(d.cause) }) catch unreachable
+                else
+                    @errorName(err);
+                reportOver(transport, detail);
+            }
+            return err;
+        };
     }
 
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
@@ -372,6 +391,7 @@ const FakeRuntime = struct {
                 .headers = &.{.{ .name = "Authorization", .value = "Bearer image", .sensitive = true }},
                 .body = "{\"prompt\":\"x\"}",
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("image_http={s};", .{@errorName(err)});
@@ -407,6 +427,7 @@ const FakeRuntime = struct {
                 .method = .get,
                 .stream = .{ .context = &receiver, .receive_fn = Receiver.receive },
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("video_stream={s};", .{@errorName(err)});
@@ -430,6 +451,7 @@ const FakeRuntime = struct {
             .headers = &.{},
             .body = text,
             .connect_timeout_ms = 1000,
+            .idle_timeout_ms = 1000,
             .source = "fixture-report",
         }, &cancellation, &body) catch {};
     }

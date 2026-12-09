@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import {
   appendFileSync,
+  existsSync,
   readFileSync,
   mkdirSync,
   renameSync,
@@ -113,6 +114,10 @@ const server = createServer(async (request, response) => {
       if (request.url === `/v1/videos/${id}`) {
         trace({ kind: "video_poll", videoAcceptEncoding });
         videoPolls++;
+        if (mode === "video-repeat-poll-missing") {
+          response.writeHead(404);
+          return response.end();
+        }
         if (mode === "video-poll-connection" && videoPolls === 1)
           return request.socket.destroy();
         if (mode === "video-poll-retry") {
@@ -137,9 +142,37 @@ const server = createServer(async (request, response) => {
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
       trace({ kind: "video_download", videoAcceptEncoding });
+      if (mode === "video-repeat-download-reset") {
+        const marker = join(dirname(tracePath), "reset-video-download");
+        const socket = request.socket;
+        const reset = setInterval(() => {
+          if (!existsSync(marker)) return;
+          clearInterval(reset);
+          trace({ kind: "video_reset" });
+          socket.resetAndDestroy();
+        }, 10);
+        const timeout = setTimeout(() => response.destroy(), 5000);
+        response.on("close", () => {
+          clearTimeout(timeout);
+          clearInterval(reset);
+        });
+        response.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": mp4.length,
+        });
+        return response.write(mp4.subarray(0, 64));
+      }
       if (mode === "video-download-failed") {
         response.writeHead(502);
         return response.end();
+      }
+      if (mode === "video-download-short") {
+        response.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": mp4.length + 1024,
+          connection: "close",
+        });
+        return response.end(mp4);
       }
       if (mode === "video-download-hold") {
         response.writeHead(200, { "content-type": "video/mp4" });
@@ -607,7 +640,18 @@ const server = createServer(async (request, response) => {
         .filter(
           (part) => part.type === "tool_use" && part.name === "GenerateVideo",
         );
-      const requestAgain = mode === "video-repeat" && videoCalls.length === 1;
+      const requestAgain =
+        mode.startsWith("video-repeat") && videoCalls.length === 1;
+      if (mode.startsWith("video-repeat-") && results.length) {
+        if (results.length !== 1 || !results[0].is_error)
+          throw Error("expected one failed video tool call");
+        const { error } = JSON.parse(results[0].content);
+        trace({
+          kind: "video_tool_result",
+          call: videoCalls.length,
+          status: JSON.parse(error.detail).status,
+        });
+      }
       if (mode === "video-product" && results.length) {
         const result = results[0];
         const resultText =

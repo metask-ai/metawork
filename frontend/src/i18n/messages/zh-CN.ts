@@ -455,6 +455,7 @@ export const zhCN: Record<MessageId, string> = {
   "updates.phase.admission": "开始请求",
   "updates.phase.resolve": "查找服务器",
   "updates.phase.connect": "建立连接",
+  "updates.phase.tls": "TLS 握手",
   "updates.phase.send": "发送请求",
   "updates.phase.head": "等待响应",
   "updates.phase.body": "读取响应",

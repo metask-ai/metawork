@@ -2850,7 +2850,7 @@ const TestEvents = struct {
                 }
                 if (close) return .{ .status = 200 };
             }
-            testing.io.futexWaitTimeout(u32, &cancellation.state.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } }) catch {};
+            cancellation.state.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } }) catch {};
         }
         return error.Cancelled;
     }
