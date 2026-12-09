@@ -918,7 +918,7 @@ pub const DraftHttpObservation = struct {
     redirect: [max_redirect_bytes]u8 = @splat(0),
     redirect_len: usize = 0,
 
-    fn recordRedirect(self: *DraftHttpObservation, io: std.Io, endpoint: []const u8, response: *std.http.Client.Response) void {
+    fn recordRedirect(self: *DraftHttpObservation, io: std.Io, endpoint: []const u8, response: *http_execution.Response) void {
         var location: ?[]const u8 = null;
         var headers = response.head.iterateHeaders();
         while (headers.next()) |header_value| {
@@ -1871,7 +1871,7 @@ const HttpContext = struct {
         return request;
     }
 
-    fn observeHttpStatus(self: *HttpContext, response: *std.http.Client.Response, status: u16, inspection: *Inspection, observe_draft: bool) void {
+    fn observeHttpStatus(self: *HttpContext, response: *http_execution.Response, status: u16, inspection: *Inspection, observe_draft: bool) void {
         const probe = if (observe_draft) self.draft_http_observation else null;
         if (probe) |observation| {
             if (status >= 300) observation.response_status.store(status, .monotonic);
@@ -1955,7 +1955,7 @@ const HttpContext = struct {
     fn deliverResponse(
         self: *HttpContext,
         operation: *http_execution.Operation,
-        response: *std.http.Client.Response,
+        response: *http_execution.Response,
         status: u16,
         sink: *const agent.McpHttpResponseSink,
         inspection: *Inspection,
@@ -1977,7 +1977,10 @@ const HttpContext = struct {
         if (sink.end_headers_fn(sink.context) == .stop) return;
         var transfer_buffer: [4096]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer_buffer);
-        const reader = response.reader(&transfer_buffer);
+        var body: http_execution.Body = undefined;
+        response.openBody(&body, &transfer_buffer) catch |err| return mapHttpError(err);
+        defer body.deinit();
+        const reader = &body.reader;
         while (true) {
             operation.check() catch |err| return mapHttpError(err);
             const chunk = reader.peekGreedy(1) catch |err| switch (err) {
@@ -1985,7 +1988,7 @@ const HttpContext = struct {
                     _ = sink.finish_fn(sink.context);
                     return;
                 },
-                else => return error.InvalidResponse,
+                error.ReadFailed => return mapHttpError(body.failure.?),
             };
             const fed = sink.feed_fn(sink.context, chunk);
             if (fed.consumed > chunk.len) return error.InvalidResponse;

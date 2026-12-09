@@ -373,10 +373,12 @@ pub const Engine = struct {
     pub fn init(self: *Engine, allocator: std.mem.Allocator, io: Io) void {
         self.* = .{ .io = io, .socket_vtable = io.vtable.*, .memory = .{ .backing = allocator }, .reported = .now(io, .boot) };
         self.socket_vtable.netLookup = resolver.numericLookup;
+        self.socket_vtable.random = ConnectRace.handshakeEntropy;
         for (&self.slots) |*slot| slot.* = .{ .client = .{
             .io = .{ .vtable = &self.socket_vtable, .userdata = io.userdata },
             .allocator = self.memory.allocator(),
             .connection_pool = .{ .free_size = 1 },
+            .read_buffer_size = max_head_bytes,
         } };
     }
 
@@ -485,7 +487,7 @@ pub const Engine = struct {
                 .value => |value| switch (value) {
                     .completed => |completed| .{ .completed = completed },
                     .cancelled => .{ .failed = error.Cancelled },
-                    .deadline => .{ .failed = error.DeadlineExceeded },
+                    .deadline => .{ .failed = if (operation.phase == .connect and operation.reachedTls()) error.TlsFailed else error.DeadlineExceeded },
                     // Read after the join: the worker no longer writes phase.
                     // A phased budget ends after the send only on its answer.
                     .connect_budget => .{ .failed = if (operation.sendFact() == .may_have_been_sent) error.DeadlineExceeded else operation.connectExpiry() },
@@ -660,6 +662,7 @@ pub const Operation = struct {
 
     /// Written by connection lanes, read after they join.
     const Attempts = struct {
+        handshake: std.atomic.Value(bool) = .init(false),
         addresses: usize = 0,
         attempted: std.atomic.Value(usize) = .init(0),
         tls: std.atomic.Value(usize) = .init(0),
@@ -683,7 +686,7 @@ pub const Operation = struct {
     /// Read after the workers join: phase is no longer written concurrently.
     fn recordFailure(self: *const Operation, id: u64, err: Error) contract.Diagnostic {
         const diagnostic: contract.Diagnostic = .{
-            .phase = self.phase,
+            .phase = if (self.phase == .connect and self.reachedTls()) .tls else self.phase,
             .cause = causeOf(err),
             .elapsed_ms = elapsedMilliseconds(self.started.untilNow(self.engine.io).raw.toMilliseconds()),
         };
@@ -818,11 +821,15 @@ pub const Operation = struct {
         if (end > 0) _ = self.idle_end_ms.cmpxchgStrong(end, 0, .release, .monotonic);
     }
 
+    fn reachedTls(self: *const Operation) bool {
+        return self.attempts.handshake.load(.acquire) or self.attempts.tls.load(.monotonic) != 0;
+    }
+
     /// The most specific connection failure: TLS over TCP over DNS.
     fn connectExpiry(self: *const Operation) Error {
         return switch (self.phase) {
             .resolve => error.DnsFailed,
-            else => if (self.attempts.tls.load(.monotonic) != 0) error.TlsFailed else error.ConnectFailed,
+            else => if (self.reachedTls()) error.TlsFailed else error.ConnectFailed,
         };
     }
 
@@ -990,6 +997,7 @@ pub const Operation = struct {
         var addresses: [16]Io.net.IpAddress = undefined;
         const count = try self.resolve(criteria.host, criteria.port, &addresses);
         self.phase = .connect;
+        self.attempts.handshake.store(false, .release);
         self.attempts.addresses = count;
         var race: ConnectRace = .{ .operation = self, .client = client, .criteria = criteria, .addresses = addresses[0..count], .end = self.retry_end orelse self.connect_end, .cap_last = self.retried };
         var storage: [ConnectRace.lanes]ConnectRace.Outcome = undefined;
@@ -1014,7 +1022,7 @@ pub const Operation = struct {
             }
         }
         // Unattempted addresses are not failures; TLS outranks TCP.
-        return self.fail(if (self.attempts.tls.load(.monotonic) != 0) error.TlsFailed else error.ConnectFailed);
+        return self.fail(if (self.reachedTls()) error.TlsFailed else error.ConnectFailed);
     }
 };
 
@@ -1101,6 +1109,25 @@ const ConnectRace = struct {
         }
     }
 
+    // Zig 0.16 creates the TLS client on the dialing thread after TCP has
+    // connected. Its sole Client.io.random call seeds that handshake before
+    // ClientHello. Observe that boundary and delegate entropy to the real Io.
+    // Nested numeric lookup and TCP tasks need no thread-local context.
+    threadlocal var dialing: ?*Operation = null;
+
+    fn dial(self: *ConnectRace, options: Client.ConnectTcpOptions) Client.ConnectTcpError!*Client.Connection {
+        const previous = dialing;
+        dialing = self.operation;
+        defer dialing = previous;
+        return self.client.connectTcpOptions(options);
+    }
+
+    fn handshakeEntropy(_: ?*anyopaque, bytes: []u8) void {
+        const operation = dialing.?;
+        operation.attempts.handshake.store(true, .release);
+        operation.io().random(bytes);
+    }
+
     fn attempt(self: *ConnectRace, io: Io, index: usize) Attempt {
         var buffer: [128]u8 = undefined;
         var writer: Io.Writer = .fixed(&buffer);
@@ -1117,7 +1144,7 @@ const ConnectRace = struct {
             .proxied_host = self.criteria.host,
             .proxied_port = self.criteria.port,
         };
-        const limit = self.cap(io, index) orelse return classify(Client.connectTcpOptions(self.client, options));
+        const limit = self.cap(io, index) orelse return classify(self.dial(options));
         const Capped = union(enum) { connected: Client.ConnectTcpError!*Client.Connection, timeout: void };
         var storage: [2]Capped = undefined;
         var selection: Io.Select(Capped) = .init(io, &storage);
@@ -1126,7 +1153,7 @@ const ConnectRace = struct {
             .timeout => {},
         };
         selection.concurrent(.timeout, sleepFor, .{ io, limit }) catch return .{ .failed = error.ResourceLimit };
-        selection.concurrent(.connected, Client.connectTcpOptions, .{ self.client, options }) catch return .{ .failed = error.ResourceLimit };
+        selection.concurrent(.connected, dial, .{ self, options }) catch return .{ .failed = error.ResourceLimit };
         return switch (selection.await() catch return .{ .failed = error.Cancelled }) {
             .timeout => .capped,
             .connected => |result| classify(result),
@@ -1148,10 +1175,12 @@ const ConnectRace = struct {
     }
 };
 
+const max_head_bytes = 64 * 1024;
+
 pub const Request = struct {
     operation: *Operation,
     raw: Client.Request,
-    received: bool = false,
+    body_complete: bool = false,
     method: std.http.Method,
     uri: std.Uri,
     options: Operation.Options,
@@ -1162,7 +1191,7 @@ pub const Request = struct {
     pub fn deinit(self: *Request) void {
         const connection = self.raw.connection orelse return; // Re-establishment failed after disposal.
         const slot = self.operation.slot.?;
-        const reusable = self.received and (self.raw.reader.state == .ready or !self.raw.method.responseHasBody()) and
+        const reusable = self.body_complete and
             self.operation.idle_limit.nanoseconds > 0 and
             slot.created.untilNow(self.operation.io()).raw.toSeconds() < Engine.lifetime_seconds;
         connection.closing = connection.closing or !reusable or self.operation.gate.load(.acquire) & 2 != 0;
@@ -1255,12 +1284,12 @@ pub const Request = struct {
             dispose(connection);
             return err;
         };
-        self.received = false;
+        self.body_complete = false;
         try operation.check();
         operation.phase = .send;
     }
 
-    pub fn receiveHead(self: *Request) Error!Client.Response {
+    pub fn receiveHead(self: *Request) Error!Response {
         self.operation.phase = .head;
         const response = self.raw.receiveHead(&.{}) catch |err| response: {
             self.noteFailure();
@@ -1270,16 +1299,19 @@ pub const Request = struct {
             self.operation.phase = .head;
             break :response self.raw.receiveHead(&.{}) catch |again| return self.operation.fail(headError(again));
         };
-        self.received = true;
+        if (response.head.bytes.len > max_head_bytes) return self.operation.fail(error.InvalidResponse);
         const operation = self.operation;
         const elapsed = operation.opened.untilNow(operation.io()).raw.toMilliseconds();
         if (operation.reused and !operation.retried) operation.stats.head_ms_reused.record(elapsed) else operation.stats.head_ms_new.record(elapsed);
         self.operation.idle_limit = idleLimit(&response.head);
-        self.operation.phase = .body;
-        return response;
+        const status = response.head.status;
+        self.body_complete = self.method == .HEAD or status == .no_content or status == .not_modified or status.class() == .informational;
+        if (self.body_complete) self.raw.reader.state = .ready;
+        self.operation.phase = if (self.body_complete) .complete else .body;
+        return .{ .head = response.head, .request = self };
     }
 
-    pub fn readAll(self: *Request, response: *Client.Response, output: []u8) Error![]u8 {
+    pub fn readAll(self: *Request, response: *Response, output: []u8) Error![]u8 {
         var writer: Io.Writer = .fixed(output);
         try self.stream(response, &writer);
         return writer.buffered();
@@ -1291,42 +1323,92 @@ pub const Request = struct {
     /// comes, however small. A sink that refuses more (`WriteFailed`) ends
     /// the read as `ResponseTooLarge`; why it refused is the caller's own
     /// fact to keep.
-    pub fn stream(self: *Request, response: *Client.Response, sink: *Io.Writer) Error!void {
-        const allocator = self.operation.allocator();
-        const size: usize = switch (response.head.content_encoding) {
-            .identity => 0,
-            .zstd => std.compress.zstd.default_window_len,
-            .deflate, .gzip => std.compress.flate.max_window_len,
-            .compress => return self.operation.fail(error.InvalidResponse),
-        };
-        const buffer = allocator.alloc(u8, size) catch return self.operation.fail(error.OutOfMemory);
-        defer allocator.free(buffer);
-        var transfer_buffer: [256]u8 = undefined;
-        defer std.crypto.secureZero(u8, &transfer_buffer);
-        var decompress: std.http.Decompress = undefined;
-        const reader = response.readerDecompressing(&transfer_buffer, &decompress, buffer);
+    pub fn stream(self: *Request, response: *Response, sink: *Io.Writer) Error!void {
+        var body: Body = undefined;
+        try response.openBody(&body, &.{});
+        defer body.deinit();
         while (true) {
-            _ = reader.stream(sink, .unlimited) catch |err| switch (err) {
-                error.EndOfStream => break,
+            _ = body.reader.stream(sink, .unlimited) catch |err| switch (err) {
+                error.EndOfStream => return,
                 error.WriteFailed => return self.operation.fail(error.ResponseTooLarge),
-                error.ReadFailed => return self.operation.fail(error.ReadFailed),
+                error.ReadFailed => return body.failure.?,
             };
             sink.flush() catch return self.operation.fail(error.ResponseTooLarge);
         }
-        // The end of what the reader gives is the end of the body only when
-        // the framing says so. A decompressor stops at its own end, before a
-        // chunked body's last chunk, so the framing is read to its end; a
-        // connection that closes before it left the body short, which is a
-        // failed read, not a complete one. Only a body without framing ends
-        // with its connection.
-        switch (self.raw.reader.state) {
-            .ready, .body_none => {},
-            else => {
-                _ = self.raw.reader.interface.discardRemaining() catch return self.operation.fail(error.ReadFailed);
-                if (self.raw.reader.state != .ready) return self.operation.fail(error.ReadFailed);
+    }
+};
+
+/// Header strings are borrowed until the first read. Open the body once and
+/// keep it at a stable address for the duration of the synchronous consumer.
+pub const Response = struct {
+    head: Client.Response.Head,
+    request: *Request,
+
+    pub fn openBody(self: *Response, body: *Body, reader_buffer: []u8) Error!void {
+        body.* = .{
+            .request = self.request,
+            .reader = .{ .vtable = &.{ .stream = Body.stream }, .buffer = reader_buffer, .seek = 0, .end = 0 },
+        };
+        if (self.request.body_complete) return;
+        const size: usize = switch (self.head.content_encoding) {
+            .identity => 0,
+            .zstd => std.compress.zstd.default_window_len,
+            .deflate, .gzip => std.compress.flate.max_window_len,
+            .compress => return self.request.operation.fail(error.InvalidResponse),
+        };
+        body.window = self.request.operation.allocator().alloc(u8, size) catch return self.request.operation.fail(error.OutOfMemory);
+        const raw = &self.request.raw.reader;
+        body.source = raw.bodyReaderDecompressing(&body.transfer_buffer, self.head.transfer_encoding, self.head.content_length, self.head.content_encoding, &body.decompress, body.window);
+        // A close-delimited response consumes the connection even on success.
+        if (raw.state == .body_none) self.request.raw.connection.?.closing = true;
+    }
+};
+
+pub const Body = struct {
+    request: *Request,
+    reader: Io.Reader,
+    failure: ?Error = null,
+    source: *Io.Reader = Io.Reader.ending,
+    window: []u8 = &.{},
+    transfer_buffer: [256]u8 = undefined,
+    decompress: std.http.Decompress = undefined,
+
+    pub fn deinit(self: *Body) void {
+        std.crypto.secureZero(u8, &self.transfer_buffer);
+        self.request.operation.allocator().free(self.window);
+        self.* = undefined;
+    }
+
+    fn failed(self: *Body) error{ReadFailed} {
+        const err: Error = if (self.request.raw.reader.body_err) |cause| switch (cause) {
+            error.HttpChunkInvalid, error.HttpHeadersOversize => error.InvalidResponse,
+            error.HttpChunkTruncated => error.ReadFailed,
+        } else error.ReadFailed;
+        self.failure = self.request.operation.fail(err);
+        return error.ReadFailed;
+    }
+
+    fn stream(reader: *Io.Reader, sink: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *Body = @fieldParentPtr("reader", reader);
+        if (self.failure != null) return error.ReadFailed;
+        if (self.request.body_complete) return error.EndOfStream;
+        return self.source.stream(sink, limit) catch |err| switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.ReadFailed => self.failed(),
+            error.EndOfStream => end: {
+                const raw = &self.request.raw.reader;
+                // A decoder can stop before the outer chunk terminator. Check
+                // the framing before publishing EOF to any caller.
+                if (self.window.len != 0 and raw.state != .ready) {
+                    const transfer = if (raw.state == .body_none) raw.in else &raw.interface;
+                    _ = transfer.discardRemaining() catch return self.failed();
+                }
+                if (raw.state != .ready and raw.state != .body_none) return self.failed();
+                self.request.body_complete = true;
+                self.request.operation.phase = .complete;
+                break :end error.EndOfStream;
             },
-        }
-        self.operation.phase = .complete;
+        };
     }
 };
 
@@ -1483,7 +1565,7 @@ test "HTTP failure origin covers every cause and timeout phase" {
     });
     for (std.enums.values(contract.Cause)) |cause| {
         for (std.enums.values(contract.Phase)) |phase| {
-            const origin = if (cause == .deadline_exceeded and (phase == .connect or phase == .resolve)) log.Origin.environment else expected.get(cause);
+            const origin = if (cause == .deadline_exceeded and (phase == .connect or phase == .resolve or phase == .tls)) log.Origin.environment else expected.get(cause);
             try std.testing.expectEqual(origin, log.httpFailureOrigin(cause, phase));
         }
     }

@@ -521,6 +521,7 @@ export const enUS = {
   "updates.phase.admission": "starting the request",
   "updates.phase.resolve": "finding the server",
   "updates.phase.connect": "connecting",
+  "updates.phase.tls": "negotiating TLS",
   "updates.phase.send": "sending the request",
   "updates.phase.head": "waiting for a reply",
   "updates.phase.body": "reading the reply",

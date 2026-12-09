@@ -51,7 +51,11 @@ pub const Backend = struct {
             if (status == 200) {
                 if (response.head.content_encoding != .identity) return operation.fail(error.InvalidResponse);
                 var transfer_buffer: [1024]u8 = undefined;
-                stream.receive_fn(stream.context, response.head.content_type, response.head.content_length, response.reader(&transfer_buffer));
+                var body: http.Body = undefined;
+                try response.openBody(&body, &transfer_buffer);
+                defer body.deinit();
+                stream.receive_fn(stream.context, response.head.content_type, response.head.content_length, &body.reader);
+                if (body.failure) |err| return err;
             }
             return .{ .status = status, .body = &.{} };
         }
