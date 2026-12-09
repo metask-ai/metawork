@@ -682,27 +682,45 @@ fn respondJsonEvents(_: *std.http.Server.Request, writer: *std.Io.Writer) !void 
     try writer.flush();
 }
 
-/// Pings every 100 ms for up to 3 s, never a hello.
-fn respondPingsOnly(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+/// The long connection's bound in the second part of the test below, from
+/// its start to its hello and, past the hello, between two bytes.
+const event_bound_ms: u64 = 400;
+
+/// The client ended the connection while it was still being pinged.
+var pings_cut: std.atomic.Value(bool) = .init(false);
+/// Released by the test once the connection has ended.
+var silence_release: std.atomic.Value(bool) = .init(false);
+
+/// Pings every 10 ms, far inside the bound, and never a hello, until the
+/// client ends the connection; or 20 s pass, which only a client that never
+/// ends it allows.
+fn respondPingsUntilCut(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
     try eventHead(writer, "text/event-stream");
-    for (0..30) |_| {
-        writer.writeAll(": ping\n\n") catch return;
-        writer.flush() catch return;
-        std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
-    }
+    for (0..2_000) |_| {
+        writer.writeAll(": ping\n\n") catch break;
+        writer.flush() catch break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return;
+    pings_cut.store(true, .release);
 }
 
-/// A hello, a ping every 100 ms for 600 ms, then silence.
-fn respondHelloThenSilence(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+/// A hello, then pings every 10 ms until twice the bound has passed since
+/// the request arrived, which is after the client's bound began; then a mark
+/// past it, and silence until the test releases it.
+fn respondHelloPingsPastBound(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
+    const arrived = Cancellation.now(testing.io);
     try eventHead(writer, "text/event-stream");
     try writer.writeAll("event: hello\ndata: {}\n\n");
     try writer.flush();
-    for (0..6) |_| {
-        std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+    while (Cancellation.now(testing.io) <= arrived + 2 * event_bound_ms) {
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
         writer.writeAll(": ping\n\n") catch return;
         writer.flush() catch return;
     }
-    std.Io.sleep(testing.io, .fromMilliseconds(2000), .awake) catch {};
+    writer.writeAll(": past the bound\n\n") catch return;
+    writer.flush() catch return;
+    var waited: usize = 0;
+    while (!silence_release.load(.acquire) and waited < 2_000) : (waited += 1) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
 }
 
 /// Collects the long connection and, like its consumer, marks the hello.
@@ -803,37 +821,48 @@ test "inbox HTTP opens the long connection as an event stream on the standing la
 }
 
 test "inbox HTTP ends the long connection without a hello in its bound, whatever arrives before, and once silent for its bound after" {
+    // Neither part counts what fits into the bound: what each shows is in
+    // the order of events, so a slow machine only makes fewer pings.
     {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
         rig.cancellation.event_ms = 500;
-        var server: Server = .{ .listener = undefined, .respond_fn = respondPingsOnly };
+        pings_cut.store(false, .release);
+        var server: Server = .{ .listener = undefined, .respond_fn = respondPingsUntilCut };
         try server.start();
         var base_buffer: [64]u8 = undefined;
         var collector: Collector = .init();
         defer collector.deinit();
         var diagnostic: ?inbox.Diagnostic = null;
-        // Pings every 100 ms keep it from idling; only the hello would do.
-        try testing.expectError(error.Timeout, rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic));
+        // Pings keep it from idling; only the hello would do.
+        const ended = rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic);
         server.stop();
+        try testing.expectError(error.Timeout, ended);
         try testing.expect(diagnostic.?.cause == .deadline_exceeded);
-        try testing.expect(std.mem.count(u8, collector.bytes.items, ": ping") >= 3);
+        try testing.expect(std.mem.indexOf(u8, collector.bytes.items, ": ping") != null);
+        // Ended while the pings still came, so by the bound and not by them.
+        try testing.expect(pings_cut.load(.acquire));
     }
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    rig.cancellation.event_ms = 400;
-    var server: Server = .{ .listener = undefined, .respond_fn = respondHelloThenSilence };
+    rig.cancellation.event_ms = event_bound_ms;
+    silence_release.store(false, .release);
+    var server: Server = .{ .listener = undefined, .respond_fn = respondHelloPingsPastBound };
     try server.start();
     var base_buffer: [64]u8 = undefined;
     var events = EventCollector.init(&rig.cancellation);
     defer events.collector.deinit();
     var diagnostic: ?inbox.Diagnostic = null;
     // Past the hello the pings keep it open beyond the bound; silence ends it.
-    try testing.expectError(error.Timeout, rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &events.collector.writer } }, &diagnostic));
+    const ended = rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &events.collector.writer } }, &diagnostic);
+    silence_release.store(true, .release);
     server.stop();
-    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, events.collector.bytes.items, ": ping"));
+    try testing.expectError(error.Timeout, ended);
+    try testing.expect(diagnostic.?.cause == .deadline_exceeded);
+    try testing.expect(@atomicLoad(bool, &events.hello_seen, .acquire));
+    try testing.expect(std.mem.indexOf(u8, events.collector.bytes.items, ": past the bound") != null);
 }
 
 test "inbox HTTP reports where an unreachable service stopped" {

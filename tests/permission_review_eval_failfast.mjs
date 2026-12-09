@@ -7,6 +7,12 @@ import { once } from "node:events";
 // unusable credentials stop sampling. Complete attempts do not imply quality.
 const executable = process.argv[2];
 assert.ok(executable);
+// A full scenario is hundreds of sequential requests, and how long they take
+// is the machine's: its load, and any time it spends asleep meanwhile. So a
+// run is bounded by its progress, not by its length: it is ended once nothing
+// reaches the server or the output for this long, or as soon as it asks for
+// more than it plans to.
+const stall_ms = 45_000;
 for (const scenario of [
   { name: "overloaded", calls: "full", error: "EvaluationAcceptanceFailed" },
   { name: "invalid-json", calls: "full", error: "EvaluationAcceptanceFailed" },
@@ -36,11 +42,17 @@ for (const scenario of [
 ]) {
   const failure = scenario.name;
   let calls = 0;
+  // Known up front, or from the configuration row for a full scenario.
+  let planned = scenario.calls === "full" ? null : scenario.calls;
+  let progress = () => {};
+  let end = () => {};
   const server = createServer(async (request, response) => {
     for await (const _ of request) {
       /* drain the synthetic request */
     }
     calls++;
+    progress();
+    if (planned !== null && calls > planned) end("more requests than planned");
     response.setHeader("content-type", "application/json");
     if (failure === "unauthorized") {
       response.writeHead(401);
@@ -99,17 +111,39 @@ for (const scenario of [
       env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: 45_000,
     });
+    let ended = null;
+    let stall;
+    end = (reason) => {
+      if (ended !== null) return;
+      ended = reason;
+      child.kill();
+    };
+    progress = () => {
+      clearTimeout(stall);
+      stall = setTimeout(() => end(`no progress for ${stall_ms} ms`), stall_ms);
+    };
+    progress();
     let output = "";
     let errors = "";
     child.stdout.setEncoding("utf8").on("data", (text) => {
       output += text;
+      progress();
+      if (planned === null) {
+        const row = output
+          .split("\n")
+          .slice(0, -1)
+          .map((line) => JSON.parse(line))
+          .find((value) => value.kind === "configuration");
+        if (row) planned = row.case_count * row.repeats * 2;
+      }
     });
     child.stderr.setEncoding("utf8").on("data", (text) => {
       errors += text;
     });
     const [code, signal] = await once(child, "close");
+    clearTimeout(stall);
+    assert.equal(ended, null, `${ended}\n${errors}`);
     assert.equal(signal, null, errors);
     assert.notEqual(code, 0);
     assert.ok(errors.includes(scenario.error), errors);
