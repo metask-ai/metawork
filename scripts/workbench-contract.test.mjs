@@ -2240,6 +2240,7 @@ test("MCP management is capability-gated and identity checked", () => {
         canAuthorize: false,
         desiredEnabled: true,
         runtimeStatus: "ready",
+        connectionRecovery: null,
         newTaskAccess: "available",
         safeDiagnostic: "",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -2277,6 +2278,7 @@ test("MCP management is capability-gated and identity checked", () => {
         canAuthorize: true,
         desiredEnabled: true,
         runtimeStatus: "needs_authentication",
+        connectionRecovery: null,
         newTaskAccess: "unavailable",
         safeDiagnostic: "Sign in again.",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -2362,6 +2364,7 @@ test("MCP management is capability-gated and identity checked", () => {
   Object.assign(disabled, {
     desiredEnabled: false,
     runtimeStatus: "disabled",
+    connectionRecovery: null,
     newTaskAccess: "not_allowed",
     taskReferenceCount: 2,
   });
@@ -2377,6 +2380,7 @@ test("MCP management is capability-gated and identity checked", () => {
   Object.assign(failed.mcp.servers[0], {
     applyStatus: "rejected",
     runtimeStatus: "not_loaded",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
     tools: [],
   });
@@ -2387,6 +2391,24 @@ test("MCP management is capability-gated and identity checked", () => {
   assert.deepEqual(decodeWorkbenchSnapshot(failed), failed);
   failed.mcp.applyFailureCount = 0;
   assert.throws(() => decodeWorkbenchSnapshot(failed), /failure count/);
+  const disconnected = clone(withMcp);
+  disconnected.mcp.availability = "degraded";
+  Object.assign(disconnected.mcp.servers[0], {
+    runtimeStatus: "disconnected",
+    connectionRecovery: "reconnecting",
+  });
+  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  disconnected.mcp.servers[0].connectionRecovery = "stopped";
+  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  // Reconnection belongs to a disconnected server only, and is never ready.
+  disconnected.mcp.servers[0].connectionRecovery = null;
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  disconnected.mcp.servers[0].connectionRecovery = "reconnecting";
+  disconnected.mcp.servers[0].runtimeStatus = "unreachable";
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  disconnected.mcp.servers[0].runtimeStatus = "disconnected";
+  disconnected.mcp.availability = "ready";
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /attention/);
   const recoveryProjections = JSON.parse(
     readFileSync(
       new URL(
@@ -2401,6 +2423,7 @@ test("MCP management is capability-gated and identity checked", () => {
     const server = recovering.mcp.servers[1];
     Object.assign(server, projection, {
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       newTaskAccess: "unavailable",
       tools: [],
     });
@@ -2431,6 +2454,7 @@ test("MCP management is capability-gated and identity checked", () => {
     Object.assign(server, {
       applyStatus: "unknown",
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       newTaskAccess: "unavailable",
       tools: [],
     });

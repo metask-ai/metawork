@@ -681,6 +681,7 @@ const ConfigurationApplyJob = struct {
     input: ?agent.McpRuntimeInput,
     authorizations: mcp_platform.HttpAuthorizations,
     processes: mcp_platform.StdioObservations,
+    connections: mcp_platform.ConnectionObservations,
     allowlists: []agent.McpServerAllowlist,
     budget: ?*mcp_platform.CatalogBudget = null,
     existing_member_count: usize = 0,
@@ -786,6 +787,7 @@ const ConfigurationApplyJob = struct {
         if (self.input) |*input| input.deinit();
         self.authorizations.deinit();
         self.processes.deinit();
+        self.connections.deinit();
         if (!self.product_state_installed) {
             self.manifest.deinit();
             self.preparation.deinit();
@@ -881,6 +883,7 @@ pub const Coordinator = struct {
     installation_elapsed: u32 = 0,
     connection_test_job: ?*ConnectionTestJob = null,
     active_processes: ?mcp_platform.StdioObservations = null,
+    active_connections: ?mcp_platform.ConnectionObservations = null,
     process_attempt: u64 = 0,
     configuration_apply_job: ?*ConfigurationApplyJob = null,
     apply_pending: bool = false,
@@ -1176,6 +1179,7 @@ pub const Coordinator = struct {
         var environment = self.host_environment;
         environment.process_attempt = self.process_attempt;
         environment.process_notifier = .{ .context = self.host.context, .notify_fn = self.host.notify_fn };
+        environment.connection_notifier = .{ .context = self.host.context, .notify_fn = self.host.notify_fn };
         var runtime_build = try mcp_platform.buildRuntime(self.io, self.allocator, &credentials, environment);
         defer runtime_build.deinit();
         const empty_processes: mcp_platform.StdioObservations = .{ .allocator = self.allocator };
@@ -1185,6 +1189,10 @@ pub const Coordinator = struct {
         var processes = try (self.active_processes orelse empty_processes).compose(runtime_build.processes orelse empty_processes, step.member_ids, step.candidate_id);
         var processes_owned = true;
         defer if (processes_owned) processes.deinit();
+        const empty_connections: mcp_platform.ConnectionObservations = .{ .allocator = self.allocator };
+        var connections = try (self.active_connections orelse empty_connections).compose(runtime_build.connections orelse empty_connections, step.member_ids, step.candidate_id);
+        var connections_owned = true;
+        defer if (connections_owned) connections.deinit();
         var input = try self.agent.prepareMcpMembership(generation, if (runtime_build.input) |*value| value else null, step.member_ids);
         var input_owned = true;
         defer if (input_owned) input.deinit();
@@ -1212,6 +1220,7 @@ pub const Coordinator = struct {
             .input = input,
             .authorizations = authorizations,
             .processes = processes,
+            .connections = connections,
             .allowlists = allowlists,
             .budget = self.host_environment.catalog_budget,
             .existing_member_count = step.member_ids.len - @intFromBool(step.target.kind == .add),
@@ -1222,6 +1231,7 @@ pub const Coordinator = struct {
         };
         // Ownership has moved even if thread creation fails.
         processes_owned = false;
+        connections_owned = false;
         preparation_owned = false;
         input_owned = false;
         authorizations_owned = false;
@@ -1576,6 +1586,15 @@ pub const Coordinator = struct {
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
             changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
         };
+        // After the process facts: a crash both ends the process and retires
+        // its connection, and Product shows the process diagnostic for it.
+        if (!self.stopping) if (self.active_connections) |connections| for (connections.slots) |slot| {
+            const observation = slot.take() orelse continue;
+            changed = (self.control.observeMcpConnectionLoss(observation.server_id, observation.source) catch |err| failed: {
+                if (self.log_sink) |sink| sink.record(.warn, .@"mcp.connection_observation_unavailable", .{ .@"error" = err, .origin = log.Origin.internal });
+                break :failed false;
+            }) or changed;
+        };
 
         if (self.configuration_apply_job) |apply_job| {
             if (apply_job.finished.load(.acquire)) {
@@ -1599,6 +1618,9 @@ pub const Coordinator = struct {
                             if (self.active_processes) |*old| old.deinit();
                             self.active_processes = apply_job.processes;
                             apply_job.processes = .{ .allocator = self.allocator };
+                            if (self.active_connections) |*old| old.deinit();
+                            self.active_connections = apply_job.connections;
+                            apply_job.connections = .{ .allocator = self.allocator };
 
                             apply_job.product_state_installed = true;
                             apply_job.result = .pending;
@@ -1687,6 +1709,8 @@ pub const Coordinator = struct {
         }
         if (self.active_processes) |*processes| processes.stopNotifications();
         if (self.configuration_apply_job) |job| job.processes.stopNotifications();
+        if (self.active_connections) |*connections| connections.stopNotifications();
+        if (self.configuration_apply_job) |job| job.connections.stopNotifications();
 
         self.cancelConfirmation();
         self.apply_pending = false;
@@ -1720,6 +1744,7 @@ pub const Coordinator = struct {
         self.shutdown();
         std.debug.assert(self.flow == null);
         if (self.active_processes) |*processes| processes.deinit();
+        if (self.active_connections) |*connections| connections.deinit();
         self.* = undefined;
     }
 

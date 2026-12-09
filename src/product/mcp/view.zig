@@ -18,6 +18,8 @@ const McpRuntimeStatus = enum {
     needs_authentication,
     @"unreachable",
     invalid_catalog,
+    /// AgentCore retired the member's connection; recovery owns it now.
+    disconnected,
 };
 
 /// A callback-scoped borrow of Workbench's global sensitive-text projection.
@@ -106,6 +108,8 @@ fn mcpDesiredServerRuntimeStatus(
 ) McpRuntimeStatus {
     if (!desired.enabled) return .disabled;
     if (mcp.runtime_uncertain) return .not_loaded;
+    if (mcp.connectionLoss(desired.id, &mcp_configuration.runtimeDescriptorFingerprint(desired)) != null)
+        return .disconnected;
     const startup = mcp.preparation.registry orelse return .not_loaded;
     for (startup.value.servers, mcp.preparation.server_states) |server, state|
         if (sameRuntimeDescriptor(server, desired))
@@ -300,6 +304,26 @@ fn mcpProjectionRedacted(
         };
     }
     return false;
+}
+
+/// A lost connection names its cause when the member's process reported one;
+/// a process that merely started says nothing about the loss. The phase of
+/// reconnection travels in `connectionRecovery`.
+fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) []const u8 {
+    for (mcp.process_observations.items) |value| {
+        if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
+        switch (value.fact) {
+            .pending, .spawned => {},
+            else => if (processDiagnostic(mcp, server)) |text| return text,
+        }
+    }
+    return "";
+}
+
+fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus) []const u8 {
+    if (status != .disconnected) return "null";
+    const loss = mcp.connectionLoss(server.id, &mcp_configuration.runtimeDescriptorFingerprint(server)).?;
+    return if (loss.stopped) "\"stopped\"" else "\"reconnecting\"";
 }
 
 fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?[]const u8 {
@@ -670,7 +694,7 @@ pub fn writeProjection(
             connection_safe,
             projected_auth_mode,
         );
-        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"newTaskAccess\":\"{s}\",\"safeDiagnostic\":", .{
+        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"safeDiagnostic\":", .{
             if (!connection_safe or server.connection_approval == null)
                 "unapproved"
             else
@@ -682,6 +706,7 @@ pub fn writeProjection(
             connection_safe and policy.canAuthorizeServer(mcp, input.refresh_job_active, server),
             server.enabled,
             @tagName(status),
+            connectionRecovery(mcp, server, status),
             mcpNewTaskAccess(mcp, server.id),
         }) catch return error.SnapshotTooLarge;
         try input.text.writeJson(writer, if (mcp.runtime_uncertain)
@@ -690,6 +715,8 @@ pub fn writeProjection(
             "Authorization recovery is pending. The connection will retry automatically."
         else if (apply_status == .capacity)
             "MCP connection capacity is full."
+        else if (status == .disconnected)
+            connectionLossDiagnostic(mcp, server)
         else if ((status == .@"unreachable" or (status == .not_loaded and (apply_status == .failed or apply_status == .rejected))) and processDiagnostic(mcp, server) != null)
             processDiagnostic(mcp, server).?
         else if (mcp.refresh_schedule_failed)
@@ -709,6 +736,7 @@ pub fn writeProjection(
             .needs_authentication => "Credential is unavailable",
             .@"unreachable" => "Server is unavailable",
             .invalid_catalog => "Configuration or catalog is invalid",
+            .disconnected => unreachable,
         });
         const connection_test = if (mcp.connection_test) |test_state|
             if (std.mem.eql(u8, test_state.serverId(), server.id)) test_state else null

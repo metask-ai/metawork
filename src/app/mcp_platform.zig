@@ -15,10 +15,14 @@ const process_compat = @import("metawork_mcp_process_compat");
 const quarantine_compat = @import("metawork_mcp_quarantine_compat");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
+const connection_observation = @import("mcp_connection_observation.zig");
 // The window's one spawn boundary, shared with the execution host. Formal
 // connections and disposable test Runtime connections both go through it.
 const process_spawn = @import("app_process_spawn");
 pub const StdioObservations = process_observation.Collection;
+pub const ConnectionObservations = connection_observation.Collection;
+pub const ConnectionObservation = connection_observation.Observation;
+pub const ConnectionNotifier = connection_observation.Notifier;
 pub const CatalogBudget = catalog_budget.Budget;
 
 pub const credential_service = product_identity.mcpCredentialService();
@@ -890,11 +894,13 @@ pub const RuntimeBuild = struct {
     input: ?agent.McpRuntimeInput = null,
     authorizations: HttpAuthorizations,
     processes: ?StdioObservations = null,
+    connections: ?ConnectionObservations = null,
 
     pub fn deinit(self: *RuntimeBuild) void {
         if (self.input) |*input| input.deinit();
         self.authorizations.deinit();
         if (self.processes) |*processes| processes.deinit();
+        if (self.connections) |*connections| connections.deinit();
         self.* = undefined;
     }
 
@@ -977,6 +983,9 @@ pub const HostEnvironment = struct {
     http_engine: ?*http_execution.Engine = null,
     process_attempt: u64 = 0,
     process_notifier: ?process_observation.Notifier = null,
+    /// Told when AgentCore retires a serving member's connection. Absent for
+    /// a connection test, whose Runtime serves no Task.
+    connection_notifier: ?connection_observation.Notifier = null,
     catalog_budget: ?*catalog_budget.Budget = null,
     draft_http_observation: ?*DraftHttpObservation = null,
     executable_search_path: ?[]const u8 = null,
@@ -1006,6 +1015,7 @@ pub fn buildRuntimeInput(
     var build = try buildRuntime(io, allocator, preparation, host_environment);
     defer build.authorizations.deinit();
     defer if (build.processes) |*processes| processes.deinit();
+    defer if (build.connections) |*connections| connections.deinit();
     return build.input;
 }
 
@@ -1018,6 +1028,9 @@ pub fn buildRuntime(
     var process_slots: std.ArrayList(*process_observation.Slot) = .empty;
     defer process_slots.deinit(allocator);
     errdefer for (process_slots.items) |slot| slot.release();
+    var connection_slots: std.ArrayList(*connection_observation.Slot) = .empty;
+    defer connection_slots.deinit(allocator);
+    errdefer for (connection_slots.items) |slot| slot.release();
     var authorization_list: std.ArrayList(*HttpAuthSlot) = .empty;
     defer authorization_list.deinit(allocator);
     errdefer for (authorization_list.items) |slot| slot.release();
@@ -1085,6 +1098,21 @@ pub fn buildRuntime(
             allocator.destroy(owner);
             return err;
         };
+        if (host_environment.connection_notifier) |notifier| {
+            const slot = connection_observation.Slot.init(allocator, server, notifier) catch |err| {
+                owner.deinit();
+                allocator.destroy(owner);
+                return err;
+            };
+            connection_slots.append(allocator, slot) catch |err| {
+                slot.release();
+                owner.deinit();
+                allocator.destroy(owner);
+                return err;
+            };
+            // On the transport the Agent adapter copies, the last wrapper.
+            owner.transport.connection_lost = slot.connectionLost();
+        }
         if (authorization) |slot| {
             authorization_list.append(allocator, slot) catch |err| {
                 owner.deinit();
@@ -1126,6 +1154,11 @@ pub fn buildRuntime(
         for (owned_process_slots) |slot| slot.release();
         if (owned_process_slots.len != 0) allocator.free(owned_process_slots);
     }
+    const owned_connection_slots = try connection_slots.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_connection_slots) |slot| slot.release();
+        if (owned_connection_slots.len != 0) allocator.free(owned_connection_slots);
+    }
     const input = agent.McpRuntimeInput.init(
         allocator,
         registry.generation,
@@ -1142,6 +1175,7 @@ pub fn buildRuntime(
     return .{
         .input = input,
         .processes = .{ .allocator = allocator, .slots = owned_process_slots },
+        .connections = .{ .allocator = allocator, .slots = owned_connection_slots },
         .authorizations = .{ .allocator = allocator, .slots = slots },
     };
 }

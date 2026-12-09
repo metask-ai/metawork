@@ -729,6 +729,7 @@ export const enUS = {
   "mcp.status.needs_authentication": "Sign-in required",
   "mcp.status.unreachable": "Cannot connect",
   "mcp.status.invalid_catalog": "Invalid tool catalog",
+  "mcp.status.disconnected": "Disconnected",
   "mcp.transport.stdio": "Local · STDIO",
   "mcp.transport.streamable_http": "Remote · HTTP",
   "mcp.access.not_allowed": "Not allowed",
@@ -936,6 +937,11 @@ export const enUS = {
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
+  "mcp.next.disconnected.reconnecting.body":
+    "The connection to this server was lost and is reconnecting automatically. A task already running can't use it this turn; its next turn will use the restored connection.",
+  "mcp.next.disconnected.stopped.body":
+    "The connection to this server was lost. Several automatic attempts failed, so reconnecting has stopped.",
+  "mcp.next.disconnected.action": "Reconnect now",
   "mcp.next.invalid_catalog.body":
     "This tool catalog cannot be used. Remove the server and add it again.",
   "mcp.next.choose_tools.title": "Choose tools",

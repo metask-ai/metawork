@@ -640,6 +640,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.status.needs_authentication": "需要登录",
   "mcp.status.unreachable": "无法连接",
   "mcp.status.invalid_catalog": "工具目录无效",
+  "mcp.status.disconnected": "连接已断开",
   "mcp.transport.stdio": "本地 · STDIO",
   "mcp.transport.streamable_http": "远程 · HTTP",
   "mcp.access.not_allowed": "未授权",
@@ -818,6 +819,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.next.retry_connection.body":
     "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",
+  "mcp.next.disconnected.reconnecting.body":
+    "与此服务的连接已断开，正在自动重新连接。正在进行的任务这一轮用不了它，下一轮会用上恢复后的连接。",
+  "mcp.next.disconnected.stopped.body":
+    "与此服务的连接已断开，多次自动重连没有成功，已停止自动重连。",
+  "mcp.next.disconnected.action": "立即重新连接",
   "mcp.next.invalid_catalog.body": "此工具目录无法使用。请删除服务后重新添加。",
   "mcp.next.choose_tools.title": "选择工具",
   "mcp.next.choose_tools.body":

@@ -534,7 +534,27 @@ pub fn mcpMembershipDigest(
     return digest;
 }
 
-pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry };
+pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry, connection_lost };
+
+/// AgentCore retired this member's connection after a FATAL exchange and only
+/// a catalog refresh opens a replacement. Kept until a refresh that started
+/// after the loss shows the server healthy, or the member leaves the Runtime.
+pub const ConnectionLoss = struct {
+    server_id: []u8,
+    source: [32]u8,
+    /// The request generation of the first refresh that opens connections
+    /// after the loss; only a refresh at least this new can prove recovery.
+    proof_generation: u64,
+    /// Refreshes after the loss that still found the server unhealthy.
+    attempts: u8 = 0,
+    next_attempt_ms: ?u64 = null,
+    /// Automatic reconnection gave up; a user refresh starts it again.
+    stopped: bool = false,
+
+    /// Immediately, then these waits after each failed attempt.
+    pub const retry_delays_ms = [_]u64{ 5_000, 30_000, 120_000, 300_000 };
+    pub const max_attempts: u8 = retry_delays_ms.len + 1;
+};
 
 pub const McpProductState = struct {
     preparation: mcp_configuration.Preparation,
@@ -560,9 +580,16 @@ pub const McpProductState = struct {
     task_references: std.ArrayList(McpTaskReference) = .empty,
     authorization_operation: ?McpAuthorizationOperation = null,
     authorization_failures: std.ArrayList(McpAuthorizationFailureRecord) = .empty,
+    connection_losses: std.ArrayList(ConnectionLoss) = .empty,
     pending_reauthorizations: std.ArrayList(McpPendingReauthorization) = .empty,
     host_capabilities: McpHostCapabilities,
     committed: bool = false,
+
+    pub fn connectionLoss(self: *const McpProductState, server_id: []const u8, source: *const [32]u8) ?*const ConnectionLoss {
+        for (self.connection_losses.items) |*loss|
+            if (std.mem.eql(u8, loss.server_id, server_id) and std.mem.eql(u8, &loss.source, source)) return loss;
+        return null;
+    }
 
     /// Read-only freshness observation. Queries never enqueue work; an expired
     /// admission cannot be projected as ready even if a timer or wake is lost.
@@ -595,6 +622,8 @@ pub const McpProductState = struct {
             operation.deinit(self.preparation.allocator);
         for (self.authorization_failures.items) |*failure| failure.deinit(self.preparation.allocator);
         self.authorization_failures.deinit(self.preparation.allocator);
+        for (self.connection_losses.items) |loss| self.preparation.allocator.free(loss.server_id);
+        self.connection_losses.deinit(self.preparation.allocator);
         for (self.pending_reauthorizations.items) |*pending| pending.deinit();
         self.pending_reauthorizations.deinit(self.preparation.allocator);
         self.admission.deinit();
