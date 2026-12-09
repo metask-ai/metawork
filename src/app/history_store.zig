@@ -902,6 +902,8 @@ fn testHistory(a: std.mem.Allocator, task_count: usize, run_count: usize, body: 
             .archived = false,
             .permission_profile = "approval_required",
             .permission_interaction = "interactive",
+            // SQLite stores the resolved value; null only marks a legacy framed import.
+            .last_live_profile_run_id = 0,
             .binding = .{ .epoch = 1, .execution_generation = 1, .protocol = "openai_responses", .model = "model" },
             .next_run_generation = run_count + 1,
             .active_operation = null,
