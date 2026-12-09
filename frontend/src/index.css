@@ -12495,10 +12495,6 @@ button.run-output-file,
   }
 }
 
-.task-pinned-projects {
-  margin-bottom: 20px;
-}
-
 .task-sidebar-group {
   display: grid;
   grid-template-rows: 1fr;

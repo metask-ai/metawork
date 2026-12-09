@@ -6405,10 +6405,8 @@ export default function App() {
                             </p>
                           ) : undefined
                         }
-                        renderWorkspaceHeading={(workspace, heading, pin) => (
+                        renderWorkspaceHeading={(workspace, heading) => (
                           <WorkspaceRemovalMenu
-                            pinned={pin.pinned}
-                            onTogglePin={pin.onToggle}
                             workspace={workspace}
                             openDisabled={workbenchMutationDisabled}
                             onNewTask={() => {

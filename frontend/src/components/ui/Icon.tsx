@@ -21,8 +21,6 @@ import {
   FolderX,
   FileText,
   Pencil,
-  Pin,
-  PinOff,
   FileDiff,
   Layers3,
   LayoutGrid,
@@ -121,8 +119,6 @@ type IconName =
   | "trash"
   | "test"
   | "edit"
-  | "pin"
-  | "pin-off"
   | "scheduled-tasks"
   | "mcp"
   | "calendar-days"
@@ -190,8 +186,6 @@ const icons: Record<IconName, LucideIcon> = {
   trash: Trash2,
   test: Plug,
   edit: Pencil,
-  pin: Pin,
-  "pin-off": PinOff,
   "scheduled-tasks": Clock3,
   mcp: Plug,
   "calendar-days": CalendarDays,

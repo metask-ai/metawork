@@ -1246,7 +1246,6 @@ test("task ellipsis entries reuse the context menu without selecting a Task or c
   assert.equal(rows.length, 2);
   const expected = [
     "Rename",
-    "Pin conversation",
     "Archive",
     "Change project",
     "Permanently delete",
@@ -1330,12 +1329,6 @@ test("task ellipsis supports keyboard navigation, anchors to its button, and res
   await waitFor(() => assertFocused(rename));
   await waitFor(() =>
     assert.deepEqual(contextMenuPosition(), { x: 250, y: 134 }),
-  );
-  await user.keyboard("{ArrowDown}");
-  await waitFor(() =>
-    assertFocused(
-      screen.getByRole("menuitem", { name: "Pin conversation", exact: true }),
-    ),
   );
   await user.keyboard("{ArrowDown}");
   await waitFor(() =>
@@ -1950,12 +1943,6 @@ test("project removal menu and confirmation can be operated with the keyboard", 
   });
   await waitFor(() => assertFocused(open));
   await user.keyboard("{ArrowDown}");
-  await waitFor(() =>
-    assertFocused(
-      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
-    ),
-  );
-  await user.keyboard("{ArrowDown}");
   const remove = await screen.findByRole("menuitem", {
     name: "Remove project",
     exact: true,
@@ -1988,7 +1975,7 @@ test("project ellipsis shares the heading context menu without selecting a Task 
   const trigger = screen.getByRole("button", {
     name: "Project actions for metawork-test",
   });
-  const expected = ["Open project folder", "Pin project", "Remove project"];
+  const expected = ["Open project folder", "Remove project"];
   await user.click(heading);
   assert.equal(screen.queryByRole("menu"), null);
   await user.click(trigger);
@@ -2053,12 +2040,6 @@ test("project ellipsis anchors its menu, supports keyboard navigation and restor
   await waitFor(() => assertFocused(open));
   await waitFor(() =>
     assert.deepEqual(contextMenuPosition(), { x: 250, y: 134 }),
-  );
-  await user.keyboard("{ArrowDown}");
-  await waitFor(() =>
-    assertFocused(
-      screen.getByRole("menuitem", { name: "Pin project", exact: true }),
-    ),
   );
   await user.keyboard("{ArrowDown}");
   await waitFor(() =>
@@ -2578,7 +2559,7 @@ test("project selection is keyboard accessible and returns focus to the same cha
       screen.getByRole("menuitem", { name: "Rename", exact: true }),
     ),
   );
-  await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
+  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
   const dialog = await screen.findByRole("dialog", {
     name: "Change project",
     exact: true,
@@ -2728,62 +2709,4 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
     projects.queryByRole("button", { name: "Working directories" }),
     null,
   );
-});
-
-test("pinning a project conversation retains its recent entry and order, preserves the draft and can be undone", async (ctx) => {
-  const app = await renderApp(ctx);
-  const editor = document.querySelector(".ai-composer textarea");
-  fireEvent.change(editor, {
-    target: { value: "Keep this draft while pinning" },
-  });
-  const pinned = document.querySelector(".task-pinned-projects");
-  const recentToggle = screen.getByRole("button", {
-    name: "Collapse recent conversations",
-    exact: true,
-  });
-  const recent = document.getElementById(
-    recentToggle.getAttribute("aria-controls"),
-  );
-  const taskIn = (group) => group.querySelector('[data-task-id="3"]');
-  assert.ok(taskIn(recent));
-  const recentRows = () =>
-    [...recent.querySelectorAll("[data-task-id]")].map(
-      (row) => row.dataset.taskId,
-    );
-  const originalOrder = recentRows();
-  const project =
-    document.querySelector(".task-project[data-workspace-id]") ??
-    document.querySelector(".task-project");
-  assert.ok(taskIn(project));
-  fireEvent.contextMenu(taskIn(recent));
-  await app.user.click(
-    await screen.findByRole("menuitem", {
-      name: "Pin conversation",
-      exact: true,
-    }),
-  );
-  await waitFor(() => assert.ok(taskIn(pinned)));
-  assert.ok(taskIn(recent));
-  assert.ok(taskIn(project));
-  assert.deepEqual(recentRows(), originalOrder);
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem("metawork.panel.tasks.pinned")),
-    ["3"],
-  );
-  assert.equal(editor.value, "Keep this draft while pinning");
-  assert.equal(app.requests.length, 0);
-  fireEvent.contextMenu(taskIn(pinned));
-  await app.user.click(
-    await screen.findByRole("menuitem", {
-      name: "Unpin conversation",
-      exact: true,
-    }),
-  );
-  await waitFor(() => assert.ok(taskIn(recent)));
-  assert.equal(taskIn(pinned), null);
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem("metawork.panel.tasks.pinned")),
-    [],
-  );
-  assert.equal(editor.value, "Keep this draft while pinning");
 });
