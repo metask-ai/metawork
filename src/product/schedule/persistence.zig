@@ -581,8 +581,6 @@ const OccurrenceWire = struct {
     task_id: u64,
     reason: ?[]const u8,
     task_outcome: ?[]const u8,
-    /// Absent in records saved before it existed.
-    task_cause: ?[]const u8 = null,
     notification_sent: bool,
 };
 
@@ -758,11 +756,6 @@ fn encodeItem(writer: *std.Io.Writer, item: *const scheduled.Item) !void {
             try jsonString(writer, @tagName(outcome))
         else
             try writer.writeAll("null");
-        try writer.writeAll(",\"task_cause\":");
-        if (occurrence.task_cause) |cause|
-            try jsonString(writer, @tagName(cause))
-        else
-            try writer.writeAll("null");
         try writer.print(",\"notification_sent\":{s}}}", .{
             if (occurrence.notification_sent) "true" else "false",
         });
@@ -879,13 +872,6 @@ fn decodeOccurrence(wire: OccurrenceWire) Error!scheduled.Occurrence {
                 return error.ScheduledTaskStoreCorrupt
         else
             null,
-        .task_cause = if (wire.task_cause) |cause| cause: {
-            // A cause belongs to a Task outcome the Task reported.
-            if (wire.task_outcome == null or std.mem.eql(u8, wire.task_outcome.?, "unavailable"))
-                return error.ScheduledTaskStoreCorrupt;
-            break :cause parseEnum(scheduled.OccurrenceTaskCause, cause) orelse
-                return error.ScheduledTaskStoreCorrupt;
-        } else null,
         .notification_sent = wire.notification_sent,
     };
 }
@@ -931,7 +917,7 @@ test "scheduled task store round trips bounded occurrence history" {
     const item = store.find(id).?;
     try store.claim(item, 2_000, 2_001, .timer);
     try store.finalizeClaimSubmitted(item, 2_000, .timer, 42);
-    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .failed, .environment_unavailable, null);
+    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .completed, null);
     try store.markSkipped(item, 5_600, 5_601, 42);
     try store.markSkipped(item, 9_200, 9_201, 0);
     const default_id = try store.create(.{
@@ -975,14 +961,9 @@ test "scheduled task store round trips bounded occurrence history" {
     try std.testing.expectEqual(@as(u64, 0), restored_item.occurrences()[2].task_id);
     try std.testing.expectEqual(@as(u64, 42), restored_item.occurrences()[0].task_id);
     try std.testing.expectEqual(
-        scheduled.OccurrenceTaskOutcome.failed,
+        scheduled.OccurrenceTaskOutcome.completed,
         restored_item.occurrences()[0].task_outcome.?,
     );
-    try std.testing.expectEqual(
-        scheduled.OccurrenceTaskCause.environment_unavailable,
-        restored_item.occurrences()[0].task_cause.?,
-    );
-    try std.testing.expectEqual(@as(?scheduled.OccurrenceTaskCause, null), restored_item.occurrences()[1].task_cause);
     try std.testing.expect(restored_item.occurrences()[0].notification_sent);
     try std.testing.expectEqualStrings("Daily brief", restored_item.title);
     try std.testing.expectEqual(
@@ -1365,13 +1346,13 @@ test "timer consumption survives history eviction and a paused-store restart" {
         const item = store.find(id).?;
         try store.claim(item, 200, 200, .timer);
         try store.finalizeClaimSubmitted(item, 200, .timer, 42);
-        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null, null);
+        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null);
         for (0..scheduled.max_occurrence_history) |index| {
             const planned = 201 + index;
             const task_id = 100 + index;
             try store.claim(item, planned, planned, .manual);
             try store.finalizeClaimSubmitted(item, planned, .manual, task_id);
-            _ = try store.finalizeOccurrenceTask(item, planned, .manual, task_id, .completed, null, null);
+            _ = try store.finalizeOccurrenceTask(item, planned, .manual, task_id, .completed, null);
         }
         for (item.occurrences()) |occurrence| try std.testing.expectEqual(scheduled.OccurrenceSource.manual, occurrence.source);
         try store.setEnabled(id, 1, false, 300);
@@ -1401,7 +1382,7 @@ test "legacy timer facts repair a rewound cursor without discarding definitions"
         const item = store.find(id).?;
         try store.claim(item, 200, 200, .timer);
         try store.finalizeClaimSubmitted(item, 200, .timer, 42);
-        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null, null);
+        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null);
         // A schema-1 record written by the previous edit/resume path.
         item.last_timer_planned_at_unix_seconds = null;
         item.enabled = true;
@@ -1460,46 +1441,4 @@ test "multiple calendar days survive persistence and legacy anchors retain their
         try std.testing.expectEqual(@as(u32, 1), @as(u32, @popCount(legacy.calendar.selectedDays())));
     }
     try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decodeRecurrence(.{ .kind = "calendar", .start_at_unix_seconds = 1000, .timezone = "UTC", .frequency = "weekly", .days = &.{} }));
-}
-
-test "an occurrence cause is optional, names a known Task cause and needs a Task outcome" {
-    var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 16 * 1024 });
-    defer store.deinit();
-    const id = try store.create(.{
-        .title = "Daily brief",
-        .binding = .{
-            .model_ref = .{ .source_id = "metask:test", .model_id = "gpt-test" },
-            .source_generation = 9,
-            .protocol = .openai_chat_completions,
-        },
-        .permission_profile = .full_access,
-        .input = "Summarize today's work",
-        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
-    }, 1_000);
-    const item = store.find(id).?;
-    try store.claim(item, 2_000, 2_001, .timer);
-    try store.finalizeClaimSubmitted(item, 2_000, .timer, 42);
-    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .failed, .environment_unavailable, null);
-    var output: [max_store_bytes]u8 = undefined;
-    const bytes = try encode(&output, &store);
-    const marker = ",\"task_cause\":\"environment_unavailable\"";
-    const at = std.mem.indexOf(u8, bytes, marker) orelse return error.TestUnexpectedResult;
-    const limits: scheduled.Limits = .{ .max_items = 1, .max_projection_bytes = 16 * 1024 };
-
-    // Saved before the field existed: no cause.
-    var buffer: [max_store_bytes]u8 = undefined;
-    const old = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ bytes[0..at], bytes[at + marker.len ..] });
-    var restored = try decode(std.testing.allocator, old, limits);
-    defer restored.deinit();
-    try std.testing.expectEqual(@as(?scheduled.OccurrenceTaskCause, null), restored.find(id).?.occurrences()[0].task_cause);
-
-    // A name the Task does not use.
-    const unknown = try std.fmt.bufPrint(&buffer, "{s},\"task_cause\":\"connector_gone\"{s}", .{ bytes[0..at], bytes[at + marker.len ..] });
-    try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decode(std.testing.allocator, unknown, limits));
-
-    // A cause without a Task outcome.
-    const outcome_marker = "\"task_outcome\":\"failed\"";
-    const outcome_at = std.mem.indexOf(u8, bytes, outcome_marker) orelse return error.TestUnexpectedResult;
-    const orphan = try std.fmt.bufPrint(&buffer, "{s}\"task_outcome\":null{s}", .{ bytes[0..outcome_at], bytes[outcome_at + outcome_marker.len ..] });
-    try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decode(std.testing.allocator, orphan, limits));
 }
