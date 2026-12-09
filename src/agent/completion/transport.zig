@@ -44,7 +44,8 @@ pub const Cancellation = struct {
 
     pub fn request(self: *Cancellation) void {
         if (self.state.swap(1, .acq_rel) != 0) return;
-        self.event.set(std.Io.Threaded.global_single_threaded.io());
+        // A diagnostic observer snapshots the pending call at cancellation.
+        defer self.event.set(std.Io.Threaded.global_single_threaded.io());
         if (self.signal_fn) |signal| signal(self.signal_context, self);
     }
 

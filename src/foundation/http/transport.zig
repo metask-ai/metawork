@@ -310,6 +310,7 @@ pub const Engine = struct {
     /// In flight per lane: ordinary, continuation, standing.
     active: [lane_limits.len]usize = @splat(0),
     lookup: resolver.Lookup = resolver.systemLookup,
+    dns_observer: ?DnsObserver = null,
     socket_vtable: Io.VTable,
     next_id: u64 = 1,
     slots: [slot_count]Slot = undefined,
@@ -318,6 +319,13 @@ pub const Engine = struct {
     reported_stats: Stats = .{},
     reported: Io.Clock.Timestamp = undefined,
     unreported: bool = false,
+
+    /// Observes this caller's DNS wait. A detached query never holds this context.
+    pub const DnsObserver = struct {
+        context: *anyopaque,
+        begin: *const fn (*anyopaque) u64,
+        end: *const fn (*anyopaque, u64, bool) void,
+    };
 
     const Slot = struct {
         client: Client,
@@ -940,11 +948,16 @@ pub const Operation = struct {
             return 1;
         } else |_| {}
         self.phase = .resolve;
+        const observer = self.engine.dns_observer;
+        const started = if (observer) |o| o.begin(o.context) else 0;
+        var resolved_ok = false;
+        defer if (observer) |o| o.end(o.context, started, resolved_ok);
         const lane: usize = if (self.control.standing) 2 else @intFromBool(self.control.continuation);
         const query = resolver.Query.subscribe(host, lane, Engine.lane_limits[lane], self.engine.lookup) catch |err| return self.fail(err);
         defer query.release();
         const resolved = query.wait(self.io(), if (self.retried) self.retry_end orelse self.connect_end else null) catch |err|
             return self.fail(if (err == error.Canceled) error.Cancelled else error.DnsFailed);
+        resolved_ok = true;
         try self.check();
         const count = resolved.count;
         @memcpy(addresses[0..count], resolved.values[0..count]);

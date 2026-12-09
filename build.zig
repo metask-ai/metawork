@@ -656,6 +656,7 @@ pub fn build(b: *std.Build) void {
     review_eval_module.addImport("permission_review", modules.product_permission_review);
     const review_network_trace = b.createModule(.{ .root_source_file = b.path("tests/permission_review_network_trace.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
     review_network_trace.addImport("metawork_agent", modules.agent);
+    review_network_trace.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     review_eval_module.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_network_trace", review_network_trace);
     review_http_cases.addImport("permission_review_evaluation", review_eval_module);
