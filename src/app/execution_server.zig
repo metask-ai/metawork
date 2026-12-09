@@ -922,6 +922,16 @@ fn answerSession(
             resolveLease(self, request.lease).?,
             request.policy,
         )),
+        .update_mcp_selection => updated: {
+            // The copy carries the owner and generation the UI half was
+            // given; the Runtime checks both before AgentCore sees it.
+            const selection = if (request.selection) |wire_selection|
+                mcp_catalog.selectionFromWire(self.allocator, wire_selection) catch self.fail(.resource_unavailable)
+            else
+                null;
+            defer if (selection) |value| value.deinit();
+            break :updated reply(self, method, session.updateMcpSelection(selection));
+        },
         .copy_pending_ui_request => copied: {
             const value = session.copyPendingUiRequest(arena) catch |err|
                 break :copied replyError(self, err);

@@ -2448,6 +2448,17 @@ fn sessionSkillPolicyMatches(context: ?*anyopaque, lease: *contract.CatalogLease
     return sessionCall(remote, .skill_policy_matches, Error, .{ .lease = name, .policy = policy }) catch false;
 }
 
+fn sessionUpdateMcpSelection(context: ?*anyopaque, selection: ?*const mcp_catalog.Selection) Allocating!void {
+    const remote = remoteOf(context);
+    var scratch = std.heap.ArenaAllocator.init(remote.generation.owner.allocator);
+    defer scratch.deinit();
+    const wire_selection = if (selection) |value|
+        try mcp_catalog.selectionToWire(value, scratch.allocator())
+    else
+        null;
+    return sessionCall(remote, .update_mcp_selection, Allocating, .{ .selection = wire_selection });
+}
+
 fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRestoreInputs {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
@@ -2750,6 +2761,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .set_model = sessionSetModel,
     .clear_skill_policy = sessionClearSkillPolicy,
     .skill_policy_matches = sessionSkillPolicyMatches,
+    .update_mcp_selection = sessionUpdateMcpSelection,
     .capture_restore_inputs = sessionCaptureRestoreInputs,
     .snapshot = sessionSnapshot,
     .update_permission_mode = sessionUpdatePermissionMode,

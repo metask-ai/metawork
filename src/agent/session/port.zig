@@ -286,6 +286,7 @@ pub const SessionPort = struct {
         set_model: *const fn (?*anyopaque, []const u8) Error!void,
         clear_skill_policy: *const fn (?*anyopaque) Allocating!void,
         skill_policy_matches: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) bool,
+        update_mcp_selection: *const fn (?*anyopaque, ?*const mcp_catalog.Selection) Allocating!void,
         capture_restore_inputs: *const fn (?*anyopaque) Allocating!SessionRestoreInputs,
         snapshot: *const fn (?*anyopaque) surface.SessionSnapshot,
         update_permission_mode: *const fn (?*anyopaque, session_control.PermissionMode, session_control.PermissionMode) Error!surface.PermissionModeUpdate,
@@ -362,6 +363,12 @@ pub const SessionPort = struct {
 
     pub fn skillPolicyMatches(self: SessionPort, lease: *catalog.Lease, policy: surface.SkillPolicyInput) bool {
         return self.vtable.skill_policy_matches(self.context, lease, policy);
+    }
+
+    /// Replaces the idle Session's complete MCP selection. Null removes every
+    /// MCP tool. A refusal leaves the previous selection and its grants.
+    pub fn updateMcpSelection(self: SessionPort, selection: ?*const mcp_catalog.Selection) Allocating!void {
+        return self.vtable.update_mcp_selection(self.context, selection);
     }
 
     pub fn captureRestoreInputs(self: SessionPort) Allocating!SessionRestoreInputs {

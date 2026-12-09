@@ -90,6 +90,8 @@ pub const Method = enum(u16) {
     skill_policy_matches = 42,
     set_instructions = 43,
     run_update_permission_mode = 44,
+    /// Replaces an idle Session's MCP selection; null names none.
+    update_mcp_selection = 45,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -487,6 +489,7 @@ fn MethodRequest(comptime method: Method) type {
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
+        .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
     };
 }
 
@@ -532,7 +535,7 @@ fn MethodResponse(comptime method: Method) type {
         .apply_mcp_configuration => surface.McpConfigurationApplyOutcome,
         .capture_restore_inputs => RestoreInputs,
         .query_skill_catalog => SkillAcquisition,
-        .release_skill_catalog, .refresh_skill_catalog => void,
+        .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection => void,
         .skill_policy_matches => bool,
     };
 }
@@ -879,6 +882,44 @@ test "user instruction documents cross whole, both at their limit, and the answe
         @as(error_code.LinkError, error.InstructionsUpdateFailed),
         (try decodeResponse(.set_instructions, arena.allocator(), refused)).err,
     );
+}
+
+test "an MCP selection replacement crosses with its owner, generation and selectors, or as none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const selectors = [_]mcp_catalog.Selector{
+        .{ .binding_identity = @splat(7), .tool_name = "echo" },
+        .{ .binding_identity = @splat(9), .tool_name = "search" },
+    };
+    const published = [_]mcp_catalog.ActivationTool{
+        .{ .server_id = "fixture", .name = "echo" },
+        .{ .server_id = "second", .name = "search" },
+    };
+    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published };
+    for ([_]?mcp_catalog.SelectionWire{ sent, null }) |selection| {
+        const bytes = try encodeRequest(.update_mcp_selection, testing.allocator, 4, .{ .selection = selection });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(Method.update_mcp_selection, received.method);
+        try testing.expect(received.method.namesSession());
+        const value = try decodeRequest(.update_mcp_selection, arena.allocator(), received.body);
+        if (selection) |expected| {
+            const actual = value.selection.?;
+            try testing.expectEqual(expected.owner_id, actual.owner_id);
+            try testing.expectEqual(expected.generation, actual.generation);
+            try testing.expectEqual(@as(usize, 2), actual.selectors.len);
+            try testing.expectEqualSlices(u8, &expected.selectors[1].binding_identity, &actual.selectors[1].binding_identity);
+            try testing.expectEqualStrings("search", actual.selectors[1].tool_name);
+            try testing.expectEqualStrings("second", actual.published_tools[1].server_id);
+        } else try testing.expect(value.selection == null);
+    }
+    // A refusal keeps its own cause, so Product can tell a refresh window
+    // from a stale or rejected selection.
+    for ([_]error_code.LinkError{ error.McpRefreshInProgress, error.StaleMcpSelection, error.InvalidMcpSelection, error.McpSelectionUpdateFailed, error.SessionPoisoned }) |cause| {
+        const refused = try encodeError(testing.allocator, cause);
+        defer testing.allocator.free(refused);
+        try testing.expectEqual(cause, (try decodeResponse(.update_mcp_selection, arena.allocator(), refused)).err);
+    }
 }
 
 test "a method number this build does not declare is refused, not guessed" {

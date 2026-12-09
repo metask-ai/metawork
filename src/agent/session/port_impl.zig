@@ -182,6 +182,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).skillPolicyMatches(lease, policy);
         }
     }.call,
+    .update_mcp_selection = struct {
+        fn call(context: ?*anyopaque, selection: ?*const mcp_catalog.Selection) (surface.Error || std.mem.Allocator.Error)!void {
+            return sessionOf(context).updateMcpSelection(selection);
+        }
+    }.call,
     .capture_restore_inputs = struct {
         fn call(context: ?*anyopaque) (surface.Error || std.mem.Allocator.Error)!port.SessionRestoreInputs {
             const session = sessionOf(context);
