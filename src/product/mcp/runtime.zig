@@ -652,6 +652,10 @@ pub const Runtime = struct {
     /// Runtime no longer holds. Admission is left as it is: blocking it would
     /// make each Task drop every MCP tool and its Session grants at its next
     /// Run, and a Run already admitted keeps its environment anyway.
+    ///
+    /// Until a refresh proves the member reconnected, further reports belong
+    /// to the same loss and change nothing: a reconnection refresh whose own
+    /// handshake fails reports too, and must not start its count over.
     pub fn observeConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
         if (self.shutting_down) return false;
         if (!self.memberLoaded(server_id, &source)) return false;
@@ -661,6 +665,8 @@ pub const Runtime = struct {
             if (std.mem.eql(u8, loss.server_id, server_id)) break loss;
         } else null;
         if (existing) |loss| {
+            if (std.mem.eql(u8, &loss.source, &source)) return false;
+            // Another source of the same id is another member's loss.
             loss.* = .{ .server_id = loss.server_id, .source = source, .proof_generation = proof, .stopped = self.state.refresh_paused };
         } else {
             try losses.ensureUnusedCapacity(self.allocator, 1);
@@ -5085,6 +5091,40 @@ test "an unreachable server is retried with backoff, then reconnection stops unt
     try t.expectStatus("disconnected", "reconnecting");
     try t.refresh(.ready);
     try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+}
+
+test "reconnection refreshes that each fail their handshake stop at the attempt limit" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    // A server that answers its handshake with something the connector cannot
+    // go on from, as an SSO page on a compatible-only endpoint does.
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    var refreshes: usize = 0;
+    while (!t.runtime.state.connection_losses.items[0].stopped) : (refreshes += 1) {
+        if (refreshes > ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.runtime.state.connection_losses.items[0].next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        try std.testing.expect(t.harness.queued != null);
+        // The reconnection refresh's own handshake retires the new client and
+        // reports again; it belongs to the loss already counting.
+        try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        // Another healthy server keeps each refresh a success, so the catalog
+        // never pauses on its own.
+        try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(@as(usize, ConnectionLoss.max_attempts), refreshes);
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expectEqual(@as(u8, 0), t.runtime.state.refresh_failures);
+    try t.expectStatus("disconnected", "stopped");
+    // Nothing reconnects by itself any more.
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
 }
 
 test "a loss during a running refresh waits for a refresh that started after it" {
