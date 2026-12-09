@@ -8022,7 +8022,7 @@ pub const Runtime = struct {
                     .mcp => try self.writeMcpProjection(writer, text),
                     .schedules => {
                         const authority = self.scheduleAuthority();
-                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding()) catch return error.SnapshotTooLarge;
+                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
                     },
                 }
                 writer.writeByte('}') catch return error.SnapshotTooLarge;
@@ -11512,7 +11512,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         self.schedule.writeProjection(&writer, .{
             .context = &text,
             .write_json_fn = view_read.Text.writeCallback,
-        }, authority.binding()) catch return error.SnapshotTooLarge;
+        }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"tasks\":[") catch
             return error.SnapshotTooLarge;
         self.task_runtime.writeProjectionList(
@@ -14190,7 +14190,7 @@ test "Schedule blocker projection matches the shared Renderer fixture" {
     try control.schedule.writeProjection(&writer, .{
         .context = &control.liveViewText(),
         .write_json_fn = view_read.Text.writeCallback,
-    }, authority.binding());
+    }, authority.binding(), control.scheduleTaskEffects());
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     const history = try std.json.Stringify.valueAlloc(std.testing.allocator, parsed.value.array.items[0].object.get("occurrences").?, .{});
@@ -15794,7 +15794,7 @@ const MetaskScheduleFixture = struct {
         var storage: [16 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&storage);
         const authority = self.control.scheduleAuthority();
-        try self.control.schedule.writeProjection(&writer, .{ .context = &self.control.liveViewText(), .write_json_fn = view_read.Text.writeCallback }, authority.binding());
+        try self.control.schedule.writeProjection(&writer, .{ .context = &self.control.liveViewText(), .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.control.scheduleTaskEffects());
         const projected = writer.buffered();
         var key: [48]u8 = undefined;
         const item = std.mem.indexOf(u8, projected, try std.fmt.bufPrint(&key, "{{\"id\":\"{d}\",", .{id})) orelse return error.TestUnexpectedResult;

@@ -222,7 +222,8 @@ pub const OccurrenceTaskOutcome = enum {
 };
 
 /// Why the occurrence's Task Run ended, by the name the Task records. Product
-/// Control maps every Task cause here by name, so the two cannot drift.
+/// Control maps every Task cause here by name, so the two cannot drift. Never
+/// stored: the projection reads it from the Task by the occurrence's Task id.
 pub const OccurrenceTaskCause = enum {
     user_cancel,
     approval_mode_change,
@@ -262,7 +263,6 @@ pub const Occurrence = struct {
     task_id: u64 = 0,
     reason: ?FailureReason = null,
     task_outcome: ?OccurrenceTaskOutcome = null,
-    task_cause: ?OccurrenceTaskCause = null,
     notification_sent: bool = false,
 };
 
@@ -718,7 +718,6 @@ pub const Store = struct {
         source: OccurrenceSource,
         task_id: u64,
         outcome: OccurrenceTaskOutcome,
-        cause: ?OccurrenceTaskCause,
         permission_failure_profile: ?PermissionProfile,
     ) error{InvalidSchedule}!bool {
         const reason: ?FailureReason = if (permission_failure_profile != null) .permission_required else null;
@@ -733,7 +732,6 @@ pub const Store = struct {
             if (occurrence.task_outcome != null or occurrence.notification_sent)
                 return error.InvalidSchedule;
             occurrence.task_outcome = outcome;
-            occurrence.task_cause = cause;
             occurrence.reason = reason;
             occurrence.notification_sent = true;
             if (item.last_occurrence != null and
@@ -743,7 +741,6 @@ pub const Store = struct {
                 item.last_occurrence.?.task_id == task_id)
             {
                 item.last_occurrence.?.task_outcome = outcome;
-                item.last_occurrence.?.task_cause = cause;
                 item.last_occurrence.?.reason = reason;
                 item.last_occurrence.?.notification_sent = true;
             }

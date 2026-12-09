@@ -34,11 +34,27 @@ pub const AdmissionProjection = struct {
     admission_fn: *const fn (?*const anyopaque, state.Binding) Admission,
 };
 
+/// Why an occurrence's Task Run ended. Schedule stores no copy of it: the
+/// projection asks the Task by the occurrence's Task id and outcome, and gets
+/// nothing once the Task is gone or its first Run no longer ended that way.
+pub const TaskCauseProjection = struct {
+    context: ?*const anyopaque,
+    cause_fn: *const fn (?*const anyopaque, u64, state.OccurrenceTaskOutcome) ?state.OccurrenceTaskCause,
+
+    fn cause(self: TaskCauseProjection, occurrence: state.Occurrence) ?state.OccurrenceTaskCause {
+        if (occurrence.task_id == 0) return null;
+        const outcome = occurrence.task_outcome orelse return null;
+        if (outcome == .unavailable) return null;
+        return self.cause_fn(self.context, occurrence.task_id, outcome);
+    }
+};
+
 pub fn writeProjection(
     writer: *std.Io.Writer,
     store: *const state.Store,
     text: TextProjection,
     admission: AdmissionProjection,
+    causes: TaskCauseProjection,
 ) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
     var count: usize = 0;
@@ -47,7 +63,7 @@ pub fn writeProjection(
         if (count != 0) writer.writeByte(',') catch
             return error.SnapshotTooLarge;
         count += 1;
-        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()));
+        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()), causes);
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
@@ -57,6 +73,7 @@ fn writeItem(
     item: *const state.Item,
     text: TextProjection,
     admission: Admission,
+    causes: TaskCauseProjection,
 ) Error!void {
     writer.print(
         "{{\"id\":\"{d}\",\"epoch\":\"{d}\",\"title\":",
@@ -158,7 +175,7 @@ fn writeItem(
             writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"taskCause\":") catch
             return error.SnapshotTooLarge;
-        if (occurrence.task_cause) |cause|
+        if (causes.cause(occurrence)) |cause|
             writer.print("\"{s}\"", .{@tagName(cause)}) catch
                 return error.SnapshotTooLarge
         else
@@ -201,11 +218,17 @@ test "Renderer projection includes calendar and legacy recurrence definitions" {
         }
     };
     const admission: AdmissionProjection = .{ .context = null, .admission_fn = Judged.admission };
+    const NoCause = struct {
+        fn cause(_: ?*const anyopaque, _: u64, _: state.OccurrenceTaskOutcome) ?state.OccurrenceTaskCause {
+            return null;
+        }
+    };
+    const causes: TaskCauseProjection = .{ .context = null, .cause_fn = NoCause.cause };
     var context: u8 = 0;
     const text: TextProjection = .{ .context = &context, .write_json_fn = Text.write };
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeProjection(&writer, &store, text, admission);
+    try writeProjection(&writer, &store, text, admission, causes);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("renderer_projection.fixture"), "\r\n"), writer.buffered());
     for ([_]u64{ 1, 3, 5 }) |id| {
         try std.testing.expectEqual(state.TimeZone.@"Asia/Shanghai", store.find(id).?.recurrence.calendar.timezone);
@@ -214,6 +237,6 @@ test "Renderer projection includes calendar and legacy recurrence definitions" {
     try store.delete(2, 1);
     try store.delete(4, 1);
     writer = std.Io.Writer.fixed(&buffer);
-    try writeProjection(&writer, &store, text, admission);
+    try writeProjection(&writer, &store, text, admission, causes);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"kind\":\"calendar\"") != null);
 }
