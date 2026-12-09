@@ -2087,7 +2087,9 @@ export const mcpRuntimeStatusValues = [
   "needs_authentication",
   "unreachable",
   "invalid_catalog",
+  "disconnected",
 ] as const;
+export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2242,6 +2244,8 @@ export type McpManagementView = {
     applyStatus: (typeof mcpApplyStatusValues)[number];
     desiredEnabled: boolean;
     runtimeStatus: (typeof mcpRuntimeStatusValues)[number];
+    /** Automatic reconnection of a `disconnected` server; null otherwise. */
+    connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
     safeDiagnostic: string;
     connectionTest: {

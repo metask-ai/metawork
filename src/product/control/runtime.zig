@@ -7326,6 +7326,13 @@ pub const Runtime = struct {
         return changed;
     }
 
+    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
+        const runtime = if (self.mcp) |*value| value else return false;
+        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return @errorCast(err);
+        if (changed) self.bumpRevision();
+        return changed;
+    }
+
     pub fn completeMcpConfigurationApply(
         self: *Runtime,
         expected_generation: u64,
@@ -11070,6 +11077,7 @@ pub const Runtime = struct {
             .cancel_installation_fn = controlMcpCancelInstallation,
             .release_installation_fn = controlMcpReleaseInstallation,
             .observe_process_fn = controlMcpObserveProcess,
+            .observe_connection_loss_fn = controlMcpObserveConnectionLoss,
             .inspect_fn = controlMcpInspect,
             .write_desired_fn = controlMcpWriteDesired,
             .commit_http_draft_fn = controlMcpCommitHttpDraft,
@@ -11836,6 +11844,9 @@ fn controlMcpPrepareApply(context: *anyopaque, generation: u64, intent: mcp_conf
 }
 fn controlMcpObserveProcess(context: *anyopaque, observation: mcp_configuration.ProcessObservation) !bool {
     return controlOwner(context).observeMcpProcess(observation);
+}
+fn controlMcpObserveConnectionLoss(context: *anyopaque, server_id: []const u8, source: [32]u8) !bool {
+    return controlOwner(context).observeMcpConnectionLoss(server_id, source);
 }
 fn controlMcpCompleteApply(context: *anyopaque, generation: u64, preparation: *mcp_configuration.Preparation, manifest: *mcp_configuration.RuntimeManifest, activation: ?*lifecycle.McpActivation, selection: ?*lifecycle.McpSelection, activation_failed: bool) bool {
     return controlOwner(context).completeMcpConfigurationApply(generation, preparation, manifest, activation, selection, activation_failed);
@@ -24947,7 +24958,7 @@ test "empty MCP startup commits a proven manageable runtime" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         created_snapshot,
-        "\"desiredEnabled\":true,\"runtimeStatus\":\"not_loaded\",\"newTaskAccess\":\"restart_required\"",
+        "\"desiredEnabled\":true,\"runtimeStatus\":\"not_loaded\",\"connectionRecovery\":null,\"newTaskAccess\":\"restart_required\"",
     ) != null);
     const server_id = mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].id;
     try control.beginMcpConnectionTest(server_id);

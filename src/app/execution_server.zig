@@ -1233,7 +1233,17 @@ const RemoteTransport = struct {
             .tool_request_fn = toolRequest,
             .notify_fn = notify,
             .close_fn = close,
+            .connection_lost = .{ .context = self, .notify_fn = connectionLost },
         }, deinit);
+    }
+
+    /// The UI half holds the transport and the facts it keeps about it.
+    fn connectionLost(context: *anyopaque) void {
+        const self: *RemoteTransport = @ptrCast(@alignCast(context));
+        if (callBack(self.server, .mcp_connection_lost, self.id, .{}, null)) |answer| {
+            var value = answer;
+            value.deinit();
+        }
     }
 
     fn open(context: *anyopaque, purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32) mcp_connector.OpenOutcome {

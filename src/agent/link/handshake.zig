@@ -24,7 +24,7 @@ pub const magic = "MWXL".*;
 /// The execution link's own contract revision. It is not derived from the
 /// product release version or from the AgentCore ABI revision, and changing it
 /// is a contract change.
-pub const revision: u16 = 10;
+pub const revision: u16 = 11;
 
 pub const Role = enum(u8) {
     ui = 1,

@@ -57,8 +57,9 @@
 //!   * `--exercise-mcp` -- before applying an MCP configuration, drive each
 //!     member's transport the way AgentCore drives a connector: open, an
 //!     exchange whose answer is echoed back, one carrying a secret, one its
-//!     caller withdraws, a notification, close. What this half saw is
-//!     reported in further exchanges, so the UI half can check both sides.
+//!     caller withdraws, a notification, a lost connection as the connector
+//!     reports a FATAL exchange, close. What this half saw is reported in
+//!     further exchanges, so the UI half can check both sides.
 
 const std = @import("std");
 
@@ -486,6 +487,8 @@ const FakeRuntime = struct {
         const withdrawn: agent.McpCancellation = .{ .is_cancelled_fn = always };
         reportOutcome(transport, connection, "withdrawn", (transport.tool_request_fn orelse transport.request_fn)(connection, allocator, "withdrawn", 60_000, withdrawn));
         _ = transport.notify_fn(connection, "notified", 1_000, .{});
+        // As the connector reports a FATAL exchange, with the connection open.
+        if (transport.connection_lost) |lost| lost.notify();
     }
 
     fn always(_: ?*const anyopaque) bool {

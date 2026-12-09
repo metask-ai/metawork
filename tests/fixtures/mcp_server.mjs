@@ -55,6 +55,7 @@ function startHttp() {
   let unavailableCallId;
   let reducedMcpAuthority = false;
   let droppedToolCall = false;
+  let brokenToolCallsSent = 0;
   const server = createServer((request, response) => {
     const chunks = [];
     let bytes = 0;
@@ -615,6 +616,25 @@ function startHttp() {
           request.socket.destroy();
           return;
         }
+        // The first --broken-tool-calls tools/call requests get a 2xx
+        // JSON-RPC response for another id: the protocol is broken, so the
+        // connector reports the exchange FATAL and AgentCore retires it.
+        if (
+          message.method === "tools/call" &&
+          brokenToolCallsSent < options.brokenToolCalls
+        ) {
+          brokenToolCallsSent += 1;
+          trace({ transport: "http", direction: "broken", id: message.id });
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: `other-${message.id}`,
+              result: { content: [], isError: false },
+            }),
+          );
+          return;
+        }
         const pending = pendingPings.get(message.id);
         if (options.framing === "ping" && pending) {
           if (
@@ -1149,6 +1169,7 @@ function parseOptions(args) {
   let emptyCatalogFile = null;
   let requireEnv = false;
   let dropFirstToolCall = false;
+  let brokenToolCalls = 0;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -1184,6 +1205,9 @@ function parseOptions(args) {
       case "--drop-first-tool-call":
         dropFirstToolCall = true;
         break;
+      case "--broken-tool-calls":
+        brokenToolCalls = Number(args[(index += 1)] ?? "");
+        break;
       case "--expected-query":
         expectedQuery = args[++index] || null;
         break;
@@ -1211,6 +1235,8 @@ function parseOptions(args) {
     !Number.isSafeInteger(delayMs) ||
     delayMs < 0 ||
     delayMs > 10_000 ||
+    !Number.isSafeInteger(brokenToolCalls) ||
+    brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
     ttlMs < 1 ||
     ttlMs > 60_000
@@ -1233,5 +1259,6 @@ function parseOptions(args) {
     emptyCatalogFile,
     requireEnv,
     dropFirstToolCall,
+    brokenToolCalls,
   };
 }

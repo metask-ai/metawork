@@ -151,6 +151,7 @@ import {
   mcpApplyStatusValues,
   mcpRuntimeAlignmentValues,
   mcpRuntimeStatusValues,
+  mcpConnectionRecoveryValues,
   mcpNewTaskAccessValues,
   mcpAuthorizationStatusValues,
   mcpAuthorizationPhaseValues,
@@ -5624,6 +5625,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
         "canAuthorize",
         "desiredEnabled",
         "runtimeStatus",
+        "connectionRecovery",
         "newTaskAccess",
         "safeDiagnostic",
         "connectionTest",
@@ -5911,6 +5913,11 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           `${serverPath}.runtimeStatus`,
           mcpRuntimeStatusValues,
         ),
+        connectionRecovery: nullableEnum(
+          server.connectionRecovery,
+          `${serverPath}.connectionRecovery`,
+          mcpConnectionRecoveryValues,
+        ),
         newTaskAccess: enumValue(
           server.newTaskAccess,
           `${serverPath}.newTaskAccess`,
@@ -5962,12 +5969,23 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
   if (
     availability === "ready" &&
     servers.some((server) =>
-      ["needs_authentication", "unreachable", "invalid_catalog"].includes(
-        server.runtimeStatus,
-      ),
+      [
+        "needs_authentication",
+        "unreachable",
+        "invalid_catalog",
+        "disconnected",
+      ].includes(server.runtimeStatus),
     )
   )
     fail(path, "ready MCP Runtime cannot contain attention states");
+  if (
+    servers.some(
+      (server) =>
+        (server.runtimeStatus === "disconnected") !==
+        (server.connectionRecovery !== null),
+    )
+  )
+    fail(path, "only a disconnected server reports its reconnection");
   if (
     servers.filter(
       (server) => !server.desiredEnabled && server.taskReferenceCount > 0,

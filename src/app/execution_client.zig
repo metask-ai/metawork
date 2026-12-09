@@ -1294,6 +1294,23 @@ fn performCallback(
             }
             return rpc.encodeOk(method, allocator, result);
         },
+        .mcp_connection_lost => {
+            generation.calls_mutex.lockUncancelable(io);
+            const transport = generation.transports.get(handle) orelse {
+                generation.calls_mutex.unlock(io);
+                return error.InvalidHandle;
+            };
+            // Reported only during an exchange, but the connection's own call
+            // has already returned: a stopping generation may close it and
+            // release the transport now. The member, whose transport owner
+            // keeps the notifier alive, stays for the notification.
+            const member = transport.member;
+            member.retain();
+            generation.calls_mutex.unlock(io);
+            defer member.release();
+            if (member.transport().connection_lost) |lost| lost.notify();
+            return rpc.encodeOk(method, allocator, {});
+        },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});
