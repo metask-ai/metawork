@@ -1908,6 +1908,10 @@ test "HTTP distinguishes truncated chunk framing from malformed framing" {
             const answer = try OneAnswer.ask(head, &.{short}, whole);
             try std.testing.expectEqual(@as(?http.Error, error.ReadFailed), answer.failure);
         }
+        const trailers = try OneAnswer.ask(head, &.{"3\r\nabc\r\n0\r\nX-Count: 3\r\n\r\n"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, null), trailers.failure);
+        const bad_trailer = try OneAnswer.ask(head, &.{"3\r\nabc\r\n0\r\nbad trailer\r\n\r\n"}, whole);
+        try std.testing.expectEqual(@as(?http.Error, error.InvalidResponse), bad_trailer.failure);
         const malformed = try OneAnswer.ask(head, &.{"3\r\nabcXX"}, whole);
         try std.testing.expectEqual(@as(?http.Error, error.InvalidResponse), malformed.failure);
     }

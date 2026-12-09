@@ -691,7 +691,7 @@ pub const Operation = struct {
     /// Read after the workers join: phase is no longer written concurrently.
     fn recordFailure(self: *const Operation, id: u64, err: Error) contract.Diagnostic {
         const diagnostic: contract.Diagnostic = .{
-            .phase = if (self.phase == .connect and self.reachedTls()) .tls else self.phase,
+            .phase = if (err == error.TlsFailed or (self.phase == .connect and self.reachedTls())) .tls else self.phase,
             .cause = causeOf(err),
             .elapsed_ms = elapsedMilliseconds(self.started.untilNow(self.engine.io).raw.toMilliseconds()),
         };
@@ -1413,6 +1413,10 @@ pub const Body = struct {
                     _ = transfer.discardRemaining() catch return self.failed();
                 }
                 if (raw.state != .ready and raw.state != .body_none) return self.failed();
+                if (!validTrailers(raw.trailers)) {
+                    self.failure = self.request.operation.fail(error.InvalidResponse);
+                    return error.ReadFailed;
+                }
                 self.request.body_complete = true;
                 self.request.operation.phase = .complete;
                 break :end error.EndOfStream;
@@ -1420,6 +1424,18 @@ pub const Body = struct {
         };
     }
 };
+
+// std locates the trailer terminator without parsing individual fields.
+fn validTrailers(bytes: []const u8) bool {
+    if (bytes.len == 0) return true;
+    if (bytes.len > max_head_bytes or !std.mem.endsWith(u8, bytes, "\r\n\r\n")) return false;
+    var lines = std.mem.splitSequence(u8, bytes[0 .. bytes.len - 4], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+        if (!contract.validHeaderName(line[0..colon]) or !contract.validHeaderValue(std.mem.trim(u8, line[colon + 1 ..], " \t"))) return false;
+    }
+    return true;
+}
 
 /// min(Keep-Alive timeout - margin, default). A timeout at or below the margin
 /// means the connection is not kept; no or an unparsable hint keeps the default.
