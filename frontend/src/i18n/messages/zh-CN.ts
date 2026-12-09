@@ -627,7 +627,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.system_empty_title": "暂无系统技能",
   "skills.system_empty_body": "系统提供的技能将在这里显示。",
   "mcp.title": "连接器",
-  "mcp.subtitle": "连接外部工具，并选择新任务可以使用的能力。",
+  "mcp.subtitle": "连接外部工具，并选择任务可以使用的能力。",
   "mcp.clear_search": "清除搜索",
   "mcp.search_placeholder": "搜索连接器和工具",
   "mcp.section.attention": "需要处理",
@@ -644,7 +644,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.transport.streamable_http": "远程 · HTTP",
   "mcp.access.not_allowed": "未授权",
   "mcp.access.restart_required": "正在连接",
-  "mcp.access.unavailable": "新任务不可用",
+  "mcp.access.unavailable": "任务暂不可用",
   "mcp.banner.applying.title": "正在连接服务",
   "mcp.banner.applying.body": "正在启动连接、完成 MCP 握手并发现工具。",
   "mcp.banner.apply_failed.title": "连接变更未能应用",
@@ -663,7 +663,7 @@ export const zhCN: Record<MessageId, string> = {
     "页面显示最后确认的配置，但在恢复完成前暂停变更。",
   "mcp.banner.outcome_unknown.title": "上一次保存结果不确定",
   "mcp.banner.outcome_unknown.body":
-    "MetaWork 已隐藏未经确认的配置，并暂停新任务使用连接器，直到恢复完成。",
+    "MetaWork 已隐藏未经确认的配置，并暂停任务使用连接器，直到恢复完成。",
   "mcp.banner.runtime_unavailable.title": "连接器工具当前不可用",
   "mcp.banner.runtime_unavailable.body":
     "你仍可查看已保存的配置，普通任务可以继续使用。",
@@ -679,14 +679,14 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.detail.advanced": "高级设置",
   "mcp.detail.display_name": "显示名称",
   "mcp.detail.diagnostic": "需要处理",
-  "mcp.detail.tool_help": "新发现的工具默认不开放给新任务。",
+  "mcp.detail.tool_help": "新发现的工具默认不开放。",
   "mcp.detail.allowed_count": "已授权 {allowed}/{total}",
   "mcp.detail.no_tools": "此服务尚未发布可用工具。",
   "mcp.redacted": "MetaWork 已移除此工具目录中的敏感文本。",
   "mcp.desired.enabled": "已启用",
   "mcp.desired.disabled": "已停用",
   "mcp.existing_tasks_note":
-    "现有任务不会获得后续新增工具；撤销授权会限制其后续访问。",
+    "修改从各任务的下一轮对话开始生效，正在进行的那一轮不受影响。",
   "mcp.add.action": "手动添加",
   "mcp.add.title": "添加连接器",
   "mcp.edit.title": "编辑连接配置",
@@ -762,7 +762,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.install.phase.needs_oauth": "请在授权窗口中完成登录。",
   "mcp.install.phase.connecting": "正在连接服务并发现工具…",
   "mcp.install.phase.ready": "安装已完成，已授权安装时发现的工具。",
-  "mcp.install.phase.no_tools": "已连接，当前没有可用于新 Task 的工具。",
+  "mcp.install.phase.no_tools": "已连接，当前没有可用于任务的工具。",
   "mcp.install.phase.failed": "配置失败。",
   "mcp.install.phase.cancelled": "安装已取消。",
   "mcp.install.phase.cancelling": "正在停止安装，已阻止后续阶段。",
@@ -816,12 +816,12 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.next.configure_credentials": "设置凭证",
   "mcp.next.apply_failed.body": "配置已保存，服务尚未加载。",
   "mcp.next.retry_connection.body":
-    "重试已保存的连接，以更新工具和新任务访问权限。",
+    "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",
   "mcp.next.invalid_catalog.body": "此工具目录无法使用。请删除服务后重新添加。",
   "mcp.next.choose_tools.title": "选择工具",
   "mcp.next.choose_tools.body":
-    "已发现 {count} 个工具，请选择允许新任务使用的工具。",
+    "已发现 {count} 个工具，请选择允许任务使用的工具。",
   "mcp.next.choose_tools.action": "选择工具",
   "mcp.mutation.unchanged": "无需更改配置。",
   "mcp.mutation.saved": "连接器设置已保存。",
@@ -831,13 +831,13 @@ export const zhCN: Record<MessageId, string> = {
     "配置已在其他位置变化，已重新加载最新保存状态。",
   "mcp.mutation.rejected": "MetaWork 无法应用这项变更。",
   "mcp.mutation.indeterminate":
-    "保存结果不确定，MetaWork 已暂停新任务使用连接器。",
+    "保存结果不确定，MetaWork 已暂停任务使用连接器。",
   "mcp.mutation.failed": "未能完成变更，页面保持上一次确认的状态。",
-  "mcp.mutation.enabled": "已为新任务启用服务；已打开的任务保持现有访问权限。",
-  "mcp.mutation.disabled": "已为新任务停用服务；已打开的任务保持现有访问权限。",
+  "mcp.mutation.enabled": "已启用服务，任务从下一轮对话开始可以使用。",
+  "mcp.mutation.disabled": "已停用服务，任务从下一轮对话开始不再使用。",
   "mcp.tool.not_discovered": "当前目录中不存在",
   "mcp.tool.allowed_not_available": "暂不可用",
-  "mcp.tool.toggle": "允许新任务使用 {name}",
+  "mcp.tool.toggle": "允许任务使用 {name}",
   "mcp.detail.allow_all": "允许全部 {count} 个",
   "mcp.confirm.allow_all.title": "放行全部已发现的工具？",
   "mcp.confirm.allow_all.body":
@@ -847,17 +847,17 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.auth.oauth_secret_locked": "凭据提交暂不可用；既有选择可以原样保留。",
   "mcp.confirm.enable.title": "启用这个服务？",
   "mcp.confirm.enable.body":
-    "连接就绪后，这会向新任务开放之前已允许的 {count} 个工具；已打开的任务保持现有访问权限。",
+    "连接就绪后，这会恢复之前已允许的 {count} 个工具，任务从下一轮对话开始可以使用。",
   "mcp.confirm.enable.action": "启用服务",
   "mcp.enablement.label": "{server} 启用状态",
   "mcp.enablement.connection_unavailable":
     "连接配置不可用，请打开详情查看恢复方式。",
   "mcp.enablement.approval_required": "请先打开详情并完成连接。",
-  "mcp.tasks.count": "现有任务：{count}",
+  "mcp.tasks.count": "进行中的任务：{count}",
   "mcp.retained.summary":
-    "为现有任务保留了 {count} 个已停用或删除的服务，新任务不可用。",
+    "{count} 个已停用或删除的服务仍在为进行中的任务保持连接，这一轮结束后断开。",
   "mcp.retained.disabled_body":
-    "现有任务保留已应用配置，重新启用后才应用修改。",
+    "进行中的任务这一轮结束前保留已应用配置，重新启用后才应用修改。",
   "mcp.apply_status.pending": "等待连接",
   "mcp.apply_status.rejected": "变更被拒绝",
   "mcp.apply_status.failed": "变更未应用",
@@ -870,10 +870,10 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.banner.runtime_unknown.body":
     "已暂停连接器变更、工具刷新和授权。请重启 MetaWork 以重新确认连接状态。",
   "mcp.confirm.delete.oauth_body":
-    "删除后停止续期，现有任务在当前授权到期后不可用。",
+    "删除后停止续期，进行中的那一轮在当前授权到期后无法再调用。",
   "mcp.confirm.delete.title": "删除这个连接器？",
   "mcp.confirm.delete.body":
-    "这会移除配置，新任务不再使用该服务。现有任务继续使用当前连接，并遵守工具授权。",
+    "这会移除配置，任务从下一轮对话开始不再使用该服务，正在进行的那一轮可以用到结束。",
   "mcp.confirm.delete.action": "删除连接器",
   "skills.subtitle": "让常用的工作方法随时可用。",
   "skills.import": "导入技能",
@@ -1542,7 +1542,7 @@ export const zhCN: Record<MessageId, string> = {
   "task.rail.label": "对话导航",
   "task.rail.turn": "第 {turn} 轮",
   "task.rail.separator": "，",
-  "inspector.mcp_authority": "创建时的连接器",
+  "inspector.mcp_authority": "最近一轮的连接器",
   "inspector.mcp_selected": "已选择工具",
   "inspector.mcp_none": "可用 · 未选择工具",
   "inspector.mcp_unavailable": "不可用",
@@ -2077,6 +2077,8 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.invalid_skill_arguments": "请检查消息内容或更换技能后重试。",
   "mutation.reason.missing_instruction": "消息文字为空。",
   "mutation.reason.unsupported_attachment": "附件已不可用或无效。",
+  "mutation.reason.mcp_update_failed":
+    "连接器更新失败，这一轮没有开始，请重试。",
   "mutation.reason.capacity_reached":
     "MetaWork 当前容量已满，请结束部分工作后重试。",
   "mutation.reason.shutting_down": "MetaWork 正在关闭，请重启后重试。",
@@ -2276,7 +2278,7 @@ export const zhCN: Record<MessageId, string> = {
     "授权恢复后会自动重试连接，无需删除并重新添加服务。",
   "mcp.banner.authorization.title": "授权正在进行",
   "mcp.banner.authorization.body":
-    "授权完成前，新的服务连接会等待。已打开的任务继续使用原有工具。",
+    "授权完成前，该服务暂不提供给任务；其他服务不受影响。",
   "mcp.authorization.busy": "另一个 OAuth 授权正在进行。",
   "mcp.authorization.started": "OAuth 授权已开始。",
   "mcp.authorization.rejected": "无法启动 OAuth 授权。",

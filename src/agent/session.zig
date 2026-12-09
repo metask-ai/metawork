@@ -147,7 +147,6 @@ pub const McpCatalogServer = mcp_catalog.Server;
 pub const McpCatalogTool = mcp_catalog.Tool;
 pub const McpCatalogIssue = mcp_catalog.Issue;
 pub const McpSelection = mcp_catalog.Selection;
-pub const McpRestoreSelection = mcp_catalog.RestoreSelection;
 pub const McpSelector = mcp_catalog.Selector;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;
 pub const McpActivation = mcp_catalog.Activation;
@@ -456,14 +455,12 @@ const SkillRestoreStorage = struct {
 
 pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
-    mcp: ?*McpRestoreSelection,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
     permission_interaction: PermissionInteraction,
 
     pub fn deinit(self: *SessionRestoreInputs) Error!void {
         defer self.* = undefined;
-        if (self.mcp) |selection| selection.deinit();
         if (self.skill) |inputs| try inputs.deinit();
     }
 };
@@ -609,7 +606,6 @@ pub const Session = struct {
     shell_policy: ShellPolicy = .disabled,
     permission_stop_requested: bool = false,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
-    mcp_restore_selection: ?*McpRestoreSelection = null,
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
     active_refs: usize = 0,
@@ -1624,8 +1620,9 @@ pub const Session = struct {
         return self.agent_runtime.updateSessionMcpSelection(self, selection);
     }
 
-    /// Owns the Session's original selectors and connection provenance after
-    /// close/release. It contains no SDK handle or permission grants.
+    /// Owns the Session's Skill grants and permission inputs after
+    /// close/release. MCP is not among them: a restore passes the selection a
+    /// new Task would receive. It contains no SDK handle or permission grants.
     pub fn captureRestoreInputs(self: *Session) (Error || std.mem.Allocator.Error)!SessionRestoreInputs {
         self.lock();
         defer self.unlock();
@@ -1643,7 +1640,6 @@ pub const Session = struct {
         errdefer if (skill) |inputs| inputs.deinit() catch unreachable;
         return .{
             .skill = skill,
-            .mcp = if (self.mcp_restore_selection) |selection| try selection.clone(self.agent_runtime.allocator) else null,
             .permission_mode = permission.mode,
             .shell_policy = self.shell_policy,
             .permission_interaction = self.permission_interaction,
@@ -2820,7 +2816,6 @@ pub const Session = struct {
         self.agent_runtime.allocator.free(self.workspace_root);
         self.agent_runtime.allocator.free(self.workspace_home);
         self.agent_runtime.allocator.free(self.workspace_epoch);
-        if (self.mcp_restore_selection) |selection| selection.deinit();
     }
 
     pub fn configureImageGenerationForTesting(self: *Session, input: ?ImageGenerationTestBinding) !void {

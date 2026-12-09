@@ -234,6 +234,67 @@ function startHttp() {
             );
             return;
           }
+          // Selection replacement cases name the exact model-facing tool to
+          // call, which may no longer be offered, and record what was.
+          if (payload.model === "membership-model") {
+            const offered = (payload.tools ?? [])
+              .map((tool) => tool.name)
+              .filter((name) => name.startsWith("mcp__"));
+            const history = [];
+            for (const message of payload.messages ?? [])
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : [])
+                if (part.type === "tool_use") history.push({ use: part.name });
+                else if (part.type === "tool_result")
+                  history.push({
+                    result: part.tool_use_id,
+                    isError: part.is_error === true,
+                  });
+            const last = payload.messages.at(-1);
+            const parts = Array.isArray(last?.content) ? last.content : [];
+            const continuation = parts.some(
+              (part) => part.type === "tool_result",
+            );
+            const command =
+              /MEMBERSHIP:(\S+)/.exec(
+                parts
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text ?? "")
+                  .join("\n"),
+              )?.[1] ?? null;
+            trace({
+              transport: "provider",
+              direction: "membership-request",
+              offered,
+              history,
+              continuation,
+            });
+            const callName =
+              !continuation && command?.startsWith("call:")
+                ? command.slice("call:".length)
+                : null;
+            providerCalls += 1;
+            response.writeHead(200, {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "close",
+            });
+            response.end(
+              callName
+                ? providerToolSse(
+                    `membership-message-${providerCalls}`,
+                    `membership-call-${providerCalls}`,
+                    callName,
+                    { text: "membership-from-agentcore" },
+                  )
+                : providerTextSse(
+                    `membership-message-${providerCalls}`,
+                    "membership-done",
+                  ),
+            );
+            return;
+          }
           const taskSwitchModel = ["gpt-4o", "gpt-4o-mini"].includes(
             payload.model,
           );
@@ -776,6 +837,17 @@ async function handle(message, send) {
     case "tools/call": {
       if (options.protocolVersion === "2026-07-28")
         requireModernMetadata(message);
+      if (message.params?.name === "new_echo") {
+        respond(
+          send,
+          message.id,
+          result({
+            content: [{ type: "text", text: "new-echo-result" }],
+            isError: false,
+          }),
+        );
+        return;
+      }
       if (
         message.params?.name !== "echo" ||
         typeof message.params?.arguments?.text !== "string" ||

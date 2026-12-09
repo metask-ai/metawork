@@ -47,7 +47,6 @@ pub const SkillRestoreBorrow = struct {
 pub const SessionRestoreInputs = struct {
     agent: RuntimePort,
     skill: ?*SkillRestoreInputs,
-    mcp: ?*mcp_catalog.RestoreSelection,
     permission_mode: session_control.PermissionMode,
     shell_policy: session_control.ShellPolicy,
     permission_interaction: surface.PermissionInteraction,
@@ -286,6 +285,7 @@ pub const SessionPort = struct {
         set_model: *const fn (?*anyopaque, []const u8) Error!void,
         clear_skill_policy: *const fn (?*anyopaque) Allocating!void,
         skill_policy_matches: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) bool,
+        update_mcp_selection: *const fn (?*anyopaque, ?*const mcp_catalog.Selection) Allocating!void,
         capture_restore_inputs: *const fn (?*anyopaque) Allocating!SessionRestoreInputs,
         snapshot: *const fn (?*anyopaque) surface.SessionSnapshot,
         update_permission_mode: *const fn (?*anyopaque, session_control.PermissionMode, session_control.PermissionMode) Error!surface.PermissionModeUpdate,
@@ -362,6 +362,12 @@ pub const SessionPort = struct {
 
     pub fn skillPolicyMatches(self: SessionPort, lease: *catalog.Lease, policy: surface.SkillPolicyInput) bool {
         return self.vtable.skill_policy_matches(self.context, lease, policy);
+    }
+
+    /// Replaces the idle Session's complete MCP selection. Null removes every
+    /// MCP tool. A refusal leaves the previous selection and its grants.
+    pub fn updateMcpSelection(self: SessionPort, selection: ?*const mcp_catalog.Selection) Allocating!void {
+        return self.vtable.update_mcp_selection(self.context, selection);
     }
 
     pub fn captureRestoreInputs(self: SessionPort) Allocating!SessionRestoreInputs {
@@ -549,12 +555,6 @@ pub const RuntimePort = struct {
             *const mcp_catalog.Activation,
             []const mcp_catalog.ServerAllowlist,
         ) Allocating!?*mcp_catalog.Selection,
-        prepare_mcp_restore_selection: *const fn (
-            ?*anyopaque,
-            *const mcp_catalog.RestoreSelection,
-            *const mcp_catalog.Activation,
-            []const mcp_catalog.ActivationTool,
-        ) Allocating!*mcp_catalog.Selection,
         /// The complete MCP membership `apply_mcp_configuration` would
         /// install: this Runtime's current members named in `server_ids`,
         /// with `additions` taking precedence. `additions` stays the caller's.
@@ -668,11 +668,6 @@ pub const RuntimePort = struct {
                 @panic("Agent call on a Runtime port that has no Agent");
             }
         }.call,
-        .prepare_mcp_restore_selection = struct {
-            fn call(_: ?*anyopaque, _: *const mcp_catalog.RestoreSelection, _: *const mcp_catalog.Activation, _: []const mcp_catalog.ActivationTool) Allocating!*mcp_catalog.Selection {
-                @panic("Agent call on a Runtime port that has no Agent");
-            }
-        }.call,
         .prepare_mcp_membership = struct {
             fn call(_: ?*anyopaque, _: u64, _: ?*const mcp_runtime.Input, _: []const []const u8) Allocating!mcp_runtime.Input {
                 @panic("Agent call on a Runtime port that has no Agent");
@@ -780,15 +775,6 @@ pub const RuntimePort = struct {
         allowlists: []const mcp_catalog.ServerAllowlist,
     ) Allocating!?*mcp_catalog.Selection {
         return self.vtable.create_mcp_admission_selection(self.context, activation, allowlists);
-    }
-
-    pub fn prepareMcpRestoreSelection(
-        self: RuntimePort,
-        original: *const mcp_catalog.RestoreSelection,
-        activation: *const mcp_catalog.Activation,
-        ceiling: []const mcp_catalog.ActivationTool,
-    ) Allocating!*mcp_catalog.Selection {
-        return self.vtable.prepare_mcp_restore_selection(self.context, original, activation, ceiling);
     }
 
     pub fn prepareMcpMembership(

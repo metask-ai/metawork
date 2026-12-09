@@ -722,7 +722,6 @@ test "a restore whose skills cannot be borrowed refuses instead of reopening wit
         .original = .{
             .agent = agent.RuntimePort.testUnreachableBorrow(),
             .skill = inputs,
-            .mcp = null,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
             .permission_interaction = .interactive,

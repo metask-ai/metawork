@@ -58,7 +58,7 @@ pub const Budget = struct {
     }
 
     pub fn catalog(self: *Budget) product_mcp.Catalog {
-        return .{ .context = self, .activate_fn = activate, .create_admission_selection_fn = createAdmission, .prepare_restore_selection_fn = prepareRestore };
+        return .{ .context = self, .activate_fn = activate, .create_admission_selection_fn = createAdmission };
     }
 
     fn activate(raw: *anyopaque) product_mcp.CatalogError!agent.McpActivationOutcome {
@@ -69,11 +69,6 @@ pub const Budget = struct {
     fn createAdmission(raw: *anyopaque, activation: *const agent.McpActivation, allowlists: []const agent.McpServerAllowlist) product_mcp.CatalogError!?*agent.McpSelection {
         const self: *Budget = @ptrCast(@alignCast(raw));
         return self.agent.createMcpAdmissionSelection(activation, allowlists);
-    }
-
-    fn prepareRestore(raw: *anyopaque, original: *const agent.McpRestoreSelection, activation: *const agent.McpActivation, ceiling: []const agent.McpActivationTool) product_mcp.CatalogError!*agent.McpSelection {
-        const self: *Budget = @ptrCast(@alignCast(raw));
-        return self.agent.prepareMcpRestoreSelection(original, activation, ceiling);
     }
 };
 

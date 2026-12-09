@@ -44,6 +44,7 @@ pub const McpAdmissionBlockReason = state_module.McpAdmissionBlockReason;
 pub const McpAdmissionReady = state_module.McpAdmissionReady;
 pub const McpAdmissionAuthority = state_module.McpAdmissionAuthority;
 pub const RecoveryMcpAuthority = state_module.RecoveryMcpAuthority;
+pub const emptyMembershipDigest = state_module.emptyMcpMembershipDigest;
 pub const McpOauthRefreshBinding = state_module.McpOauthRefreshBinding;
 pub const McpOauthRefreshBeginOutcome = state_module.McpOauthRefreshBeginOutcome;
 pub const McpOauthAuthorizationPlan = state_module.McpOauthAuthorizationPlan;
@@ -318,27 +319,85 @@ pub const Runtime = struct {
 
     /// Rebind the original Task's exact selectors under today's Product grants.
     /// Null original authority stays null even while unrelated MCP state moves.
-    pub fn restoreAuthority(self: *Runtime, original: ?*const agent.McpRestoreSelection) Error!state_module.RecoveryMcpAuthority {
-        const saved = original orelse return .{ .selection = null, .catalog_generation = null };
-        var current = try self.recoveryAuthority();
-        defer current.deinit();
-        const activation = self.state.activation orelse return error.RecoveryUnavailable;
-        return .{
-            .selection = try self.ports.catalog.prepareRestoreSelection(saved, activation, if (current.selection) |selection| selection.selectedTools() else &.{}),
-            .catalog_generation = current.catalog_generation,
+    /// What a Task's Session should hold for its next Run: exactly what a
+    /// Task created now would receive, including none while MCP admission is
+    /// unavailable. The selection is borrowed from the published admission.
+    pub const TaskTarget = struct {
+        available: bool,
+        selection: ?*const agent.McpSelection,
+        digest: [32]u8,
+    };
+
+    /// A selection whose server the applied registry cannot name gives no
+    /// MCP tool, as an unavailable admission does; it never blocks a Task.
+    pub fn taskTarget(self: *Runtime) std.mem.Allocator.Error!TaskTarget {
+        const admission = self.selectionForNewTask();
+        const servers: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
+        const digest = state_module.mcpMembershipDigest(self.allocator, admission.selection, servers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMcpSelection => return .{ .available = false, .selection = null, .digest = state_module.emptyMcpMembershipDigest() },
         };
+        return .{ .available = admission.available, .selection = admission.selection, .digest = digest };
     }
 
     pub fn retainTaskReference(self: *Runtime, task_id: u64, selection: ?*const agent.McpSelection) Error!void {
-        const selected = selection orelse return;
-        if (selected.selectedTools().len == 0) return;
         for (self.state.task_references.items) |reference| if (reference.task_id == task_id) return error.InvalidMcpSelection;
+        const reference = try self.prepareTaskReference(task_id, selection) orelse return;
+        self.state.task_references.appendAssumeCapacity(reference);
+        self.referencesChanged();
+    }
+
+    /// Whether replacing the Task's Session selection with `target` drops
+    /// anything it holds: a tool, or the source version a tool was selected
+    /// under. A Task with no reference holds no MCP tool.
+    pub fn replacementRemoves(self: *const Runtime, task_id: u64, target: ?*const agent.McpSelection) bool {
+        const reference = for (self.state.task_references.items) |*value| {
+            if (value.task_id == task_id) break value;
+        } else return false;
+        const servers: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
+        const selected: []const agent.McpActivationTool = if (target) |value| value.selectedTools() else &.{};
+        held: for (reference.tools) |tool| {
+            for (selected) |candidate| {
+                if (!std.mem.eql(u8, candidate.server_id, tool.server_id) or !std.mem.eql(u8, candidate.name, tool.name)) continue;
+                const server = state_module.findMcpServer(servers, candidate.server_id) orelse return true;
+                if (!std.mem.eql(u8, &configuration.runtimeDescriptorFingerprint(server), &tool.fingerprint)) return true;
+                continue :held;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Allocates everything `installTaskReference` needs, so that the
+    /// install after a successful Session replacement cannot fail.
+    pub fn prepareTaskReference(self: *Runtime, task_id: u64, selection: ?*const agent.McpSelection) Error!?state_module.McpTaskReference {
+        const selected = selection orelse return null;
+        if (selected.selectedTools().len == 0) return null;
         const registry = self.state.preparation.registry orelse return error.InvalidMcpSelection;
-        var reference = try state_module.McpTaskReference.init(self.allocator, task_id, selected, registry.value.servers);
-        errdefer reference.deinit();
-        if (self.state.management) |*management| if (management.desiredRegistry()) |desired| reference.reconcile(desired);
-        try self.state.task_references.append(self.allocator, reference);
-        self.updateMemberReferenceCounts();
+        try self.state.task_references.ensureUnusedCapacity(self.allocator, 1);
+        return state_module.McpTaskReference.init(self.allocator, task_id, selected, registry.value.servers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMcpSelection => return error.InvalidMcpSelection,
+        };
+    }
+
+    /// Takes `prepared`, the Task's new Session membership, in place of the
+    /// previous one. A Run in progress keeps its claim.
+    pub fn installTaskReference(self: *Runtime, task_id: u64, prepared: ?state_module.McpTaskReference) void {
+        var in_flight = false;
+        for (self.state.task_references.items, 0..) |reference, index| {
+            if (reference.task_id != task_id) continue;
+            in_flight = reference.in_flight;
+            var removed = self.state.task_references.orderedRemove(index);
+            removed.deinit();
+            break;
+        }
+        if (prepared) |value| {
+            var reference = value;
+            reference.in_flight = in_flight;
+            self.state.task_references.appendAssumeCapacity(reference);
+        }
+        self.referencesChanged();
     }
 
     pub fn releaseTaskReference(self: *Runtime, task_id: u64) void {
@@ -346,16 +405,52 @@ pub const Runtime = struct {
             if (reference.task_id != task_id) continue;
             var removed = self.state.task_references.orderedRemove(index);
             removed.deinit();
-            self.updateMemberReferenceCounts();
-            self.markChanged();
-            if (!self.shutting_down) if (self.state.management) |*management| if (management.runtime_manifest) |*manifest| {
-                if (manifest.nextStep(management.desiredRegistry(), management.limits, &management.convergence) != null)
-                    _ = self.ports.notifier.notify();
-            };
+            self.referencesChanged();
             return;
         }
     }
 
+    /// Claims the Task's members for the Run about to start, before the
+    /// next lifecycle sync observes it.
+    pub fn markTaskRunStarting(self: *Runtime, task_id: u64) void {
+        for (self.state.task_references.items) |*reference| {
+            if (reference.task_id != task_id or reference.in_flight) continue;
+            reference.in_flight = true;
+            self.referencesChanged();
+            return;
+        }
+    }
+
+    pub const TaskRunProbe = struct {
+        context: *const anyopaque,
+        running_fn: *const fn (*const anyopaque, u64) bool,
+    };
+
+    /// Aligns each reference with whether its Task has a Run in progress. A
+    /// member that only an ended Run kept is released by the next convergence.
+    pub fn syncTaskRuns(self: *Runtime, probe: TaskRunProbe) bool {
+        var changed = false;
+        for (self.state.task_references.items) |*reference| {
+            const running = probe.running_fn(probe.context, reference.task_id);
+            if (reference.in_flight == running) continue;
+            reference.in_flight = running;
+            changed = true;
+        }
+        if (changed) self.referencesChanged();
+        return changed;
+    }
+
+    fn referencesChanged(self: *Runtime) void {
+        self.updateMemberReferenceCounts();
+        self.markChanged();
+        if (!self.shutting_down) if (self.state.management) |*management| if (management.runtime_manifest) |*manifest| {
+            if (manifest.nextStep(management.desiredRegistry(), management.limits, &management.convergence) != null)
+                _ = self.ports.notifier.notify();
+        };
+    }
+
+    /// Only a Run in progress keeps a member the Desired registry no longer
+    /// admits. An eligible member is loaded whatever these counts say.
     fn updateMemberReferenceCounts(self: *Runtime) void {
         const management = if (self.state.management) |*value| value else return;
         const manifest = if (management.runtime_manifest) |*value| value else return;
@@ -363,6 +458,7 @@ pub const Runtime = struct {
             entry.task_references = 0;
             if (entry.state != .loaded) continue;
             for (self.state.task_references.items) |reference| {
+                if (!reference.in_flight) continue;
                 for (reference.tools) |tool| {
                     if (std.mem.eql(u8, tool.server_id, entry.id)) {
                         entry.task_references += 1;
@@ -371,44 +467,6 @@ pub const Runtime = struct {
                 }
             }
         }
-    }
-
-    /// Restore only this process-lifetime Task cap; unrelated Desired rows
-    /// cannot invalidate it and a deleted row cannot resurrect a revoked tool.
-    pub fn restoreAuthorityForTask(self: *Runtime, task_id: u64, original: ?*const agent.McpRestoreSelection) Error!state_module.RecoveryMcpAuthority {
-        const saved = original orelse return .{ .selection = null, .catalog_generation = null };
-        if (saved.isEmpty()) return .{ .selection = null, .catalog_generation = null };
-        if (self.shutting_down or self.state.runtime_uncertain or self.state.activation_failed or !self.state.committed) return error.RecoveryUnavailable;
-        const management = if (self.state.management) |*value| value else return error.RecoveryUnavailable;
-        if (management.inspect().health != .ready) return error.RecoveryUnavailable;
-        const desired = management.desiredRegistry() orelse return error.RecoveryUnavailable;
-        const activation = self.state.activation orelse return error.RecoveryUnavailable;
-        const reference = for (self.state.task_references.items) |*value| {
-            if (value.task_id == task_id) break value;
-        } else return error.RecoveryUnavailable;
-        var tools: std.ArrayList(agent.McpActivationTool) = .empty;
-        defer tools.deinit(self.allocator);
-        const age_ms = activation.catalogAgeMs() orelse return error.RecoveryUnavailable;
-        for (reference.tools) |tool| {
-            if (state_module.findMcpServer(desired.servers, tool.server_id)) |server| {
-                if (server.enabled and !std.mem.eql(u8, &tool.fingerprint, &configuration.runtimeDescriptorFingerprint(server))) return error.RecoveryUnavailable;
-            }
-            if (!tool.allowed) continue;
-            const binding = for (activation.serverHealth()) |health| {
-                if (std.mem.eql(u8, health.id, tool.server_id)) break health.binding_identity;
-            } else continue;
-            const fresh = for (activation.catalogServers()) |server| {
-                if (std.mem.eql(u8, &server.binding_identity, &binding)) break server.fresh and age_ms < server.ttl_remaining_ms;
-            } else false;
-            if (fresh) try tools.append(self.allocator, .{ .server_id = tool.server_id, .name = tool.name });
-        }
-        return .{
-            .selection = self.ports.catalog.prepareRestoreSelection(saved, activation, tools.items) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.RecoveryUnavailable,
-            },
-            .catalog_generation = activation.catalogGeneration(),
-        };
     }
 
     pub fn inspectDesiredConfiguration(
@@ -2788,10 +2846,6 @@ const TestHarness = struct {
         return null;
     }
 
-    fn prepareRestoreSelection(_: *anyopaque, _: *const agent.McpRestoreSelection, _: *const agent.McpActivation, _: []const agent.McpActivationTool) ports_module.CatalogError!*agent.McpSelection {
-        return error.InvalidMcpSelection;
-    }
-
     fn now(context: ?*anyopaque) ?u64 {
         const self: *TestHarness = @ptrCast(@alignCast(context.?));
         return self.now_ms;
@@ -2830,7 +2884,6 @@ const TestHarness = struct {
                 .context = self,
                 .activate_fn = activate,
                 .create_admission_selection_fn = createAdmissionSelection,
-                .prepare_restore_selection_fn = prepareRestoreSelection,
             },
             .timer = .{
                 .enabled = true,
@@ -2961,7 +3014,8 @@ fn testRetainOauthTaskReference(runtime: *Runtime) !void {
         const owned = arena.allocator();
         const tools = try owned.alloc(state_module.McpTaskReference.Tool, 1);
         tools[0] = .{ .server_id = try owned.dupe(u8, "oauth"), .name = try owned.dupe(u8, "echo"), .fingerprint = configuration.runtimeDescriptorFingerprint(runtime.state.management.?.desiredRegistry().?.servers[0]) };
-        break :reference .{ .arena = arena, .task_id = 7, .tools = tools };
+        // A Task with a Run in progress: only that keeps a disabled member.
+        break :reference .{ .arena = arena, .task_id = 7, .tools = tools, .in_flight = true };
     };
     runtime.state.task_references.appendAssumeCapacity(reference);
     runtime.updateMemberReferenceCounts();
@@ -3301,7 +3355,8 @@ test "disabled retained OAuth auth refusal is terminal and does not prevent fina
             const owned = arena.allocator();
             const tools = try owned.alloc(state_module.McpTaskReference.Tool, 1);
             tools[0] = .{ .server_id = try owned.dupe(u8, "oauth"), .name = try owned.dupe(u8, "echo"), .fingerprint = source };
-            break :reference .{ .arena = arena, .task_id = 7, .tools = tools };
+            // A Task with a Run in progress: only that keeps a disabled member.
+            break :reference .{ .arena = arena, .task_id = 7, .tools = tools, .in_flight = true };
         };
         runtime.state.task_references.appendAssumeCapacity(reference);
         runtime.updateMemberReferenceCounts();
@@ -3317,6 +3372,42 @@ test "disabled retained OAuth auth refusal is terminal and does not prevent fina
         defer removal.deinit();
         try std.testing.expectEqual(.remove, removal.target.kind);
     }
+}
+
+test "only a Task with a Run in progress keeps a disabled member and its OAuth renewal" {
+    var effects = OauthTestEffects{};
+    var harness = TestHarness{};
+    var runtime = try testGrantedOauthRuntime(&effects, &harness, true, 90_000);
+    defer runtime.deinit();
+    var step = (try runtime.prepareConfigurationStep(3, .automatic)).?;
+    defer step.deinit();
+    var manifest = (try configuration.RuntimeManifest.candidate(std.testing.allocator, &step.preparation)).?;
+    try std.testing.expect(runtime.completeConfigurationApply(3, &step.preparation, &manifest, null, null, false));
+    step.preparation = .{ .allocator = std.testing.allocator, .state = .empty };
+    try testRetainOauthTaskReference(&runtime);
+    try std.testing.expectEqual(.saved, try runtime.setServerEnabled(3, .{ .server_id = "oauth", .enabled = false }));
+    const server = runtime.state.management.?.desiredRegistry().?.servers[0];
+    try std.testing.expectEqual(@as(u32, 1), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expect(policy.runtimeOauthRefreshEligible(&runtime.state, server));
+
+    const Probe = struct {
+        fn idle(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+    };
+    // The Run ended: the Task's next Run replaces its selection, so nothing
+    // holds the disabled member or renews its grant.
+    try std.testing.expect(runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Probe.idle }));
+    try std.testing.expectEqual(@as(u32, 0), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expect(!policy.runtimeOauthRefreshEligible(&runtime.state, server));
+    try std.testing.expect(!runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Probe.idle }));
+    // A starting Run claims the member before any lifecycle sync sees it.
+    runtime.markTaskRunStarting(7);
+    try std.testing.expectEqual(@as(u32, 1), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    // A replacement with no MCP tool leaves the Task nothing to hold.
+    runtime.installTaskReference(7, null);
+    try std.testing.expectEqual(@as(u32, 0), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expectEqual(@as(usize, 0), runtime.state.task_references.items.len);
 }
 
 test "expired nonrefreshable replacement fails with login available and preserves the loaded member" {

@@ -163,6 +163,7 @@ import {
   type SkillDetailResult,
   type SkillCatalogRefreshResult,
   type TaskView,
+  type TaskMcpAuthority,
   type TaskCreateResult,
   type TaskCompactResult,
   type TaskRestoreResult,
@@ -493,6 +494,7 @@ const taskRunReasons = [
   "invalid_skill_arguments",
   "missing_instruction",
   "unsupported_attachment",
+  "mcp_update_failed",
   "capacity_reached",
   "shutting_down",
 ] as const;
@@ -4282,7 +4284,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
 function decodeTaskMcpAuthority(
   value: unknown,
   path: string,
-): TaskView["mcpAuthority"] {
+): TaskMcpAuthority {
   const item = object(value, path, ["kind", "selection"]);
   const kind = enumValue(item.kind, `${path}.kind`, [
     "ready",
@@ -4466,10 +4468,10 @@ function decodeTask(
       "task_unavailable",
     ] as const,
   );
-  const mcpAuthority = decodeTaskMcpAuthority(
-    item.mcpAuthority,
-    `${path}.mcpAuthority`,
-  );
+  const mcpAuthority =
+    item.mcpAuthority === null
+      ? null
+      : decodeTaskMcpAuthority(item.mcpAuthority, `${path}.mcpAuthority`);
   const runs = arrayValue(item.runs, `${path}.runs`, decodeRun);
   if (new Set(runs.map((run) => run.id)).size !== runs.length)
     fail(path, "duplicate loaded Run");

@@ -64,7 +64,7 @@ const view_read = @import("view_read.zig");
 pub const projection_step_bytes = view_plan.max_step_bytes;
 pub const SnapshotRead = view_read.Status;
 
-pub const TaskMcpAuthorityAtCreation = product_task.McpAuthorityAtCreation;
+pub const TaskMcpAuthority = product_task.McpAuthority;
 
 pub const SendInputResult = product_task.InputAcceptance;
 pub const SendInputReason = task_runtime.SendInputReason;
@@ -949,11 +949,6 @@ fn createMcpAdmissionSelection(
     return runtime.createMcpAdmissionSelection(activation, allowlists);
 }
 
-fn prepareMcpRestoreSelection(context: *anyopaque, original: *const lifecycle.McpRestoreSelection, activation: *const lifecycle.McpActivation, ceiling: []const lifecycle.McpActivationTool) mcp_ports.CatalogError!*lifecycle.McpSelection {
-    const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
-    return runtime.prepareMcpRestoreSelection(original, activation, ceiling);
-}
-
 fn mcpExecutorPort(executor: *executor_impl.Executor) mcp_ports.Executor {
     return .{
         .context = executor,
@@ -967,7 +962,6 @@ fn mcpCatalogPort(runtime: *lifecycle.RuntimePort) mcp_ports.Catalog {
         .context = runtime,
         .activate_fn = activateMcpCatalog,
         .create_admission_selection_fn = createMcpAdmissionSelection,
-        .prepare_restore_selection_fn = prepareMcpRestoreSelection,
     };
 }
 
@@ -4228,6 +4222,92 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
+    fn taskMcpTarget(self: *Runtime) Error!mcp_runtime.TaskTarget {
+        if (self.mcp) |*mcp| return mcp.taskTarget();
+        return .{ .available = false, .selection = null, .digest = mcp_runtime.emptyMembershipDigest() };
+    }
+
+    fn taskMcpAuthorityFor(target: mcp_runtime.TaskTarget) product_task.McpAuthority {
+        if (!target.available) return .unavailable;
+        return if (target.selection == null) .ready_without_selection else .ready_with_selection;
+    }
+
+    fn markTaskMcpRunStarting(self: *Runtime, task_id: u64) void {
+        if (self.mcp) |*mcp| mcp.markTaskRunStarting(task_id);
+    }
+
+    /// Before each Run the Task's Session takes the MCP membership a Task
+    /// created now would receive; the Run in progress never changes. An
+    /// unchanged membership makes no call. A replacement that only adds may
+    /// fail without stopping the Run, which keeps what the Session holds. One
+    /// that removes anything never lets the Run start on the old set: it
+    /// waits out a refresh, falls back to no MCP tool, or refuses the Run.
+    fn prepareTaskMcp(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
+        const held = try self.task_runtime.mcpUpdateFacts(task_id, binding_epoch);
+        const target = try self.taskMcpTarget();
+        const authority = taskMcpAuthorityFor(target);
+        if (held.digest) |digest| if (std.mem.eql(u8, &digest, &target.digest)) {
+            if (held.authority != authority) {
+                self.task_runtime.noteTaskMcp(task_id, target.digest, authority);
+                self.bumpRevision();
+            }
+            return self.markTaskMcpRunStarting(task_id);
+        };
+        const removes = if (held.digest == null)
+            true
+        else if (self.mcp) |*mcp|
+            mcp.replacementRemoves(task_id, target.selection)
+        else
+            false;
+        var prepared = if (self.mcp) |*mcp| try mcp.prepareTaskReference(task_id, target.selection) else null;
+        var prepared_live = true;
+        defer if (prepared_live) if (prepared) |*value| value.deinit();
+        self.task_runtime.updateTaskMcp(task_id, binding_epoch, target.selection, target.digest, authority) catch |err|
+            return self.settleTaskMcpRefusal(task_id, binding_epoch, removes, err);
+        prepared_live = false;
+        if (self.mcp) |*mcp| mcp.installTaskReference(task_id, prepared);
+        self.bumpRevision();
+        self.markTaskMcpRunStarting(task_id);
+    }
+
+    fn settleTaskMcpRefusal(self: *Runtime, task_id: u64, binding_epoch: u64, removes: bool, err: anyerror) Error!void {
+        switch (err) {
+            // A refresh or apply is in flight, or published a generation
+            // this admission has not installed yet. Both pass shortly.
+            error.McpRefreshInProgress, error.StaleMcpSelection => {
+                if (removes) return error.CatalogLoading;
+                return self.markTaskMcpRunStarting(task_id);
+            },
+            // Core refused this selection and kept the previous one.
+            error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
+                    self.recoverExpiredMcpCatalogNoFail();
+                if (!removes) return self.markTaskMcpRunStarting(task_id);
+                self.task_runtime.updateTaskMcp(task_id, binding_epoch, null, mcp_runtime.emptyMembershipDigest(), .unavailable) catch |fallback| switch (fallback) {
+                    error.McpRefreshInProgress, error.StaleMcpSelection => return error.CatalogLoading,
+                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => return error.McpSelectionUpdateFailed,
+                    error.SessionNotIdle => return error.TaskBusy,
+                    else => |other| return other,
+                };
+                if (self.mcp) |*mcp| mcp.installTaskReference(task_id, null);
+                self.bumpRevision();
+                return self.markTaskMcpRunStarting(task_id);
+            },
+            error.SessionNotIdle => return error.TaskBusy,
+            else => return @errorCast(err),
+        }
+    }
+
+    fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
+        const mcp = if (self.mcp) |*value| value else return false;
+        return mcp.syncTaskRuns(.{ .context = self, .running_fn = taskRunInProgress });
+    }
+
+    fn taskRunInProgress(context: *const anyopaque, task_id: u64) bool {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.taskRunInProgress(task_id);
+    }
+
     /// One fresh query per new Run, shared by waiting consumers of a scope.
     /// A failed query withdraws grants before ordinary text can proceed.
     fn prepareTaskSkills(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
@@ -4754,14 +4834,8 @@ pub const Runtime = struct {
             .workspace = &self.workspace,
             .preparation = &order_preparation,
         };
-        const mcp_admission: mcp_runtime.NewTaskAdmission = if (self.mcp) |*mcp|
-            mcp.selectionForNewTask()
-        else
-            .{ .available = false, .selection = null };
-        var mcp_authority: product_task.McpAuthorityAtCreation = if (mcp_admission.available)
-            if (mcp_admission.selection == null) .ready_without_selection else .ready_with_selection
-        else
-            .unavailable;
+        const mcp_admission = try self.taskMcpTarget();
+        var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
         var task_input: task_runtime.CreateTaskInput = .{
             .agent_runtime = self.agent_runtime.*,
@@ -4790,6 +4864,7 @@ pub const Runtime = struct {
             .granted_skill_ids = granted_skill_ids.items,
             .mcp_selection = mcp_admission.selection,
             .mcp_authority = mcp_authority,
+            .mcp_digest = mcp_admission.digest,
             .pinned_catalog = &pinned_catalog,
             .max_workspace_bytes = self.limits.max_workspace_bytes,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -4821,6 +4896,7 @@ pub const Runtime = struct {
                 mcp_authority = .unavailable;
                 task_input.mcp_selection = null;
                 task_input.mcp_authority = mcp_authority;
+                task_input.mcp_digest = mcp_runtime.emptyMembershipDigest();
                 break :retry self.task_runtime.openTask(task_input) catch |retry_err| switch (retry_err) {
                     error.SessionCapacity => return self.sessionPressureError(null),
                     else => return retry_err,
@@ -4974,9 +5050,14 @@ pub const Runtime = struct {
             defer self.allocator.free(ids);
             skill = try self.agent_runtime.narrowSkillRestoreInputs(captured, .{ .granted_skill_ids = ids });
         }
-        if (original.mcp) |captured| {
-            const mcp = if (self.mcp) |*value| value else return error.RecoveryUnavailable;
-            var authority = try mcp.restoreAuthorityForTask(task_id, captured);
+        // A restore passes what a Task created now would receive. Core keeps
+        // its intersection with the checkpoint, and the next Run's admission
+        // replaces the rest. Without a current set the restore carries none.
+        if (self.mcp) |*mcp| {
+            var authority = mcp.recoveryAuthority() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .skill = skill, .mcp = null, .mcp_catalog_generation = null },
+            };
             const selection = authority.selection;
             authority.selection = null;
             const generation = authority.catalog_generation;
@@ -5636,11 +5717,20 @@ pub const Runtime = struct {
         return self.task_runtime.taskBindingEpoch(task_id) orelse error.UnknownTask;
     }
 
+    /// Null until this process creates the Session or a Run replaces its
+    /// selection.
     pub fn taskMcpAuthority(
         self: *const Runtime,
         task_id: u64,
-    ) Error!product_task.McpAuthorityAtCreation {
-        return self.task_runtime.taskMcpAuthority(task_id) orelse error.UnknownTask;
+    ) Error!?product_task.McpAuthority {
+        return self.task_runtime.taskMcpAuthority(task_id);
+    }
+
+    /// The MCP step of a Run's admission, without the Run.
+    pub fn testPrepareTaskMcp(self: *Runtime, task_id: u64) Error!void {
+        std.debug.assert(builtin.is_test);
+        const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse return error.UnknownTask;
+        return self.prepareTaskMcp(task_id, binding_epoch);
     }
 
     pub fn testRestoreCancellationRequested(
@@ -5875,6 +5965,7 @@ pub const Runtime = struct {
         };
         try self.prepareTaskSkills(task_id, binding_epoch);
         defer self.task_runtime.skillAdmissionScope(task_id).deinit();
+        try self.prepareTaskMcp(task_id, binding_epoch);
         var staged: StagedTaskInput = .{};
         var acceptance_context: AttachmentRunAcceptanceContext = undefined;
         defer if (staged.borrow) |*borrow| borrow.rollback();
@@ -6682,6 +6773,8 @@ pub const Runtime = struct {
             },
         });
         changed = task_sync.changed or changed;
+        // A member only an ended Run kept can now be released.
+        changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
         // Reconciled Task facts can in turn unblock an approval transition.
         changed = self.syncApprovalChanges() or changed;
@@ -6876,6 +6969,16 @@ pub const Runtime = struct {
                 // Keep the continuation's owned payload until fresh Skill
                 // preparation finishes; catalog waits are not failed Runs.
                 self.prepareTaskSkills(task_id, batch.binding_epoch) catch |err| switch (err) {
+                    error.CatalogLoading, error.TaskBusy => return false,
+                    else => {
+                        _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
+                        self.bumpRevision();
+                        return true;
+                    },
+                };
+                // The same for MCP: a removal waiting out a refresh is not a
+                // failed Run. Admission then finds the membership current.
+                self.prepareTaskMcp(task_id, batch.binding_epoch) catch |err| switch (err) {
                     error.CatalogLoading, error.TaskBusy => return false,
                     else => {
                         _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));

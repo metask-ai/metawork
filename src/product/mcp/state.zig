@@ -444,17 +444,23 @@ pub const McpOauthRuntimeCommit = struct {
     }
 };
 
-/// Process-lifetime Task cap. It owns names and provenance, never credentials.
+/// What one Task's Session holds: each selected tool with the source version
+/// it was selected under. It owns no credential. Replaced when a Run's
+/// admission replaces the Session's selection and released when the Task is
+/// deleted. Only while that Task has a Run in progress does it keep members
+/// that are disabled, deleted or no longer eligible: an idle Task's next Run
+/// replaces its selection before any tool can be called.
 pub const McpTaskReference = struct {
     pub const Tool = struct {
         server_id: []const u8,
         name: []const u8,
         fingerprint: [32]u8,
-        allowed: bool = true,
     };
     arena: std.heap.ArenaAllocator,
     task_id: u64,
     tools: []Tool,
+    /// Whether the Task has a Run in progress.
+    in_flight: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, task_id: u64, selection: *const lifecycle.McpSelection, servers: []const mcp_configuration.ServerWire) (std.mem.Allocator.Error || error{InvalidMcpSelection})!McpTaskReference {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -472,18 +478,61 @@ pub const McpTaskReference = struct {
         self.arena.deinit();
         self.* = undefined;
     }
-
-    pub fn reconcile(self: *McpTaskReference, desired: mcp_configuration.RegistryWire) void {
-        for (self.tools) |*tool| {
-            // A deletion preserves the last explicitly committed ceiling.
-            const server = findMcpServer(desired.servers, tool.server_id) orelse continue;
-            tool.allowed = for (server.tools) |name| {
-                if (std.mem.eql(u8, name, tool.name)) break true;
-            } else false;
-            if (std.mem.eql(u8, &tool.fingerprint, &mcp_configuration.runtimeDescriptorFingerprint(server)) and !mcp_configuration.serverRuntimeAuthorizationReady(server)) tool.allowed = false;
-        }
-    }
 };
+
+const membership_digest_domain = "metawork.mcp.membership.v1";
+
+/// The membership digest of no MCP tool.
+pub fn emptyMcpMembershipDigest() [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(membership_digest_domain, &digest, .{});
+    return digest;
+}
+
+/// Digest of an MCP membership: every selected tool with the runtime
+/// descriptor fingerprint of its server, independent of order. A null and an
+/// empty selection share one digest, since both give a Session no MCP tool.
+pub fn mcpMembershipDigest(
+    allocator: std.mem.Allocator,
+    selection: ?*const lifecycle.McpSelection,
+    servers: []const mcp_configuration.ServerWire,
+) (std.mem.Allocator.Error || error{InvalidMcpSelection})![32]u8 {
+    const Entry = struct {
+        tool: lifecycle.McpActivationTool,
+        fingerprint: [32]u8,
+
+        fn lessThan(_: void, left: @This(), right: @This()) bool {
+            return switch (std.mem.order(u8, left.tool.server_id, right.tool.server_id)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.lessThan(u8, left.tool.name, right.tool.name),
+            };
+        }
+    };
+    const selected: []const lifecycle.McpActivationTool = if (selection) |value| value.selectedTools() else &.{};
+    const entries = try allocator.alloc(Entry, selected.len);
+    defer allocator.free(entries);
+    for (selected, entries) |tool, *entry| {
+        const applied = findMcpServer(servers, tool.server_id) orelse return error.InvalidMcpSelection;
+        entry.* = .{ .tool = tool, .fingerprint = mcp_configuration.runtimeDescriptorFingerprint(applied) };
+    }
+    std.mem.sort(Entry, entries, {}, Entry.lessThan);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(membership_digest_domain);
+    for (entries) |entry| {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, entry.tool.server_id.len, .little);
+        hash.update(&length);
+        hash.update(entry.tool.server_id);
+        std.mem.writeInt(u64, &length, entry.tool.name.len, .little);
+        hash.update(&length);
+        hash.update(entry.tool.name);
+        hash.update(&entry.fingerprint);
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    return digest;
+}
 
 pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry };
 
@@ -729,4 +778,36 @@ test "MCP refresh deadlines retain short TTL and reject missing clocks or overfl
     try std.testing.expectEqual(@as(?u64, null), mcpRefreshDeadlineMs(&.{server}, std.math.maxInt(u64)));
     server.ttl_remaining_ms = 0;
     try std.testing.expectEqual(@as(?u64, null), mcpRefreshDelayMs(&.{server}));
+}
+
+test "MCP membership digest ignores order and follows each server's source version" {
+    const servers_json =
+        \\[{"id":"files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"modern_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://files.example.test/mcp","headers":[]},"auth":{"kind":"none","oauth":null},"connection_approval":{"fingerprint":"fixture"},"tools":["read","write"]},
+        \\ {"id":"search","namespace":"search","display_name":"Search","enabled":true,"negotiation":"modern_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://search.example.test/mcp","headers":[]},"auth":{"kind":"none","oauth":null},"connection_approval":{"fingerprint":"fixture"},"tools":["query"]}]
+    ;
+    const parsed = try std.json.parseFromSlice([]mcp_configuration.ServerWire, std.testing.allocator, servers_json, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const catalog = lifecycle.mcp.catalog;
+    const forward_tools = [_]lifecycle.McpActivationTool{ .{ .server_id = "files", .name = "read" }, .{ .server_id = "search", .name = "query" } };
+    const reverse_tools = [_]lifecycle.McpActivationTool{ forward_tools[1], forward_tools[0] };
+    const forward = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &forward_tools });
+    defer forward.deinit();
+    const reverse = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 2, .selectors = &.{}, .published_tools = &reverse_tools });
+    defer reverse.deinit();
+    const empty = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{} });
+    defer empty.deinit();
+
+    const digest = try mcpMembershipDigest(std.testing.allocator, forward, parsed.value);
+    // Order and catalog generation are not membership.
+    try std.testing.expectEqualSlices(u8, &digest, &try mcpMembershipDigest(std.testing.allocator, reverse, parsed.value));
+    // Null and empty both give a Session no MCP tool.
+    try std.testing.expectEqualSlices(u8, &emptyMcpMembershipDigest(), &try mcpMembershipDigest(std.testing.allocator, null, parsed.value));
+    try std.testing.expectEqualSlices(u8, &emptyMcpMembershipDigest(), &try mcpMembershipDigest(std.testing.allocator, empty, parsed.value));
+    try std.testing.expect(!std.mem.eql(u8, &digest, &emptyMcpMembershipDigest()));
+    // A source edit keeps every name and still changes the membership.
+    var edited = [_]mcp_configuration.ServerWire{ parsed.value[0], parsed.value[1] };
+    edited[1].transport.url = "https://search.example.test/v2/mcp";
+    try std.testing.expect(!std.mem.eql(u8, &digest, &try mcpMembershipDigest(std.testing.allocator, forward, &edited)));
+    // A selected server the applied registry does not know fails closed.
+    try std.testing.expectError(error.InvalidMcpSelection, mcpMembershipDigest(std.testing.allocator, forward, parsed.value[0..1]));
 }
