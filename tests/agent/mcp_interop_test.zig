@@ -2463,7 +2463,14 @@ fn expectProductIncrementalConvergence(bad_first: bool) !void {
     defer shutdownProduct(&control, runtime);
     for (0..2) |index| {
         const bad = (index == 0) == bad_first;
-        try std.testing.expectEqual(.saved, (try control.createMcpHttpServer(index, .{ .display_name = if (bad) "Bad" else "Healthy", .url = if (bad) bad_endpoint else fixture.endpoint, .timeout_ms = 200, .negotiation = "modern_only" })).outcome);
+        // Only the rejected candidate's timeout is short, so its stopped
+        // endpoint is given up on quickly. The healthy member is added as a
+        // user adds one: a slow answer from its fixture must not reject it.
+        const created = if (bad)
+            try control.createMcpHttpServer(index, .{ .display_name = "Bad", .url = bad_endpoint, .timeout_ms = 200, .negotiation = "modern_only" })
+        else
+            try control.createMcpHttpServer(index, .{ .display_name = "Healthy", .url = fixture.endpoint, .negotiation = "modern_only" });
+        try std.testing.expectEqual(.saved, created.outcome);
     }
     var desired = try mcp_configuration.decode(a, durable.storage[0..durable.len], product_mcp_limits);
     defer desired.deinit();
