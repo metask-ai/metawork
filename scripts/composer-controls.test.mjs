@@ -5356,7 +5356,7 @@ test("Global search distinguishes a pending work page and exposes bounded contin
   view.unmount();
 });
 
-test("Model picker previews declared capabilities without selecting or inventing metrics", async () => {
+test("Model picker details show only the name and Host-declared inputs without selecting", async () => {
   const choices = [];
   const metadata = emptyModelMetadata();
   metadata.capabilities.imageInput = true;
@@ -5396,10 +5396,15 @@ test("Model picker previews declared capabilities without selecting or inventing
     name: "Model details",
   });
   await within(detail).findByRole("heading", { name: "Beta" });
-  assert.ok(within(detail).getByText("Images"));
+  assert.deepEqual(
+    [...detail.querySelectorAll(".model-picker-capabilities span")].map(
+      (chip) => chip.textContent,
+    ),
+    ["Text", "Images"],
+  );
   assert.equal(within(detail).queryByText("128,000 tokens"), null);
-  assert.equal(within(detail).queryByText("Video"), null);
-  assert.equal(within(detail).getAllByText("No data").length, 3);
+  // Nothing beyond the Host name and declared inputs: no tags, blurbs or metrics.
+  assert.equal(detail.textContent, "Back to modelsBetaCapabilitiesTextImages");
   assert.deepEqual(choices, []);
   await user.click(screen.getByRole("button", { name: "Back to models" }));
   await user.click(screen.getByRole("option", { name: "Beta", exact: true }));

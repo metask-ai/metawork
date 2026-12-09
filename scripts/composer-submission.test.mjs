@@ -1759,21 +1759,17 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   const customOption = await screen.findByRole("option", {
     name: /gpt-5.6-sol/,
   });
-  assert.equal(
-    customOption.querySelector(".model-picker-name")?.textContent,
-    "gpt-5.6-sol",
-  );
+  assert.equal(customOption.textContent, "gpt-5.6-sol");
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customOption.closest('[role="group"]'), customGroup);
   assert.equal(customGroup.querySelector("small"), null);
+  // Rows carry only the Host name, in Host catalog order.
   assert.deepEqual(
-    screen
-      .getAllByRole("option")
-      .map((option) => option.querySelector(".model-picker-name").textContent),
+    screen.getAllByRole("option").map((option) => option.textContent),
     [
+      "minimax-m3",
       "glm-5.3-flash",
       "DeepSeek-V4.1-Flash-1017",
-      "minimax-m3",
       "kimi-k3.1-pro",
       "gpt-5.6-sol",
     ],
@@ -1893,13 +1889,11 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   assert.ok(await screen.findByRole("option", { name: /minimax-m3/ }));
   assert.ok(screen.getByRole("option", { name: /glm-5.3-flash/ }));
   assert.deepEqual(
-    screen
-      .getAllByRole("option")
-      .map((option) => option.querySelector(".model-picker-name").textContent),
+    screen.getAllByRole("option").map((option) => option.textContent),
     [
+      "minimax-m3",
       "glm-5.3-flash",
       "DeepSeek-V4.1-Flash-1017",
-      "minimax-m3",
       "kimi-k3.1-pro",
       "gpt-5.6-sol",
     ],

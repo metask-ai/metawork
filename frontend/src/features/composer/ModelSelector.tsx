@@ -3,7 +3,6 @@ import type { ModelMetadata } from "../../bridge/contracts.ts";
 import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
-import { modelPresentation } from "./model-presentation.ts";
 import { useI18n } from "../../i18n/context.ts";
 
 export type ModelSelectorOption = {
@@ -50,11 +49,6 @@ export function ModelSelector({
     viewport.addEventListener("change", update);
     return () => viewport.removeEventListener("change", update);
   }, []);
-  const displayOptions = [...options].sort(
-    (a, b) =>
-      Number(a.group === "custom") - Number(b.group === "custom") ||
-      (modelPresentation(a)?.rank ?? 3) - (modelPresentation(b)?.rank ?? 3),
-  );
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [detailsActive, setDetailsActive] = useState(false);
   const selected = options.find((model) => model.selectionId === selectedId);
@@ -152,10 +146,10 @@ export function ModelSelector({
                   <p className="model-picker-context">{contextTitle}</p>
                 )}
                 <Select.List className="model-picker-list">
-                  {displayOptions.map((model, index) => (
+                  {options.map((model, index) => (
                     <Select.Group key={model.selectionId}>
                       {model.group === "custom" &&
-                        displayOptions[index - 1]?.group !== "custom" && (
+                        options[index - 1]?.group !== "custom" && (
                           <Select.GroupLabel className="model-picker-group">
                             {t("settings.custom_models")}
                           </Select.GroupLabel>
@@ -179,36 +173,14 @@ export function ModelSelector({
                         }}
                         onFocus={() => setPreviewId(model.selectionId)}
                       >
-                        <span className="model-picker-row-copy">
-                          <Select.ItemText
-                            className="model-picker-name"
-                            title={model.menuLabel || model.displayName}
-                          >
-                            {model.menuLabel ||
-                              model.displayName ||
-                              model.selectionId}
-                          </Select.ItemText>
-                          {modelPresentation(model) && (
-                            <span
-                              className="model-picker-tag"
-                              data-tone={modelPresentation(model)!.tone}
-                            >
-                              {t(modelPresentation(model)!.label)}
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          className="model-picker-metric"
-                          aria-label={`${t("model_picker.load")}: ${t("model_picker.no_data")}`}
+                        <Select.ItemText
+                          className="model-picker-name"
+                          title={model.menuLabel || model.displayName}
                         >
-                          —
-                        </span>
-                        <span
-                          className="model-picker-metric"
-                          aria-label={`${t("model_picker.ratio")}: ${t("model_picker.no_data")}`}
-                        >
-                          —
-                        </span>
+                          {model.menuLabel ||
+                            model.displayName ||
+                            model.selectionId}
+                        </Select.ItemText>
                       </Select.Item>
                     </Select.Group>
                   ))}
@@ -234,7 +206,11 @@ export function ModelSelector({
                     {t("model_picker.back")}
                   </button>
                   <div className="model-picker-detail-title">
-                    <h3 title={preview.displayName}>{preview.displayName}</h3>
+                    <h3 title={preview.menuLabel || preview.displayName}>
+                      {preview.menuLabel ||
+                        preview.displayName ||
+                        preview.selectionId}
+                    </h3>
                     <button
                       type="button"
                       className="model-picker-close"
@@ -244,25 +220,6 @@ export function ModelSelector({
                       <Icon name="close" />
                     </button>
                   </div>
-                  {modelPresentation(preview) && (
-                    <span
-                      className="model-picker-tag model-picker-detail-recommendation"
-                      data-tone={modelPresentation(preview)!.tone}
-                    >
-                      {t(modelPresentation(preview)!.label)}
-                    </span>
-                  )}
-                  <p className="model-picker-description">
-                    {modelPresentation(preview)
-                      ? t(modelPresentation(preview)!.description)
-                      : t("model_picker.no_description")}
-                  </p>
-                  <dl className="model-picker-facts model-picker-load-stat">
-                    <div>
-                      <dt>{t("model_picker.current_load")}</dt>
-                      <dd>{t("model_picker.no_data")}</dd>
-                    </div>
-                  </dl>
                   <section className="model-picker-detail-section">
                     <h4>{t("model_picker.inputs")}</h4>
                     <div className="model-picker-capabilities">
@@ -275,19 +232,6 @@ export function ModelSelector({
                       )}
                     </div>
                   </section>
-                  <dl className="model-picker-facts">
-                    <div>
-                      <dt>{t("model_picker.score")}</dt>
-                      <dd>{t("model_picker.no_data")}</dd>
-                    </div>
-                    <div>
-                      <dt>{t("model_picker.ratio")}</dt>
-                      <dd>{t("model_picker.no_data")}</dd>
-                    </div>
-                  </dl>
-                  <p className="model-picker-detail-note">
-                    {t("model_picker.data_note")}
-                  </p>
                 </aside>
               )}
             </div>

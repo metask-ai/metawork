@@ -1,101 +1,14 @@
 export const enUS = {
-  "model_picker.guide.glm_5_3.label": "Recommended",
-  "model_picker.guide.glm_5_3.description":
-    "Suggested use: recommended. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.glm_5_3_flash.label": "Everyday",
-  "model_picker.guide.glm_5_3_flash.description":
-    "Suggested use: everyday. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.deepseek_v4_1_flash_1017.label": "Budget choice",
-  "model_picker.guide.deepseek_v4_1_flash_1017.description":
-    "Suggested use: budget choice. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.claude_fable_5_1.label": "Deep analysis",
-  "model_picker.guide.claude_fable_5_1.description":
-    "Suggested use: deep analysis. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.claude_opus_5_5.label": "Complex tasks",
-  "model_picker.guide.claude_opus_5_5.description":
-    "Suggested use: complex tasks. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.claude_sonnet_5.label": "Office work",
-  "model_picker.guide.claude_sonnet_5.description":
-    "Suggested use: office work. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.doubao_seed_2_1_pro_260628.label": "Video understanding",
-  "model_picker.guide.doubao_seed_2_1_pro_260628.description":
-    "Suggested use: video understanding. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.doubao_seed_2_1_pro_260915.label": "Video understanding",
-  "model_picker.guide.doubao_seed_2_1_pro_260915.description":
-    "Suggested use: video understanding. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gemini_3_8_flash.label": "Organize materials",
-  "model_picker.guide.gemini_3_8_flash.description":
-    "Suggested use: organize materials. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gemini_4_argon.label": "Deep reasoning",
-  "model_picker.guide.gemini_4_argon.description":
-    "Suggested use: deep reasoning. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gemini_4_carbon.label": "Research",
-  "model_picker.guide.gemini_4_carbon.description":
-    "Suggested use: research. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gemini_4_hydrogen.label": "Everyday assistant",
-  "model_picker.guide.gemini_4_hydrogen.description":
-    "Suggested use: everyday assistant. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gemini_4_neon.label": "Coding",
-  "model_picker.guide.gemini_4_neon.description":
-    "Suggested use: coding. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gpt_6_1_sol.label": "Coding",
-  "model_picker.guide.gpt_6_1_sol.description":
-    "Suggested use: coding. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gpt_6_2_astra.label": "Deep reasoning",
-  "model_picker.guide.gpt_6_2_astra.description":
-    "Suggested use: deep reasoning. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.gpt_6_2_sol.label": "Coding",
-  "model_picker.guide.gpt_6_2_sol.description":
-    "Suggested use: coding. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.hy4_flash.label": "Everyday assistant",
-  "model_picker.guide.hy4_flash.description":
-    "Suggested use: everyday assistant. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.hy4.label": "Chinese and images",
-  "model_picker.guide.hy4.description":
-    "Suggested use: chinese and images. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.mimo_v2_6_flash.label": "Image and text",
-  "model_picker.guide.mimo_v2_6_flash.description":
-    "Suggested use: image and text. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.mimo_v2_6_pro.label": "Code analysis",
-  "model_picker.guide.mimo_v2_6_pro.description":
-    "Suggested use: code analysis. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.qwen3_8_flash.label": "Documents",
-  "model_picker.guide.qwen3_8_flash.description":
-    "Suggested use: documents. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.qwen3_8_max.label": "Plan analysis",
-  "model_picker.guide.qwen3_8_max.description":
-    "Suggested use: plan analysis. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.qwen3_8_omni_flash.label": "Image and text",
-  "model_picker.guide.qwen3_8_omni_flash.description":
-    "Suggested use: image and text. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.qwen4_max.label": "Complex plans",
-  "model_picker.guide.qwen4_max.description":
-    "Suggested use: complex plans. Available capabilities depend on the current model configuration.",
-  "model_picker.guide.kimi_k3_1_pro.label": "Long documents",
-  "model_picker.guide.kimi_k3_1_pro.description":
-    "Suggested use: long documents. Available capabilities depend on the current model configuration.",
   "model_picker.close": "Close model menu",
-  "model_picker.no_description": "No model description available.",
   "model_picker.back": "Back to models",
-  "model_picker.load": "Load",
-  "model_picker.ratio": "Multiplier",
-  "model_picker.no_data": "No data",
   "model_picker.unknown": "Not provided",
-  "model_picker.reasoning": "Reasoning",
   "model_picker.details": "Model details",
-  "model_picker.official": "Metask models",
   "model_picker.inputs": "Capabilities",
   "model_picker.text": "Text",
   "model_picker.image": "Images",
   "model_picker.audio": "Audio",
   "model_picker.video": "Video",
   "model_picker.pdf": "PDF",
-  "model_picker.input_limit": "Input limit",
-  "model_picker.output_limit": "Output limit",
-  "model_picker.current_load": "Current load",
-  "model_picker.score": "AA score",
-  "model_picker.data_note":
-    "Load, score and usage multiplier data are not available.",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":
