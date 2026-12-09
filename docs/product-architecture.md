@@ -396,11 +396,13 @@ MCP apply、catalog refresh、durable OAuth mutation 与运行时 reauthorizatio
 
 Product MCP 的自动刷新共享单一作业并合并重复请求；极短 TTL 受最小网络间隔约束，持续失败有有界退避和暂停，普通 Task 输入不能重置预算或跳过退避。显式刷新或新配置可以恢复尝试；队列、timer/wake 与网络失败分别保留可诊断事实。查询只观察当前 freshness，不登记网络或恢复工作；正常推进由 Host timer、控制入口和 completion 承担。
 
-AgentCore 在一次 MCP exchange 得到 `MCP_EXCHANGE_FATAL` 后永久退休该客户端，只有之后的目录刷新才会为该服务打开替代连接。Agent connector 在 `actual` 连接上返回 FATAL 时向该成员的 transport 报告一次连接丢失（执行进程经执行链路回调 `mcp_connection_lost` 交给窗口进程），Application 把它记为该成员的连接观测，Product MCP 只接受当前 Runtime 仍以同一来源加载的成员：
+AgentCore 在一次 MCP exchange 得到 `MCP_EXCHANGE_FATAL` 后永久退休该客户端，只有之后的目录刷新才会为该服务打开替代连接。Agent connector 在 `actual` 连接上返回 FATAL 时向该成员的 transport 报告一次连接丢失（执行进程经执行链路回调 `mcp_connection_lost` 交给窗口进程），Application 把它记为该成员的连接观测；transport 自己持有这份观测，直到 transport 释放，所以替换、结果未知的 apply 或先于 Agent 停止的 Host 都不会让报告落空。Product MCP 只接受当前 Runtime 仍以同一来源加载、且用户仍以同一来源启用的成员：
 
-- 该服务显示为 `disconnected`，`connectionRecovery` 为 `reconnecting` 或 `stopped`，直到之后的刷新证明它已恢复，或该成员离开 Runtime（停用、删除、编辑导致来源变化）；
+- 该服务显示为 `disconnected`，`connectionRecovery` 为 `reconnecting` 或 `stopped`，直到之后的刷新证明它已恢复，或该成员不再可恢复（停用、删除、编辑导致来源变化，或离开 Runtime）；在证明恢复之前，同一成员的后续报告都属于这次丢失，不重新计数；
 - 恢复使用普通目录刷新（重连全部服务），不使 Admission 失效、不替换任何 Task 的 Selection：恢复后新 Task 拿到的工具集合不变，既有 Task 不调用 `update_selection`、保留会话授权；
-- 只有在丢失之后才开始的刷新（其 request generation 不小于记录的 proof generation）能证明恢复：服务 ready 就清除记录；仍不可达则按 5 s、30 s、2 min、5 min 再试，共 5 次后停止自动重连，由用户的显式刷新重新开始；整个目录刷新暂停时不自动重连；
+- 任何在丢失之后才开始打开连接的刷新（其 request generation 不小于记录的 generation），只要显示该服务 ready 且目录新鲜，就清除记录，不论是谁发起的、记录正在等待、退避还是已停止；
+- 每次重连尝试是记录所依托的一次刷新：自己排的，或已在路上、且在丢失之后才开始的那次；只有这次刷新结束时服务仍未 ready 才计一次尝试，目录为自身原因（如 TTL）做的刷新不消耗次数。失败后按 5 s、30 s、2 min、5 min 再试，共 5 次后停止自动重连，由用户的显式刷新重新开始；
+- 整个目录刷新暂停时不自动重连，显示为 `stopped`，记录保留已有次数；刷新或 apply 解除暂停后自动重连继续；
 - 已准入的 Run 保留它在准入时取得的环境，用不了被退休的连接；丢失期间准入的 Run 同样如此，恢复后的下一轮 Run 才用上新连接；
 - STDIO 进程崩溃时进程观测与连接丢失来自同一次故障：进程观测从不触发刷新，Application 先交付进程事实再交付连接丢失，状态以 `disconnected` 为准，说明使用进程观测给出的原因；
 - 连接丢失只保存在内存中，不持久化，也不作为执行链路断开的恢复依据。
