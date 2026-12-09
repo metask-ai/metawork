@@ -504,6 +504,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchHostQuery, searchOpen, searchQuery]);
 
+  const [skillsDirectory, setSkillsDirectory] = useState("");
   const [skillsQuery, setSkillsQuery] = useState("");
   const cancelMcpInstallation = useEventCallback(
     (id: string, revision: string) =>
@@ -2033,6 +2034,13 @@ export default function App() {
         composerWorkspace?.authorization === "available"),
     composerWorkspace,
   );
+  const skillDirectories = snapshot.workspaces.filter(
+    (workspace) =>
+      workspace.kind === "manual" && workspace.authorization === "available",
+  );
+  const managementWorkspace = skillDirectories.find(
+    (workspace) => workspace.id === skillsDirectory,
+  );
   const managementSkills = useSkillScope(
     client,
     "management",
@@ -2040,7 +2048,7 @@ export default function App() {
     snapshot.securityEpoch,
     snapshot.capabilities.managementSkillVersion,
     canReadSkills && route === "skills",
-    undefined,
+    managementWorkspace,
   );
   const skillCatalog = composerSkills.catalog;
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
@@ -4584,7 +4592,12 @@ export default function App() {
     setSkillRefreshRequest({ busy: true, error: null });
     let failure: string | null = null;
     try {
-      const result = await client.refreshSkillCatalog();
+      const result = managementWorkspace
+        ? await client.refreshWorkspaceSkillCatalog(
+            managementWorkspace.id,
+            managementWorkspace.epoch,
+          )
+        : await client.refreshSkillCatalog();
       if (!result.accepted) failure = t("skills.catalog_refresh_failed");
       await refreshCommittedView();
     } catch {
@@ -4613,7 +4626,13 @@ export default function App() {
     expectedSelectionRevision: string,
   ): Promise<SkillEnablementResult> {
     const result = await client.setSkillEnabled(
-      { scope: "personal" },
+      managementWorkspace
+        ? {
+            scope: "project",
+            workspaceId: managementWorkspace.id,
+            expectedWorkspaceEpoch: managementWorkspace.epoch,
+          }
+        : { scope: "personal" },
       skillPolicyKey,
       state,
       expectedCatalogRevision,
@@ -6859,9 +6878,32 @@ export default function App() {
             pluginNavigation={
               <PluginNavigation active="skills" onChange={openWorkbenchPage} />
             }
+            key={
+              managementWorkspace
+                ? [managementWorkspace.id, managementWorkspace.epoch].join("/")
+                : "personal"
+            }
             scope={managementSkills.target ?? { kind: "personal" }}
-            scopeLabel={t("skills.scope.personal")}
-            scopeSelector={skillReadFailure(managementSkills)}
+            scopeLabel={
+              managementWorkspace?.displayName ?? t("skills.scope.personal")
+            }
+            scopeSelector={
+              <>
+                {skillReadFailure(managementSkills)}
+                <select
+                  aria-label={t("skills.scope_label")}
+                  value={managementWorkspace?.id ?? ""}
+                  onChange={(event) => setSkillsDirectory(event.target.value)}
+                >
+                  <option value="">{t("skills.scope.personal")}</option>
+                  {skillDirectories.map((directory) => (
+                    <option key={directory.id} value={directory.id}>
+                      {directory.canonicalRoot || directory.displayName}
+                    </option>
+                  ))}
+                </select>
+              </>
+            }
             management={
               managementSkills.view?.management ?? {
                 ...snapshot.skillManagement,
@@ -6879,35 +6921,44 @@ export default function App() {
             }}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setScopedSkillEnabled}
-            onUseSkill={(asset) => {
-              if (bridgeUnavailable) return false;
-              const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
-              const candidate = resolveSlashCandidates({
-                input: {
-                  query: asset.invocationName,
-                  tail: composerDraftText(draft),
-                  explicitSkill: true,
-                },
-                commands: [],
-                catalog: managementSkills.catalog,
-                skillsOnly: true,
-              }).find(
-                (item) =>
-                  item.kind === "skill" &&
-                  item.skillPolicyKey === asset.skillPolicyKey,
-              );
-              if (
-                !candidate ||
-                candidate.kind !== "skill" ||
-                !candidate.enabled
-              )
-                return false;
-              const next = draftWithSkillCandidate(draft, candidate);
-              if (!composerDraftWithinLimits(next)) return false;
-              newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
-              openNewTaskDraft(null);
-              return true;
-            }}
+            // The draft it fills has no directory, so only the personal
+            // catalog can vouch for the skill being usable there.
+            onUseSkill={
+              managementWorkspace
+                ? undefined
+                : (asset) => {
+                    if (bridgeUnavailable) return "connection_unavailable";
+                    const draft = newTaskDrafts.getDraft(
+                      unscopedNewTaskDraftId,
+                    );
+                    const candidate = resolveSlashCandidates({
+                      input: {
+                        query: asset.invocationName,
+                        tail: composerDraftText(draft),
+                        explicitSkill: true,
+                      },
+                      commands: [],
+                      catalog: managementSkills.catalog,
+                      skillsOnly: true,
+                    }).find(
+                      (item) =>
+                        item.kind === "skill" &&
+                        item.skillPolicyKey === asset.skillPolicyKey,
+                    );
+                    if (
+                      !candidate ||
+                      candidate.kind !== "skill" ||
+                      !candidate.enabled
+                    )
+                      return "skill_unavailable";
+                    const next = draftWithSkillCandidate(draft, candidate);
+                    if (!composerDraftWithinLimits(next))
+                      return "draft_too_large";
+                    newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+                    openNewTaskDraft(null);
+                    return "opened";
+                  }
+            }
             onChooseImport={(kind, target) =>
               client.chooseSkillImport(kind, target)
             }

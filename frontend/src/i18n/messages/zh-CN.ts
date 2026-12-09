@@ -873,8 +873,11 @@ export const zhCN: Record<MessageId, string> = {
   "skills.installed": "\u5df2\u5b89\u88c5",
   "skills.remove": "\u79fb\u9664\u6280\u80fd",
   "skills.use_in_chat": "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528",
-  "skills.use_unavailable":
-    "\u6682\u65f6\u65e0\u6cd5\u4f7f\u7528\u8fd9\u4e2a\u6280\u80fd\uff0c\u8bf7\u5237\u65b0\u76ee\u5f55\u540e\u91cd\u8bd5\u3002",
+  "skills.use_failed.skill_unavailable":
+    "暂时无法使用这个技能，请刷新目录后重试。",
+  "skills.use_failed.draft_too_large":
+    "新对话草稿过长，无法再带入这个技能。请缩短草稿后重试。",
+  "skills.use_failed.connection_unavailable": "当前未连接，请稍后重试。",
   "skills.install": "安装",
   "skills.reimport": "重新导入",
   "skills.export": "导出",

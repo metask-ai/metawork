@@ -996,8 +996,12 @@ export const enUS = {
   "skills.installed": "Installed",
   "skills.remove": "Remove skill",
   "skills.use_in_chat": "Use in chat",
-  "skills.use_unavailable":
+  "skills.use_failed.skill_unavailable":
     "This skill is not available yet. Refresh the catalog and try again.",
+  "skills.use_failed.draft_too_large":
+    "The new conversation draft is too long to add this skill. Shorten the draft and try again.",
+  "skills.use_failed.connection_unavailable":
+    "MetaWork is not connected right now. Try again in a moment.",
   "skills.install": "Install",
   "skills.reimport": "Reimport",
   "skills.export": "Export",

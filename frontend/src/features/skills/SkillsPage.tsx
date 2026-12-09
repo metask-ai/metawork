@@ -27,6 +27,8 @@ import { useI18n } from "../../i18n/context.ts";
 
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
+export type SkillUseResult =
+  "opened" | "skill_unavailable" | "draft_too_large" | "connection_unavailable";
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
 
 function ImportChoices({ onChoose }: { onChoose: (kind: ImportKind) => void }) {
@@ -302,7 +304,7 @@ export function SkillsPage({
   onRetry: (installId: string) => Promise<SkillMutationResult>;
   onExport: (installId: string) => Promise<SkillExportResult>;
   onDetail: (installId: string) => Promise<SkillDetailResult>;
-  onUseSkill?: (asset: Asset) => boolean;
+  onUseSkill?: (asset: Asset) => SkillUseResult;
 }) {
   const { t } = useI18n();
   const title = useRef<HTMLHeadingElement>(null);
@@ -1193,19 +1195,11 @@ export function SkillsPage({
                       <Button
                         variant="primary"
                         size="sm"
-                        disabled={
-                          busy ||
-                          disabled ||
-                          !selected.enabled ||
-                          !catalog.skills.some(
-                            (skill) =>
-                              skill.enabled &&
-                              skill.skillPolicyKey === selected.skillPolicyKey,
-                          )
-                        }
+                        disabled={busy || disabled || !selected.enabled}
                         onClick={() => {
-                          if (onUseSkill(selected)) closeDialog();
-                          else setError(t("skills.use_unavailable"));
+                          const result = onUseSkill(selected);
+                          if (result === "opened") closeDialog();
+                          else setError(t(`skills.use_failed.${result}`));
                         }}
                       >
                         {t("skills.use_in_chat")}

@@ -426,6 +426,39 @@ test("A late enablement failure stays with the Skill that initiated it", async (
   assert.match(reopened.getByRole("alert").textContent, /“docx”/);
 });
 
+test("Using a skill that the catalog cannot offer explains why and keeps the draft", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+    snapshot.skillCatalog = {
+      availability: "ready",
+      revision: "personal",
+      selectionRevision: "1",
+      redacted: false,
+      issues: [],
+      skills: [],
+    };
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /docx.*documents/ }));
+  const detail = await screen.findByRole("dialog", { name: "docx" });
+  await user.click(within(detail).getByRole("button", { name: "Use in chat" }));
+  assert.match(
+    (await within(detail).findByRole("alert")).textContent,
+    /This skill is not available yet/,
+  );
+  assert.ok(screen.getByRole("dialog", { name: "docx" }));
+  assert.equal(
+    screen.queryByRole("button", { name: "Remove selected Skill" }),
+    null,
+  );
+});
+
 test("Using a skill opens an unsent new draft with the selected skill", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
@@ -598,7 +631,7 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   );
 });
 
-test("Management shows personal skills without a scope switch and uses personal policies", async (ctx) => {
+test("Management switches between personal and directory policies using the displayed revisions", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
@@ -612,7 +645,54 @@ test("Management shows personal skills without a scope switch and uses personal 
   );
   await fixture(ctx, (snapshot) => {
     snapshot.workspaces[1].skillCatalog.revision = "project-revision";
-    snapshot.workspaces[1].canonicalRoot = "/Demo/projects/b";
+    snapshot.skillManagement.assets = [
+      builtin,
+      {
+        ...builtin,
+        displayName: "Project Skill",
+        scope: { kind: "project", workspaceId: "99" },
+      },
+    ];
+  });
+  const selector = await screen.findByRole("combobox", { name: "Skill scope" });
+  await screen.findByRole("button", { name: /docx/ });
+  fireEvent.change(selector, { target: { value: "99" } });
+  fireEvent.click(screen.getByRole("button", { name: "System", exact: true }));
+  const projectSkill = await screen.findByRole("button", {
+    name: /Project Skill/,
+  });
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  fireEvent.click(projectSkill);
+  const detail = within(
+    await screen.findByRole("dialog", { name: "Project Skill" }),
+  );
+  assert.equal(detail.queryByRole("button", { name: "Use in chat" }), null);
+  fireEvent.click(detail.getByRole("button", { name: "Disable" }));
+  await waitFor(() =>
+    assert.deepEqual(change.mock.calls[0].arguments, [
+      { scope: "project", workspaceId: "99", expectedWorkspaceEpoch: "8" },
+      builtin.skillPolicyKey,
+      "disabled",
+      "project-revision",
+      builtin.selectionRevision,
+    ]),
+  );
+});
+
+test("Personal management keeps enablement in the detail menu and uses personal policies", async (ctx) => {
+  const builtin = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  const change = ctx.mock.method(
+    BridgeClient.prototype,
+    "setSkillEnabled",
+    async () => ({ applied: true, selectionRevision: "4", reason: null }),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.workspaces[1].skillCatalog.revision = "project-revision";
     snapshot.skillManagement.assets = [
       builtin,
       {
@@ -623,8 +703,7 @@ test("Management shows personal skills without a scope switch and uses personal 
     ];
   });
   const personalSkill = await screen.findByRole("button", { name: /docx/ });
-  assert.equal(screen.queryByRole("combobox", { name: "Skill scope" }), null);
-  assert.equal(screen.queryByText("Personal skills"), null);
+  assert.equal(screen.getByRole("combobox", { name: "Skill scope" }).value, "");
   assert.equal(screen.queryByRole("button", { name: /Project Skill/ }), null);
   fireEvent.click(personalSkill);
   const detail = within(await screen.findByRole("dialog", { name: /docx/ }));
