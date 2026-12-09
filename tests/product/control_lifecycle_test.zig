@@ -4638,6 +4638,183 @@ test "a saved-session Task switches model by closing its Session and reopening t
     try std.testing.expect(fake_core.saved_sessions[0].held);
 }
 
+test "deleting a saved-session Task deletes its saved session after commit across live, offline, automatic, legacy, and failed-commit paths" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    try tmp.dir.createDirPath(std.testing.io, "auto");
+    const work_dir = try std.fs.path.join(std.testing.allocator, &.{ home, "work" });
+    defer std.testing.allocator.free(work_dir);
+    const auto_dir = try std.fs.path.join(std.testing.allocator, &.{ home, "auto" });
+    defer std.testing.allocator.free(auto_dir);
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, auto_dir);
+    defer automatic_root.deinit();
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    var persistence = TaskPersistenceProbe{ .storage = storage };
+
+    // 1. Live saved-session Task, never-run saved-session Task, automatic-workspace saved-session Task,
+    //    and a second live saved-session Task kept for restart/offline deletion + failed commit check.
+    var kept_offline_id: u64 = 0;
+    {
+        var configuration = productControlConfiguration();
+        configuration.new_task_conversation = .saved_session;
+        configuration.directories.canonical_user_home = home;
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.task_persistence = persistence.capability();
+        configuration.checkpoint_store = .{ .file_store = &store };
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 4 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(
+            std.testing.allocator,
+            std.testing.io,
+            runtime.runtimePort(),
+            .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 4, .max_runs_per_task = 2 },
+            configuration,
+        );
+        defer control.deinit();
+        try installControlExecution(&control);
+
+        var input = productControlTaskInput();
+        input.workspace_root = work_dir;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+
+        const live_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, live_id, .{ .text = "live saved task" });
+        try waitCheckpointRecord(&control, &persistence);
+
+        const never_run_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+
+        const auto_id = try control.createTaskForWorkspace(
+            .automatic,
+            null,
+            try product_control.TestSupport.fixtureModelSelection(&control),
+            null,
+            null,
+            .{ .interactive = .manual },
+        );
+        _ = try runPreparedTask(&control, auto_id, .{ .text = "automatic workspace saved task" });
+        try waitCheckpointRecord(&control, &persistence);
+
+        kept_offline_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, kept_offline_id, .{ .text = "offline saved task" });
+        try waitCheckpointRecord(&control, &persistence);
+
+        try waitSetTaskArchived(&control, live_id);
+        try control.deleteTask(live_id);
+        try waitTaskDeleted(&control, live_id);
+
+        try waitSetTaskArchived(&control, never_run_id);
+        try control.deleteTask(never_run_id);
+        try waitTaskDeleted(&control, never_run_id);
+
+        try waitSetTaskArchived(&control, auto_id);
+        try control.deleteTask(auto_id);
+        try waitTaskDeleted(&control, auto_id);
+
+        fake_core.lock();
+        try std.testing.expectEqual(@as(usize, 3), fake_core.saved_session_deletes);
+        try std.testing.expectEqual(@as(usize, 2), fake_core.saved_session_deleted_count);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_delete_while_held);
+        fake_core.unlock();
+    }
+
+    // 2. Restart: offline saved-session Task fails commit first (saved session preserved), then deletes cleanly.
+    const left = try std.testing.allocator.dupe(u8, storage[0..persistence.len]);
+    defer std.testing.allocator.free(left);
+    fake_core.restartProcess();
+    {
+        var configuration = productControlConfiguration();
+        configuration.new_task_conversation = .saved_session;
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = persistence.capabilityRestored(left);
+        configuration.checkpoint_store = .{ .file_store = &store };
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(
+            std.testing.allocator,
+            std.testing.io,
+            runtime.runtimePort(),
+            .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2, .max_runs_per_task = 2 },
+            configuration,
+        );
+        defer control.deinit();
+        try installControlExecution(&control);
+        const restored_task = control.testTaskConst(kept_offline_id).?;
+        try std.testing.expect(!restored_task.runtime.hasAttachedSession());
+        try std.testing.expect(restored_task.durable.saved_session_id != null);
+
+        try waitSetTaskArchived(&control, kept_offline_id);
+        persistence.result = .failed;
+        try std.testing.expectError(error.TaskPersistenceFailed, control.deleteTask(kept_offline_id));
+        try std.testing.expect(control.testTaskConst(kept_offline_id) != null);
+        fake_core.lock();
+        try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_deletes);
+        fake_core.unlock();
+
+        persistence.result = .committed;
+        try control.deleteTask(kept_offline_id);
+        try waitTaskDeleted(&control, kept_offline_id);
+        fake_core.lock();
+        try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_deletes);
+        try std.testing.expectEqual(@as(usize, 1), fake_core.saved_session_deleted_count);
+        fake_core.unlock();
+    }
+
+    // 3. Legacy checkpoint Task deletion does not invoke saved-session deletion.
+    fake_core.reset();
+    {
+        var legacy_persistence = TaskPersistenceProbe{ .storage = storage };
+        var configuration = productControlConfiguration();
+        configuration.new_task_conversation = .checkpoint;
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = legacy_persistence.capability();
+        configuration.checkpoint_store = .{ .file_store = &store };
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(
+            std.testing.allocator,
+            std.testing.io,
+            runtime.runtimePort(),
+            .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 },
+            configuration,
+        );
+        defer control.deinit();
+        try installControlExecution(&control);
+        var input = productControlTaskInput();
+        input.workspace_root = work_dir;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+        const legacy_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, legacy_id, .{ .text = "legacy checkpoint task" });
+        try waitCheckpointRecord(&control, &legacy_persistence);
+        try std.testing.expect(control.testTaskConst(legacy_id).?.durable.saved_session_id == null);
+
+        try waitSetTaskArchived(&control, legacy_id);
+        try control.deleteTask(legacy_id);
+        try waitTaskDeleted(&control, legacy_id);
+
+        fake_core.lock();
+        try std.testing.expectEqual(@as(usize, 0), fake_core.saved_session_deletes);
+        fake_core.unlock();
+    }
+}
+
 test "Run checkpoint commits immutable blob before durable descriptor" {
     fake_core.reset();
     const runtime = try createTestComposition(.{

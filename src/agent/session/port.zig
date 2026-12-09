@@ -589,6 +589,7 @@ pub const RuntimePort = struct {
         /// Releases what `SessionPort.captureRestoreInputs` handed out. The
         /// value is consumed; the caller must not release its parts itself.
         release_restore_inputs: *const fn (?*anyopaque, *SessionRestoreInputs) Error!void,
+        delete_saved_session: *const fn (?*anyopaque, []const u8, surface.SavedSessionId) Allocating!void,
     };
 
     /// A Runtime with nothing in it: no events, nothing pending. Every other
@@ -730,6 +731,11 @@ pub const RuntimePort = struct {
                 @panic("Agent call on a Runtime port that has no Agent");
             }
         }.call,
+        .delete_saved_session = struct {
+            fn call(_: ?*anyopaque, _: []const u8, _: surface.SavedSessionId) Allocating!void {
+                return error.DependencyUnreachable;
+            }
+        }.call,
     };
 
     pub fn createSessionRoute(self: RuntimePort, options: surface.SessionOpenOptions) Allocating!SessionRoute {
@@ -853,5 +859,13 @@ pub const RuntimePort = struct {
 
     pub fn releaseRestoreInputs(self: RuntimePort, inputs: *SessionRestoreInputs) Error!void {
         return self.vtable.release_restore_inputs(self.context, inputs);
+    }
+
+    pub fn deleteSavedSession(
+        self: RuntimePort,
+        workspace_root: []const u8,
+        id: surface.SavedSessionId,
+    ) Allocating!void {
+        return self.vtable.delete_saved_session(self.context, workspace_root, id);
     }
 };

@@ -3,6 +3,7 @@
 const std = @import("std");
 const multimodal = contract.multimodal;
 const prompt_profile = @import("prompt.zig");
+const saved_session = @import("saved.zig");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const wire = sdk.types;
@@ -123,6 +124,7 @@ pub const Runtime = struct {
     active_catalog_calls: usize = 0,
     active_catalog_leases: usize = 0,
     active_restore_calls: usize = 0,
+    active_transcript_calls: usize = 0,
     mcp_operation: mcp_runtime.OperationState = .{},
     mcp_registry_generation: ?u64,
     mcp_owner_id: u64,
@@ -1515,7 +1517,7 @@ pub const Runtime = struct {
         self.last_shutdown_error = null;
         self.shutting_down.store(true, .release);
         while (self.active_catalog_calls != 0 or self.mcp_operation.busy() or
-            self.active_restore_calls != 0)
+            self.active_restore_calls != 0 or self.active_transcript_calls != 0)
             self.shutdown_condition.waitUncancelable(
                 self.io,
                 &self.sessions_mutex,
@@ -1580,6 +1582,39 @@ pub const Runtime = struct {
         self.sessions[session_slot] = null;
         session.deinit();
         self.allocator.destroy(session);
+    }
+
+    pub fn deleteSavedSession(
+        self: *Runtime,
+        workspace_root: []const u8,
+        id: contract.surface.SavedSessionId,
+    ) (Error || std.mem.Allocator.Error)!void {
+        if (!isCanonicalAbsolutePath(workspace_root) or !std.unicode.utf8ValidateSlice(workspace_root))
+            return error.InvalidWorkspace;
+        self.sessions_mutex.lockUncancelable(self.io);
+        if (self.shutting_down.load(.acquire)) {
+            self.sessions_mutex.unlock(self.io);
+            return error.RuntimeShuttingDown;
+        }
+        const raw_runtime = self.runtime orelse {
+            self.sessions_mutex.unlock(self.io);
+            return error.RuntimeShuttingDown;
+        };
+        self.active_transcript_calls += 1;
+        self.sessions_mutex.unlock(self.io);
+        defer {
+            self.sessions_mutex.lockUncancelable(self.io);
+            std.debug.assert(self.active_transcript_calls > 0);
+            self.active_transcript_calls -= 1;
+            if (self.active_transcript_calls == 0 and self.shutting_down.load(.acquire))
+                self.shutdown_condition.broadcast(self.io);
+            self.sessions_mutex.unlock(self.io);
+        }
+        saved_session.delete(self.allocator, self.api, raw_runtime, workspace_root, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SavedSessionStoreUnavailable => return error.SavedSessionStoreUnavailable,
+            error.SavedSessionDeleteFailed => return error.CoreCallFailed,
+        };
     }
 
     /// This Runtime as the Product-facing port. The declarations live in the
@@ -1647,6 +1682,7 @@ pub const Runtime = struct {
         std.debug.assert(self.active_catalog_leases == 0);
         std.debug.assert(!self.mcp_operation.busy());
         std.debug.assert(self.active_restore_calls == 0);
+        std.debug.assert(self.active_transcript_calls == 0);
         for (self.session_reservations) |reserved| std.debug.assert(!reserved);
         for (self.sessions) |entry| {
             if (entry) |session| {

@@ -1204,7 +1204,7 @@ pub const ExecutorCancellation = struct {
 pub const DeletionEffects = struct {
     context: *anyopaque,
     release_session_fn: *const fn (*anyopaque, u64) SessionReleaseOutcome,
-    commit_without_task_fn: *const fn (*anyopaque, u64) error{TaskBusy}!DurableCommit,
+    commit_without_task_fn: *const fn (*anyopaque, u64, ?agent.SavedSessionId) error{TaskBusy}!DurableCommit,
     resources_quiescent_fn: ?*const fn (*anyopaque, u64, u64) bool = null,
     task_deleted_fn: ?*const fn (*anyopaque, u64) void = null,
     delete_checkpoint_task_fn: *const fn (*anyopaque, u64) void,
@@ -1216,8 +1216,12 @@ pub const DeletionEffects = struct {
         return self.release_session_fn(self.context, task_id);
     }
 
-    fn commitWithoutTask(self: DeletionEffects, workspace_id: u64) error{TaskBusy}!DurableCommit {
-        return self.commit_without_task_fn(self.context, workspace_id);
+    fn commitWithoutTask(
+        self: DeletionEffects,
+        workspace_id: u64,
+        saved_session_id: ?agent.SavedSessionId,
+    ) error{TaskBusy}!DurableCommit {
+        return self.commit_without_task_fn(self.context, workspace_id, saved_session_id);
     }
 
     fn deleteCheckpointTask(self: DeletionEffects, task_id: u64) void {
@@ -6049,9 +6053,10 @@ pub const Runtime = struct {
                         if (!quiescent(effects.context, task.durable.id, task.durable.workspace_id)) continue;
                     const task_id = task.durable.id;
                     const workspace_id = task.durable.workspace_id;
+                    const saved_session_id = task.durable.saved_session_id;
                     const removed = task;
                     entry.* = null;
-                    const commit = effects.commitWithoutTask(workspace_id) catch {
+                    const commit = effects.commitWithoutTask(workspace_id, saved_session_id) catch {
                         entry.* = removed;
                         continue;
                     };

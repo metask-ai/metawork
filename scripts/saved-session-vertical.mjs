@@ -224,6 +224,17 @@ export async function runSavedSessionVertical({
           ? "after a cold restart the model was given the application's turns and the CLI's"
           : "after a cold restart the model was given both earlier turns",
       );
+      await invoke("metawork.tasks.delete", { taskId });
+      await poll(
+        async () =>
+          !(await snapshot()).tasks.some((task) => task.id === taskId),
+        30_000,
+        "saved session Task deleted",
+      );
+      await assert.rejects(stat(transcript.path), { code: "ENOENT" });
+      evidence.cases.push(
+        "deleting the Task removed its saved session under the dedicated agentcore state_dir",
+      );
     },
   };
 }

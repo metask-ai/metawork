@@ -475,4 +475,13 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             return owned.deinit();
         }
     }.call,
+    .delete_saved_session = struct {
+        fn call(
+            context: ?*anyopaque,
+            workspace_root: []const u8,
+            id: surface.SavedSessionId,
+        ) (surface.Error || std.mem.Allocator.Error)!void {
+            return runtimeOf(context).deleteSavedSession(workspace_root, id);
+        }
+    }.call,
 };

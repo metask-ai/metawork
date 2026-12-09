@@ -9339,6 +9339,7 @@ pub const Runtime = struct {
     fn commitTaskRuntimeWithoutTask(
         context: *anyopaque,
         workspace_id: u64,
+        saved_session_id: ?lifecycle.SavedSessionId,
     ) error{TaskBusy}!task_runtime.DurableCommit {
         const self: *Runtime = @ptrCast(@alignCast(context));
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
@@ -9354,15 +9355,26 @@ pub const Runtime = struct {
             break :outcome .committed;
         };
         switch (outcome) {
-            .committed => if (removed_workspace) |*removed| {
-                std.debug.assert(self.skill.unregisterWorkspace(
-                    workspace_id,
-                    self.skillProjectionBudget(),
-                ));
-                self.workspace.commitAutomaticRemoval(
-                    removed,
-                    self.workspaceStorage(),
-                );
+            .committed => {
+                const workspace_root: ?[]const u8 = if (removed_workspace) |removed|
+                    removed.record.canonical_root
+                else if (self.workspace.facts(workspace_id)) |facts|
+                    facts.canonical_root
+                else
+                    null;
+                if (saved_session_id) |id| if (workspace_root) |root| {
+                    self.agent_runtime.deleteSavedSession(root, id) catch {};
+                };
+                if (removed_workspace) |*removed| {
+                    std.debug.assert(self.skill.unregisterWorkspace(
+                        workspace_id,
+                        self.skillProjectionBudget(),
+                    ));
+                    self.workspace.commitAutomaticRemoval(
+                        removed,
+                        self.workspaceStorage(),
+                    );
+                }
             },
             .failed, .outcome_unknown => {
                 if (removed_workspace) |*removed|

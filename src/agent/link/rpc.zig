@@ -91,6 +91,7 @@ pub const Method = enum(u16) {
     set_instructions = 43,
     run_update_permission_mode = 44,
     saved_session_state = 45,
+    delete_saved_session = 46,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -106,6 +107,7 @@ pub const Method = enum(u16) {
             .probe_mcp,
             .query_skill_catalog,
             .release_skill_catalog,
+            .delete_saved_session,
             => false,
             else => true,
         };
@@ -489,6 +491,7 @@ fn MethodRequest(comptime method: Method) type {
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
+        .delete_saved_session => struct { workspace_root: []const u8, id: surface.SavedSessionId },
     };
 }
 
@@ -535,7 +538,7 @@ fn MethodResponse(comptime method: Method) type {
         .apply_mcp_configuration => surface.McpConfigurationApplyOutcome,
         .capture_restore_inputs => RestoreInputs,
         .query_skill_catalog => SkillAcquisition,
-        .release_skill_catalog, .refresh_skill_catalog => void,
+        .release_skill_catalog, .refresh_skill_catalog, .delete_saved_session => void,
         .skill_policy_matches => bool,
     };
 }

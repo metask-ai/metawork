@@ -507,6 +507,8 @@ pub const FakeSession = struct {
 pub const FakeSavedSession = struct {
     in_use: bool = false,
     id: [lifecycle.SavedSessionId.length]u8 = @splat('0'),
+    cwd: [1024]u8 = @splat(0),
+    cwd_len: usize = 0,
     /// The real Core creates the record with the first write, not with the
     /// Session, so a session that never ran cannot be opened.
     written: bool = false,
@@ -581,7 +583,15 @@ pub const FakeCore = struct {
     /// How many coming writes of a saved session fail, silently.
     saved_session_write_failures: std.atomic.Value(usize) = .init(0),
     saved_session_opens: usize = 0,
+    saved_session_deletes: usize = 0,
+    saved_session_deleted_count: usize = 0,
+    saved_session_delete_while_held: usize = 0,
+    forced_delete_saved_session_status: ?u32 = null,
+    hold_saved_session_delete: bool = false,
+    saved_session_delete_entered: bool = false,
+    allow_saved_session_delete: bool = false,
     saved_session_page: [256]u8 = @splat(0),
+    saved_session_delete_response: [128]u8 = @splat(0),
     session_destroyed: usize = 0,
     run_calls: usize = 0,
     abort_calls: usize = 0,
@@ -1367,6 +1377,10 @@ pub fn sessionCreate(
             return wire.STATUS_SKILL_CATALOG_INVALID;
         }
     }
+    const cwd = sdk.borrowedBytes(host.workspace_root) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
     const saved_session_id = sdk.borrowedBytes(config.?.saved_session_id) catch {
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
@@ -1429,6 +1443,12 @@ pub fn sessionCreate(
                 };
                 created.* = .{ .in_use = true };
                 @memcpy(&created.id, id);
+                if (cwd.len > created.cwd.len) {
+                    diagnostic(out_error);
+                    return wire.STATUS_INVALID_ARGUMENT;
+                }
+                @memcpy(created.cwd[0..cwd.len], cwd);
+                created.cwd_len = cwd.len;
                 saved = created;
             }
             session.* = .{
@@ -3323,6 +3343,61 @@ fn transcriptReadMessages(
     return wire.STATUS_INVALID_ARGUMENT;
 }
 
+fn transcriptDeleteSession(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const out = out_result_json orelse return wire.STATUS_INVALID_ARGUMENT;
+    out.* = .{ .ptr = null, .len = 0 };
+    const Request = struct { cwd: []const u8, session_id: []const u8 };
+    const encoded = sdk.borrowedBytes(request_json) catch return wire.STATUS_INVALID_ARGUMENT;
+    var parsed = std.json.parseFromSlice(Request, alloc(), encoded, .{}) catch return wire.STATUS_INVALID_ARGUMENT;
+    defer parsed.deinit();
+    const request = parsed.value;
+    if (!std.fs.path.isAbsolute(request.cwd) or lifecycle.SavedSessionId.parse(request.session_id) == null)
+        return wire.STATUS_INVALID_ARGUMENT;
+
+    fake_core.lock();
+    defer fake_core.unlock();
+    fake_core.saved_session_deletes += 1;
+    if (fake_core.hold_saved_session_delete) {
+        fake_core.hold_saved_session_delete = false;
+        fake_core.saved_session_delete_entered = true;
+        fake_core.checkpoint_condition.broadcast(fixtureIo());
+        while (!fake_core.allow_saved_session_delete)
+            fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
+    }
+    if (fake_core.forced_delete_saved_session_status) |status| {
+        fake_core.forced_delete_saved_session_status = null;
+        return status;
+    }
+    for (&fake_core.saved_sessions) |*entry| {
+        if (!entry.in_use or !entry.written) continue;
+        if (!std.mem.eql(u8, &entry.id, request.session_id)) continue;
+        if (!std.mem.eql(u8, entry.cwd[0..entry.cwd_len], request.cwd)) continue;
+        if (entry.held) fake_core.saved_session_delete_while_held += 1;
+        const text = std.fmt.bufPrint(
+            &fake_core.saved_session_delete_response,
+            "{{\"session_id\":\"{s}\",\"deleted\":true}}",
+            .{entry.id},
+        ) catch return wire.STATUS_OUT_OF_MEMORY;
+        entry.* = .{};
+        fake_core.saved_session_deleted_count += 1;
+        out.* = .{ .ptr = @ptrCast(text.ptr), .len = text.len };
+        return wire.STATUS_OK;
+    }
+    const refusal = std.fmt.bufPrint(
+        &fake_core.saved_session_delete_response,
+        "{{\"error\":\"session_not_found\",\"session_id\":\"{s}\"}}",
+        .{request.session_id},
+    ) catch return wire.STATUS_OUT_OF_MEMORY;
+    out.* = .{ .ptr = @ptrCast(refusal.ptr), .len = refusal.len };
+    return wire.STATUS_INVALID_ARGUMENT;
+}
+
 fn sessionSetPromptProfile(handle: ?*wire.SessionHandle, profile: ?*const wire.PromptProfileV1, out_diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     if (out_diagnostic) |output| output.* = std.mem.zeroes(wire.OwnedBytesV1);
     const session: *FakeSession = @ptrCast(@alignCast(handle orelse return wire.STATUS_INVALID_ARGUMENT));
@@ -3566,7 +3641,7 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .read_messages = transcriptReadMessages,
     .resolve_session_id = unopenedJsonRequest,
     .import_session = unopenedJsonRequest,
-    .delete_session = unopenedJsonRequest,
+    .delete_session = transcriptDeleteSession,
     .export_session = unopenedJsonRequest,
 };
 

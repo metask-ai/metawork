@@ -734,7 +734,7 @@ checkpoint record 只保存：
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
 
-两种 record 不得混用：持有会话 id 的 Task 只接受不含 blob 且指向同一会话的 record，其余 Task 只接受含 blob 的 record；持久化 schema 与读写校验共同拒绝其他组合。不含 blob 的 record 不参与 blob 校验、退役与孤儿清理。
+两种 record 不得混用：持有会话 id 的 Task 只接受不含 blob 且指向同一会话的 record，其余 Task 只接受含 blob 的 record；持久化 schema 与读写校验共同拒绝其他组合。不含 blob 的 record 不参与 blob 校验、退役与孤儿清理。删除持有会话 id 的 Task 时，先完成 live Session 关闭释放与全部 worker 收口，待 durable Task history 删除提交成功后，在清理 Automatic Workspace 目录前通过 Agent best-effort 删除 MetaWork 专用 state root 中的对应已保存会话；历史删除失败或结果未知不得删除已保存会话，未持有会话 id 的旧 Task 不触发该清理。
 
 新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
 

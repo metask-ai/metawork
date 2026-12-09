@@ -2885,6 +2885,7 @@ desktopVertical: try {
   for (const originalPath of retainedAttachmentPaths)
     await expectMissing(originalPath);
   await expectMissing(compactCheckpoint.blobPath);
+  await expectMissing(compactCheckpoint.savedSessionPath ?? null);
   if (process.platform === "win32") await verifyModelSwitch();
   await stopApplication("app stop");
 

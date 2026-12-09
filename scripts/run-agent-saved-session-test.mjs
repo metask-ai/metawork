@@ -96,7 +96,12 @@ let step = 0;
 async function agent(mode, prompt, answer, savedId) {
   step += 1;
   const resultPath = path.join(scratch, `result-${step}.txt`);
-  answers.push(answer);
+  if (answer !== null) answers.push(answer);
+  const childEnv = {
+    ...process.env,
+    RG_BIN: path.join(bundle.root, bundle.manifest.runtime_assets[0].path),
+  };
+  delete childEnv.METACODES_HOME;
   await runChild(
     "zig",
     [
@@ -105,6 +110,7 @@ async function agent(mode, prompt, answer, savedId) {
       `-Dtarget=${bundle.target}`,
       "--",
       mode,
+      stateRoot,
       endpoint,
       workspace,
       prompt,
@@ -114,12 +120,7 @@ async function agent(mode, prompt, answer, savedId) {
     {
       cwd: repositoryRoot,
       label: `Agent saved session ${mode}`,
-      env: {
-        ...process.env,
-        // As the application does for its execution process.
-        METACODES_HOME: stateRoot,
-        RG_BIN: path.join(bundle.root, bundle.manifest.runtime_assets[0].path),
-      },
+      env: childEnv,
     },
   );
   if (requestError) throw requestError;
@@ -224,10 +225,15 @@ try {
       "noted plum",
       "which fruit did the CLI hear",
     ]);
+
+    await agent("delete", "-", null, created.id);
+    assert.deepEqual(await savedSessionIds(), [started[0]]);
   } else {
     console.log(
       "METACODES_BIN is not set: the MetaCodes CLI half of the acceptance was not run",
     );
+    await agent("delete", "-", null, created.id);
+    assert.deepEqual(await savedSessionIds(), []);
   }
   assert.equal(answers.length, 0);
   console.log(

@@ -4,7 +4,7 @@
 const std = @import("std");
 const agent = @import("metawork_agent");
 
-const Mode = enum { create, open };
+const Mode = enum { create, open, delete };
 
 fn runText(runtime: *agent.Runtime, session: *agent.Session, text: []const u8) !void {
     const id = try session.prepareRun(.{ .text = text });
@@ -28,18 +28,52 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.skip();
     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.MissingMode) orelse return error.UnknownMode;
+    const state_dir = args.next() orelse return error.MissingStateDir;
     const endpoint = args.next() orelse return error.MissingEndpoint;
     const workspace = args.next() orelse return error.MissingWorkspace;
     const prompt = args.next() orelse return error.MissingPrompt;
     const result_path = args.next() orelse return error.MissingResultPath;
     const saved_id = args.next();
     if (args.next() != null) return error.UnexpectedArgument;
-    if ((mode == .open) != (saved_id != null)) return error.SavedSessionIdMismatch;
+    if ((mode != .create) != (saved_id != null)) return error.SavedSessionIdMismatch;
 
-    const runtime = try agent.Runtime.init(init.io, allocator, .{ .max_sessions = 2 });
+    const runtime = try agent.Runtime.init(init.io, allocator, .{
+        .max_sessions = 2,
+        .state_dir = state_dir,
+    });
     defer {
         runtime.shutdown() catch unreachable;
         runtime.deinit();
+    }
+    if (mode == .delete) {
+        const target = agent.SavedSessionId.parse(saved_id.?) orelse return error.InvalidSavedSessionId;
+        try runtime.deleteSavedSession(workspace, target);
+        try runtime.deleteSavedSession(workspace, target);
+        const reopen = agent.SessionOpenOptions{
+            .task_id = 1,
+            .binding_epoch = 1,
+            .model_binding = .{
+                .target = .{
+                    .provider_id = "local-saved-session-acceptance",
+                    .protocol = .openai_chat_completions,
+                    .model = "gpt-5-mini",
+                    .base_url = endpoint,
+                },
+                .credential = "saved-session-test-key",
+            },
+            .permission_mode = .default,
+            .shell_policy = .unrestricted,
+            .workspace = .{ .canonical_root = workspace, .trust = .explicitly_trusted },
+            .canonical_user_home = workspace,
+            .saved_session = .{ .open = target },
+        };
+        if (runtime.createSession(reopen)) |_| return error.DeletedSessionReopened else |err| {
+            if (err != error.SavedSessionNotFound) return err;
+        }
+        var result_buffer: [64]u8 = undefined;
+        const result = try std.fmt.bufPrint(&result_buffer, "{s} 0\n", .{target.slice()});
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = result_path, .data = result });
+        return;
     }
     const options = agent.SessionOpenOptions{
         .task_id = 1,
@@ -60,6 +94,7 @@ pub fn main(init: std.process.Init) !void {
         .saved_session = switch (mode) {
             .create => .create,
             .open => .{ .open = agent.SavedSessionId.parse(saved_id.?) orelse return error.InvalidSavedSessionId },
+            .delete => unreachable,
         },
     };
 
@@ -85,6 +120,7 @@ pub fn main(init: std.process.Init) !void {
                 if (err != error.LogicalSessionConflict) return err;
             }
         },
+        .delete => unreachable,
     }
 
     try runText(runtime, session, prompt);
