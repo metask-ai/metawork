@@ -998,7 +998,7 @@ test("A rolled-back operation remains visible even when the new asset was remove
   assert.ok(await screen.findByText(/demo failed verification.*rolled back/));
 });
 
-test("System catalog groups known skills without hiding unclassified entries", async (ctx) => {
+test("System catalog lists built-in skills together without name-based groups", async (ctx) => {
   const base = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
@@ -1024,22 +1024,12 @@ test("System catalog groups known skills without hiding unclassified entries", a
   });
   const user = userEvent.setup({ document });
   await user.click(screen.getByRole("button", { name: "System", exact: true }));
-  assert.ok(
-    within(screen.getByRole("region", { name: "Everyday tasks" })).getByRole(
-      "button",
-      { name: /everyday-schedule/ },
-    ),
-  );
-  assert.ok(
-    within(screen.getByRole("region", { name: "Creative work" })).getByRole(
-      "button",
-      { name: /creative-video-subtitles/ },
-    ),
-  );
-  assert.ok(
-    within(screen.getByRole("region", { name: "Other skills" })).getByRole(
-      "button",
-      { name: /custom-system-tool/ },
-    ),
-  );
+  const list = screen.getByRole("list", { name: "Skills" });
+  for (const name of [
+    /everyday-schedule/,
+    /creative-video-subtitles/,
+    /custom-system-tool/,
+  ]) {
+    assert.ok(within(list).getByRole("button", { name }));
+  }
 });

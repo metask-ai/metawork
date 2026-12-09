@@ -1,9 +1,4 @@
 import {
-  BookOpen,
-  Mail,
-  Image,
-  Video,
-  ShoppingBag,
   Activity,
   Archive,
   ArrowLeft,
@@ -67,7 +62,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-export type IconName =
+type IconName =
   | "more"
   | "sidebar"
   | "workbench"
@@ -134,19 +129,9 @@ export type IconName =
   | "play"
   | "radar"
   | "sunrise"
-  | "book"
-  | "mail"
-  | "image"
-  | "video"
-  | "shopping-bag"
   | "report";
 
 const icons: Record<IconName, LucideIcon> = {
-  book: BookOpen,
-  mail: Mail,
-  image: Image,
-  video: Video,
-  "shopping-bag": ShoppingBag,
   "folder-open": FolderOpen,
   "folder-x": FolderX,
   more: Ellipsis,

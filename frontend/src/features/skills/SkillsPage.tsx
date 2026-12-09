@@ -25,8 +25,6 @@ import { Input } from "../../components/ui/input.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
-import { skillPresentation } from "./skill-presentation.ts";
-
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
@@ -190,12 +188,8 @@ function SkillRow({
         className="skill-row-open focus-ring"
         onClick={(event) => onOpen(asset, event.currentTarget)}
       >
-        <span
-          className="skill-row-icon"
-          data-tone={skillPresentation(asset.invocationName).tone}
-          aria-hidden="true"
-        >
-          <Icon name={skillPresentation(asset.invocationName).icon} />
+        <span className="skill-row-icon" aria-hidden="true">
+          <Icon name="skill-file" />
         </span>
         <span className="skill-row-copy">
           <span className="skill-row-title">
@@ -879,23 +873,7 @@ export function SkillsPage({
         ) : (
           <div className="skill-groups">
             {renderGroup(t("skills.section.attention"), attention)}
-            {source === "system" &&
-            regular.some(
-              (asset) =>
-                skillPresentation(asset.invocationName).group !== "general",
-            )
-              ? (["everyday", "office", "creative", "general"] as const).map(
-                  (group) =>
-                    renderGroup(
-                      t(`skills.group.${group}`),
-                      regular.filter(
-                        (asset) =>
-                          skillPresentation(asset.invocationName).group ===
-                          group,
-                      ),
-                    ),
-                )
-              : renderGroup(t("skills.section.skills"), regular, false)}
+            {renderGroup(t("skills.section.skills"), regular, false)}
           </div>
         )}
       </div>
@@ -1081,16 +1059,8 @@ export function SkillsPage({
                 <>
                   {selected.description && (
                     <div className="skill-detail-summary">
-                      <span
-                        className="skill-row-icon"
-                        data-tone={
-                          skillPresentation(selected.invocationName).tone
-                        }
-                        aria-hidden="true"
-                      >
-                        <Icon
-                          name={skillPresentation(selected.invocationName).icon}
-                        />
+                      <span className="skill-row-icon" aria-hidden="true">
+                        <Icon name="skill-file" />
                       </span>
                       <Dialog.Description className="skill-detail-description">
                         {selected.description}
@@ -1110,17 +1080,11 @@ export function SkillsPage({
                       ))}
                     </div>
                   )}
-                  {skillPresentation(selected.invocationName).guide ? (
-                    <p className="skill-detail-guide">
-                      {skillPresentation(selected.invocationName).guide}
-                    </p>
-                  ) : (
-                    <SkillContent
-                      key={skillRowIdentity(selected)}
-                      asset={selected}
-                      onDetail={onDetail}
-                    />
-                  )}
+                  <SkillContent
+                    key={skillRowIdentity(selected)}
+                    asset={selected}
+                    onDetail={onDetail}
+                  />
                 </>
               ) : null}
             </div>

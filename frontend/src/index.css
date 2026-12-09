@@ -12615,54 +12615,6 @@ button.run-output-file,
   overflow: hidden;
   line-height: 1.6;
 }
-:is(.skill-row-icon, .mcp-server-icon)[data-tone="blue"] {
-  background: color-mix(
-    in srgb,
-    var(--ui-file-document) 6%,
-    var(--ui-surface-panel)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ui-file-document) 55%,
-    var(--ui-content-muted)
-  );
-}
-:is(.skill-row-icon, .mcp-server-icon)[data-tone="mint"] {
-  background: color-mix(
-    in srgb,
-    var(--ui-content-success) 6%,
-    var(--ui-surface-panel)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ui-content-success) 55%,
-    var(--ui-content-muted)
-  );
-}
-:is(.skill-row-icon, .mcp-server-icon)[data-tone="violet"] {
-  background: color-mix(
-    in srgb,
-    var(--ui-action-primary) 6%,
-    var(--ui-surface-panel)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ui-action-primary) 55%,
-    var(--ui-content-muted)
-  );
-}
-:is(.skill-row-icon, .mcp-server-icon)[data-tone="amber"] {
-  background: color-mix(
-    in srgb,
-    var(--ui-content-warning) 6%,
-    var(--ui-surface-panel)
-  );
-  color: color-mix(
-    in srgb,
-    var(--ui-content-warning) 55%,
-    var(--ui-content-muted)
-  );
-}
 @container skills-center (max-width: 760px) {
   .plugin-sidebar {
     position: static;
@@ -12688,11 +12640,6 @@ button.run-output-file,
   }
   .skills-navigation-row .plugin-sidebar {
     width: 100%;
-  }
-}
-@media (prefers-color-scheme: dark) {
-  :is(.skill-row-icon, .mcp-server-icon)[data-tone] {
-    background: var(--ui-surface-panel-2);
   }
 }
 
@@ -12765,13 +12712,6 @@ button.run-output-file,
   margin: 0;
   font-size: 12px;
   line-height: 1.7;
-}
-.skill-detail-guide {
-  margin: 0;
-  color: var(--ui-content-muted);
-  font-size: 12px;
-  line-height: 1.8;
-  white-space: pre-wrap;
 }
 .skill-dialog > footer[data-detail] > .skill-detail-installed {
   display: inline-flex;
