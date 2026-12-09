@@ -1812,6 +1812,7 @@ fn runtimeRestoreSessionRoute(context: ?*anyopaque, options: surface.SessionRest
         .session = wire_session,
         .checkpoint_limits = options.checkpoint_limits,
         .expectation = .{
+            .revoke_session_grants = options.expectation.revoke_session_grants,
             .logical_session_id = options.expectation.logical_session_id,
             .checkpoint_generation = options.expectation.checkpoint_generation,
             .last_run_id = options.expectation.last_run_id,
@@ -2844,6 +2845,13 @@ fn controlSubmitInput(context: ?*anyopaque, run_id: u64, generation: u64, input_
     return reply.answer.ok;
 }
 
+fn controlUpdatePermissionMode(context: ?*anyopaque, run_id: u64, generation: u64, target: control.PermissionMode) control.LivePermissionUpdate {
+    const remote = remoteOf(context);
+    var reply = call(remote.generation, .run_update_permission_mode, remote.handle, .{ .run_id = run_id, .generation = generation, .target = target }) orelse return .unavailable;
+    defer reply.deinit();
+    return reply.answer.ok;
+}
+
 fn controlInputObservation(context: ?*anyopaque, run_id: u64, generation: u64) ?control.InputObservation {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .run_input_observation, remote.handle, .{
@@ -2870,6 +2878,7 @@ const control_vtable: port.RunControl.VTable = .{
     .release = controlRelease,
     .submit_input = controlSubmitInput,
     .input_observation = controlInputObservation,
+    .update_permission_mode = controlUpdatePermissionMode,
     .request_termination = controlRequestTermination,
 };
 

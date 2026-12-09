@@ -208,6 +208,7 @@ pub const TerminalResult = struct {
     first_host_failure: ?control.HostFailure,
     controlled_callback_close: ?control.ExternalInterruption,
     model_error: ?control.ModelError,
+    permission_verification: ?control.PermissionVerification = null,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -234,6 +235,7 @@ pub const TerminalResult = struct {
             .first_host_failure = value.first_host_failure,
             .controlled_callback_close = value.controlled_callback_close,
             .model_error = value.model_error,
+            .permission_verification = value.permission_verification,
         };
     }
 
@@ -272,6 +274,7 @@ pub const TerminalResult = struct {
             .first_host_failure = self.first_host_failure,
             .controlled_callback_close = self.controlled_callback_close,
             .model_error = self.model_error,
+            .permission_verification = self.permission_verification,
         };
     }
 };

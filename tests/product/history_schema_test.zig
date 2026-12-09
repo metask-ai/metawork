@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "last_live_profile_run_id", .version = 19 },
     .{ .column = "after_output_count", .version = 18 },
     .{ .column = "model_error_json", .version = 2 },
     .{ .column = "conversation_position", .version = 10 },
@@ -870,11 +871,43 @@ const Sequence = struct {
     }
 };
 
+test "history migration fences uncovered live profile revisions and preserves covered grants" {
+    for ([_]bool{ false, true }) |uncovered| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        task.approval_revision = 3;
+        const run = task.runs[0].id;
+        task.checkpoint.?.session.last_run_id = if (uncovered) run - 1 else run;
+        // The legacy framed fixture has no marker; import and SQL migration
+        // must reach the same decision. Explicit zero identifies current data.
+        try std.testing.expect(task.last_live_profile_run_id == null);
+        try std.testing.expectEqual(if (uncovered) run else 0, task.lastLiveProfileRunId());
+        task.last_live_profile_run_id = 0;
+        try std.testing.expectEqual(@as(u64, 0), task.lastLiveProfileRunId());
+        {
+            const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..18]);
+            defer previous.destroy() catch unreachable;
+            try insertAtVersion(a, previous.capability(), state, 18);
+        }
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        task.last_live_profile_run_id = if (uncovered) run else 0;
+        try expectSame(a, database.capability(), state);
+    }
+}
+
 test "history schema preserves approval revisions and the approval checkpoint union case" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const state = try history.fixture(allocator);
+    state.tasks[0].last_live_profile_run_id = 11;
     state.tasks[0].approval_revision = std.math.maxInt(u64);
     state.tasks[0].checkpoint.?.anchor.terminal = .{ .kind = "approval", .id = std.math.maxInt(u64) };
     const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);

@@ -747,6 +747,7 @@ pub const TaskWire = struct {
     permission_interaction: []const u8,
     permission_review_delegated: bool = false,
     approval_revision: u64 = 1,
+    last_live_profile_run_id: ?u64 = null,
     binding: BindingWire,
     model_intent: ?ModelIntentWire = null,
     next_run_generation: u64,
@@ -761,6 +762,19 @@ pub const TaskWire = struct {
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
+
+    /// Older framed imports lack the live selection fact. Use the same
+    /// conservative bound as the v18 SQL migration for those records only.
+    pub fn lastLiveProfileRunId(self: *const TaskWire) u64 {
+        if (self.last_live_profile_run_id) |id| return id;
+        const checkpoint = self.checkpoint orelse return 0;
+        if (self.approval_revision <= 1) return 0;
+        var newest: u64 = 0;
+        for (self.runs) |run| {
+            if (run.id > checkpoint.session.last_run_id) newest = @max(newest, run.id);
+        }
+        return newest;
+    }
 };
 
 pub const CheckpointWire = struct {
@@ -1265,6 +1279,7 @@ pub const UiRecordWire = struct {
     answered_by: ?[]const u8 = null,
     review_reason: ?[]const u8 = null,
     review: ?ReviewWire = null,
+    review_authority: ?task_state.UiRecord.ReviewAuthority = null,
 };
 
 pub const PermissionSummaryWire = struct {
@@ -1440,6 +1455,7 @@ pub fn projectTask(
             .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
             .review_reason = record.reviewReason(),
+            .review_authority = record.review_authority,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,
@@ -1499,6 +1515,7 @@ pub fn projectTask(
         .permission_interaction = @tagName(task.durable.permission_interaction),
         .permission_review_delegated = task.durable.permission_review_delegated,
         .approval_revision = task.durable.approval_revision,
+        .last_live_profile_run_id = task.durable.last_live_profile_run_id,
         .model_intent = if (task.durable.model_intent) |intent| .{
             .source_id = intent.source_id,
             .model_id = intent.model_id,
@@ -2189,6 +2206,7 @@ pub fn restoreTask(
             .permission_interaction = permission_interaction,
             .permission_review_delegated = wire.permission_review_delegated,
             .approval_revision = wire.approval_revision,
+            .last_live_profile_run_id = wire.lastLiveProfileRunId(),
             .model_intent = model_intent,
             .binding_epoch = wire.binding.epoch,
             .project_id = wire.project_id,
@@ -2883,6 +2901,7 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .detail_truncated = wire.detail_truncated,
         .redacted = wire.redacted,
     };
+    result.review_authority = wire.review_authority;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else .user;
     } else if (result.state != .cancelled) {
@@ -3266,7 +3285,9 @@ fn encodeUncheckedImpl(output: []u8, state: StateWire, preserved: PreservedFrame
             try appendRawRecord(output, &offset, record_task, original.task_id, original.recent_order, original.payload);
             continue;
         }
-        appendRecord(output, &offset, record_task, task.id, task.recent_order, task) catch |err|
+        var current = task;
+        current.last_live_profile_run_id = task.lastLiveProfileRunId();
+        appendRecord(output, &offset, record_task, task.id, task.recent_order, current) catch |err|
             return err;
     }
     for (preserved.retained) |record| if (record.kind == .task)
@@ -4377,6 +4398,11 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
 }
 
 fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void {
+    if (record.review_authority) |authority| {
+        if (!std.mem.eql(u8, record.answered_by orelse "", "reviewer") or authority.approval_revision == 0 or
+            authority.approval_revision > task.approval_revision or authority.policy_generation == 0) return error.Invalid;
+        if (record.permission) |permission| if (authority.policy_generation != permission.policy_generation) return error.Invalid;
+    }
     if (record.review) |review| {
         const outcome = parseEnum(task_state.UiRecord.ReviewOutcome, review.outcome) orelse return error.Invalid;
         if (review.cause) |cause| _ = parseEnum(task_state.UiRecord.ReviewCause, cause) orelse return error.Invalid;
@@ -4403,7 +4429,7 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
     if (!std.mem.eql(u8, source, "reviewer") or
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
-    if (!std.mem.eql(u8, run.permission_profile, "approval_required") or
+    if ((record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) or
         !std.mem.eql(u8, run.permission_interaction, "interactive")) return error.Invalid;
     const reason = record.review_reason orelse return error.Invalid;
     if (!validText(reason, task_state.ui_record_detail_capacity, false) or
