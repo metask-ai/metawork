@@ -73,6 +73,15 @@ export const zhCN: Record<MessageId, string> = {
   "run.guidance.review_permissions": "继续前请检查权限设置。",
   "run.guidance.review_image_input":
     "请确认所选模型支持图片输入，再重新添加图片。",
+  "run.guidance.review_connector":
+    "请到连接器页面检查 {name} 的连接，恢复后再发送。",
+  "run.guidance.review_workspace":
+    "请确认项目文件夹没有被移动或删除，然后再发送。",
+  "run.environment_fault.connector": "连接器 {name} 不可用",
+  "run.environment_fault.working_directory": "工作目录不存在或无法进入",
+  "run.environment_fault.command_start": "命令无法启动",
+  "run.environment_fault.other":
+    "运行环境出现重试也无法解决的故障（{tool}：{code}）",
   "run.provider_failure.no_response_title": "无法生成回复",
   "run.provider_failure.partial_title": "回复未能完整生成",
   "run.model_error.open_account": "打开账号设置",
@@ -2001,6 +2010,7 @@ export const zhCN: Record<MessageId, string> = {
   "cause.agent_failure": "Agent 执行失败",
   "cause.provider_failure": "模型服务请求失败",
   "cause.tool_failure": "工具流程未能完成",
+  "cause.environment_unavailable": "运行环境不可用",
   "cause.image_input_unsupported": "当前模型无法接收此图片输入",
   "cause.dependency_contract_failure": "任务运行环境已不兼容",
   "cause.stale_catalog": "技能未开始执行：所选目录已过期",
@@ -2160,6 +2170,7 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
   "scheduled.occurrence.failed": "运行失败",
+  "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
   "scheduled.occurrence.skipped": "已跳过",
   "scheduled.occurrence.rejected": "未能开始",

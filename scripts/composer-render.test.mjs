@@ -293,6 +293,7 @@ function renderCompletedSurface(
                 reason: null,
                 offerInputPreparation: false,
               },
+              environmentFault: null,
               modelError: null,
             },
         usage: { input: "12", output: "5", cacheRead: "0", cacheCreation: "0" },

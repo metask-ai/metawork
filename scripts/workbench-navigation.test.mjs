@@ -77,6 +77,7 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
               reason: null,
               offerInputPreparation: false,
             },
+            environmentFault: null,
             modelError: null,
           },
     usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },

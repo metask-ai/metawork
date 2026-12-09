@@ -930,8 +930,31 @@ pub const RunWire = struct {
     diagnostic_truncated: bool,
     diagnostic_redacted: bool,
     model_error: ?ModelErrorWire = null,
+    /// Present only with cause `environment_unavailable`; absent in records
+    /// saved before it existed.
+    environment_fault: ?EnvironmentFaultWire = null,
     event_projection_failure: ?[]const u8,
     next_activity_order: u64,
+};
+
+/// AgentCore's breaker fault: the tool and code it reported, as the Agent
+/// bounded them. Count and limit are not kept: a saved fault ended its Run.
+pub const EnvironmentFaultWire = struct {
+    tool: []const u8,
+    code: []const u8,
+
+    fn fromRecord(value: *const agent.EnvironmentFault) EnvironmentFaultWire {
+        return .{ .tool = value.toolName(), .code = value.codeName() };
+    }
+
+    fn toRecord(self: EnvironmentFaultWire) error{Invalid}!agent.EnvironmentFault {
+        const limit = agent.EnvironmentFault.text_bytes;
+        if (self.tool.len == 0 or self.tool.len > limit or self.code.len > limit or
+            !std.unicode.utf8ValidateSlice(self.tool) or !std.unicode.utf8ValidateSlice(self.code))
+            return error.Invalid;
+        // Restored as AgentCore's own breaker observation: it ended the Run.
+        return .init(self.tool, self.code, 1, 1);
+    }
 };
 
 pub const OutputWire = struct {
@@ -1849,6 +1872,7 @@ fn projectRun(
         .diagnostic_truncated = if (terminal_payload) |payload| payload.diagnostic_truncated else false,
         .diagnostic_redacted = if (terminal_payload) |payload| payload.diagnostic_redacted else false,
         .model_error = if (terminal_payload) |payload| if (payload.model_error) |value| ModelErrorWire.fromRecord(value) else null else null,
+        .environment_fault = if (terminal_payload) |payload| if (payload.environment_fault) |*value| EnvironmentFaultWire.fromRecord(value) else null else null,
         .event_projection_failure = if (run.event_projection_failure) |failure| @tagName(failure) else null,
         .next_activity_order = run.next_activity_order,
     };
@@ -2529,6 +2553,10 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
             .diagnostic_truncated = wire.diagnostic_truncated,
             .diagnostic_redacted = wire.diagnostic_redacted,
             .model_error = model_error_storage,
+            .environment_fault = if (wire.environment_fault) |value|
+                value.toRecord() catch return error.TaskStoreCorrupt
+            else
+                null,
         },
         .terminal_observed = true,
         .event_stream_finalized = true,
@@ -4103,6 +4131,10 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             if (!terminalRunPhase(run.phase)) return error.Invalid;
             _ = value.toRecord() catch return error.Invalid;
         }
+        if (run.environment_fault) |value| {
+            if (run.cause == null or !std.mem.eql(u8, run.cause.?, "environment_unavailable")) return error.Invalid;
+            _ = try value.toRecord();
+        }
         var previous_input_id: u64 = 0;
         var previous_sequence: u32 = 0;
         for (run.additional_inputs) |record| {
@@ -4279,6 +4311,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             "agent_failure",
             "provider_failure",
             "tool_failure",
+            "environment_unavailable",
             "image_input_unsupported",
             "dependency_contract_failure",
             "stale_catalog",
@@ -6790,6 +6823,63 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     const after = try std.json.Stringify.valueAlloc(allocator, projected, .{});
     defer allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "a Run ended by the environment-fault breaker keeps the fault AgentCore named" {
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var runs = [_]RunWire{reviewTestRun()};
+    runs[0].phase = "failed";
+    runs[0].outcome = "failed";
+    runs[0].cause = "environment_unavailable";
+    runs[0].environment_fault = .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable" };
+    var restored = try restoreRun(projection, runs[0]);
+    defer deinitRestoredRun(projection, &restored);
+    const fault = restored.terminal_payload.environment_fault.?;
+    try std.testing.expectEqualStrings("mcp__metateam__0123456789abcdef", fault.toolName());
+    try std.testing.expectEqualStrings("instance_unavailable", fault.codeName());
+    try std.testing.expect(fault.tripped());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const projected = try projectRun(arena.allocator(), &restored);
+    const before = try std.json.Stringify.valueAlloc(std.testing.allocator, runs[0], .{});
+    defer std.testing.allocator.free(before);
+    const after = try std.json.Stringify.valueAlloc(std.testing.allocator, projected, .{});
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
+    var tasks = [_]TaskWire{reviewTestTask()};
+    tasks[0].runs = &runs;
+    // A completion is acknowledged only for a completed Run.
+    tasks[0].completion_seen_run_id = null;
+    tasks[0].next_run_generation = runs[0].generation;
+    var output: [64 * 1024]u8 = undefined;
+    const bytes = try encode(&output, .{
+        .next_workspace_id = 2,
+        .next_workspace_recent_order = 2,
+        .next_task_id = 2,
+        .next_task_recent_order = 2,
+        .workspaces = &workspaces,
+        .tasks = &tasks,
+    }, testLimits());
+    var parsed = try decode(std.testing.allocator, bytes, testLimits());
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("environment_unavailable", parsed.value.tasks[0].runs[0].cause.?);
+    try std.testing.expectEqualStrings("instance_unavailable", parsed.value.tasks[0].runs[0].environment_fault.?.code);
+
+    // A fault belongs only to the breaker's cause, and stays within the
+    // Agent's bounds.
+    runs[0].cause = "tool_failure";
+    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    runs[0].cause = "environment_unavailable";
+    runs[0].environment_fault = .{ .tool = "", .code = "working_dir_unavailable" };
+    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    runs[0].environment_fault = .{ .tool = "x" ** 65, .code = "working_dir_unavailable" };
+    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    // The breaker's cause without a fault is a valid record.
+    runs[0].environment_fault = null;
+    try validateTask(tasks[0], testLimits());
 }
 
 test "restored history allocates actual contents without Run execution and preserves wire facts under OOM" {

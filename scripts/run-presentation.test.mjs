@@ -15,6 +15,7 @@ function terminal(outcome, cause = null) {
     diagnosticDisposition: "absent",
     recordingIncomplete: false,
     feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    environmentFault: null,
     modelError: null,
   };
 }

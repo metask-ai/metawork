@@ -402,6 +402,7 @@ pub fn cancelRun(context: *anyopaque) void {
         false,
         true,
         null,
+        null,
         false,
     );
     publishAutomaticTitleFallback(run);
@@ -615,6 +616,7 @@ pub fn commitRunTerminal(
     source_diagnostic_truncated: bool,
     exclude_on_product_terminal: bool,
     model_error: ?state.RunModelError,
+    environment_fault: ?agent.EnvironmentFault,
     event_delivery_lost: bool,
 ) bool {
     std.debug.assert(state.isTerminalPhase(phase));
@@ -636,6 +638,7 @@ pub fn commitRunTerminal(
                 storage.source = run.model_error_source;
                 break :saved storage;
             } else null,
+            .environment_fault = if (cause == .environment_unavailable) environment_fault else null,
         };
         run.terminal_publication.store(.published, .release);
         return true;
@@ -710,6 +713,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         truncated,
         false,
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
+        result.environment_fault,
         result.event_delivery_lost,
     );
 }
@@ -726,6 +730,7 @@ fn commitBeginFailure(projector: TextProjector, run: *state.RunRecord, failure: 
         "",
         false,
         true,
+        null,
         null,
         false,
     );

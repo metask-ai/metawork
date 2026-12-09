@@ -41,6 +41,8 @@ pub fn classify(run: *const state.RunRecord, facts: state.ProductTerminalFacts, 
         .agent_failure, .dependency_contract_failure, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure => .internal,
         // The terminal cannot identify why a tool failed or a deadline expired.
         .tool_failure, .timeout => .unknown,
+        // A missing working folder, a command that cannot start, a connector.
+        .environment_unavailable => .environment,
         // Core configuration budgets (including checkpoints and catalogs).
         .resource_limit => .internal,
         .conversation_too_large, .checkpoint_item_too_large, .admission_budget_unknown, .max_turns => .unknown,

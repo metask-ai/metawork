@@ -171,6 +171,7 @@ test("a history page Run must carry its manifest submission time", () => {
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
   };
