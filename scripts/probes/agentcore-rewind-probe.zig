@@ -329,7 +329,7 @@ pub fn main(init: std.process.Init) !void {
         .{ api.raw.abi_revision, api.sessionControl().raw.rewind_to_user_message != null },
     );
 
-    if (api.raw.session.?.struct_size != 80 or api.sessionControl().raw.struct_size != 168 or
+    if (api.raw.session.?.struct_size != 80 or api.sessionControl().raw.struct_size != @sizeOf(wire.SessionControlApiV1) or
         @sizeOf(wire.SessionApiV1) != 80 or @sizeOf(wire.SessionCallbacksV1) != 88)
         return error.UnexpectedRevision31Layout;
 
