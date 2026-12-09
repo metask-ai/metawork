@@ -215,6 +215,32 @@ fn count(trace: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, trace, needle);
 }
 
+const max_trace_bytes = 1024 * 1024;
+
+/// The fixture's Node process appends to its trace while these tests read it,
+/// even after a Run ends: a closed response is recorded when its socket
+/// closes. `Dir.readFileAlloc` cannot read such a file. Its `File.Reader`
+/// takes the size from one stat and subtracts the position from it before
+/// each read, so a read that returns a record appended after that stat
+/// leaves the position past the size and the next subtraction overflows, a
+/// safety panic in `Writer.Allocating.sendFile`. This reads to the end the
+/// file has when each read reaches it, with no size taken in advance. A
+/// record still being appended can be missing or partial; a wait for one
+/// reads again.
+fn readTrace(dir: std.Io.Dir) ![]u8 {
+    const file = try dir.openFile(std.testing.io, "trace.jsonl", .{});
+    defer file.close(std.testing.io);
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(std.testing.allocator);
+    while (true) {
+        try bytes.ensureUnusedCapacity(std.testing.allocator, 4096);
+        const read = try file.readPositionalAll(std.testing.io, bytes.unusedCapacitySlice(), bytes.items.len);
+        if (read == 0) return bytes.toOwnedSlice(std.testing.allocator);
+        bytes.items.len += read;
+        if (bytes.items.len > max_trace_bytes) return error.StreamTooLong;
+    }
+}
+
 fn successful(mode: []const u8, expected: usize) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -246,7 +272,7 @@ fn successful(mode: []const u8, expected: usize) !void {
         defer std.testing.allocator.free(bytes);
         try std.testing.expectEqualSlices(u8, png, bytes);
     }
-    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    const trace = try readTrace(tmp.dir);
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(expected, count(trace, "\"kind\":\"image\""));
     try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
@@ -307,7 +333,7 @@ const Harness = struct {
         return value;
     }
     fn trace(self: *Harness) ![]u8 {
-        return self.tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        return readTrace(self.tmp.dir);
     }
     fn evidence(self: *Harness, requests: usize, saved: usize, status: []const u8) !void {
         const bytes = try self.trace();
@@ -740,7 +766,7 @@ test "GenerateImage captured output root refuses an ancestor retargeted to a jun
     const session = try open(runtime, root, &fixture, .full_access);
     try session.configureImageGenerationForTesting(.{ .endpoint = fixture.endpoint, .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = output.port() });
     try executeWorker(session);
-    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    const trace = try readTrace(tmp.dir);
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image\""));
     try std.testing.expect(std.mem.indexOf(u8, trace, "output_failed") != null);
@@ -1191,7 +1217,7 @@ const image_product = struct {
             return .{ .context = self, .perform_fn = image, .signal_cancellation_fn = signal };
         }
         fn serverRecordedImage(self: *@This()) !bool {
-            const bytes = self.trace_dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024)) catch |err| return if (err == error.FileNotFound) false else err;
+            const bytes = readTrace(self.trace_dir) catch |err| return if (err == error.FileNotFound) false else err;
             defer std.testing.allocator.free(bytes);
             return std.mem.indexOf(u8, bytes, "\"kind\":\"image\"") != null;
         }

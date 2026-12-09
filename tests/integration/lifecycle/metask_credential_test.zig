@@ -91,6 +91,26 @@ const Network = struct {
     }
 };
 
+/// A login renews a Task's Session at its commit unless the Session is busy
+/// compacting or exporting a checkpoint; then the renewal is deferred and
+/// Account hands the credential over on a later turn. Turn Account, then
+/// Control, on each wake, in the order the app's effects wake does, until the
+/// Task holds the current generation with nothing deferred. Only a wake moves
+/// this on, so a busy Session that never wakes Product fails here.
+fn awaitCredentialHandoff(wake_loop: *fixture.LifecycleWakeLoop, control: *control_api.Runtime, accounts: *account_coordinator.Coordinator, task_id: u64) !void {
+    const task = control.testTask(task_id).?;
+    const generation = accounts.runtime.authorization().use().ready;
+    for (0..5000) |_| {
+        if (!task.runtime.credential_renewal_deferred and
+            task.runtime.executionConst().?.credential_generation == generation) return;
+        if (wake_loop.pending.load(.acquire) != 0) {
+            accounts.drain();
+            try wake_loop.drain(control);
+        } else try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.CredentialHandoffDidNotSettle;
+}
+
 fn drainCatalog(coordinator: *coordinator_api.Coordinator) !void {
     for (0..5000) |_| {
         coordinator.drain();
@@ -940,6 +960,10 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             network.expected_access = access_b;
             try relogin(&accounts);
             try drainCatalog(&coordinator);
+            // Signing out on the way stops the held Run, and its worker then
+            // exports the Run's checkpoint. A login committed during that
+            // export reaches the Session on a later Account turn.
+            try awaitCredentialHandoff(&wake_loop, &control, &accounts, old_id);
         }
         // A new login renews the admitted Run's Session like a token refresh;
         // logout leaves the credential it already holds. Neither changes its
