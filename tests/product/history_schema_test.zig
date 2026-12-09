@@ -273,6 +273,30 @@ test "a store written before the attachment media identity keeps its plain chips
     try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
 }
 
+test "the attachment view copy migration preserves a live profile v19 store" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    try std.testing.expectEqualStrings("live_profile_run", schema.migrations[18].name);
+    try std.testing.expectEqualStrings("attachment_view_copy", schema.migrations[19].name);
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]);
+        defer db.destroy() catch unreachable;
+        try insertAtVersion(a, db.capability(), state, 19);
+    }
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..20]);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 20), db.schemaVersion());
+        try expectSame(a, db.capability(), state);
+    }
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..19]));
+}
+
 test "a store written before the selected Skill keeps its multimodal messages plain" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
