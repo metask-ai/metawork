@@ -34,8 +34,8 @@ export const zhCN: Record<MessageId, string> = {
   "membership.included_bonus": "含赠送 {amount} U",
   "membership.bonus_label": "赠送额度",
 
-  "membership.first_double": "新用户首充翻倍",
-  "membership.first_short": "新用户首充可得",
+  "membership.first_double": "首充翻倍",
+  "membership.first_short": "首次充值可得",
   "membership.repeat_short": "续充 {amount} U",
 
   "membership.current_tier": "当前会员档位",
@@ -46,8 +46,8 @@ export const zhCN: Record<MessageId, string> = {
   "membership.current_benefits": "当前档位权益",
   "membership.tier_benefits": "{level} 档位权益",
 
-  "membership.first_offer": "新用户首充礼遇",
-  "membership.first_headline": "新注册用户首次充值，基础额度翻倍",
+  "membership.first_offer": "首充礼遇",
+  "membership.first_headline": "首次充值，基础额度翻倍",
   "membership.one_time": "一次性充值",
   "membership.more_tasks": "更多任务同时进行",
   "membership.more_storage": "更大的知识空间",
@@ -61,11 +61,11 @@ export const zhCN: Record<MessageId, string> = {
   "membership.coin": "U 币",
   "membership.base": "基础 {amount} U",
   "membership.bonus": " + 赠送 {amount} U",
-  "membership.first_total": "新用户首充可得 {amount} U",
+  "membership.first_total": "首次充值可得 {amount} U",
   "membership.choose_amount": "充值 {amount}",
   "membership.recharge_action": "充值",
   "membership.offer_note":
-    "仅限新注册用户首次充值，每位用户仅享一次，不按档位重复享受，且不与常态赠送叠加。",
+    "仅限账户首次充值，每个账户仅享一次，不按档位重复享受，不与常态赠送叠加；第二次及以后充值按常态促销赠送。",
   "membership.vip": "VIP 权益",
   "membership.vip_period": "6 个月达标体系",
   "membership.benefit": "权益",
@@ -80,7 +80,7 @@ export const zhCN: Record<MessageId, string> = {
   "membership.checkout_title": "充值详情",
   "membership.checkout_description": "查看充值额度，前往 Metask 官网完成付款。",
   "membership.base_label": "基础到账",
-  "membership.first_label": "新用户首次充值到账",
+  "membership.first_label": "首次充值到账",
   "membership.repeat_label": "再次充值到账",
   "membership.checkout_note":
     "请在官网选择对应充值金额，活动和最终到账额度以官网结算为准。",
