@@ -6,6 +6,90 @@
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-10
+
+### Added
+
+- 新增固定 Host 工具 `ReadOffice(path, cursor?, limit?)`，在原生路径上分页读取已有的 DOCX、XLSX 和 PPTX，读取 Office 附件不再触发文档创作环境的准备。它复用 Task 原件和 Workspace 的只读文件授权，支持取消：
+  - Word 按正文顺序输出段落和表格，Excel 按单元格地址区分公式和保存值，PowerPoint 按演示关系还原页序；
+  - 每页默认 50 条，最多 200 条、32 KiB；游标绑定 Task、路径和源文件版本；
+  - 单个部件解压上限 16 MiB，每次读取累计上限 64 MiB。
+
+  XML 解析使用 Expat 2.11.0 官方发布包，作为新的构建依赖。附件提示和内置 Office Skill 的读取说明同步更新。
+
+- 对话和项目可以置顶，左栏新增「置顶」分组，组内沿用最近使用顺序。置顶由 Product Control 存进历史库，Renderer 按 Host 快照渲染，不做乐观更新：
+  - Task 置顶随 Task 一起删除；归档期间不在「置顶」分组显示，取消归档后回到分组；
+  - 移除项目或撤销目录授权会清除项目置顶，重新添加后为未置顶；
+  - 新增 Bridge 命令 `metawork.tasks.setPinned` 和 `metawork.workspaces.setProjectPinned`，快照新增必需字段 `taskIndex[].pinned` 和 `workspaces[].projectPinned`。
+- 反馈可以附上任务会话，上传前仍先预览、再确认：
+  - Run 因模型错误结束后，在该任务输入框上方询问是否附上会话发送，每个任务最多问一次，可在「关于」里关闭；
+  - 「反馈建议」可从最近 10 个未归档任务中选一个附上；
+  - 崩溃记录里有被中断的 Run 时，崩溃上报可勾选附上该任务的会话，`metawork.feedback.describe` 新增 `crashTaskId`；
+  - 任务顶栏新增「报告问题」，任意任务都可用，默认附上本任务的会话。
+
+  预览说明改为只隐藏 MetaWork 保存的账号和模型凭据，文件内容和命令输出里的其他密钥无法识别。预览只显示前 200,000 个字符时，注明上传的是完整内容。
+
+### Changed
+
+- 历史库 schema 从 18 升到 22，新增四个迁移：
+  - `0019_live_profile_run`：Task 记录最近一次已提交的跨档审批切换所在的 Run；
+  - `0020_run_budget_causes`：Run 结束原因新增 `conversation_too_large`、`checkpoint_item_too_large`、`admission_budget_unknown` 和 `max_turns`，checkpoint 尝试结果新增 `export_size_limit`；
+  - `0021_task_project_pinning`：Task 和项目的置顶标记，已有数据默认未置顶；
+  - `0022_run_environment_fault`：Run 结束原因新增 `environment_unavailable`，并用可空列记录触发熔断的工具和错误码。
+
+  0.3.6 打开过的数据再用 0.3.5 打开时，0.3.5 不认识这些迁移（`VersionUnknown`）：历史不加载、不写入，也不提供恢复，左栏为空，在 0.3.5 里新建的任务不会保存。库文件保持原样，回到 0.3.6 后历史照常。
+
+- 执行链路修订号从 4 升到 11，依次加入 ReadOffice、媒体请求的无进度上限和发送事实、Run 预算、MCP 选择替换、环境故障结果和 MCP 连接丢失回调。
+- MCP 服务的增删、停用和工具放行从下一轮 Run 起对已有 Task 生效，与 Skill 一致；进行中的 Run 不受影响：
+  - 每轮 Run 准入时，已有 Task 的 MCP 集合换成此刻新建 Task 会拿到的集合；成员摘要相同时不调用 Core；
+  - 新增的工具照常审批；被移除工具的会话级允许和拒绝随替换失效，只增加工具时已有授权保留；
+  - 停用、删除的成员只为进行中的 Run 保留，停用成员的 OAuth 也只在这期间续期；
+  - 同进程恢复传入当前集合，冷启动恢复传 null，都在下一轮准入时补齐；来源变化不再拒绝恢复；
+  - 替换失败时，只增加工具的沿用原集合；有移除的这一轮不开（`catalog_loading`）或不带任何 MCP 工具运行，仍不行时以新原因 `mcp_update_failed` 拒绝。
+
+  快照里的 `mcpAuthority` 可以为 null，任务信息改为显示最近一轮的 MCP 状态。`InstallMcpServer` 的工具描述和返回消息改为：就绪后从下一条用户消息起，在发起安装的 Task 和新 Task 中都可用。
+
+- Run 预算统一，并计入附件：
+  - 两条执行路径在新建、换绑和恢复时使用同一组预算：累计、导出总量和 checkpoint 消息段 64 MiB，压缩线 36 MiB，单轮 8 MiB，单次请求 18 MiB；
+  - Composer 预检和 Run 准备按模型实际路由计入 UTF-8 正文、附件文本包装、图片 Base64、MIME 和已知 Skill 上下文；
+  - 超出预算按原因区分，拒收后保留草稿和图片字节，显式重发可去重；保存失败时保留上一个恢复点；
+  - 送给模型的图片每张最多 560,000 B、长边 2000 px、210 万像素，通过完整性检查的小图直接使用，其余转为 PNG。
+- 品牌和界面：
+  - 左上角改用横版品牌标志，首页为纯紫图形；应用图标改为品牌紫底、白色环形 Logo，SVG、1024 px PNG、macOS Icon Composer 图层和 Windows ICO 一并更新；
+  - 插件页改为左侧导航，技能按「系统 / 个人」筛选，系统技能按 Host 标记的内置属性区分。技能详情只显示 Host 提供的标题、说明和正文；卸载有独立确认，启停、导出、重新导入收进「更多」，工作目录范围控件保留；
+  - 「在对话中使用」按 Host 的技能身份把技能带入新建草稿，保留已写的文字和附件，不自动创建或发送任务；
+  - 左栏「项目」「最近」可以分别折叠，折叠状态是本地视图偏好；
+  - 输入区的工作目录列表单独滚动，底部固定「打开本地文件夹」「不使用工作目录」；三个快捷入口改为等宽三列，空间很窄时改为单列。
+- 主会话首次调用工具前的说明改为一条简短更新：说明先做什么、要核对什么，只需调用一次工具的任务也要写。
+- 9 个依赖时序、平台或检出路径的测试改为等待确定的事实，涉及 GenerateImage 停止、任务面板的焦点检查、Metask 重新登录续期、长检出路径、取消已完成的 Run、执行进程重启策略、权限评审评估、消息长连接和 MCP 互通；历史测试夹具按 0019 写明 `last_live_profile_run_id`。产品逻辑不变，执行进程重启策略新增只在测试构建中生效的 `restart_clock`。
+
+### Fixed
+
+- 正在执行工具或等待审批时切换审批模式，当前 Run 不再中止：
+  - 切换通过绑定 Run ID 和 generation 的控制调用完成，已发出的请求只接受一次性答复，排队输入和运行记录保留原归属；Run 收尾时若 Core 退回旧模式，空闲时重试一次，仍失败则保存实际模式并提示；
+  - 恢复时 checkpoint 早于最近一次跨档切换、且 Core 还原了会话规则的，Host 先重交工具规则，核对后再开放准入；
+  - 崩溃后无法判断 Core 是否已发布新模式，按已发布处理，清除旧 checkpoint 带回的会话授权，用户可能需要重新审批。
+- MCP 连接中断和环境故障：
+  - Streamable HTTP 连接只在会话失效（Classic 版本带会话的请求收到 404）、协议被破坏或本地无法继续时判死。网络错误、超时、服务端状态、401/403、取消、结果未知和响应超出上限只让这一次 exchange 失败，下一次照常发出，AgentCore 不再因此退休客户端、让后续调用空转；
+  - 连接被判死后经执行链路回调 `mcp_connection_lost` 上报，服务显示「连接已断开」并自动重连：先立即一次，再按 5 s / 30 s / 2 min / 5 min 退避，最多 5 次后停止，MCP 页可「立即重新连接」。之后任何显示该服务 ready 且目录新鲜的刷新都结束这次断开；恢复不使准入失效，进行中的 Run 下一轮才用上新连接。Renderer 合同新增 `runtimeStatus = disconnected` 和 `connectionRecovery`；
+  - AgentCore 因同一类环境故障达到上限而熔断时，Run 以新原因 `environment_unavailable`（运行环境不可用）失败，说明是哪个连接器不可用、工作目录无法进入还是命令无法启动，并给出对应指引。为此只打开 AgentCore 扩展事件中的 `environment_fault`，其余扩展事件在回调内丢弃；
+  - 定时任务的 occurrence 带上 `taskCause`，失败时显示「运行失败 · 原因」；`scheduled-tasks.json` 格式不变；
+  - 工具名或错误码为空的故障被忽略，Run 按原来的 `stopped / tool_failure` 结束；明细因含凭据被隐藏时，指引改为 `prepare_retry`，快照不再因这两种情况被拒；
+  - 重连尝试到点却排不上目录刷新时，保留到期时间并推后 1 秒再试，不再悄悄丢失。
+- AgentCore 状态目录改为 `<数据目录>/agentcore`，在创建 Runtime 时经 `RuntimeConfigV1.settings.state_dir` 传入。执行进程不再覆盖 `METACODES_HOME`：超出内联预算的工具输出不再写进用户主目录的 `.metacodes`，任务里启动的 CLI 也不再继承 MetaWork 的私有路径。已有的 artifact 留在原位置。
+- 只有文件、没有文字的草稿可以发送，也可以和选中的 Skill 一起发送。Composer 的发送、草稿保存和恢复使用同一条内容判断，重试失败消息时不再把这类草稿当成空草稿覆盖；纯空白文字仍以 `missing_instruction` 拒绝。
+- Foundation HTTP：
+  - 系统 DNS 查询改在进程自持的原生线程上进行，同名查询合并，取消和 Host 退出不再被停滞的解析卡住；Windows 解析线程预留 2 MiB 栈；
+  - 各调用方在建连上限之外，按含睡眠的单调时钟计算「无网络进度」上限；反馈上传改为 15 s 建连、60 s 无进度，更新包下载保留 30 分钟整次期限。睡眠前的旧连接不再复用，连接回收与准入重叠时不再选不到槽位；
+  - HEAD、204、304 在响应头结束即完成；定长正文、chunked 终止块、trailers 和压缩流在报告 EOF 前校验完整，截断不再当作成功。整块响应头上限 64 KiB；
+  - TLS 握手停滞报告 `tls / tls_failed`。生图和生视频只按创建 POST 结算额度：发送前失败返回 `not_sent`，可能已发出后丢失响应返回 `outcome_unknown`。
+- AgentCore 升级至 `0.21.1-fork.1`（ABI revision 31 不变）：
+  - Anthropic 协议的流在 `data:` 后不带空格时正常读取，Metask 中转的 kimi 流不再被判为中断；
+  - 请求里的图片超出 16 MiB 预算时，从最旧的开始把用户图片和图片工具结果替换为占位文字，然后继续发送，不再以 `checkpoint_budget_exhausted` 停下；
+  - Host 声明的模型窗口重新优先于 `models.toml`，应用此前已规避。
+
+  Session Control 扩展表从 168 字节增至 176 字节，新增的 `export_increment` 本版不接入。0.20.0-fork.1 和 0.21.1-fork.1 导出的 checkpoint 可以互相恢复，只验证了不含图片的会话。
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
@@ -798,7 +882,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.5...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/metask-ai/metawork/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/metask-ai/metawork/compare/v0.3.2...v0.3.3

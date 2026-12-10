@@ -3,7 +3,7 @@
     .name = "metawork",
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
-    .version = "0.3.5",
+    .version = "0.3.6",
     .minimum_os_version = .{ .macos = "13.0" },
     .external_bin = .{
         .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
