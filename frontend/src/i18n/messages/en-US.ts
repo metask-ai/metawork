@@ -9,6 +9,17 @@ export const enUS = {
   "model_picker.audio": "Audio",
   "model_picker.video": "Video",
   "model_picker.pdf": "PDF",
+  "model_picker.reasoning_effort": "Reasoning effort",
+  "model_picker.effort.minimal": "Minimal",
+  "model_picker.effort.low": "Low",
+  "model_picker.effort.medium": "Medium",
+  "model_picker.effort.high": "High",
+  "model_picker.effort.xhigh": "Extra high",
+  "model_picker.effort.max": "Max",
+  "model_picker.effort_unavailable":
+    "This reasoning effort can't be set right now.",
+  "model_picker.effort_not_saved":
+    "The reasoning effort wasn't saved; the previous one still applies.",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":

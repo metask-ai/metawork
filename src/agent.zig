@@ -197,6 +197,7 @@ pub const RewindOutcome = session_impl.RewindOutcome;
 pub const InstructionDocument = session_impl.InstructionDocument;
 pub const Instructions = session_impl.Instructions;
 pub const InstructionsApplied = session_impl.InstructionsApplied;
+pub const ReasoningEffort = session_impl.ReasoningEffort;
 pub const max_instruction_text_bytes = session_impl.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = session_impl.max_instruction_path_bytes;
 pub const ShellPolicy = session_impl.ShellPolicy;

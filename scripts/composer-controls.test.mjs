@@ -3051,6 +3051,69 @@ test("Task model trigger keeps the model name when the selection leaves the cata
   }
 });
 
+test("the model menu offers the selected model's efforts as Host chose them", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const chosen = [];
+  const menu = {
+    modelEditable: true,
+    modelLabel: "kimi-k3.1-pro",
+    selectedModelId: "kimi",
+    modelOptions: [{ selectionId: "kimi", displayName: "kimi-k3.1-pro" }],
+    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  };
+  renderComposer(menu);
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  const radios = within(group).getAllByRole("radio");
+  // Only the declared efforts, in order: no Default and no reasoning off.
+  assert.deepEqual(
+    radios.map((radio) => radio.textContent),
+    ["Low", "High", "Max"],
+  );
+  assert.deepEqual(
+    radios.map((radio) => radio.getAttribute("aria-checked")),
+    ["false", "false", "true"],
+  );
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
+  // The model details never mention it.
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const details = screen.getByRole("complementary", { name: "Model details" });
+  assert.equal(within(details).queryByText("Reasoning effort"), null);
+  cleanup();
+
+  // Nothing preselected without a remembered effort or a default.
+  renderComposer({
+    ...menu,
+    reasoningEffort: { efforts: ["low", "high"], selected: null },
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  for (const radio of within(
+    await screen.findByRole("radiogroup", { name: "Reasoning effort" }),
+  ).getAllByRole("radio"))
+    assert.equal(radio.getAttribute("aria-checked"), "false");
+  cleanup();
+
+  // Busy while the choice is being saved.
+  renderComposer({ ...menu, reasoningEffortPending: true });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  for (const radio of within(
+    await screen.findByRole("radiogroup", { name: "Reasoning effort" }),
+  ).getAllByRole("radio"))
+    assert.equal(radio.disabled, true);
+  cleanup();
+
+  // A model with no choice offers none.
+  renderComposer({ ...menu, reasoningEffort: null });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await screen.findByRole("option", { name: "kimi-k3.1-pro" });
+  assert.equal(screen.queryByRole("radiogroup"), null);
+  cleanup();
+});
+
 test("detached Conversation uses the ordinary send action", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const composer = renderComposer({

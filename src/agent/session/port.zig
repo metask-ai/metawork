@@ -283,6 +283,7 @@ pub const SessionPort = struct {
         close_outcome: *const fn (?*anyopaque, session_control.ExternalInterruption) surface.CloseOutcome,
         refresh_skill_catalog: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) Allocating!void,
         set_model: *const fn (?*anyopaque, []const u8) Error!void,
+        set_reasoning_effort: *const fn (?*anyopaque, ?surface.ReasoningEffort) Error!void,
         clear_skill_policy: *const fn (?*anyopaque) Allocating!void,
         skill_policy_matches: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) bool,
         update_mcp_selection: *const fn (?*anyopaque, ?*const mcp_catalog.Selection) Allocating!void,
@@ -354,6 +355,12 @@ pub const SessionPort = struct {
 
     pub fn setModel(self: SessionPort, model: []const u8) Error!void {
         return self.vtable.set_model(self.context, model);
+    }
+
+    /// Sets the effort every later provider request of this idle Session
+    /// carries; null returns it to the provider's default.
+    pub fn setReasoningEffort(self: SessionPort, effort: ?surface.ReasoningEffort) Error!void {
+        return self.vtable.set_reasoning_effort(self.context, effort);
     }
 
     pub fn clearSkillPolicy(self: SessionPort) Allocating!void {

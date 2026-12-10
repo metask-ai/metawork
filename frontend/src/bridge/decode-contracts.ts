@@ -82,6 +82,10 @@ import {
   type AccountView,
   type ModelsView,
   type CatalogModelView,
+  reasoningEfforts,
+  type ReasoningEffort,
+  type ReasoningEffortChoice,
+  type ReasoningEffortResult,
   type NewTaskAdmissionView,
   type ModelMetadata,
   type ModelMetadataProvenance,
@@ -1775,6 +1779,28 @@ function decodeCustomProviders(value: unknown, path: string) {
   }
   return customProviders;
 }
+function decodeReasoningEffortChoice(
+  value: unknown,
+  path: string,
+): ReasoningEffortChoice {
+  const choice = object(value, path, ["efforts", "selected"]);
+  const efforts = arrayValue(
+    choice.efforts,
+    `${path}.efforts`,
+    (effort, effortPath) =>
+      enumValue(effort, effortPath, reasoningEfforts) as ReasoningEffort,
+  );
+  if (efforts.length < 2 || new Set(efforts).size !== efforts.length)
+    fail(`${path}.efforts`, "expected two distinct efforts or more");
+  const selected = nullableEnum(
+    choice.selected,
+    `${path}.selected`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
+  if (selected !== null && !efforts.includes(selected))
+    fail(`${path}.selected`, "expected one of the offered efforts");
+  return { efforts, selected };
+}
 function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
   const models = arrayValue(value, path, (value, modelPath) => {
     const model = object(value, modelPath, [
@@ -1782,6 +1808,7 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
       "displayName",
       "metadata",
       "metadataProvenance",
+      "reasoningEffort",
     ]);
     return {
       id: stringValue(model.id, `${modelPath}.id`),
@@ -1792,6 +1819,11 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
         `${modelPath}.metadataProvenance`,
         modelMetadataProvenances,
       ) as ModelMetadataProvenance,
+      reasoningEffort: nullableObject(
+        model.reasoningEffort,
+        `${modelPath}.reasoningEffort`,
+        decodeReasoningEffortChoice,
+      ),
     };
   });
   if (new Set(models.map((model) => model.id)).size !== models.length)
@@ -7350,6 +7382,20 @@ export function decodeAccountCommandResult(
   if (!accepted && attemptId !== null)
     fail("$", "a rejected command cannot expose an attempt");
   return { accepted, errorCode, attemptId };
+}
+export function decodeReasoningEffortResult(
+  value: unknown,
+): ReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "errorCode"]);
+  const accepted = booleanValue(item.accepted, "$.accepted");
+  const errorCode = enumValue(item.errorCode, "$.errorCode", [
+    "none",
+    "unavailable",
+    "persistence_failed",
+  ] as const);
+  if (accepted !== (errorCode === "none"))
+    fail("$", "accepted and errorCode must agree");
+  return { accepted, errorCode };
 }
 export function decodeExecutionCommandResult(
   value: unknown,

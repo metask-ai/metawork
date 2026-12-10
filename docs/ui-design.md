@@ -784,6 +784,7 @@ New task 页面以 Composer 为绝对主视觉。其上方只显示直接的行�
 - Models 来源或目录变化仅改变相应来源的可解析资格。Task/Run 保留自己的意图与实际执行；Task 恢复和 rebind 校验精确目标及来源 authority，起始偏好不参与 binding 安装。
 - 已有 Task 的 Composer 从 Host modelIntent 显示所选模型，按钮和菜单项只显示模型名称，不随运行状态增加“下一轮使用”等前缀；来源或模型离开可用目录时仍保留模型名称，找不到显示名称时使用保存的模型 id。Provider 保留在设置页与任务信息中：任务信息按 modelIntent 显示“所选 Provider”，来源已移除时保留来源 id，历史来源未知时明确显示未知，不根据模型名或全局默认猜测 Provider；本轮或最近一轮的实际模型与协议直接取自对应 Run 记录，不能用所选模型覆盖执行事实。modelIntent 非空且原来源仍存在时菜单列出其 Provider 的 ready 模型；modelIntent 为空或原来源已不存在时例外列出全部 ready 来源。无 intent 以 revision 0 提交；原来源不存在仍以当前 intent revision 提交，不猜测历史来源或重置 revision。来源仍存在但禁用、加载中或目录为空时不触发跨来源例外。菜单不受 global default 的来源变化或忙碌状态约束；当前已知来源不可用时保留模型事实；历史来源未知时允许用户明确选择来源。Host modelSelectionAvailability 决定目录可用性；modelIntent.state=outcome_unknown 时显示未确认原因并禁用再次选择；已接收消息由 Task 等待权威确认，保留输入并引导既有历史恢复。明确保存失败和过期 revision 刷新 Host 事实，不预测成功、不自动重发，不保留 Renderer 本地模型真源；
 - 偏好保存不冻结模型选择、发送、导航、历史阅读或其他 Task；真实模型意图事务结果不确定时仍遵守对应 Task 的恢复保护。
+- 当前选中的模型在 Host Models 视图里带 `reasoningEffort` 时，模型菜单的模型列表下方显示一组“推理强度”单选，各项就是 `efforts`，按顺序，选中 `selected`，`selected` 为 null 时一项都不选；没有“默认”项，也不另加标注。新任务草稿与已有 Task 读同一个模型的值，草稿不另存选择。点一项即发送 `metawork.models.setReasoningEffort`，命令未返回时这一组禁用；失败时显示 Host 快照里的值，并给一句简短提示（这一档现在不能设，或没有保存、仍按原来的设置）。`reasoningEffort` 为 null 的模型（声明不足两档、生图生视频模型、自定义服务商的模型）不显示这一组，模型详情卡片里也不提推理强度。
 - 模型不可用时说明原因并给出刷新或设置入口，不能留下永久 disabled selector。
 
 Composer 布局与输入规则：

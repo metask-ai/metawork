@@ -592,6 +592,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
             .{ .name = commands.models_reset_store, .function = modelsResetStore },
+            .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
             .{ .name = commands.builtin_provider_create, .function = builtinProviderCreate },
             .{ .name = commands.builtin_provider_update_base_url, .function = builtinProviderUpdateBaseUrl },
@@ -3520,6 +3521,33 @@ pub const Dispatcher = struct {
             output,
             host.resetStore(try handlers.parseWireId(parsed.value.expectedRevision)),
         );
+    }
+
+    fn modelsSetReasoningEffort(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.ModelsSetReasoningEffort, invocation.request.payload);
+        defer parsed.deinit();
+        const target: models_contract.ModelRef = .{
+            .source_id = parsed.value.modelRef.sourceId,
+            .model_id = parsed.value.modelRef.modelId,
+        };
+        if (!target.valid()) return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const error_code: []const u8 = switch (control.setModelReasoningEffort(target, parsed.value.reasoningEffort)) {
+            .accepted => "none",
+            .unavailable => "unavailable",
+            .persistence_failed => "persistence_failed",
+        };
+        var writer = std.Io.Writer.fixed(output);
+        writer.print("{{\"accepted\":{},\"errorCode\":\"{s}\"}}", .{ std.mem.eql(u8, error_code, "none"), error_code }) catch return error.NoSpaceLeft;
+        return writer.buffered();
     }
 
     fn customProviderCreate(
@@ -9787,6 +9815,23 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expect(std.mem.indexOf(u8, malformed_reset, "\"handler_failed\"") != null);
+    // A model's effort: an exact payload, and one answer per refusal.
+    var effort_request_storage: [256]u8 = undefined;
+    for ([_]struct { effort: []const u8, answer: []const u8 }{
+        // The fixture model offers no effort.
+        .{ .effort = "\"high\"", .answer = "{\"accepted\":false,\"errorCode\":\"unavailable\"}" },
+        .{ .effort = "\"none\"", .answer = "\"handler_failed\"" },
+        .{ .effort = "\"turbo\"", .answer = "\"handler_failed\"" },
+        .{ .effort = "null", .answer = "\"handler_failed\"" },
+    }) |case| {
+        const effort_request = try std.fmt.bufPrint(
+            &effort_request_storage,
+            "{{\"id\":\"effort\",\"command\":\"metawork.models.setReasoningEffort\",\"payload\":{{\"modelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"}},\"reasoningEffort\":{s}}}}}",
+            .{case.effort},
+        );
+        const answer = native_dispatcher.dispatch(effort_request, source, &response);
+        try std.testing.expect(std.mem.indexOf(u8, answer, case.answer) != null);
+    }
     harness.on_main_thread = false;
     _ = native_dispatcher.dispatch(
         "{\"id\":\"wrong-thread\",\"command\":\"metawork.account.logout\",\"payload\":{}}",

@@ -68,6 +68,7 @@ import type {
   InboxFileOpen,
   InboxSendResult,
   InboxPeople,
+  ReasoningEffort,
 } from "./contracts.ts";
 import {
   assertCancelAccepted,
@@ -90,6 +91,7 @@ import {
   decodeInboxSendResult,
   decodeInboxPeople,
   decodeExecutionCommandResult,
+  decodeReasoningEffortResult,
   decodeCatalogRefreshResult,
   decodeProjectPinResult,
   decodeWorkspaceRemovalResult,
@@ -1257,6 +1259,17 @@ export class BridgeClient {
   async refreshModelsCatalog() {
     return decodeExecutionCommandResult(
       await this.invoke(commands.modelsRefreshCatalog, {}),
+    );
+  }
+  async setModelReasoningEffort(
+    modelRef: { sourceId: string; modelId: string },
+    reasoningEffort: ReasoningEffort,
+  ) {
+    return decodeReasoningEffortResult(
+      await this.invoke(commands.modelsSetReasoningEffort, {
+        modelRef,
+        reasoningEffort,
+      }),
     );
   }
   async resetModelsStore(expectedRevision: string) {

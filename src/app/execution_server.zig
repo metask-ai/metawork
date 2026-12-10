@@ -841,6 +841,7 @@ fn answerSession(
         .close => reply(self, method, shapes.CloseOutcome.from(session.closeOutcome(request.interruption))),
         .clear_skill_policy => reply(self, method, session.clearSkillPolicy()),
         .set_model => reply(self, method, session.setModel(request.model)),
+        .set_reasoning_effort => reply(self, method, session.setReasoningEffort(request.effort)),
         .snapshot => reply(self, method, session.snapshot()),
         .update_permission_mode => reply(self, method, session.updatePermissionMode(request.expected, request.target)),
         .conversation_bounds => reply(self, method, session.conversationBounds()),

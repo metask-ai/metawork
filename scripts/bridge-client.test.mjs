@@ -1051,6 +1051,41 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
   assert.equal(client.configureMetaskSelection, undefined);
 });
 
+test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, errorCode: "none" },
+    { accepted: false, errorCode: "unavailable" },
+    { accepted: false, errorCode: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.setModelReasoningEffort(kimi, "max"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.models.setReasoningEffort",
+    payload: { modelRef: kimi, reasoningEffort: "max" },
+  });
+  for (const malformed of [
+    { accepted: true, errorCode: "unavailable" },
+    { accepted: false, errorCode: "custom_provider_persistence_unavailable" },
+    { accepted: true, errorCode: "none", attemptId: null },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.setModelReasoningEffort(kimi, "low"));
+  }
+});
+
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
   const text = '界\n"'.repeat(52428) + "xxxx";
   assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);

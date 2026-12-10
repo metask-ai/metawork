@@ -125,6 +125,8 @@ Scheduled Task 是持久自动化定义，独立描述“做什么、何时触�
 
 New task Composer 汇总 Metask 与所有 Custom Provider 的 ready 模型，以完整来源与 model id 区分候选。无草稿选择时使用 Host 保存的起始偏好。Metask 起始偏好按显示名在当前可选 Metask 对话目录中区分大小写匹配，唯一匹配时采用该项的当前模型 ID 和目录代次。未保存显示名、零匹配或重名时要求明确重选。显式草稿选择和 Custom Provider 偏好按完整来源与模型 ID 解析；无偏好时要求明确选择，不自动采用目录首项。偏好或草稿选择失效时保留模型名称与草稿，允许选择其他合法候选，仅阻止无效发送，不回退其他模型。所有创建均提交显式完整目标；创建成功后保存 Task 模型意图。
 
+Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两档可选的推理强度时，用户可以在输入框的模型菜单里为这个模型选一档。可选项就是声明的档位，按声明顺序；没有“默认”这一项，也没有“不推理”。每个模型记住用户上次选的档位，所有 Task 共用：在任何 Task 里改了，所有用这个模型的 Task 从下一轮起都用新档位，正在运行的一轮不变；新 Task 同样用所选模型记住的档位。没选过时菜单选中模型声明的默认档，模型没声明默认档就不预选，按不指定发送。定时任务也跟着用户最近一次为这个模型选的档位，不单独设置。声明不足两档的模型、生图生视频模型和自定义服务商的模型都不显示这一项，模型详情里也不提。规则见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)。
+
 - 普通用户通过 Metask OAuth 登录，不需要手工填写 protocol、model、base URL 或 API Key；
 - 模型选择只列能对话的 Metask 模型，生图、生视频模型不出现在对话选择里；判定只看服务声明的端点，规则与协议优先级由 [Models source 合同](product-architecture.md#21-models-aggregate-与-account-handoff)拥有。图片等输入能力不影响展示资格，Host 对设置选择与新的执行解析使用同一合格目录。
 - Metask managed Provider 使用 OAuth access token 直接访问固定的 `/v1/models` 与 [Models 按明确端点声明选择的执行 endpoint](product-architecture.md#21-models-aggregate-与-account-handoff)，没有可用对话端点声明的成员不作为执行候选，不存在第二次 API Key 选择或配置；用户管理的 Custom Provider 不要求 Metask 登录，但必须先显式创建、配置并通过模型测试，实际执行时由 Host 解析为 Task-owned 配置；

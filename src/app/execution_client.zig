@@ -2437,6 +2437,10 @@ fn sessionSetModel(context: ?*anyopaque, model: []const u8) Error!void {
     return sessionCall(remoteOf(context), .set_model, Error, .{ .model = model });
 }
 
+fn sessionSetReasoningEffort(context: ?*anyopaque, effort: ?surface.ReasoningEffort) Error!void {
+    return sessionCall(remoteOf(context), .set_reasoning_effort, Error, .{ .effort = effort });
+}
+
 fn sessionClearSkillPolicy(context: ?*anyopaque) Allocating!void {
     const remote = remoteOf(context);
     try sessionCall(remote, .clear_skill_policy, Allocating, .{});
@@ -2761,6 +2765,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .close_outcome = sessionCloseOutcome,
     .refresh_skill_catalog = sessionRefreshSkillCatalog,
     .set_model = sessionSetModel,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .clear_skill_policy = sessionClearSkillPolicy,
     .skill_policy_matches = sessionSkillPolicyMatches,
     .update_mcp_selection = sessionUpdateMcpSelection,

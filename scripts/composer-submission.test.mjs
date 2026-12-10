@@ -1706,6 +1706,83 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });
 
+test("App sets a model's reasoning effort through Models and keeps Host's value when it is not saved", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const provider = fixture.snapshot.models.providers[0];
+  const model = provider.models[0];
+  provider.models = [
+    {
+      ...model,
+      id: "kimi-k3.1-pro",
+      displayName: "kimi-k3.1-pro",
+      reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    },
+    { ...model, id: "glm-5.3-flash", displayName: "glm-5.3-flash" },
+  ];
+  fixture.snapshot.models.defaultSelection = {
+    sourceId: "metask",
+    modelId: "kimi-k3.1-pro",
+  };
+  fixture.snapshot.models.defaultSelectionDisplayName = "kimi-k3.1-pro";
+  await fixture.publish();
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  let settle;
+  const setEffort = ctx.mock.method(
+    BridgeClient.prototype,
+    "setModelReasoningEffort",
+    () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+  );
+  const selector = screen.getByRole("combobox", { name: "Model" });
+  await waitFor(() => assert.match(selector.textContent, /kimi-k3.1-pro/));
+  const user = userEvent.setup({ document });
+  await user.click(selector);
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(setEffort.mock.calls[0].arguments, [
+    { sourceId: "metask", modelId: "kimi-k3.1-pro" },
+    "low",
+  ]);
+  // One choice at a time.
+  await waitFor(() =>
+    assert.equal(
+      within(group).getByRole("radio", { name: "High" }).disabled,
+      true,
+    ),
+  );
+  settle({ accepted: false, errorCode: "persistence_failed" });
+  await screen.findByText(
+    "The reasoning effort wasn't saved; the previous one still applies.",
+  );
+  // The menu shows what Host still holds.
+  await waitFor(() =>
+    assert.equal(
+      within(group)
+        .getByRole("radio", { name: "Max" })
+        .getAttribute("aria-checked"),
+      "true",
+    ),
+  );
+  assert.equal(
+    within(group)
+      .getByRole("radio", { name: "Low" })
+      .getAttribute("aria-checked"),
+    "false",
+  );
+  // A model that offers no choice shows none.
+  await user.click(
+    await screen.findByRole("option", { name: /glm-5.3-flash/ }),
+  );
+  await waitFor(() => assert.match(selector.textContent, /glm-5.3-flash/));
+  await user.click(selector);
+  await screen.findByRole("option", { name: /kimi-k3.1-pro/ });
+  assert.equal(screen.queryByRole("radiogroup"), null);
+});
+
 test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];

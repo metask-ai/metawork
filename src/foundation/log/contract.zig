@@ -74,6 +74,7 @@ pub const Event = enum {
     @"task.runs_interrupted_on_load",
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
+    @"task.reasoning_effort_update_failed",
     @"task.event_rejection",
     @"control.late_terminal_event",
     @"run.finished",

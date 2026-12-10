@@ -429,6 +429,10 @@ pub const FakeSession = struct {
     reject_terminal_permission_publication: bool = false,
     model: [256]u8 = [_]u8{0} ** 256,
     model_len: usize = 0,
+    /// The effort `set_reasoning_effort` left, as named on the wire; null
+    /// is the provider's default, where create and restore leave it.
+    reasoning_effort: [16]u8 = @splat(0),
+    reasoning_effort_len: ?usize = null,
     /// Observe the immutable credential supplied at the ABI boundary without
     /// retaining its bytes. Only synthetic test credentials are used here.
     credential_digest: [32]u8 = @splat(0),
@@ -453,6 +457,14 @@ pub const FakeSession = struct {
 
     pub fn lock(self: *FakeSession) void {
         self.mutex.lockUncancelable(fixtureIo());
+    }
+
+    /// The effort the Session's next provider request would carry.
+    pub fn reasoningEffort(self: *FakeSession) ?[]const u8 {
+        self.lock();
+        defer self.unlock();
+        const len = self.reasoning_effort_len orelse return null;
+        return self.reasoning_effort[0..len];
     }
 
     pub fn unlock(self: *FakeSession) void {
@@ -595,6 +607,9 @@ pub const FakeCore = struct {
     malformed_session_create_handle: bool = false,
     forced_skill_update_status: ?u32 = null,
     forced_set_model_status: ?u32 = null,
+    forced_reasoning_effort_status: ?u32 = null,
+    /// Accepted `set_reasoning_effort` calls, whatever their value.
+    reasoning_effort_updates: usize = 0,
     forced_mcp_update_status: ?u32 = null,
     forced_mcp_refresh_status: ?u32 = null,
     forced_mcp_apply_status: ?u32 = null,
@@ -1555,6 +1570,63 @@ pub fn sessionDestroy(
     session.unlock();
     fake_core.lock();
     fake_core.session_destroyed += 1;
+    fake_core.unlock();
+    return wire.STATUS_OK;
+}
+
+pub fn sessionSetReasoningEffort(
+    handle: ?*wire.SessionHandle,
+    request: wire.BytesViewV1,
+    out_result: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result) |out| out.* = .{ .ptr = null, .len = 0 };
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    fake_core.lock();
+    const forced_status = fake_core.forced_reasoning_effort_status;
+    fake_core.forced_reasoning_effort_status = null;
+    fake_core.unlock();
+    if (forced_status) |status| {
+        diagnostic(out_error);
+        return status;
+    }
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }));
+    const bytes = sdk.borrowedBytes(request) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    var scratch: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const parsed = std.json.parseFromSliceLeaky(struct { reasoning_effort: ?[]const u8 }, fba.allocator(), bytes, .{}) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    const known = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    if (parsed.reasoning_effort) |value| for (known) |name| {
+        if (std.mem.eql(u8, name, value)) break;
+    } else {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    session.lock();
+    defer session.unlock();
+    if (!session.in_use or session.destroyed) {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    if (session.running or session.compacting) {
+        diagnostic(out_error);
+        return wire.STATUS_BUSY;
+    }
+    if (parsed.reasoning_effort) |value| {
+        @memcpy(session.reasoning_effort[0..value.len], value);
+        session.reasoning_effort_len = value.len;
+    } else session.reasoning_effort_len = null;
+    fake_core.lock();
+    fake_core.reasoning_effort_updates += 1;
     fake_core.unlock();
     return wire.STATUS_OK;
 }
@@ -3342,7 +3414,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = unopenedSessionJsonRequest,
     .reload_hooks = unopenedSessionJsonRequest,
-    .set_reasoning_effort = unopenedSessionJsonRequest,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .set_route = unopenedSessionJsonRequest,
     .set_additional_directories = unopenedSessionJsonRequest,
     .poll_events = unopenedSessionOperation,

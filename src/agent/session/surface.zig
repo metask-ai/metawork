@@ -142,6 +142,10 @@ pub const InstructionDocument = struct {
     truncated: bool,
 };
 
+/// The reasoning effort a Session's later provider requests carry. Null
+/// leaves the provider's default. AgentCore's `none` is never asked for.
+pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
+
 /// The documents a Session's next Run is to carry. A missing one carries no
 /// section, so an empty value restores the base profile.
 pub const Instructions = struct {

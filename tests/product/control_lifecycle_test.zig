@@ -7683,6 +7683,162 @@ test "Task model selection during a Run persists intent for the next explicit ad
     try std.testing.expect(task.runtime.attachment == .detached);
 }
 
+/// fixture-model offers three efforts and defaults to max; fixture-model-2
+/// offers none.
+fn installReasoningCatalog(workbench: *product_control.Runtime) !void {
+    const models = [_]models_contract.ModelView{
+        .{
+            .id = "fixture-model",
+            .display_name = "Fixture model",
+            .metadata = .{ .capabilities = .{ .image_input = false } },
+            .reasoning_effort = .{ .efforts = &.{ .low, .high, .max }, .selected = .max },
+        },
+        .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+    };
+    try product_control.TestSupport.replaceMetaskCatalog(workbench, &models, "fixture-model");
+}
+
+fn waitTaskRunSettled(workbench: *product_control.Runtime, task_id: u64, index: usize) !void {
+    const task = workbench.testTask(task_id).?;
+    for (0..10_000) |_| {
+        try workbench.drainAgentEvents();
+        workbench.syncLifecycle();
+        if (task.durable.runs[index]) |*run| if (task_state.terminalPayload(run) != null and
+            task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) return;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn fakeSessionEffort(index: usize) ?[]const u8 {
+    return fake_core.sessions[index].reasoningEffort();
+}
+
+fn reasoningEffortUpdates() usize {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.reasoning_effort_updates;
+}
+
+test "a model's remembered reasoning effort reaches every Task's next Run on it" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.reasoning_effort_update_failed" };
+    var config = productControlConfiguration();
+    config.log_sink = records.sink();
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 3,
+    }, config);
+    defer workbench.deinit();
+    var vault: TaskModelsVault = .{};
+    try workbench.startCustomProviders(root, vault.port());
+    defer workbench.stopCustomProviders();
+    try installControlExecution(&workbench);
+    try installReasoningCatalog(&workbench);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const first = try workbench.createTask(productControlTaskInput(), newTaskModelSelectionInput(&workbench, "fixture-model"));
+    const second = try workbench.createTask(productControlTaskInput(), newTaskModelSelectionInput(&workbench, "fixture-model"));
+
+    // Never chosen: the Run still sets the effort, and asks for the default.
+    _ = try runPreparedTask(&workbench, first, .{ .text = "never chosen" });
+    try waitTaskRunSettled(&workbench, first, 0);
+    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
+    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(0));
+
+    // Chosen while working in the first Task, it reaches the second Task's next Run.
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, workbench.setModelReasoningEffort(model, .low));
+    _ = try runPreparedTask(&workbench, second, .{ .text = "after the choice" });
+    try waitTaskRunSettled(&workbench, second, 0);
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
+    // Every Run sets it, the same value included.
+    _ = try runPreparedTask(&workbench, first, .{ .text = "same choice" });
+    try waitTaskRunSettled(&workbench, first, 1);
+    _ = try runPreparedTask(&workbench, second, .{ .text = "same choice again" });
+    try waitTaskRunSettled(&workbench, second, 1);
+    try std.testing.expectEqual(@as(usize, 4), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
+
+    // A model that offers no choice asks for its default.
+    _ = try workbench.selectTaskModel(second, taskModelSelectionInput(&workbench, 1, "fixture-model-2"));
+    _ = try runPreparedTask(&workbench, second, .{ .text = "other model" });
+    try waitTaskRunSettled(&workbench, second, 2);
+    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(1));
+
+    // A Session refusing the effort does not keep the message from running.
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    fake_core.lock();
+    fake_core.forced_reasoning_effort_status = wire.STATUS_INVALID_ARGUMENT;
+    fake_core.unlock();
+    _ = try runPreparedTask(&workbench, first, .{ .text = "refused effort" });
+    try waitTaskRunSettled(&workbench, first, 2);
+    try std.testing.expect(task_state.terminalPayload(&workbench.testTask(first).?.durable.runs[2].?).?.outcome == .completed);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"task.reasoning_effort_update_failed", .warn, .{ .task_id = first, .origin = "internal", .@"error" = "CoreCallFailed" });
+}
+
+test "a scheduled Task's Run uses the effort remembered for its model" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var task_persistence: TaskPersistenceProbe = .{};
+    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_scheduled_tasks = 1,
+        .max_runs_per_task = 1,
+    }, .{
+        .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+        .schedule_timer = schedule_support.timer(),
+        .schedule_persistence = schedule_support.persistence(),
+        .schedule_notifier = schedule_support.notifier(),
+        .task_persistence = task_persistence.capability(),
+    });
+    defer workbench.deinit();
+    var vault: TaskModelsVault = .{};
+    try workbench.startCustomProviders(root, vault.port());
+    defer workbench.stopCustomProviders();
+    try installControlExecution(&workbench);
+    try installReasoningCatalog(&workbench);
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, workbench.setModelReasoningEffort(
+        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
+        .high,
+    ));
+    const schedule_id = try workbench.createScheduledTask(.{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&workbench, "fixture-model"),
+        .permission_profile = .approval_required,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    const task_id = try workbench.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&workbench, task_id, 0);
+    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("high", fakeSessionEffort(0).?);
+}
+
 test "Task model selection save failure preserves installed execution and unknown blocks new admission" {
     fake_core.reset();
     const runtime = try createTestComposition(.{

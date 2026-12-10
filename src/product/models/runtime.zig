@@ -321,6 +321,65 @@ const Resident = struct {
     }
 };
 
+pub const reasoning_efforts_file_name = "reasoning-efforts.json";
+const reasoning_efforts_schema: u32 = 1;
+
+const ReasoningEffortEntryWire = struct {
+    source_id: []const u8,
+    model_id: []const u8,
+    effort: contract.ReasoningEffort,
+};
+
+const ReasoningEffortsWire = struct {
+    schema: u32,
+    entries: []const ReasoningEffortEntryWire,
+};
+
+fn encodeReasoningEfforts(allocator: std.mem.Allocator, entries: []const contract.RememberedReasoningEffort) std.mem.Allocator.Error![]u8 {
+    const wires = try allocator.alloc(ReasoningEffortEntryWire, entries.len);
+    defer allocator.free(wires);
+    for (entries, wires) |entry, *wire| wire.* = .{
+        .source_id = contract.metask_source_id,
+        .model_id = entry.model_id,
+        .effort = entry.effort,
+    };
+    return std.json.Stringify.valueAlloc(allocator, ReasoningEffortsWire{ .schema = reasoning_efforts_schema, .entries = wires }, .{});
+}
+
+/// Strict: anything this version would not write is no table at all.
+fn decodeReasoningEfforts(allocator: std.mem.Allocator, bytes: []const u8) !std.ArrayList(contract.RememberedReasoningEffort) {
+    const parsed = try std.json.parseFromSlice(ReasoningEffortsWire, allocator, bytes, .{ .ignore_unknown_fields = false });
+    defer parsed.deinit();
+    if (parsed.value.schema != reasoning_efforts_schema) return error.InvalidData;
+    var result: std.ArrayList(contract.RememberedReasoningEffort) = .empty;
+    errdefer freeReasoningEfforts(allocator, &result);
+    for (parsed.value.entries) |entry| {
+        const target: contract.ModelRef = .{ .source_id = entry.source_id, .model_id = entry.model_id };
+        if (!std.mem.eql(u8, entry.source_id, contract.metask_source_id) or !target.valid() or
+            contract.rememberedReasoningEffort(result.items, entry.model_id) != null)
+            return error.InvalidData;
+        try appendReasoningEffort(allocator, &result, entry.model_id, entry.effort);
+    }
+    return result;
+}
+
+fn appendReasoningEffort(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(contract.RememberedReasoningEffort),
+    model_id: []const u8,
+    effort: contract.ReasoningEffort,
+) std.mem.Allocator.Error!void {
+    const owned = try allocator.dupe(u8, model_id);
+    errdefer allocator.free(owned);
+    try list.append(allocator, .{ .model_id = owned, .effort = effort });
+}
+
+fn freeReasoningEfforts(allocator: std.mem.Allocator, list: *std.ArrayList(contract.RememberedReasoningEffort)) void {
+    for (list.items) |entry| allocator.free(entry.model_id);
+    list.deinit(allocator);
+    list.* = .empty;
+}
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -351,6 +410,13 @@ pub const Runtime = struct {
     reset_notice: enum { none, credentials_retained } = .none,
     provider_views: [1]contract.ProviderView = undefined,
     resident: std.ArrayList(Resident) = .empty,
+    /// reasoning-efforts.json beside models.json; null while Models is not
+    /// started or its directory could not be opened.
+    efforts_store: ?registry_impl.FileStore = null,
+    /// The effort each Metask model was last chosen at, shared by every Task.
+    /// Empty when the file is missing or cannot be read; models.json has no
+    /// say in it.
+    reasoning_efforts: std.ArrayList(contract.RememberedReasoningEffort) = .empty,
 
     /// The Metask catalog: one account's content, the load someone waits
     /// for while there is none, and the next time to ask. Its timing is
@@ -443,6 +509,8 @@ pub const Runtime = struct {
         if (self.metask_public_catalog) |public_catalog|
             self.allocator.destroy(public_catalog);
         if (self.store) |*store| store.deinit();
+        if (self.efforts_store) |*store| store.deinit();
+        freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
         if (self.metask.catalog) |*catalog| catalog.deinit();
         for (self.resident.items) |*entry| entry.deinit(self.allocator);
         self.resident.deinit(self.allocator);
@@ -562,6 +630,7 @@ pub const Runtime = struct {
         self.metask_public_catalog = public_catalog;
         self.credential_vault = vault;
         self.restore(absolute_directory);
+        self.restoreReasoningEfforts(absolute_directory);
     }
 
     pub fn startUnavailable(self: *Runtime) void {
@@ -574,6 +643,9 @@ pub const Runtime = struct {
         if (self.store) |*store| store.deinit();
         self.store = null;
         self.store_healthy = false;
+        if (self.efforts_store) |*store| store.deinit();
+        self.efforts_store = null;
+        freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
         self.credential_vault = null;
         self.clearMetask(true);
         self.metask_source = null;
@@ -598,7 +670,7 @@ pub const Runtime = struct {
             .catalog_state = self.metaskCatalogState(),
             .principal_ref = if (source) |value| value.principal.view() else "",
             .models = if (self.metask_public_catalog) |public_catalog|
-                public_catalog.modelViews()
+                public_catalog.modelViews(self.reasoning_efforts.items)
             else
                 &.{},
             .catalog_generation = self.metask.generation,
@@ -1147,6 +1219,71 @@ pub const Runtime = struct {
         const same_account = if (self.metask_source) |*source| std.mem.eql(u8, source.principal.view(), record.principal_ref) else true;
         if (same_account) self.metask_source = MetaskSource.of(record.principal_ref, adoption.derived);
         self.writeMetaskRecord();
+    }
+
+    /// What a Run on this model asks AgentCore for: the effort remembered for
+    /// it while the current catalog offers it, else none.
+    pub fn reasoningEffortToApply(self: *const Runtime, target: contract.ModelRef) ?contract.ReasoningEffort {
+        self.assertMainThread();
+        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return null;
+        const public_catalog = self.metask_public_catalog orelse return null;
+        return public_catalog.reasoningChoices(target.model_id).toApply(
+            contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id),
+        );
+    }
+
+    /// Remembers the effort a Metask model is chosen at, for every Task's
+    /// later Runs on it. The current catalog must offer it. Each write keeps
+    /// only the models that catalog still lists; one that fails leaves what
+    /// was remembered.
+    pub fn setReasoningEffort(self: *Runtime, target: contract.ModelRef, effort: contract.ReasoningEffort) contract.ReasoningEffortResult {
+        self.assertMainThread();
+        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return .unavailable;
+        const public_catalog = self.metask_public_catalog orelse return .unavailable;
+        if (!public_catalog.reasoningChoices(target.model_id).offers(effort)) return .unavailable;
+        if (contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id) == effort) return .accepted;
+        var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch return .persistence_failed;
+        const saved = saved: {
+            const store = if (self.efforts_store) |*value| value else break :saved false;
+            const bytes = encodeReasoningEfforts(self.allocator, next.items) catch break :saved false;
+            defer self.allocator.free(bytes);
+            store.commit(bytes) catch break :saved false;
+            break :saved true;
+        };
+        if (!saved) {
+            freeReasoningEfforts(self.allocator, &next);
+            return .persistence_failed;
+        }
+        freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
+        self.reasoning_efforts = next;
+        return .accepted;
+    }
+
+    fn nextReasoningEfforts(
+        self: *const Runtime,
+        public_catalog: *const metask_provider.PublicCatalog,
+        model_id: []const u8,
+        effort: contract.ReasoningEffort,
+    ) std.mem.Allocator.Error!std.ArrayList(contract.RememberedReasoningEffort) {
+        var next: std.ArrayList(contract.RememberedReasoningEffort) = .empty;
+        errdefer freeReasoningEfforts(self.allocator, &next);
+        for (self.reasoning_efforts.items) |entry| {
+            if (std.mem.eql(u8, entry.model_id, model_id) or !public_catalog.hasModel(entry.model_id)) continue;
+            try appendReasoningEffort(self.allocator, &next, entry.model_id, entry.effort);
+        }
+        try appendReasoningEffort(self.allocator, &next, model_id, effort);
+        return next;
+    }
+
+    fn restoreReasoningEfforts(self: *Runtime, absolute_directory: []const u8) void {
+        freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
+        var store = registry_impl.FileStore.initNamed(self.io, absolute_directory, reasoning_efforts_file_name) catch return;
+        // Whatever cannot be read is an empty table; the next choice replaces it.
+        if (store.loadAlloc(self.allocator) catch null) |bytes| {
+            defer self.allocator.free(bytes);
+            self.reasoning_efforts = decodeReasoningEfforts(self.allocator, bytes) catch .empty;
+        }
+        self.efforts_store = store;
     }
 
     /// Best-effort memory of a confirmed interactive consumer choice. This
@@ -4241,6 +4378,133 @@ test "one lookup answers every source state for both identities" {
     try std.testing.expect(unread.lookup(custom, .{ .bound = provider.source_generation }) == .not_ready);
     unread.store_healthy = true;
     try std.testing.expect(unread.lookup(custom, .{ .bound = provider.source_generation }) == .source_changed);
+}
+
+const reasoning_catalog = [_]contract.ModelView{
+    .{ .id = "kimi", .display_name = "Kimi", .reasoning_effort = .{ .efforts = &.{ .low, .high, .max }, .selected = .max } },
+    .{ .id = "hy4", .display_name = "Hy4", .reasoning_effort = .{ .efforts = &.{ .low, .high }, .selected = .high } },
+    .{ .id = "plain", .display_name = "Plain" },
+};
+const reasoning_catalog_without_kimi = [_]contract.ModelView{reasoning_catalog[1]};
+
+fn testSelectedEffort(runtime: *Runtime, model_id: []const u8) ?contract.ReasoningEffort {
+    for (runtime.view().providers[0].models) |model| if (std.mem.eql(u8, model.id, model_id))
+        return (model.reasoning_effort orelse return null).selected;
+    unreachable;
+}
+
+fn testReadEfforts(dir: std.Io.Dir) ![]u8 {
+    return dir.readFileAlloc(std.testing.io, reasoning_efforts_file_name, std.testing.allocator, .limited(4096));
+}
+
+test "a model's reasoning effort is remembered for every Task and only where its catalog offers it" {
+    var fixture: MetaskCatalogFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const runtime = &fixture.runtime;
+    const kimi: contract.ModelRef = .{ .source_id = contract.metask_source_id, .model_id = "kimi" };
+    const hy4: contract.ModelRef = .{ .source_id = contract.metask_source_id, .model_id = "hy4" };
+    // No catalog yet: nothing can be set.
+    try std.testing.expectEqual(contract.ReasoningEffortResult.unavailable, runtime.setReasoningEffort(kimi, .low));
+    _ = runtime.followMetaskPrincipal("principal", 17);
+    try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &reasoning_catalog, 0));
+
+    // Never chosen: the menu shows the default, a Run asks for nothing.
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testSelectedEffort(runtime, "kimi"));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), testSelectedEffort(runtime, "plain"));
+
+    try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .low));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
+    // Models do not share a choice.
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(hy4));
+    {
+        const saved = try testReadEfforts(fixture.tmp.dir);
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualStrings(
+            \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"low"}]}
+        , saved);
+    }
+
+    // What the catalog does not offer cannot be set.
+    for ([_]struct { contract.ModelRef, contract.ReasoningEffort }{
+        .{ hy4, .max },
+        .{ .{ .source_id = contract.metask_source_id, .model_id = "plain" }, .low },
+        .{ .{ .source_id = contract.metask_source_id, .model_id = "missing" }, .low },
+        .{ .{ .source_id = "custom-provider-0123456789abcdef0123456789abcdef", .model_id = "kimi" }, .low },
+    }) |case| try std.testing.expectEqual(contract.ReasoningEffortResult.unavailable, runtime.setReasoningEffort(case[0], case[1]));
+
+    // The same effort again writes nothing.
+    fixture.runtime.efforts_store.?.commit_fault = .write_failed;
+    try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .low));
+    // A write that fails changes nothing remembered.
+    try std.testing.expectEqual(contract.ReasoningEffortResult.persistence_failed, runtime.setReasoningEffort(kimi, .high));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
+    fixture.runtime.efforts_store.?.commit_fault = .none;
+
+    // Kimi leaves the catalog: it asks for nothing, and the next write forgets it.
+    try std.testing.expect(try fixture.complete(fixture.begin(.user, 17, 1).outcome.started, &reasoning_catalog_without_kimi, 1));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(hy4, .low));
+    {
+        const saved = try testReadEfforts(fixture.tmp.dir);
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualStrings(
+            \\{"schema":1,"entries":[{"source_id":"metask","model_id":"hy4","effort":"low"}]}
+        , saved);
+    }
+
+    // A restart reads what was saved.
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
+    runtime.stop();
+    try runtime.start(path[0..len], fixture.vault.port());
+    runtime.metask_credentials = fixture.credentials.port();
+    _ = runtime.followMetaskPrincipal("principal", 17);
+    try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 2).outcome.started, &reasoning_catalog, 2));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(hy4));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(kimi));
+}
+
+test "a reasoning-efforts file this version cannot read is an empty table the next choice replaces" {
+    for ([_][]const u8{
+        "not json",
+        \\{"schema":2,"entries":[]}
+        ,
+        \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"none"}]}
+        ,
+        \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"low"},{"source_id":"metask","model_id":"kimi","effort":"high"}]}
+        ,
+        \\{"schema":1,"entries":[{"source_id":"other","model_id":"kimi","effort":"low"}]}
+        ,
+        \\{"schema":1,"entries":[],"extra":true}
+        ,
+    }) |unreadable| {
+        var fixture: MetaskCatalogFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const runtime = &fixture.runtime;
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = unreadable });
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
+        runtime.stop();
+        try runtime.start(path[0..len], fixture.vault.port());
+        runtime.metask_credentials = fixture.credentials.port();
+        try std.testing.expectEqual(@as(usize, 0), runtime.reasoning_efforts.items.len);
+        // models.json is not touched by it.
+        try std.testing.expect(runtime.store_healthy);
+        _ = runtime.followMetaskPrincipal("principal", 17);
+        try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &reasoning_catalog, 0));
+        try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testSelectedEffort(runtime, "kimi"));
+        try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(.{ .source_id = contract.metask_source_id, .model_id = "kimi" }, .high));
+        const saved = try testReadEfforts(fixture.tmp.dir);
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualStrings(
+            \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"high"}]}
+        , saved);
+    }
 }
 
 test "a switched account's catalog loads whatever models.json can take" {

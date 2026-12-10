@@ -91,6 +91,8 @@ const ModelEntry = struct {
     protocol: ?contract.Protocol = null,
     image_generation: bool = false,
     video_generation: bool = false,
+    /// What a dialogue model offers to choose; nothing for any other.
+    reasoning: contract.ReasoningEffortChoices = .{},
 };
 
 /// One account's catalog as Metask answered it. It holds no token: whoever
@@ -404,6 +406,7 @@ const PublicModel = struct {
     metadata: contract.ModelMetadata = .{},
     image_generation: bool = false,
     dialogue: bool = false,
+    reasoning: contract.ReasoningEffortChoices = .{},
 };
 
 /// Secret-free, fixed-capacity Models projection. Network workers mutate the
@@ -437,6 +440,7 @@ pub const PublicCatalog = struct {
             storage.metadata = source.metadata;
             storage.image_generation = source.image_generation;
             storage.dialogue = source.protocol != null;
+            storage.reasoning = source.reasoning;
             if (source.image_generation) self.image_model_count += 1;
             if (storage.dialogue) self.model_count += 1;
         }
@@ -460,19 +464,28 @@ pub const PublicCatalog = struct {
         return false;
     }
 
-    pub fn modelViews(self: *PublicCatalog) []const contract.ModelView {
-        return self.writeViews(self.model_views[0..self.model_count], false);
+    /// What a dialogue model offers to choose; nothing for a model that is
+    /// not one, or not here.
+    pub fn reasoningChoices(self: *const PublicCatalog, id: []const u8) contract.ReasoningEffortChoices {
+        for (self.models[0..self.entryCount()]) |*entry|
+            if (entry.dialogue and std.mem.eql(u8, entry.id.view(), id)) return entry.reasoning;
+        return .{};
+    }
+
+    /// `remembered` decides which offered effort each view shows chosen.
+    pub fn modelViews(self: *PublicCatalog, remembered: []const contract.RememberedReasoningEffort) []const contract.ModelView {
+        return self.writeViews(self.model_views[0..self.model_count], false, remembered);
     }
 
     pub fn imageModelViews(self: *PublicCatalog) []const contract.ModelView {
-        return self.writeViews(self.model_views[self.model_count..][0..self.image_model_count], true);
+        return self.writeViews(self.model_views[self.model_count..][0..self.image_model_count], true, &.{});
     }
 
     fn entryCount(self: *const PublicCatalog) usize {
         return self.entry_count;
     }
 
-    fn writeViews(self: *const PublicCatalog, output: []contract.ModelView, image_generation: bool) []const contract.ModelView {
+    fn writeViews(self: *const PublicCatalog, output: []contract.ModelView, image_generation: bool, remembered: []const contract.RememberedReasoningEffort) []const contract.ModelView {
         var count: usize = 0;
         for (self.models[0..self.entryCount()]) |*storage| {
             if (image_generation and !storage.image_generation or !image_generation and !storage.dialogue) continue;
@@ -480,6 +493,10 @@ pub const PublicCatalog = struct {
                 .id = storage.id.view(),
                 .display_name = storage.display_name.view(),
                 .metadata = storage.metadata,
+                .reasoning_effort = if (image_generation or storage.reasoning.len == 0) null else .{
+                    .efforts = storage.reasoning.slice(),
+                    .selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())),
+                },
             };
             count += 1;
         }
@@ -510,11 +527,21 @@ pub const TestSupport = if (builtin.is_test) struct {
         session.reset();
         session.owner_account_id = try .init(account_id);
         for (models) |model| {
+            // A view's efforts stand for the declaration, its selection for the default.
+            var reasoning: contract.ReasoningEffortChoices = .{};
+            if (model.reasoning_effort) |view| {
+                for (view.efforts) |effort| {
+                    reasoning.efforts[reasoning.len] = effort;
+                    reasoning.len += 1;
+                }
+                reasoning.default_effort = view.selected;
+            }
             session.models.append(session.allocator, .{
                 .id = try .init(model.id),
                 .display_name = try .optional(model.display_name),
                 .metadata = model.metadata,
                 .protocol = .anthropic_messages,
+                .reasoning = reasoning,
             }) catch return error.OutOfMemory;
         }
     }
@@ -591,6 +618,24 @@ const ModelEndpointsWire = struct {
     }
 };
 
+/// Only `supported`, `efforts` and `default_effort` decide what a person may
+/// choose; `disable` serves ViewImage alone. The older Anthropic-style
+/// `effort` and `thinking` declarations and the gateway's `translated` never
+/// do.
+const ReasoningWire = struct {
+    supported: ?bool = null,
+    efforts: ?[]const []const u8 = null,
+    default_effort: ?[]const u8 = null,
+    disable: ?struct {
+        supported: ?bool = null,
+        status: ?[]const u8 = null,
+    } = null,
+
+    fn choices(self: ReasoningWire) contract.ReasoningEffortChoices {
+        return .fromDeclaration(self.supported, self.efforts orelse &.{}, self.default_effort);
+    }
+};
+
 const ModelCapabilitiesWire = struct {
     endpoints: ?ModelEndpointsWire = null,
     input: ?struct {
@@ -611,12 +656,7 @@ const ModelCapabilitiesWire = struct {
     citations: ?CapabilityWire = null,
     code_execution: ?CapabilityWire = null,
     structured_outputs: ?CapabilityWire = null,
-    reasoning: ?struct {
-        disable: ?struct {
-            supported: ?bool = null,
-            status: ?[]const u8 = null,
-        } = null,
-    } = null,
+    reasoning: ?ReasoningWire = null,
     thinking: ?struct {
         supported: ?bool = null,
         types: ?struct {
@@ -768,6 +808,7 @@ fn parseModels(
         entry.video_generation = supported(endpoints.videos);
         if (!entry.image_generation and !entry.video_generation) {
             entry.protocol = endpoints.selectedProtocol() orelse continue;
+            if (capabilities.reasoning) |reasoning| entry.reasoning = reasoning.choices();
         }
         result.entries.append(allocator, entry) catch return error.OutOfMemory;
     }
@@ -906,14 +947,69 @@ test "model declarations survive owned catalog copies and never leak into a repl
     var committed: PublicCatalog = .{};
     committed.replaceFromSession(&session);
     session.reset();
-    try std.testing.expectEqualDeep(expected, committed.modelViews()[0].metadata);
+    try std.testing.expectEqualDeep(expected, committed.modelViews(&.{})[0].metadata);
 
     parsed = try parseModels(std.testing.allocator, model_fixture);
     session.models.deinit(session.allocator);
     session.models = parsed.entries;
     parsed.entries = .empty;
     committed.replaceFromSession(&session);
-    try std.testing.expectEqualDeep(contract.ModelMetadata{ .capabilities = (ModelCapabilitiesWire{}).projection() }, committed.modelViews()[0].metadata);
+    try std.testing.expectEqualDeep(contract.ModelMetadata{ .capabilities = (ModelCapabilitiesWire{}).projection() }, committed.modelViews(&.{})[0].metadata);
+}
+
+test "a Metask dialogue model offers the efforts its reasoning declaration names" {
+    var session = CatalogSession.init(std.testing.allocator);
+    defer session.deinit();
+    // The 12-10 catalog's shapes. DeepSeek's older `effort` block says no
+    // while `reasoning` names three: only `reasoning` counts.
+    try TestSupport.loadCatalogResponse(&session, "principal", "synthetic-token",
+        \\{"object":"list","has_more":false,"data":[
+        \\{"id":"hy4","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high"],"default_effort":"high","translated":true}}},
+        \\{"id":"DeepSeek-V4.1-Flash-1017","object":"model","type":"model","capabilities":{"endpoints":{"chat_completions":{"supported":true}},"effort":{"supported":false},"thinking":{"supported":false},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"high"}}},
+        \\{"id":"kimi-k3.1-pro","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"max"}}},
+        \\{"id":"glm-5.3","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","high","max"],"default_effort":"max"}}},
+        \\{"id":"one-effort","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["none","high"],"default_effort":"high"}}},
+        \\{"id":"undeclared","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}}}},
+        \\{"id":"painter","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high"]}}}]}
+    );
+    var public: PublicCatalog = .{};
+    public.replaceFromSession(&session);
+    const Expect = struct { id: []const u8, efforts: []const contract.ReasoningEffort, default: ?contract.ReasoningEffort };
+    for ([_]Expect{
+        .{ .id = "hy4", .efforts = &.{ .low, .high }, .default = .high },
+        .{ .id = "DeepSeek-V4.1-Flash-1017", .efforts = &.{ .low, .high, .max }, .default = .high },
+        .{ .id = "kimi-k3.1-pro", .efforts = &.{ .low, .high, .max }, .default = .max },
+        .{ .id = "glm-5.3", .efforts = &.{ .low, .high, .max }, .default = .max },
+        .{ .id = "one-effort", .efforts = &.{}, .default = null },
+        .{ .id = "undeclared", .efforts = &.{}, .default = null },
+        .{ .id = "painter", .efforts = &.{}, .default = null },
+        .{ .id = "missing", .efforts = &.{}, .default = null },
+    }) |expect| {
+        const choices = public.reasoningChoices(expect.id);
+        try std.testing.expectEqualSlices(contract.ReasoningEffort, expect.efforts, choices.slice());
+        try std.testing.expectEqual(expect.default, choices.default_effort);
+    }
+
+    const remembered = [_]contract.RememberedReasoningEffort{
+        .{ .model_id = "kimi-k3.1-pro", .effort = .low },
+        // Not offered by this model: it shows its default.
+        .{ .model_id = "hy4", .effort = .max },
+    };
+    const views = public.modelViews(&remembered);
+    try std.testing.expectEqual(@as(usize, 6), views.len);
+    for (views) |view| {
+        if (std.mem.eql(u8, view.id, "kimi-k3.1-pro")) {
+            try std.testing.expectEqualSlices(contract.ReasoningEffort, &.{ .low, .high, .max }, view.reasoning_effort.?.efforts);
+            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "hy4")) {
+            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "glm-5.3")) {
+            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "one-effort") or std.mem.eql(u8, view.id, "undeclared")) {
+            try std.testing.expect(view.reasoning_effort == null);
+        }
+    }
+    for (public.imageModelViews()) |view| try std.testing.expect(view.reasoning_effort == null);
 }
 
 test "Metask reasoning control requires an explicit known disable capability" {
@@ -1014,7 +1110,7 @@ test "OAuth catalog issues independent Anthropic Messages candidates" {
     );
     try std.testing.expectEqualStrings("oauth-access", candidate.input().api_key);
     session.reset();
-    const public_models = public_catalog.modelViews();
+    const public_models = public_catalog.modelViews(&.{});
     try std.testing.expectEqual(@as(usize, 1), public_models.len);
     try std.testing.expectEqualStrings("model-1", public_models[0].id);
 }
@@ -1136,7 +1232,7 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     public.replaceFromSession(&session);
     session.reset();
     const images = public.imageModelViews();
-    const dialogue = public.modelViews();
+    const dialogue = public.modelViews(&.{});
     try std.testing.expectEqual(@as(usize, 2), images.len);
     try std.testing.expectEqual(@as(usize, 1), dialogue.len);
     try std.testing.expectEqualStrings("image", images[0].id);
@@ -1153,7 +1249,7 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     public.replaceFromSession(&session);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expect(session.firstModelId() == null);
-    try std.testing.expectEqual(@as(usize, 0), public.modelViews().len);
+    try std.testing.expectEqual(@as(usize, 0), public.modelViews(&.{}).len);
     try std.testing.expectEqual(@as(usize, 1), public.image_model_count);
     try std.testing.expectEqualStrings("new-image", public.imageModelViews()[0].id);
     try std.testing.expect(!public.hasImageModel("mixed"));
@@ -1258,8 +1354,8 @@ test "image endpoints exclude dialogue resolution and enter only the public imag
     try std.testing.expectEqualStrings("chat", session.firstModelId().?);
     var catalog: PublicCatalog = .{};
     catalog.replaceFromSession(&session);
-    try std.testing.expectEqual(@as(usize, 1), catalog.modelViews().len);
-    try std.testing.expectEqualStrings("chat", catalog.modelViews()[0].id);
+    try std.testing.expectEqual(@as(usize, 1), catalog.modelViews(&.{}).len);
+    try std.testing.expectEqualStrings("chat", catalog.modelViews(&.{})[0].id);
     try std.testing.expectEqual(@as(usize, 1), catalog.imageModelViews().len);
     try std.testing.expectEqualStrings("media", catalog.imageModelViews()[0].id);
 }
@@ -1401,7 +1497,7 @@ test "root tokens and full modalities survive catalog ownership and authoritativ
     try TestSupport.loadCatalogResponse(&session, "principal", "access", body);
     catalog.replaceFromSession(&session);
     session.reset();
-    const metadata = catalog.modelViews()[0].metadata;
+    const metadata = catalog.modelViews(&.{})[0].metadata;
     try std.testing.expectEqual(@as(?u64, 1000000), metadata.max_input_tokens);
     try std.testing.expectEqual(@as(?u64, 131072), metadata.max_output_tokens);
     inline for (.{ "text", "image", "pdf", "audio", "video" }) |kind|
@@ -1410,7 +1506,7 @@ test "root tokens and full modalities survive catalog ownership and authoritativ
         try std.testing.expectEqual(@as(?bool, true), @field(metadata.capabilities.output, kind));
     try TestSupport.loadCatalogResponse(&session, "principal", "access", model_fixture);
     catalog.replaceFromSession(&session);
-    try std.testing.expectEqualDeep(contract.ModelMetadata{ .capabilities = (ModelCapabilitiesWire{}).projection() }, catalog.modelViews()[0].metadata);
+    try std.testing.expectEqualDeep(contract.ModelMetadata{ .capabilities = (ModelCapabilitiesWire{}).projection() }, catalog.modelViews(&.{})[0].metadata);
 }
 
 test "root token fields are authoritative and nested limits are ignored" {
