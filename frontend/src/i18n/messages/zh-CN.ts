@@ -1,5 +1,22 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "marketing.label": "活动推荐",
+  "marketing.close": "关闭活动推荐",
+  "marketing.reopen": "查看活动推荐",
+  "marketing.choose": "切换活动",
+  "marketing.new_title": "新用户首充翻倍",
+  "marketing.new_body":
+    "首次充值 ¥{price}，到账 {amount} U。给第一份灵感，多一份可能。",
+  "marketing.repeat_title": "充值有礼，额度加一点",
+  "marketing.repeat_body": "充值 ¥{price}，到账 {amount} U，含赠送 {bonus} U。",
+  "marketing.upgrade_title": "给知识，多一点空间",
+  "marketing.upgrade_body":
+    "VIP{level} 享 {storage} GB 知识空间，支持 {tasks} 项任务并行。",
+  "marketing.invite_title": "邀请好友，获赠 {reward} U",
+  "marketing.invite_body": "成功邀请新用户注册，即可获得 {reward} U 赠送额度。",
+  "marketing.top_up_now": "立即充值",
+  "marketing.invite": "去邀请",
+
   "membership.custom_buy": "购买 U 币",
   "membership.custom_description":
     "自定义充值金额，按基础比例到账，不参与赠送。",

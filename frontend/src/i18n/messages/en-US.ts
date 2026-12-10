@@ -1,4 +1,23 @@
 export const enUS = {
+  "marketing.label": "Offers",
+  "marketing.close": "Dismiss offers",
+  "marketing.reopen": "Show offers",
+  "marketing.choose": "Choose offer",
+  "marketing.new_title": "Double your first top-up",
+  "marketing.new_body":
+    "New users: first top-up ¥{price}, receive {amount} U. More room for your first idea.",
+  "marketing.repeat_title": "A little extra with your top-up",
+  "marketing.repeat_body":
+    "Top up ¥{price}, receive {amount} U, including {bonus} U bonus credit.",
+  "marketing.upgrade_title": "More room for your knowledge",
+  "marketing.upgrade_body":
+    "VIP{level}: {storage} GB knowledge space and {tasks} concurrent tasks.",
+  "marketing.invite_title": "Invite a friend, earn {reward} U",
+  "marketing.invite_body":
+    "Earn {reward} U bonus credit when a new user registers through your invitation.",
+  "marketing.top_up_now": "Top up now",
+  "marketing.invite": "Invite friends",
+
   "membership.custom_buy": "Buy U credits",
   "membership.custom_description":
     "Choose your amount. Custom top-ups do not include bonus credit.",

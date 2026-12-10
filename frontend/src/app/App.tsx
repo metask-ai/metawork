@@ -104,6 +104,8 @@ import { Button } from "../components/ui/button.tsx";
 import { Dialog } from "../components/ui/dialog.tsx";
 import { Input } from "../components/ui/input.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
+import { marketingOffers } from "./marketing-offers.ts";
+import { MarketingCard } from "../features/marketing/MarketingCard.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { AboutSettingsContent } from "../features/account/AboutSettingsContent.tsx";
 import type { UpdateControls } from "../features/account/update-actions.ts";
@@ -6416,6 +6418,12 @@ export default function App() {
               );
             })}
           </nav>
+          <MarketingCard
+            offers={marketingOffers(t, locale)}
+            hidden={settingsOpen}
+            onOpenMembership={() => openSettings("billing")}
+            onOpenInvitation={() => openSettings("invitations")}
+          />
           <AccountIdentity
             account={snapshot.account}
             metaskStopTargets={snapshot.metaskStopTargets}
