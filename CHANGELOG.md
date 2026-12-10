@@ -6,6 +6,30 @@
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-10
+
+### Added
+
+- 可以在模型详情里选择推理强度，只对 Metask `/v1/models` 在 `capabilities.reasoning` 里声明了至少两档的模型显示。档位按模型记住，所有 Task 共用，存在 `reasoning-efforts.json`；每轮 Run 开始前通过 AgentCore `set_reasoning_effort` 生效。
+- 主动反馈附上 `logs.zip`（日志目录里的全部 `.log`，超过上传上限时不附并注明），报告带上日志 session 标识；从任务里发起的还带任务和运行编号。
+- 新增 `scripts/read-logs.mjs`：把日志目录或 `logs.zip` 里各进程的日志合成一条时间线，可以筛选，并标出被丢弃的记录和序号缺口。
+- 新增日志事件 `input.waiting`（消息已收下、还没开始运行时在等什么）和 `task.recovery_started`。
+- 技能页可以卸载共享 `.agents/skills` 里的个人技能，确认框说明对其他客户端的影响；内置技能仍然只能启用或停用。
+
+### Changed
+
+- 已有 Task 的 MCP 选择改为跟随用户配置，不再跟随可用性：服务暂时连不上、目录过期、OAuth 续期中或 `reauth_required` 时，保留选择和会话授权。缺席期间有新工具加入，仍整张替换，缺席服务的授权随之丢失。
+- 去掉启动时的「上次异常退出」弹窗。开着自动上报时，上次非正常退出静默上报一次（来源 `crash` 或新增的 `abnormal_exit`），不带令牌和日志，开发构建不发。反馈入口统一命名。
+- 反馈默认不附会话，去掉运行出错后询问是否附上会话的提示。
+- 模型菜单改为贴着按钮弹出的紧凑列表，宽窗口下右侧显示已选模型的详情；只展示 Host 声明的能力。
+- 左栏没有置顶项时隐藏「置顶」分组；全局技能页去掉工作目录下拉框；统一每一轮的结束状态、耗时和过程折叠的展示。
+- Release 草稿的标题只写版本号。
+- 没有新的历史库迁移，schema 仍为 22，执行链路修订号仍为 11；旧版本不读取 `reasoning-efforts.json`。
+
+### Fixed
+
+- 卸载技能时留下的备份不再出现在技能发现中，正常卸载后不再提示目录有问题。
+
 ## [0.3.6] - 2026-12-10
 
 ### Added
@@ -825,7 +849,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.6...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/metask-ai/metawork/compare/v0.3.3...v0.3.4
