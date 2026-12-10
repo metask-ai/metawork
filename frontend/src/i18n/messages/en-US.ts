@@ -18,10 +18,6 @@ export const enUS = {
   "account.membership.tier_unsynced": "Tier not synced",
   "account.membership.balance": "Balance",
 
-  "membership.standard_user": "Standard user",
-  "membership.growth_hint": "Discover more capacity as your membership grows",
-  "membership.view_membership": "Explore membership benefits",
-
   "membership.next_tier": "Next tier",
   "membership.next_capacity": "{tasks} concurrent tasks · {storage} GB storage",
   "membership.view_benefits": "View benefits",

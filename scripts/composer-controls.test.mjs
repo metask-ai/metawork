@@ -5554,7 +5554,7 @@ test("Membership compares the next tier without inventing a recharge shortfall",
   assert.ok(screen.getByText("Your current benefits"));
 });
 
-test("Membership keeps an uncharged standard user separate from VIP0 benefits", async () => {
+test("Membership shows a newly registered account as VIP0 with its default benefits", async () => {
   render(
     createElement(
       I18nContext.Provider,
@@ -5567,7 +5567,7 @@ test("Membership keeps an uncharged standard user separate from VIP0 benefits", 
       },
       createElement(RechargeMembership, {
         authenticated: true,
-        currentVipLevel: "standard",
+        currentVipLevel: 0,
         firstTopUpEligible: true,
         disabled: false,
         loginAvailable: false,
@@ -5576,21 +5576,22 @@ test("Membership keeps an uncharged standard user separate from VIP0 benefits", 
       }),
     ),
   );
-  assert.ok(screen.getByRole("heading", { name: "Standard user" }));
-  assert.equal(
-    screen.queryByRole("group", { name: "Membership levels" }),
-    null,
+  assert.ok(screen.getByRole("heading", { name: "VIP0" }));
+  assert.ok(screen.getByRole("group", { name: "Membership levels" }));
+  assert.ok(screen.getByText("Your current benefits"));
+  assert.ok(screen.getByText("First-top-up bonus"));
+  assert.deepEqual(
+    Array.from(
+      document.querySelectorAll(".membership-tier-benefits dd"),
+      (item) => item.textContent.replace(/\s/g, ""),
+    ),
+    ["1", "0.1GB", "3", "1"],
   );
-  assert.equal(screen.queryByText("Your current benefits"), null);
-  assert.equal(document.querySelector(".membership-tier-benefits"), null);
-  const user = userEvent.setup({ document });
-  await user.click(
-    screen.getByRole("button", { name: "Explore membership benefits" }),
-  );
-  assert.ok(screen.getByText("VIP0 benefits"));
   assert.equal(
-    screen.getByRole("heading", { name: "Standard user" }).textContent,
-    "Standard user",
+    screen
+      .getByRole("button", { name: /VIP0.*Current tier/ })
+      .getAttribute("data-current"),
+    "true",
   );
 });
 

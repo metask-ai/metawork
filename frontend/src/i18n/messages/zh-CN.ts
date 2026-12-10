@@ -18,10 +18,6 @@ export const zhCN: Record<MessageId, string> = {
   "account.membership.tier_unsynced": "等级未同步",
   "account.membership.balance": "余额",
 
-  "membership.standard_user": "普通用户",
-  "membership.growth_hint": "会员成长，解锁更多工作能力",
-  "membership.view_membership": "查看会员权益",
-
   "membership.next_tier": "下一档",
   "membership.next_capacity": "{tasks} 项任务并行 · {storage} GB 知识空间",
   "membership.view_benefits": "查看权益",

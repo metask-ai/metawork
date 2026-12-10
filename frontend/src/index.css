@@ -13299,40 +13299,6 @@ button.run-output-file,
   }
 }
 
-.membership-new-offer {
-  position: absolute;
-  top: 30px;
-  right: 28px;
-  color: #e1d6ed;
-  font-size: 13px;
-}
-.membership-standard-intro {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 20px 28px;
-  font-size: 12px;
-}
-.membership-standard-intro > span {
-  color: var(--ui-content-muted);
-}
-.membership-standard-intro button {
-  color: var(--metask-primary);
-  cursor: pointer;
-}
-@media (max-width: 700px) {
-  .membership-new-offer {
-    position: static;
-    display: block;
-    margin-top: 16px;
-  }
-  .membership-standard-intro {
-    padding: 16px;
-  }
-}
-
 .account-menu-rich {
   width: min(300px, calc(100vw - 24px));
   padding: 6px;
