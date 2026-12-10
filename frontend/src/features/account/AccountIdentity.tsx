@@ -94,7 +94,11 @@ export function AccountIdentity({
       <Menu.Root open={open} onOpenChange={setOpen}>
         <div className="account-identity">
           <Menu.Portal>
-            <Menu.Positioner side="right" align="end" sideOffset={8}>
+            <Menu.Positioner
+              side="right"
+              align="end"
+              sideOffset={authenticated && onOpenMembership ? 16 : 8}
+            >
               <Menu.Popup
                 className={`account-menu${authenticated && onOpenMembership ? " account-menu-rich" : ""}`}
                 aria-label={t("app.account_and_application_menu")}
@@ -130,10 +134,7 @@ export function AccountIdentity({
                                 ? `VIP${membership.vipLevel}`
                                 : t("account.membership.tier_unsynced")}
                             </strong>
-                            <span
-                              className="account-menu-membership-action"
-                              data-primary="true"
-                            >
+                            <span className="account-menu-membership-action">
                               {t("account.membership.view_tier")}
                             </span>
                           </Menu.Item>
@@ -152,7 +153,10 @@ export function AccountIdentity({
                                 : "—"}
                               <small> U</small>
                             </strong>
-                            <span className="account-menu-membership-action">
+                            <span
+                              className="account-menu-membership-action"
+                              data-primary="true"
+                            >
                               {t("account.membership.top_up")}
                             </span>
                           </Menu.Item>

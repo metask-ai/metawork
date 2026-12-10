@@ -13305,7 +13305,7 @@ button.run-output-file,
 }
 
 .account-menu-rich {
-  width: min(260px, calc(100vw - 24px));
+  width: min(220px, calc(100vw - 24px));
   padding: 6px;
   background: var(--ui-surface-canvas);
 }
@@ -13359,6 +13359,7 @@ button.run-output-file,
   min-width: 0;
   padding: 5px;
   cursor: pointer;
+  text-align: center;
 }
 .account-menu-membership-label {
   color: var(--ui-content-muted);
