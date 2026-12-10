@@ -1,4 +1,9 @@
 export const enUS = {
+  "membership.insufficient_title": "Insufficient U credit balance",
+  "membership.insufficient_description":
+    "Your balance is insufficient to continue this task. After topping up, return to this conversation to retry.",
+  "membership.insufficient_later": "Not now",
+
   "membership.custom_buy": "Buy U credits",
   "membership.custom_description":
     "Choose your amount. Custom top-ups do not include bonus credit.",

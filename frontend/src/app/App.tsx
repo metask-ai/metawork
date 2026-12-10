@@ -1,3 +1,8 @@
+import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
+import {
+  createConversationRechargeReturn,
+  type RechargeConversation,
+} from "./conversation-recharge-return.ts";
 import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
@@ -440,6 +445,9 @@ export default function App() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [conversationRechargeReturn] = useState(
+    createConversationRechargeReturn,
+  );
   const [modelSetupOpen, setModelSetupOpen] = useState(false);
   const [modelSetupHandled, setModelSetupHandled] = useState(
     () => readLocalPreference(modelSetupPreferenceKey) === "true",
@@ -3082,6 +3090,7 @@ export default function App() {
   }
   async function openAccountRecharge() {
     if (bridgeUnavailable || accountBusyRef.current) return;
+    const returnAttempt = conversationRechargeReturn.startCheckout();
     const pending = {};
     accountBusyRef.current = pending;
     setAccountBusy(true);
@@ -3106,7 +3115,13 @@ export default function App() {
     try {
       const result = await client.openAccountRecharge();
       finish(!result.accepted);
+      const destination = conversationRechargeReturn.settle(
+        returnAttempt,
+        result.accepted,
+      );
+      if (destination) returnFromConversationRecharge(destination);
     } catch {
+      conversationRechargeReturn.settle(returnAttempt, false);
       finish(true);
     } finally {
       if (accountBusyRef.current === pending) {
@@ -3574,6 +3589,7 @@ export default function App() {
     setRoute(destination);
   }
   function openSettings(target: SettingsFocusTarget = "title") {
+    conversationRechargeReturn.cancel();
     if (modelSetupOpen) {
       modelSetupReturnFocus.current = null;
       finishModelSetupIntroduction();
@@ -3589,12 +3605,71 @@ export default function App() {
     setSettingsOpen(true);
   }
   function closeSettings() {
+    conversationRechargeReturn.cancel();
     setSettingsOpen(false);
     window.requestAnimationFrame(() => {
       settingsRestoreFocus.current?.focus();
       settingsRestoreFocus.current = null;
     });
   }
+  function openConversationRecharge() {
+    if (!activeTask || snapshot.account.state !== "authenticated") return;
+    openSettings("billing");
+    conversationRechargeReturn.begin({
+      taskId: activeTask.id,
+      accountId: snapshot.account.accountId,
+      securityEpoch: snapshot.securityEpoch,
+    });
+  }
+  const returnFromConversationRecharge = useEventCallback(
+    (destination: RechargeConversation) => {
+      if (
+        !settingsOpen ||
+        settingsFocus !== "billing" ||
+        bridgeUnavailable ||
+        snapshot.account.state !== "authenticated" ||
+        snapshot.account.accountId !== destination.accountId ||
+        snapshot.securityEpoch !== destination.securityEpoch ||
+        workbench.activeTaskId !== destination.taskId ||
+        !snapshot.taskIndex.some(
+          (task) => task.id === destination.taskId && !task.archived,
+        )
+      )
+        return;
+      settingsRestoreFocus.current = null;
+      setSettingsOpen(false);
+      openTask(destination.taskId);
+      window.requestAnimationFrame(() => composer.current?.focus());
+    },
+  );
+  useEffect(() => {
+    const source = conversationRechargeReturn.source();
+    if (
+      source &&
+      (!settingsOpen ||
+        settingsFocus !== "billing" ||
+        bridgeUnavailable ||
+        snapshot.account.state !== "authenticated" ||
+        source.accountId !== snapshot.account.accountId ||
+        source.securityEpoch !== snapshot.securityEpoch ||
+        source.taskId !== workbench.activeTaskId)
+    )
+      conversationRechargeReturn.cancel();
+    const destination =
+      conversationRechargeReturn.observeAttention(documentAttention);
+    if (destination) returnFromConversationRecharge(destination);
+  }, [
+    conversationRechargeReturn,
+    documentAttention,
+    settingsOpen,
+    settingsFocus,
+    bridgeUnavailable,
+    snapshot.account.state,
+    snapshot.account.accountId,
+    snapshot.securityEpoch,
+    workbench.activeTaskId,
+    returnFromConversationRecharge,
+  ]);
   function rememberHandoff(draft: HandoffDraft) {
     saveHandoffDraft(draft);
     setHandoffDrafts(readHandoffDrafts());
@@ -6871,6 +6946,7 @@ export default function App() {
             executionDisabled={executionBusy}
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
             onBack={closeSettings}
+            onSectionChange={() => conversationRechargeReturn.cancel()}
             onResetModels={() =>
               runExecutionCommand(() =>
                 client.resetModelsStore(snapshot.revision),
@@ -7554,6 +7630,13 @@ export default function App() {
           }}
         />
       )}
+      <BalanceRechargePrompt
+        key={`balance-recharge:${snapshot.securityEpoch}`}
+        task={activeTask}
+        authenticated={snapshot.account.state === "authenticated"}
+        synchronized={!bridgeUnavailable}
+        onOpenRecharge={openConversationRecharge}
+      />
       <Dialog.Root
         open={renameEditor !== null}
         onOpenChange={(open) => !open && closeRenameDialog()}

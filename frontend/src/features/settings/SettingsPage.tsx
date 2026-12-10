@@ -66,6 +66,7 @@ export function SettingsPage({
   executionDisabled,
   cancelDisabled,
   onBack,
+  onSectionChange,
   onResetModels,
   onChooseAutomaticWorkspaceRoot,
   onResetAutomaticWorkspaceRoot,
@@ -104,6 +105,7 @@ export function SettingsPage({
   executionDisabled: boolean;
   cancelDisabled: boolean;
   onBack: () => void;
+  onSectionChange?: () => void;
   onResetModels: () => Promise<boolean>;
   onChooseAutomaticWorkspaceRoot: (
     expectedGeneration: string,
@@ -304,6 +306,7 @@ export function SettingsPage({
             aria-current={activeSection === "general" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("general");
             }}
           >
@@ -318,6 +321,7 @@ export function SettingsPage({
             aria-current={activeSection === "account" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("account");
             }}
           >
@@ -332,6 +336,7 @@ export function SettingsPage({
             aria-current={activeSection === "billing" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("billing");
             }}
           >
@@ -346,6 +351,7 @@ export function SettingsPage({
             aria-current={activeSection === "models" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("models");
             }}
           >
@@ -363,6 +369,7 @@ export function SettingsPage({
               }
               onClick={(event) => {
                 event.preventDefault();
+                onSectionChange?.();
                 setActiveSection("instructions");
               }}
             >
@@ -378,6 +385,7 @@ export function SettingsPage({
             aria-current={activeSection === "archived" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("archived");
             }}
           >
@@ -392,6 +400,7 @@ export function SettingsPage({
             aria-current={activeSection === "about" ? "location" : undefined}
             onClick={(event) => {
               event.preventDefault();
+              onSectionChange?.();
               setActiveSection("about");
             }}
           >

@@ -129,6 +129,9 @@ const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
 const { GlobalSearch } = await vite.ssrLoadModule(
   "/src/features/search/GlobalSearch.tsx",
 );
+const { BalanceRechargePrompt } = await vite.ssrLoadModule(
+  "/src/app/BalanceRechargePrompt.tsx",
+);
 const { RechargeMembership } = await vite.ssrLoadModule(
   "/src/features/settings/RechargeMembership.tsx",
 );
@@ -5525,15 +5528,15 @@ test("Membership compares the next tier without inventing a recharge shortfall",
     );
   const view = render(element(2));
   assert.ok(screen.getByText("Your current benefits"));
-  assert.ok(screen.getAllByText("Skills").length > 0);
-  assert.ok(screen.getAllByText("Connectors").length > 0);
+  assert.equal(screen.queryByText("Skills"), null);
+  assert.equal(screen.queryByText("Connectors"), null);
   assert.ok(screen.getByText("Next tier"));
   assert.ok(screen.getByText("5 concurrent tasks · 20 GB storage"));
   assert.deepEqual(
     [...document.querySelectorAll(".membership-tier-benefits dd")].map((el) =>
       el.textContent.replace(/\s/g, ""),
     ),
-    ["3", "5GB", "30", "5"],
+    ["3", "5GB"],
   );
   assert.equal(screen.queryByText(/Recharge.*to upgrade/), null);
   const user = userEvent.setup({ document });
@@ -5585,7 +5588,7 @@ test("Membership shows a newly registered account as VIP0 with its default benef
       document.querySelectorAll(".membership-tier-benefits dd"),
       (item) => item.textContent.replace(/\s/g, ""),
     ),
-    ["1", "0.1GB", "3", "1"],
+    ["1", "0.1GB"],
   );
   assert.equal(
     screen
@@ -5678,4 +5681,83 @@ test("First-top-up eligibility is independent of registration age or VIP level",
     Boolean(screen.queryByText(/newly registered|new user/i)),
     false,
   );
+});
+
+test("Balance recharge prompt requires a live first-party insufficient balance transition", async () => {
+  let navigations = 0;
+  const run = (id, reason = null, guidance = "recharge") => ({
+    id,
+    terminal: reason
+      ? {
+          outcome: "failed",
+          feedback: { reason, guidance },
+        }
+      : null,
+  });
+  const element = (
+    runs,
+    { id = "task-1", authenticated = true, synchronized = true } = {},
+  ) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (key, values) => translate("en-US", key, values),
+        },
+      },
+      createElement(BalanceRechargePrompt, {
+        task: { id, runs },
+        authenticated,
+        synchronized,
+        onOpenRecharge() {
+          navigations += 1;
+        },
+      }),
+    );
+  const insufficient = run("old", "metask_insufficient_balance");
+  const view = render(element([insufficient]));
+  assert.equal(screen.queryByRole("dialog"), null);
+  view.rerender(element([run("live")]));
+  view.rerender(element([run("live", "metask_account_suspended")]));
+  assert.equal(screen.queryByRole("dialog"), null);
+  view.rerender(element([run("live-2")]));
+  view.rerender(
+    element([run("live-2", "metask_insufficient_balance", "account_settings")]),
+  );
+  assert.equal(screen.queryByRole("dialog"), null);
+  view.rerender(element([run("live-3")]));
+  view.rerender(element([run("live-3", "metask_insufficient_balance")]));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Insufficient U credit balance",
+  });
+  const user = userEvent.setup({ document });
+  await user.click(within(dialog).getByRole("button", { name: "Not now" }));
+  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  view.rerender(element([run("live-3", "metask_insufficient_balance")]));
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(navigations, 0);
+  view.rerender(element([run("live-4")]));
+  view.rerender(element([run("live-4", "metask_insufficient_balance")]));
+  await screen.findByRole("dialog");
+  await user.click(screen.getByRole("button", { name: "Top up", exact: true }));
+  assert.equal(navigations, 1);
+  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  view.rerender(element([run("live-5")]));
+  view.rerender(
+    element([run("live-5", "metask_insufficient_balance")], { id: "task-2" }),
+  );
+  assert.equal(screen.queryByRole("dialog"), null);
+  view.rerender(element([run("live-6")]));
+  view.rerender(element([run("live-6")], { synchronized: false }));
+  view.rerender(element([run("live-6", "metask_insufficient_balance")]));
+  assert.equal(screen.queryByRole("dialog"), null);
+  view.rerender(element([run("live-7")], { authenticated: false }));
+  view.rerender(
+    element([run("live-7", "metask_insufficient_balance")], {
+      authenticated: false,
+    }),
+  );
+  assert.equal(screen.queryByRole("dialog"), null);
 });

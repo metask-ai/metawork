@@ -1,5 +1,10 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "membership.insufficient_title": "U 币余额不足",
+  "membership.insufficient_description":
+    "当前余额不足以继续任务。充值后可返回当前对话重试。",
+  "membership.insufficient_later": "稍后再说",
+
   "membership.custom_buy": "购买 U 币",
   "membership.custom_description":
     "自定义充值金额，按基础比例到账，不参与赠送。",
